@@ -4,7 +4,7 @@
  *
  *   node tools/layout-diff.mjs --case box-sizing
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,8 +19,14 @@ if (!args.case) {
   process.exit(2);
 }
 
-const golden = JSON.parse(readFileSync(path.join(root, "golden", args.case + ".json"), "utf8"));
-const candidate = JSON.parse(readFileSync(path.join(root, "out", "layout", args.case, "candidate.json"), "utf8"));
+const goldenFile = path.join(root, "golden", args.case + ".json");
+const candidateFile = path.join(root, "out", "layout", args.case, "candidate.json");
+// 候选文件是 layout-rust 写的：黄金更新后没重跑就会拿旧结果骗人，先提醒。
+if (statSync(candidateFile).mtimeMs < statSync(goldenFile).mtimeMs) {
+  console.log("[diff] 候选比黄金旧，先跑 node tools/layout-rust.mjs --case " + args.case);
+}
+const golden = JSON.parse(readFileSync(goldenFile, "utf8"));
+const candidate = JSON.parse(readFileSync(candidateFile, "utf8"));
 const got = new Map(candidate.nodes.map((node) => [node.path, node.rect]));
 const cell = (value) => String(Math.round(value * 100) / 100).padStart(8);
 const round = (list) => (list || []).map((value) => Math.round(value * 100) / 100);

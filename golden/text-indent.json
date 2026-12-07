@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:39:06.557Z",
+  "capturedAt": "2026-12-07T23:42:54.252Z",
   "nodes": [
     {
       "path": "body",
@@ -148,6 +148,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
@@ -287,6 +290,7 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
+          "naturalLineHeight": 21,
           "text": "首行缩进三个字，第二行回到左边，这一段用来确认 text-indent 只作用于第一行。",
           "textOffset": 0,
           "advances": [
@@ -426,6 +430,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "48px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
@@ -547,6 +554,7 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
+          "naturalLineHeight": 21,
           "text": "百分比缩进，按包含块宽度计算，第二行同样不缩进。",
           "textOffset": 0,
           "advances": [
@@ -666,6 +674,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "12%",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",

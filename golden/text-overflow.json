@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:39:07.979Z",
+  "capturedAt": "2026-12-07T23:42:55.712Z",
   "nodes": [
     {
       "path": "body",
@@ -159,6 +159,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
@@ -269,6 +272,7 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
+          "naturalLineHeight": 21,
           "text": "这一段文字足够长，用来验证省略号会不会出现",
           "textOffset": 0,
           "advances": [
@@ -385,6 +389,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "ellipsis",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
@@ -473,6 +480,7 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
+          "naturalLineHeight": 21,
           "text": "short",
           "textOffset": 0,
           "advances": [
@@ -573,6 +581,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "ellipsis",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
@@ -674,6 +685,7 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
+          "naturalLineHeight": 21,
           "text": "这一段用 clip，直接裁掉不加省略号",
           "textOffset": 0,
           "advances": [
@@ -788,6 +800,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",

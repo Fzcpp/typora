@@ -54,6 +54,10 @@ pub enum InlineEntry {
         /// 逐字符步进（按字符边界切，与 Array.from(text) 对齐）：断行只用它，内核不碰字体。
         #[serde(default)]
         advances: Option<Vec<f32>>,
+        /// 这段文本的**字体自然行高**（按这段文字量，CJK 回退字体才对）：
+        /// 半行距 = (line-height − 它) / 2，所以它必须按真实文本量，不能拿 "Hg" 顶替。
+        #[serde(default, rename = "naturalLineHeight")]
+        natural_line_height: Option<f32>,
     },
     Element { path: String },
 }

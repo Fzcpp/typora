@@ -439,18 +439,22 @@ function collect() {
           const descent = m.fontBoundingBoxDescent || 0;
           // 行盒高度用布局算的 normal 行高（含 line gap），不是 canvas 的 ascent+descent。
           let normalLineHeight = null;
-          if (cs.lineHeight === "normal") {
+          // 字体自然行高：**按这段真实文本量**。拿固定的 "Hg" 量会漏掉 CJK 回退字体
+          // （10px Cascadia 里 "Hg" 是 11，含汉字是 14），半行距就整条算错。
+          let naturalLineHeight = null;
+          {
             let probe = document.getElementById("typora-line-probe");
             if (!probe) {
               probe = document.createElement("span");
               probe.id = "typora-line-probe";
               probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;display:inline-block";
-              probe.textContent = "Hg";
               document.body.appendChild(probe);
             }
             probe.style.font = font;
             probe.style.lineHeight = "normal";
-            normalLineHeight = Math.round(probe.getBoundingClientRect().height * 100) / 100;
+            probe.textContent = value;
+            naturalLineHeight = Math.round(probe.getBoundingClientRect().height * 100) / 100;
+            if (cs.lineHeight === "normal") normalLineHeight = naturalLineHeight;
           }
           // flex 的匿名 item 会裁掉首尾空白（含 letter-spacing 的一档），
           // 行内流则保留——两种容器要的宽度不一样，都量出来。
@@ -482,6 +486,7 @@ function collect() {
             descent: Math.round(descent * 100) / 100,
             strutAscent: segStrutAscent,
             ...(normalLineHeight == null ? {} : { normalLineHeight }),
+            naturalLineHeight,
             text: value,
             textOffset: ownOffset,
             advances: advancesOf(value)

@@ -739,16 +739,18 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances } => {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height } => {
                         let offset = text_offset.unwrap_or(0);
                         let units = advances.filter(|list| !list.is_empty());
+                        // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
+                        let natural = natural_line_height.or(normal_line_height);
                         match (text, units) {
                             (Some(value), Some(list)) if !value.is_empty() => {
-                                self.push_text_units(&mut items, run, &value, &list, offset, ascent, descent, normal_line_height, strut, strut_ascent, preserve);
+                                self.push_text_units(&mut items, run, &value, &list, offset, ascent, descent, natural, strut, strut_ascent, preserve);
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
-                                let mut item = self.inline_text_item(width, ascent, descent, strut, normal_line_height, strut_ascent);
+                                let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
                                 item.is_space = trim_width == Some(0.0) && width > 0.0;
                                 item.space = item.is_space;
                                 item.run = Some(run);

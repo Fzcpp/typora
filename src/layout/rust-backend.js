@@ -88,6 +88,8 @@ export function buildRequest(root, viewport, options = {}) {
             descent: metrics.descent,
             strutAscent: metrics.strutAscent || 0,
             ...(metrics.normalLineHeight ? { normalLineHeight: metrics.normalLineHeight } : {}),
+            // 运行时的 measure 本来就是按这段文本量的，所以它就是字体自然行高。
+            ...(metrics.normalLineHeight ? { naturalLineHeight: metrics.normalLineHeight } : {}),
             trimWidth: metrics.trimWidth == null ? metrics.width : metrics.trimWidth,
             text,
             textOffset: ownOffset,

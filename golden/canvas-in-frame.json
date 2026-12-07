@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:38:37.741Z",
+  "capturedAt": "2026-12-07T23:42:26.520Z",
   "nodes": [
     {
       "path": "body",
@@ -137,6 +137,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
@@ -295,6 +298,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
@@ -439,6 +445,9 @@
         "textTransform": "none",
         "letterSpacing": "normal",
         "wordSpacing": "0px",
+        "textIndent": "0px",
+        "wordBreak": "normal",
+        "overflowWrap": "normal",
         "textOverflow": "clip",
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
