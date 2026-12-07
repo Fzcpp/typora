@@ -78,7 +78,7 @@ function collect() {
     "alignItems", "alignSelf", "flexGrow", "flexShrink", "flexBasis",
     "gridTemplateColumns", "gridTemplateRows", "gridAutoFlow", "gap",
     "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear",
-    "objectFit", "objectPosition"
+    "objectFit", "objectPosition", "listStyleType"
   ];
   const snapshot = (cs) => {
     const style = {};
@@ -164,6 +164,9 @@ function collect() {
       origin = originMatch ? [Number(originMatch[1]), Number(originMatch[2])] : [0, 0];
     }
     const tagName = String(el.tagName || "").toLowerCase();
+    if (tagName === "li") {
+      style.markerColor = getComputedStyle(el, "::marker").color;
+    }
     let bitmap = "";
     let natural = null;
     if (tagName === "canvas") {
@@ -272,6 +275,54 @@ for (const id of config.cases) {
   await page.waitForTimeout(config.wait);
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const nodes = await page.evaluate(collect);
+
+  // 列表标记：CDP 能直接给 ::marker 的盒模型，避免按字体公式拟合。
+  try {
+    const client = await page.context().newCDPSession(page);
+    const document = await client.send("DOM.getDocument", { depth: -1 });
+    const { nodeIds } = await client.send("DOM.querySelectorAll", { nodeId: document.root.nodeId, selector: "li" });
+    const items = nodes.filter((node) => node.tag === "li");
+    for (let index = 0; index < nodeIds.length && index < items.length; index += 1) {
+      const { node } = await client.send("DOM.describeNode", { nodeId: nodeIds[index] });
+      const marker = (node.pseudoElements || []).find((entry) => entry.pseudoType === "marker");
+      if (!marker) continue;
+      const { model } = await client.send("DOM.getBoxModel", { nodeId: marker.nodeId });
+      const quad = model.content;
+      const xs = [quad[0], quad[2], quad[4], quad[6]];
+      const ys = [quad[1], quad[3], quad[5], quad[7]];
+      const raw = [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
+      const box = raw.map((value) => Math.round(value * 100) / 100);
+      const item = items[index];
+      const disc = !/decimal|number/i.test(String(item.style.listStyleType || ""));
+      let rect = box;
+      if (disc) {
+        // CDP 给的是 marker 行盒；disc 本身是 0.3533em 的圆，圆心在行盒中心偏下 0.34em。
+        const fontSize = Number.parseFloat(item.style.fontSize) || 16;
+        const diameter = 0.3533 * fontSize;
+        const cx = Math.floor(box[0] + box[2] / 2);
+        const cy = Math.floor(box[1] + 0.34 * fontSize);
+        rect = [cx - diameter / 2, cy - diameter / 2, diameter, diameter];
+      }
+      nodes.push({
+        path: item.path + "::marker", tag: "::marker", id: "", classes: [],
+        rect, content: rect, text: "", textRects: disc ? [] : [rect],
+        painted: disc, pseudo: true,
+        style: {
+          ...item.style,
+          backgroundColor: item.style.markerColor || item.style.color,
+          backgroundImage: "none",
+          borderTopLeftRadius: "50%",
+          borderTopRightRadius: "50%",
+          borderBottomRightRadius: "50%",
+          borderBottomLeftRadius: "50%"
+        }
+      });
+    }
+    client.detach().catch(() => {});
+  } catch {
+    // 取不到 marker 盒就跳过；diff 会暴露。
+  }
+
   const payload = {
     version: 0,
     case: id,

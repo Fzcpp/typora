@@ -1,6 +1,6 @@
 # 渲染缺口（2026-12-08）
 
-全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**57 PASS / 3 FAIL**。
+全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**58 PASS / 2 FAIL**。
 判定不看总像素比，而是「paint ≤ 0.5% 且最大连通块 ≤ 16px」；文本区域两边都遮掉。
 
 ## 已通过
