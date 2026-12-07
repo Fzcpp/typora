@@ -1,5 +1,7 @@
 import { parseColor, parseColorAlpha } from "../background.js";
 
+const ZERO_RADII = [[0, 0], [0, 0], [0, 0], [0, 0]];
+
 /**
  * gl2 渲染器 v1。
  *
@@ -25,47 +27,40 @@ const FRAGMENT = [
   "precision highp float;",
   "uniform vec4 u_color;",
   "uniform vec2 u_size;",
-  "uniform vec2 u_radius;",
+  "uniform vec2 u_r0;",
+  "uniform vec2 u_r1;",
+  "uniform vec2 u_r2;",
+  "uniform vec2 u_r3;",
+  "uniform float u_hasRadius;",
   "in vec2 v_pos;",
   "out vec4 outColor;",
-  "float coverage() {",
+  "vec2 cornerRadius(vec2 p) {",
+  "  if (p.x >= 0.0) return p.y >= 0.0 ? u_r2 : u_r1;",
+  "  return p.y >= 0.0 ? u_r3 : u_r0;",
+  "}",
+  "float insideRounded(vec2 p) {",
   "  vec2 b = u_size * 0.5;",
-  "  vec2 r = min(u_radius, b);",
-  "  if (r.x <= 0.001 && r.y <= 0.001) return 1.0;",
-  "  vec2 e = abs(v_pos) - b;",
-  "  float d;",
-  "  if (e.x <= -r.x || e.y <= -r.y) {",
-  "    d = max(e.x, e.y);",
-  "  } else {",
-  "    vec2 q = e + r;",
-  "    if (abs(r.x - r.y) < 0.001) {",
-  "      d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
-  "    } else {",
-  "      vec2 t = q / max(r, vec2(0.0001));",
-  "      d = (length(t) - 1.0) * min(r.x, r.y);",
-  "    }",
+  "  vec2 r = min(cornerRadius(p), b);",
+  "  vec2 e = abs(p) - b;",
+  "  if (e.x <= -r.x || e.y <= -r.y) return step(max(e.x, e.y), 0.0);",
+  "  vec2 q = e + r;",
+  "  if (abs(r.x - r.y) < 0.001) {",
+  "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
+  "    return clamp(0.5 - d, 0.0, 1.0);",
   "  }",
+  "  vec2 t = q / max(r, vec2(0.0001));",
+  "  float d = (length(t) - 1.0) * min(r.x, r.y);",
   "  return clamp(0.5 - d, 0.0, 1.0);",
   "}",
-  "float insideEllipse(vec2 p) {",
-  "  vec2 b = u_size * 0.5;",
-  "  vec2 r = min(u_radius, b);",
-  "  vec2 q = abs(p) - (b - r);",
-  "  if (q.x <= 0.0 || q.y <= 0.0) return 1.0;",
-  "  vec2 t = q / max(r, vec2(0.0001));",
-  "  return dot(t, t) <= 1.0 ? 1.0 : 0.0;",
-  "}",
   "void main() {",
-  "  float a;",
-  "  if (u_radius.x <= 0.001 && u_radius.y <= 0.001) {",
-  "    a = 1.0;",
-  "  } else {",
+  "  float a = 1.0;",
+  "  if (u_hasRadius > 0.5) {",
   "    const int N = 8;",
   "    a = 0.0;",
   "    for (int i = 0; i < N; i++) {",
   "      for (int j = 0; j < N; j++) {",
   "        vec2 off = (vec2(float(i), float(j)) + 0.5) / float(N) - 0.5;",
-  "        a += insideEllipse(v_pos + off);",
+  "        a += insideRounded(v_pos + off);",
   "      }",
   "    }",
   "    a /= float(N * N);",
@@ -80,34 +75,39 @@ const INSET_FRAGMENT = [
   "precision highp float;",
   "uniform vec4 u_color;",
   "uniform vec2 u_size;",
-  "uniform vec2 u_radius;",
+  "uniform vec2 u_ro0;",
+  "uniform vec2 u_ro1;",
+  "uniform vec2 u_ro2;",
+  "uniform vec2 u_ro3;",
   "uniform vec2 u_holeOffset;",
   "uniform vec2 u_holeSize;",
-  "uniform vec2 u_holeRadius;",
+  "uniform vec2 u_rh0;",
+  "uniform vec2 u_rh1;",
+  "uniform vec2 u_rh2;",
+  "uniform vec2 u_rh3;",
   "in vec2 v_pos;",
   "out vec4 outColor;",
-  "float rounded(vec2 p, vec2 size, vec2 radius) {",
+  "vec2 cornerRadius(vec2 p, vec2 r0, vec2 r1, vec2 r2, vec2 r3) {",
+  "  if (p.x >= 0.0) return p.y >= 0.0 ? r2 : r1;",
+  "  return p.y >= 0.0 ? r3 : r0;",
+  "}",
+  "float rounded(vec2 p, vec2 size, vec2 r0, vec2 r1, vec2 r2, vec2 r3) {",
   "  vec2 b = size * 0.5;",
-  "  vec2 r = min(radius, b);",
+  "  vec2 r = min(cornerRadius(p, r0, r1, r2, r3), b);",
   "  vec2 e = abs(p) - b;",
-  "  if (r.x <= 0.001 && r.y <= 0.001) return step(max(e.x, e.y), 0.0);",
-  "  float d;",
-  "  if (e.x <= -r.x || e.y <= -r.y) {",
-  "    d = max(e.x, e.y);",
-  "  } else {",
-  "    vec2 q = e + r;",
-  "    if (abs(r.x - r.y) < 0.001) {",
-  "      d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
-  "    } else {",
-  "      vec2 t = q / max(r, vec2(0.0001));",
-  "      d = (length(t) - 1.0) * min(r.x, r.y);",
-  "    }",
+  "  if (e.x <= -r.x || e.y <= -r.y) return step(max(e.x, e.y), 0.0);",
+  "  vec2 q = e + r;",
+  "  if (abs(r.x - r.y) < 0.001) {",
+  "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
+  "    return clamp(0.5 - d, 0.0, 1.0);",
   "  }",
+  "  vec2 t = q / max(r, vec2(0.0001));",
+  "  float d = (length(t) - 1.0) * min(r.x, r.y);",
   "  return clamp(0.5 - d, 0.0, 1.0);",
   "}",
   "void main() {",
-  "  float outer = rounded(v_pos, u_size, u_radius);",
-  "  float hole = rounded(v_pos - u_holeOffset, u_holeSize, u_holeRadius);",
+  "  float outer = rounded(v_pos, u_size, u_ro0, u_ro1, u_ro2, u_ro3);",
+  "  float hole = rounded(v_pos - u_holeOffset, u_holeSize, u_rh0, u_rh1, u_rh2, u_rh3);",
   "  float a = outer * (1.0 - hole);",
   "  if (a <= 0.0) discard;",
   "  outColor = vec4(u_color.rgb, u_color.a * a);",
@@ -261,7 +261,8 @@ export function createRectRenderer(gl, width, height) {
   const rectLoc = gl.getUniformLocation(shader, "u_rect");
   const colorLoc = gl.getUniformLocation(shader, "u_color");
   const sizeLoc = gl.getUniformLocation(shader, "u_size");
-  const radiusLoc = gl.getUniformLocation(shader, "u_radius");
+  const radiusLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(shader, "u_r" + index));
+  const hasRadiusLoc = gl.getUniformLocation(shader, "u_hasRadius");
   gl.useProgram(shader);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -275,10 +276,10 @@ export function createRectRenderer(gl, width, height) {
   const insetRect = gl.getUniformLocation(insetShader, "u_rect");
   const insetColor = gl.getUniformLocation(insetShader, "u_color");
   const insetSize = gl.getUniformLocation(insetShader, "u_size");
-  const insetRadius = gl.getUniformLocation(insetShader, "u_radius");
+  const insetOuterLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(insetShader, "u_ro" + index));
   const insetHoleOffset = gl.getUniformLocation(insetShader, "u_holeOffset");
   const insetHoleSize = gl.getUniformLocation(insetShader, "u_holeSize");
-  const insetHoleRadius = gl.getUniformLocation(insetShader, "u_holeRadius");
+  const insetHoleLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(insetShader, "u_rh" + index));
   const insetPos = gl.getAttribLocation(insetShader, "a_pos");
 
   const fullscreen = gl.createBuffer();
@@ -324,7 +325,7 @@ export function createRectRenderer(gl, width, height) {
     ];
   };
 
-  const fill = (rect, color, radius = [0, 0], alpha = 1) => {
+  const fill = (rect, color, radii = ZERO_RADII, alpha = 1) => {
     if (!rect || rect[2] <= 0 || rect[3] <= 0) return;
     gl.useProgram(shader);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -333,7 +334,10 @@ export function createRectRenderer(gl, width, height) {
     const [r, g, b] = color;
     gl.uniform4f(rectLoc, ...clip(rect));
     gl.uniform2f(sizeLoc, rect[2], rect[3]);
-    gl.uniform2f(radiusLoc, radius[0], radius[1]);
+    for (let index = 0; index < 4; index += 1) {
+      gl.uniform2f(radiusLocs[index], radii[index][0], radii[index][1]);
+    }
+    gl.uniform1f(hasRadiusLoc, radii.some((radius) => radius[0] > 0 || radius[1] > 0) ? 1 : 0);
     gl.uniform4f(colorLoc, r, g, b, alpha);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
@@ -344,7 +348,7 @@ export function createRectRenderer(gl, width, height) {
     const bottom = Number.parseFloat(style.borderBottomWidth) || 0;
     const left = Number.parseFloat(style.borderLeftWidth) || 0;
     const right = Number.parseFloat(style.borderRightWidth) || 0;
-    const radius = radiusOf(style, rect);
+    const radii = radiusOf(style, rect);
     const styles = [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle];
     const colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
     const widths = [top, right, bottom, left];
@@ -354,14 +358,14 @@ export function createRectRenderer(gl, width, height) {
     const allSolid = styles.every((value) => value === "solid");
 
     // 四边等宽等色的圆角边框 = 外层圆角环，内孔半径减掉线宽。
-    if (radius[0] > 0 && uniformWidth && uniformColor && allSolid && solid(0)) {
+    if (radii.some((value) => value[0] > 0 || value[1] > 0) && uniformWidth && uniformColor && allSolid && solid(0)) {
       const tint = parseColorAlpha(colors[0]);
-      insetFill(rect, tint, radius, { spread: top, ox: 0, oy: 0 });
+      insetFill(rect, tint, radii, { spread: top, ox: 0, oy: 0 });
       return;
     }
 
     // 圆角 + 非等宽：暂时退回矩形四边（角上会差一点）。
-    if (radius[0] > 0 || radius[1] > 0) {
+    if (radii.some((value) => value[0] > 0 || value[1] > 0)) {
       if (solid(0)) fill([x, y, w, top], parseColor(colors[0]));
       if (solid(1)) fill([x + w - right, y, right, h], parseColor(colors[1]));
       if (solid(2)) fill([x, y + h - bottom, w, bottom], parseColor(colors[2]));
@@ -442,26 +446,28 @@ export function createRectRenderer(gl, width, height) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
-  const insetFill = (rect, color, radius, shadow) => {
+  const insetFill = (rect, color, radii, shadow) => {
     const spread = shadow.spread;
     const holeW = Math.max(0, rect[2] - spread * 2);
     const holeH = Math.max(0, rect[3] - spread * 2);
-    const holeRadius = [Math.max(0, radius[0] - spread), Math.max(0, radius[1] - spread)];
+    const holeRadii = radii.map((radius) => [Math.max(0, radius[0] - spread), Math.max(0, radius[1] - spread)]);
     gl.useProgram(insetShader);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(insetPos);
     gl.vertexAttribPointer(insetPos, 2, gl.FLOAT, false, 0, 0);
     gl.uniform4f(insetRect, ...clip(rect));
     gl.uniform2f(insetSize, rect[2], rect[3]);
-    gl.uniform2f(insetRadius, radius[0], radius[1]);
+    for (let index = 0; index < 4; index += 1) {
+      gl.uniform2f(insetOuterLocs[index], radii[index][0], radii[index][1]);
+      gl.uniform2f(insetHoleLocs[index], holeRadii[index][0], holeRadii[index][1]);
+    }
     gl.uniform2f(insetHoleOffset, shadow.ox, shadow.oy);
     gl.uniform2f(insetHoleSize, holeW, holeH);
-    gl.uniform2f(insetHoleRadius, holeRadius[0], holeRadius[1]);
     gl.uniform4f(insetColor, color[0], color[1], color[2], color[3]);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
-  const drawShadow = (rect, radius, shadow) => {
+  const drawShadow = (rect, radii, shadow) => {
     if (shadow.inset) return;
     const tint = parseColorAlpha(shadow.color);
     if (tint[3] <= 0) return;
@@ -472,13 +478,13 @@ export function createRectRenderer(gl, width, height) {
       Math.max(0, rect[2] + spread * 2),
       Math.max(0, rect[3] + spread * 2)
     ];
-    const sradius = [Math.max(0, radius[0] + spread), Math.max(0, radius[1] + spread)];
+    const sradii = radii.map((radius) => [Math.max(0, radius[0] + spread), Math.max(0, radius[1] + spread)]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.disable(gl.BLEND);
     gl.clearColor(tint[0], tint[1], tint[2], 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    fill(srect, [tint[0], tint[1], tint[2]], sradius, tint[3]);
+    fill(srect, [tint[0], tint[1], tint[2]], sradii, tint[3]);
     if (shadow.blur > 0) {
       // Chrome 的 blur 是 sigma = blur/2 的高斯；9 tap 的间距取 sigma/2。
       const spacing = shadow.blur / 4;
@@ -501,15 +507,15 @@ export function createRectRenderer(gl, width, height) {
     border,
     draw(rect, style) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
-      const radius = radiusOf(style, rect);
+      const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
-        if (!shadows[index].inset) drawShadow(rect, radius, shadows[index]);
+        if (!shadows[index].inset) drawShadow(rect, radii, shadows[index]);
       }
       let painted = false;
       if (!isTransparent(style.backgroundColor)) {
-        fill(rect, parseColor(style.backgroundColor), radius);
+        fill(rect, parseColor(style.backgroundColor), radii);
         painted = true;
       }
       // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
@@ -518,7 +524,7 @@ export function createRectRenderer(gl, width, height) {
         if (!shadow.inset || shadow.spread <= 0) continue;
         const tint = parseColorAlpha(shadow.color);
         if (tint[3] <= 0) continue;
-        insetFill(rect, tint, radius, shadow);
+        insetFill(rect, tint, radii, shadow);
       }
       border(rect, style);
       return painted;
@@ -526,16 +532,18 @@ export function createRectRenderer(gl, width, height) {
   };
 }
 
-// 只取左上角：判定集里的圆角都是四角相等；四角不同时后续再扩成 vec8。
+// CSS 顺序：左上、右上、右下、左下；百分比按 border box 的宽/高解析。
 function radiusOf(style, rect) {
-  const raw = String(style.borderTopLeftRadius || "0px").trim();
-  // rect 是 [x, y, w, h]：别解构前两个，那是坐标不是宽高。
   const w = rect[2];
   const h = rect[3];
-  if (raw.endsWith("%")) {
-    const pct = (Number.parseFloat(raw) || 0) / 100;
-    return [pct * w, pct * h];
-  }
-  const value = Number.parseFloat(raw) || 0;
-  return [value, value];
+  const names = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
+  return names.map((name) => {
+    const raw = String(style[name] || "0px").trim().split(/\s+/)[0];
+    if (raw.endsWith("%")) {
+      const pct = (Number.parseFloat(raw) || 0) / 100;
+      return [pct * w, pct * h];
+    }
+    const value = Number.parseFloat(raw) || 0;
+    return [value, value];
+  });
 }
