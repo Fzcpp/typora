@@ -244,3 +244,24 @@
 
 效果：`background-sizing` 转绿，`flex-wrap-rows` Δ2 → Δ1，全量 **58 → 59/61**。
 剩余 2：`flex-wrap-rows` 1（按钮 y 差 1）、`ui-controls` 2（label 里的 checkbox）。
+
+## 里程碑：盒判定 61/61（连续 3 次一致）
+
+`node tools/layout-rust.mjs --all` 连续三次 **61/61**；`TYPORA_TEXT=1` 与默认口径的渲染判定也各 61/61。
+也就是说：**布局内核在 61 个黄金用例上逐节点复现了 Chrome 的盒子（容差 0.5px）**。
+
+最后两条是同一个错：`cross_offset`（中心/末对齐的偏移）还在用内容盒算，
+补回 `chrome_cross` 后 `flex-wrap-rows` 与 `ui-controls` 一起归零。
+
+### 这 61 例覆盖的机制
+
+块流与外边距穿透/折叠、绝对定位、flex（row/column、wrap、justify/align、gap、order、grow/shrink）、
+grid（轨道解析、显式放置、自动填充）、table（匿名行/格、列宽分配、格内 vertical-align）、
+float 与 clear、行内格式化（行盒高度、基线、vertical-align、inline-flex 基线、度量分两套）、
+文字度量（平台给：宽度、上下沿、normal 行高、x-height、折叠空格宽）。
+
+### 还没做（T4 起）
+
+- 内核还没进浏览器：需要 WASM 打包 + `boot.js` 接上（现在 boot 只铺背景）。
+- 真实页面（水果忍者 / 打砖块 / 实验室）的盒与字还没接。
+- 断行（line breaking）仍由黄金给行；内核对文本只做「一项一段」的排布。

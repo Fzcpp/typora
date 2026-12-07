@@ -1543,9 +1543,11 @@ impl Engine {
                 } else {
                     (natural[*slot] - item.cross_lead - item.cross_trail - item.chrome_cross).max(0.0)
                 };
+                // 偏移也按边框盒算：cross_used 是内容尺寸，要补回 leads/trails 与 chrome。
+                let outer = cross_used + item.cross_lead + item.cross_trail + item.chrome_cross;
                 let cross_offset = match item.align.as_str() {
-                    "center" => (line_cross - (cross_used + item.cross_lead + item.cross_trail)) / 2.0,
-                    "flex-end" | "end" => line_cross - (cross_used + item.cross_lead + item.cross_trail),
+                    "center" => (line_cross - outer) / 2.0,
+                    "flex-end" | "end" => line_cross - outer,
                     _ => 0.0,
                 };
                 let main_pos = main_cursor + item.main_lead;
