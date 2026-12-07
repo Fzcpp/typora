@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T19:15:07.534Z",
+  "capturedAt": "2026-12-07T19:27:52.372Z",
   "nodes": [
     {
       "path": "body",
@@ -32,6 +32,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -119,6 +120,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "rgb(45, 108, 223) 0px 0px 0px 40px inset, rgba(45, 108, 223, 0.55) 0px 8px 14px 0px",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -206,6 +208,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "rgba(255, 159, 67, 0.65) 0px 0px 0px 8px, rgb(11, 15, 20) 0px 0px 0px 6px inset",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",

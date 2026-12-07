@@ -1,10 +1,10 @@
-import { parseColor } from "../background.js";
+import { parseColor, parseColorAlpha } from "../background.js";
 
 /**
- * gl2 矩形渲染器 v0。
+ * gl2 渲染器 v1。
  *
- * 填充矩形（支持圆形/椭圆圆角）与四边实线/虚线边框；阴影、变换、裁剪后续加。
- * 坐标是 CSS px（视口左上原点），这里转换成 clip space。
+ * 矩形 / 圆角（圆形 SDF，椭圆 8x8 采样）/ 四边实线虚线边框 / 外阴影（FBO 两趟高斯）。
+ * 坐标是 CSS px（视口左上原点），转换成 clip space。
  */
 
 const VERTEX = [
@@ -75,6 +75,51 @@ const FRAGMENT = [
   "}"
 ].join("\n");
 
+const FULLSCREEN_VERTEX = [
+  "#version 300 es",
+  "in vec2 a_pos;",
+  "out vec2 v_uv;",
+  "void main() {",
+  "  v_uv = a_pos;",
+  "  gl_Position = vec4(a_pos * 2.0 - 1.0, 0.0, 1.0);",
+  "}"
+].join("\n");
+
+const BLUR_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform vec2 u_step;",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  float w0 = 0.227027;",
+  "  float w1 = 0.1945946;",
+  "  float w2 = 0.1216216;",
+  "  float w3 = 0.054054;",
+  "  float w4 = 0.016216;",
+  "  vec4 sum = texture(u_tex, v_uv) * w0;",
+  "  sum += texture(u_tex, v_uv + u_step) * w1;",
+  "  sum += texture(u_tex, v_uv - u_step) * w1;",
+  "  sum += texture(u_tex, v_uv + u_step * 2.0) * w2;",
+  "  sum += texture(u_tex, v_uv - u_step * 2.0) * w2;",
+  "  sum += texture(u_tex, v_uv + u_step * 3.0) * w3;",
+  "  sum += texture(u_tex, v_uv - u_step * 3.0) * w3;",
+  "  sum += texture(u_tex, v_uv + u_step * 4.0) * w4;",
+  "  sum += texture(u_tex, v_uv - u_step * 4.0) * w4;",
+  "  outColor = sum;",
+  "}"
+].join("\n");
+
+const COMPOSITE_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "void main() { outColor = texture(u_tex, v_uv); }"
+].join("\n");
+
 function compile(gl, type, source) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
@@ -107,6 +152,42 @@ export function isTransparent(color) {
   return false;
 }
 
+/** 顶层逗号切分，括号内的逗号不切。 */
+function splitTopLevel(value) {
+  const parts = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of String(value)) {
+    if (ch === "(") depth += 1;
+    if (ch === ")") depth -= 1;
+    if (ch === "," && depth === 0) {
+      if (current.trim()) parts.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+function parseShadow(text) {
+  const source = String(text || "");
+  const colorMatch = /(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(source);
+  const color = colorMatch ? colorMatch[1] : "rgb(0, 0, 0)";
+  const inset = /\binset\b/.test(source);
+  const rest = source.replace(color, "").replace(/\binset\b/g, "").trim();
+  const lengths = rest.split(/\s+/).map((value) => Number.parseFloat(value)).filter(Number.isFinite);
+  const [ox = 0, oy = 0, blur = 0, spread = 0] = lengths;
+  return { color, ox, oy, blur, spread, inset };
+}
+
+function parseShadows(value) {
+  const text = String(value || "").trim();
+  if (!text || text === "none") return [];
+  return splitTopLevel(text).map(parseShadow);
+}
+
 export function createRectRenderer(gl, width, height) {
   const shader = program(gl, VERTEX, FRAGMENT);
   const buffer = gl.createBuffer();
@@ -123,6 +204,39 @@ export function createRectRenderer(gl, width, height) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
+  const fullscreen = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+
+  const blurProgram = program(gl, FULLSCREEN_VERTEX, BLUR_FRAGMENT);
+  const blurTex = gl.getUniformLocation(blurProgram, "u_tex");
+  const blurStep = gl.getUniformLocation(blurProgram, "u_step");
+  const blurPos = gl.getAttribLocation(blurProgram, "a_pos");
+
+  const compositeProgram = program(gl, FULLSCREEN_VERTEX, COMPOSITE_FRAGMENT);
+  const compositeTex = gl.getUniformLocation(compositeProgram, "u_tex");
+  const compositePos = gl.getAttribLocation(compositeProgram, "a_pos");
+
+  const makeTarget = () => {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const framebuffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error("[typora] 阴影 FBO 不完整");
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { texture, framebuffer };
+  };
+  const targetA = makeTarget();
+  const targetB = makeTarget();
+
   const clip = (rect) => {
     const [x, y, w, h] = rect;
     return [
@@ -133,36 +247,32 @@ export function createRectRenderer(gl, width, height) {
     ];
   };
 
-  const fill = (rect, color, radius = [0, 0]) => {
+  const fill = (rect, color, radius = [0, 0], alpha = 1) => {
     if (!rect || rect[2] <= 0 || rect[3] <= 0) return;
+    gl.useProgram(shader);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
     const [r, g, b] = color;
     gl.uniform4f(rectLoc, ...clip(rect));
     gl.uniform2f(sizeLoc, rect[2], rect[3]);
     gl.uniform2f(radiusLoc, radius[0], radius[1]);
-    gl.uniform4f(colorLoc, r, g, b, 1);
+    gl.uniform4f(colorLoc, r, g, b, alpha);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   const border = (rect, style) => {
     const [x, y, w, h] = rect;
-    const sides = [
-      { width: style.borderTopWidth, color: style.borderTopColor, type: style.borderTopStyle, at: [x, y, w] },
-      { width: style.borderBottomWidth, color: style.borderBottomColor, type: style.borderBottomStyle, at: [x, y + h, w] },
-      { width: style.borderLeftWidth, color: style.borderLeftColor, type: style.borderLeftStyle, at: [x, y, 0] },
-      { width: style.borderRightWidth, color: style.borderRightColor, type: style.borderRightStyle, at: [x + w, y, 0] }
-    ];
     const top = Number.parseFloat(style.borderTopWidth) || 0;
     const bottom = Number.parseFloat(style.borderBottomWidth) || 0;
     const left = Number.parseFloat(style.borderLeftWidth) || 0;
     const right = Number.parseFloat(style.borderRightWidth) || 0;
-    const solid = (side) => (Number.parseFloat(side.width) || 0) > 0 && side.type !== "none" && side.type !== "hidden";
-    const paint = (side, rect, axis) => {
-      if (!solid(side) || isTransparent(side.color)) return;
-      const color = parse(side.color);
-      const width = Number.parseFloat(side.width) || 0;
-      if (side.type !== "dashed") { fill(rect, color); return; }
+    const paint = (width, colorText, type, sideRect, axis) => {
+      if (width <= 0 || type === "none" || type === "hidden" || isTransparent(colorText)) return;
+      const color = parseColor(colorText);
+      if (type !== "dashed") { fill(sideRect, color); return; }
       // Chrome 的虚线节奏：2×线宽实、1×线宽空（3px 边框实测 6/3）。
-      const [rx, ry, rw, rh] = rect;
+      const [rx, ry, rw, rh] = sideRect;
       const length = axis === "x" ? rw : rh;
       const thickness = axis === "x" ? rh : rw;
       const period = width * 3;
@@ -172,26 +282,91 @@ export function createRectRenderer(gl, width, height) {
         fill(axis === "x" ? [rx + offset, ry, dash, thickness] : [rx, ry + offset, thickness, dash], color);
       }
     };
-    paint(sides[0], [x, y, w, top], "x");
-    paint(sides[1], [x, y + h - bottom, w, bottom], "x");
-    paint(sides[2], [x, y + top, left, h - top - bottom], "y");
-    paint(sides[3], [x + w - right, y + top, right, h - top - bottom], "y");
+    paint(top, style.borderTopColor, style.borderTopStyle, [x, y, w, top], "x");
+    paint(bottom, style.borderBottomColor, style.borderBottomStyle, [x, y + h - bottom, w, bottom], "x");
+    paint(left, style.borderLeftColor, style.borderLeftStyle, [x, y + top, left, h - top - bottom], "y");
+    paint(right, style.borderRightColor, style.borderRightStyle, [x + w - right, y + top, right, h - top - bottom], "y");
+  };
+
+  const blurPass = (source, destination, step) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, destination);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.BLEND);
+    gl.useProgram(blurProgram);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+    gl.enableVertexAttribArray(blurPos);
+    gl.vertexAttribPointer(blurPos, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, source);
+    gl.uniform1i(blurTex, 0);
+    gl.uniform2f(blurStep, step[0], step[1]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
+  const composite = (texture) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(compositeProgram);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+    gl.enableVertexAttribArray(compositePos);
+    gl.vertexAttribPointer(compositePos, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(compositeTex, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
+  const drawShadow = (rect, radius, shadow) => {
+    if (shadow.inset) return;
+    const tint = parseColorAlpha(shadow.color);
+    if (tint[3] <= 0) return;
+    const spread = shadow.spread;
+    const srect = [
+      rect[0] + shadow.ox - spread,
+      rect[1] + shadow.oy - spread,
+      Math.max(0, rect[2] + spread * 2),
+      Math.max(0, rect[3] + spread * 2)
+    ];
+    const sradius = [Math.max(0, radius[0] + spread), Math.max(0, radius[1] + spread)];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.BLEND);
+    gl.clearColor(tint[0], tint[1], tint[2], 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    fill(srect, [tint[0], tint[1], tint[2]], sradius, tint[3]);
+    if (shadow.blur > 0) {
+      // Chrome 的 blur 是 sigma = blur/2 的高斯；9 tap 的间距取 sigma/2。
+      const spacing = shadow.blur / 4;
+      blurPass(targetA.texture, targetB.framebuffer, [spacing / width, 0]);
+      blurPass(targetB.texture, targetA.framebuffer, [0, spacing / height]);
+    }
+    composite(targetA.texture);
   };
 
   return {
     clear(color) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, width, height);
       gl.clearColor(color[0], color[1], color[2], 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     },
     fill,
     border,
     draw(rect, style) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const radius = radiusOf(style, rect);
+      const shadows = parseShadows(style.boxShadow);
+      // CSS 的阴影列表：先写的画在上面，所以倒序画。
+      for (let index = shadows.length - 1; index >= 0; index -= 1) {
+        drawShadow(rect, radius, shadows[index]);
+      }
       let painted = false;
       if (!isTransparent(style.backgroundColor)) {
-        fill(rect, parse(style.backgroundColor), radius);
+        fill(rect, parseColor(style.backgroundColor), radius);
         painted = true;
       }
       border(rect, style);
@@ -210,8 +385,4 @@ function radiusOf(style, rect) {
   }
   const value = Number.parseFloat(raw) || 0;
   return [value, value];
-}
-
-function parse(color) {
-  return parseColor(color);
 }

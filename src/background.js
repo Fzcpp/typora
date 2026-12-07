@@ -3,6 +3,19 @@
  * T0 空壳只需要这一条；T1 起由级联与绘制接管，这里保留为兜底。
  */
 
+export function parseColorAlpha(input) {
+  const text = String(input || "").trim().toLowerCase();
+  if (!text) return [0, 0, 0, 0];
+  const rgb = parseColor(text);
+  const match = /^rgba\(([^)]+)\)$/.exec(text);
+  if (match) {
+    const parts = match[1].split(/[ ,/]+/).filter(Boolean).map(Number);
+    const alpha = Number.isFinite(parts[3]) ? Math.max(0, Math.min(1, parts[3])) : 1;
+    return [rgb[0], rgb[1], rgb[2], alpha];
+  }
+  return [rgb[0], rgb[1], rgb[2], 1];
+}
+
 export function parseColor(input) {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0];

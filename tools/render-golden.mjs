@@ -23,7 +23,7 @@ const pixelmatch = requireFromSwitch("pixelmatch");
 function parseArgs(argv) {
   // 总像素比之外再看最大连通块：虚线端点的抗锯齿是零散 1–3px，
   // 圆角/阴影/渐变缺口是成片的；只放宽总量会把后者一起放过去。
-  const out = { case: "box-sizing", threshold: 0.005, blob: 16, outDir: path.join(root, "out", "render") };
+  const out = { case: "box-sizing", threshold: 0.005, blob: 16, masks: [], outDir: path.join(root, "out", "render") };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.case = argv[++i];
@@ -32,6 +32,7 @@ function parseArgs(argv) {
     else if (key === "--out") out.outDir = path.resolve(argv[++i]);
     else if (key === "--threshold") out.threshold = Number(argv[++i]);
     else if (key === "--blob") out.blob = Number(argv[++i]);
+    else if (key === "--mask") out.masks.push(argv[++i]);
   }
   return out;
 }
@@ -112,6 +113,26 @@ const mask = (png) => {
 };
 mask(actual);
 mask(expected);
+
+// --mask <path>：把指定节点整个盒子遮掉，用来隔离别的已知残差。
+const fillWhite = (png, rect) => {
+  const [x, y, w, h] = rect.map((value) => Math.round(value));
+  for (let py = Math.max(0, y); py < Math.min(png.height, y + h); py += 1) {
+    for (let px = Math.max(0, x); px < Math.min(png.width, x + w); px += 1) {
+      const at = (py * png.width + px) * 4;
+      png.data[at] = 255;
+      png.data[at + 1] = 255;
+      png.data[at + 2] = 255;
+      png.data[at + 3] = 255;
+    }
+  }
+};
+for (const nodePath of config.masks) {
+  const node = golden.nodes.find((entry) => entry.path === nodePath);
+  if (!node) continue;
+  fillWhite(actual, node.rect);
+  fillWhite(expected, node.rect);
+}
 
 const diff = new PNG({ width: actual.width, height: actual.height });
 const changed = pixelmatch(actual.data, expected.data, diff.data, actual.width, actual.height, { threshold: 0.12 });

@@ -56,7 +56,7 @@ const version = browser.version();
 function collect() {
   const SKIP = new Set(["SCRIPT", "LINK", "STYLE", "META", "NOSCRIPT", "TEMPLATE"]);
   const STYLE_KEYS = [
-    "display", "position", "boxSizing", "overflow", "visibility", "opacity", "zIndex",
+    "display", "position", "boxSizing", "boxShadow", "overflow", "visibility", "opacity", "zIndex",
     "marginTop", "marginRight", "marginBottom", "marginLeft",
     "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
     "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
