@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:41:17.614Z",
+  "capturedAt": "2026-12-07T22:03:58.430Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,24 @@
       "text": "\n\n\n\n\n\n\n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[3]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[4]"
+        }
+      ],
       "painted": true,
       "layout": [
         0,
@@ -183,6 +201,23 @@
             70,
             84
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 102.14,
+        "ascent": 15,
+        "descent": 4
+      },
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]/span[1]"
+        },
+        {
+          "type": "text",
+          "width": 102.14,
+          "ascent": 15,
+          "descent": 4
         }
       ],
       "painted": true,
@@ -341,6 +376,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 39.79,
+        "ascent": 13,
+        "descent": 3
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 39.79,
+          "ascent": 13,
+          "descent": 3
+        }
+      ],
       "painted": true,
       "layout": [
         20,
@@ -492,6 +540,23 @@
             14,
             28
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 46.14,
+        "ascent": 15,
+        "descent": 4
+      },
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[2]/span[1]"
+        },
+        {
+          "type": "text",
+          "width": 46.14,
+          "ascent": 15,
+          "descent": 4
         }
       ],
       "painted": true,
@@ -648,6 +713,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 19.66,
+        "ascent": 13,
+        "descent": 3
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 19.66,
+          "ascent": 13,
+          "descent": 3
+        }
+      ],
       "painted": true,
       "layout": [
         20,
@@ -799,6 +877,23 @@
             14,
             28
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 46.14,
+        "ascent": 15,
+        "descent": 4
+      },
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[3]/span[1]"
+        },
+        {
+          "type": "text",
+          "width": 46.14,
+          "ascent": 15,
+          "descent": 4
         }
       ],
       "painted": true,
@@ -956,6 +1051,19 @@
             24.17,
             31.75
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 43.01,
+        "ascent": 13,
+        "descent": 3
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 43.01,
+          "ascent": 13,
+          "descent": 3
         }
       ],
       "painted": true,
@@ -1126,6 +1234,29 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 56,
+        "ascent": 15,
+        "descent": 4
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 28,
+          "ascent": 15,
+          "descent": 4
+        },
+        {
+          "type": "element",
+          "path": "body/div[4]/span[1]"
+        },
+        {
+          "type": "text",
+          "width": 28,
+          "ascent": 15,
+          "descent": 4
+        }
+      ],
       "painted": true,
       "layout": [
         20,
@@ -1276,6 +1407,19 @@
             0,
             30
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 60,
+        "ascent": 32,
+        "descent": 8
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 60,
+          "ascent": 32,
+          "descent": 8
         }
       ],
       "painted": true,

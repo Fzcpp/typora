@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:41:35.610Z",
+  "capturedAt": "2026-12-07T22:04:16.184Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,20 @@
       "text": "\n\n\n\n\n\n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[3]"
+        }
+      ],
       "painted": true,
       "layout": [
         0,
@@ -162,6 +176,20 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]/span[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/span[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/span[3]"
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -312,6 +340,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 192,
+        "ascent": 86,
+        "descent": 21
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 192,
+          "ascent": 86,
+          "descent": 21
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -446,6 +487,7 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [],
       "painted": true,
       "layout": [
         221.75,
@@ -607,6 +649,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 96,
+        "ascent": 86,
+        "descent": 21
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 96,
+          "ascent": 86,
+          "descent": 21
+        }
+      ],
       "painted": true,
       "layout": [
         247.5,
@@ -741,6 +796,12 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[2]/div[1]"
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -875,6 +936,7 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [],
       "painted": true,
       "layout": [
         24,
@@ -1021,6 +1083,12 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[3]/div[1]"
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -1155,6 +1223,7 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [],
       "painted": true,
       "layout": [
         24,

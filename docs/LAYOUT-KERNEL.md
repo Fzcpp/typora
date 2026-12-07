@@ -47,3 +47,20 @@
 
 行内格式化上下文。文字度量必须由平台给（内核不碰字体）：请求里补每个文本节点的
 宽度与行高度量，内核只负责排布与断行；断行边界用 Chrome 的行数据当判据。
+
+## 行内流（T3c，进行中）
+
+已落地：
+
+- 黄金新增 `inline` 序列：容器里「文本段 / 元素」的真实顺序，文本段带平台度量（宽度、上下沿、
+  normal 行高）。内核不碰字体，只按这个序列装行。
+- `line-height: normal` 的真实行高用 **DOM 探针**量（Chrome 会再加 line gap：11px monospace 是 13 vs 14，
+  canvas 的 ascent+descent 给不出来）。
+- 行盒：`ascent = max(各项 ascent, strut*0.8)`、`descent = max(..., strut*0.2)`；行内块基线含半行距；
+  按可用宽度贪心断行（`white-space: nowrap` 不断）。
+
+效果：`inline-boxes` 的最大偏移从 **141px → 6px**，`line-height-normal` 从 36px → 3.6px。
+但判定是全节点 ≤0.5px，所以分数还没动（仍是 40/60）。
+
+未落地（下一步）：`vertical-align` 的 middle/top/bottom（`inline-baseline` 的 Δ5–9px 全在这里）、
+行盒高度在混合对齐下的精确构造、行内块内部的再断行、双向文字。

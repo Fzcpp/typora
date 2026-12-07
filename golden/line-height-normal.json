@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:41:20.644Z",
+  "capturedAt": "2026-12-07T22:04:01.456Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,32 @@
       "text": "\n\n\n\n\n\n\n\n\n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/p[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/p[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/p[3]"
+        },
+        {
+          "type": "element",
+          "path": "body/p[4]"
+        },
+        {
+          "type": "element",
+          "path": "body/p[5]"
+        },
+        {
+          "type": "element",
+          "path": "body/p[6]"
+        }
+      ],
       "painted": true,
       "layout": [
         0,
@@ -188,6 +214,21 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 118.59,
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 118.59,
+          "ascent": 9,
+          "descent": 2,
+          "normalLineHeight": 11
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -343,6 +384,21 @@
             44.36,
             49.64
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 54.91,
+        "ascent": 8,
+        "descent": 2,
+        "normalLineHeight": 10
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 54.91,
+          "ascent": 8,
+          "descent": 2,
+          "normalLineHeight": 10
         }
       ],
       "painted": true,
@@ -506,6 +562,21 @@
             70.31,
             76.17
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 82.03,
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 82.03,
+          "ascent": 9,
+          "descent": 2,
+          "normalLineHeight": 11
         }
       ],
       "painted": true,
@@ -676,6 +747,32 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 72.77,
+        "ascent": 17,
+        "descent": 4,
+        "normalLineHeight": 21
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 36.38,
+          "ascent": 17,
+          "descent": 4,
+          "normalLineHeight": 21
+        },
+        {
+          "type": "element",
+          "path": "body/p[4]/b[1]"
+        },
+        {
+          "type": "text",
+          "width": 36.38,
+          "ascent": 17,
+          "descent": 4,
+          "normalLineHeight": 21
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -826,6 +923,21 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 20.52,
+        "ascent": 17,
+        "descent": 4,
+        "normalLineHeight": 21
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 20.52,
+          "ascent": 17,
+          "descent": 4,
+          "normalLineHeight": 21
+        }
+      ],
       "painted": true,
       "layout": [
         60.390625,
@@ -960,6 +1072,12 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/p[5]/span[1]"
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -1109,6 +1227,21 @@
             40,
             80
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 120,
+        "ascent": 37,
+        "descent": 9,
+        "normalLineHeight": 46
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 120,
+          "ascent": 37,
+          "descent": 9,
+          "normalLineHeight": 46
         }
       ],
       "painted": true,
@@ -1275,6 +1408,19 @@
             159.09,
             172.09
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 177.67,
+        "ascent": 12,
+        "descent": 3
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 177.67,
+          "ascent": 12,
+          "descent": 3
         }
       ],
       "painted": true,

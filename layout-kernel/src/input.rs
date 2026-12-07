@@ -8,6 +8,35 @@ pub struct Viewport {
     pub height: f32,
 }
 
+/// 平台度量：内核不碰字体，文本宽度与 normal 行高只能由外面给。
+#[derive(Debug, Clone, Deserialize)]
+pub struct TextMetrics {
+    pub width: f32,
+    #[serde(default)]
+    pub ascent: f32,
+    #[serde(default)]
+    pub descent: f32,
+    #[serde(default, rename = "normalLineHeight")]
+    pub normal_line_height: Option<f32>,
+}
+
+/// 行内内容序列：文本段带平台度量，元素段用 path 指回节点。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum InlineEntry {
+    Text {
+        width: f32,
+        #[serde(default)]
+        ascent: f32,
+        #[serde(default)]
+        descent: f32,
+        /// 平台量出的 normal 行高（含 line gap）；行盒高度以它为准。
+        #[serde(default, rename = "normalLineHeight")]
+        normal_line_height: Option<f32>,
+    },
+    Element { path: String },
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Node {
     pub path: String,
@@ -20,6 +49,12 @@ pub struct Node {
     /// 计算样式的原始字符串（"12px" / "auto" / "50%"），由内核自己解析。
     #[serde(default)]
     pub style: serde_json::Value,
+    /// 平台量出来的文本宽度/上下沿（只有带文本的节点才有）。
+    #[serde(default, rename = "textMetrics")]
+    pub text_metrics: Option<TextMetrics>,
+    /// 直接子内容的顺序（文本段与元素混排）：行内流按这个顺序排。
+    #[serde(default)]
+    pub inline: Option<Vec<InlineEntry>>,
 }
 
 #[derive(Debug, Deserialize)]

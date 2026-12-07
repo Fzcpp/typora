@@ -9,7 +9,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::input::{Box0, Node, Request, Response};
+use crate::input::{Box0, InlineEntry, Node, Request, Response};
 use crate::style;
 
 #[derive(Clone, Copy, Default)]
@@ -60,6 +60,8 @@ fn clamp_to(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
 struct Engine {
     nodes: Vec<Node>,
     children: HashMap<Option<String>, Vec<usize>>,
+    /// path → 节点下标：inline 序列用 path 指回子盒。
+    path_index: HashMap<String, usize>,
     out: Vec<Option<Box0>>,
 }
 
@@ -72,6 +74,16 @@ struct Laid {
 
 /// flex item 的主轴/交叉轴尺寸覆盖：.0 = 内容宽，.1 = 内容高（None 表示按样式/内容）。
 type Forced = Option<(f32, Option<f32>)>;
+
+/// 行内项：文本段（index 为 None）或 inline 级子盒。
+struct InlineItem {
+    index: Option<usize>,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    margin_left: f32,
+    margin_right: f32,
+}
 impl Engine {
     fn style_of(&self, index: usize) -> Value {
         self.nodes[index].style.clone()
@@ -203,6 +215,8 @@ impl Engine {
 
         let used_h = if self.is_flex_container(index) {
             self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
+        } else if self.has_inline_content(index) {
+            self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         } else {
             self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         };
@@ -240,6 +254,194 @@ impl Engine {
 
         Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin: margin.bottom }
     }
+    /// 首个子盒是 inline 级，或自己带文本 → 走行内格式化。
+    fn has_inline_content(&self, index: usize) -> bool {
+        if !self.nodes[index].text.trim().is_empty() {
+            return true;
+        }
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                continue;
+            }
+            return self.display_of(kid).contains("inline");
+        }
+        false
+    }
+
+    /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。
+    fn intrinsic_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let padding = edges(&style_value, "padding", containing_width, font_size);
+        let border = border_edges(&style_value, containing_width, font_size);
+        let chrome = padding.horizontal() + border.horizontal();
+        let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
+        if let Some(value) = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size) {
+            return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
+        }
+        let mut widest = 0.0f32;
+        if let Some(metrics) = &self.nodes[index].text_metrics {
+            widest = widest.max(metrics.width);
+        }
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                continue;
+            }
+            let kid_style = self.style_of(kid);
+            let kid_font = self.font_size_of(kid, font_size);
+            let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+            widest = widest.max(self.intrinsic_width(kid, containing_width, kid_font) + kid_margin.horizontal());
+        }
+        widest
+    }
+
+    /// 行内项：文本段或 inline 级子盒。
+    fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>) -> InlineItem {
+        let line_box = normal.unwrap_or(ascent + descent).max(strut);
+        InlineItem { index: None, width, ascent, descent: (line_box - ascent).max(0.0), margin_left: 0.0, margin_right: 0.0 }
+    }
+
+    fn inline_element_item(&mut self, kid: usize, cw: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
+        let kid_style = self.style_of(kid);
+        let kid_font = self.font_size_of(kid, font_size);
+        let kid_margin = edges(&kid_style, "margin", cw, kid_font);
+        let kid_padding = edges(&kid_style, "padding", cw, kid_font);
+        let kid_border = border_edges(&kid_style, cw, kid_font);
+        let content_w = self.intrinsic_width(kid, cw, kid_font);
+        let laid = self.layout_box(kid, 0.0, 0.0, cw, kid_font, base, Some((content_w, None)));
+        let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
+        // 有文本的 inline-block：基线取它自己第一行的基线（含半行距），没有文本则取底外边距边。
+        let ascent = match &self.nodes[kid].text_metrics {
+            Some(metrics) => {
+                let line_box = metrics.normal_line_height.unwrap_or(kid_font * 1.2);
+                let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
+                kid_border.top + kid_padding.top + half_leading + metrics.ascent
+            }
+            None => outer_h,
+        };
+        InlineItem {
+            index: Some(kid),
+            width: content_w + kid_padding.horizontal() + kid_border.horizontal(),
+            ascent,
+            descent: (outer_h - ascent).max(0.0),
+            margin_left: kid_margin.left,
+            margin_right: kid_margin.right,
+        }
+    }
+
+    /// 行内格式化上下文（IFC）。
+    ///
+    /// 文字度量由平台给（`textMetrics` / `inline` 段），这里只负责：按真实顺序装行、
+    /// 按可用宽度断行、行高与基线取「行内各项与容器 strut 的最大值」，再逐项落位。
+    /// 未做：`vertical-align` 的 middle/top/bottom、双向文字、行内块内部的再断行。
+    fn inline_fill(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        _ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+    ) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let strut = self.line_height_of(index, font_size);
+        let nowrap = style::keyword(&style_value, "whiteSpace", "normal").contains("nowrap");
+
+        let mut items: Vec<InlineItem> = Vec::new();
+        let entries = self.nodes[index].inline.clone().unwrap_or_default();
+        if !entries.is_empty() {
+            for entry in entries {
+                match entry {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height } => {
+                        items.push(self.inline_text_item(width, ascent, descent, strut, normal_line_height));
+                    }
+                    InlineEntry::Element { path } => {
+                        let kid = match self.path_index.get(&path) {
+                            Some(value) => *value,
+                            None => continue,
+                        };
+                        if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                            continue;
+                        }
+                        if !self.display_of(kid).contains("inline") {
+                            continue;
+                        }
+                        let item = self.inline_element_item(kid, cw, font_size, base);
+                        items.push(item);
+                    }
+                }
+            }
+        } else {
+            // 退路：没有 inline 序列时用「自身文本 + inline 子盒」。
+            if let Some(metrics) = self.nodes[index].text_metrics.clone() {
+                items.push(self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height));
+            }
+            for kid in self.kids_of(index) {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                if !self.display_of(kid).contains("inline") {
+                    continue;
+                }
+                let item = self.inline_element_item(kid, cw, font_size, base);
+                items.push(item);
+            }
+        }
+
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let mut used = 0.0f32;
+        for (slot, item) in items.iter().enumerate() {
+            let extra = item.margin_left + item.width + item.margin_right;
+            if !nowrap && !current.is_empty() && used + extra > cw + 0.01 {
+                lines.push(std::mem::take(&mut current));
+                used = extra;
+            } else {
+                used += extra;
+            }
+            current.push(slot);
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+
+        let mut line_top = cy;
+        for line in &lines {
+            let mut ascent = strut * 0.8;
+            let mut descent = strut * 0.2;
+            for slot in line {
+                ascent = ascent.max(items[*slot].ascent);
+                descent = descent.max(items[*slot].descent);
+            }
+            if std::env::var("TYPORA_DEBUG_INLINE").is_ok() {
+                eprintln!("[inline] {} line={:?} items={:?}", self.nodes[index].path, line, line.iter().map(|slot| (items[*slot].index, items[*slot].width)).collect::<Vec<_>>());
+            }
+            let mut cursor = cx;
+            for slot in line {
+                let item = &items[*slot];
+                cursor += item.margin_left;
+                if let Some(kid) = item.index {
+                    let y = line_top + (ascent - item.ascent);
+                    let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
+                    self.layout_box(kid, cursor, y, cw, font_size, base, Some((content_w, None)));
+                }
+                cursor += item.width + item.margin_right;
+            }
+            line_top += ascent + descent;
+        }
+        (line_top - cy).max(0.0)
+    }
+
+    fn intrinsic_chrome(&self, index: usize, cw: f32, font: f32) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let padding = edges(&style_value, "padding", cw, font_size);
+        let border = border_edges(&style_value, cw, font_size);
+        padding.horizontal() + border.horizontal()
+    }
+
     /// 普通流堆叠。返回用掉的内容高度。
     fn block_fill(
         &mut self,
@@ -624,9 +826,16 @@ pub fn run(request: &Request) -> Response {
     for (index, node) in request.nodes.iter().enumerate() {
         children.entry(node.parent.clone()).or_default().push(index);
     }
+    let path_index = request
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.path.clone(), index))
+        .collect();
     let mut engine = Engine {
         nodes: request.nodes.clone(),
         children,
+        path_index,
         out: (0..request.nodes.len()).map(|_| None).collect(),
     };
     for index in 0..engine.nodes.len() {

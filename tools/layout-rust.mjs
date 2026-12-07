@@ -49,7 +49,9 @@ const requestOf = (golden) => ({
       parent: node.path.includes("/") ? node.path.slice(0, node.path.lastIndexOf("/")) : null,
       tag: node.tag,
       text: node.text || "",
-      style: node.style || {}
+      style: node.style || {},
+      ...(node.textMetrics ? { textMetrics: node.textMetrics } : {}),
+      ...(node.inline ? { inline: node.inline } : {})
     }))
 });
 

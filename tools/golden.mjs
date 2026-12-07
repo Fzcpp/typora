@@ -139,6 +139,42 @@ function collect() {
     probe.remove();
     return rect.height === 0 ? rect.top : null;
   };
+  // 平台度量：内核不碰字体，文本宽度与「normal 行高」这类数字只能从这里给。
+  // 字体与行高都由同一个 Chrome 算，和片段矩形同源，避免两套度量互相打架。
+  const metricsOf = (cs, text) => {
+    if (!text.trim()) return null;
+    const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
+      + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
+    measureCtx.font = font;
+    if ("letterSpacing" in measureCtx) {
+      measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
+    }
+    const m = measureCtx.measureText(text);
+    const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
+    const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
+    // line-height: normal 的真实行高要问布局（Chrome 会给字体再算上 line gap，
+    // canvas 的 ascent+descent 比它小：11px monospace 是 13 vs 14）。
+    let normal = null;
+    if (cs.lineHeight === "normal") {
+      let probe = document.getElementById("typora-line-probe");
+      if (!probe) {
+        probe = document.createElement("span");
+        probe.id = "typora-line-probe";
+        probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;display:inline-block";
+        probe.textContent = "Hg";
+        document.body.appendChild(probe);
+      }
+      probe.style.font = font;
+      probe.style.lineHeight = "normal";
+      normal = probe.getBoundingClientRect().height;
+    }
+    return {
+      width: Math.round(m.width * 100) / 100,
+      ascent: Math.round(ascent * 100) / 100,
+      descent: Math.round(descent * 100) / 100,
+      ...(normal == null ? {} : { normalLineHeight: Math.round(normal * 100) / 100 })
+    };
+  };
   const textLines = (el, cs) => {
     const out = [];
     const ascent = ascentOf(cs);
@@ -271,6 +307,64 @@ function collect() {
       bitmap = el.currentSrc || el.src || "";
       natural = [el.naturalWidth, el.naturalHeight];
     }
+    // 子路径编号只算一次：递归要用，抽行内序列时也要用同一套 path。
+    const childPaths = new Map();
+    const counters = new Map();
+    for (const child of Array.from(el.children)) {
+      if (SKIP.has(String(child.tagName || "").toUpperCase())) continue;
+      const tag = String(child.tagName || "").toLowerCase();
+      const index = (counters.get(tag) || 0) + 1;
+      counters.set(tag, index);
+      childPaths.set(child, nodePath + "/" + tag + "[" + index + "]");
+    }
+
+    // 行内流要按「文本段 / 元素」的真实顺序排，光有合并后的 text 不够。
+    const inlineOf = () => {
+      const entries = [];
+      const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
+        + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
+      measureCtx.font = font;
+      if ("letterSpacing" in measureCtx) {
+        measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
+      }
+      for (const child of Array.from(el.childNodes)) {
+        if (child.nodeType === 3) {
+          const value = String(child.nodeValue || "");
+          if (!value.trim()) continue;
+          const m = measureCtx.measureText(value);
+          const ascent = m.fontBoundingBoxAscent || 0;
+          const descent = m.fontBoundingBoxDescent || 0;
+          // 行盒高度用布局算的 normal 行高（含 line gap），不是 canvas 的 ascent+descent。
+          let normalLineHeight = null;
+          if (cs.lineHeight === "normal") {
+            let probe = document.getElementById("typora-line-probe");
+            if (!probe) {
+              probe = document.createElement("span");
+              probe.id = "typora-line-probe";
+              probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;display:inline-block";
+              probe.textContent = "Hg";
+              document.body.appendChild(probe);
+            }
+            probe.style.font = font;
+            probe.style.lineHeight = "normal";
+            normalLineHeight = Math.round(probe.getBoundingClientRect().height * 100) / 100;
+          }
+          entries.push({
+            type: "text",
+            width: Math.round(m.width * 100) / 100,
+            ascent: Math.round(ascent * 100) / 100,
+            descent: Math.round(descent * 100) / 100,
+            ...(normalLineHeight == null ? {} : { normalLineHeight })
+          });
+        } else if (child.nodeType === 1) {
+          const path2 = childPaths.get(child);
+          if (path2) entries.push({ type: "element", path: path2 });
+        }
+      }
+      return entries;
+    };
+    const ownTextValue = ownText(el);
+
     nodes.push({
       path: nodePath,
       tag: String(el.tagName || "").toLowerCase(),
@@ -278,9 +372,11 @@ function collect() {
       classes: Array.from(el.classList || []),
       rect: rectOf(rect),
       content,
-      text: ownText(el),
+      text: ownTextValue,
       textRects: textRects(el),
       lines,
+      ...(metricsOf(cs, ownTextValue) ? { textMetrics: metricsOf(cs, ownTextValue) } : {}),
+      inline: inlineOf(),
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
       layout, contentLayout,
@@ -353,13 +449,8 @@ function collect() {
       }
     }
 
-    const counters = new Map();
-    for (const child of Array.from(el.children)) {
-      if (SKIP.has(String(child.tagName || "").toUpperCase())) continue;
-      const tag = String(child.tagName || "").toLowerCase();
-      const index = (counters.get(tag) || 0) + 1;
-      counters.set(tag, index);
-      walk(child, nodePath + "/" + tag + "[" + index + "]");
+    for (const [child, childPath] of childPaths) {
+      walk(child, childPath);
     }
   };
   walk(document.body, "body");

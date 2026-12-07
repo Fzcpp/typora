@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:41:34.134Z",
+  "capturedAt": "2026-12-07T22:04:14.724Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,20 @@
       "text": "\n\n\n\n\n\n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[3]"
+        }
+      ],
       "painted": true,
       "layout": [
         0,
@@ -205,6 +219,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 336,
+        "ascent": 17,
+        "descent": 4
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 336,
+          "ascent": 17,
+          "descent": 4
+        }
+      ],
       "painted": true,
       "layout": [
         20,
@@ -358,6 +385,19 @@
             27.42,
             33.78
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 40,
+        "ascent": 17,
+        "descent": 4
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 40,
+          "ascent": 17,
+          "descent": 4
         }
       ],
       "painted": true,
@@ -526,6 +566,19 @@
             223.48,
             239.48
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 255.49,
+        "ascent": 17,
+        "descent": 4
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 255.49,
+          "ascent": 17,
+          "descent": 4
         }
       ],
       "painted": true,

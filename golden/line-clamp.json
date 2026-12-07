@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:41:19.875Z",
+  "capturedAt": "2026-12-07T22:04:00.682Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,12 @@
       "text": "\n\n\n\n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]"
+        }
+      ],
       "painted": true,
       "layout": [
         0,
@@ -248,6 +254,19 @@
             130,
             143
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 572,
+        "ascent": 14,
+        "descent": 3
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 572,
+          "ascent": 14,
+          "descent": 3
         }
       ],
       "painted": true,

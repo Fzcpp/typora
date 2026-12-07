@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:41:01.416Z",
+  "capturedAt": "2026-12-07T22:03:41.655Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,12 @@
       "text": "\n\n\n\n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]"
+        }
+      ],
       "painted": true,
       "layout": [
         0,
@@ -160,6 +166,24 @@
       "text": "\n  \n  \n  \n  \n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]/div[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/canvas[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/div[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/div[3]"
+        }
+      ],
       "painted": true,
       "layout": [
         12,
@@ -311,6 +335,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 12,
+        "ascent": 11,
+        "descent": 3
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 12,
+          "ascent": 11,
+          "descent": 3
+        }
+      ],
       "painted": true,
       "layout": [
         12,
@@ -443,6 +480,7 @@
       "text": "",
       "textRects": [],
       "lines": [],
+      "inline": [],
       "painted": true,
       "bitmap": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAACMCAYAAAA5kebkAAAETUlEQVR4AezTSXLbQBBEUYXvf2ivGEHTFAg2hpqeNuKA7qr8yf/nxx8CCPxKgCC/ovEFAj8/BPErQGCDAEE24PgKAYL4DSCwQeBCQTam+gqBIgQIUqQoa8YQIEgMd1OLECBIkaKsGUOAIDHcTS1CoKYgReBasz4BgtTvUIILCRDkQriurk+AIPU7lOBCAgS5EK6r6xMgyEuH3iLwTIAgzzS8RuCFAEFegHiLwDMBgjzT8BqBFwIEeQHiLQLPBAjyTOPa124vSIAgBUuz8n0ECHIfa5MKEiBIwdKsfB8BgtzH2qSCBAhSsLT/V/bJVQQIchVZ97YgQJAWNQpxFQGCXEXWvS0IEKRFjUJcRYAgV5Htcu/wHAQZ/gMQf5sAQbb5+HY4AYIM/wGIv02AINt8fDucAEGG/wAi41eYTZAKLdkxjABBwtAbXIEAQSq0ZMcwAgQJQ29wBQIEqdCSHb8lcNrzBDkNpYs6EiBIx1ZlOo0AQU5D6aKOBAjSsVWZTiNAkNNQuqgjgf8F6ZhSJgQWCRBkEZxjMwgQZEbPUi4SIMgiOMdmECDIjJ6lXCRwqyCLOzqGQBgBgoShN7gCAYJUaMmOYQQIEobe4AoECFKhJTuGEegiSBhAg3sTIEjvfqU7SIAgBwE63psAQXr3K91BAgQ5CNDx3gQI8rFfD0wmQJDJ7cv+kQBBPiLywGQCBJncvuwfCRDkIyIPTCZAkMj2zU5PgCDpK7JgJAGCRNI3Oz0BgqSvyIKRBAgSSd/s9AQIkr6itQWdOocAQc7h6JamBAjStFixziFAkHM4uqUpAYI0LVascwgQ5ByOk24ZlZUgo+oW9lsCBPmWmOdHESDIqLqF/ZYAQb4l5vlRBAgyqu7sYfPtR5B8ndgoEQGCJCrDKvkIECRfJzZKRIAgicqwSj4CBMnXiY2uILB4J0EWwTk2gwBBZvQs5SIBgiyCc2wGAYLM6FnKRQIEWQTn2AwCewSZQUJKBN4QIMgbKD5C4EGAIA8S/iPwhgBB3kDxEQIPAgR5kPAfgTcEggV5s5GPEEhEgCCJyrBKPgIEydeJjRIRIEiiMqySjwBB8nVio0QE+gqSCLJV6hIgSN3ubH4DAYLcANmIugQIUrc7m99AgCA3QDaiLgGCLHTnyBwCBJnTtaQLBAiyAM2ROQQIMqdrSRcIEGQBmiNzCBAkV9e2SUaAIMkKsU4uAgTJ1YdtkhEgSLJCrJOLAEFy9WGbZAQIkqyQ69Zx8woBgqxQc2YMAYKMqVrQFQIEWaHmzBgCBBlTtaArBAiyQs2Zfwk0fkeQxuWKdpwAQY4zdENjAgRpXK5oxwkQ5DhDNzQmQJDG5XaIFp2BINENmJ+aAEFS12O5aAIEiW7A/NQECJK6HstFEyBIdAPmRxHYNZcguzB5aCoBgkxtXu5dBAiyC5OHphIgyNTm5d5FgCC7MHloKoE1QabSknscAYKMq1zgbwj8BQAA///z3kpIAAAABklEQVQDAAjlARmhj8hLAAAAAElFTkSuQmCC",
       "natural": [
@@ -580,6 +618,32 @@
       "text": "\n    \n    \n  ",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]/div[2]/div[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/div[2]/div[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/div[2]/div[3]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/div[2]/div[4]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/div[2]/div[5]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/div[2]/div[6]"
+        }
+      ],
       "painted": true,
       "layout": [
         12,
@@ -729,6 +793,19 @@
           "starts": [
             0
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 9.9,
+        "ascent": 17,
+        "descent": 5
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 9.9,
+          "ascent": 17,
+          "descent": 5
         }
       ],
       "painted": true,
@@ -882,6 +959,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 9.9,
+        "ascent": 17,
+        "descent": 5
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 9.9,
+          "ascent": 17,
+          "descent": 5
+        }
+      ],
       "painted": true,
       "layout": [
         122,
@@ -1031,6 +1121,19 @@
           "starts": [
             0
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 9.9,
+        "ascent": 17,
+        "descent": 5
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 9.9,
+          "ascent": 17,
+          "descent": 5
         }
       ],
       "painted": true,
@@ -1184,6 +1287,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 9.9,
+        "ascent": 17,
+        "descent": 5
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 9.9,
+          "ascent": 17,
+          "descent": 5
+        }
+      ],
       "painted": true,
       "layout": [
         330,
@@ -1333,6 +1449,19 @@
           "starts": [
             0
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 9.9,
+        "ascent": 17,
+        "descent": 5
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 9.9,
+          "ascent": 17,
+          "descent": 5
         }
       ],
       "painted": true,
@@ -1486,6 +1615,19 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 9.9,
+        "ascent": 17,
+        "descent": 5
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 9.9,
+          "ascent": 17,
+          "descent": 5
+        }
+      ],
       "painted": true,
       "layout": [
         538,
@@ -1635,6 +1777,19 @@
           "starts": [
             0
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 12,
+        "ascent": 11,
+        "descent": 3
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 12,
+          "ascent": 11,
+          "descent": 3
         }
       ],
       "painted": true,

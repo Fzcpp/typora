@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:41:13.234Z",
+  "capturedAt": "2026-12-07T22:03:53.940Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,12 @@
       "text": "\n\n\n\n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]"
+        }
+      ],
       "painted": true,
       "layout": [
         0,
@@ -162,6 +168,24 @@
       "text": "\n  \n  \n  \n  \n",
       "textRects": [],
       "lines": [],
+      "inline": [
+        {
+          "type": "element",
+          "path": "body/div[1]/button[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/span[1]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/button[2]"
+        },
+        {
+          "type": "element",
+          "path": "body/div[1]/span[2]"
+        }
+      ],
       "painted": true,
       "layout": [
         24,
@@ -330,6 +354,21 @@
           ]
         }
       ],
+      "textMetrics": {
+        "width": 40,
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 40,
+          "ascent": 9,
+          "descent": 2,
+          "normalLineHeight": 11
+        }
+      ],
       "painted": true,
       "layout": [
         376,
@@ -464,6 +503,21 @@
       "text": "·",
       "textRects": [],
       "lines": [],
+      "textMetrics": {
+        "width": 3.33,
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 3.33,
+          "ascent": 9,
+          "descent": 2,
+          "normalLineHeight": 11
+        }
+      ],
       "painted": false,
       "layout": [
         0,
@@ -598,6 +652,21 @@
       "text": "返回游戏厅",
       "textRects": [],
       "lines": [],
+      "textMetrics": {
+        "width": 50,
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 50,
+          "ascent": 9,
+          "descent": 2,
+          "normalLineHeight": 11
+        }
+      ],
       "painted": false,
       "layout": [
         0,
@@ -764,6 +833,21 @@
             158.31,
             168.31
           ]
+        }
+      ],
+      "textMetrics": {
+        "width": 178.33,
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
+      "inline": [
+        {
+          "type": "text",
+          "width": 178.33,
+          "ascent": 9,
+          "descent": 2,
+          "normalLineHeight": 11
         }
       ],
       "painted": true,
