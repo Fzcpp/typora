@@ -348,14 +348,14 @@ impl Engine {
         ];
         let child_base = if positioned { Some(abs_base) } else { base };
 
-        let used_h = if self.is_flex_container(index) {
-            self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
+        let (used_h, escaped_bottom) = if self.is_flex_container(index) {
+            (self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if self.is_table_container(index) {
-            self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
+            (self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if self.is_grid_container(index) {
-            self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
+            (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if self.has_inline_content(index) {
-            self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
+            (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else {
             self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         };
@@ -391,7 +391,9 @@ impl Engine {
             }
         }
 
-        Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin: margin.bottom }
+        let escapes_self = border.bottom == 0.0 && padding.bottom == 0.0 && !self.is_bfc_root(index);
+        let bottom_margin = if escapes_self { collapse(margin.bottom, escaped_bottom) } else { margin.bottom };
+        Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin }
     }
     /// 首个子盒是 inline 级，或自己带文本 → 走行内格式化。
     fn has_inline_content(&self, index: usize) -> bool {
@@ -1025,7 +1027,7 @@ impl Engine {
                 let content_h = match explicit {
                     Some(value) => value,
                     None => {
-                        let used = self.block_fill(cell.node, 0.0, 0.0, inner_w, 0.0, cell_font, base);
+                        let used = self.block_fill(cell.node, 0.0, 0.0, inner_w, 0.0, cell_font, base).0;
                         used
                     }
                 };
@@ -1053,7 +1055,7 @@ impl Engine {
                 let content_y = y + border.top + padding.top;
                 if cell.real {
                     // 单元格内容按 vertical-align 在格子里偏移。
-                    let used = self.block_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base);
+                    let used = self.block_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base).0;
                     // 单元格默认 `vertical-align: baseline`：有文本的格与同行基线对齐（等价于贴顶），
                     // 没有文本的格（内容是一个块）基线就是它的底边，于是贴底。
                     let align = style::keyword(&style_value, "verticalAlign", "baseline");
@@ -1066,6 +1068,7 @@ impl Engine {
                     };
                     if offset > 0.01 {
                         self.block_fill(cell.node, content_x, content_y + offset, inner_w, inner_h, cell_font, base);
+                        let _ = offset;
                     }
                     self.record(cell.node, [x, y, width, height], [content_x, content_y, inner_w, inner_h]);
                 } else {
@@ -1090,13 +1093,33 @@ impl Engine {
         cw: f32,
         _ch: f32,
         font: f32,
-        base: Option<[f32; 4]>,
-    ) -> f32 {
+        base: Option<[std::primitive::f32; 4]>,
+    ) -> (std::primitive::f32, std::primitive::f32) {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let padding = edges(&style_value, "padding", cw, font_size);
         let border = border_edges(&style_value, cw, font_size);
         let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty() && !self.is_bfc_root(index);
+
+        // 浮动：贴在当前流位置，按左/右并排；浮动不推进 cursor、也不撑高父盒。
+        struct FloatBox {
+            left: bool,
+            top: f32,
+            bottom: f32,
+            x: f32,
+            w: f32,
+        }
+        let mut floats: Vec<FloatBox> = Vec::new();
+        let float_bottom = |floats: &Vec<FloatBox>, clear_left: bool, clear_right: bool, from: f32| -> f32 {
+            let mut bottom = from;
+            for item in floats {
+                if (item.left && clear_left) || (!item.left && clear_right) {
+                    bottom = bottom.max(item.bottom);
+                }
+            }
+            bottom
+        };
+
         let mut cursor = cy;
         let mut pending = 0.0f32;
         let mut first = true;
@@ -1104,6 +1127,65 @@ impl Engine {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
+            let kid_style = self.style_of(kid);
+            let kid_font = self.font_size_of(kid, font_size);
+            let kid_margin = edges(&kid_style, "margin", cw, kid_font);
+            let float_value = style::keyword(&kid_style, "float", "none");
+
+            if float_value == "left" || float_value == "right" {
+                let is_left = float_value == "left";
+                let width = self.intrinsic_width(kid, cw, kid_font) + kid_margin.horizontal();
+                // 从当前流位置往下找第一个放得下的位置（同带内左右并排）。
+                let mut y = cursor.max(cy);
+                for _ in 0..64 {
+                    let mut used_left = 0.0f32;
+                    let mut used_right = 0.0f32;
+                    let mut lowest = y + 0.01;
+                    for item in &floats {
+                        if item.bottom <= y + 0.01 || item.top >= y + 0.01 {
+                            continue;
+                        }
+                        if item.left { used_left += item.w; } else { used_right += item.w; }
+                        lowest = lowest.max(item.bottom);
+                    }
+                    let room = cw - used_left - used_right;
+                    if width <= room + 0.01 || (used_left + used_right) <= 0.01 {
+                        break;
+                    }
+                    y = lowest;
+                }
+                let mut used_left = 0.0f32;
+                let mut used_right = 0.0f32;
+                for item in &floats {
+                    if item.bottom <= y + 0.01 || item.top >= y + 0.01 {
+                        continue;
+                    }
+                    if item.left { used_left += item.w; } else { used_right += item.w; }
+                }
+                let x = if is_left { cx + used_left } else { cx + cw - used_right - width };
+                let laid = self.layout_box(kid, x + kid_margin.left, y + kid_margin.top, cw, kid_font, base, None);
+                floats.push(FloatBox {
+                    left: is_left,
+                    top: y,
+                    bottom: laid.rect[1] + laid.rect[3] + kid_margin.bottom,
+                    x,
+                    w: width,
+                });
+                continue;
+            }
+
+            // clear：换到相关浮动之下。
+            let clear = style::keyword(&kid_style, "clear", "none");
+            if clear != "none" {
+                let clear_left = clear == "left" || clear == "both";
+                let clear_right = clear == "right" || clear == "both";
+                let below = float_bottom(&floats, clear_left, clear_right, cursor);
+                if below > cursor {
+                    cursor = below;
+                    pending = 0.0;
+                }
+            }
+
             // 块容器里的裸行内元素：对外报文字盒，别按块盒铺满一行。
             if self.display_of(kid) == "inline" {
                 if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
@@ -1117,7 +1199,6 @@ impl Engine {
                 }
             }
             let escape = self.escaping_top(kid, cw, font_size);
-            let kid_margin = edges(&self.style_of(kid), "margin", cw, font_size);
             let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
             let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, font_size, base, None);
             cursor = laid.rect[1] + laid.rect[3];
@@ -1126,10 +1207,12 @@ impl Engine {
         }
         let escapes_bottom = border.bottom == 0.0 && padding.bottom == 0.0 && !self.is_bfc_root(index);
         if first {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let bottom = if escapes_bottom { cursor } else { cursor + pending };
-        (bottom - cy).max(0.0)
+        // 末尾子盒的下边距也要能穿出去，和自身的下边距一起参与父级的邻居折叠。
+        let escaped = if escapes_bottom { pending } else { 0.0 };
+        ((bottom - cy).max(0.0), escaped)
     }
 
     /// flex：主轴分配（basis → grow/shrink）、交叉轴对齐（含 stretch）、wrap、gap、order。

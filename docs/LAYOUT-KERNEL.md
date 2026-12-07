@@ -170,3 +170,15 @@
 轨迹：50/60 → **54/61**（`inline-linebox`、`inline-baseline`、`inline-boxes`、`dom-runtime` 四个转绿）。
 剩余 7 例：`background-sizing` 2、`flex-wrap-rows` 2、`ui-controls` 1、`inline-flex-trim` 3、
 `line-height-normal` 4、`margin-collapse` 12、`float-wrap` 80（float 未做）。
+
+### 浮动与折叠底边距（T3d）
+
+- **浮动**：`float: left|right` 贴当前流位置并排（左浮动累加左边已占宽度、右浮动从右边起算），
+  放不下就下移到「同带浮动的最低底边」；浮动**不推进流游标、不撑高父盒**；
+  `clear: left|right|both` 把流游标推到对应浮动的底边之下。`float-wrap` 0px。
+- **折叠底边距外溢**：末尾子盒的下边距也会穿出父盒，和父盒自身的下边距一起参与邻居折叠
+  （`max(24, 12) = 24`）。之前只带父盒自己的 12，`margin-collapse` 差 12px；现在 0px。
+
+`block_fill` 的返回从 `f32` 改成 `(用掉的高度, 可外溢的底边距)`，table 的三个调用点同步取 `.0`。
+
+轨迹：54 → 55（float）→ **56/61**（折叠底边距）。
