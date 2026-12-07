@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:21:14.738Z",
+  "capturedAt": "2026-12-07T22:27:18.615Z",
   "nodes": [
     {
       "path": "body",
@@ -103,6 +103,11 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 14,
+        "descent": 3,
+        "normalLineHeight": 18
+      },
       "painted": true,
       "layout": [
         0,
@@ -280,6 +285,11 @@
           "normalLineHeight": 11
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         24,
@@ -454,6 +464,11 @@
           "normalLineHeight": 10
         }
       ],
+      "fontMetrics": {
+        "ascent": 8,
+        "descent": 2,
+        "normalLineHeight": 10
+      },
       "painted": true,
       "layout": [
         24,
@@ -634,6 +649,11 @@
           "normalLineHeight": 11
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         24,
@@ -831,6 +851,11 @@
           "normalLineHeight": 21
         }
       ],
+      "fontMetrics": {
+        "ascent": 17,
+        "descent": 4,
+        "normalLineHeight": 21
+      },
       "painted": true,
       "layout": [
         24,
@@ -998,6 +1023,11 @@
           "normalLineHeight": 21
         }
       ],
+      "fontMetrics": {
+        "ascent": 17,
+        "descent": 4,
+        "normalLineHeight": 21
+      },
       "painted": true,
       "layout": [
         60.390625,
@@ -1138,6 +1168,11 @@
           "path": "body/p[5]/span[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 37,
+        "descent": 9,
+        "normalLineHeight": 46
+      },
       "painted": true,
       "layout": [
         24,
@@ -1306,6 +1341,11 @@
           "normalLineHeight": 46
         }
       ],
+      "fontMetrics": {
+        "ascent": 37,
+        "descent": 9,
+        "normalLineHeight": 46
+      },
       "painted": true,
       "layout": [
         24,
@@ -1487,6 +1527,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 12,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         24,

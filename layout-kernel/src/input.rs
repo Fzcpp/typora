@@ -61,6 +61,20 @@ pub struct Node {
     /// 直接子内容的顺序（文本段与元素混排）：行内流按这个顺序排。
     #[serde(default)]
     pub inline: Option<Vec<InlineEntry>>,
+    /// 节点字体的度量（每个节点都有）：strut 行盒与半行距都用它。
+    #[serde(default, rename = "fontMetrics")]
+    pub font_metrics: Option<FontMetrics>,
+}
+
+/// 字体度量（与文本无关）：无文本容器的 strut 行盒要用它。
+#[derive(Debug, Clone, Deserialize)]
+pub struct FontMetrics {
+    #[serde(default)]
+    pub ascent: f32,
+    #[serde(default)]
+    pub descent: f32,
+    #[serde(default, rename = "normalLineHeight")]
+    pub normal_line_height: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]

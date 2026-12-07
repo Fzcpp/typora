@@ -119,3 +119,18 @@
 
 - 首个 flex item 的基线要带上它在交叉轴上的对齐偏移（`align-items: center` 时 `i` 的底边在 10.5 而不是 7）。
 - 带 `letter-spacing` 的空格步进：我们每格多 1.27px（两个空格共 2.53px）。
+
+### 行盒度量（strut）与折叠空格（T3c 二次收尾）
+
+- 黄金给**每个节点**补 `fontMetrics`（ascent/descent/normalLineHeight）。无文本容器的 strut 之前只能按
+  `font*1.2` 猜（0.8/0.2 拆分），这就是那一族 1–3.6px 偏差的来源。
+- `line-height: normal` 的字面语义：行盒 = 字体自然行高，**没有半行距**；只有显式行高才算
+  `(行高 − 自然行高)/2`。之前把 normal 也代进 font*1.2 算了半行距。
+- 折叠空格的宽度问**布局**要（`Range.getClientRects()` 的片段宽），不是 canvas 的 `measureText(" ")`：
+  16px Times 里前者是 4.73、后者是 4.0。
+- 行首 / 行尾的折叠空格不占位（CSS 的 white-space 处理）。
+
+`inline-flex-trim` 的 x 已经**逐像素吻合**（374.7 / 390.7 / 423.31 全中），只剩 y 上 1.86px：
+`inline-flex` 的基线取第一个 item 的基线时，还要带上它在交叉轴上的对齐偏移
+（`align-items: center` 时圆点底边在 10.5，而我用的是它的高度 7）。Chrome 的等效值落在 8.86，
+既不是 7 也不是 10.5，还需要一组对照实验把这条规则钉住。

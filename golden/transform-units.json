@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:21:29.620Z",
+  "capturedAt": "2026-12-07T22:27:33.614Z",
   "nodes": [
     {
       "path": "body",
@@ -70,6 +70,11 @@
           "descent": 4
         }
       ],
+      "fontMetrics": {
+        "ascent": 18,
+        "descent": 4,
+        "normalLineHeight": 23
+      },
       "painted": true,
       "layout": [
         0,
@@ -218,6 +223,10 @@
           "path": "body/div[1]/span[3]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 86,
+        "descent": 21
+      },
       "painted": true,
       "layout": [
         24,
@@ -383,6 +392,10 @@
           "descent": 21
         }
       ],
+      "fontMetrics": {
+        "ascent": 86,
+        "descent": 21
+      },
       "painted": true,
       "layout": [
         24,
@@ -518,6 +531,10 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 86,
+        "descent": 21
+      },
       "painted": true,
       "layout": [
         221.75,
@@ -694,6 +711,10 @@
           "descent": 21
         }
       ],
+      "fontMetrics": {
+        "ascent": 86,
+        "descent": 21
+      },
       "painted": true,
       "layout": [
         247.5,
@@ -834,6 +855,11 @@
           "path": "body/div[2]/div[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 18,
+        "descent": 4,
+        "normalLineHeight": 23
+      },
       "painted": true,
       "layout": [
         24,
@@ -969,6 +995,11 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3,
+        "normalLineHeight": 15
+      },
       "painted": true,
       "layout": [
         24,
@@ -1121,6 +1152,11 @@
           "path": "body/div[3]/div[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 18,
+        "descent": 4,
+        "normalLineHeight": 23
+      },
       "painted": true,
       "layout": [
         24,
@@ -1256,6 +1292,11 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 18,
+        "descent": 4,
+        "normalLineHeight": 23
+      },
       "painted": true,
       "layout": [
         24,

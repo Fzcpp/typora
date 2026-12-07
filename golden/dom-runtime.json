@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:21:02.512Z",
+  "capturedAt": "2026-12-07T22:27:06.449Z",
   "nodes": [
     {
       "path": "body",
@@ -48,6 +48,10 @@
           "descent": 4
         }
       ],
+      "fontMetrics": {
+        "ascent": 15,
+        "descent": 4
+      },
       "painted": true,
       "layout": [
         0,
@@ -202,6 +206,10 @@
           "path": "body/div[1]/span[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 15,
+        "descent": 4
+      },
       "painted": true,
       "layout": [
         20,
@@ -346,6 +354,10 @@
           "path": "body/div[1]/div[1]/span[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 15,
+        "descent": 4
+      },
       "painted": true,
       "layout": [
         20,
@@ -512,6 +524,10 @@
           "descent": 4
         }
       ],
+      "fontMetrics": {
+        "ascent": 15,
+        "descent": 4
+      },
       "painted": true,
       "layout": [
         37,
@@ -682,6 +698,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 14,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         63,
@@ -851,6 +871,10 @@
           "descent": 8
         }
       ],
+      "fontMetrics": {
+        "ascent": 32,
+        "descent": 8
+      },
       "painted": true,
       "layout": [
         20,
@@ -1020,6 +1044,10 @@
           "descent": 4
         }
       ],
+      "fontMetrics": {
+        "ascent": 15,
+        "descent": 4
+      },
       "painted": true,
       "layout": [
         20,
@@ -1187,6 +1215,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 13,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         20,
@@ -1354,6 +1386,10 @@
           "descent": 4
         }
       ],
+      "fontMetrics": {
+        "ascent": 15,
+        "descent": 4
+      },
       "painted": true,
       "layout": [
         20,

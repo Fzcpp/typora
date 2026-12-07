@@ -169,6 +169,8 @@ fn parse_line(start: &str, end: &str) -> (Option<usize>, usize) {
 /// 行内项：文本段（index 为 None）或 inline 级子盒。
 struct InlineItem {
     index: Option<usize>,
+    /// 纯空白（折叠空格）：行首行尾要裁掉。
+    is_space: bool,
     width: f32,
     ascent: f32,
     descent: f32,
@@ -256,6 +258,26 @@ impl Engine {
             return collapse(margin.top, self.escaping_top(kid, containing_width, font_size));
         }
         margin.top
+    }
+
+    /// strut 行盒：优先用平台给的字体度量（ascent/descent 或 normal 行高），
+    /// 没有再退回 font*1.2 的估计。
+    fn strut_of(&self, index: usize, font: f32) -> (f32, f32) {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let line_height = self.line_height_of(index, font_size);
+        let raw = style::text_of(&style_value, "lineHeight");
+        let (ascent, descent) = match &self.nodes[index].font_metrics {
+            Some(metrics) if metrics.ascent > 0.0 || metrics.descent > 0.0 => {
+                let natural = metrics.normal_line_height.unwrap_or(metrics.ascent + metrics.descent);
+                // line-height: normal 就是字体的自然行盒，没有半行距；显式行高才算半行距。
+                let line_box = if raw == "normal" || raw.is_empty() { natural } else { line_height };
+                let half = (line_box - natural) / 2.0;
+                (half + metrics.ascent, half + metrics.descent)
+            }
+            _ => (line_height * 0.8, line_height * 0.2),
+        };
+        (ascent.max(0.0), descent.max(0.0))
     }
 
     fn line_height_of(&self, index: usize, font: f32) -> f32 {
@@ -415,7 +437,7 @@ impl Engine {
     /// 行内项：文本段或 inline 级子盒。
     fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>) -> InlineItem {
         let line_box = normal.unwrap_or(ascent + descent).max(strut);
-        InlineItem { index: None, width, ascent, descent: (line_box - ascent).max(0.0), margin_left: 0.0, margin_right: 0.0, valign: "baseline".to_string() }
+        InlineItem { index: None, is_space: false, width, ascent, descent: (line_box - ascent).max(0.0), margin_left: 0.0, margin_right: 0.0, valign: "baseline".to_string() }
     }
 
     fn inline_element_item(&mut self, kid: usize, cw: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
@@ -488,6 +510,7 @@ impl Engine {
         };
         InlineItem {
             index: Some(kid),
+            is_space: false,
             width: content_w + kid_padding.horizontal() + kid_border.horizontal(),
             ascent,
             descent: (outer_h - ascent).max(0.0),
@@ -523,7 +546,10 @@ impl Engine {
             for entry in entries {
                 match entry {
                     InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width } => {
-                        items.push(self.inline_text_item(width, ascent, descent, strut, normal_line_height));
+                        let mut item = self.inline_text_item(width, ascent, descent, strut, normal_line_height);
+                        // trimWidth = 0 且本身有宽度 → 折叠空格。
+                        item.is_space = trim_width == Some(0.0) && width > 0.0;
+                        items.push(item);
                     }
                     InlineEntry::Element { path } => {
                         let kid = match self.path_index.get(&path) {
@@ -562,6 +588,10 @@ impl Engine {
         let mut current: Vec<usize> = Vec::new();
         let mut used = 0.0f32;
         for (slot, item) in items.iter().enumerate() {
+            // 行首的折叠空格要裁掉（CSS 的 white-space 处理）。
+            if item.is_space && current.is_empty() {
+                continue;
+            }
             let extra = item.margin_left + item.width + item.margin_right;
             if !nowrap && !current.is_empty() && used + extra > cw + 0.01 {
                 lines.push(std::mem::take(&mut current));
@@ -580,10 +610,11 @@ impl Engine {
             Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
             _ => font_size * 0.5,
         };
+        let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
         let mut line_top = cy;
         for line in &lines {
-            let mut ascent = strut * 0.8;
-            let mut descent = strut * 0.2;
+            let mut ascent = strut_ascent;
+            let mut descent = strut_descent;
             for slot in line {
                 let item = &items[*slot];
                 let height = item.ascent + item.descent;
@@ -624,6 +655,9 @@ impl Engine {
             for slot in line {
                 let item = &items[*slot];
                 cursor += item.margin_left;
+                if std::env::var("TYPORA_DEBUG_INLINE").is_ok() {
+                    eprintln!("[ifc] {} item={:?} w={} x={}", self.nodes[index].path, item.index, item.width, cursor);
+                }
                 if let Some(kid) = item.index {
                     let height = item.ascent + item.descent;
                     let offset = match item.valign.as_str() {

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:21:12.358Z",
+  "capturedAt": "2026-12-07T22:27:16.250Z",
   "nodes": [
     {
       "path": "body",
@@ -59,6 +59,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 14,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -291,6 +295,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 14,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         16,
@@ -457,6 +465,11 @@
           "normalLineHeight": 13
         }
       ],
+      "fontMetrics": {
+        "ascent": 10,
+        "descent": 3,
+        "normalLineHeight": 13
+      },
       "painted": true,
       "layout": [
         32.859375,
@@ -623,6 +636,11 @@
           "normalLineHeight": 13
         }
       ],
+      "fontMetrics": {
+        "ascent": 10,
+        "descent": 3,
+        "normalLineHeight": 13
+      },
       "painted": true,
       "layout": [
         50.921875,
@@ -789,6 +807,11 @@
           "normalLineHeight": 13
         }
       ],
+      "fontMetrics": {
+        "ascent": 10,
+        "descent": 3,
+        "normalLineHeight": 13
+      },
       "painted": true,
       "layout": [
         68.984375,
@@ -955,6 +978,11 @@
           "normalLineHeight": 13
         }
       ],
+      "fontMetrics": {
+        "ascent": 10,
+        "descent": 3,
+        "normalLineHeight": 13
+      },
       "painted": true,
       "layout": [
         185.75,
@@ -1131,6 +1159,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 14,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         16,
@@ -1304,6 +1336,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 14,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         16,
@@ -1471,6 +1507,10 @@
           "descent": 6
         }
       ],
+      "fontMetrics": {
+        "ascent": 25,
+        "descent": 6
+      },
       "painted": true,
       "layout": [
         88.96875,

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:21:31.202Z",
+  "capturedAt": "2026-12-07T22:27:35.191Z",
   "nodes": [
     {
       "path": "body",
@@ -59,6 +59,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -279,6 +283,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -427,6 +435,10 @@
           "path": "body/div[1]/div[1]/button[3]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -597,6 +609,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 12,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -765,6 +781,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 12,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         100,
@@ -933,6 +953,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 12,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         164,
@@ -1074,6 +1098,10 @@
           "path": "body/div[1]/div[2]/i[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -1209,6 +1237,10 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         35,
@@ -1353,6 +1385,10 @@
           "path": "body/div[1]/div[3]/span[2]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -1521,6 +1557,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -1688,6 +1728,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         66,
@@ -1828,6 +1872,10 @@
           "path": "body/div[1]/div[4]/i[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -1963,6 +2011,10 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -2107,6 +2159,10 @@
           "path": "body/div[1]/label[1]/span[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -2240,6 +2296,11 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 12,
+        "descent": 3,
+        "normalLineHeight": 15
+      },
       "painted": true,
       "layout": [
         16,
@@ -2405,6 +2466,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         39,
@@ -2549,6 +2614,10 @@
           "path": "body/div[1]/label[2]/span[1]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -2682,6 +2751,11 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 12,
+        "descent": 3,
+        "normalLineHeight": 15
+      },
       "painted": true,
       "layout": [
         16,
@@ -2847,6 +2921,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         39,
@@ -3013,6 +3091,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         12,
@@ -3179,6 +3261,10 @@
           "path": "body/div[2]/div[8]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -3346,6 +3432,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -3513,6 +3603,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -3680,6 +3774,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -3847,6 +3945,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -4014,6 +4116,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -4181,6 +4287,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -4348,6 +4458,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -4515,6 +4629,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,

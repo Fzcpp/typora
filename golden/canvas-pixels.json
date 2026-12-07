@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:20:59.443Z",
+  "capturedAt": "2026-12-07T22:27:03.469Z",
   "nodes": [
     {
       "path": "body",
@@ -59,6 +59,10 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -192,6 +196,10 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "bitmap": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAACMCAYAAAA5kebkAAAEqklEQVR4AezcQZLaSBCFYdGnmSPM0Wbp5RzNR/BtZDYdgTEBUiGRWZkfDkUDrarK9z/94V1/rcuyZr6WNfe/63g/Ml9L0Oufn/+tz66gsXYf+7V7hQUINCJAkEZli7qfAEH2M7OiEQGCNCpb1P0EThRk/zBWIJCNAEGyNWKeVAQIkqoOw2QjQJBsjRSZ59e//1+eXbPEJMgsTZkzhMCcgoSgcmhHAgTp2LrMmwkQZDMqN3YkQJCOrcu8mQBBNqNyY0cCBLlr3UcEbgkQ5JaG9wjcESDIHRAfEbglQJBbGt4jcEeAIHdAfETglgBBbmmc+97uExIgyISlGflzBAjyOdZOmpAAQSYszcifI0CQz7F20oQECDJhaX+P7JuzCBDkLLL2LUGAICVqFOIsAgQ5i6x9SxAgSIkahTiLAEHOIltl3+Y5CNL8ARD/OQGCPOfjt80JEKT5AyD+cwIEec7Hb5sTIEjzByAy/gxnE2SGlswYRoAgYegdPAMBgszQkhnDCBAkDL2DZyDwdVnWJfO1XufLfF2Wy49L4muGh/CEGQ/b0v8gh6G0UUUCBKnYqkyHESDIYShtVJEAQSq2KtNhBAhyGEobVSTwtyAVU8qEwCABggyCs6wHAYL06FnKQQIEGQRnWQ8CBOnRs5SDBD4qyOCMliEQRoAgYegdPAMBgszQkhnDCBAkDL2DZyBAkBlaMmMYgSqChAF0cG0CBKndr3RvEiDImwAtr02AILX7le5NAgR5E2D25euyrJmv5H9yYCXIyyfcDZ0JEKRz+7K/JECQl4jc0JkAQTq3L/tLAgR5icgNnQkQJLJ9Z6cnQJD0FRkwkgBBIuk7Oz0BgqSvyICRBAgSSd/Z6QkQJH1FYwNadQwBghzD0S5FCRCkaLFiHUOAIMdwtEtRAgQpWqxYxxAgyDEcO+3SKitBWtUt7F4CBNlLzP2tCBCkVd3C7iVwFeRyWZa81yX5a/EqTeAqSOl8wk1FIN+wBMnXiYkSESBIojKMko8AQfJ1YqJEBAiSqAyj5CNAkHydmOgMAoN7EmQQnGU9CBCkR89SDhIgyCA4y3oQIEiPnqUcJECQQXCW9SCwRZAeJKRE4AEBgjyA4isEvgkQ5JuEnwg8IECQB1B8hcA3AYJ8k/ATgQcEggV5MJGvEEhEgCCJyjBKPgIEydeJiRIRIEiiMs4Y5bKsS+Zrvc6X+SLIGU+lPcsQqCtImYoEiSRAkEj6zk5PgCDpKzJgJAGCRNJ3dnoCBElfkQEjCRBkgL4lfQgQpE/Xkg4QIMgANEv6ECBIn64lHSBAkAFolvQhQJBcXZsmGQGCJCvEOLkIECRXH6ZJRoAgyQoxTi4CBMnVh2mSESBIskLOG8fOIwQIMkLNmjYECNKmakFHCBBkhJo1bQgQpE3Vgo4QIMgINWv+JFD4E0EKlyva+wQI8j5DOxQmQJDC5Yr2PgGCvM/QDoUJEKRwuRWiRWcgSHQDzk9NgCCp6zFcNAGCRDfg/NQECJK6HsNFEyBIdAPOjyKw6VyCbMLkpq4ECNK1ebk3ESDIJkxu6kqAIF2bl3sTAYJswuSmrgTGBOlKS+52BAjSrnKB9xD4DQAA//8AdtJWAAAABklEQVQDAM3VyEdSnCMbAAAAAElFTkSuQmCC",
       "natural": [
@@ -355,6 +363,10 @@
           "path": "body/div[1]/div[6]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 11,
+        "descent": 3
+      },
       "painted": true,
       "layout": [
         0,
@@ -522,6 +534,10 @@
           "descent": 7
         }
       ],
+      "fontMetrics": {
+        "ascent": 24,
+        "descent": 7
+      },
       "painted": true,
       "layout": [
         0,
@@ -689,6 +705,10 @@
           "descent": 7
         }
       ],
+      "fontMetrics": {
+        "ascent": 24,
+        "descent": 7
+      },
       "painted": true,
       "layout": [
         104,
@@ -856,6 +876,10 @@
           "descent": 7
         }
       ],
+      "fontMetrics": {
+        "ascent": 24,
+        "descent": 7
+      },
       "painted": true,
       "layout": [
         208,
@@ -1023,6 +1047,10 @@
           "descent": 7
         }
       ],
+      "fontMetrics": {
+        "ascent": 24,
+        "descent": 7
+      },
       "painted": true,
       "layout": [
         312,
@@ -1190,6 +1218,10 @@
           "descent": 7
         }
       ],
+      "fontMetrics": {
+        "ascent": 24,
+        "descent": 7
+      },
       "painted": true,
       "layout": [
         416,
@@ -1357,6 +1389,10 @@
           "descent": 7
         }
       ],
+      "fontMetrics": {
+        "ascent": 24,
+        "descent": 7
+      },
       "painted": true,
       "layout": [
         520,

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:21:13.175Z",
+  "capturedAt": "2026-12-07T22:27:17.064Z",
   "nodes": [
     {
       "path": "body",
@@ -42,7 +42,7 @@
         },
         {
           "type": "text",
-          "width": 4,
+          "width": 4.73,
           "trimWidth": 0,
           "ascent": 14,
           "descent": 3
@@ -53,7 +53,7 @@
         },
         {
           "type": "text",
-          "width": 4,
+          "width": 4.73,
           "trimWidth": 0,
           "ascent": 14,
           "descent": 3
@@ -70,6 +70,11 @@
           "descent": 3
         }
       ],
+      "fontMetrics": {
+        "ascent": 14,
+        "descent": 3,
+        "normalLineHeight": 18
+      },
       "painted": true,
       "layout": [
         0,
@@ -260,6 +265,11 @@
           "normalLineHeight": 11
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         24,
@@ -393,6 +403,11 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         24,
@@ -594,6 +609,11 @@
           "normalLineHeight": 11
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         233.953125,
@@ -761,6 +781,11 @@
           "normalLineHeight": 11
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         290.15625,
@@ -923,6 +948,11 @@
           "path": "body/div[3]/span[2]"
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         374.703125,
@@ -1056,6 +1086,11 @@
       "textRects": [],
       "lines": [],
       "inline": [],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         374.703125,
@@ -1223,6 +1258,11 @@
           "normalLineHeight": 11
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         390.703125,
@@ -1390,6 +1430,11 @@
           "normalLineHeight": 11
         }
       ],
+      "fontMetrics": {
+        "ascent": 9,
+        "descent": 2,
+        "normalLineHeight": 11
+      },
       "painted": true,
       "layout": [
         423.3125,

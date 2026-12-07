@@ -178,6 +178,37 @@ function collect() {
       ...(normal == null ? {} : { normalLineHeight: Math.round(normal * 100) / 100 })
     };
   };
+  // 字体度量（与文本无关）：无文本容器的 strut 行盒要用它，不能拿 font*1.2 猜。
+  const fontMetricsOf = (cs) => {
+    const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
+      + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
+    measureCtx.font = font;
+    if ("letterSpacing" in measureCtx) {
+      measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
+    }
+    const m = measureCtx.measureText("Hg");
+    const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
+    const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
+    let normal = null;
+    if (cs.lineHeight === "normal") {
+      let probe = document.getElementById("typora-line-probe");
+      if (!probe) {
+        probe = document.createElement("span");
+        probe.id = "typora-line-probe";
+        probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;display:inline-block";
+        probe.textContent = "Hg";
+        document.body.appendChild(probe);
+      }
+      probe.style.font = font;
+      probe.style.lineHeight = "normal";
+      normal = Math.round(probe.getBoundingClientRect().height * 100) / 100;
+    }
+    return {
+      ascent: Math.round(ascent * 100) / 100,
+      descent: Math.round(descent * 100) / 100,
+      ...(normal == null ? {} : { normalLineHeight: normal })
+    };
+  };
   const textLines = (el, cs) => {
     const out = [];
     const ascent = ascentOf(cs);
@@ -338,7 +369,18 @@ function collect() {
             // 纯空白文本节点在行内流里是「一个空格」：inline 元素之间的空隙就是它。
             // 折叠规则下量一个空格；flex 的匿名 item 会把它裁掉（trimWidth = 0）。
             if (!collapsing) continue;
-            const spaceWidth = Math.round(measureCtx.measureText(" ").width * 100) / 100;
+            // 折叠空格的宽度问布局要（Range 的片段宽），canvas 量的和 Chrome 排的会差：
+            // 16px Times 里 canvas 是 4.0，布局给的是 4.73。
+            let spaceWidth = null;
+            const spaceRange = document.createRange();
+            spaceRange.selectNodeContents(child);
+            for (const rect of spaceRange.getClientRects()) {
+              if (rect.width > 0) {
+                spaceWidth = Math.round(rect.width * 100) / 100;
+                break;
+              }
+            }
+            if (spaceWidth == null) spaceWidth = Math.round(measureCtx.measureText(" ").width * 100) / 100;
             entries.push({
               type: "text",
               width: spaceWidth,
@@ -401,6 +443,7 @@ function collect() {
       lines,
       ...(metricsOf(cs, ownTextValue) ? { textMetrics: metricsOf(cs, ownTextValue) } : {}),
       inline: inlineOf(),
+      fontMetrics: fontMetricsOf(cs),
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
       layout, contentLayout,
