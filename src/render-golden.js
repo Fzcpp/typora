@@ -47,7 +47,10 @@ renderer.clear(parseColor(body && body.style ? body.style.backgroundColor : "#00
 
 const children = new Map();
 for (const node of golden.nodes) {
-  const parent = node.path.includes("/") ? node.path.slice(0, node.path.lastIndexOf("/")) : null;
+  const pseudoAt = node.path.indexOf("::");
+  const parent = pseudoAt >= 0
+    ? node.path.slice(0, pseudoAt)
+    : (node.path.includes("/") ? node.path.slice(0, node.path.lastIndexOf("/")) : null);
   if (!children.has(parent)) children.set(parent, []);
   children.get(parent).push(node);
 }
