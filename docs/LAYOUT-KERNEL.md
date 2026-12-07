@@ -5,39 +5,45 @@
 
 ## 契约
 
-- 请求：`{ viewport: { width, height }, nodes: [{ path, parent, tag, text, style }] }`。
-  `style` 是 Chrome 的计算样式原始字符串，一个坐标都不给。
+- 请求：`{ viewport, nodes: [{ path, parent, tag, text, style }] }`，样式是 Chrome 的计算样式原始字符串，
+  **一个坐标都不给**。
 - 结果：`{ version: 0, engine: "typora-layout-rust", nodes: [{ path, rect, content }] }`。
-  `rect` 是 border box，`content` 是 content box。
-- 判定：`node tools/layout-rust.mjs --all`，把结果喂给 `tools/verify-boxes.mjs`
-  （`--skip-pseudo --layout-only --tolerance 0.5`），与黄金的 `rect` 逐节点比。
+- 判定：`node tools/layout-rust.mjs --all` → `tools/verify-boxes.mjs --skip-pseudo --layout-only --use-layout`，
+  比**未变换的布局盒**（`golden.nodes[].layout`），容差 0.5px。用视觉 `rect` 判会把 transform 用例判成永远不过。
+- 逐节点查差：`node tools/layout-diff.mjs --case <id>`，直接打出 want/got 与关键样式。
 
 ## 已落地机制
 
-1. 静态块盒：宽度显式值/填充父内容宽、`box-sizing`、`min/max` 夹取。
-2. 内边距与边框（`borderTopWidth` 这类带 `Width` 的键）。
-3. **外边距穿透（margin collapsing）**：自身没有上边框/内边距/文本时，首个
-   子盒的顶边距会塌到外面。`body` 的 `y=16` 就是这条；不做的话整棵树都往下错。
-4. 相邻外边距合并（正取大、负取小再相加）、底边距按需外溢。
-5. 绝对定位：containing block 是最近定位祖先的 **padding box**，支持
-   `left/right/top/bottom` 与 `width/height` 的组合求解。
-6. `display:none` 也产出 0 盒，免得判定把「没产出」算成「缺节点」。
+1. 盒模型：`box-sizing`、内边距、边框（`borderTopWidth` 这类带 `Width` 的键）、`min/max` 夹取。
+2. **外边距穿透**：自身没有上边框/内边距/文本时，首个子盒的顶边距塌到外面（`body` 的 y=16 就是这条）。
+3. 相邻外边距合并（正取大、负取小再相加）与底边距外溢。
+4. 绝对定位：containing block 是最近定位祖先的 **padding box**，支持 left/right/top/bottom 与宽高组合。
+5. `display:none` 产出 0 盒，免得判定把「没产出」算成「缺节点」。
+6. **flex**：row/column、nowrap/wrap、justify 五档、align（stretch/center/flex-start/flex-end）、
+   gap（row/column）、order、grow/shrink/basis；交叉轴 auto 尺寸先量一次内容再定。
+
+踩过的两个坑（都在 flex 里）：
+
+- `"nowrap".contains("wrap")` 恒为真 —— wrap 判定不能用子串。
+- Chrome 把 `justify-content: flex-end` 的计算值序列化成 **`flow-end`**（走 box-alignment 词表），
+  不归一化就永远匹配不上，整行往错的方向偏。
 
 ## 当前分数
 
-`node tools/layout-rust.mjs --all`：**25/60** 用例盒全对（容差 0.5px）。
+`node tools/layout-rust.mjs --all`：**40/60** 用例盒全对（容差 0.5px，未变换布局盒）。
+轨迹 0 → 24（块流+穿透）→ 25（零盒）→ 36（flex+flow-end）→ 40（判定改 layout）。
 
-失败样本的签名很有规律，指向下一步：
+剩余 20 个的签名：
 
-| 签名 | 机制 |
-| --- | --- |
-| 偏移恰好是兄弟宽度的整数倍（Δ104/160/200/320…） | **行内流**：`inline-block` / `inline` 元素要横向排、按可用宽度断行 |
-| flex 用例整组偏移 | flex 容器（主轴分配 + 交叉轴对齐 + wrap） |
-| grid 用例整组偏移 | grid 轨道与放置 |
-| `body Δ12` 之类 | 外边距穿透的边界条件（html/body、`overflow` 建立 BFC） |
-| 行内用例的高度差 | 行盒高度（strut 与 `line-height`、基线对齐） |
+| 组 | 用例 | 缺的机制 |
+| --- | --- | --- |
+| 行内流 | `inline-baseline`、`inline-boxes`、`line-height-normal`、`inline-flex-trim`、`dom-runtime`、`float-wrap` | 行内格式化上下文：inline-block 横排、断行、行盒高度、基线对齐、`vertical-align` |
+| grid | `grid-placement`、`grid-tracks`、`flex-in-grid`、`ui-animation` | 轨道（`repeat(3, 1fr)`）、gap、放置 |
+| table | `table-cell-*`、`table-layout` | `display: table/table-cell` 的表格布局 |
+| 根盒特殊 | `dom-semantics`、`storage-api`、`dom-api` | `html/body` 的 BFC 边界与缺节点 |
+| 小差 | `background-sizing` 2px、`flex-wrap-rows` 2px、`ui-controls` 1px、`margin-collapse` 12px | 行内/基线细节 |
 
 ## 下一增量
 
-行内格式化上下文：先把 `inline-block`/`inline` 排到一行、按容器宽度断行、
-行高取行内盒与 strut 的最大值，再回头做 flex。
+行内格式化上下文。文字度量必须由平台给（内核不碰字体）：请求里补每个文本节点的
+宽度与行高度量，内核只负责排布与断行；断行边界用 Chrome 的行数据当判据。

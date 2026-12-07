@@ -1,8 +1,10 @@
-//! 块级流布局（T3，第二段）。
+//! 块流 + flex 的布局内核（T3，第三段）。
 //!
-//! 已落地：静态块盒的宽度求解、内边距边框、相邻外边距合并、内容高度累加、
-//! min/max 宽高夹取、绝对定位（相对最近定位祖先的 padding box）。
-//! 未落地：flex / grid / 行内流与断行 / 行盒高度。
+//! 结构：`layout_box` 是唯一入口，负责盒模型（边框/内边距/宽高/夹取），
+//! 然后按 display 分派到 `block_fill`（普通流堆叠）或 `flex_layout`（主轴/交叉轴）。
+//! `forced` 用来让父级（flex 的 grow/shrink/stretch）覆盖子盒的内容尺寸。
+//!
+//! 未落地：grid、行内格式化上下文、行盒高度与基线对齐、reverse 方向。
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,12 +21,8 @@ struct Edges {
 }
 
 impl Edges {
-    fn horizontal(&self) -> f32 {
-        self.left + self.right
-    }
-    fn vertical(&self) -> f32 {
-        self.top + self.bottom
-    }
+    fn horizontal(&self) -> f32 { self.left + self.right }
+    fn vertical(&self) -> f32 { self.top + self.bottom }
 }
 
 fn edges(style_value: &Value, prefix: &str, basis: f32, font: f32) -> Edges {
@@ -36,7 +34,7 @@ fn edges(style_value: &Value, prefix: &str, basis: f32, font: f32) -> Edges {
     }
 }
 
-/// 边框宽度在计算样式里叫 borderTopWidth，不是 borderTop，单独取一次。
+/// 边框宽度在计算样式里是 borderTopWidth 这类带 Width 的键。
 fn border_edges(style_value: &Value, basis: f32, font: f32) -> Edges {
     Edges {
         top: style::resolved_px(style_value, "borderTopWidth", basis, font),
@@ -46,7 +44,6 @@ fn border_edges(style_value: &Value, basis: f32, font: f32) -> Edges {
     }
 }
 
-/// 相邻外边距合并：正值取最大，负值取最小，再相加。
 fn collapse(first: f32, second: f32) -> f32 {
     let positive = first.max(0.0).max(second.max(0.0));
     let negative = first.min(0.0).min(second.min(0.0));
@@ -55,16 +52,8 @@ fn collapse(first: f32, second: f32) -> f32 {
 
 fn clamp_to(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
     let mut out = value;
-    if let Some(limit) = max {
-        if out > limit {
-            out = limit;
-        }
-    }
-    if let Some(limit) = min {
-        if out < limit {
-            out = limit;
-        }
-    }
+    if let Some(limit) = max { if out > limit { out = limit; } }
+    if let Some(limit) = min { if out < limit { out = limit; } }
     out
 }
 
@@ -74,27 +63,30 @@ struct Engine {
     out: Vec<Option<Box0>>,
 }
 
+#[derive(Clone, Copy)]
 struct Laid {
     rect: [f32; 4],
     content: [f32; 4],
-    /// 子树底端可外溢的最后一段外边距
     bottom_margin: f32,
 }
 
+/// flex item 的主轴/交叉轴尺寸覆盖：.0 = 内容宽，.1 = 内容高（None 表示按样式/内容）。
+type Forced = Option<(f32, Option<f32>)>;
 impl Engine {
     fn style_of(&self, index: usize) -> Value {
         self.nodes[index].style.clone()
     }
 
     fn kids_of(&self, index: usize) -> Vec<usize> {
-        self.children
-            .get(&Some(self.nodes[index].path.clone()))
-            .cloned()
-            .unwrap_or_default()
+        self.children.get(&Some(self.nodes[index].path.clone())).cloned().unwrap_or_default()
+    }
+
+    fn display_of(&self, index: usize) -> String {
+        style::keyword(&self.nodes[index].style, "display", "block")
     }
 
     fn is_display_none(&self, index: usize) -> bool {
-        style::keyword(&self.nodes[index].style, "display", "block") == "none"
+        self.display_of(index) == "none"
     }
 
     fn position_of(&self, index: usize) -> String {
@@ -105,14 +97,24 @@ impl Engine {
         matches!(self.position_of(index).as_str(), "absolute" | "fixed")
     }
 
-    /// 可以「穿透」到父级外面的顶边距：自身没有上边框/内边距/文本时，
-    /// 首个子盒的顶边距会和自己的一起塌到外面（body 的 y=16 就是这么来的）。
+    fn is_flex_container(&self, index: usize) -> bool {
+        self.display_of(index).contains("flex")
+    }
+
+    fn font_size_of(&self, index: usize, fallback: f32) -> f32 {
+        let style_value = self.nodes[index].style.clone();
+        let size = style::resolved_px(&style_value, "fontSize", 16.0, fallback);
+        if size > 0.0 { size } else { fallback }
+    }
+
+    fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
+        self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content });
+    }
+
+    /// 可穿透到父级外面的顶边距（自身没有上边框/内边距/文本时）。
     fn escaping_top(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
-        let font_size = {
-            let size = style::resolved_px(&style_value, "fontSize", 16.0, font);
-            if size > 0.0 { size } else { font }
-        };
+        let font_size = self.font_size_of(index, font);
         let margin = edges(&style_value, "margin", containing_width, font_size);
         let padding = edges(&style_value, "padding", containing_width, font_size);
         let border = border_edges(&style_value, containing_width, font_size);
@@ -123,9 +125,7 @@ impl Engine {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
-            let kid_style = self.style_of(kid);
-            let kid_display = style::keyword(&kid_style, "display", "block");
-            if kid_display.contains("inline") {
+            if self.display_of(kid).contains("inline") {
                 return margin.top;
             }
             return collapse(margin.top, self.escaping_top(kid, containing_width, font_size));
@@ -133,130 +133,15 @@ impl Engine {
         margin.top
     }
 
-    fn escaping_bottom(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+    fn line_height_of(&self, index: usize, font: f32) -> f32 {
         let style_value = self.style_of(index);
-        let font_size = {
-            let size = style::resolved_px(&style_value, "fontSize", 16.0, font);
-            if size > 0.0 { size } else { font }
-        };
-        let margin = edges(&style_value, "margin", containing_width, font_size);
-        margin.bottom
+        let font_size = self.font_size_of(index, font);
+        let value = style::resolved_px(&style_value, "lineHeight", font_size * 1.2, font_size);
+        if value > 0.0 { value } else { font_size * 1.2 }
     }
 
-    fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
-        self.out[index] = Some(Box0 {
-            path: self.nodes[index].path.clone(),
-            rect,
-            content,
-        });
-    }
-
-    /// 绝对定位：containing block 是最近定位祖先的 padding box（fixed 用视口）。
-    fn layout_absolute(&mut self, index: usize, base: [f32; 4], font: f32) {
-        if self.is_display_none(index) {
-            return;
-        }
-        let style_value = self.style_of(index);
-        let position = self.position_of(index);
-        let font_size = {
-            let size = style::resolved_px(&style_value, "fontSize", 16.0, font);
-            if size > 0.0 { size } else { font }
-        };
-        let margin = edges(&style_value, "margin", base[2], font_size);
-        let padding = edges(&style_value, "padding", base[2], font_size);
-        let border = border_edges(&style_value, base[2], font_size);
-        let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
-        let [base_x, base_y, base_w, base_h] = base;
-
-        let left = style::resolved(&style::text_of(&style_value, "left"), base_w, font_size);
-        let right = style::resolved(&style::text_of(&style_value, "right"), base_w, font_size);
-        let top = style::resolved(&style::text_of(&style_value, "top"), base_h, font_size);
-        let bottom = style::resolved(&style::text_of(&style_value, "bottom"), base_h, font_size);
-        let width_css = style::resolved(&style::text_of(&style_value, "width"), base_w, font_size);
-        let height_css = style::resolved(&style::text_of(&style_value, "height"), base_h, font_size);
-
-        let chrome = padding.horizontal() + border.horizontal();
-        let chrome_v = padding.vertical() + border.vertical();
-        let mut content_w = match (width_css, left, right) {
-            (Some(value), _, _) if box_sizing == "border-box" => value - chrome,
-            (Some(value), _, _) => value,
-            (None, Some(l), Some(r)) => base_w - l - r - margin.horizontal() - chrome,
-            _ => base_w - margin.horizontal() - chrome,
-        };
-        if content_w < 0.0 {
-            content_w = 0.0;
-        }
-        content_w = clamp_to(
-            content_w,
-            style::resolved(&style::text_of(&style_value, "minWidth"), base_w, font_size),
-            style::resolved(&style::text_of(&style_value, "maxWidth"), base_w, font_size),
-        );
-
-        let border_x = match (left, right) {
-            (Some(value), _) => base_x + value + margin.left,
-            (None, Some(value)) => base_x + base_w - value - margin.right - (content_w + chrome),
-            _ => base_x + margin.left,
-        };
-        let border_y = match (top, bottom) {
-            (Some(value), _) => base_y + value + margin.top,
-            (None, Some(value)) => base_y + base_h - value - margin.bottom,
-            _ => base_y + margin.top,
-        };
-
-        let content_x = border_x + border.left + padding.left;
-        let content_y = border_y + border.top + padding.top;
-        let mut content_h = match height_css {
-            Some(value) if box_sizing == "border-box" => value - chrome_v,
-            Some(value) => value,
-            None => 0.0,
-        };
-        if content_h < 0.0 {
-            content_h = 0.0;
-        }
-
-        // 子节点先排，便于 auto 高度回填；用自身 padding box 作为下一层定位基。
-        let inner_base = [
-            border_x + border.left,
-            border_y + border.top,
-            content_w + padding.horizontal(),
-            content_h + padding.vertical(),
-        ];
-        let kids = self.kids_of(index);
-        let mut flow_y = content_y;
-        let mut pending: Option<f32> = None;
-        for kid in kids {
-            if self.is_display_none(kid) {
-                continue;
-            }
-            if self.is_out_of_flow(kid) {
-                let kid_base = if self.position_of(index) != "static" { inner_base } else { base };
-                self.layout_absolute(kid, kid_base, font_size);
-                continue;
-            }
-            let kid_margin = edges(&self.style_of(kid), "margin", content_w, font_size);
-            let collapsed = match pending {
-                Some(previous) => collapse(previous, kid_margin.top),
-                None => kid_margin.top,
-            };
-            let laid = self.layout_block(kid, border_x, flow_y + collapsed, content_w, font_size, Some(inner_base));
-            flow_y = laid.rect[1] + laid.rect[3] + laid.bottom_margin;
-            pending = Some(laid.bottom_margin);
-        }
-        if height_css.is_none() && content_h <= 0.0 {
-            content_h = (flow_y - content_y).max(0.0);
-        }
-        let rect = [
-            border_x,
-            border_y,
-            content_w + chrome,
-            content_h + chrome_v,
-        ];
-        self.record(index, rect, [content_x, content_y, content_w, content_h]);
-    }
-
-    /// 普通流里的块盒。border_x / border_y 已经是 border box 的起点：
-    /// 外边距（含穿透）由调用方算好，这个函数只管盒内。
-    fn layout_block(
+    /// 唯一入口：盒模型 + 尺寸覆盖 + 分派到块流或 flex。
+    fn layout_box(
         &mut self,
         index: usize,
         border_x: f32,
@@ -264,15 +149,13 @@ impl Engine {
         containing_width: f32,
         font: f32,
         base: Option<[f32; 4]>,
+        forced: Forced,
     ) -> Laid {
         if self.is_display_none(index) {
-            return Laid { rect: [border_x, border_y, 0.0, 0.0], content: [border_x, border_y, 0.0, 0.0], bottom_margin: 0.0 };
+            return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
         }
         let style_value = self.style_of(index);
-        let font_size = {
-            let size = style::resolved_px(&style_value, "fontSize", 16.0, font);
-            if size > 0.0 { size } else { font }
-        };
+        let font_size = self.font_size_of(index, font);
         let margin = edges(&style_value, "margin", containing_width, font_size);
         let padding = edges(&style_value, "padding", containing_width, font_size);
         let border = border_edges(&style_value, containing_width, font_size);
@@ -281,14 +164,15 @@ impl Engine {
         let chrome_v = padding.vertical() + border.vertical();
 
         let width_css = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size);
-        let mut content_w = match width_css {
-            Some(value) if box_sizing == "border-box" => value - chrome,
-            Some(value) => value,
-            None => containing_width - margin.horizontal() - chrome,
+        let mut content_w = match forced {
+            Some((value, _)) => value,
+            None => match width_css {
+                Some(value) if box_sizing == "border-box" => value - chrome,
+                Some(value) => value,
+                None => containing_width - margin.horizontal() - chrome,
+            },
         };
-        if content_w < 0.0 {
-            content_w = 0.0;
-        }
+        if content_w < 0.0 { content_w = 0.0; }
         content_w = clamp_to(
             content_w,
             style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
@@ -297,93 +181,444 @@ impl Engine {
 
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
+        let height_css = style::resolved(&style::text_of(&style_value, "height"), 0.0, font_size);
+        let forced_h = match forced { Some((_, value)) => value, None => None };
+        let mut content_h = match forced_h {
+            Some(value) => value.max(0.0),
+            None => match height_css {
+                Some(value) if box_sizing == "border-box" => (value - chrome_v).max(0.0),
+                Some(value) => value.max(0.0),
+                None => 0.0,
+            },
+        };
+
         let positioned = self.position_of(index) != "static";
-        let inner_base = [
+        let abs_base = [
             border_x + border.left,
             border_y + border.top,
             content_w + padding.horizontal(),
-            0.0,
+            content_h + padding.vertical(),
         ];
-        let child_base = if positioned { Some(inner_base) } else { base };
+        let child_base = if positioned { Some(abs_base) } else { base };
 
-        let kids = self.kids_of(index);
-        let mut cursor = content_y;
-        let mut pending_bottom = 0.0f32;
-        let mut first = true;
-        let mut absolute: Vec<usize> = Vec::new();
-        // 自身没有上边框/内边距/文本时，第一个子盒的顶边距已经塌到自己的 border box 外，
-        // 这里不能再加一次。
-        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty();
-        for kid in kids {
-            if self.is_display_none(kid) {
-                continue;
-            }
-            if self.is_out_of_flow(kid) {
-                absolute.push(kid);
-                continue;
-            }
-            let escape = self.escaping_top(kid, content_w, font_size);
-            let kid_margin = edges(&self.style_of(kid), "margin", content_w, font_size);
-            let gap = if first && absorbs_top { 0.0 } else { collapse(pending_bottom, escape) };
-            let laid = self.layout_block(kid, content_x + kid_margin.left, cursor + gap, content_w, font_size, child_base);
-            cursor = laid.rect[1] + laid.rect[3];
-            pending_bottom = laid.bottom_margin;
-            first = false;
-        }
-        let escapes_bottom = border.bottom == 0.0 && padding.bottom == 0.0;
-        let content_bottom = if first {
-            content_y
-        } else if escapes_bottom {
-            cursor
+        let used_h = if self.is_flex_container(index) {
+            self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
         } else {
-            cursor + pending_bottom
+            self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         };
 
-        let height_css = style::resolved(&style::text_of(&style_value, "height"), 0.0, font_size);
-        let line_height = {
-            let value = style::resolved_px(&style_value, "lineHeight", font_size * 1.2, font_size);
-            if value > 0.0 { value } else { font_size * 1.2 }
-        };
-        let has_text = !self.nodes[index].text.trim().is_empty();
-        let text_h = if has_text { line_height } else { 0.0 };
-        let mut content_h = match height_css {
-            Some(value) if box_sizing == "border-box" => value - chrome_v,
-            Some(value) => value,
-            None => (content_bottom - content_y).max(text_h),
-        };
-        if content_h < 0.0 {
-            content_h = 0.0;
+        if forced_h.is_none() {
+            let has_text = !self.nodes[index].text.trim().is_empty();
+            let text_h = if has_text { self.line_height_of(index, font_size) } else { 0.0 };
+            content_h = match height_css {
+                Some(value) if box_sizing == "border-box" => (value - chrome_v).max(0.0),
+                Some(value) => value.max(0.0),
+                None => used_h.max(text_h).max(0.0),
+            };
+            content_h = clamp_to(
+                content_h,
+                style::resolved(&style::text_of(&style_value, "minHeight"), 0.0, font_size),
+                style::resolved(&style::text_of(&style_value, "maxHeight"), 0.0, font_size),
+            );
         }
-        content_h = clamp_to(
-            content_h,
-            style::resolved(&style::text_of(&style_value, "minHeight"), 0.0, font_size),
-            style::resolved(&style::text_of(&style_value, "maxHeight"), 0.0, font_size),
-        );
 
         let rect = [border_x, border_y, content_w + chrome, content_h + chrome_v];
         self.record(index, rect, [content_x, content_y, content_w, content_h]);
 
-        if !absolute.is_empty() {
-            let abs_base = [
-                border_x + border.left,
-                border_y + border.top,
-                content_w + padding.horizontal(),
-                content_h + padding.vertical(),
-            ];
-            let base_for_abs = if positioned { abs_base } else { base.unwrap_or(abs_base) };
-            for kid in absolute {
+        let abs_base = [
+            border_x + border.left,
+            border_y + border.top,
+            content_w + padding.horizontal(),
+            content_h + padding.vertical(),
+        ];
+        let base_for_abs = if positioned { abs_base } else { base.unwrap_or(abs_base) };
+        for kid in self.kids_of(index) {
+            if self.is_out_of_flow(kid) && !self.is_display_none(kid) {
                 self.layout_absolute(kid, base_for_abs, font_size);
             }
         }
 
-        let bottom_margin = if escapes_bottom {
-            collapse(pending_bottom, margin.bottom)
+        Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin: margin.bottom }
+    }
+    /// 普通流堆叠。返回用掉的内容高度。
+    fn block_fill(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        _ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+    ) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let padding = edges(&style_value, "padding", cw, font_size);
+        let border = border_edges(&style_value, cw, font_size);
+        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty();
+        let mut cursor = cy;
+        let mut pending = 0.0f32;
+        let mut first = true;
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                continue;
+            }
+            let escape = self.escaping_top(kid, cw, font_size);
+            let kid_margin = edges(&self.style_of(kid), "margin", cw, font_size);
+            let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
+            let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, font_size, base, None);
+            cursor = laid.rect[1] + laid.rect[3];
+            pending = laid.bottom_margin;
+            first = false;
+        }
+        let escapes_bottom = border.bottom == 0.0 && padding.bottom == 0.0;
+        if first {
+            return 0.0;
+        }
+        let bottom = if escapes_bottom { cursor } else { cursor + pending };
+        (bottom - cy).max(0.0)
+    }
+
+    /// flex：主轴分配（basis → grow/shrink）、交叉轴对齐（含 stretch）、wrap、gap、order。
+    /// 返回用掉的内容高度。
+    fn flex_layout(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+    ) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let direction = style::keyword(&style_value, "flexDirection", "row");
+        let row_axis = direction.starts_with("row");
+        // 注意 "nowrap" 里也含 "wrap"，不能用 contains 判。
+        let wrap_value = style::keyword(&style_value, "flexWrap", "nowrap");
+        let wrap = wrap_value == "wrap" || wrap_value == "wrap-reverse";
+        // Chrome 会把 flex-end 序列化成 flow-end（对齐关键字走的是 box-alignment 词表），统一归一化。
+        let mut justify = style::keyword(&style_value, "justifyContent", "normal");
+        if justify == "normal" || justify == "flow-start" { justify = "flex-start".to_string(); }
+        if justify == "flow-end" { justify = "flex-end".to_string(); }
+        let mut align_items = style::keyword(&style_value, "alignItems", "normal");
+        if align_items == "normal" || align_items == "flow-start" { align_items = "stretch".to_string(); }
+        if align_items == "flow-end" { align_items = "flex-end".to_string(); }
+        let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
+        let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
+        let gap_main = if row_axis { column_gap } else { row_gap };
+        let gap_cross = if row_axis { row_gap } else { column_gap };
+        let main_extent = if row_axis { cw } else { ch };
+        let cross_extent = if row_axis { ch } else { cw };
+
+        struct Item {
+            index: usize,
+            grow: f32,
+            shrink: f32,
+            main: f32,
+            main_lead: f32,
+            main_trail: f32,
+            cross_lead: f32,
+            cross_trail: f32,
+            cross_css: Option<f32>,
+            align: String,
+            chrome_main: f32,
+        }
+
+        let mut order_pairs: Vec<(f32, usize)> = Vec::new();
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                continue;
+            }
+            let kid_style = self.style_of(kid);
+            order_pairs.push((style::resolved_px(&kid_style, "order", 0.0, font_size), kid));
+        }
+        order_pairs.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut items: Vec<Item> = Vec::new();
+        for (_, kid) in order_pairs {
+            let kid_style = self.style_of(kid);
+            let kid_font = self.font_size_of(kid, font_size);
+            let kid_margin = edges(&kid_style, "margin", cw, kid_font);
+            let kid_padding = edges(&kid_style, "padding", cw, kid_font);
+            let kid_border = border_edges(&kid_style, cw, kid_font);
+            let grow = style::resolved_px(&kid_style, "flexGrow", 0.0, kid_font);
+            let shrink = style::resolved_px(&kid_style, "flexShrink", 1.0, kid_font);
+            let basis_raw = style::text_of(&kid_style, "flexBasis");
+            let basis = if main_extent > 0.0 { style::resolved(&basis_raw, main_extent, kid_font) } else { style::length(&basis_raw) };
+            let size_css = if row_axis {
+                style::resolved(&style::text_of(&kid_style, "width"), cw, kid_font)
+            } else {
+                style::resolved(&style::text_of(&kid_style, "height"), if ch > 0.0 { ch } else { 0.0 }, kid_font)
+            };
+            let cross_raw = if row_axis { style::text_of(&kid_style, "height") } else { style::text_of(&kid_style, "width") };
+            let mut cross_css = if cross_raw.trim() == "auto" { None } else { style::resolved(&cross_raw, if cross_extent > 0.0 { cross_extent } else { cw }, kid_font) };
+            // 交叉轴上 border-box 的尺寸也要换成内容盒，否则合并成 border box 时会再加上一圈 chrome。
+            if let Some(value) = cross_css {
+                if style::keyword(&kid_style, "boxSizing", "content-box") == "border-box" {
+                    let chrome_cross = if row_axis {
+                        kid_padding.vertical() + kid_border.vertical()
+                    } else {
+                        kid_padding.horizontal() + kid_border.horizontal()
+                    };
+                    cross_css = Some((value - chrome_cross).max(0.0));
+                }
+            }
+            let mut align = style::keyword(&kid_style, "alignSelf", "auto");
+            if align == "flow-end" { align = "flex-end".to_string(); }
+            if align == "flow-start" { align = "flex-start".to_string(); }
+            if align == "auto" || align == "normal" { align = align_items.clone(); }
+            let box_sizing = style::keyword(&kid_style, "boxSizing", "content-box");
+            let chrome_main = if row_axis {
+                kid_padding.horizontal() + kid_border.horizontal()
+            } else {
+                kid_padding.vertical() + kid_border.vertical()
+            };
+            let mut main = basis.or(size_css).unwrap_or(-1.0);
+            if main >= 0.0 && box_sizing == "border-box" {
+                main = (main - chrome_main).max(0.0);
+            }
+            items.push(Item {
+                index: kid,
+                grow,
+                shrink,
+                main,
+                main_lead: if row_axis { kid_margin.left } else { kid_margin.top },
+                main_trail: if row_axis { kid_margin.right } else { kid_margin.bottom },
+                cross_lead: if row_axis { kid_margin.top } else { kid_margin.left },
+                cross_trail: if row_axis { kid_margin.bottom } else { kid_margin.right },
+                cross_css,
+                align,
+                chrome_main,
+            });
+        }
+
+        // 主轴 auto：量一次内容尺寸（row 用宽度，column 用高度）。
+        for slot in 0..items.len() {
+            if items[slot].main >= 0.0 {
+                continue;
+            }
+            let kid = items[slot].index;
+            let forced = if row_axis { None } else { None };
+            let laid = self.layout_box(kid, 0.0, 0.0, cw, font_size, base, forced);
+            items[slot].main = if row_axis {
+                (laid.content[2]).max(0.0)
+            } else {
+                (laid.content[3]).max(0.0)
+            };
+        }
+
+        // 分行。
+        let limit = if main_extent > 0.0 { main_extent } else { f32::INFINITY };
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let mut used = 0.0f32;
+        for slot in 0..items.len() {
+            let outer = items[slot].main + items[slot].main_lead + items[slot].main_trail + items[slot].chrome_main;
+            let extra = if current.is_empty() { outer } else { outer + gap_main };
+            if wrap && !current.is_empty() && used + extra > limit + 0.01 {
+                lines.push(std::mem::take(&mut current));
+                used = outer;
+            } else {
+                used += extra;
+            }
+            current.push(slot);
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+
+        // 每行分配剩余主轴向空间。
+        for line in &lines {
+            let mut total = 0.0f32;
+            for slot in line {
+                total += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
+            }
+            if line.len() > 1 { total += gap_main * (line.len() as f32 - 1.0); }
+            let free = limit - total;
+            let grow_sum: f32 = line.iter().map(|slot| items[*slot].grow).sum();
+            let shrink_sum: f32 = line.iter().map(|slot| items[*slot].shrink * items[*slot].main).sum();
+            if free > 0.01 && grow_sum > 0.0 {
+                for slot in line {
+                    let share = items[*slot].grow / grow_sum;
+                    items[*slot].main += free * share;
+                }
+            } else if free < -0.01 && shrink_sum > 0.0 {
+                for slot in line {
+                    let weight = items[*slot].shrink * items[*slot].main;
+                    items[*slot].main = (items[*slot].main - (-free) * weight / shrink_sum).max(0.0);
+                }
+            }
+        }
+
+        // 交叉轴游标：row 从 cy 往下排，column 从 cx 往右排（多行时换的是这一轴）。
+        let mut cursor_cross = if row_axis { cy } else { cx };
+        let cross_start = cursor_cross;
+        for (line_index, line) in lines.iter().enumerate() {
+            // 交叉轴自然尺寸：有显式值用它，否则按已定主轴尺寸量一次内容。
+            // natural 按 item 下标存（line 里存的是全局 slot，不能拿局部序当索引）。
+            let mut natural: Vec<f32> = vec![0.0; items.len()];
+            for slot in line {
+                let item = &items[*slot];
+                let value = match item.cross_css {
+                    Some(size) => size,
+                    None => {
+                        let forced = if row_axis {
+                            Some((item.main, None))
+                        } else {
+                            Some(((cw - item.cross_lead - item.cross_trail).max(0.0), None))
+                        };
+                        let laid = self.layout_box(item.index, 0.0, 0.0, cw, font_size, base, forced);
+                        if row_axis { laid.content[3] } else { laid.content[3] }
+                    }
+                };
+                natural[*slot] = value + item.cross_lead + item.cross_trail;
+            }
+            // nowrap 只有一行：这一行的交叉尺寸就是容器的交叉尺寸（stretch/center 才有着力点）。
+            let mut line_cross = if !wrap && cross_extent > 0.0 { cross_extent } else { 0.0 };
+            for slot in line { line_cross = line_cross.max(natural[*slot]); }
+
+            let count = line.len();
+            let mut main_used = 0.0f32;
+            for slot in line {
+                main_used += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
+            }
+            let gaps = if count > 1 { gap_main * (count as f32 - 1.0) } else { 0.0 };
+            let rest = (limit - main_used - gaps).max(0.0);
+            let (mut start, mut between) = (0.0f32, 0.0f32);
+            match justify.as_str() {
+                "flex-end" | "end" | "right" => start = rest,
+                "center" => start = rest / 2.0,
+                "space-between" => {
+                    if count > 1 { between = rest / (count as f32 - 1.0); }
+                }
+                "space-around" => {
+                    if count > 0 {
+                        let unit = rest / count as f32;
+                        start = unit / 2.0;
+                        between = unit;
+                    }
+                }
+                "space-evenly" => {
+                    if count > 0 {
+                        let unit = rest / (count as f32 + 1.0);
+                        start = unit;
+                        between = unit;
+                    }
+                }
+                _ => {}
+            }
+
+            let mut main_cursor = start;
+            for (slot_index, slot) in line.iter().enumerate() {
+                let item = &items[*slot];
+                let outer_cross = line_cross - item.cross_lead - item.cross_trail;
+                let cross_used = if item.align == "stretch" && item.cross_css.is_none() {
+                    outer_cross.max(0.0)
+                } else {
+                    natural[*slot] - item.cross_lead - item.cross_trail
+                };
+                let cross_offset = match item.align.as_str() {
+                    "center" => (line_cross - (cross_used + item.cross_lead + item.cross_trail)) / 2.0,
+                    "flex-end" | "end" => line_cross - (cross_used + item.cross_lead + item.cross_trail),
+                    _ => 0.0,
+                };
+                let main_pos = main_cursor + item.main_lead;
+                let cross_pos = cursor_cross + item.cross_lead + cross_offset;
+                let (bx, by) = if row_axis { (cx + main_pos, cross_pos) } else { (cross_pos, cy + main_pos) };
+                let forced = if row_axis {
+                    Some((item.main, Some(cross_used)))
+                } else {
+                    Some((cross_used, Some(item.main)))
+                };
+                if std::env::var("TYPORA_DEBUG_FLEX").is_ok() {
+                    eprintln!("[flex] row={row_axis} item={} line_cross={line_cross} natural={} cross_used={cross_used} main={} align={}", self.nodes[item.index].path, natural[*slot], item.main, item.align);
+                }
+                self.layout_box(item.index, bx, by, cw, font_size, base, forced);
+                main_cursor += item.main + item.main_lead + item.main_trail + item.chrome_main + gap_main + between;
+                let _ = slot_index;
+            }
+            cursor_cross += line_cross;
+            if line_index + 1 < lines.len() { cursor_cross += gap_cross; }
+        }
+
+        if row_axis {
+            (cursor_cross - cy).max(0.0)
         } else {
-            margin.bottom
+            // column：高度是主轴总长（auto 高度时就是各行内容之和）。
+            let mut main_total = 0.0f32;
+            for (line_index, line) in lines.iter().enumerate() {
+                let mut total = 0.0f32;
+                for slot in line {
+                    total += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
+                }
+                if line.len() > 1 { total += gap_main * (line.len() as f32 - 1.0); }
+                main_total = main_total.max(total);
+                if line_index + 1 < lines.len() { main_total += gap_cross; }
+            }
+            let _ = cross_start;
+            main_total.max(0.0)
+        }
+    }
+
+    /// 绝对定位：containing block 是最近定位祖先的 padding box。
+    fn layout_absolute(&mut self, index: usize, base: [f32; 4], font: f32) -> Laid {
+        if self.is_display_none(index) {
+            return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
+        }
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let margin = edges(&style_value, "margin", base[2], font_size);
+        let padding = edges(&style_value, "padding", base[2], font_size);
+        let border = border_edges(&style_value, base[2], font_size);
+        let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
+        let chrome = padding.horizontal() + border.horizontal();
+        let chrome_v = padding.vertical() + border.vertical();
+        let left = style::resolved(&style::text_of(&style_value, "left"), base[2], font_size);
+        let right = style::resolved(&style::text_of(&style_value, "right"), base[2], font_size);
+        let top = style::resolved(&style::text_of(&style_value, "top"), base[3], font_size);
+        let bottom = style::resolved(&style::text_of(&style_value, "bottom"), base[3], font_size);
+        let width_css = style::resolved(&style::text_of(&style_value, "width"), base[2], font_size);
+        let height_css = style::resolved(&style::text_of(&style_value, "height"), base[3], font_size);
+
+        let content_w = match width_css {
+            Some(value) => {
+                let mut inner = value;
+                if box_sizing == "border-box" { inner -= chrome; }
+                inner.max(0.0)
+            }
+            None => match (left, right) {
+                (Some(l), Some(r)) => (base[2] - l - r - margin.horizontal() - chrome).max(0.0),
+                _ => (base[2] - margin.horizontal() - chrome).max(0.0),
+            },
         };
-        Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin }
+        let content_h = match height_css {
+            Some(value) => {
+                let mut inner = value;
+                if box_sizing == "border-box" { inner -= chrome_v; }
+                inner.max(0.0)
+            }
+            None => match (top, bottom) {
+                (Some(t), Some(b)) => (base[3] - t - b - margin.vertical() - chrome_v).max(0.0),
+                _ => 0.0,
+            },
+        };
+        let border_x = match (left, right) {
+            (Some(value), _) => base[0] + value + margin.left,
+            (None, Some(value)) => base[0] + base[2] - value - margin.right - (content_w + chrome),
+            _ => base[0] + margin.left,
+        };
+        let border_y = match (top, bottom) {
+            (Some(value), _) => base[1] + value + margin.top,
+            (None, Some(value)) => base[1] + base[3] - value - margin.bottom - (content_h + chrome_v),
+            _ => base[1] + margin.top,
+        };
+        let forced_h = if height_css.is_some() || (top.is_some() && bottom.is_some()) { Some(content_h) } else { None };
+        self.layout_box(index, border_x, border_y, base[2], font, Some(base), Some((content_w, forced_h)))
     }
 }
+
 pub fn run(request: &Request) -> Response {
     let mut children: HashMap<Option<String>, Vec<usize>> = HashMap::new();
     for (index, node) in request.nodes.iter().enumerate() {
@@ -394,15 +629,13 @@ pub fn run(request: &Request) -> Response {
         children,
         out: (0..request.nodes.len()).map(|_| None).collect(),
     };
-    // display:none 的元素不参与布局，但 Chrome 也会给它一个 0 盒；
-    // 这里照样产出，免得判定把「没产出」算成「缺节点」。
     for index in 0..engine.nodes.len() {
         if engine.is_display_none(index) {
             engine.record(index, [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]);
         }
     }
-    let roots: Vec<usize> = engine.children.get(&None).cloned().unwrap_or_default();
     let viewport_base = [0.0, 0.0, request.viewport.width, request.viewport.height];
+    let roots: Vec<usize> = engine.children.get(&None).cloned().unwrap_or_default();
     for root in roots {
         if engine.is_out_of_flow(root) {
             engine.layout_absolute(root, viewport_base, 16.0);
@@ -411,7 +644,7 @@ pub fn run(request: &Request) -> Response {
         let root_style = engine.style_of(root);
         let root_margin = edges(&root_style, "margin", request.viewport.width, 16.0);
         let root_y = engine.escaping_top(root, request.viewport.width, 16.0);
-        engine.layout_block(root, root_margin.left, root_y, request.viewport.width, 16.0, None);
+        engine.layout_box(root, root_margin.left, root_y, request.viewport.width, 16.0, None, None);
     }
     let nodes_out: Vec<Box0> = engine.out.into_iter().flatten().collect();
     Response { version: 0, engine: "typora-layout-rust".to_string(), nodes: nodes_out }

@@ -17,7 +17,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const goldenDir = path.join(root, "golden");
 
 function parseArgs(argv) {
-  const out = { tolerance: 0.5, all: false, canary: false, skipPseudo: false, layoutOnly: false };
+  const out = { tolerance: 0.5, all: false, canary: false, skipPseudo: false, layoutOnly: false, useLayout: false };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--all") out.all = true;
@@ -27,6 +27,7 @@ function parseArgs(argv) {
     else if (key === "--tolerance") out.tolerance = Number(argv[++i]);
     else if (key === "--skip-pseudo") out.skipPseudo = true;
     else if (key === "--layout-only") out.layoutOnly = true;
+    else if (key === "--use-layout") out.useLayout = true;
   }
   return out;
 }
@@ -69,7 +70,9 @@ function validate(doc, file, layoutOnly = false) {
   return errors;
 }
 
-function compare(golden, candidate, tolerance, skipPseudo = false) {
+// useLayout：黄金里的 layout 是「未变换布局盒」，rect 是视觉盒。
+// 布局内核只该对 layout 负责，拿视觉盒判会把 transform 用例判成永远不过。
+function compare(golden, candidate, tolerance, skipPseudo = false, useLayout = false) {
   const byPath = new Map(candidate.nodes.map((node) => [node.path, node]));
   // 伪元素不是布局节点：内核不产出它们，判定时两边一起排除，免得把「缺」算成错。
   const want = skipPseudo ? golden.nodes.filter((node) => !node.path.includes("::")) : golden.nodes;
@@ -80,16 +83,17 @@ function compare(golden, candidate, tolerance, skipPseudo = false) {
     const got = byPath.get(expected.path);
     if (!got) { missing.push(expected.path); continue; }
     let max = 0;
-    for (let i = 0; i < 4; i += 1) max = Math.max(max, Math.abs(expected.rect[i] - got.rect[i]));
+    const reference = useLayout && Array.isArray(expected.layout) ? expected.layout : expected.rect;
+    for (let i = 0; i < 4; i += 1) max = Math.max(max, Math.abs(reference[i] - got.rect[i]));
     if (max > tolerance) deltas.push({ path: expected.path, delta: max });
   }
   const extra = candidate.nodes.filter((node) => !known.has(node.path)).map((node) => node.path);
   return { missing, extra, deltas };
 }
 
-function judge(golden, candidate, tolerance, skipPseudo = false, layoutOnly = false) {
+function judge(golden, candidate, tolerance, skipPseudo = false, layoutOnly = false, useLayout = false) {
   const errors = validate(candidate, "candidate", layoutOnly);
-  const diff = compare(golden, candidate, tolerance, skipPseudo);
+  const diff = compare(golden, candidate, tolerance, skipPseudo, useLayout);
   const pass = errors.length === 0 && diff.missing.length === 0 && diff.extra.length === 0 && diff.deltas.length === 0;
   return { pass, errors, diff };
 }
@@ -148,7 +152,7 @@ for (const file of files) {
     continue;
   }
   const candidate = config.candidate ? load(config.candidate) : golden;
-  const result = judge(golden, candidate, config.tolerance, config.skipPseudo, config.layoutOnly);
+  const result = judge(golden, candidate, config.tolerance, config.skipPseudo, config.layoutOnly, config.useLayout);
   if (!result.pass) failed += 1;
   report(path.relative(root, file) + " · " + golden.nodes.length + " 节点", result);
 }

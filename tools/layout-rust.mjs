@@ -87,7 +87,8 @@ for (const id of cases) {
     "--candidate", candidateFile,
     "--tolerance", String(args.tolerance),
     "--skip-pseudo",
-    "--layout-only"
+    "--layout-only",
+    "--use-layout"
   ], { encoding: "utf8" });
   const output = String(verify.stdout || "").trim().split(/\r?\n/);
   const head = output.find((line) => line.startsWith("PASS ") || line.startsWith("FAIL ")) || ("ERROR " + id);
