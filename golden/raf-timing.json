@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:27:26.121Z",
+  "capturedAt": "2026-12-07T22:32:16.579Z",
   "nodes": [
     {
       "path": "body",
@@ -50,7 +50,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -192,7 +194,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -350,7 +354,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -521,7 +527,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [
@@ -692,7 +700,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [
@@ -863,7 +873,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [
@@ -1034,7 +1046,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [
@@ -1205,7 +1219,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [

@@ -134,3 +134,17 @@
 `inline-flex` 的基线取第一个 item 的基线时，还要带上它在交叉轴上的对齐偏移
 （`align-items: center` 时圆点底边在 10.5，而我用的是它的高度 7）。Chrome 的等效值落在 8.86，
 既不是 7 也不是 10.5，还需要一组对照实验把这条规则钉住。
+
+### 两个「实测对不上」的冲突（记下来，别重复试）
+
+1. **strut 上沿**：用「块里放零高 inline-block」量 Times 16px 得到 14（`fontMetrics.strutAscent`），
+   但 `inline-flex-trim` 里倒推 body 首行的 strut 上沿是 17。两者差 3px。
+   现在内核仍用 `canvas ascent + 半行距`（14 + 0），`strutAscent` 只抽进黄金、**没有启用**。
+   要钉住这条，得先弄清那 3px 是不是来自行盒被行内块顶高（行盒上沿可以低于块内容顶）。
+
+2. **inline-flex 基线**：对照实验（`display:inline-flex; height:14px; align-items:center` 放 7px 圆点）
+   量到基线在 10.5（= 交叉轴偏移 3.5 + 底边 7）；但 `inline-flex-trim` 的 `div[3]` 反向推出 7.5。
+   差值正好也是 3px。当前实现取「子盒自身基线、不含交叉轴偏移」，残差 1.0px。
+
+3 和 3 都指向同一件事：**行盒在竖直方向的起点不是块的内容顶**。这两条凑到一起反而更像同一个 bug 的两次投影，
+下一步应该用一条同时含大字号行内块与 inline-flex 的用例，一次把「行盒上沿」钉死。

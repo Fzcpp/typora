@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:27:14.737Z",
+  "capturedAt": "2026-12-07T22:32:05.306Z",
   "nodes": [
     {
       "path": "body",
@@ -50,7 +50,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -217,7 +219,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -397,7 +401,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -541,7 +547,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -678,7 +686,9 @@
       "inline": [],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "bitmap": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAd0lEQVR4AezRwQmAMAwF0JBJXEBxB0dwDXEYF3ACdxEXsJM0vRcCH1pKKb/wDw05JC9q92Y1Mx+/1YxK548Dlh6Igs0E12kRJLpfggQdnCdGpbw+CnoyaJ2CqJTXN47gGz5BEp9TkHhieX0cwXyzVn8Klkp3L5gAAAD//+8W5y0AAAAGSURBVAMAKtqm9cx5iS4AAAAASUVORK5CYII=",
@@ -827,7 +837,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -964,7 +976,9 @@
       "inline": [],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "bitmap": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAd0lEQVR4AezRwQmAMAwF0JBJXEBxB0dwDXEYF3ACdxEXsJM0vRcCH1pKKb/wDw05JC9q92Y1Mx+/1YxK548Dlh6Igs0E12kRJLpfggQdnCdGpbw+CnoyaJ2CqJTXN47gGz5BEp9TkHhieX0cwXyzVn8Klkp3L5gAAAD//+8W5y0AAAAGSURBVAMAKtqm9cx5iS4AAAAASUVORK5CYII=",
@@ -1113,7 +1127,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -1250,7 +1266,9 @@
       "inline": [],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "bitmap": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAd0lEQVR4AezRwQmAMAwF0JBJXEBxB0dwDXEYF3ACdxEXsJM0vRcCH1pKKb/wDw05JC9q92Y1Mx+/1YxK548Dlh6Igs0E12kRJLpfggQdnCdGpbw+CnoyaJ2CqJTXN47gGz5BEp9TkHhieX0cwXyzVn8Klkp3L5gAAAD//+8W5y0AAAAGSURBVAMAKtqm9cx5iS4AAAAASUVORK5CYII=",
@@ -1405,7 +1423,9 @@
       ],
       "fontMetrics": {
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -1576,7 +1596,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [
@@ -1747,7 +1769,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [
@@ -1918,7 +1942,9 @@
       ],
       "fontMetrics": {
         "ascent": 24,
-        "descent": 7
+        "descent": 7,
+        "strutAscent": 24,
+        "normalLineHeight": 31
       },
       "painted": true,
       "layout": [

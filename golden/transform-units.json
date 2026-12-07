@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:27:33.614Z",
+  "capturedAt": "2026-12-07T22:32:24.024Z",
   "nodes": [
     {
       "path": "body",
@@ -73,6 +73,7 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
+        "strutAscent": 18,
         "normalLineHeight": 23
       },
       "painted": true,
@@ -225,7 +226,9 @@
       ],
       "fontMetrics": {
         "ascent": 86,
-        "descent": 21
+        "descent": 21,
+        "strutAscent": 88,
+        "normalLineHeight": 111
       },
       "painted": true,
       "layout": [
@@ -394,7 +397,9 @@
       ],
       "fontMetrics": {
         "ascent": 86,
-        "descent": 21
+        "descent": 21,
+        "strutAscent": 88,
+        "normalLineHeight": 111
       },
       "painted": true,
       "layout": [
@@ -533,7 +538,9 @@
       "inline": [],
       "fontMetrics": {
         "ascent": 86,
-        "descent": 21
+        "descent": 21,
+        "strutAscent": 88,
+        "normalLineHeight": 111
       },
       "painted": true,
       "layout": [
@@ -713,7 +720,9 @@
       ],
       "fontMetrics": {
         "ascent": 86,
-        "descent": 21
+        "descent": 21,
+        "strutAscent": 88,
+        "normalLineHeight": 111
       },
       "painted": true,
       "layout": [
@@ -858,6 +867,7 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
+        "strutAscent": 18,
         "normalLineHeight": 23
       },
       "painted": true,
@@ -998,6 +1008,7 @@
       "fontMetrics": {
         "ascent": 11,
         "descent": 3,
+        "strutAscent": 11,
         "normalLineHeight": 15
       },
       "painted": true,
@@ -1155,6 +1166,7 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
+        "strutAscent": 18,
         "normalLineHeight": 23
       },
       "painted": true,
@@ -1295,6 +1307,7 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
+        "strutAscent": 18,
         "normalLineHeight": 23
       },
       "painted": true,

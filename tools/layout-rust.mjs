@@ -51,7 +51,8 @@ const requestOf = (golden) => ({
       text: node.text || "",
       style: node.style || {},
       ...(node.textMetrics ? { textMetrics: node.textMetrics } : {}),
-      ...(node.inline ? { inline: node.inline } : {})
+      ...(node.inline ? { inline: node.inline } : {}),
+      ...(node.fontMetrics ? { fontMetrics: node.fontMetrics } : {})
     }))
 });
 

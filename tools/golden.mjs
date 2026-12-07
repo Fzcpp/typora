@@ -189,24 +189,27 @@ function collect() {
     const m = measureCtx.measureText("Hg");
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    let normal = null;
-    if (cs.lineHeight === "normal") {
-      let probe = document.getElementById("typora-line-probe");
-      if (!probe) {
-        probe = document.createElement("span");
-        probe.id = "typora-line-probe";
-        probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;display:inline-block";
-        probe.textContent = "Hg";
-        document.body.appendChild(probe);
-      }
-      probe.style.font = font;
-      probe.style.lineHeight = "normal";
-      normal = Math.round(probe.getBoundingClientRect().height * 100) / 100;
-    }
+    // strut 的上沿单独量：一个块里放零高 inline-block，它的 top 就是这一行的基线，
+    // 减去块的内容顶就是 strut ascent。canvas 的 fontBoundingBoxAscent 和它不是一回事
+    // （Times 16px：canvas 14，Chrome 排出来 17）。
+    const host = document.createElement("div");
+    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
+    host.style.font = font;
+    host.style.lineHeight = "normal";
+    host.textContent = "Hg";
+    const probe = document.createElement("span");
+    probe.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+    host.appendChild(probe);
+    document.body.appendChild(host);
+    const hostRect = host.getBoundingClientRect();
+    const strutAscent = probe.getBoundingClientRect().top - hostRect.top;
+    const normal = hostRect.height;
+    host.remove();
     return {
       ascent: Math.round(ascent * 100) / 100,
       descent: Math.round(descent * 100) / 100,
-      ...(normal == null ? {} : { normalLineHeight: normal })
+      strutAscent: Math.round(strutAscent * 100) / 100,
+      normalLineHeight: Math.round(normal * 100) / 100
     };
   };
   const textLines = (el, cs) => {
