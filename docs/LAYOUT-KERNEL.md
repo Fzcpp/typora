@@ -233,3 +233,14 @@
 
 效果：`inline-flex-trim` 从 Δ2 到 **0.01px**，全量 **58/61**。
 剩余 3：`ui-controls` 1、`background-sizing` 2、`flex-wrap-rows` 2。
+
+### 交叉轴按边框盒算（有效，+1 例）
+
+`<button>` 有 UA 默认内边距，`box-sizing: border-box` 下内容盒是 36×26、边框盒是 48×28。
+我们内容盒算对了，但**行交叉尺寸与对齐用的是内容盒**，于是第一行只有 26 高，第二行整体上移 2px。
+
+修法：`Item` 增加 `chrome_cross`，`natural`（行高与对齐的依据）用**边框盒**，
+而 `forced` 传给 `layout_box` 的仍是内容盒（`cross_used - chrome_cross`）。
+
+效果：`background-sizing` 转绿，`flex-wrap-rows` Δ2 → Δ1，全量 **58 → 59/61**。
+剩余 2：`flex-wrap-rows` 1（按钮 y 差 1）、`ui-controls` 2（label 里的 checkbox）。

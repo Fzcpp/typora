@@ -1281,6 +1281,8 @@ impl Engine {
             cross_css: Option<f32>,
             align: String,
             chrome_main: f32,
+            /// 交叉轴上的内边距 + 边框：行高与对齐按**边框盒**算，强制尺寸按内容盒传。
+            chrome_cross: f32,
         }
 
         // 条目顺序：inline 序列（文本段 + 元素）优先，没有就退回子元素。
@@ -1346,6 +1348,7 @@ impl Engine {
                         cross_css: entry.cross,
                         align: align_items.clone(),
                         chrome_main: 0.0,
+                        chrome_cross: 0.0,
                     });
                     continue;
                 }
@@ -1387,6 +1390,11 @@ impl Engine {
             } else {
                 kid_padding.vertical() + kid_border.vertical()
             };
+            let chrome_cross = if row_axis {
+                kid_padding.vertical() + kid_border.vertical()
+            } else {
+                kid_padding.horizontal() + kid_border.horizontal()
+            };
             let mut main = basis.or(size_css).unwrap_or(-1.0);
             if main >= 0.0 && box_sizing == "border-box" {
                 main = (main - chrome_main).max(0.0);
@@ -1403,6 +1411,7 @@ impl Engine {
                 cross_css,
                 align,
                 chrome_main,
+                chrome_cross,
             });
         }
 
@@ -1486,7 +1495,8 @@ impl Engine {
                         if row_axis { laid.content[3] } else { laid.content[3] }
                     }
                 };
-                natural[*slot] = value + item.cross_lead + item.cross_trail;
+                // 行高与对齐按边框盒：content 尺寸 + 交叉轴 chrome。
+                natural[*slot] = value + item.cross_lead + item.cross_trail + item.chrome_cross;
             }
             // nowrap 只有一行：这一行的交叉尺寸就是容器的交叉尺寸（stretch/center 才有着力点）。
             let mut line_cross = if !wrap && cross_extent > 0.0 { cross_extent } else { 0.0 };
@@ -1526,11 +1536,12 @@ impl Engine {
             let mut main_cursor = start;
             for (slot_index, slot) in line.iter().enumerate() {
                 let item = &items[*slot];
-                let outer_cross = line_cross - item.cross_lead - item.cross_trail;
+                // cross_used 是**内容**尺寸（forced 传的是内容盒）。
+                let outer_cross = line_cross - item.cross_lead - item.cross_trail - item.chrome_cross;
                 let cross_used = if item.align == "stretch" && item.cross_css.is_none() {
                     outer_cross.max(0.0)
                 } else {
-                    natural[*slot] - item.cross_lead - item.cross_trail
+                    (natural[*slot] - item.cross_lead - item.cross_trail - item.chrome_cross).max(0.0)
                 };
                 let cross_offset = match item.align.as_str() {
                     "center" => (line_cross - (cross_used + item.cross_lead + item.cross_trail)) / 2.0,
