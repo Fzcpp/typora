@@ -71,7 +71,7 @@ function collect() {
     "borderTopColor", "borderRightColor", "borderBottomColor", "borderLeftColor",
     "borderTopStyle", "borderRightStyle", "borderBottomStyle", "borderLeftStyle",
     "borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius",
-    "backgroundClip", "backgroundOrigin",
+    "backgroundClip", "backgroundOrigin", "backgroundSize", "backgroundPosition", "backgroundRepeat",
     "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight",
     "color", "backgroundColor", "backgroundImage", "borderRadius",
     "transform", "transformOrigin", "flexDirection", "flexWrap", "justifyContent",
