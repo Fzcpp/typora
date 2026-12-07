@@ -1,0 +1,54 @@
+/**
+ * 黄金盒树 → gl2 像素。
+ * 不跑布局：坐标直接来自 golden/<case>.json。
+ */
+import { createRectRenderer, isTransparent } from "./gl/renderer.js";
+import { parseColor } from "./background.js";
+
+const response = await fetch(new URL("./golden.json", document.baseURI));
+if (!response.ok) throw new Error("[typora] 读取 golden.json 失败: HTTP " + response.status);
+const golden = await response.json();
+const viewport = golden.viewport || { width: 800, height: 600 };
+
+const canvas = document.createElement("canvas");
+canvas.width = viewport.width;
+canvas.height = viewport.height;
+canvas.style.width = viewport.width + "px";
+canvas.style.height = viewport.height + "px";
+canvas.style.display = "block";
+document.body.appendChild(canvas);
+
+const gl = canvas.getContext("webgl2", {
+  alpha: false,
+  antialias: false,
+  depth: false,
+  stencil: false,
+  preserveDrawingBuffer: true
+});
+if (!gl) throw new Error("[typora] WebGL2 不可用");
+
+const renderer = createRectRenderer(gl, viewport.width, viewport.height);
+const body = golden.nodes.find((node) => node.path === "body");
+renderer.clear(parseColor(body && body.style ? body.style.backgroundColor : "#000"));
+
+let drawn = 0;
+for (const node of golden.nodes) {
+  if (!node.painted) continue;
+  const style = node.style || {};
+  const [x, y, w, h] = node.rect || [];
+  if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) continue;
+  if (!isTransparent(style.backgroundColor)) {
+    renderer.fill(node.rect, parseColor(style.backgroundColor));
+    drawn += 1;
+  }
+  renderer.border(node.rect, style);
+}
+
+globalThis.__typoraRender = {
+  engine: "typora",
+  mode: "gl2-rect",
+  golden,
+  canvas,
+  gl,
+  drawn
+};

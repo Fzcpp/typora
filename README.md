@@ -36,12 +36,18 @@ node tools/verify-boxes.mjs --all
 # T0 空壳：组装页面并读回背景像素
 node tools/build-page.mjs --case box-sizing
 node tools/smoke.mjs --case box-sizing
+
+# T1 gl2 矩形：吃黄金盒树出图，遮文字后与原版对拍
+node tools/render-golden.mjs --case box-sizing
+node tools/render-golden.mjs --case radius-shadow   # 圆角/阴影未实现，应 FAIL
 ```
 
 ## 状态
 
-- S0 契约 v0：盒树 schema、IR 草稿、度量接口；10 个黄金场景（flex / grid / IFC / table / margin-collapse）
-- T0 空壳：`src/boot.js` 读 compiled.json，用 WebGL2 铺文档背景；`build-page` + `smoke` 在 box-sizing / inline-boxes 上读回 Δ0
-- S1 gl2 / S2 布局 / S3 文字 / Rust：未开始
+- S0 契约 v0：盒树 schema、IR 草稿、度量接口；60 个黄金样本（全量判定用例）
+- T0 空壳：`src/boot.js` 读 compiled.json，用 WebGL2 铺文档背景；`build-page` + `smoke` 读回 Δ0
+- T1 gl2 矩形：背景 + 四边实线/虚线边框；`box-sizing`、`absolute-inset` 0.00%（遮文字，最大连通块 0）
+- 已知缺口：圆角、阴影、渐变、边框斜接——`border-sides` 98px、`radius-shadow` 948px、`background-layers` 16198px（最大连通块）
+- S2 布局 / S3 文字 / Rust：未开始
 
 目标、达门与每轮循环见 `../switch/docs/GOAL-typora.md`，分层与并行边界见 `../switch/docs/ARCHITECTURE.md`。

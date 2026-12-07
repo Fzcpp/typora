@@ -1,5 +1,10 @@
 # 契约变更记录
 
+## v0.1 · 2026-12-08
+
+- 盒树补采边框颜色/样式/圆角、background-clip/origin
+- 黄金样本扩到全量 60 例
+
 ## v0 · 2026-12-08
 
 - 盒树 schema：path / rect / content / text / textRects / painted / style
