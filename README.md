@@ -58,7 +58,8 @@ node tools/render-golden.mjs --case radius-shadow   # 圆角/阴影未实现，�
 - T1j 背景尺寸：每层独立 size/position/repeat，`background-sizing` 0.06%
 - T1k 伪元素：::before/::after 进黄金盒树，`pseudo-content` 0.00%
 - T1l 变换继承与裁剪矩阵：`canvas-in-frame` 0.00%
-- 全量扫描：60 个样本 **55 PASS / 5 FAIL**，缺口见 [docs/RENDER-GAPS.md](docs/RENDER-GAPS.md)
+- T1m 背景裁切与 `color(srgb)`：`background-clip`、`dom-runtime` 0.00%
+- 全量扫描：60 个样本 **57 PASS / 3 FAIL**，缺口见 [docs/RENDER-GAPS.md](docs/RENDER-GAPS.md)
 - 已知缺口：变换、裁剪、图片；60 例全量尚未覆盖
 - S2 布局 / S3 文字 / Rust：未开始
 

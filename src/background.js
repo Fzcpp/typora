@@ -6,6 +6,11 @@
 export function parseColorAlpha(input) {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0, 0];
+  const srgb = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)$/.exec(text);
+  if (srgb) {
+    const alpha = srgb[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(srgb[4])));
+    return [Number(srgb[1]), Number(srgb[2]), Number(srgb[3]), alpha];
+  }
   const rgb = parseColor(text);
   const match = /^rgba\(([^)]+)\)$/.exec(text);
   if (match) {
@@ -19,6 +24,8 @@ export function parseColorAlpha(input) {
 export function parseColor(input) {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0];
+  const srgb = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*[\d.]+)?\)$/.exec(text);
+  if (srgb) return [Number(srgb[1]), Number(srgb[2]), Number(srgb[3])];
   if (text[0] === "#") {
     const hex = text.slice(1);
     if (hex.length === 3) {

@@ -452,6 +452,33 @@ function parseGradients(value, rect) {
   }).filter(Boolean);
 }
 
+function backgroundBox(rect, style) {
+  const clip = String(style.backgroundClip || "border-box");
+  const inset = (name) => Number.parseFloat(style[name]) || 0;
+  let left = 0;
+  let top = 0;
+  let right = 0;
+  let bottom = 0;
+  if (clip === "padding-box" || clip === "content-box") {
+    left += inset("borderLeftWidth");
+    top += inset("borderTopWidth");
+    right += inset("borderRightWidth");
+    bottom += inset("borderBottomWidth");
+  }
+  if (clip === "content-box") {
+    left += inset("paddingLeft");
+    top += inset("paddingTop");
+    right += inset("paddingRight");
+    bottom += inset("paddingBottom");
+  }
+  return [
+    rect[0] + left,
+    rect[1] + top,
+    Math.max(0, rect[2] - left - right),
+    Math.max(0, rect[3] - top - bottom)
+  ];
+}
+
 function backgroundSize(size, rect) {
   const parts = String(size || "auto").trim().split(/\s+/);
   const one = (token, base) => {
@@ -919,6 +946,8 @@ export function createRectRenderer(gl, width, height) {
   };
 
   const drawBackgrounds = (rect, radii, style) => {
+    // background-clip:text 需要字形遮罩（T2）；现在画整盒会把标题变成一条渐变块。
+    if (String(style.backgroundClip || "").includes("text")) return false;
     const images = splitTopLevel(style.backgroundImage || "");
     if (!images.length) return false;
     const sizes = splitTopLevel(style.backgroundSize || "auto");
@@ -975,12 +1004,15 @@ export function createRectRenderer(gl, width, height) {
         if (!shadows[index].inset) drawShadow(rect, radii, shadows[index]);
       }
       let painted = false;
-      if (!isTransparent(style.backgroundColor)) {
-        fill(rect, parseColor(style.backgroundColor), radii);
+      const paintRect = backgroundBox(rect, style);
+      const paintRadii = String(style.backgroundClip || "border-box") === "border-box" ? radii : ZERO_RADII;
+      const tint = parseColorAlpha(style.backgroundColor);
+      if (tint[3] > 0) {
+        fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
         painted = true;
       }
       // 背景图层：先写的在上，倒序画；每层自己处理 size / position / repeat。
-      if (drawBackgrounds(rect, radii, style)) painted = true;
+      if (drawBackgrounds(paintRect, paintRadii, style)) painted = true;
       // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
         const shadow = shadows[index];
