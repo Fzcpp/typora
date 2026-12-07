@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:55:00.810Z",
+  "capturedAt": "2026-12-07T23:00:20.247Z",
   "nodes": [
     {
       "path": "body",
@@ -73,8 +73,8 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
-        "strutAscent": 18,
-        "normalLineHeight": 23
+        "strutAscent": 21,
+        "normalLineHeight": 26
       },
       "painted": true,
       "layout": [
@@ -227,8 +227,8 @@
       "fontMetrics": {
         "ascent": 86,
         "descent": 21,
-        "strutAscent": 88,
-        "normalLineHeight": 111
+        "strutAscent": 102,
+        "normalLineHeight": 127
       },
       "painted": true,
       "layout": [
@@ -541,8 +541,8 @@
       "fontMetrics": {
         "ascent": 86,
         "descent": 21,
-        "strutAscent": 88,
-        "normalLineHeight": 111
+        "strutAscent": 102,
+        "normalLineHeight": 127
       },
       "painted": true,
       "layout": [
@@ -871,8 +871,8 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
-        "strutAscent": 18,
-        "normalLineHeight": 23
+        "strutAscent": 21,
+        "normalLineHeight": 26
       },
       "painted": true,
       "layout": [
@@ -1012,8 +1012,8 @@
       "fontMetrics": {
         "ascent": 11,
         "descent": 3,
-        "strutAscent": 11,
-        "normalLineHeight": 15
+        "strutAscent": 13,
+        "normalLineHeight": 17
       },
       "painted": true,
       "layout": [
@@ -1170,8 +1170,8 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
-        "strutAscent": 18,
-        "normalLineHeight": 23
+        "strutAscent": 21,
+        "normalLineHeight": 26
       },
       "painted": true,
       "layout": [
@@ -1311,8 +1311,8 @@
       "fontMetrics": {
         "ascent": 18,
         "descent": 4,
-        "strutAscent": 18,
-        "normalLineHeight": 23
+        "strutAscent": 21,
+        "normalLineHeight": 26
       },
       "painted": true,
       "layout": [

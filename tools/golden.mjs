@@ -185,7 +185,9 @@ function collect() {
     if ("letterSpacing" in measureCtx) {
       measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
     }
-    const text = sample && sample.trim() ? sample : "Hg";
+    // 没有自身文本的元素，样本里要带一个 CJK 字：body 这类元素的行盒在含 CJK 的行里
+    // 用的是回退字体的度量（16px 的 Times + 汉字：拉丁 14，回退 17）。
+    const text = sample && sample.trim() ? sample : "中Hg";
     const m = measureCtx.measureText(text);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);

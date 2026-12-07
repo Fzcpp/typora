@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:54:56.203Z",
+  "capturedAt": "2026-12-07T23:00:15.885Z",
   "nodes": [
     {
       "path": "body",
@@ -51,8 +51,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -222,8 +222,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -372,8 +372,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -518,8 +518,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -659,8 +659,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -806,8 +806,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -947,8 +947,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1097,8 +1097,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1243,8 +1243,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1384,8 +1384,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1531,8 +1531,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1672,8 +1672,8 @@
       "fontMetrics": {
         "ascent": 14,
         "descent": 3,
-        "strutAscent": 14,
-        "normalLineHeight": 18
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
