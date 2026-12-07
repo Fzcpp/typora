@@ -148,3 +148,25 @@
 
 3 和 3 都指向同一件事：**行盒在竖直方向的起点不是块的内容顶**。这两条凑到一起反而更像同一个 bug 的两次投影，
 下一步应该用一条同时含大字号行内块与 inline-flex 的用例，一次把「行盒上沿」钉死。
+
+### 新用例 `inline-linebox`（#61）与行盒三条规则
+
+出题：一条同时含「30px 行内文字（line-height 22）」「40px 行内块」「显式高度的 inline-flex」
+「自动高度的 inline-flex」的用例。它在改之前有 7 个节点偏移（最大 9px），现在 0.5px 通过。
+
+钉住的三条规则：
+
+1. **行内元素的 ascent 用元素自己的 `line-height` 算半行距**，不是字体的自然行高：
+   `.tall`（30px 字、line-height 22）→ `(22 − 40)/2 + 32 = 23`，行基线 43、字体盒顶 11。
+   之前用自然行高（40）算，半行距变 0，字体盒整体低 7–9px。
+2. **行内元素对外报的盒**：零内边距边框的报**字体盒**；带内边距/边框的（`kbd`）报**边框盒**。
+   前者是 `.tall` 溢出行盒上下沿的原因，后者是 `kbd` 的 18 宽盒。
+3. **inline-flex 的基线 = 第一个 item 在交叉轴对齐之后的基线**（含偏移）：
+   `inline-linebox` 里圆点 8 + 底边 8 = 16；这条让该用例一次过。
+
+另修一个老 bug：块容器里的裸行内元素以前被当块盒铺满一行（`dom-runtime` 里 760 宽），
+现在按文字盒落位。
+
+轨迹：50/60 → **54/61**（`inline-linebox`、`inline-baseline`、`inline-boxes`、`dom-runtime` 四个转绿）。
+剩余 7 例：`background-sizing` 2、`flex-wrap-rows` 2、`ui-controls` 1、`inline-flex-trim` 3、
+`line-height-normal` 4、`margin-collapse` 12、`float-wrap` 80（float 未做）。

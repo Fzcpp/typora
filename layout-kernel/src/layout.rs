@@ -473,26 +473,29 @@ impl Engine {
                         if self.is_display_none(node) || self.is_out_of_flow(node) {
                             continue;
                         }
-                        let node_ascent = match &self.nodes[node].text_metrics {
+                        // 基线 = item 在容器里的纵向偏移 + item 自身的基线：
+                        // 有文本取它的文字基线（含自己的边框/内边距/半行距），没文本取它的底边。
+                        // 偏移直接取 flex 已经排好的结果（measure 那一趟写进了 out）。
+                        let child_rect = self
+                            .out
+                            .get(node)
+                            .and_then(|slot| slot.as_ref())
+                            .map(|item| item.rect)
+                            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                        let offset_in_container = child_rect[1] - laid.rect[1];
+                        let node_style = self.style_of(node);
+                        let node_font = self.font_size_of(node, kid_font);
+                        let node_padding = edges(&node_style, "padding", cw, node_font);
+                        let node_border = border_edges(&node_style, cw, node_font);
+                        let inner_baseline = match &self.nodes[node].text_metrics {
                             Some(metrics) => {
-                                let line_box = metrics.normal_line_height.unwrap_or(kid_font * 1.2);
+                                let line_box = metrics.normal_line_height.unwrap_or(node_font * 1.2);
                                 let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
-                                half_leading + metrics.ascent
+                                node_border.top + node_padding.top + half_leading + metrics.ascent
                             }
-                            None => {
-                                let node_style = self.style_of(node);
-                                let node_font = self.font_size_of(node, kid_font);
-                                let node_padding = edges(&node_style, "padding", cw, node_font);
-                                let node_border = border_edges(&node_style, cw, node_font);
-                                let explicit = style::resolved(&style::text_of(&node_style, "height"), 0.0, node_font);
-                                let height = match explicit {
-                                    Some(value) => value,
-                                    None => self.layout_box(node, 0.0, 0.0, cw, node_font, base, None).rect[3],
-                                };
-                                node_border.top + node_padding.top + height
-                            }
+                            None => child_rect[3],
                         };
-                        item_base = kid_border.top + kid_padding.top + node_ascent;
+                        item_base = offset_in_container + inner_baseline;
                         break;
                     }
                 }
@@ -501,7 +504,9 @@ impl Engine {
         } else {
             match &self.nodes[kid].text_metrics {
                 Some(metrics) => {
-                    let line_box = metrics.normal_line_height.unwrap_or(kid_font * 1.2);
+                    // 半行距用**元素自己的 line-height**，不是字体自然行高：
+                    // .tall（30px 字、line-height 22）的行内盒 ascent = (22-40)/2 + 32 = 23。
+                    let line_box = self.line_height_of(kid, kid_font);
                     let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
                     kid_border.top + kid_padding.top + half_leading + metrics.ascent
                 }
@@ -667,6 +672,28 @@ impl Engine {
                         _ => ascent - item.ascent,
                     };
                     let y = line_top + offset;
+                    // 只有**零内边距边框**的裸行内元素才报字体盒（.tall 那样溢出上下沿）；
+                    // 带内边距/边框的（如 kbd）Chrome 报的是边框盒，走普通路径。
+                    let is_bare_inline = self.display_of(kid) == "inline"
+                        && self.intrinsic_chrome(kid, cw, font_size) <= 0.01;
+                    // 裸行内元素对外报的是**文字盒**（字体盒），不是内容盒：
+                    // Chrome 的 client rect 对 inline 元素就是各片段文字盒的并集。
+                    if is_bare_inline {
+                        if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
+                            let box_top = y + item.ascent - metrics.ascent;
+                            let box_h = metrics.ascent + metrics.descent;
+                            // 宽度用元素自己的文字宽度：item.width 含内边距边框，
+                            // 而 Chrome 对裸行内元素报的是文字盒。
+                            let box_w = metrics.width;
+                            self.record(
+                                kid,
+                                [cursor, box_top, box_w, box_h],
+                                [cursor, box_top, box_w, box_h],
+                            );
+                            cursor += item.width + item.margin_right;
+                            continue;
+                        }
+                    }
                     let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
                     self.layout_box(kid, cursor, y, cw, font_size, base, Some((content_w, None)));
                 }
@@ -1076,6 +1103,18 @@ impl Engine {
         for kid in self.kids_of(index) {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
+            }
+            // 块容器里的裸行内元素：对外报文字盒，别按块盒铺满一行。
+            if self.display_of(kid) == "inline" {
+                if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
+                    let box_h = metrics.ascent + metrics.descent;
+                    let top = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
+                    self.record(kid, [cx, top, metrics.width, box_h], [cx, top, metrics.width, box_h]);
+                    cursor = top + box_h;
+                    pending = 0.0;
+                    first = false;
+                    continue;
+                }
             }
             let escape = self.escaping_top(kid, cw, font_size);
             let kid_margin = edges(&self.style_of(kid), "margin", cw, font_size);
