@@ -114,6 +114,29 @@ const INSET_FRAGMENT = [
   "}"
 ].join("\n");
 
+const POLY_VERTEX = [
+  "#version 300 es",
+  "in vec2 a_pos;",
+  "uniform vec2 u_p0;",
+  "uniform vec2 u_p1;",
+  "uniform vec2 u_p2;",
+  "uniform vec2 u_p3;",
+  "void main() {",
+  "  vec2 top = mix(u_p0, u_p1, a_pos.x);",
+  "  vec2 bottom = mix(u_p3, u_p2, a_pos.x);",
+  "  vec2 p = mix(top, bottom, a_pos.y);",
+  "  gl_Position = vec4(p, 0.0, 1.0);",
+  "}"
+].join("\n");
+
+const POLY_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform vec4 u_color;",
+  "out vec4 outColor;",
+  "void main() { outColor = u_color; }"
+].join("\n");
+
 const FULLSCREEN_VERTEX = [
   "#version 300 es",
   "in vec2 a_pos;",
@@ -243,6 +266,11 @@ export function createRectRenderer(gl, width, height) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
+  const polyShader = program(gl, POLY_VERTEX, POLY_FRAGMENT);
+  const polyColor = gl.getUniformLocation(polyShader, "u_color");
+  const polyPoints = [0, 1, 2, 3].map((index) => gl.getUniformLocation(polyShader, "u_p" + index));
+  const polyPos = gl.getAttribLocation(polyShader, "a_pos");
+
   const insetShader = program(gl, VERTEX, INSET_FRAGMENT);
   const insetRect = gl.getUniformLocation(insetShader, "u_rect");
   const insetColor = gl.getUniformLocation(insetShader, "u_color");
@@ -316,25 +344,59 @@ export function createRectRenderer(gl, width, height) {
     const bottom = Number.parseFloat(style.borderBottomWidth) || 0;
     const left = Number.parseFloat(style.borderLeftWidth) || 0;
     const right = Number.parseFloat(style.borderRightWidth) || 0;
-    const paint = (width, colorText, type, sideRect, axis) => {
-      if (width <= 0 || type === "none" || type === "hidden" || isTransparent(colorText)) return;
-      const color = parseColor(colorText);
-      if (type !== "dashed") { fill(sideRect, color); return; }
-      // Chrome 的虚线节奏：2×线宽实、1×线宽空（3px 边框实测 6/3）。
-      const [rx, ry, rw, rh] = sideRect;
-      const length = axis === "x" ? rw : rh;
-      const thickness = axis === "x" ? rh : rw;
-      const period = width * 3;
-      for (let offset = 0; offset < length; offset += period) {
-        const dash = Math.min(width * 2, length - offset);
-        if (dash <= 0) continue;
-        fill(axis === "x" ? [rx + offset, ry, dash, thickness] : [rx, ry + offset, thickness, dash], color);
+    const radius = radiusOf(style, rect);
+    const styles = [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle];
+    const colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
+    const widths = [top, right, bottom, left];
+    const solid = (index) => widths[index] > 0 && styles[index] !== "none" && styles[index] !== "hidden" && !isTransparent(colors[index]);
+    const uniformWidth = widths.every((value) => value === widths[0]);
+    const uniformColor = colors.every((value) => value === colors[0]);
+    const allSolid = styles.every((value) => value === "solid");
+
+    // 四边等宽等色的圆角边框 = 外层圆角环，内孔半径减掉线宽。
+    if (radius[0] > 0 && uniformWidth && uniformColor && allSolid && solid(0)) {
+      const tint = parseColorAlpha(colors[0]);
+      insetFill(rect, tint, radius, { spread: top, ox: 0, oy: 0 });
+      return;
+    }
+
+    // 圆角 + 非等宽：暂时退回矩形四边（角上会差一点）。
+    if (radius[0] > 0 || radius[1] > 0) {
+      if (solid(0)) fill([x, y, w, top], parseColor(colors[0]));
+      if (solid(1)) fill([x + w - right, y, right, h], parseColor(colors[1]));
+      if (solid(2)) fill([x, y + h - bottom, w, bottom], parseColor(colors[2]));
+      if (solid(3)) fill([x, y, left, h], parseColor(colors[3]));
+      return;
+    }
+
+    const side = (index, points) => {
+      if (!solid(index)) return;
+      if (styles[index] === "dashed") {
+        const [rx, ry, rw, rh] = [
+          Math.min(...points.map((point) => point[0])),
+          Math.min(...points.map((point) => point[1])),
+          Math.max(...points.map((point) => point[0])) - Math.min(...points.map((point) => point[0])),
+          Math.max(...points.map((point) => point[1])) - Math.min(...points.map((point) => point[1]))
+        ];
+        const width = widths[index];
+        const horizontal = index === 0 || index === 2;
+        const length = horizontal ? rw : rh;
+        const period = width * 3;
+        for (let offset = 0; offset < length; offset += period) {
+          const dash = Math.min(width * 2, length - offset);
+          if (dash <= 0) continue;
+          fill(horizontal ? [rx + offset, ry, dash, rh] : [rx, ry + offset, rw, dash], parseColor(colors[index]));
+        }
+        return;
       }
+      fillPoly(points, parseColor(colors[index]));
     };
-    paint(top, style.borderTopColor, style.borderTopStyle, [x, y, w, top], "x");
-    paint(bottom, style.borderBottomColor, style.borderBottomStyle, [x, y + h - bottom, w, bottom], "x");
-    paint(left, style.borderLeftColor, style.borderLeftStyle, [x, y + top, left, h - top - bottom], "y");
-    paint(right, style.borderRightColor, style.borderRightStyle, [x + w - right, y + top, right, h - top - bottom], "y");
+
+    // CSS 2.1：每条边是梯形，角上沿内外角点的连线斜接。
+    side(0, [[x, y], [x + w, y], [x + w - right, y + top], [x + left, y + top]]);
+    side(1, [[x + w, y], [x + w, y + h], [x + w - right, y + h - bottom], [x + w - right, y + top]]);
+    side(2, [[x + w, y + h], [x, y + h], [x + left, y + h - bottom], [x + w - right, y + h - bottom]]);
+    side(3, [[x, y + h], [x, y], [x + left, y + top], [x + left, y + h - bottom]]);
   };
 
   const blurPass = (source, destination, step) => {
@@ -364,6 +426,19 @@ export function createRectRenderer(gl, width, height) {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(compositeTex, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
+  const fillPoly = (points, color) => {
+    gl.useProgram(polyShader);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(polyPos);
+    gl.vertexAttribPointer(polyPos, 2, gl.FLOAT, false, 0, 0);
+    for (let index = 0; index < 4; index += 1) {
+      const [x, y] = points[index];
+      gl.uniform2f(polyPoints[index], (x / width) * 2 - 1, 1 - (y / height) * 2);
+    }
+    gl.uniform4f(polyColor, color[0], color[1], color[2], 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
