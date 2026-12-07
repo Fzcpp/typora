@@ -133,11 +133,16 @@ const TEXTURE_FRAGMENT = [
   "uniform float u_opacity;",
   "uniform vec4 u_uv;",
   "uniform vec2 u_size;",
+  "uniform vec2 u_texSize;",
+  "uniform vec4 u_clamp;",
   "in vec2 v_pos;",
   "out vec4 outColor;",
   "void main() {",
   "  vec2 uv = (v_pos + u_size * 0.5) / u_size;",
-  "  vec4 sampled = texture(u_tex, u_uv.xy + uv * u_uv.zw);",
+  // Chrome 的 drawImageRect 把采样钳在源矩形边界上：裁切边不会混入矩形外的纹素。
+  // 这里在纹素坐标里钳位（纹素 i 覆盖 [i, i+1]，中心 i+0.5），与 Skia 的 src-rect 钳位一致。
+  "  vec2 texel = clamp((u_uv.xy + uv * u_uv.zw) * u_texSize, u_clamp.xy, u_clamp.zw);",
+  "  vec4 sampled = texture(u_tex, texel / u_texSize);",
   "  outColor = vec4(sampled.rgb, sampled.a * u_opacity);",
   "}"
 ].join("\n");
@@ -596,6 +601,8 @@ export function createRectRenderer(gl, width, height) {
   const texUv = gl.getUniformLocation(texProgram, "u_uv");
   const texSampler = gl.getUniformLocation(texProgram, "u_tex");
   const texOpacity = gl.getUniformLocation(texProgram, "u_opacity");
+  const texTexSize = gl.getUniformLocation(texProgram, "u_texSize");
+  const texClampRect = gl.getUniformLocation(texProgram, "u_clamp");
   const texPos = gl.getAttribLocation(texProgram, "a_pos");
   const texMatrix = gl.getUniformLocation(texProgram, "u_matrix");
   const texOrigin = gl.getUniformLocation(texProgram, "u_origin");
@@ -614,7 +621,17 @@ export function createRectRenderer(gl, width, height) {
     return texture;
   };
 
-  const fillTexture = (rect, texture, uv) => {
+  // natural：源图的真实像素尺寸；clampRect：允许采样的纹素区间 [x0, y0, x1, y1]（边界，非中心）。
+  const fillTexture = (rect, texture, uv, options) => {
+    const size = (options && options.natural) || [1, 1];
+    const crop = (options && options.clampRect) || [
+      uv[0] * size[0], uv[1] * size[1],
+      (uv[0] + uv[2]) * size[0], (uv[1] + uv[3]) * size[1]
+    ];
+    const clampMinX = Math.min(crop[0] + 0.5, crop[2] - 0.5);
+    const clampMinY = Math.min(crop[1] + 0.5, crop[3] - 0.5);
+    const clampMaxX = Math.max(crop[2] - 0.5, crop[0] + 0.5);
+    const clampMaxY = Math.max(crop[3] - 0.5, crop[1] + 0.5);
     gl.useProgram(texProgram);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(texPos);
@@ -624,6 +641,8 @@ export function createRectRenderer(gl, width, height) {
     applyMatrix(texMatrix, texOrigin);
     gl.uniform2f(texSize, rect[2], rect[3]);
     gl.uniform4f(texUv, uv[0], uv[1], uv[2], uv[3]);
+    gl.uniform2f(texTexSize, size[0], size[1]);
+    gl.uniform4f(texClampRect, clampMinX, clampMinY, clampMaxX, clampMaxY);
     gl.uniform1f(texOpacity, currentOpacity);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -1043,7 +1062,7 @@ export function createRectRenderer(gl, width, height) {
       }
       if (bitmap) {
         const box = objectBox(style, content || rect, bitmap.natural);
-        fillTexture(box.rect, bitmap.texture, box.uv);
+        fillTexture(box.rect, bitmap.texture, box.uv, { natural: bitmap.natural });
         painted = true;
       }
       border(rect, style);
@@ -1063,7 +1082,7 @@ function objectOffset(token, free) {
   return Number.parseFloat(token) || 0;
 }
 
-function objectBox(style, content, natural) {
+export function objectBox(style, content, natural) {
   const [x, y, w, h] = content;
   const sourceW = (natural && natural[0]) || 1;
   const sourceH = (natural && natural[1]) || 1;

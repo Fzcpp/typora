@@ -2,7 +2,7 @@
  * 黄金盒树 → gl2 像素。
  * 不跑布局：坐标直接来自 golden/<case>.json。
  */
-import { createRectRenderer } from "./gl/renderer.js";
+import { createRectRenderer, objectBox } from "./gl/renderer.js";
 import { parseColor } from "./background.js";
 
 const response = await fetch(new URL("./golden.json", document.baseURI));
@@ -37,9 +37,10 @@ for (const node of golden.nodes) {
   image.src = node.bitmap;
   try { await image.decode(); } catch { /* 解码失败就跳过，diff 会暴露 */ }
   if (!image.naturalWidth) continue;
+  const natural = node.natural && node.natural[0] ? node.natural : [image.naturalWidth, image.naturalHeight];
   bitmaps.set(node.path, {
     texture: renderer.createTexture(image),
-    natural: node.natural && node.natural[0] ? node.natural : [image.naturalWidth, image.naturalHeight]
+    natural
   });
 }
 const body = golden.nodes.find((node) => node.path === "body");
