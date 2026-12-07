@@ -60,7 +60,8 @@ node tools/render-golden.mjs --case radius-shadow   # 圆角/阴影未实现，�
 - T1l 变换继承与裁剪矩阵：`canvas-in-frame` 0.00%
 - T1m 背景裁切与 `color(srgb)`：`background-clip`、`dom-runtime` 0.00%
 - T2a 列表标记：CDP 取 `::marker` 盒，`list-markers` 0.00%
-- 全量扫描：60 个样本 **58 PASS / 2 FAIL**，缺口见 [docs/RENDER-GAPS.md](docs/RENDER-GAPS.md)
+- T2b 透明度与动画帧：`ui-animation`、`canvas-in-frame` 0.00%
+- 全量扫描：60 个样本 **59 PASS / 1 FAIL**，缺口见 [docs/RENDER-GAPS.md](docs/RENDER-GAPS.md)
 - 已知缺口：变换、裁剪、图片；60 例全量尚未覆盖
 - S2 布局 / S3 文字 / Rust：未开始
 

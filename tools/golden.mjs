@@ -105,6 +105,12 @@ function collect() {
     return out;
   };
   // 量文字伪元素时先把真实伪元素藏掉，否则插入的 span 会被伪元素推到它后面。
+  // 参考截图取的是合成器当前帧；paused 动画的主线程样式可能已经前进。
+  // 抽取时禁用 animation/transition，保证与参考同一状态。
+  const animStyle = document.createElement("style");
+  animStyle.textContent = "*{animation:none!important;transition:none!important}";
+  document.head.appendChild(animStyle);
+
   const probeStyle = document.createElement("style");
   probeStyle.textContent = "[data-typora-probe]::before{content:none!important}[data-typora-probe]::after{content:none!important}";
   document.head.appendChild(probeStyle);
@@ -136,6 +142,7 @@ function collect() {
     const area = rect.width * rect.height;
     const transform = String(cs.transform || "none");
     // 所有节点都量一份未变换布局盒：祖先的 transform 也临时摘掉，children 才能拿到根坐标。
+    // 动画/过渡已被全局禁用，临时摘掉祖先链的 transform 就能得到真正的未变换布局盒。
     const chain = [];
     let cursor = el;
     while (cursor && cursor !== document.documentElement) { chain.push(cursor); cursor = cursor.parentElement; }
@@ -255,6 +262,7 @@ function collect() {
   };
   walk(document.body, "body");
   probeStyle.remove();
+  animStyle.remove();
   return nodes;
 }
 

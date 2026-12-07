@@ -36,6 +36,7 @@ const FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
   "uniform vec4 u_color;",
+  "uniform float u_opacity;",
   "uniform vec2 u_size;",
   "uniform vec2 u_r0;",
   "uniform vec2 u_r1;",
@@ -76,7 +77,7 @@ const FRAGMENT = [
   "    a /= float(N * N);",
   "  }",
   "  if (a <= 0.0) discard;",
-  "  outColor = vec4(u_color.rgb, u_color.a * a);",
+  "  outColor = vec4(u_color.rgb, u_color.a * a * u_opacity);",
   "}"
 ].join("\n");
 
@@ -84,6 +85,7 @@ const INSET_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
   "uniform vec4 u_color;",
+  "uniform float u_opacity;",
   "uniform vec2 u_size;",
   "uniform vec2 u_ro0;",
   "uniform vec2 u_ro1;",
@@ -120,7 +122,7 @@ const INSET_FRAGMENT = [
   "  float hole = rounded(v_pos - u_holeOffset, u_holeSize, u_rh0, u_rh1, u_rh2, u_rh3);",
   "  float a = outer * (1.0 - hole);",
   "  if (a <= 0.0) discard;",
-  "  outColor = vec4(u_color.rgb, u_color.a * a);",
+  "  outColor = vec4(u_color.rgb, u_color.a * a * u_opacity);",
   "}"
 ].join("\n");
 
@@ -128,13 +130,15 @@ const TEXTURE_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
   "uniform sampler2D u_tex;",
+  "uniform float u_opacity;",
   "uniform vec4 u_uv;",
   "uniform vec2 u_size;",
   "in vec2 v_pos;",
   "out vec4 outColor;",
   "void main() {",
   "  vec2 uv = (v_pos + u_size * 0.5) / u_size;",
-  "  outColor = texture(u_tex, u_uv.xy + uv * u_uv.zw);",
+  "  vec4 sampled = texture(u_tex, u_uv.xy + uv * u_uv.zw);",
+  "  outColor = vec4(sampled.rgb, sampled.a * u_opacity);",
   "}"
 ].join("\n");
 
@@ -147,6 +151,7 @@ const GRADIENT_FRAGMENT = [
   "uniform vec2 u_r2;",
   "uniform vec2 u_r3;",
   "uniform float u_hasRadius;",
+  "uniform float u_opacity;",
   "uniform int u_kind;",
   "uniform vec2 u_dir;",
   "uniform float u_len;",
@@ -222,7 +227,7 @@ const GRADIENT_FRAGMENT = [
   "    a = (a / float(N * N)) * color.a;",
   "  }",
   "  if (a <= 0.0) discard;",
-  "  outColor = vec4(color.rgb, a);",
+  "  outColor = vec4(color.rgb, a * u_opacity);",
   "}"
 ].join("\n");
 
@@ -270,6 +275,7 @@ const BLUR_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
   "uniform sampler2D u_tex;",
+  "uniform float u_opacity;",
   "uniform vec2 u_step;",
   "in vec2 v_uv;",
   "out vec4 outColor;",
@@ -288,7 +294,7 @@ const BLUR_FRAGMENT = [
   "  sum += texture(u_tex, v_uv - u_step * 3.0) * w3;",
   "  sum += texture(u_tex, v_uv + u_step * 4.0) * w4;",
   "  sum += texture(u_tex, v_uv - u_step * 4.0) * w4;",
-  "  outColor = sum;",
+  "  outColor = vec4(sum.rgb, sum.a * u_opacity);",
   "}"
 ].join("\n");
 
@@ -554,6 +560,7 @@ export function createRectRenderer(gl, width, height) {
   const rectOrigin = gl.getUniformLocation(shader, "u_origin");
   const rectCanvas = gl.getUniformLocation(shader, "u_canvas");
   const colorLoc = gl.getUniformLocation(shader, "u_color");
+  const rectOpacity = gl.getUniformLocation(shader, "u_opacity");
   const sizeLoc = gl.getUniformLocation(shader, "u_size");
   const radiusLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(shader, "u_r" + index));
   const hasRadiusLoc = gl.getUniformLocation(shader, "u_hasRadius");
@@ -572,6 +579,7 @@ export function createRectRenderer(gl, width, height) {
   const insetShader = program(gl, VERTEX, INSET_FRAGMENT);
   const insetRect = gl.getUniformLocation(insetShader, "u_rect");
   const insetColor = gl.getUniformLocation(insetShader, "u_color");
+  const insetOpacity = gl.getUniformLocation(insetShader, "u_opacity");
   const insetSize = gl.getUniformLocation(insetShader, "u_size");
   const insetOuterLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(insetShader, "u_ro" + index));
   const insetHoleOffset = gl.getUniformLocation(insetShader, "u_holeOffset");
@@ -587,6 +595,7 @@ export function createRectRenderer(gl, width, height) {
   const texSize = gl.getUniformLocation(texProgram, "u_size");
   const texUv = gl.getUniformLocation(texProgram, "u_uv");
   const texSampler = gl.getUniformLocation(texProgram, "u_tex");
+  const texOpacity = gl.getUniformLocation(texProgram, "u_opacity");
   const texPos = gl.getAttribLocation(texProgram, "a_pos");
   const texMatrix = gl.getUniformLocation(texProgram, "u_matrix");
   const texOrigin = gl.getUniformLocation(texProgram, "u_origin");
@@ -615,6 +624,7 @@ export function createRectRenderer(gl, width, height) {
     applyMatrix(texMatrix, texOrigin);
     gl.uniform2f(texSize, rect[2], rect[3]);
     gl.uniform4f(texUv, uv[0], uv[1], uv[2], uv[3]);
+    gl.uniform1f(texOpacity, currentOpacity);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(texSampler, 0);
@@ -630,6 +640,7 @@ export function createRectRenderer(gl, width, height) {
   const gradCenter = gl.getUniformLocation(gradProgram, "u_center");
   const gradRadii = gl.getUniformLocation(gradProgram, "u_radii");
   const gradRepeat = gl.getUniformLocation(gradProgram, "u_repeat");
+  const gradOpacity = gl.getUniformLocation(gradProgram, "u_opacity");
   const gradStops = gl.getUniformLocation(gradProgram, "u_stops[0]");
   const gradPositions = gl.getUniformLocation(gradProgram, "u_pos[0]");
   const gradCount = gl.getUniformLocation(gradProgram, "u_count");
@@ -656,6 +667,7 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform2f(gradCenter, spec.center[0], spec.center[1]);
     gl.uniform2f(gradRadii, spec.radii[0], spec.radii[1]);
     gl.uniform1f(gradRepeat, spec.repeat || 0);
+    gl.uniform1f(gradOpacity, currentOpacity);
     const stops = spec.stops.slice(0, 8);
     const colors = new Float32Array(32);
     const positions = new Float32Array(8);
@@ -680,6 +692,7 @@ export function createRectRenderer(gl, width, height) {
   const blurProgram = program(gl, FULLSCREEN_VERTEX, BLUR_FRAGMENT);
   const blurTex = gl.getUniformLocation(blurProgram, "u_tex");
   const blurStep = gl.getUniformLocation(blurProgram, "u_step");
+  const blurOpacity = gl.getUniformLocation(blurProgram, "u_opacity");
   const blurPos = gl.getAttribLocation(blurProgram, "a_pos");
 
   const compositeProgram = program(gl, FULLSCREEN_VERTEX, COMPOSITE_FRAGMENT);
@@ -710,6 +723,7 @@ export function createRectRenderer(gl, width, height) {
   const frame = (rect) => [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
 
   let currentTransform = IDENTITY_TRANSFORM;
+  let currentOpacity = 1;
   const applyMatrix = (matrixLoc, originLoc) => {
     const m = currentTransform.matrix;
     gl.uniformMatrix3fv(matrixLoc, false, new Float32Array([
@@ -736,6 +750,7 @@ export function createRectRenderer(gl, width, height) {
     }
     gl.uniform1f(hasRadiusLoc, radii.some((radius) => radius[0] > 0 || radius[1] > 0) ? 1 : 0);
     gl.uniform4f(colorLoc, r, g, b, alpha);
+    gl.uniform1f(rectOpacity, currentOpacity);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
@@ -812,6 +827,7 @@ export function createRectRenderer(gl, width, height) {
     gl.bindTexture(gl.TEXTURE_2D, source);
     gl.uniform1i(blurTex, 0);
     gl.uniform2f(blurStep, step[0], step[1]);
+    gl.uniform1f(blurOpacity, 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
@@ -864,12 +880,14 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform2f(insetHoleOffset, shadow.ox, shadow.oy);
     gl.uniform2f(insetHoleSize, holeW, holeH);
     gl.uniform4f(insetColor, color[0], color[1], color[2], color[3]);
+    gl.uniform1f(insetOpacity, currentOpacity);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   const drawShadow = (rect, radii, shadow) => {
     if (shadow.inset) return;
     const tint = parseColorAlpha(shadow.color);
+    tint[3] *= currentOpacity;
     if (tint[3] <= 0) return;
     const spread = shadow.spread;
     const srect = [
@@ -996,7 +1014,9 @@ export function createRectRenderer(gl, width, height) {
     draw(rect, style, bitmap, content, transform) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const savedTransform = currentTransform;
+      const savedOpacity = currentOpacity;
       currentTransform = transform && transform.matrix ? transform : IDENTITY_TRANSFORM;
+      currentOpacity = style.opacity === undefined ? 1 : Number.parseFloat(style.opacity);
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
@@ -1028,6 +1048,7 @@ export function createRectRenderer(gl, width, height) {
       }
       border(rect, style);
       currentTransform = savedTransform;
+      currentOpacity = savedOpacity;
       return painted;
     }
   };

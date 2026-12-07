@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T20:36:36.577Z",
+  "capturedAt": "2026-12-07T20:52:30.214Z",
   "nodes": [
     {
       "path": "body",
@@ -108,7 +108,8 @@
         "float": "none",
         "clear": "none",
         "objectFit": "fill",
-        "objectPosition": "50% 50%"
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -213,7 +214,8 @@
         "float": "none",
         "clear": "none",
         "objectFit": "fill",
-        "objectPosition": "50% 50%"
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -330,7 +332,8 @@
         "float": "none",
         "clear": "none",
         "objectFit": "fill",
-        "objectPosition": "50% 50%"
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -435,7 +438,8 @@
         "float": "none",
         "clear": "none",
         "objectFit": "fill",
-        "objectPosition": "50% 50%"
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -552,7 +556,8 @@
         "float": "none",
         "clear": "none",
         "objectFit": "fill",
-        "objectPosition": "50% 50%"
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -657,7 +662,8 @@
         "float": "none",
         "clear": "none",
         "objectFit": "fill",
-        "objectPosition": "50% 50%"
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -774,7 +780,8 @@
         "float": "none",
         "clear": "none",
         "objectFit": "fill",
-        "objectPosition": "50% 50%"
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     }
   ]
