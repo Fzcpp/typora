@@ -212,3 +212,12 @@
 
 轨迹：56 → **57/61**。剩余 4：`ui-controls` 1、`background-sizing` 2、`flex-wrap-rows` 2、
 `inline-flex-trim` 3（inline-flex 行在自动高度下的基线仍差 3px）。
+
+### 一次失败的实验（记下来别再试）
+
+想让 flex 里**文字项**的基线也按 CJK 回退字体算：给 `inline` 序列的文本段加了 `strutAscent`，
+并把 `normalLineHeight` 换成 DOM 量到的（含 line gap）值。结果 `inline-flex-trim` 从 Δ2 恶化到 Δ12：
+段落级的 `normalLineHeight` 一变大，flex 的交叉尺寸（`cross`）跟着变，整行高度全偏。
+
+结论：**行内项的交叉尺寸（行盒高度）不能直接用 DOM 探针的自然行高**，它和「报盒高度」是两回事；
+要动必须先把 `cross` 与 `strut` 分开建模。已回滚，当前 57/61。
