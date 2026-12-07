@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:59:55.837Z",
+  "capturedAt": "2026-12-07T23:07:00.678Z",
   "nodes": [
     {
       "path": "body",
@@ -692,7 +692,8 @@
           "width": 12,
           "trimWidth": 12,
           "ascent": 11,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 13
         }
       ],
       "fontMetrics": {
@@ -1168,7 +1169,8 @@
           "width": 150.6,
           "trimWidth": 150.6,
           "ascent": 11,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 13
         }
       ],
       "fontMetrics": {
@@ -1669,7 +1671,8 @@
           "width": 282.6,
           "trimWidth": 282.6,
           "ascent": 11,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 13
         }
       ],
       "fontMetrics": {

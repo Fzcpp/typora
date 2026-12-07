@@ -42,6 +42,9 @@ pub enum InlineEntry {
         /// 裁掉首尾空白后的宽度：flex 的匿名 item 用这个，行内流用 width。
         #[serde(default, rename = "trimWidth")]
         trim_width: Option<f32>,
+        /// 行盒上沿（DOM 探针）：只给 flex 容器基线用，不参与交叉尺寸。
+        #[serde(default, rename = "strutAscent")]
+        strut_ascent: f32,
     },
     Element { path: String },
 }

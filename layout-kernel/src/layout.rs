@@ -476,11 +476,13 @@ impl Engine {
             let entries = self.nodes[kid].inline.clone().unwrap_or_default();
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { ascent: text_ascent, trim_width, width, .. } => {
+                    InlineEntry::Text { ascent: text_ascent, trim_width, width, strut_ascent, .. } => {
                         if trim_width.unwrap_or(width) <= 0.01 {
                             continue;
                         }
-                        item_base = kid_border.top + kid_padding.top + text_ascent;
+                        // 只用行盒上沿（CJK 回退字体）算基线；交叉尺寸仍走 normalLineHeight。
+                        let base_ascent = if strut_ascent > 0.0 { strut_ascent } else { text_ascent };
+                        item_base = kid_border.top + kid_padding.top + base_ascent;
                         break;
                     }
                     InlineEntry::Element { path } => {
@@ -571,7 +573,7 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width } => {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, .. } => {
                         let mut item = self.inline_text_item(width, ascent, descent, strut, normal_line_height, 0.0);
                         // trimWidth = 0 且本身有宽度 → 折叠空格。
                         item.is_space = trim_width == Some(0.0) && width > 0.0;
@@ -1294,7 +1296,7 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height } => {
+                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, .. } => {
                         let text_w = trim_width.unwrap_or(width);
                         let line_box = normal_line_height.unwrap_or(ascent + descent);
                         raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box) });

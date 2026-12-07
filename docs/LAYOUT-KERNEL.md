@@ -221,3 +221,15 @@
 
 结论：**行内项的交叉尺寸（行盒高度）不能直接用 DOM 探针的自然行高**，它和「报盒高度」是两回事；
 要动必须先把 `cross` 与 `strut` 分开建模。已回滚，当前 57/61。
+
+### cross 与 strut 分开建模（有效）
+
+上一轮失败的实验证明「行盒高度」和「基线上沿」不能共用一对数。这一轮按分开的做法重做：
+
+- `inline` 序列的文本段**只增加** `strutAscent`（DOM 探针，CJK 回退字体），
+  `normalLineHeight` 保持原样（交叉尺寸用它）。
+- 内核里只有一处用它：`inline-flex` 容器基线取第一个 item 时用 `strutAscent`，
+  交叉尺寸仍读 `normalLineHeight`。
+
+效果：`inline-flex-trim` 从 Δ2 到 **0.01px**，全量 **58/61**。
+剩余 3：`ui-controls` 1、`background-sizing` 2、`flex-wrap-rows` 2。

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:00:02.534Z",
+  "capturedAt": "2026-12-07T23:07:07.625Z",
   "nodes": [
     {
       "path": "body",
@@ -266,7 +266,8 @@
           "width": 16.85,
           "trimWidth": 13,
           "ascent": 14,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 14
         },
         {
           "type": "element",
@@ -285,7 +286,8 @@
           "width": 98.69,
           "trimWidth": 91,
           "ascent": 14,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 14
         },
         {
           "type": "element",
@@ -296,7 +298,8 @@
           "width": 42.85,
           "trimWidth": 39,
           "ascent": 14,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 14
         }
       ],
       "fontMetrics": {
@@ -469,6 +472,7 @@
           "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
+          "strutAscent": 10,
           "normalLineHeight": 13
         }
       ],
@@ -642,6 +646,7 @@
           "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
+          "strutAscent": 10,
           "normalLineHeight": 13
         }
       ],
@@ -815,6 +820,7 @@
           "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
+          "strutAscent": 10,
           "normalLineHeight": 13
         }
       ],
@@ -988,6 +994,7 @@
           "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
+          "strutAscent": 10,
           "normalLineHeight": 13
         }
       ],
@@ -1172,7 +1179,8 @@
           "width": 68.85,
           "trimWidth": 65,
           "ascent": 14,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 14
         }
       ],
       "fontMetrics": {
@@ -1353,7 +1361,8 @@
           "width": 72.95,
           "trimWidth": 72.95,
           "ascent": 14,
-          "descent": 3
+          "descent": 3,
+          "strutAscent": 14
         }
       ],
       "fontMetrics": {
@@ -1528,7 +1537,8 @@
           "width": 48,
           "trimWidth": 48,
           "ascent": 25,
-          "descent": 6
+          "descent": 6,
+          "strutAscent": 25
         }
       ],
       "fontMetrics": {

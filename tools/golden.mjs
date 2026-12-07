@@ -412,6 +412,22 @@ function collect() {
           }
           // flex 的匿名 item 会裁掉首尾空白（含 letter-spacing 的一档），
           // 行内流则保留——两种容器要的宽度不一样，都量出来。
+          // 行盒上沿（DOM 探针，CJK 回退字体才对）：**只**用于 flex 容器基线的取值，
+          // 不要拿它替换 normalLineHeight —— 交叉尺寸用那个会整行高度漂移（试过，Δ12）。
+          let segStrutAscent = 0;
+          {
+            const h = document.createElement("div");
+            h.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
+            h.style.font = font;
+            h.style.lineHeight = "normal";
+            h.textContent = value;
+            const p = document.createElement("span");
+            p.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+            h.appendChild(p);
+            document.body.appendChild(h);
+            segStrutAscent = Math.round((p.getBoundingClientRect().top - h.getBoundingClientRect().top) * 100) / 100;
+            h.remove();
+          }
           const trimmed = value.trim();
           const trimWidth = trimmed && trimmed !== value
             ? Math.round(measureCtx.measureText(trimmed).width * 100) / 100
@@ -422,6 +438,7 @@ function collect() {
             trimWidth,
             ascent: Math.round(ascent * 100) / 100,
             descent: Math.round(descent * 100) / 100,
+            strutAscent: segStrutAscent,
             ...(normalLineHeight == null ? {} : { normalLineHeight })
           });
         } else if (child.nodeType === 1) {
