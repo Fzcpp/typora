@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:32:26.336Z",
+  "capturedAt": "2026-12-07T22:55:03.156Z",
   "nodes": [
     {
       "path": "body",
@@ -255,7 +255,9 @@
         "width": 32,
         "ascent": 15,
         "descent": 4,
-        "xHeight": 7
+        "xHeight": 7,
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "inline": [
         {
@@ -269,8 +271,8 @@
       "fontMetrics": {
         "ascent": 15,
         "descent": 4,
-        "strutAscent": 15,
-        "normalLineHeight": 19
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -428,7 +430,9 @@
         "width": 32,
         "ascent": 15,
         "descent": 4,
-        "xHeight": 7
+        "xHeight": 7,
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "inline": [
         {
@@ -442,8 +446,8 @@
       "fontMetrics": {
         "ascent": 15,
         "descent": 4,
-        "strutAscent": 15,
-        "normalLineHeight": 19
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -601,7 +605,9 @@
         "width": 32,
         "ascent": 15,
         "descent": 4,
-        "xHeight": 7
+        "xHeight": 7,
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "inline": [
         {
@@ -615,8 +621,8 @@
       "fontMetrics": {
         "ascent": 15,
         "descent": 4,
-        "strutAscent": 15,
-        "normalLineHeight": 19
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -774,7 +780,9 @@
         "width": 32,
         "ascent": 15,
         "descent": 4,
-        "xHeight": 7
+        "xHeight": 7,
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "inline": [
         {
@@ -788,8 +796,8 @@
       "fontMetrics": {
         "ascent": 15,
         "descent": 4,
-        "strutAscent": 15,
-        "normalLineHeight": 19
+        "strutAscent": 17,
+        "normalLineHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1103,7 +1111,9 @@
         "width": 12.1,
         "ascent": 20,
         "descent": 6,
-        "xHeight": 11
+        "xHeight": 11,
+        "strutAscent": 20,
+        "normalLineHeight": 26
       },
       "inline": [
         {
@@ -1276,7 +1286,9 @@
         "width": 12.1,
         "ascent": 20,
         "descent": 6,
-        "xHeight": 11
+        "xHeight": 11,
+        "strutAscent": 20,
+        "normalLineHeight": 26
       },
       "inline": [
         {
@@ -1449,7 +1461,9 @@
         "width": 12.1,
         "ascent": 20,
         "descent": 6,
-        "xHeight": 11
+        "xHeight": 11,
+        "strutAscent": 20,
+        "normalLineHeight": 26
       },
       "inline": [
         {
@@ -1622,7 +1636,9 @@
         "width": 12.1,
         "ascent": 20,
         "descent": 6,
-        "xHeight": 11
+        "xHeight": 11,
+        "strutAscent": 20,
+        "normalLineHeight": 26
       },
       "inline": [
         {

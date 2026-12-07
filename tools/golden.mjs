@@ -150,53 +150,50 @@ function collect() {
       measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
     }
     const m = measureCtx.measureText(text);
-    // x 的高度：vertical-align: middle 的偏移要按父级的 x-height 算。
     const xHeight = Number(measureCtx.measureText("x").actualBoundingBoxAscent) || 0;
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    // line-height: normal 的真实行高要问布局（Chrome 会给字体再算上 line gap，
-    // canvas 的 ascent+descent 比它小：11px monospace 是 13 vs 14）。
-    let normal = null;
-    if (cs.lineHeight === "normal") {
-      let probe = document.getElementById("typora-line-probe");
-      if (!probe) {
-        probe = document.createElement("span");
-        probe.id = "typora-line-probe";
-        probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;display:inline-block";
-        probe.textContent = "Hg";
-        document.body.appendChild(probe);
-      }
-      probe.style.font = font;
-      probe.style.lineHeight = "normal";
-      normal = probe.getBoundingClientRect().height;
-    }
+    // canvas 报的是**主字体**的度量；CJK 走回退字体时 Chrome 的行盒按回退字体算
+    // （40px Cascadia 里「打砖块」行盒 52，canvas 给 46）。所以再用 DOM 探针按这段文本量一次。
+    const host = document.createElement("div");
+    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
+    host.style.font = font;
+    host.style.lineHeight = "normal";
+    host.textContent = text;
+    const probe = document.createElement("span");
+    probe.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+    host.appendChild(probe);
+    document.body.appendChild(host);
+    const hostRect = host.getBoundingClientRect();
+    const strutAscent = probe.getBoundingClientRect().top - hostRect.top;
+    const textLineHeight = hostRect.height;
+    host.remove();
     return {
       width: Math.round(m.width * 100) / 100,
       ascent: Math.round(ascent * 100) / 100,
       descent: Math.round(descent * 100) / 100,
       xHeight: Math.round(xHeight * 100) / 100,
-      ...(normal == null ? {} : { normalLineHeight: Math.round(normal * 100) / 100 })
+      strutAscent: Math.round(strutAscent * 100) / 100,
+      normalLineHeight: Math.round(textLineHeight * 100) / 100
     };
   };
-  // 字体度量（与文本无关）：无文本容器的 strut 行盒要用它，不能拿 font*1.2 猜。
-  const fontMetricsOf = (cs) => {
+  // 字体度量（与文本无关时用 "Hg"，有文本时用文本本身，CJK 回退字体才量得对）。
+  const fontMetricsOf = (cs, sample) => {
     const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
       + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
     measureCtx.font = font;
     if ("letterSpacing" in measureCtx) {
       measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
     }
-    const m = measureCtx.measureText("Hg");
+    const text = sample && sample.trim() ? sample : "Hg";
+    const m = measureCtx.measureText(text);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    // strut 的上沿单独量：一个块里放零高 inline-block，它的 top 就是这一行的基线，
-    // 减去块的内容顶就是 strut ascent。canvas 的 fontBoundingBoxAscent 和它不是一回事
-    // （Times 16px：canvas 14，Chrome 排出来 17）。
     const host = document.createElement("div");
     host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
     host.style.font = font;
     host.style.lineHeight = "normal";
-    host.textContent = "Hg";
+    host.textContent = text;
     const probe = document.createElement("span");
     probe.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
     host.appendChild(probe);
@@ -446,7 +443,7 @@ function collect() {
       lines,
       ...(metricsOf(cs, ownTextValue) ? { textMetrics: metricsOf(cs, ownTextValue) } : {}),
       inline: inlineOf(),
-      fontMetrics: fontMetricsOf(cs),
+      fontMetrics: fontMetricsOf(cs, ownTextValue),
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
       layout, contentLayout,

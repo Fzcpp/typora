@@ -196,3 +196,19 @@
 
 试过但**回退**的：把 `line-height: normal` 换成平台自然行高 → `line-height-normal` 从 Δ4 变 Δ5，
 说明问题不在「自然行高取哪个数」，而在「行内盒比 strut 高时行盒怎么长」。
+
+### 度量来源：canvas 的字体度量 ≠ 布局的字体度量（关键一条）
+
+40px 的 Cascadia 里放「打砖块」：canvas `measureText` 报 ascent 37 / descent 9（**主字体**），
+而 Chrome 的行盒按 **CJK 回退字体**排（ascent 42 / descent 10，自然行高 52）。
+所以同一段文字必须有两套数：
+
+- **定位**用它：`textMetrics.strutAscent` / `normalLineHeight`（DOM 探针：块里放零高 inline-block，
+  探针 top 就是基线；块高就是自然行高）。
+- **报盒**用另一套：Chrome 对裸行内元素报的仍是主字体的字体盒（46 高，不是 52）。
+
+`line-height: normal` 的行内盒高度也必须取这个自然行高（52），退回 `font*1.2`（48）会让半行距
+多算 2px —— 这正是 `line-height-normal` 最后一处 Δ2 的来源。现在该用例 **0.01px**。
+
+轨迹：56 → **57/61**。剩余 4：`ui-controls` 1、`background-sizing` 2、`flex-wrap-rows` 2、
+`inline-flex-trim` 3（inline-flex 行在自动高度下的基线仍差 3px）。

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:32:09.109Z",
+  "capturedAt": "2026-12-07T22:54:45.761Z",
   "nodes": [
     {
       "path": "body",
@@ -274,7 +274,8 @@
         "ascent": 9,
         "descent": 2,
         "xHeight": 5,
-        "normalLineHeight": 11
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "inline": [
         {
@@ -289,8 +290,8 @@
       "fontMetrics": {
         "ascent": 9,
         "descent": 2,
-        "strutAscent": 9,
-        "normalLineHeight": 11
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -454,7 +455,8 @@
         "ascent": 8,
         "descent": 2,
         "xHeight": 5,
-        "normalLineHeight": 10
+        "strutAscent": 10,
+        "normalLineHeight": 12
       },
       "inline": [
         {
@@ -469,8 +471,8 @@
       "fontMetrics": {
         "ascent": 8,
         "descent": 2,
-        "strutAscent": 8,
-        "normalLineHeight": 10
+        "strutAscent": 10,
+        "normalLineHeight": 12
       },
       "painted": true,
       "layout": [
@@ -640,6 +642,7 @@
         "ascent": 9,
         "descent": 2,
         "xHeight": 5,
+        "strutAscent": 9,
         "normalLineHeight": 11
       },
       "inline": [
@@ -831,6 +834,7 @@
         "ascent": 17,
         "descent": 4,
         "xHeight": 8,
+        "strutAscent": 17,
         "normalLineHeight": 21
       },
       "inline": [
@@ -1016,6 +1020,7 @@
         "ascent": 17,
         "descent": 4,
         "xHeight": 8,
+        "strutAscent": 17,
         "normalLineHeight": 21
       },
       "inline": [
@@ -1336,7 +1341,8 @@
         "ascent": 37,
         "descent": 9,
         "xHeight": 21,
-        "normalLineHeight": 46
+        "strutAscent": 42,
+        "normalLineHeight": 52
       },
       "inline": [
         {
@@ -1351,8 +1357,8 @@
       "fontMetrics": {
         "ascent": 37,
         "descent": 9,
-        "strutAscent": 37,
-        "normalLineHeight": 46
+        "strutAscent": 42,
+        "normalLineHeight": 52
       },
       "painted": true,
       "layout": [
@@ -1524,7 +1530,9 @@
         "width": 177.67,
         "ascent": 12,
         "descent": 3,
-        "xHeight": 6
+        "xHeight": 6,
+        "strutAscent": 14,
+        "normalLineHeight": 18
       },
       "inline": [
         {
@@ -1538,8 +1546,8 @@
       "fontMetrics": {
         "ascent": 12,
         "descent": 3,
-        "strutAscent": 12,
-        "normalLineHeight": 16
+        "strutAscent": 14,
+        "normalLineHeight": 18
       },
       "painted": true,
       "layout": [

@@ -268,12 +268,14 @@ impl Engine {
         let line_height = self.line_height_of(index, font_size);
         let raw = style::text_of(&style_value, "lineHeight");
         let (ascent, descent) = match &self.nodes[index].font_metrics {
-            Some(metrics) if metrics.ascent > 0.0 || metrics.descent > 0.0 => {
-                let natural = metrics.normal_line_height.unwrap_or(metrics.ascent + metrics.descent);
-                // line-height: normal 就是字体的自然行盒，没有半行距；显式行高才算半行距。
+            Some(metrics) if metrics.strut_ascent > 0.0 || metrics.ascent > 0.0 || metrics.descent > 0.0 => {
+                // 上沿优先用 DOM 探针量的（CJK 回退字体只有探针量得对）。
+                let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                let natural = metrics.normal_line_height.unwrap_or(base_ascent + metrics.descent);
+                // line-height: normal 就是自然行盒，没有半行距；显式行高才算半行距。
                 let line_box = if raw == "normal" || raw.is_empty() { natural } else { line_height };
                 let half = (line_box - natural) / 2.0;
-                (half + metrics.ascent, half + metrics.descent)
+                (half + base_ascent, half + (natural - base_ascent).max(0.0))
             }
             _ => (line_height * 0.8, line_height * 0.2),
         };
@@ -283,6 +285,17 @@ impl Engine {
     fn line_height_of(&self, index: usize, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
+        let raw = style::text_of(&style_value, "lineHeight");
+        // line-height: normal 用平台量到的自然行高（DOM 探针版，CJK 回退字体才对）；
+        // 退回 font*1.2 会让行内盒半行距多算 2px（line-height-normal 的 p[5]/span）。
+        if raw == "normal" || raw.is_empty() {
+            if let Some(metrics) = &self.nodes[index].font_metrics {
+                if let Some(natural) = metrics.normal_line_height {
+                    if natural > 0.0 { return natural; }
+                }
+            }
+            return font_size * 1.2;
+        }
         let value = style::resolved_px(&style_value, "lineHeight", font_size * 1.2, font_size);
         if value > 0.0 { value } else { font_size * 1.2 }
     }
@@ -437,9 +450,12 @@ impl Engine {
     }
 
     /// 行内项：文本段或 inline 级子盒。
-    fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>) -> InlineItem {
-        let line_box = normal.unwrap_or(ascent + descent).max(strut);
-        InlineItem { index: None, is_space: false, width, ascent, descent: (line_box - ascent).max(0.0), margin_left: 0.0, margin_right: 0.0, valign: "baseline".to_string() }
+    /// 文本项的上下沿：优先用 DOM 探针量到的行盒上沿（CJK 回退字体才对），
+    /// 没有就用 canvas 的 fontBoundingBox。
+    fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>, strut_ascent: f32) -> InlineItem {
+        let base_ascent = if strut_ascent > 0.0 { strut_ascent } else { ascent };
+        let natural = normal.unwrap_or(ascent + descent).max(strut);
+        InlineItem { index: None, is_space: false, width, ascent: base_ascent, descent: (natural - base_ascent).max(0.0), margin_left: 0.0, margin_right: 0.0, valign: "baseline".to_string() }
     }
 
     fn inline_element_item(&mut self, kid: usize, cw: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
@@ -508,9 +524,12 @@ impl Engine {
                 Some(metrics) => {
                     // 半行距用**元素自己的 line-height**，不是字体自然行高：
                     // .tall（30px 字、line-height 22）的行内盒 ascent = (22-40)/2 + 32 = 23。
+                    // 字体上下沿用 DOM 探针的（CJK 回退字体才对）。
+                    let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                    let natural = metrics.normal_line_height.unwrap_or(base_ascent + metrics.descent);
                     let line_box = self.line_height_of(kid, kid_font);
-                    let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
-                    kid_border.top + kid_padding.top + half_leading + metrics.ascent
+                    let half_leading = (line_box - natural) / 2.0;
+                    kid_border.top + kid_padding.top + half_leading + base_ascent
                 }
                 None => outer_h,
             }
@@ -553,7 +572,7 @@ impl Engine {
             for entry in entries {
                 match entry {
                     InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width } => {
-                        let mut item = self.inline_text_item(width, ascent, descent, strut, normal_line_height);
+                        let mut item = self.inline_text_item(width, ascent, descent, strut, normal_line_height, 0.0);
                         // trimWidth = 0 且本身有宽度 → 折叠空格。
                         item.is_space = trim_width == Some(0.0) && width > 0.0;
                         items.push(item);
@@ -577,7 +596,7 @@ impl Engine {
         } else {
             // 退路：没有 inline 序列时用「自身文本 + inline 子盒」。
             if let Some(metrics) = self.nodes[index].text_metrics.clone() {
-                items.push(self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height));
+                items.push(self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height, metrics.strut_ascent));
             }
             for kid in self.kids_of(index) {
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {

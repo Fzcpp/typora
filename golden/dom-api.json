@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:31:56.322Z",
+  "capturedAt": "2026-12-07T22:54:31.957Z",
   "nodes": [
     {
       "path": "body",
@@ -505,7 +505,9 @@
         "width": 24,
         "ascent": 11,
         "descent": 3,
-        "xHeight": 6
+        "xHeight": 6,
+        "strutAscent": 13,
+        "normalLineHeight": 16
       },
       "inline": [
         {
@@ -519,8 +521,8 @@
       "fontMetrics": {
         "ascent": 11,
         "descent": 3,
-        "strutAscent": 11,
-        "normalLineHeight": 14
+        "strutAscent": 13,
+        "normalLineHeight": 16
       },
       "painted": false,
       "layout": [
@@ -850,7 +852,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
@@ -1023,7 +1027,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
@@ -1196,7 +1202,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
@@ -1369,7 +1377,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
@@ -1542,7 +1552,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
@@ -1715,7 +1727,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
@@ -1888,7 +1902,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
@@ -2061,7 +2077,9 @@
         "width": 11,
         "ascent": 18,
         "descent": 5,
-        "xHeight": 10
+        "xHeight": 10,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
