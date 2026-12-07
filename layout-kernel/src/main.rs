@@ -1,17 +1,8 @@
-//! typora 布局内核（Rust）。
-//!
-//! 契约：stdin 读一份请求 JSON，stdout 写一份结果 JSON。
-//! 请求只带「文档里有什么」：节点树、计算样式的原始字符串、视口大小。
-//! 结果只带「盒子落在哪」：每个节点的 border box 与 content box。
-//!
-//! 判定不在内核里做：tools/layout-rust.mjs 拿结果去和黄金比。
-//! 这样内核只有一种职责，出问题能立刻归因到「盒 / 行 / 字形」中的「盒」。
-
-mod input;
-mod layout;
-mod style;
+//! 原生入口：stdin 读请求，stdout 写结果。实现全在 lib.rs 里，wasm 与它同源。
 
 use std::io::{Read, Write};
+
+use layout_kernel::{input, layout};
 
 fn main() {
     let mut buffer = String::new();
