@@ -32,11 +32,16 @@ node tools/golden.mjs --case absolute-inset --case box-sizing --case inline-boxe
 
 # 校验全部黄金样本
 node tools/verify-boxes.mjs --all
+
+# T0 空壳：组装页面并读回背景像素
+node tools/build-page.mjs --case box-sizing
+node tools/smoke.mjs --case box-sizing
 ```
 
 ## 状态
 
-- S0 契约 v0：盒树 schema、IR 草稿、度量接口；黄金抽取与自检基座可用
+- S0 契约 v0：盒树 schema、IR 草稿、度量接口；10 个黄金场景（flex / grid / IFC / table / margin-collapse）
+- T0 空壳：`src/boot.js` 读 compiled.json，用 WebGL2 铺文档背景；`build-page` + `smoke` 在 box-sizing / inline-boxes 上读回 Δ0
 - S1 gl2 / S2 布局 / S3 文字 / Rust：未开始
 
 目标、达门与每轮循环见 `../switch/docs/GOAL-typora.md`，分层与并行边界见 `../switch/docs/ARCHITECTURE.md`。
