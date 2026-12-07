@@ -182,3 +182,17 @@
 `block_fill` 的返回从 `f32` 改成 `(用掉的高度, 可外溢的底边距)`，table 的三个调用点同步取 `.0`。
 
 轨迹：54 → 55（float）→ **56/61**（折叠底边距）。
+
+### 剩余 5 例的共同点（下一步就啃这一族）
+
+`background-sizing` 2、`flex-wrap-rows` 2、`inline-flex-trim` 3、`line-height-normal` 4–5、`ui-controls` 1。
+全部是**行内内容的竖直落点**，方向不一致（有的偏高、有的偏低）说明不是单一常量偏差，而是
+「行盒基线」在两处算法不同：
+
+- 我们的行基线 = `max(各项 ascent, strut)`；Chrome 在**有行内盒比 strut 高**时按行内盒重算行盒高度，
+  而块的首行还有一次「行盒上沿 vs 内容顶」的取舍。`line-height-normal` 的 `p[5]/span[1]`
+  （want 135 / got 130，字体盒 46 高）就是这条：它比所在行的 strut 高 26px。
+- `ui-controls` 的 `input`（14×14，margin 3）偏低 1px：`label` 里的基线对齐我们按块处理了。
+
+试过但**回退**的：把 `line-height: normal` 换成平台自然行高 → `line-height-normal` 从 Δ4 变 Δ5，
+说明问题不在「自然行高取哪个数」，而在「行内盒比 strut 高时行盒怎么长」。
