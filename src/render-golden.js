@@ -28,6 +28,20 @@ const gl = canvas.getContext("webgl2", {
 if (!gl) throw new Error("[typora] WebGL2 不可用");
 
 const renderer = createRectRenderer(gl, viewport.width, viewport.height);
+
+// 图片 / canvas：先把 data URL 解码成纹理，再按节点路径索引。
+const bitmaps = new Map();
+for (const node of golden.nodes) {
+  if (!node.bitmap) continue;
+  const image = new Image();
+  image.src = node.bitmap;
+  try { await image.decode(); } catch { /* 解码失败就跳过，diff 会暴露 */ }
+  if (!image.naturalWidth) continue;
+  bitmaps.set(node.path, {
+    texture: renderer.createTexture(image),
+    natural: node.natural && node.natural[0] ? node.natural : [image.naturalWidth, image.naturalHeight]
+  });
+}
 const body = golden.nodes.find((node) => node.path === "body");
 renderer.clear(parseColor(body && body.style ? body.style.backgroundColor : "#000"));
 
@@ -54,7 +68,7 @@ const paint = (node, clips) => {
   const style = node.style || {};
   if (node.painted) {
     const [x, y, w, h] = node.rect || [];
-    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(node.rect, style)) drawn += 1;
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(node.rect, style, bitmaps.get(node.path), node.content)) drawn += 1;
   }
   const overflow = String(style.overflow || "visible");
   const next = /^(hidden|clip|auto|scroll)$/.test(overflow)

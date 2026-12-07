@@ -1,6 +1,6 @@
 # 渲染缺口（2026-12-08）
 
-全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**45 PASS / 15 FAIL**。
+全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**48 PASS / 12 FAIL**。
 判定不看总像素比，而是「paint ≤ 0.5% 且最大连通块 ≤ 16px」；文本区域两边都遮掉。
 
 ## 已通过
@@ -12,7 +12,7 @@
 
 | 组 | 用例 | 根因 |
 | --- | --- | --- |
-| 图片 / 画布 | `canvas-image`、`canvas-in-frame`、`canvas-pixels`、`canvas2d-draw`、`image-object-fit` | 还没有纹理上传与 `object-fit`；canvas 子节点没有合成 |
+| 图片 / 画布 | `image-object-fit`、`canvas-in-frame` | cover 裁切边缘半像素；canvas 在变换+圆角框里需要矩阵 |
 | 背景尺寸 / 文字裁切 | `background-clip`、`background-sizing` | `background-clip:text` 需要字形遮罩；`background-size / position` 未消费 |
 | 伪元素 / 运行时 DOM | `pseudo-content`、`dom-runtime` | 伪元素还没进黄金盒树；动态 DOM 等待时间不一致 |
 | 变换 | `transform-bounds`、`transform-units` | 没有矩阵；黄金只有变换后的 rect，缺未变换布局盒 |
@@ -22,5 +22,4 @@
 ## 优先顺序
 
 4. 变换（`transform-bounds`、`transform-units`，约 0.2 万像素，但要先扩 schema）
-5. 图片 / canvas 纹理（约 6 万像素）
 6. 文字与伪元素（T2）

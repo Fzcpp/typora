@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T19:15:08.925Z",
+  "capturedAt": "2026-12-07T20:11:48.669Z",
   "nodes": [
     {
       "path": "body",
@@ -32,6 +32,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -90,7 +91,9 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%"
       }
     },
     {
@@ -119,6 +122,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "hidden",
         "visibility": "visible",
         "opacity": "1",
@@ -177,7 +181,9 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%"
       }
     },
     {
@@ -200,10 +206,16 @@
       "text": "",
       "textRects": [],
       "painted": true,
+      "bitmap": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAABQCAYAAADSm7GJAAAD2UlEQVR4AeybP2sUQRjG31wIAUEJxMo0Z3UiKFoZLQSxFAPWIliojRE7LQRF8QuIfwotRIOFFoIRP0Mi9uIVElAiikZEMRBCWNnDOZ7s3e3d7s3szDt5ApN9b5Pbnef55ZciZGvJ4+PJVlr7ZpeSWNe1uW/J5+9/k68/V9urJvxQ38DU5KjcOj0hl05sl7HRkU15CHhTHfpezBzaJo9mJ+VwY7xj8wvNNSHgjlp0nMizdn0jkbtv/sj1Z78IWAfOzbvsZ+35eysy/3a19SYa3KpBx6dBrV1e2WgHIuB2FWEPRazFJASMbQQ4l7EWY2xVwNhBsHNZazEQAWMbgczDWosxCBjbCGC2YS3GIGBsw+Ns01qMQcDYhqfZtrUYg4CxjYpnV9ZiDALGNiqcXVqLMQgY26hgrsJajEHA2IbjuSprMUYGMH6Js60GqrYW903A2IaD2Ye1GIOAsQ2Ls09rMQYBYxuWZt/WYgwCxjaGnEOxFmMQMLYxxByStRiDgLGNEnOI1mIMAsY2Cs6hWosxCLjVRrFPoVuLaQgY2xhg1mAtxiBgbCNn1mQtxiBgbKPHrM1ajEHA2EZm1motxiBgbANmzdZCDD66gmWkcwzWpjnMUm/wxJWPUmR9en5M8tbCg6NyduagNBp7W8sUlT6ph8/8mPOhH9UDdl0wPqmHz/y4vq+t6+cDtnUXxdfRaC3WTcDYRpdZo7UYg4CxjQhnAo4QKkYiYGwjwpmAI4SKkWoH6vtF88IwLubb9bpoXjTYxU9FQNck4G4wIjpHwBHB7BaFgLu1EtE51YB3jU9GhMJNFLWAZ3ZOy8PGZTetRHRVdYBTa2/uPiMXp07K2MhoRCjcRFEF2Fg7vWNPu41m872k68m7l3Lk1TmpvziVu55eXZIiq30jpYMKwHnWricbcn/5tdxYmpMvaytKMbjbdvCAu1lr6lj8/UEuNO/I/I9Fc4rHTAOFAGfe6/QlrbVTb5CAaa0duOlVggJMa1MkdlcwgGmtXbDmat4B01qDws3RK2Ba6wYqXtULYFqLCNzOlQOmtW6BZq9eGWDN1mZL0/S6EsC01t+PhFPAtNYfWHNnZ4BpranY79E6YFrrF2j27lYB09psvf5fWwFMa/2D7LWDoQHT2l7VhnG+NGBaGwbAfrsoBfi/tYL/G2VuxP+yME2EcSwEmNaGAa3ILgYGTGuL1BrO9/YFTGvDgVVmJ7mAaW2ZSsN6T1fAtDYsSMPspgMwrR2mzvDe2wZMa8ODY2NHLcC0tlCVqr651utJPT7zo4pjz83W+Neont1E8YXWr2iThNaaJuI5/gMAAP//BKo63wAAAAZJREFUAwB9AGX+bbhT1gAAAABJRU5ErkJggg==",
+      "natural": [
+        120,
+        80
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "clip",
         "visibility": "visible",
         "opacity": "1",
@@ -262,7 +274,9 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%"
       }
     }
   ]

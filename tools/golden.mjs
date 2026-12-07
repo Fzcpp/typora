@@ -77,7 +77,8 @@ function collect() {
     "transform", "transformOrigin", "flexDirection", "flexWrap", "justifyContent",
     "alignItems", "alignSelf", "flexGrow", "flexShrink", "flexBasis",
     "gridTemplateColumns", "gridTemplateRows", "gridAutoFlow", "gap",
-    "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear"
+    "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear",
+    "objectFit", "objectPosition"
   ];
   const num = (value) => {
     const n = Number.parseFloat(String(value || "0"));
@@ -123,6 +124,15 @@ function collect() {
       Math.max(0, rect.height - border.top - border.bottom - pad.top - pad.bottom)
     ];
     const area = rect.width * rect.height;
+    const tagName = String(el.tagName || "").toLowerCase();
+    let bitmap = "";
+    let natural = null;
+    if (tagName === "canvas") {
+      try { bitmap = el.toDataURL("image/png"); natural = [el.width, el.height]; } catch { bitmap = ""; }
+    } else if (tagName === "img") {
+      bitmap = el.currentSrc || el.src || "";
+      natural = [el.naturalWidth, el.naturalHeight];
+    }
     nodes.push({
       path: nodePath,
       tag: String(el.tagName || "").toLowerCase(),
@@ -133,6 +143,7 @@ function collect() {
       text: ownText(el),
       textRects: textRects(el),
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
+      ...(bitmap ? { bitmap, natural } : {}),
       style
     });
     const counters = new Map();

@@ -114,6 +114,20 @@ const INSET_FRAGMENT = [
   "}"
 ].join("\n");
 
+const TEXTURE_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform vec4 u_uv;",
+  "uniform vec2 u_size;",
+  "in vec2 v_pos;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec2 uv = (v_pos + u_size * 0.5) / u_size;",
+  "  outColor = texture(u_tex, u_uv.xy + uv * u_uv.zw);",
+  "}"
+].join("\n");
+
 const GRADIENT_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
@@ -470,6 +484,40 @@ export function createRectRenderer(gl, width, height) {
   const insetHoleLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(insetShader, "u_rh" + index));
   const insetPos = gl.getAttribLocation(insetShader, "a_pos");
 
+  const texProgram = program(gl, VERTEX, TEXTURE_FRAGMENT);
+  const texRect = gl.getUniformLocation(texProgram, "u_rect");
+  const texSize = gl.getUniformLocation(texProgram, "u_size");
+  const texUv = gl.getUniformLocation(texProgram, "u_uv");
+  const texSampler = gl.getUniformLocation(texProgram, "u_tex");
+  const texPos = gl.getAttribLocation(texProgram, "a_pos");
+
+  const createTexture = (image) => {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return texture;
+  };
+
+  const fillTexture = (rect, texture, uv) => {
+    gl.useProgram(texProgram);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(texPos);
+    gl.vertexAttribPointer(texPos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform4f(texRect, ...clip(rect));
+    gl.uniform2f(texSize, rect[2], rect[3]);
+    gl.uniform4f(texUv, uv[0], uv[1], uv[2], uv[3]);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(texSampler, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
   const gradProgram = program(gl, VERTEX, GRADIENT_FRAGMENT);
   const gradRect = gl.getUniformLocation(gradProgram, "u_rect");
   const gradSize = gl.getUniformLocation(gradProgram, "u_size");
@@ -764,7 +812,8 @@ export function createRectRenderer(gl, width, height) {
     fill,
     border,
     setClip,
-    draw(rect, style) {
+    createTexture,
+    draw(rect, style, bitmap, content) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
@@ -791,10 +840,55 @@ export function createRectRenderer(gl, width, height) {
         if (tint[3] <= 0) continue;
         insetFill(rect, tint, radii, shadow);
       }
+      if (bitmap) {
+        const box = objectBox(style, content || rect, bitmap.natural);
+        fillTexture(box.rect, bitmap.texture, box.uv);
+        painted = true;
+      }
       border(rect, style);
       return painted;
     }
   };
+}
+
+function objectOffset(token, free) {
+  if (!token) return free * 0.5;
+  if (token === "left" || token === "top") return 0;
+  if (token === "center") return free * 0.5;
+  if (token === "right" || token === "bottom") return free;
+  if (token.endsWith("%")) return (free * (Number.parseFloat(token) || 0)) / 100;
+  return Number.parseFloat(token) || 0;
+}
+
+function objectBox(style, content, natural) {
+  const [x, y, w, h] = content;
+  const sourceW = (natural && natural[0]) || 1;
+  const sourceH = (natural && natural[1]) || 1;
+  const fit = String(style.objectFit || "fill");
+  let drawW = w;
+  let drawH = h;
+  let uv = [0, 0, 1, 1];
+  if (fit === "contain" || fit === "scale-down") {
+    let scale = Math.min(w / sourceW, h / sourceH);
+    if (fit === "scale-down") scale = Math.min(1, scale);
+    drawW = sourceW * scale;
+    drawH = sourceH * scale;
+  } else if (fit === "none") {
+    drawW = sourceW;
+    drawH = sourceH;
+  } else if (fit === "cover") {
+    if (w / h > sourceW / sourceH) {
+      const visible = (sourceW / sourceH) / (w / h);
+      uv = [0, (1 - visible) / 2, 1, visible];
+    } else {
+      const visible = (w / h) / (sourceW / sourceH);
+      uv = [(1 - visible) / 2, 0, visible, 1];
+    }
+  }
+  const tokens = String(style.objectPosition || "50% 50%").trim().split(/\s+/);
+  const offsetX = objectOffset(tokens[0], w - drawW);
+  const offsetY = objectOffset(tokens[1] || tokens[0], h - drawH);
+  return { rect: [x + offsetX, y + offsetY, drawW, drawH], uv };
 }
 
 // CSS 顺序：左上、右上、右下、左下；百分比按 border box 的宽/高解析。
