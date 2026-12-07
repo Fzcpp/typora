@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T19:15:05.741Z",
+  "capturedAt": "2026-12-07T20:24:05.552Z",
   "nodes": [
     {
       "path": "body",
@@ -32,6 +32,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -62,6 +63,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "sans-serif",
         "fontSize": "13px",
         "fontWeight": "400",
@@ -90,7 +94,9 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%"
       }
     },
     {
@@ -119,6 +125,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -149,6 +156,9 @@
         "borderBottomLeftRadius": "10px",
         "backgroundClip": "border-box, border-box, border-box",
         "backgroundOrigin": "padding-box, padding-box, padding-box",
+        "backgroundSize": "auto, auto, auto",
+        "backgroundPosition": "0% 0%, 0% 0%, 0% 0%",
+        "backgroundRepeat": "repeat, repeat, repeat",
         "fontFamily": "sans-serif",
         "fontSize": "13px",
         "fontWeight": "400",
@@ -177,7 +187,9 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%"
       }
     },
     {
@@ -206,6 +218,7 @@
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -236,6 +249,9 @@
         "borderBottomLeftRadius": "6px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "sans-serif",
         "fontSize": "13px",
         "fontWeight": "400",
@@ -264,7 +280,9 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%"
       }
     }
   ]

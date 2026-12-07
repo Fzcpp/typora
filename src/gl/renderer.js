@@ -452,6 +452,51 @@ function parseGradients(value, rect) {
   }).filter(Boolean);
 }
 
+function backgroundSize(size, rect) {
+  const parts = String(size || "auto").trim().split(/\s+/);
+  const one = (token, base) => {
+    if (!token || token === "auto") return base;
+    if (token.endsWith("%")) return ((Number.parseFloat(token) || 0) / 100) * base;
+    const px = Number.parseFloat(token);
+    return Number.isFinite(px) ? px : base;
+  };
+  if (parts[0] === "cover" || parts[0] === "contain") return [rect[2], rect[3]];
+  return [one(parts[0], rect[2]), one(parts[1], rect[3])];
+}
+
+function backgroundOffset(position, freeX, freeY) {
+  const tokens = String(position || "0% 0%").trim().split(/\s+/);
+  const axis = (token, free, fallback) => {
+    if (!token) return free * fallback;
+    if (token === "left" || token === "top") return 0;
+    if (token === "center") return free * 0.5;
+    if (token === "right" || token === "bottom") return free;
+    if (token.endsWith("%")) return (free * (Number.parseFloat(token) || 0)) / 100;
+    return Number.parseFloat(token) || 0;
+  };
+  return [axis(tokens[0], freeX, 0), axis(tokens[1] || "center", freeY, 0.5)];
+}
+
+function backgroundTiles(rect, size, position, repeat) {
+  const [tileW, tileH] = backgroundSize(size, rect);
+  if (tileW <= 0 || tileH <= 0) return [];
+  const [offsetX, offsetY] = backgroundOffset(position, rect[2] - tileW, rect[3] - tileH);
+  if (repeat === "no-repeat") return [[rect[0] + offsetX, rect[1] + offsetY, tileW, tileH]];
+  const repeatX = repeat !== "repeat-y";
+  const repeatY = repeat !== "repeat-x";
+  const modulo = (value, base) => ((value % base) + base) % base;
+  const startX = repeatX ? rect[0] + modulo(offsetX, tileW) - tileW : rect[0] + offsetX;
+  const startY = repeatY ? rect[1] + modulo(offsetY, tileH) - tileH : rect[1] + offsetY;
+  const tiles = [];
+  for (let y = startY; y < rect[1] + rect[3]; y += repeatY ? tileH : rect[3] + tileH) {
+    for (let x = startX; x < rect[0] + rect[2]; x += repeatX ? tileW : rect[2] + tileW) {
+      tiles.push([x, y, tileW, tileH]);
+    }
+    if (!repeatY) break;
+  }
+  return tiles;
+}
+
 function parseShadow(text) {
   const source = String(text || "");
   const colorMatch = /(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(source);
@@ -486,7 +531,6 @@ export function createRectRenderer(gl, width, height) {
   const radiusLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(shader, "u_r" + index));
   const hasRadiusLoc = gl.getUniformLocation(shader, "u_hasRadius");
   gl.useProgram(shader);
-  globalThis.__typoraGL = { program: shader, canvas: rectCanvas, matrix: rectMatrix, origin: rectOrigin, size: [width, height] };
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
@@ -824,6 +868,30 @@ export function createRectRenderer(gl, width, height) {
   };
 
   // 圆角裁剪：stencil 里逐层 INCR，绘制时只放行 stencil == 层数 的像素。
+  const setScissor = (rect) => {
+    if (!rect) { gl.disable(gl.SCISSOR_TEST); return; }
+    const m = currentTransform.matrix;
+    const o = currentTransform.origin;
+    const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([u, v]) => {
+      const px = rect[0] + u * rect[2];
+      const py = rect[1] + v * rect[3];
+      const qx = px - o[0];
+      const qy = py - o[1];
+      return [o[0] + m[0] * qx + m[2] * qy + m[4], o[1] + m[1] * qx + m[3] * qy + m[5]];
+    });
+    const minX = Math.min(...corners.map((point) => point[0]));
+    const maxX = Math.max(...corners.map((point) => point[0]));
+    const minY = Math.min(...corners.map((point) => point[1]));
+    const maxY = Math.max(...corners.map((point) => point[1]));
+    gl.enable(gl.SCISSOR_TEST);
+    // WebGL 的 scissor 原点在左下：先裁到画布，再翻转 y。
+    const x0 = Math.max(0, Math.floor(minX));
+    const y0 = Math.max(0, Math.floor(minY));
+    const x1 = Math.min(width, Math.ceil(maxX));
+    const y1 = Math.min(height, Math.ceil(maxY));
+    gl.scissor(x0, height - y1, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+  };
+
   const setClip = (clips) => {
     if (!clips || clips.length === 0) {
       gl.disable(gl.STENCIL_TEST);
@@ -847,6 +915,39 @@ export function createRectRenderer(gl, width, height) {
     gl.stencilFunc(gl.EQUAL, clips.length, 0xff);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
     currentTransform = savedTransform;
+  };
+
+  const drawBackgrounds = (rect, radii, style) => {
+    const images = splitTopLevel(style.backgroundImage || "");
+    if (!images.length) return false;
+    const sizes = splitTopLevel(style.backgroundSize || "auto");
+    const positions = splitTopLevel(style.backgroundPosition || "0% 0%");
+    const repeats = splitTopLevel(style.backgroundRepeat || "repeat");
+    let painted = false;
+    for (let index = images.length - 1; index >= 0; index -= 1) {
+      const image = images[index];
+      if (!image || image === "none") continue;
+      const size = sizes[index] || "auto";
+      const position = positions[index] || "0% 0%";
+      const repeat = repeats[index] || "repeat";
+      if (size === "auto" && position === "0% 0%" && repeat === "repeat") {
+        const spec = parseGradients(image, rect)[0];
+        if (spec) { fillGradient(rect, radii, spec); painted = true; }
+        continue;
+      }
+      const [tileW, tileH] = backgroundSize(size, rect);
+      const spec = parseGradients(image, [0, 0, tileW, tileH])[0];
+      if (!spec) continue;
+      const tiles = backgroundTiles(rect, size, position, repeat);
+      setScissor(rect);
+      for (const tile of tiles) {
+        const same = tile[0] === rect[0] && tile[1] === rect[1] && tile[2] === rect[2] && tile[3] === rect[3];
+        fillGradient(tile, same ? radii : ZERO_RADII, spec);
+      }
+      setScissor(null);
+      painted = true;
+    }
+    return painted;
   };
 
   return {
@@ -877,12 +978,8 @@ export function createRectRenderer(gl, width, height) {
         fill(rect, parseColor(style.backgroundColor), radii);
         painted = true;
       }
-      // 背景图层：先写的在上，倒序画。
-      const gradients = parseGradients(style.backgroundImage, rect);
-      for (let index = gradients.length - 1; index >= 0; index -= 1) {
-        fillGradient(rect, radii, gradients[index]);
-        painted = true;
-      }
+      // 背景图层：先写的在上，倒序画；每层自己处理 size / position / repeat。
+      if (drawBackgrounds(rect, radii, style)) painted = true;
       // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
         const shadow = shadows[index];

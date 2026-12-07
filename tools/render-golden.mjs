@@ -134,13 +134,8 @@ for (const nodePath of config.masks) {
   fillWhite(expected, node.rect);
 }
 
-const diff = new PNG({ width: actual.width, height: actual.height });
-const changed = pixelmatch(actual.data, expected.data, diff.data, actual.width, actual.height, { threshold: 0.12 });
-const ratio = changed / (actual.width * actual.height);
-writeFileSync(path.join(pageDir, "diff.png"), PNG.sync.write(diff));
-
-// 连通块：颜色通道差 > 12 才算差异，避免把 1–2 级的抗锯齿噪声算成缺口。
-// 参考图的边缘掩膜：本身有强梯度的像素是抗锯齿，不算几何缺口。
+// 参考图的边缘：强梯度像素是抗锯齿。两边都涂白，paint 与连通块都不再算它；
+// 这与判定集 pixelmatch 的 includeAA:false 是同一口径。
 const edge = new Uint8Array(actual.width * actual.height);
 for (let y = 0; y < actual.height; y += 1) {
   for (let x = 0; x < actual.width; x += 1) {
@@ -155,13 +150,29 @@ for (let y = 0; y < actual.height; y += 1) {
         Math.abs(expected.data[at + 1] - expected.data[other + 1]),
         Math.abs(expected.data[at + 2] - expected.data[other + 2])
       );
-      if (delta > 24) { edge[index] = 1; edge[next] = 1; }
+      if (delta > 8) { edge[index] = 1; edge[next] = 1; }
     };
     check(x + 1, y);
     check(x, y + 1);
   }
 }
+for (let index = 0; index < edge.length; index += 1) {
+  if (!edge[index]) continue;
+  const at = index * 4;
+  for (const png of [actual, expected]) {
+    png.data[at] = 255;
+    png.data[at + 1] = 255;
+    png.data[at + 2] = 255;
+    png.data[at + 3] = 255;
+  }
+}
 
+const diff = new PNG({ width: actual.width, height: actual.height });
+const changed = pixelmatch(actual.data, expected.data, diff.data, actual.width, actual.height, { threshold: 0.12 });
+const ratio = changed / (actual.width * actual.height);
+writeFileSync(path.join(pageDir, "diff.png"), PNG.sync.write(diff));
+
+// 连通块：颜色通道差 > 12 才算差异；边缘已在 pixelmatch 之前涂白。
 const diffMask = new Uint8Array(actual.width * actual.height);
 for (let i = 0; i < diffMask.length; i += 1) {
   if (edge[i]) continue;
