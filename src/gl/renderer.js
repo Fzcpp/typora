@@ -57,7 +57,9 @@ const FRAGMENT = [
   "}",
   "void main() {",
   "  float a;",
-  "  if (abs(u_radius.x - u_radius.y) > 0.001) {",
+  "  if (u_radius.x <= 0.001 && u_radius.y <= 0.001) {",
+  "    a = 1.0;",
+  "  } else {",
   "    const int N = 8;",
   "    a = 0.0;",
   "    for (int i = 0; i < N; i++) {",
@@ -67,9 +69,46 @@ const FRAGMENT = [
   "      }",
   "    }",
   "    a /= float(N * N);",
-  "  } else {",
-  "    a = coverage();",
   "  }",
+  "  if (a <= 0.0) discard;",
+  "  outColor = vec4(u_color.rgb, u_color.a * a);",
+  "}"
+].join("\n");
+
+const INSET_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform vec4 u_color;",
+  "uniform vec2 u_size;",
+  "uniform vec2 u_radius;",
+  "uniform vec2 u_holeOffset;",
+  "uniform vec2 u_holeSize;",
+  "uniform vec2 u_holeRadius;",
+  "in vec2 v_pos;",
+  "out vec4 outColor;",
+  "float rounded(vec2 p, vec2 size, vec2 radius) {",
+  "  vec2 b = size * 0.5;",
+  "  vec2 r = min(radius, b);",
+  "  vec2 e = abs(p) - b;",
+  "  if (r.x <= 0.001 && r.y <= 0.001) return step(max(e.x, e.y), 0.0);",
+  "  float d;",
+  "  if (e.x <= -r.x || e.y <= -r.y) {",
+  "    d = max(e.x, e.y);",
+  "  } else {",
+  "    vec2 q = e + r;",
+  "    if (abs(r.x - r.y) < 0.001) {",
+  "      d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
+  "    } else {",
+  "      vec2 t = q / max(r, vec2(0.0001));",
+  "      d = (length(t) - 1.0) * min(r.x, r.y);",
+  "    }",
+  "  }",
+  "  return clamp(0.5 - d, 0.0, 1.0);",
+  "}",
+  "void main() {",
+  "  float outer = rounded(v_pos, u_size, u_radius);",
+  "  float hole = rounded(v_pos - u_holeOffset, u_holeSize, u_holeRadius);",
+  "  float a = outer * (1.0 - hole);",
   "  if (a <= 0.0) discard;",
   "  outColor = vec4(u_color.rgb, u_color.a * a);",
   "}"
@@ -204,6 +243,16 @@ export function createRectRenderer(gl, width, height) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
+  const insetShader = program(gl, VERTEX, INSET_FRAGMENT);
+  const insetRect = gl.getUniformLocation(insetShader, "u_rect");
+  const insetColor = gl.getUniformLocation(insetShader, "u_color");
+  const insetSize = gl.getUniformLocation(insetShader, "u_size");
+  const insetRadius = gl.getUniformLocation(insetShader, "u_radius");
+  const insetHoleOffset = gl.getUniformLocation(insetShader, "u_holeOffset");
+  const insetHoleSize = gl.getUniformLocation(insetShader, "u_holeSize");
+  const insetHoleRadius = gl.getUniformLocation(insetShader, "u_holeRadius");
+  const insetPos = gl.getAttribLocation(insetShader, "a_pos");
+
   const fullscreen = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
@@ -318,6 +367,25 @@ export function createRectRenderer(gl, width, height) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
+  const insetFill = (rect, color, radius, shadow) => {
+    const spread = shadow.spread;
+    const holeW = Math.max(0, rect[2] - spread * 2);
+    const holeH = Math.max(0, rect[3] - spread * 2);
+    const holeRadius = [Math.max(0, radius[0] - spread), Math.max(0, radius[1] - spread)];
+    gl.useProgram(insetShader);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(insetPos);
+    gl.vertexAttribPointer(insetPos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform4f(insetRect, ...clip(rect));
+    gl.uniform2f(insetSize, rect[2], rect[3]);
+    gl.uniform2f(insetRadius, radius[0], radius[1]);
+    gl.uniform2f(insetHoleOffset, shadow.ox, shadow.oy);
+    gl.uniform2f(insetHoleSize, holeW, holeH);
+    gl.uniform2f(insetHoleRadius, holeRadius[0], holeRadius[1]);
+    gl.uniform4f(insetColor, color[0], color[1], color[2], color[3]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
   const drawShadow = (rect, radius, shadow) => {
     if (shadow.inset) return;
     const tint = parseColorAlpha(shadow.color);
@@ -360,14 +428,22 @@ export function createRectRenderer(gl, width, height) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const radius = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
-      // CSS 的阴影列表：先写的画在上面，所以倒序画。
+      // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
-        drawShadow(rect, radius, shadows[index]);
+        if (!shadows[index].inset) drawShadow(rect, radius, shadows[index]);
       }
       let painted = false;
       if (!isTransparent(style.backgroundColor)) {
         fill(rect, parseColor(style.backgroundColor), radius);
         painted = true;
+      }
+      // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
+      for (let index = shadows.length - 1; index >= 0; index -= 1) {
+        const shadow = shadows[index];
+        if (!shadow.inset || shadow.spread <= 0) continue;
+        const tint = parseColorAlpha(shadow.color);
+        if (tint[3] <= 0) continue;
+        insetFill(rect, tint, radius, shadow);
       }
       border(rect, style);
       return painted;
@@ -378,7 +454,9 @@ export function createRectRenderer(gl, width, height) {
 // 只取左上角：判定集里的圆角都是四角相等；四角不同时后续再扩成 vec8。
 function radiusOf(style, rect) {
   const raw = String(style.borderTopLeftRadius || "0px").trim();
-  const [w, h] = rect;
+  // rect 是 [x, y, w, h]：别解构前两个，那是坐标不是宽高。
+  const w = rect[2];
+  const h = rect[3];
   if (raw.endsWith("%")) {
     const pct = (Number.parseFloat(raw) || 0) / 100;
     return [pct * w, pct * h];

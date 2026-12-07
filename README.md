@@ -47,9 +47,9 @@ node tools/render-golden.mjs --case radius-shadow   # 圆角/阴影未实现，�
 - S0 契约 v0：盒树 schema、IR 草稿、度量接口；60 个黄金样本（全量判定用例）
 - T0 空壳：`src/boot.js` 读 compiled.json，用 WebGL2 铺文档背景；`build-page` + `smoke` 读回 Δ0
 - T1 gl2 矩形：背景 + 四边实线/虚线边框；`box-sizing`、`absolute-inset` 0.00%（遮文字，最大连通块 0）
-- T1b 圆形圆角：SDF 填充，`css-vars` 的 8px 圆角 0.00%
-- T1c 外阴影：FBO 两趟高斯，`radius-shadow` 遮掉椭圆后 0.00%；圆点阴影环仍有 21px 抗锯齿残差
-- 已知缺口：椭圆/圆点边缘 AA、inset 阴影、渐变、边框斜接——`radius-shadow` 175px、`border-sides` 98px、`background-layers` 16198px（最大连通块）
+- T1b 圆角：圆形、椭圆、百分比半径；`css-vars` 0.00%
+- T1c 阴影：外阴影 FBO 两趟高斯 + 无模糊 inset 环；`radius-shadow`、`box-shadow-inset` 0.00%
+- 已知缺口：边框斜接与虚线端点 AA、渐变、变换与裁剪——`border-sides` 98px、`background-layers` 16198px（最大连通块）
 - S2 布局 / S3 文字 / Rust：未开始
 
 目标、达门与每轮循环见 `../switch/docs/GOAL-typora.md`，分层与并行边界见 `../switch/docs/ARCHITECTURE.md`。
