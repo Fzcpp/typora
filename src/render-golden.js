@@ -56,6 +56,24 @@ for (const node of golden.nodes) {
 }
 
 const order = new Map(golden.nodes.map((node, index) => [node.path, index]));
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+const compose = (a, b) => [
+  a[0] * b[0] + a[2] * b[1],
+  a[1] * b[0] + a[3] * b[1],
+  a[0] * b[2] + a[2] * b[3],
+  a[1] * b[2] + a[3] * b[3],
+  a[0] * b[4] + a[2] * b[5] + a[4],
+  a[1] * b[4] + a[3] * b[5] + a[5]
+];
+const aboutOrigin = (matrix, origin, layout) => {
+  const ox = layout[0] + origin[0];
+  const oy = layout[1] + origin[1];
+  return [
+    matrix[0], matrix[1], matrix[2], matrix[3],
+    matrix[4] + ox - matrix[0] * ox - matrix[2] * oy,
+    matrix[5] + oy - matrix[1] * ox - matrix[3] * oy
+  ];
+};
 const isPositioned = (node) => {
   const position = String((node.style || {}).position || "static");
   return position === "relative" || position === "absolute" || position === "fixed" || position === "sticky";
@@ -66,30 +84,29 @@ const zValue = (node) => {
 };
 
 let drawn = 0;
-const paint = (node, clips) => {
-  renderer.setClip(clips);
+const paint = (node, clips, parentWorld = IDENTITY) => {
   const style = node.style || {};
+  const geometry = node.layout || node.rect;
+  const own = node.matrix ? aboutOrigin(node.matrix, node.origin, geometry) : IDENTITY;
+  const world = compose(parentWorld, own);
+  renderer.setClip(clips);
   if (node.painted) {
-    const geometry = node.layout || node.rect;
     const content = node.contentLayout || node.content;
     const [x, y, w, h] = geometry || [];
-    // transform-origin 是相对 border box 的，着色器要视口坐标。
-    const transform = node.matrix
-      ? { matrix: node.matrix, origin: [geometry[0] + node.origin[0], geometry[1] + node.origin[1]] }
-      : null;
+    const transform = { matrix: world, origin: [0, 0] };
     if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(geometry, style, bitmaps.get(node.path), content, transform)) drawn += 1;
   }
   const overflow = String(style.overflow || "visible");
   const next = /^(hidden|clip|auto|scroll)$/.test(overflow)
-    ? clips.concat([{ rect: node.rect, style }])
+    ? clips.concat([{ rect: geometry, style, world }])
     : clips;
   const kids = children.get(node.path) || [];
   const flow = kids.filter((child) => !isPositioned(child));
   const positioned = kids.filter((child) => isPositioned(child));
-  for (const child of flow) paint(child, next);
+  for (const child of flow) paint(child, next, world);
   // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
   positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
-  for (const child of positioned) paint(child, next);
+  for (const child of positioned) paint(child, next, world);
 };
 paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
 

@@ -908,6 +908,7 @@ export function createRectRenderer(gl, width, height) {
       gl.stencilFunc(gl.EQUAL, index, 0xff);
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
       const clip = clips[index];
+      currentTransform = clip.world ? { matrix: clip.world, origin: [0, 0] } : IDENTITY_TRANSFORM;
       fill(clip.rect, [1, 1, 1], radiusOf(clip.style, clip.rect), 1);
     }
     gl.colorMask(true, true, true, true);

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T20:16:51.071Z",
+  "capturedAt": "2026-12-07T20:36:35.892Z",
   "nodes": [
     {
       "path": "body",
@@ -28,6 +28,18 @@
       "text": "\n\n\n\n",
       "textRects": [],
       "painted": true,
+      "layout": [
+        0,
+        24,
+        800,
+        140
+      ],
+      "contentLayout": [
+        0,
+        24,
+        800,
+        140
+      ],
       "style": {
         "display": "block",
         "position": "static",
@@ -63,6 +75,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Times New Roman\"",
         "fontSize": "16px",
         "fontWeight": "400",
@@ -177,6 +192,9 @@
         "borderBottomLeftRadius": "10px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Times New Roman\"",
         "fontSize": "16px",
         "fontWeight": "400",
@@ -235,6 +253,18 @@
         120,
         80
       ],
+      "layout": [
+        54,
+        42,
+        120,
+        80
+      ],
+      "contentLayout": [
+        54,
+        42,
+        120,
+        80
+      ],
       "style": {
         "display": "block",
         "position": "static",
@@ -270,6 +300,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Times New Roman\"",
         "fontSize": "16px",
         "fontWeight": "400",

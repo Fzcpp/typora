@@ -135,23 +135,24 @@ function collect() {
     ];
     const area = rect.width * rect.height;
     const transform = String(cs.transform || "none");
-    let layout = null;
+    // 所有节点都量一份未变换布局盒：祖先的 transform 也临时摘掉，children 才能拿到根坐标。
+    const chain = [];
+    let cursor = el;
+    while (cursor && cursor !== document.documentElement) { chain.push(cursor); cursor = cursor.parentElement; }
+    const savedTransforms = chain.map((node) => node.style.transform);
+    chain.forEach((node) => { node.style.transform = "none"; });
+    const plain = el.getBoundingClientRect();
+    chain.forEach((node, index) => { node.style.transform = savedTransforms[index]; });
+    const layout = [plain.left, plain.top, plain.width, plain.height];
+    const contentLayout = [
+      plain.left + border.left + pad.left,
+      plain.top + border.top + pad.top,
+      Math.max(0, plain.width - border.left - border.right - pad.left - pad.right),
+      Math.max(0, plain.height - border.top - border.bottom - pad.top - pad.bottom)
+    ];
     let matrix = null;
     let origin = null;
-    let contentLayout = null;
     if (transform !== "none") {
-      // offset 系列不受自身 transform 影响；但为了稳，直接临时摘掉自身 transform 再量。
-      const previous = el.style.transform;
-      el.style.transform = "none";
-      const plain = el.getBoundingClientRect();
-      el.style.transform = previous;
-      layout = [plain.left, plain.top, plain.width, plain.height];
-      contentLayout = [
-        plain.left + border.left + pad.left,
-        plain.top + border.top + pad.top,
-        Math.max(0, plain.width - border.left - border.right - pad.left - pad.right),
-        Math.max(0, plain.height - border.top - border.bottom - pad.top - pad.bottom)
-      ];
       const matrix2d = /^matrix\(([^)]+)\)$/.exec(transform);
       const matrix3d = /^matrix3d\(([^)]+)\)$/.exec(transform);
       if (matrix2d) matrix = matrix2d[1].split(",").map(Number);
@@ -182,7 +183,8 @@ function collect() {
       textRects: textRects(el),
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
-      ...(layout ? { layout, contentLayout, matrix, origin } : {}),
+      layout, contentLayout,
+      ...(matrix ? { matrix, origin } : {}),
       style
     });
     // ::before / ::after：绝对定位按父盒算矩形；带文字的临时插 span 量行内盒。
