@@ -1,6 +1,6 @@
 # 渲染缺口（2026-12-08）
 
-全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**42 PASS / 18 FAIL**。
+全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**43 PASS / 17 FAIL**。
 判定不看总像素比，而是「paint ≤ 0.5% 且最大连通块 ≤ 16px」；文本区域两边都遮掉。
 
 ## 已通过
@@ -13,7 +13,7 @@
 | 组 | 用例 | 根因 |
 | --- | --- | --- |
 | 图片 / 画布 | `canvas-image`、`canvas-in-frame`、`canvas-pixels`、`canvas2d-draw`、`image-object-fit` | 还没有纹理上传与 `object-fit`；canvas 子节点没有合成 |
-| 裁剪 / 背景尺寸 | `background-clip`、`background-sizing`、`overflow-clip` | 没有裁剪栈；`background-size / position` 未消费 |
+| 背景尺寸 / 文字裁切 | `background-clip`、`background-sizing` | `background-clip:text` 需要字形遮罩；`background-size / position` 未消费 |
 | 层序 | `paint-order`、`z-index`、`pseudo-content` | 绘制顺序按 DOM，没有 stacking context；伪元素还没进黄金盒树 |
 | 变换 | `transform-bounds`、`transform-units` | 没有矩阵；黄金只有变换后的 rect，缺未变换布局盒 |
 | 文字 / 动画 | `inline-baseline`、`list-markers`、`ui-controls`、`ui-animation` | 不画字；列表标记与 keyframes 未实现 |
@@ -21,7 +21,6 @@
 
 ## 优先顺序
 
-2. 裁剪栈（`overflow-clip`、`background-clip`、`canvas-in-frame`，约 5.5 万像素）
 3. 层序（`paint-order`、`z-index`，约 3.7 万像素）
 4. 变换（`transform-bounds`、`transform-units`，约 0.2 万像素，但要先扩 schema）
 5. 图片 / canvas 纹理（约 6 万像素）

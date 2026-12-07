@@ -22,7 +22,7 @@ const gl = canvas.getContext("webgl2", {
   alpha: false,
   antialias: false,
   depth: false,
-  stencil: false,
+  stencil: true,
   preserveDrawingBuffer: true
 });
 if (!gl) throw new Error("[typora] WebGL2 不可用");
@@ -31,14 +31,28 @@ const renderer = createRectRenderer(gl, viewport.width, viewport.height);
 const body = golden.nodes.find((node) => node.path === "body");
 renderer.clear(parseColor(body && body.style ? body.style.backgroundColor : "#000"));
 
-let drawn = 0;
+const children = new Map();
 for (const node of golden.nodes) {
-  if (!node.painted) continue;
-  const style = node.style || {};
-  const [x, y, w, h] = node.rect || [];
-  if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) continue;
-  if (renderer.draw(node.rect, style)) drawn += 1;
+  const parent = node.path.includes("/") ? node.path.slice(0, node.path.lastIndexOf("/")) : null;
+  if (!children.has(parent)) children.set(parent, []);
+  children.get(parent).push(node);
 }
+
+let drawn = 0;
+const walk = (node, clips) => {
+  renderer.setClip(clips);
+  const style = node.style || {};
+  if (node.painted) {
+    const [x, y, w, h] = node.rect || [];
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(node.rect, style)) drawn += 1;
+  }
+  const overflow = String(style.overflow || "visible");
+  const next = /^(hidden|clip|auto|scroll)$/.test(overflow)
+    ? clips.concat([{ rect: node.rect, style }])
+    : clips;
+  for (const child of children.get(node.path) || []) walk(child, next);
+};
+walk(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
 
 globalThis.__typoraRender = {
   engine: "typora",

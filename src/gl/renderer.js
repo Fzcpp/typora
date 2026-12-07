@@ -729,6 +729,29 @@ export function createRectRenderer(gl, width, height) {
     composite(targetA.texture);
   };
 
+  // 圆角裁剪：stencil 里逐层 INCR，绘制时只放行 stencil == 层数 的像素。
+  const setClip = (clips) => {
+    if (!clips || clips.length === 0) {
+      gl.disable(gl.STENCIL_TEST);
+      return;
+    }
+    gl.enable(gl.STENCIL_TEST);
+    gl.clearStencil(0);
+    gl.clear(gl.STENCIL_BUFFER_BIT);
+    gl.colorMask(false, false, false, false);
+    gl.disable(gl.BLEND);
+    for (let index = 0; index < clips.length; index += 1) {
+      gl.stencilFunc(gl.EQUAL, index, 0xff);
+      gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
+      const clip = clips[index];
+      fill(clip.rect, [1, 1, 1], radiusOf(clip.style, clip.rect), 1);
+    }
+    gl.colorMask(true, true, true, true);
+    gl.enable(gl.BLEND);
+    gl.stencilFunc(gl.EQUAL, clips.length, 0xff);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+  };
+
   return {
     clear(color) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -740,6 +763,7 @@ export function createRectRenderer(gl, width, height) {
     },
     fill,
     border,
+    setClip,
     draw(rect, style) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const radii = radiusOf(style, rect);
