@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T19:15:18.170Z",
+  "capturedAt": "2026-12-07T21:25:56.170Z",
   "nodes": [
     {
       "path": "body",
@@ -27,11 +27,25 @@
       ],
       "text": "\n\n\n\n",
       "textRects": [],
+      "lines": [],
       "painted": true,
+      "layout": [
+        0,
+        14,
+        800,
+        40
+      ],
+      "contentLayout": [
+        0,
+        14,
+        800,
+        40
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -62,6 +76,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "sans-serif",
         "fontSize": "13px",
         "fontWeight": "400",
@@ -90,7 +107,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -133,11 +160,94 @@
           17
         ]
       ],
+      "lines": [
+        {
+          "text": "这一段文字故意写得比较长，用来占",
+          "x": 14,
+          "width": 208,
+          "baseline": 29,
+          "starts": [
+            0,
+            13,
+            26,
+            39,
+            52,
+            65,
+            78,
+            91,
+            104,
+            117,
+            130,
+            143,
+            156,
+            169,
+            182,
+            195
+          ]
+        },
+        {
+          "text": "满三行以上，检查多行截断之后只保",
+          "x": 14,
+          "width": 208,
+          "baseline": 49,
+          "starts": [
+            0,
+            13,
+            26,
+            39,
+            52,
+            65,
+            78,
+            91,
+            104,
+            117,
+            130,
+            143,
+            156,
+            169,
+            182,
+            195
+          ]
+        },
+        {
+          "text": "留两行并在末尾补省略号。",
+          "x": 14,
+          "width": 156,
+          "baseline": 69,
+          "starts": [
+            0,
+            13,
+            26,
+            39,
+            52,
+            65,
+            78,
+            91,
+            104,
+            117,
+            130,
+            143
+          ]
+        }
+      ],
       "painted": true,
+      "layout": [
+        14,
+        14,
+        220,
+        40
+      ],
+      "contentLayout": [
+        14,
+        14,
+        220,
+        40
+      ],
       "style": {
         "display": "flow-root",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "hidden",
         "visibility": "visible",
         "opacity": "1",
@@ -168,6 +278,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "sans-serif",
         "fontSize": "13px",
         "fontWeight": "400",
@@ -196,7 +309,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "2",
+        "webkitBoxOrient": "vertical",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     }
   ]

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T20:52:30.966Z",
+  "capturedAt": "2026-12-07T21:18:09.175Z",
   "nodes": [
     {
       "path": "body",
@@ -27,6 +27,7 @@
       ],
       "text": "\n\n\n\n\n\n",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         0,
@@ -107,6 +108,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -133,6 +139,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         24,
@@ -213,6 +220,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -243,6 +255,14 @@
           192,
           127
         ]
+      ],
+      "lines": [
+        {
+          "text": "打砖",
+          "x": 24,
+          "width": 192,
+          "baseline": 102
+        }
       ],
       "painted": true,
       "layout": [
@@ -324,6 +344,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -350,6 +375,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         221.75,
@@ -442,6 +468,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -472,6 +503,14 @@
           96,
           127
         ]
+      ],
+      "lines": [
+        {
+          "text": "块",
+          "x": 247.5,
+          "width": 96,
+          "baseline": 102
+        }
       ],
       "painted": true,
       "layout": [
@@ -553,6 +592,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -579,6 +623,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         24,
@@ -659,6 +704,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -685,6 +735,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         24,
@@ -777,6 +828,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -803,6 +859,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         24,
@@ -883,6 +940,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -909,6 +971,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         24,
@@ -1001,6 +1064,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"

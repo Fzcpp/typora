@@ -3,7 +3,8 @@
  * 不跑布局：坐标直接来自 golden/<case>.json。
  */
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
-import { parseColor } from "./background.js";
+import { parseColor, parseColorAlpha } from "./background.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform } from "./text/glyphs.js";
 
 const response = await fetch(new URL("./golden.json", document.baseURI));
 if (!response.ok) throw new Error("[typora] 读取 golden.json 失败: HTTP " + response.status);
@@ -43,6 +44,65 @@ for (const node of golden.nodes) {
     natural
   });
 }
+// 文字：先按所有行把字形光栅化进图集、一次上传，再逐行算贴块。
+// 贴块坐标是页面坐标，画的时候叠在节点的 world matrix 里，所以变换/裁剪/opacity 都自动生效。
+const atlas = createGlyphAtlas();
+const textQuads = new Map();
+const textPlan = [];
+
+/**
+ * 行计划：text-transform 后的行文本，加上两种截断——
+ * line-clamp 只留前 N 行，nowrap + text-overflow:ellipsis 在行尾补省略号。
+ * 断行本身仍由黄金（Chrome）给，T3 之后改由布局内核算。
+ */
+const planLines = (node, style, font, spacing, lines) => {
+  const box = node.contentLayout || node.layout || node.rect || [0, 0, 0, 0];
+  const limit = box[2];
+  const clampRaw = Number.parseInt(String(style.webkitLineClamp ?? "none"), 10);
+  const clamp = Number.isFinite(clampRaw) && clampRaw > 0 ? clampRaw : 0;
+  const ellipsis = String(style.textOverflow || "") === "ellipsis";
+  const nowrap = String(style.whiteSpace || "").endsWith("nowrap");
+  const clipped = /^(hidden|clip)$/.test(String(style.overflow || "visible"));
+  const out = lines.slice();
+  const clamped = clamp > 0 && out.length > clamp;
+  if (clamped) out.length = clamp;
+  const last = out.length - 1;
+  if (last < 0) return out;
+  const width = atlas.measure(font, spacing, out[last].text);
+  const overflowed = nowrap && ellipsis && clipped && width > limit;
+  if (!clamped && !overflowed) return out;
+  // 截断后字符序列变了，逐字符偏移不能再用（省略号没有对应的 Chrome 位置）。
+  // 截断后字符序列变了：逐字符偏移与整行宽度都不能再用（都对应未截断的整行）。
+  out[last] = { ...out[last], text: atlas.fit(font, spacing, out[last].text, limit, "…").text, starts: null, width: 0 };
+  return out;
+};
+
+for (const node of golden.nodes) {
+  if (!node.painted || !node.lines || !node.lines.length) continue;
+  const style = node.style || {};
+  const font = fontOf(style);
+  const spacing = letterSpacingOf(style);
+  // text-transform 改的是真正排版的文本，不是源文本。
+  const transformed = node.lines.map((line) => ({ ...line, text: applyTextTransform(line.text, style.textTransform) }));
+  const lines = planLines(node, style, font, spacing, transformed);
+  textPlan.push({ node, font, spacing, lines });
+  for (const line of lines) atlas.prepare(font, spacing, line.text);
+}
+const textTexture = textPlan.length ? renderer.createTexture(atlas.canvas) : null;
+const shape = [];
+for (const entry of textPlan) {
+  const style = entry.node.style || {};
+  const color = parseColorAlpha(style.color || "#000");
+  const quads = [];
+  for (const line of entry.lines) {
+    const run = atlas.lineQuads(entry.font, entry.spacing, line, color);
+    for (const quad of run.quads) quads.push(quad);
+    // 量出来的整行宽 vs Chrome 的整行宽：这是 shaping 的偏差，也是差距归因的第三级（行）。
+    if (Number(line.width) > 0) shape.push({ path: entry.node.path, text: line.text, want: line.width, got: Math.round(run.measured * 100) / 100, scale: Math.round(run.scale * 1000) / 1000 });
+  }
+  textQuads.set(entry.node.path, { texture: textTexture, quads });
+}
+if (atlas.overflow) console.warn("[typora] 字形图集溢出 " + atlas.overflow + " 块");
 const body = golden.nodes.find((node) => node.path === "body");
 renderer.clear(parseColor(body && body.style ? body.style.backgroundColor : "#000"));
 
@@ -91,16 +151,18 @@ const paint = (node, clips, parentWorld = IDENTITY) => {
   const own = node.matrix ? aboutOrigin(node.matrix, node.origin, geometry) : IDENTITY;
   const world = compose(parentWorld, own);
   renderer.setClip(clips);
+  // 元素自己的 overflow 也裁自己的文字与图片（子节点继承同一份裁剪），但背景与边框不受影响。
+  const overflow = String(style.overflow || "visible");
+  const ownClip = /^(hidden|clip|auto|scroll)$/.test(overflow) ? { rect: geometry, style, world } : null;
+  const next = ownClip ? clips.concat([ownClip]) : clips;
   if (node.painted) {
     const content = node.contentLayout || node.content;
     const [x, y, w, h] = geometry || [];
     const transform = { matrix: world, origin: [0, 0] };
-    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(geometry, style, bitmaps.get(node.path), content, transform)) drawn += 1;
+    const text = textQuads.get(node.path);
+    const glyphs = text ? { ...text, clips: next } : null;
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(geometry, style, bitmaps.get(node.path), content, transform, glyphs)) drawn += 1;
   }
-  const overflow = String(style.overflow || "visible");
-  const next = /^(hidden|clip|auto|scroll)$/.test(overflow)
-    ? clips.concat([{ rect: geometry, style, world }])
-    : clips;
   const kids = children.get(node.path) || [];
   const flow = kids.filter((child) => !isPositioned(child));
   const positioned = kids.filter((child) => isPositioned(child));
@@ -118,5 +180,6 @@ globalThis.__typoraRender = {
   canvas,
   gl,
   renderer,
-  drawn
+  drawn,
+  shape
 };

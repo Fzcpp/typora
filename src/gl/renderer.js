@@ -1,6 +1,7 @@
 import { parseColor, parseColorAlpha } from "../background.js";
 
 const ZERO_RADII = [[0, 0], [0, 0], [0, 0], [0, 0]];
+const WHITE = [1, 1, 1, 1];
 // CSS matrix(a,b,c,d,e,f)；单位阵是 [1,0,0, 1,0,0]，不是 [1,0,0, 0,1,0]。
 const IDENTITY_TRANSFORM = { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] };
 
@@ -135,6 +136,7 @@ const TEXTURE_FRAGMENT = [
   "uniform vec2 u_size;",
   "uniform vec2 u_texSize;",
   "uniform vec4 u_clamp;",
+  "uniform vec4 u_tint;",
   "in vec2 v_pos;",
   "out vec4 outColor;",
   "void main() {",
@@ -143,7 +145,30 @@ const TEXTURE_FRAGMENT = [
   // 这里在纹素坐标里钳位（纹素 i 覆盖 [i, i+1]，中心 i+0.5），与 Skia 的 src-rect 钳位一致。
   "  vec2 texel = clamp((u_uv.xy + uv * u_uv.zw) * u_texSize, u_clamp.xy, u_clamp.zw);",
   "  vec4 sampled = texture(u_tex, texel / u_texSize);",
-  "  outColor = vec4(sampled.rgb, sampled.a * u_opacity);",
+  "  outColor = vec4(sampled.rgb * u_tint.rgb, sampled.a * u_tint.a * u_opacity);",
+  "}"
+].join("\n");
+
+// background-clip:text：字形 alpha 当遮罩，颜色按屏空间从「背景 FBO」里取。
+// FBO 里是预乘结果，这里先反预乘再交给直通 alpha 混合，避免二次乘 alpha。
+const TEXTCLIP_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform sampler2D u_paint;",
+  "uniform vec4 u_uv;",
+  "uniform vec2 u_size;",
+  "uniform vec2 u_canvas;",
+  "uniform float u_opacity;",
+  "in vec2 v_pos;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec2 uv = (v_pos + u_size * 0.5) / u_size;",
+  "  float mask = texture(u_tex, u_uv.xy + uv * u_uv.zw).a;",
+  "  vec4 paint = texture(u_paint, gl_FragCoord.xy / u_canvas);",
+  "  float alpha = paint.a > 0.0001 ? paint.a : 0.0;",
+  "  vec3 straight = alpha > 0.0 ? paint.rgb / alpha : vec3(0.0);",
+  "  outColor = vec4(straight, alpha * mask * u_opacity);",
   "}"
 ].join("\n");
 
@@ -603,6 +628,7 @@ export function createRectRenderer(gl, width, height) {
   const texOpacity = gl.getUniformLocation(texProgram, "u_opacity");
   const texTexSize = gl.getUniformLocation(texProgram, "u_texSize");
   const texClampRect = gl.getUniformLocation(texProgram, "u_clamp");
+  const texTint = gl.getUniformLocation(texProgram, "u_tint");
   const texPos = gl.getAttribLocation(texProgram, "a_pos");
   const texMatrix = gl.getUniformLocation(texProgram, "u_matrix");
   const texOrigin = gl.getUniformLocation(texProgram, "u_origin");
@@ -643,6 +669,8 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform4f(texUv, uv[0], uv[1], uv[2], uv[3]);
     gl.uniform2f(texTexSize, size[0], size[1]);
     gl.uniform4f(texClampRect, clampMinX, clampMinY, clampMaxX, clampMaxY);
+    const tint = (options && options.tint) || WHITE;
+    gl.uniform4f(texTint, tint[0], tint[1], tint[2], tint.length > 3 ? tint[3] : 1);
     gl.uniform1f(texOpacity, currentOpacity);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -737,6 +765,40 @@ export function createRectRenderer(gl, width, height) {
   };
   const targetA = makeTarget();
   const targetB = makeTarget();
+  const textTarget = makeTarget();
+
+  const textClipProgram = program(gl, VERTEX, TEXTCLIP_FRAGMENT);
+  const tcRect = gl.getUniformLocation(textClipProgram, "u_rect");
+  const tcSize = gl.getUniformLocation(textClipProgram, "u_size");
+  const tcUv = gl.getUniformLocation(textClipProgram, "u_uv");
+  const tcCanvas = gl.getUniformLocation(textClipProgram, "u_canvas");
+  const tcOpacity = gl.getUniformLocation(textClipProgram, "u_opacity");
+  const tcMask = gl.getUniformLocation(textClipProgram, "u_tex");
+  const tcPaint = gl.getUniformLocation(textClipProgram, "u_paint");
+  const tcMatrix = gl.getUniformLocation(textClipProgram, "u_matrix");
+  const tcOrigin = gl.getUniformLocation(textClipProgram, "u_origin");
+  const tcPos = gl.getAttribLocation(textClipProgram, "a_pos");
+
+  const fillTextureClipped = (rect, mask, uv, paint) => {
+    gl.useProgram(textClipProgram);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(tcPos);
+    gl.vertexAttribPointer(tcPos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform4f(tcRect, ...frame(rect));
+    gl.uniform2f(tcCanvas, width, height);
+    applyMatrix(tcMatrix, tcOrigin);
+    gl.uniform2f(tcSize, rect[2], rect[3]);
+    gl.uniform4f(tcUv, uv[0], uv[1], uv[2], uv[3]);
+    gl.uniform1f(tcOpacity, currentOpacity);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, mask);
+    gl.uniform1i(tcMask, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, paint);
+    gl.uniform1i(tcPaint, 1);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.activeTexture(gl.TEXTURE0);
+  };
 
   // u_rect 现在是 CSS 坐标 [x0, y0, x1, y1]，矩阵与 viewport 换算都在顶点着色器里。
   const frame = (rect) => [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
@@ -982,9 +1044,9 @@ export function createRectRenderer(gl, width, height) {
     currentTransform = savedTransform;
   };
 
-  const drawBackgrounds = (rect, radii, style) => {
+  const drawBackgrounds = (rect, radii, style, force) => {
     // background-clip:text 需要字形遮罩（T2）；现在画整盒会把标题变成一条渐变块。
-    if (String(style.backgroundClip || "").includes("text")) return false;
+    if (!force && String(style.backgroundClip || "").includes("text")) return false;
     const images = splitTopLevel(style.backgroundImage || "");
     if (!images.length) return false;
     const sizes = splitTopLevel(style.backgroundSize || "auto");
@@ -1030,7 +1092,7 @@ export function createRectRenderer(gl, width, height) {
     border,
     setClip,
     createTexture,
-    draw(rect, style, bitmap, content, transform) {
+    draw(rect, style, bitmap, content, transform, glyphs) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const savedTransform = currentTransform;
       const savedOpacity = currentOpacity;
@@ -1043,15 +1105,17 @@ export function createRectRenderer(gl, width, height) {
         if (!shadows[index].inset) drawShadow(rect, radii, shadows[index]);
       }
       let painted = false;
+      // background-clip:text：背景不直接上屏，改画进 FBO 由字形遮罩取色。
+      const clipText = Boolean(glyphs && glyphs.quads && glyphs.quads.length && String(style.backgroundClip || "").includes("text"));
       const paintRect = backgroundBox(rect, style);
       const paintRadii = String(style.backgroundClip || "border-box") === "border-box" ? radii : ZERO_RADII;
       const tint = parseColorAlpha(style.backgroundColor);
-      if (tint[3] > 0) {
+      if (tint[3] > 0 && !clipText) {
         fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
         painted = true;
       }
       // 背景图层：先写的在上，倒序画；每层自己处理 size / position / repeat。
-      if (drawBackgrounds(paintRect, paintRadii, style)) painted = true;
+      if (!clipText && drawBackgrounds(paintRect, paintRadii, style)) painted = true;
       // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
         const shadow = shadows[index];
@@ -1066,6 +1130,32 @@ export function createRectRenderer(gl, width, height) {
         painted = true;
       }
       border(rect, style);
+      // 文字是内容层，画在背景与边框之上。字形块已由平台光栅化，这里只贴并着色。
+      if (glyphs && glyphs.quads && glyphs.quads.length) {
+        // 文字属于内容层：要受本元素的 overflow 裁剪，背景与边框不受。
+        if (glyphs.clips) setClip(glyphs.clips);
+        let paintTexture = null;
+        if (clipText) {
+          // 先把背景（颜色 + 渐变图层）画进离屏目标，再让字形按屏空间取色。
+          gl.bindFramebuffer(gl.FRAMEBUFFER, textTarget.framebuffer);
+          gl.viewport(0, 0, width, height);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          const savedTint = currentOpacity;
+          currentOpacity = 1;
+          if (tint[3] > 0) fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
+          drawBackgrounds(paintRect, paintRadii, style, true);
+          currentOpacity = savedTint;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, width, height);
+          paintTexture = textTarget.texture;
+        }
+        for (const quad of glyphs.quads) {
+          if (paintTexture) fillTextureClipped(quad.rect, glyphs.texture, quad.uv, paintTexture);
+          else fillTexture(quad.rect, glyphs.texture, quad.uv, { tint: quad.color });
+        }
+        painted = true;
+      }
       currentTransform = savedTransform;
       currentOpacity = savedOpacity;
       return painted;

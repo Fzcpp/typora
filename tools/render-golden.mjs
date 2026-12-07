@@ -23,7 +23,7 @@ const pixelmatch = requireFromSwitch("pixelmatch");
 function parseArgs(argv) {
   // 总像素比之外再看最大连通块：虚线端点的抗锯齿是零散 1–3px，
   // 圆角/阴影/渐变缺口是成片的；只放宽总量会把后者一起放过去。
-  const out = { case: "box-sizing", threshold: 0.005, blob: 16, masks: [], outDir: path.join(root, "out", "render") };
+  const out = { case: "box-sizing", threshold: 0.005, blob: 16, ink: 0.5, masks: [], text: process.env.TYPORA_TEXT === "1", outDir: path.join(root, "out", "render") };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.case = argv[++i];
@@ -32,7 +32,10 @@ function parseArgs(argv) {
     else if (key === "--out") out.outDir = path.resolve(argv[++i]);
     else if (key === "--threshold") out.threshold = Number(argv[++i]);
     else if (key === "--blob") out.blob = Number(argv[++i]);
+    else if (key === "--ink") out.ink = Number(argv[++i]);
     else if (key === "--mask") out.masks.push(argv[++i]);
+    else if (key === "--text") out.text = true;
+    else if (key === "--no-text") out.text = false;
   }
   return out;
 }
@@ -79,10 +82,19 @@ const page = await browser.newPage({ viewport: { width: 800, height: 600 }, devi
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });
-await page.waitForFunction(() => globalThis.__typoraRender && globalThis.__typoraRender.mode === "gl2-rect", null, { timeout: 5000 });
+try {
+  await page.waitForFunction(() => globalThis.__typoraRender && globalThis.__typoraRender.mode === "gl2-rect", null, { timeout: 5000 });
+} catch (error) {
+  // 页面里抛错时先把它亮出来，不然只看到一句 waitForFunction 超时。
+  console.error("[render] 页面没就绪: " + (errors[0] || String(error && error.message ? error.message : error)));
+  await browser.close();
+  await new Promise((resolve) => server.close(resolve));
+  process.exit(2);
+}
 const renderFile = path.join(pageDir, "render.png");
 await page.screenshot({ path: renderFile });
-const drawn = await page.evaluate(() => globalThis.__typoraRender.drawn);
+const state = await page.evaluate(() => ({ drawn: globalThis.__typoraRender.drawn, shape: globalThis.__typoraRender.shape || [] }));
+const drawn = state.drawn;
 await browser.close();
 await new Promise((resolve) => server.close(resolve));
 
@@ -112,6 +124,119 @@ const mask = (png) => {
     }
   }
 };
+// 口径（与判定集一致）：字形盒在 pixelmatch 前两边都盖掉，文字由墨迹重心判；
+// 所以遮罩一直做，重心先算完再遮。
+const textRectsAll = golden.nodes.flatMap((node) => node.textRects || []);
+const centroidOf = (png, rects) => {
+  let weight = 0;
+  let sumX = 0;
+  let sumY = 0;
+  for (const rect of rects) {
+    const [rx, ry, rw, rh] = rect.map((value) => Math.round(value));
+    const tally = new Map();
+    for (let py = Math.max(0, ry); py < Math.min(png.height, ry + rh); py += 1) {
+      for (let px = Math.max(0, rx); px < Math.min(png.width, rx + rw); px += 1) {
+        const at = (py * png.width + px) * 4;
+        const key = (png.data[at] << 16) | (png.data[at + 1] << 8) | png.data[at + 2];
+        tally.set(key, (tally.get(key) || 0) + 1);
+      }
+    }
+    let bgKey = 0;
+    let bgCount = -1;
+    for (const [key, count] of tally) if (count > bgCount) { bgCount = count; bgKey = key; }
+    const bg = [(bgKey >> 16) & 255, (bgKey >> 8) & 255, bgKey & 255];
+    for (let py = Math.max(0, ry); py < Math.min(png.height, ry + rh); py += 1) {
+      for (let px = Math.max(0, rx); px < Math.min(png.width, rx + rw); px += 1) {
+        const at = (py * png.width + px) * 4;
+        const delta = Math.max(
+          Math.abs(png.data[at] - bg[0]),
+          Math.abs(png.data[at + 1] - bg[1]),
+          Math.abs(png.data[at + 2] - bg[2])
+        );
+        if (delta <= 12) continue;
+        weight += delta;
+        sumX += delta * (px + 0.5);
+        sumY += delta * (py + 0.5);
+      }
+    }
+  }
+  return weight > 0 ? [sumX / weight, sumY / weight, weight] : [0, 0, 0];
+};
+// 墨迹剖面最优位移：把矩形里的墨迹压成一维剖面，找让两边剖面最贴合的整数位移，
+// 再用抛物线拟合到小数。为什么不用重心：canvas 与 DOM 文字是两条光栅管线，
+// 同位置实测重心差 0.5–0.9px（汉字 +0.89、拉丁 −0.50），那是平台偏差不是引擎落点误差。
+// 剖面位移对「笔画更细」不敏感，但对整行错位很敏感，仍然抓得住真错位。
+const profileOf = (png, rect, axis) => {
+  const [rx, ry, rw, rh] = rect.map((value) => Math.round(value));
+  const x0 = Math.max(0, rx);
+  const y0 = Math.max(0, ry);
+  const x1 = Math.min(png.width, rx + rw);
+  const y1 = Math.min(png.height, ry + rh);
+  if (x1 <= x0 || y1 <= y0) return new Float64Array(0);
+  const size = axis === "x" ? x1 - x0 : y1 - y0;
+  const out = new Float64Array(size);
+  const base = axis === "x" ? x0 : y0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const at = (y * png.width + x) * 4;
+      const weight = 255 * 3 - (png.data[at] + png.data[at + 1] + png.data[at + 2]);
+      out[(axis === "x" ? x : y) - base] += weight;
+    }
+  }
+  // 减去均值：背景亮度不参与，只留墨迹起伏。
+  let mean = 0;
+  for (const value of out) mean += value / size;
+  for (let index = 0; index < size; index += 1) out[index] -= mean;
+  return out;
+};
+// 移出窗口的部分按 0（无墨迹）算，否则「少比几个点」会让大位移占便宜。
+const profileCost = (want, have, shift) => {
+  if (!want.length) return Number.POSITIVE_INFINITY;
+  let sum = 0;
+  for (let index = 0; index < want.length; index += 1) {
+    const other = index + shift;
+    const value = other >= 0 && other < have.length ? have[other] : 0;
+    sum += Math.abs(want[index] - value);
+  }
+  return sum / want.length;
+};
+const bestShift = (want, have) => {
+  if (!want.length || !have.length) return 0;
+  let best = 0;
+  let bestCost = Number.POSITIVE_INFINITY;
+  for (let shift = -4; shift <= 4; shift += 1) {
+    const cost = profileCost(want, have, shift);
+    if (cost < bestCost) { bestCost = cost; best = shift; }
+  }
+  const left = profileCost(want, have, best - 1);
+  const right = profileCost(want, have, best + 1);
+  const curvature = left - 2 * bestCost + right;
+  const refine = curvature > 1e-9 ? (0.5 * (left - right)) / curvature : 0;
+  return best + Math.max(-0.5, Math.min(0.5, refine));
+};
+let shiftWorst = 0;
+let shiftTotal = 0;
+let shiftWorstAt = "";
+let centroidWorst = 0;
+if (config.text) {
+  for (const node of golden.nodes) {
+    for (const rect of node.textRects || []) {
+      const dx = bestShift(profileOf(expected, rect, "x"), profileOf(actual, rect, "x"));
+      const dy = bestShift(profileOf(expected, rect, "y"), profileOf(actual, rect, "y"));
+      const want = centroidOf(expected, [rect]);
+      const have = centroidOf(actual, [rect]);
+      if (want[2] > 0 && have[2] > 0) {
+        centroidWorst = Math.max(centroidWorst, Math.abs(have[0] - want[0]), Math.abs(have[1] - want[1]));
+      }
+      shiftTotal += Math.abs(dx) + Math.abs(dy);
+      const worst = Math.max(Math.abs(dx), Math.abs(dy));
+      if (worst > shiftWorst) {
+        shiftWorst = worst;
+        shiftWorstAt = " @" + node.path + " Δ(" + dx.toFixed(2) + "," + dy.toFixed(2) + ")";
+      }
+    }
+  }
+}
 mask(actual);
 mask(expected);
 
@@ -168,6 +293,7 @@ for (let index = 0; index < edge.length; index += 1) {
   }
 }
 
+
 const diff = new PNG({ width: actual.width, height: actual.height });
 const changed = pixelmatch(actual.data, expected.data, diff.data, actual.width, actual.height, { threshold: 0.12 });
 const ratio = changed / (actual.width * actual.height);
@@ -209,13 +335,30 @@ for (let start = 0; start < diffMask.length; start += 1) {
   if (size > largest) largest = size;
 }
 
-const pass = ratio <= config.threshold && largest <= config.blob && errors.length === 0;
+const inkPass = !config.text || shiftWorst <= config.ink;
+const pass = ratio <= config.threshold && largest <= config.blob && inkPass && errors.length === 0;
+// shaping 偏差：我们量出来的行宽与 Chrome 给的差多少（差距归因的「行」级）。
+let shapeWorst = { text: "", path: "", delta: 0 };
+for (const entry of state.shape) {
+  const delta = Math.abs(Number(entry.want) - Number(entry.got));
+  if (Number.isFinite(delta) && delta > shapeWorst.delta) shapeWorst = { text: entry.text, path: entry.path, delta };
+}
+const shapeNote = config.text && shapeWorst.delta > 0.01
+  ? " · 行宽差 " + shapeWorst.delta.toFixed(2) + "px @" + shapeWorst.path
+  : "";
+// 门槛看剖面位移（落点）；重心只作参考，它带着平台光栅化偏差。
+const inkNote = config.text
+  ? " · 位移 最大 " + shiftWorst.toFixed(2) + "px · 合计 " + shiftTotal.toFixed(2) + "px" + shiftWorstAt
+    + " · 重心参考 " + centroidWorst.toFixed(2) + "px"
+  : "";
 console.log(
   (pass ? "PASS " : "FAIL ") + config.case
   + " · paint " + (ratio * 100).toFixed(2) + "%"
   + " · 最大连通块 " + largest + "px"
   + " · 遮罩后 " + changed + " px"
   + " · 绘制 " + drawn + " 个盒子"
+  + inkNote
+  + shapeNote
   + (errors.length ? " · " + errors[0] : "")
 );
 console.log("[render] 产物 " + path.relative(root, pageDir));

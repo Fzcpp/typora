@@ -78,6 +78,8 @@ function collect() {
     "alignItems", "alignSelf", "flexGrow", "flexShrink", "flexBasis",
     "gridTemplateColumns", "gridTemplateRows", "gridAutoFlow", "gap",
     "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear",
+    "textTransform", "letterSpacing", "wordSpacing", "textOverflow", "textDecorationLine",
+    "webkitLineClamp", "webkitBoxOrient",
     "objectFit", "objectPosition", "listStyleType"
   ];
   const snapshot = (cs) => {
@@ -104,7 +106,86 @@ function collect() {
     }
     return out;
   };
-  // 量文字伪元素时先把真实伪元素藏掉，否则插入的 span 会被伪元素推到它后面。
+  // 每行可画的文字：从首个可见字符起算（前导空格不进 x），并给出基线。
+  // 基线 = 行片段顶 + 字体 ascent；片段矩形和 canvas 度量来自同一个 Chrome。
+  const measureCtx = document.createElement("canvas").getContext("2d");
+  const ascentOf = (cs) => {
+    const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
+      + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
+    measureCtx.font = font;
+    if ("letterSpacing" in measureCtx) {
+      measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
+    }
+    const m = measureCtx.measureText("Hg中");
+    return Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
+  };
+  // 真实基线：在文本后面插一个零高 inline-block，它的 top 就是行盒的基线。
+  // 「行片段顶 + canvas ascent」在 line-height 小于字身时会整整差一截（实测 96px 差 16px），
+  // 因为片段矩形不是字身盒。探针和墨迹底边逐像素对得上，所以以它为准。
+  const probeBaseline = (node) => {
+    const parent = node.parentElement;
+    if (!parent) return null;
+    const display = String(getComputedStyle(parent).display || "");
+    if (display.includes("flex") || display.includes("grid")) return null;
+    const probe = document.createElement("span");
+    probe.style.cssText = "display:inline-block;width:0;height:0;margin:0;padding:0;border:0;line-height:0;font-size:0;vertical-align:baseline";
+    node.parentNode.insertBefore(probe, node.nextSibling);
+    const rect = probe.getBoundingClientRect();
+    probe.remove();
+    return rect.height === 0 ? rect.top : null;
+  };
+  const textLines = (el, cs) => {
+    const out = [];
+    const ascent = ascentOf(cs);
+    for (const node of Array.from(el.childNodes)) {
+      if (node.nodeType !== 3) continue;
+      const value = String(node.nodeValue || "");
+      if (!value.trim()) continue;
+      const range = document.createRange();
+      const chars = [];
+      let offset = 0;
+      for (const ch of Array.from(value)) {
+        const start = offset;
+        offset += ch.length;
+        if (!ch.trim()) continue;
+        range.setStart(node, start);
+        range.setEnd(node, offset);
+        const rects = range.getClientRects();
+        if (!rects.length) continue;
+        const rect = rects[rects.length - 1];
+        chars.push({ start, end: offset, left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom });
+      }
+      if (!chars.length) continue;
+      range.selectNodeContents(node);
+      // 省略号文本的 Range 会给出同一行的两个矩形（整段与可见段），按行顶去重，留宽的那个。
+      const byTop = new Map();
+      for (const r of Array.from(range.getClientRects())) {
+        const key = Math.round(r.top * 2);
+        const prev = byTop.get(key);
+        if (!prev || r.width > prev.width) byTop.set(key, r);
+      }
+      const lineRects = Array.from(byTop.values()).sort((l, r) => l.top - r.top);
+      const probeTop = probeBaseline(node);
+      const anchor = probeTop == null ? null : lineRects[lineRects.length - 1].top;
+      for (const lineRect of lineRects) {
+        const inside = chars.filter((c) => c.bottom > lineRect.top + 0.5 && c.top < lineRect.bottom - 0.5);
+        if (!inside.length) continue;
+        const first = inside[0];
+        const last = inside[inside.length - 1];
+        const baseline = anchor == null ? lineRect.top + ascent : probeTop + (lineRect.top - anchor);
+        out.push({
+          text: value.slice(first.start, last.end),
+          x: Math.round(first.left * 100) / 100,
+          width: Math.round((last.right - first.left) * 100) / 100,
+          baseline: Math.round(baseline * 100) / 100,
+          // 每个可见字符相对行首的偏移：Chrome 的真实步进，T3 之前先用它落点，
+          // 免得平台 shaping 与 canvas 度量的差异一路上累积。
+          starts: inside.map((c) => Math.round((c.left - first.left) * 100) / 100)
+        });
+      }
+    }
+    return out;
+  };  // 量文字伪元素时先把真实伪元素藏掉，否则插入的 span 会被伪元素推到它后面。
   // 参考截图取的是合成器当前帧；paused 动画的主线程样式可能已经前进。
   // 抽取时禁用 animation/transition，保证与参考同一状态。
   const animStyle = document.createElement("style");
@@ -149,6 +230,9 @@ function collect() {
     const savedTransforms = chain.map((node) => node.style.transform);
     chain.forEach((node) => { node.style.transform = "none"; });
     const plain = el.getBoundingClientRect();
+    // 文字行也在这个「摘掉祖先 transform」的窗口里量：渲染器会自己叠 world matrix，
+    // 这里给视觉坐标会被变换两次。
+    const lines = textLines(el, cs);
     chain.forEach((node, index) => { node.style.transform = savedTransforms[index]; });
     const layout = [plain.left, plain.top, plain.width, plain.height];
     const contentLayout = [
@@ -191,6 +275,7 @@ function collect() {
       content,
       text: ownText(el),
       textRects: textRects(el),
+      lines,
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
       layout, contentLayout,
@@ -225,7 +310,11 @@ function collect() {
           pseudo: true, style: snapshot(pcs)
         });
       } else if (content !== "\"\"" && content !== "''") {
-        const text = content.replace(/^["']|["']$/g, "");
+        // attr(...) 要取宿主属性；counter()/url() 暂不处理。
+        const attrMatch = /^attr\(\s*([\w-]+)\s*\)$/.exec(content);
+        const text = attrMatch
+          ? String(el.getAttribute(attrMatch[1]) || "")
+          : content.replace(/^["']|["']$/g, "");
         const span = document.createElement("span");
         span.textContent = text;
         span.style.fontFamily = pcs.fontFamily;
@@ -239,13 +328,21 @@ function collect() {
         el.setAttribute("data-typora-probe", "");
         if (pseudo === "::before") el.insertBefore(span, el.firstChild); else el.appendChild(span);
         const sr = span.getBoundingClientRect();
+        // 探针紧跟 span：它的 top 就是这个伪元素文字所在的基线。
+        const probe = document.createElement("span");
+        probe.style.cssText = "display:inline-block;width:0;height:0;margin:0;padding:0;border:0;line-height:0;font-size:0;vertical-align:baseline";
+        if (span.nextSibling) span.parentNode.insertBefore(probe, span.nextSibling); else span.parentNode.appendChild(probe);
+        const pr = probe.getBoundingClientRect();
+        const baseline = pr.height === 0 ? pr.top : sr.top + (Number.parseFloat(pcs.fontSize) || 13) * 0.8;
+        probe.remove();
         span.remove();
         el.removeAttribute("data-typora-probe");
         nodes.push({
           path: nodePath + pseudo, tag: pseudo, id: "", classes: [],
           rect: [sr.left, sr.top, sr.width, sr.height],
           content: [sr.left, sr.top, sr.width, sr.height],
-          text, textRects: [[sr.left - 1, sr.top - 1, sr.width + 2, sr.height + 2]], painted: false,
+          text, textRects: [[sr.left, sr.top, sr.width, sr.height]], painted: true,
+          lines: text ? [{ text, x: Math.round(sr.left * 100) / 100, width: Math.round(sr.width * 100) / 100, baseline: Math.round(baseline * 100) / 100 }] : [],
           pseudo: true, style: snapshot(pcs)
         });
       }

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T19:15:17.687Z",
+  "capturedAt": "2026-12-07T21:18:33.397Z",
   "nodes": [
     {
       "path": "body",
@@ -27,11 +27,25 @@
       ],
       "text": "\n\n\n\n\n\n",
       "textRects": [],
+      "lines": [],
       "painted": true,
+      "layout": [
+        0,
+        0,
+        800,
+        84.5
+      ],
+      "contentLayout": [
+        24,
+        24,
+        752,
+        36.5
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -62,6 +76,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Times New Roman\"",
         "fontSize": "16px",
         "fontWeight": "400",
@@ -90,7 +107,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -121,11 +148,32 @@
           11
         ]
       ],
+      "lines": [
+        {
+          "text": "LOWPOLY ARCADE · 非官方复刻",
+          "x": 40,
+          "width": 189.22,
+          "baseline": 41.5
+        }
+      ],
       "painted": true,
+      "layout": [
+        24,
+        30.5,
+        205.21875,
+        14
+      ],
+      "contentLayout": [
+        24,
+        30.5,
+        205.21875,
+        14
+      ],
       "style": {
         "display": "inline-flex",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -156,6 +204,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "400",
@@ -184,7 +235,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -206,11 +267,25 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
+      "layout": [
+        24,
+        34,
+        7,
+        7
+      ],
+      "contentLayout": [
+        24,
+        34,
+        7,
+        7
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -241,6 +316,9 @@
         "borderBottomLeftRadius": "50%",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "400",
@@ -269,7 +347,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -306,11 +394,38 @@
           11
         ]
       ],
+      "lines": [
+        {
+          "text": "前导空格",
+          "x": 233.95,
+          "width": 47.2,
+          "baseline": 41
+        },
+        {
+          "text": "尾随空格",
+          "x": 322.77,
+          "width": 47.2,
+          "baseline": 41
+        }
+      ],
       "painted": true,
+      "layout": [
+        233.953125,
+        30,
+        136.015625,
+        14
+      ],
+      "contentLayout": [
+        233.953125,
+        30,
+        136.015625,
+        14
+      ],
       "style": {
         "display": "inline-flex",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -341,6 +456,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "400",
@@ -369,7 +487,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -398,11 +526,32 @@
           11
         ]
       ],
+      "lines": [
+        {
+          "text": "加粗",
+          "x": 290.16,
+          "width": 23.61,
+          "baseline": 41
+        }
+      ],
       "painted": true,
+      "layout": [
+        290.15625,
+        30,
+        23.609375,
+        14
+      ],
+      "contentLayout": [
+        290.15625,
+        30,
+        23.609375,
+        14
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -433,6 +582,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "700",
@@ -461,7 +613,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -485,11 +647,25 @@
       ],
       "text": " \n  ",
       "textRects": [],
+      "lines": [],
       "painted": true,
+      "layout": [
+        374.703125,
+        30.5,
+        72.21875,
+        14
+      ],
+      "contentLayout": [
+        374.703125,
+        30.5,
+        72.21875,
+        14
+      ],
       "style": {
         "display": "inline-flex",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -520,6 +696,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "400",
@@ -548,7 +727,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -570,11 +759,25 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
+      "layout": [
+        374.703125,
+        34,
+        7,
+        7
+      ],
+      "contentLayout": [
+        374.703125,
+        34,
+        7,
+        7
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -605,6 +808,9 @@
         "borderBottomLeftRadius": "50%",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "400",
@@ -633,7 +839,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -662,11 +878,32 @@
           11
         ]
       ],
+      "lines": [
+        {
+          "text": "两段",
+          "x": 390.7,
+          "width": 23.61,
+          "baseline": 41.5
+        }
+      ],
       "painted": true,
+      "layout": [
+        390.703125,
+        30.5,
+        23.609375,
+        14
+      ],
+      "contentLayout": [
+        390.703125,
+        30.5,
+        23.609375,
+        14
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -697,6 +934,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "400",
@@ -725,7 +965,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     },
     {
@@ -754,11 +1004,32 @@
           11
         ]
       ],
+      "lines": [
+        {
+          "text": "文本",
+          "x": 423.31,
+          "width": 23.61,
+          "baseline": 41.5
+        }
+      ],
       "painted": true,
+      "layout": [
+        423.3125,
+        30.5,
+        23.609375,
+        14
+      ],
+      "contentLayout": [
+        423.3125,
+        30.5,
+        23.609375,
+        14
+      ],
       "style": {
         "display": "block",
         "position": "static",
         "boxSizing": "content-box",
+        "boxShadow": "none",
         "overflow": "visible",
         "visibility": "visible",
         "opacity": "1",
@@ -789,6 +1060,9 @@
         "borderBottomLeftRadius": "0px",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
+        "backgroundSize": "auto",
+        "backgroundPosition": "0% 0%",
+        "backgroundRepeat": "repeat",
         "fontFamily": "\"Cascadia Code\", Consolas, monospace",
         "fontSize": "10px",
         "fontWeight": "400",
@@ -817,7 +1091,17 @@
         "direction": "ltr",
         "verticalAlign": "baseline",
         "float": "none",
-        "clear": "none"
+        "clear": "none",
+        "textTransform": "uppercase",
+        "letterSpacing": "1.8px",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "objectFit": "fill",
+        "objectPosition": "50% 50%",
+        "listStyleType": "disc"
       }
     }
   ]

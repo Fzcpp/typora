@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T20:52:29.519Z",
+  "capturedAt": "2026-12-07T21:18:09.917Z",
   "nodes": [
     {
       "path": "body",
@@ -27,6 +27,7 @@
       ],
       "text": "\n\n\n\n\n",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         0,
@@ -107,6 +108,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -133,6 +139,7 @@
       ],
       "text": "\n  \n  \n",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         16,
@@ -213,6 +220,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -239,6 +251,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         32,
@@ -319,6 +332,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -345,6 +363,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         116,
@@ -425,6 +444,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -449,6 +473,7 @@
       ],
       "text": "",
       "textRects": [],
+      "lines": [],
       "painted": true,
       "layout": [
         16,
@@ -529,6 +554,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -563,6 +593,14 @@
           26
         ]
       ],
+      "lines": [
+        {
+          "text": "1",
+          "x": 59.94,
+          "width": 12.11,
+          "baseline": 219
+        }
+      ],
       "painted": true,
       "layout": [
         16,
@@ -643,6 +681,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -677,6 +720,14 @@
           26
         ]
       ],
+      "lines": [
+        {
+          "text": "2",
+          "x": 159.94,
+          "width": 12.11,
+          "baseline": 219
+        }
+      ],
       "painted": true,
       "layout": [
         116,
@@ -757,6 +808,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -791,6 +847,14 @@
           26
         ]
       ],
+      "lines": [
+        {
+          "text": "3",
+          "x": 259.94,
+          "width": 12.11,
+          "baseline": 219
+        }
+      ],
       "painted": true,
       "layout": [
         216,
@@ -871,6 +935,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -905,6 +974,14 @@
           26
         ]
       ],
+      "lines": [
+        {
+          "text": "4",
+          "x": 359.94,
+          "width": 12.11,
+          "baseline": 219
+        }
+      ],
       "painted": true,
       "layout": [
         316,
@@ -985,6 +1062,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -1019,6 +1101,14 @@
           26
         ]
       ],
+      "lines": [
+        {
+          "text": "5",
+          "x": 459.94,
+          "width": 12.11,
+          "baseline": 219
+        }
+      ],
       "painted": true,
       "layout": [
         416,
@@ -1099,6 +1189,11 @@
         "verticalAlign": "baseline",
         "float": "none",
         "clear": "none",
+        "textTransform": "none",
+        "letterSpacing": "normal",
+        "wordSpacing": "0px",
+        "textOverflow": "clip",
+        "textDecorationLine": "none",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
