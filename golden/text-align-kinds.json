@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:30.031Z",
+  "capturedAt": "2026-12-07T22:21:25.932Z",
   "nodes": [
     {
       "path": "body",
@@ -30,20 +30,55 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/div[1]"
+        },
+        {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
         },
         {
           "type": "element",
           "path": "body/div[2]"
         },
         {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/div[3]"
         },
         {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/div[4]"
+        },
+        {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
         }
       ],
       "painted": true,
@@ -210,6 +245,7 @@
         {
           "type": "text",
           "width": 39,
+          "trimWidth": 39,
           "ascent": 14,
           "descent": 3
         }
@@ -377,6 +413,7 @@
         {
           "type": "text",
           "width": 26,
+          "trimWidth": 26,
           "ascent": 14,
           "descent": 3
         }
@@ -545,6 +582,7 @@
         {
           "type": "text",
           "width": 39,
+          "trimWidth": 39,
           "ascent": 14,
           "descent": 3
         }
@@ -712,6 +750,7 @@
         {
           "type": "text",
           "width": 26,
+          "trimWidth": 26,
           "ascent": 14,
           "descent": 3
         }

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:38.544Z",
+  "capturedAt": "2026-12-07T22:21:34.195Z",
   "nodes": [
     {
       "path": "body",
@@ -30,20 +30,55 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
+        },
+        {
           "type": "element",
           "path": "body/p[1]"
+        },
+        {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
         },
         {
           "type": "element",
           "path": "body/p[2]"
         },
         {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
+        },
+        {
           "type": "element",
           "path": "body/pre[1]"
         },
         {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
+        },
+        {
           "type": "element",
           "path": "body/div[1]"
+        },
+        {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
         }
       ],
       "painted": true,
@@ -220,6 +255,7 @@
         {
           "type": "text",
           "width": 196,
+          "trimWidth": 196,
           "ascent": 15,
           "descent": 4
         }
@@ -399,6 +435,7 @@
         {
           "type": "text",
           "width": 210,
+          "trimWidth": 210,
           "ascent": 15,
           "descent": 4
         }
@@ -617,6 +654,7 @@
         {
           "type": "text",
           "width": 220.78,
+          "trimWidth": 220.78,
           "ascent": 11,
           "descent": 3
         }
@@ -813,6 +851,7 @@
         {
           "type": "text",
           "width": 170.39,
+          "trimWidth": 170.39,
           "ascent": 11,
           "descent": 3
         }

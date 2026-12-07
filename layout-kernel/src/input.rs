@@ -36,6 +36,9 @@ pub enum InlineEntry {
         /// 平台量出的 normal 行高（含 line gap）；行盒高度以它为准。
         #[serde(default, rename = "normalLineHeight")]
         normal_line_height: Option<f32>,
+        /// 裁掉首尾空白后的宽度：flex 的匿名 item 用这个，行内流用 width。
+        #[serde(default, rename = "trimWidth")]
+        trim_width: Option<f32>,
     },
     Element { path: String },
 }

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:16.431Z",
+  "capturedAt": "2026-12-07T22:21:12.358Z",
   "nodes": [
     {
       "path": "body",
@@ -30,12 +30,33 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/p[1]"
         },
         {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/p[2]"
+        },
+        {
+          "type": "text",
+          "width": 3.85,
+          "trimWidth": 0,
+          "ascent": 14,
+          "descent": 3
         }
       ],
       "painted": true,
@@ -235,6 +256,7 @@
         {
           "type": "text",
           "width": 16.85,
+          "trimWidth": 13,
           "ascent": 14,
           "descent": 3
         },
@@ -253,6 +275,7 @@
         {
           "type": "text",
           "width": 98.69,
+          "trimWidth": 91,
           "ascent": 14,
           "descent": 3
         },
@@ -263,6 +286,7 @@
         {
           "type": "text",
           "width": 42.85,
+          "trimWidth": 39,
           "ascent": 14,
           "descent": 3
         }
@@ -427,6 +451,7 @@
         {
           "type": "text",
           "width": 6.05,
+          "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
           "normalLineHeight": 13
@@ -592,6 +617,7 @@
         {
           "type": "text",
           "width": 6.05,
+          "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
           "normalLineHeight": 13
@@ -757,6 +783,7 @@
         {
           "type": "text",
           "width": 6.05,
+          "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
           "normalLineHeight": 13
@@ -922,6 +949,7 @@
         {
           "type": "text",
           "width": 6.05,
+          "trimWidth": 6.05,
           "ascent": 10,
           "descent": 3,
           "normalLineHeight": 13
@@ -1098,6 +1126,7 @@
         {
           "type": "text",
           "width": 68.85,
+          "trimWidth": 65,
           "ascent": 14,
           "descent": 3
         }
@@ -1270,6 +1299,7 @@
         {
           "type": "text",
           "width": 72.95,
+          "trimWidth": 72.95,
           "ascent": 14,
           "descent": 3
         }
@@ -1436,6 +1466,7 @@
         {
           "type": "text",
           "width": 48,
+          "trimWidth": 48,
           "ascent": 25,
           "descent": 6
         }

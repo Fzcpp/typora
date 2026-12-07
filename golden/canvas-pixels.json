@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:03.781Z",
+  "capturedAt": "2026-12-07T22:20:59.443Z",
   "nodes": [
     {
       "path": "body",
@@ -30,12 +30,33 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/canvas[1]"
         },
         {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/div[1]"
+        },
+        {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
         }
       ],
       "painted": true,
@@ -496,6 +517,7 @@
         {
           "type": "text",
           "width": 14.29,
+          "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7
         }
@@ -662,6 +684,7 @@
         {
           "type": "text",
           "width": 14.29,
+          "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7
         }
@@ -828,6 +851,7 @@
         {
           "type": "text",
           "width": 14.29,
+          "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7
         }
@@ -994,6 +1018,7 @@
         {
           "type": "text",
           "width": 14.29,
+          "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7
         }
@@ -1160,6 +1185,7 @@
         {
           "type": "text",
           "width": 14.29,
+          "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7
         }
@@ -1326,6 +1352,7 @@
         {
           "type": "text",
           "width": 14.29,
+          "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7
         }

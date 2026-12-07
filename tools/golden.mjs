@@ -330,10 +330,24 @@ function collect() {
       if ("letterSpacing" in measureCtx) {
         measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
       }
+      const collapsing = !/^(pre|pre-wrap|pre-line|break-spaces)$/.test(String(cs.whiteSpace || "normal"));
       for (const child of Array.from(el.childNodes)) {
         if (child.nodeType === 3) {
           const value = String(child.nodeValue || "");
-          if (!value.trim()) continue;
+          if (!value.trim()) {
+            // 纯空白文本节点在行内流里是「一个空格」：inline 元素之间的空隙就是它。
+            // 折叠规则下量一个空格；flex 的匿名 item 会把它裁掉（trimWidth = 0）。
+            if (!collapsing) continue;
+            const spaceWidth = Math.round(measureCtx.measureText(" ").width * 100) / 100;
+            entries.push({
+              type: "text",
+              width: spaceWidth,
+              trimWidth: 0,
+              ascent: Math.round((measureCtx.measureText("x").fontBoundingBoxAscent || 0) * 100) / 100,
+              descent: Math.round((measureCtx.measureText("x").fontBoundingBoxDescent || 0) * 100) / 100
+            });
+            continue;
+          }
           const m = measureCtx.measureText(value);
           const ascent = m.fontBoundingBoxAscent || 0;
           const descent = m.fontBoundingBoxDescent || 0;
@@ -352,9 +366,16 @@ function collect() {
             probe.style.lineHeight = "normal";
             normalLineHeight = Math.round(probe.getBoundingClientRect().height * 100) / 100;
           }
+          // flex 的匿名 item 会裁掉首尾空白（含 letter-spacing 的一档），
+          // 行内流则保留——两种容器要的宽度不一样，都量出来。
+          const trimmed = value.trim();
+          const trimWidth = trimmed && trimmed !== value
+            ? Math.round(measureCtx.measureText(trimmed).width * 100) / 100
+            : Math.round(m.width * 100) / 100;
           entries.push({
             type: "text",
             width: Math.round(m.width * 100) / 100,
+            trimWidth,
             ascent: Math.round(ascent * 100) / 100,
             descent: Math.round(descent * 100) / 100,
             ...(normalLineHeight == null ? {} : { normalLineHeight })

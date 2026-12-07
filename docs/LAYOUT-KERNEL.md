@@ -102,3 +102,20 @@
 - 单元格内 `vertical-align`：middle/bottom 直接偏移；默认 `baseline` 在**有文本的格**等价于贴顶、
   **无文本的格**等价于贴底（内容是一个块，基线就是它的底边）——`table-layout` 的 8px 就是这么来的。
 - 未做：`border-collapse`、`table-layout: fixed` 的强制列宽、colspan/rowspan。
+
+### flex 的匿名文本项 + 行内空白（T3c 收尾）
+
+- 黄金的 `inline` 序列里，文本段同时给 `width`（原样）与 `trimWidth`（裁掉首尾空白）：
+  **flex 的匿名 item 用 trimWidth，行内流用 width**。flex 里零宽的匿名项直接丢弃，否则会白吃一个 gap。
+- 纯空白文本节点在行内流里是**一个空格**（之前被整个丢掉，`inline 元素之间的空隙`就没了），
+  折叠规则下量一个空格宽度；`pre*` 不折叠则跳过。
+- `inline-flex` / `inline-grid` 的基线取**第一个 flex item 的基线**（flex 规范），
+  不再是「底边」。
+
+效果：`inline-flex-trim` 最大偏移 **60.9px → 4px**（剩 2.5px 空白步进 + 1.9px 首项基线偏移），
+`ui-controls` 只剩 1px。判定要求全节点 ≤0.5px，所以分数仍是 50/60。
+
+下一步（就差这几处）：
+
+- 首个 flex item 的基线要带上它在交叉轴上的对齐偏移（`align-items: center` 时 `i` 的底边在 10.5 而不是 7）。
+- 带 `letter-spacing` 的空格步进：我们每格多 1.27px（两个空格共 2.53px）。

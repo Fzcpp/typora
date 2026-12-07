@@ -427,14 +427,64 @@ impl Engine {
         let content_w = self.intrinsic_width(kid, cw, kid_font);
         let laid = self.layout_box(kid, 0.0, 0.0, cw, kid_font, base, Some((content_w, None)));
         let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
-        // 有文本的 inline-block：基线取它自己第一行的基线（含半行距），没有文本则取底外边距边。
-        let ascent = match &self.nodes[kid].text_metrics {
-            Some(metrics) => {
-                let line_box = metrics.normal_line_height.unwrap_or(kid_font * 1.2);
-                let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
-                kid_border.top + kid_padding.top + half_leading + metrics.ascent
+        // 基线：
+        // - inline-flex / inline-grid：取**第一个 item** 的基线（flex 规范如此）；
+        // - 有文本的 inline-block：取它第一行的基线（含半行距）；
+        // - 都没文本：底外边距边。
+        let ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
+            let mut item_base = outer_h;
+            let entries = self.nodes[kid].inline.clone().unwrap_or_default();
+            for entry in entries {
+                match entry {
+                    InlineEntry::Text { ascent: text_ascent, trim_width, width, .. } => {
+                        if trim_width.unwrap_or(width) <= 0.01 {
+                            continue;
+                        }
+                        item_base = kid_border.top + kid_padding.top + text_ascent;
+                        break;
+                    }
+                    InlineEntry::Element { path } => {
+                        let node = match self.path_index.get(&path).copied() {
+                            Some(value) => value,
+                            None => continue,
+                        };
+                        if self.is_display_none(node) || self.is_out_of_flow(node) {
+                            continue;
+                        }
+                        let node_ascent = match &self.nodes[node].text_metrics {
+                            Some(metrics) => {
+                                let line_box = metrics.normal_line_height.unwrap_or(kid_font * 1.2);
+                                let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
+                                half_leading + metrics.ascent
+                            }
+                            None => {
+                                let node_style = self.style_of(node);
+                                let node_font = self.font_size_of(node, kid_font);
+                                let node_padding = edges(&node_style, "padding", cw, node_font);
+                                let node_border = border_edges(&node_style, cw, node_font);
+                                let explicit = style::resolved(&style::text_of(&node_style, "height"), 0.0, node_font);
+                                let height = match explicit {
+                                    Some(value) => value,
+                                    None => self.layout_box(node, 0.0, 0.0, cw, node_font, base, None).rect[3],
+                                };
+                                node_border.top + node_padding.top + height
+                            }
+                        };
+                        item_base = kid_border.top + kid_padding.top + node_ascent;
+                        break;
+                    }
+                }
             }
-            None => outer_h,
+            item_base
+        } else {
+            match &self.nodes[kid].text_metrics {
+                Some(metrics) => {
+                    let line_box = metrics.normal_line_height.unwrap_or(kid_font * 1.2);
+                    let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
+                    kid_border.top + kid_padding.top + half_leading + metrics.ascent
+                }
+                None => outer_h,
+            }
         };
         InlineItem {
             index: Some(kid),
@@ -472,7 +522,7 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height } => {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width } => {
                         items.push(self.inline_text_item(width, ascent, descent, strut, normal_line_height));
                     }
                     InlineEntry::Element { path } => {
@@ -1043,7 +1093,7 @@ impl Engine {
         let cross_extent = if row_axis { ch } else { cw };
 
         struct Item {
-            index: usize,
+            node: Option<usize>,
             grow: f32,
             shrink: f32,
             main: f32,
@@ -1056,18 +1106,74 @@ impl Engine {
             chrome_main: f32,
         }
 
-        let mut order_pairs: Vec<(f32, usize)> = Vec::new();
-        for kid in self.kids_of(index) {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                continue;
-            }
-            let kid_style = self.style_of(kid);
-            order_pairs.push((style::resolved_px(&kid_style, "order", 0.0, font_size), kid));
+        // 条目顺序：inline 序列（文本段 + 元素）优先，没有就退回子元素。
+        // 文本段是 flex 的「匿名 item」：不可伸缩，宽度用裁掉首尾空白的那个。
+        struct Raw {
+            order: f32,
+            node: Option<usize>,
+            width: f32,
+            cross: Option<f32>,
         }
-        order_pairs.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut raw: Vec<Raw> = Vec::new();
+        let entries = self.nodes[index].inline.clone().unwrap_or_default();
+        if !entries.is_empty() {
+            for entry in entries {
+                match entry {
+                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height } => {
+                        let text_w = trim_width.unwrap_or(width);
+                        let line_box = normal_line_height.unwrap_or(ascent + descent);
+                        raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box) });
+                    }
+                    InlineEntry::Element { path } => {
+                        let kid = match self.path_index.get(&path) {
+                            Some(value) => *value,
+                            None => continue,
+                        };
+                        if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                            continue;
+                        }
+                        let order = style::resolved_px(&self.style_of(kid), "order", 0.0, font_size);
+                        raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None });
+                    }
+                }
+            }
+        } else {
+            for kid in self.kids_of(index) {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                let order = style::resolved_px(&self.style_of(kid), "order", 0.0, font_size);
+                raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None });
+            }
+        }
+        raw.sort_by(|left, right| left.order.partial_cmp(&right.order).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut items: Vec<Item> = Vec::new();
-        for (_, kid) in order_pairs {
+        for entry in raw {
+            let kid = match entry.node {
+                None => {
+                    // 被裁成零宽的匿名文本（纯空白）在 flex 里不占位，否则会白吃一个 gap。
+                    if entry.width <= 0.01 {
+                        continue;
+                    }
+                    // 匿名文本 item：不参与 grow/shrink，交叉尺寸就是它的行高。
+                    items.push(Item {
+                        node: None,
+                        grow: 0.0,
+                        shrink: 0.0,
+                        main: entry.width,
+                        main_lead: 0.0,
+                        main_trail: 0.0,
+                        cross_lead: 0.0,
+                        cross_trail: 0.0,
+                        cross_css: entry.cross,
+                        align: align_items.clone(),
+                        chrome_main: 0.0,
+                    });
+                    continue;
+                }
+                Some(value) => value,
+            };
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
             let kid_margin = edges(&kid_style, "margin", cw, kid_font);
@@ -1084,7 +1190,6 @@ impl Engine {
             };
             let cross_raw = if row_axis { style::text_of(&kid_style, "height") } else { style::text_of(&kid_style, "width") };
             let mut cross_css = if cross_raw.trim() == "auto" { None } else { style::resolved(&cross_raw, if cross_extent > 0.0 { cross_extent } else { cw }, kid_font) };
-            // 交叉轴上 border-box 的尺寸也要换成内容盒，否则合并成 border box 时会再加上一圈 chrome。
             if let Some(value) = cross_css {
                 if style::keyword(&kid_style, "boxSizing", "content-box") == "border-box" {
                     let chrome_cross = if row_axis {
@@ -1110,7 +1215,7 @@ impl Engine {
                 main = (main - chrome_main).max(0.0);
             }
             items.push(Item {
-                index: kid,
+                node: Some(kid),
                 grow,
                 shrink,
                 main,
@@ -1129,7 +1234,7 @@ impl Engine {
             if items[slot].main >= 0.0 {
                 continue;
             }
-            let kid = items[slot].index;
+            let kid = match items[slot].node { Some(value) => value, None => continue };
             let forced = if row_axis { None } else { None };
             let laid = self.layout_box(kid, 0.0, 0.0, cw, font_size, base, forced);
             items[slot].main = if row_axis {
@@ -1199,7 +1304,8 @@ impl Engine {
                         } else {
                             Some(((cw - item.cross_lead - item.cross_trail).max(0.0), None))
                         };
-                        let laid = self.layout_box(item.index, 0.0, 0.0, cw, font_size, base, forced);
+                        let kid = match item.node { Some(value) => value, None => continue };
+                        let laid = self.layout_box(kid, 0.0, 0.0, cw, font_size, base, forced);
                         if row_axis { laid.content[3] } else { laid.content[3] }
                     }
                 };
@@ -1263,9 +1369,11 @@ impl Engine {
                     Some((cross_used, Some(item.main)))
                 };
                 if std::env::var("TYPORA_DEBUG_FLEX").is_ok() {
-                    eprintln!("[flex] row={row_axis} item={} line_cross={line_cross} natural={} cross_used={cross_used} main={} align={}", self.nodes[item.index].path, natural[*slot], item.main, item.align);
+                    eprintln!("[flex] row={row_axis} item={:?} line_cross={line_cross} natural={} cross_used={cross_used} main={} align={}", item.node, natural[*slot], item.main, item.align);
                 }
-                self.layout_box(item.index, bx, by, cw, font_size, base, forced);
+                if let Some(kid) = item.node {
+                    self.layout_box(kid, bx, by, cw, font_size, base, forced);
+                }
                 main_cursor += item.main + item.main_lead + item.main_trail + item.chrome_main + gap_main + between;
                 let _ = slot_index;
             }

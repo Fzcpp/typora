@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:31.610Z",
+  "capturedAt": "2026-12-07T22:21:27.417Z",
   "nodes": [
     {
       "path": "body",
@@ -30,20 +30,55 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
+        },
+        {
           "type": "element",
           "path": "body/div[1]"
+        },
+        {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
         },
         {
           "type": "element",
           "path": "body/div[2]"
         },
         {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
+        },
+        {
           "type": "element",
           "path": "body/div[3]"
         },
         {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
+        },
+        {
           "type": "element",
           "path": "body/div[4]"
+        },
+        {
+          "type": "text",
+          "width": 4.14,
+          "trimWidth": 0,
+          "ascent": 15,
+          "descent": 4
         }
       ],
       "painted": true,
@@ -268,6 +303,7 @@
         {
           "type": "text",
           "width": 601.3,
+          "trimWidth": 601.3,
           "ascent": 15,
           "descent": 4
         }
@@ -507,6 +543,7 @@
         {
           "type": "text",
           "width": 714.44,
+          "trimWidth": 714.44,
           "ascent": 15,
           "descent": 4
         }
@@ -682,6 +719,7 @@
         {
           "type": "text",
           "width": 102.14,
+          "trimWidth": 98,
           "ascent": 15,
           "descent": 4
         }
@@ -848,6 +886,7 @@
         {
           "type": "text",
           "width": 24,
+          "trimWidth": 24,
           "ascent": 13,
           "descent": 3
         }
@@ -1031,6 +1070,7 @@
         {
           "type": "text",
           "width": 164.82,
+          "trimWidth": 164.82,
           "ascent": 15,
           "descent": 4
         }

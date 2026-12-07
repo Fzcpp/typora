@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:10.512Z",
+  "capturedAt": "2026-12-07T22:21:06.288Z",
   "nodes": [
     {
       "path": "body",
@@ -30,8 +30,22 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 3.55,
+          "trimWidth": 0,
+          "ascent": 13,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/div[1]"
+        },
+        {
+          "type": "text",
+          "width": 3.55,
+          "trimWidth": 0,
+          "ascent": 13,
+          "descent": 3
         }
       ],
       "painted": true,

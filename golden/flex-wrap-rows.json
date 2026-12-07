@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:11.254Z",
+  "capturedAt": "2026-12-07T22:21:07.004Z",
   "nodes": [
     {
       "path": "body",
@@ -30,8 +30,22 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 2.5,
+          "trimWidth": 0,
+          "ascent": 9,
+          "descent": 2
+        },
+        {
           "type": "element",
           "path": "body/div[1]"
+        },
+        {
+          "type": "text",
+          "width": 2.5,
+          "trimWidth": 0,
+          "ascent": 9,
+          "descent": 2
         }
       ],
       "painted": true,
@@ -170,20 +184,55 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 2.5,
+          "trimWidth": 0,
+          "ascent": 9,
+          "descent": 2
+        },
+        {
           "type": "element",
           "path": "body/div[1]/button[1]"
+        },
+        {
+          "type": "text",
+          "width": 2.5,
+          "trimWidth": 0,
+          "ascent": 9,
+          "descent": 2
         },
         {
           "type": "element",
           "path": "body/div[1]/span[1]"
         },
         {
+          "type": "text",
+          "width": 2.5,
+          "trimWidth": 0,
+          "ascent": 9,
+          "descent": 2
+        },
+        {
           "type": "element",
           "path": "body/div[1]/button[2]"
         },
         {
+          "type": "text",
+          "width": 2.5,
+          "trimWidth": 0,
+          "ascent": 9,
+          "descent": 2
+        },
+        {
           "type": "element",
           "path": "body/div[1]/span[2]"
+        },
+        {
+          "type": "text",
+          "width": 2.5,
+          "trimWidth": 0,
+          "ascent": 9,
+          "descent": 2
         }
       ],
       "painted": true,
@@ -365,6 +414,7 @@
         {
           "type": "text",
           "width": 40,
+          "trimWidth": 40,
           "ascent": 9,
           "descent": 2,
           "normalLineHeight": 11
@@ -515,6 +565,7 @@
         {
           "type": "text",
           "width": 3.33,
+          "trimWidth": 3.33,
           "ascent": 9,
           "descent": 2,
           "normalLineHeight": 11
@@ -665,6 +716,7 @@
         {
           "type": "text",
           "width": 50,
+          "trimWidth": 50,
           "ascent": 9,
           "descent": 2,
           "normalLineHeight": 11
@@ -849,6 +901,7 @@
         {
           "type": "text",
           "width": 178.33,
+          "trimWidth": 178.33,
           "ascent": 9,
           "descent": 2,
           "normalLineHeight": 11

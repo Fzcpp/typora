@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:08:36.301Z",
+  "capturedAt": "2026-12-07T22:21:31.978Z",
   "nodes": [
     {
       "path": "body",
@@ -30,24 +30,66 @@
       "lines": [],
       "inline": [
         {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/button[1]"
+        },
+        {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
         },
         {
           "type": "element",
           "path": "body/button[2]"
         },
         {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/button[3]"
+        },
+        {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
         },
         {
           "type": "element",
           "path": "body/button[4]"
         },
         {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
+        },
+        {
           "type": "element",
           "path": "body/div[1]"
+        },
+        {
+          "type": "text",
+          "width": 6.6,
+          "trimWidth": 0,
+          "ascent": 11,
+          "descent": 3
         }
       ],
       "painted": false,
@@ -213,6 +255,7 @@
         {
           "type": "text",
           "width": 32,
+          "trimWidth": 32,
           "ascent": 15,
           "descent": 4
         }
@@ -379,6 +422,7 @@
         {
           "type": "text",
           "width": 32,
+          "trimWidth": 32,
           "ascent": 15,
           "descent": 4
         }
@@ -545,6 +589,7 @@
         {
           "type": "text",
           "width": 32,
+          "trimWidth": 32,
           "ascent": 15,
           "descent": 4
         }
@@ -711,6 +756,7 @@
         {
           "type": "text",
           "width": 32,
+          "trimWidth": 32,
           "ascent": 15,
           "descent": 4
         }
@@ -1027,6 +1073,7 @@
         {
           "type": "text",
           "width": 12.1,
+          "trimWidth": 12.1,
           "ascent": 20,
           "descent": 6
         }
@@ -1193,6 +1240,7 @@
         {
           "type": "text",
           "width": 12.1,
+          "trimWidth": 12.1,
           "ascent": 20,
           "descent": 6
         }
@@ -1359,6 +1407,7 @@
         {
           "type": "text",
           "width": 12.1,
+          "trimWidth": 12.1,
           "ascent": 20,
           "descent": 6
         }
@@ -1525,6 +1574,7 @@
         {
           "type": "text",
           "width": 12.1,
+          "trimWidth": 12.1,
           "ascent": 20,
           "descent": 6
         }
