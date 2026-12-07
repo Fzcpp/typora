@@ -9,7 +9,7 @@
  * 黄金样本只能由原版 Chrome 生成，任何实现都不能自己产出期望值。
  */
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -20,7 +20,7 @@ const requireFromSwitch = createRequire(path.join(switchDir, "package.json"));
 const { chromium } = requireFromSwitch("playwright");
 
 function parseArgs(argv) {
-  const out = { cases: [], width: 800, height: 600, wait: 300, outDir: path.join(root, "golden") };
+  const out = { cases: [], width: 800, height: 600, wait: 500, outDir: path.join(root, "golden") };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.cases.push(argv[++i]);
@@ -45,6 +45,14 @@ if (!config.cases.length) {
   process.exit(2);
 }
 mkdirSync(config.outDir, { recursive: true });
+
+// 与判定集同一份点击序列：参考截图是点击后的状态，黄金也必须是。
+const indexFile = path.join(switchDir, "conformance", "cases.json");
+const caseIndex = existsSync(indexFile) ? JSON.parse(readFileSync(indexFile, "utf8")) : { cases: [] };
+const clicksById = new Map(
+  (caseIndex.cases || []).filter((entry) => Array.isArray(entry.clicks) && entry.clicks.length)
+    .map((entry) => [entry.id, entry.clicks])
+);
 
 const browser = await chromium.launch({
   headless: true,
@@ -150,7 +158,12 @@ for (const id of config.cases) {
   const page = await browser.newPage({ viewport: { width: config.width, height: config.height }, deviceScaleFactor: 1 });
   await page.goto(pathToFileURL(file).href, { waitUntil: "load" });
   await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
+  // 与 verify-scene 一致：连点完再统一等待，不在每次点击之间插入停顿。
+  for (const [x, y] of clicksById.get(id) || []) {
+    await page.mouse.click(x, y);
+  }
   await page.waitForTimeout(config.wait);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const nodes = await page.evaluate(collect);
   const payload = {
     version: 0,
