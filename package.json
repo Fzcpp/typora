@@ -1,0 +1,12 @@
+{
+  "name": "typora",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "switch 的 WebGL2 与 Rust 重写引擎",
+  "scripts": {
+    "golden": "node tools/golden.mjs",
+    "check:boxes": "node tools/verify-boxes.mjs --all",
+    "canary": "node tools/verify-boxes.mjs --canary"
+  }
+}

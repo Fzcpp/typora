@@ -1,0 +1,166 @@
+#!/usr/bin/env node
+/**
+ * 从原版 Chrome 抽取黄金盒树。
+ *
+ *   node tools/golden.mjs --case absolute-inset --case box-sizing
+ *   node tools/golden.mjs --all
+ *
+ * 依赖 ../switch/node_modules 里的 playwright；CHROME 可指定浏览器。
+ * 黄金样本只能由原版 Chrome 生成，任何实现都不能自己产出期望值。
+ */
+import { createRequire } from "node:module";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
+const casesDir = path.join(switchDir, "conformance", "cases");
+const requireFromSwitch = createRequire(path.join(switchDir, "package.json"));
+const { chromium } = requireFromSwitch("playwright");
+
+function parseArgs(argv) {
+  const out = { cases: [], width: 800, height: 600, wait: 300, outDir: path.join(root, "golden") };
+  for (let i = 0; i < argv.length; i += 1) {
+    const key = argv[i];
+    if (key === "--case") out.cases.push(argv[++i]);
+    else if (key === "--all") out.all = true;
+    else if (key === "--width") out.width = Number(argv[++i]);
+    else if (key === "--height") out.height = Number(argv[++i]);
+    else if (key === "--out") out.outDir = path.resolve(argv[++i]);
+    else if (key === "--wait") out.wait = Number(argv[++i]);
+  }
+  return out;
+}
+
+const config = parseArgs(process.argv.slice(2));
+if (config.all) {
+  config.cases = readdirSync(casesDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("_") && !entry.name.startsWith("."))
+    .map((entry) => entry.name)
+    .sort();
+}
+if (!config.cases.length) {
+  console.error("[golden] 用法: node tools/golden.mjs --case <id> [--case <id>] | --all");
+  process.exit(2);
+}
+mkdirSync(config.outDir, { recursive: true });
+
+const browser = await chromium.launch({
+  headless: true,
+  ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {})
+});
+const version = browser.version();
+
+/** 在页面里执行：抽取可见元素与文本片段。 */
+function collect() {
+  const SKIP = new Set(["SCRIPT", "LINK", "STYLE", "META", "NOSCRIPT", "TEMPLATE"]);
+  const STYLE_KEYS = [
+    "display", "position", "boxSizing", "overflow", "visibility", "opacity", "zIndex",
+    "marginTop", "marginRight", "marginBottom", "marginLeft",
+    "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+    "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
+    "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight",
+    "color", "backgroundColor", "backgroundImage", "borderRadius",
+    "transform", "transformOrigin", "flexDirection", "flexWrap", "justifyContent",
+    "alignItems", "alignSelf", "flexGrow", "flexShrink", "flexBasis",
+    "gridTemplateColumns", "gridTemplateRows", "gridAutoFlow", "gap",
+    "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear"
+  ];
+  const num = (value) => {
+    const n = Number.parseFloat(String(value || "0"));
+    return Number.isFinite(n) ? n : 0;
+  };
+  const rectOf = (r) => [r.left, r.top, r.width, r.height].map((n) => Math.round(n * 100) / 100);
+  const ownText = (el) => Array.from(el.childNodes)
+    .filter((node) => node.nodeType === 3)
+    .map((node) => node.nodeValue || "")
+    .join("");
+  const textRects = (el) => {
+    const out = [];
+    for (const node of Array.from(el.childNodes)) {
+      if (node.nodeType !== 3 || !String(node.nodeValue || "").trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const r of range.getClientRects()) out.push(rectOf(r));
+    }
+    return out;
+  };
+  const nodes = [];
+  const walk = (el, nodePath) => {
+    const cs = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const style = {};
+    for (const key of STYLE_KEYS) style[key] = cs[key];
+    const border = {
+      left: num(cs.borderLeftWidth),
+      top: num(cs.borderTopWidth),
+      right: num(cs.borderRightWidth),
+      bottom: num(cs.borderBottomWidth)
+    };
+    const pad = {
+      left: num(cs.paddingLeft),
+      top: num(cs.paddingTop),
+      right: num(cs.paddingRight),
+      bottom: num(cs.paddingBottom)
+    };
+    const content = [
+      rect.left + border.left + pad.left,
+      rect.top + border.top + pad.top,
+      Math.max(0, rect.width - border.left - border.right - pad.left - pad.right),
+      Math.max(0, rect.height - border.top - border.bottom - pad.top - pad.bottom)
+    ];
+    const area = rect.width * rect.height;
+    nodes.push({
+      path: nodePath,
+      tag: String(el.tagName || "").toLowerCase(),
+      id: el.id || "",
+      classes: Array.from(el.classList || []),
+      rect: rectOf(rect),
+      content,
+      text: ownText(el),
+      textRects: textRects(el),
+      painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
+      style
+    });
+    const counters = new Map();
+    for (const child of Array.from(el.children)) {
+      if (SKIP.has(String(child.tagName || "").toUpperCase())) continue;
+      const tag = String(child.tagName || "").toLowerCase();
+      const index = (counters.get(tag) || 0) + 1;
+      counters.set(tag, index);
+      walk(child, nodePath + "/" + tag + "[" + index + "]");
+    }
+  };
+  walk(document.body, "body");
+  return nodes;
+}
+
+const written = [];
+for (const id of config.cases) {
+  const file = path.join(casesDir, id, "index.html");
+  if (!existsSync(file)) {
+    console.error("[golden] 找不到用例: " + id);
+    continue;
+  }
+  const page = await browser.newPage({ viewport: { width: config.width, height: config.height }, deviceScaleFactor: 1 });
+  await page.goto(pathToFileURL(file).href, { waitUntil: "load" });
+  await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
+  await page.waitForTimeout(config.wait);
+  const nodes = await page.evaluate(collect);
+  const payload = {
+    version: 0,
+    case: id,
+    viewport: { width: config.width, height: config.height },
+    chrome: version,
+    capturedAt: new Date().toISOString(),
+    nodes
+  };
+  const out = path.join(config.outDir, id + ".json");
+  writeFileSync(out, JSON.stringify(payload, null, 2) + "\n");
+  written.push({ id, nodes: nodes.length, out });
+  await page.close();
+}
+await browser.close();
+for (const row of written) console.log("[golden] " + row.id + " · " + row.nodes + " 节点 → " + path.relative(root, row.out));
+console.log("[golden] Chrome " + version + " · " + written.length + " 个样本");

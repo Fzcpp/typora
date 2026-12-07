@@ -1,0 +1,42 @@
+# typora
+
+`switch` 的下一代渲染与布局引擎：WebGL2 单一渲染后端 + Rust 布局内核。
+与 `../switch` 同级，独立仓库；判定集、语料与兼容层仍由 `switch` 维护。
+
+## 定位
+
+重写的是**引擎实现**：
+
+- 绘制：`switch/src/ui/painter.js`（canvas2d）→ `src/gl/`（WebGL2，批处理 + 图集 + SDF 圆角）
+- 布局运行时：`switch/src/layout/js.js`（JS，2890 行）→ `src/layout/`（JS 参考）→ `crates/typora-layout/`（Rust）
+- 入口：`src/boot.js`，`mode: gl2 / exact`；exact 用于归因
+
+不重写兼容层：DOM shim、级联、选择器、事件、构建期编译、平台文字光栅化。
+
+## 契约 v0
+
+- [`contract/box.schema.json`](contract/box.schema.json)：黄金盒树（golden boxes）格式
+- [`contract/README.md`](contract/README.md)：绘制 IR、度量接口、并行边界
+
+黄金样本由**原版 Chrome**生成，存放在 `golden/`；任何实现都不能自己生成期望值。
+
+## 快速开始
+
+```powershell
+# 自检基座：回显必须 PASS，故意偏移 5px 必须 FAIL
+node tools/verify-boxes.mjs --canary
+
+# 从 switch 的判定用例抽取黄金盒树（需要 switch/node_modules 里的 playwright）
+$env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
+node tools/golden.mjs --case absolute-inset --case box-sizing --case inline-boxes
+
+# 校验全部黄金样本
+node tools/verify-boxes.mjs --all
+```
+
+## 状态
+
+- S0 契约 v0：盒树 schema、IR 草稿、度量接口；黄金抽取与自检基座可用
+- S1 gl2 / S2 布局 / S3 文字 / Rust：未开始
+
+目标、达门与每轮循环见 `../switch/docs/GOAL-typora.md`，分层与并行边界见 `../switch/docs/ARCHITECTURE.md`。

@@ -1,0 +1,8 @@
+# 契约变更记录
+
+## v0 · 2026-12-08
+
+- 盒树 schema：path / rect / content / text / textRects / painted / style
+- 绘制 IR 六类记录：rect、glyph、image、clip、effect、order
+- 度量接口：`measureBatch(items) -> {width, ascent, descent, lineGap}[]`
+- 黄金样本：`absolute-inset`、`box-sizing`、`inline-boxes`（Chrome 158.0.8127.108）

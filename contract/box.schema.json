@@ -1,0 +1,43 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/Fzcpp/typora/contract/box.schema.json",
+  "title": "typora golden boxes v0",
+  "type": "object",
+  "required": ["version", "case", "viewport", "nodes"],
+  "properties": {
+    "version": { "const": 0 },
+    "case": { "type": "string" },
+    "viewport": {
+      "type": "object",
+      "required": ["width", "height"],
+      "properties": { "width": { "type": "number" }, "height": { "type": "number" } }
+    },
+    "chrome": { "type": "string" },
+    "capturedAt": { "type": "string" },
+    "nodes": { "type": "array", "items": { "$ref": "#/definitions/node" } }
+  },
+  "definitions": {
+    "rect": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "number" }
+    },
+    "node": {
+      "type": "object",
+      "required": ["path", "tag", "rect", "content", "style", "painted"],
+      "properties": {
+        "path": { "type": "string" },
+        "tag": { "type": "string" },
+        "id": { "type": "string" },
+        "classes": { "type": "array", "items": { "type": "string" } },
+        "rect": { "$ref": "#/definitions/rect" },
+        "content": { "$ref": "#/definitions/rect" },
+        "text": { "type": "string" },
+        "textRects": { "type": "array", "items": { "$ref": "#/definitions/rect" } },
+        "painted": { "type": "boolean" },
+        "style": { "type": "object" }
+      }
+    }
+  }
+}
