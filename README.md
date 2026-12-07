@@ -50,7 +50,8 @@ node tools/render-golden.mjs --case radius-shadow   # 圆角/阴影未实现，�
 - T1b 圆角：圆形、椭圆、百分比半径；`css-vars` 0.00%
 - T1c 阴影：外阴影 FBO 两趟高斯 + 无模糊 inset 环；`radius-shadow`、`box-shadow-inset` 0.00%
 - T1d 核心渲染：六个用例全 PASS（box-sizing / absolute-inset / css-vars / radius-shadow / box-shadow-inset / border-sides）
-- 已知缺口：渐变、变换、裁剪、图片；60 例全量尚未覆盖
+- T1e 渐变：linear / repeating / radial / 多层叠加，`gradient-kinds`、`background-layers` 0.00%
+- 已知缺口：变换、裁剪、图片；60 例全量尚未覆盖
 - S2 布局 / S3 文字 / Rust：未开始
 
 目标、达门与每轮循环见 `../switch/docs/GOAL-typora.md`，分层与并行边界见 `../switch/docs/ARCHITECTURE.md`。

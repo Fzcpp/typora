@@ -114,6 +114,94 @@ const INSET_FRAGMENT = [
   "}"
 ].join("\n");
 
+const GRADIENT_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform vec2 u_size;",
+  "uniform vec2 u_r0;",
+  "uniform vec2 u_r1;",
+  "uniform vec2 u_r2;",
+  "uniform vec2 u_r3;",
+  "uniform float u_hasRadius;",
+  "uniform int u_kind;",
+  "uniform vec2 u_dir;",
+  "uniform float u_len;",
+  "uniform vec2 u_center;",
+  "uniform vec2 u_radii;",
+  "uniform float u_repeat;",
+  "uniform vec4 u_stops[8];",
+  "uniform float u_pos[8];",
+  "uniform int u_count;",
+  "in vec2 v_pos;",
+  "out vec4 outColor;",
+  "vec2 cornerRadius(vec2 p) {",
+  "  if (p.x >= 0.0) return p.y >= 0.0 ? u_r2 : u_r1;",
+  "  return p.y >= 0.0 ? u_r3 : u_r0;",
+  "}",
+  "float insideRounded(vec2 p) {",
+  "  vec2 b = u_size * 0.5;",
+  "  vec2 r = min(cornerRadius(p), b);",
+  "  vec2 e = abs(p) - b;",
+  "  if (e.x <= -r.x || e.y <= -r.y) return step(max(e.x, e.y), 0.0);",
+  "  vec2 q = e + r;",
+  "  if (abs(r.x - r.y) < 0.001) {",
+  "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
+  "    return clamp(0.5 - d, 0.0, 1.0);",
+  "  }",
+  "  vec2 t = q / max(r, vec2(0.0001));",
+  "  float d = (length(t) - 1.0) * min(r.x, r.y);",
+  "  return clamp(0.5 - d, 0.0, 1.0);",
+  "}",
+  "vec4 mixPremul(vec4 a, vec4 b, float f) {",
+  "  vec4 outColor;",
+  "  outColor.a = mix(a.a, b.a, f);",
+  "  outColor.rgb = mix(a.rgb * a.a, b.rgb * b.a, f) / max(outColor.a, 0.0001);",
+  "  return outColor;",
+  "}",
+  "vec4 sampleStops(float t) {",
+  "  vec4 c0 = u_stops[0];",
+  "  float p0 = u_pos[0];",
+  "  if (t <= p0) return c0;",
+  "  for (int i = 1; i < 8; i++) {",
+  "    if (i >= u_count) break;",
+  "    float p1 = u_pos[i];",
+  "    if (t <= p1) {",
+  "      float f = (p1 > p0) ? (t - p0) / (p1 - p0) : 0.0;",
+  "      return mixPremul(c0, u_stops[i], f);",
+  "    }",
+  "    c0 = u_stops[i];",
+  "    p0 = p1;",
+  "  }",
+  "  return c0;",
+  "}",
+  "void main() {",
+  "  float t;",
+  "  if (u_kind == 2) {",
+  "    vec2 local = v_pos + u_size * 0.5;",
+  "    vec2 d = (local - u_center) / max(u_radii, vec2(0.001));",
+  "    t = length(d);",
+  "  } else {",
+  "    t = dot(v_pos, u_dir) + u_len * 0.5;",
+  "    if (u_kind == 1) t = mod(t, max(u_repeat, 0.001));",
+  "  }",
+  "  vec4 color = sampleStops(t);",
+  "  float a = color.a;",
+  "  if (u_hasRadius > 0.5) {",
+  "    const int N = 8;",
+  "    a = 0.0;",
+  "    for (int i = 0; i < N; i++) {",
+  "      for (int j = 0; j < N; j++) {",
+  "        vec2 off = (vec2(float(i), float(j)) + 0.5) / float(N) - 0.5;",
+  "        a += insideRounded(v_pos + off);",
+  "      }",
+  "    }",
+  "    a = (a / float(N * N)) * color.a;",
+  "  }",
+  "  if (a <= 0.0) discard;",
+  "  outColor = vec4(color.rgb, a);",
+  "}"
+].join("\n");
+
 const POLY_VERTEX = [
   "#version 300 es",
   "in vec2 a_pos;",
@@ -233,6 +321,106 @@ function splitTopLevel(value) {
   return parts;
 }
 
+function angleOf(text) {
+  const deg = /(-?[\d.]+)deg/.exec(text);
+  if (deg) return (Number(deg[1]) * Math.PI) / 180;
+  if (/to\s+right/.test(text)) return Math.PI / 2;
+  if (/to\s+bottom/.test(text)) return Math.PI;
+  if (/to\s+left/.test(text)) return (Math.PI * 3) / 2;
+  return 0;
+}
+
+function parseGradientStops(parts, total, radial) {
+  const raw = parts.map((part) => {
+    const colorMatch = /(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(part);
+    const color = colorMatch ? parseColorAlpha(colorMatch[1]) : [0, 0, 0, 1];
+    const rest = part.replace(colorMatch ? colorMatch[1] : "", "").trim();
+    const token = rest.split(/\s+/).filter(Boolean)[0] || null;
+    return { color, token };
+  });
+  const positions = raw.map((stop) => {
+    if (stop.token == null) return null;
+    const number = Number.parseFloat(stop.token);
+    if (!Number.isFinite(number)) return null;
+    if (stop.token.endsWith("%")) return (number / 100) * total;
+    return radial ? number : number;
+  });
+  const result = raw.map((stop, index) => ({ color: stop.color, pos: positions[index] }));
+  if (result[0].pos == null) result[0].pos = 0;
+  if (result[result.length - 1].pos == null) result[result.length - 1].pos = total;
+  for (let index = 1; index < result.length - 1; index += 1) {
+    if (result[index].pos != null) continue;
+    let next = index;
+    while (next < result.length && result[next].pos == null) next += 1;
+    const before = result[index - 1].pos;
+    const after = next < result.length ? result[next].pos : total;
+    for (let fill = index; fill < next; fill += 1) {
+      result[fill].pos = before + ((after - before) * (fill - index + 1)) / (next - index + 1);
+    }
+    index = next;
+  }
+  return result;
+}
+
+function parseLinear(parts, w, h, repeating) {
+  const first = /deg|to\s+(top|right|bottom|left)/.test(parts[0]) ? parts[0] : "180deg";
+  const rest = /deg|to\s+(top|right|bottom|left)/.test(parts[0]) ? parts.slice(1) : parts;
+  const angle = angleOf(first);
+  const dir = [Math.sin(angle), -Math.cos(angle)];
+  const len = Math.abs(w * dir[0]) + Math.abs(h * dir[1]);
+  const stops = parseGradientStops(rest, len, false);
+  if (stops.length < 2 || len <= 0) return null;
+  const repeat = repeating ? Math.max(...stops.map((stop) => stop.pos)) : 0;
+  return { kind: repeating ? 1 : 0, dir, len, center: [0, 0], radii: [1, 1], repeat, stops };
+}
+
+function parseRadial(parts, w, h) {
+  const copy = parts.slice();
+  const descriptor = /at\s|circle|ellipse/.test(copy[0]) ? copy.shift() : "";
+  const at = /at\s+([\d.]+)%\s+([\d.]+)%/.exec(descriptor);
+  const cx = at ? (Number(at[1]) / 100) * w : w / 2;
+  const cy = at ? (Number(at[2]) / 100) * h : h / 2;
+  const circle = /circle/.test(descriptor);
+  let rx;
+  let ry;
+  if (circle) {
+    rx = 0;
+    for (const [x, y] of [[0, 0], [w, 0], [0, h], [w, h]]) {
+      rx = Math.max(rx, Math.hypot(x - cx, y - cy));
+    }
+    ry = rx;
+  } else {
+    // farthest-corner：椭圆必须穿过最远角。Chrome 用 rx = √2·|dx|、ry = √2·|dy|，
+    // 不是按盒子宽高比缩放；按宽高比算会在渐变中段偏亮。
+    let farthest = [w, h];
+    let best = -1;
+    for (const corner of [[0, 0], [w, 0], [0, h], [w, h]]) {
+      const distance = Math.hypot(corner[0] - cx, corner[1] - cy);
+      if (distance > best) { best = distance; farthest = corner; }
+    }
+    const dx = Math.abs(farthest[0] - cx);
+    const dy = Math.abs(farthest[1] - cy);
+    rx = dx > 0 ? dx * Math.SQRT2 : best;
+    ry = dy > 0 ? dy * Math.SQRT2 : best;
+  }
+  const stops = parseGradientStops(copy, 1, true);
+  if (stops.length < 2 || rx <= 0 || ry <= 0) return null;
+  return { kind: 2, dir: [0, 1], len: 1, center: [cx, cy], radii: [rx, ry], repeat: 0, stops };
+}
+
+function parseGradients(value, rect) {
+  const text = String(value || "").trim();
+  if (!text || text === "none") return [];
+  return splitTopLevel(text).map((layer) => {
+    const match = /^(repeating-linear-gradient|linear-gradient|radial-gradient)\(([\s\S]*)\)$/.exec(layer.trim());
+    if (!match) return null;
+    const parts = splitTopLevel(match[2]);
+    if (parts.length < 2) return null;
+    if (match[1] === "radial-gradient") return parseRadial(parts, rect[2], rect[3]);
+    return parseLinear(parts, rect[2], rect[3], match[1].startsWith("repeating"));
+  }).filter(Boolean);
+}
+
 function parseShadow(text) {
   const source = String(text || "");
   const colorMatch = /(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(source);
@@ -281,6 +469,53 @@ export function createRectRenderer(gl, width, height) {
   const insetHoleSize = gl.getUniformLocation(insetShader, "u_holeSize");
   const insetHoleLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(insetShader, "u_rh" + index));
   const insetPos = gl.getAttribLocation(insetShader, "a_pos");
+
+  const gradProgram = program(gl, VERTEX, GRADIENT_FRAGMENT);
+  const gradRect = gl.getUniformLocation(gradProgram, "u_rect");
+  const gradSize = gl.getUniformLocation(gradProgram, "u_size");
+  const gradKind = gl.getUniformLocation(gradProgram, "u_kind");
+  const gradDir = gl.getUniformLocation(gradProgram, "u_dir");
+  const gradLen = gl.getUniformLocation(gradProgram, "u_len");
+  const gradCenter = gl.getUniformLocation(gradProgram, "u_center");
+  const gradRadii = gl.getUniformLocation(gradProgram, "u_radii");
+  const gradRepeat = gl.getUniformLocation(gradProgram, "u_repeat");
+  const gradStops = gl.getUniformLocation(gradProgram, "u_stops[0]");
+  const gradPositions = gl.getUniformLocation(gradProgram, "u_pos[0]");
+  const gradCount = gl.getUniformLocation(gradProgram, "u_count");
+  const gradHasRadius = gl.getUniformLocation(gradProgram, "u_hasRadius");
+  const gradRadiusLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(gradProgram, "u_r" + index));
+  const gradPosAttr = gl.getAttribLocation(gradProgram, "a_pos");
+
+  const fillGradient = (rect, radii, spec) => {
+    if (!spec || !spec.stops.length) return;
+    gl.useProgram(gradProgram);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(gradPosAttr);
+    gl.vertexAttribPointer(gradPosAttr, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform4f(gradRect, ...clip(rect));
+    gl.uniform2f(gradSize, rect[2], rect[3]);
+    gl.uniform1i(gradKind, spec.kind);
+    gl.uniform2f(gradDir, spec.dir[0], spec.dir[1]);
+    gl.uniform1f(gradLen, spec.len);
+    gl.uniform2f(gradCenter, spec.center[0], spec.center[1]);
+    gl.uniform2f(gradRadii, spec.radii[0], spec.radii[1]);
+    gl.uniform1f(gradRepeat, spec.repeat || 0);
+    const stops = spec.stops.slice(0, 8);
+    const colors = new Float32Array(32);
+    const positions = new Float32Array(8);
+    stops.forEach((stop, index) => {
+      colors.set(stop.color, index * 4);
+      positions[index] = stop.pos;
+    });
+    gl.uniform4fv(gradStops, colors);
+    gl.uniform1fv(gradPositions, positions);
+    gl.uniform1i(gradCount, stops.length);
+    for (let index = 0; index < 4; index += 1) {
+      gl.uniform2f(gradRadiusLocs[index], radii[index][0], radii[index][1]);
+    }
+    gl.uniform1f(gradHasRadius, radii.some((radius) => radius[0] > 0 || radius[1] > 0) ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
 
   const fullscreen = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
@@ -516,6 +751,12 @@ export function createRectRenderer(gl, width, height) {
       let painted = false;
       if (!isTransparent(style.backgroundColor)) {
         fill(rect, parseColor(style.backgroundColor), radii);
+        painted = true;
+      }
+      // 背景图层：先写的在上，倒序画。
+      const gradients = parseGradients(style.backgroundImage, rect);
+      for (let index = gradients.length - 1; index >= 0; index -= 1) {
+        fillGradient(rect, radii, gradients[index]);
         painted = true;
       }
       // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
