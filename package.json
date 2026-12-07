@@ -8,6 +8,7 @@
     "golden": "node tools/golden.mjs",
     "check:boxes": "node tools/verify-boxes.mjs --all",
     "canary": "node tools/verify-boxes.mjs --canary",
-    "render": "node tools/render-golden.mjs"
+    "render": "node tools/render-golden.mjs",
+    "render:all": "node tools/render-all.mjs"
   }
 }

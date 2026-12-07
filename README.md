@@ -51,6 +51,7 @@ node tools/render-golden.mjs --case radius-shadow   # 圆角/阴影未实现，�
 - T1c 阴影：外阴影 FBO 两趟高斯 + 无模糊 inset 环；`radius-shadow`、`box-shadow-inset` 0.00%
 - T1d 核心渲染：六个用例全 PASS（box-sizing / absolute-inset / css-vars / radius-shadow / box-shadow-inset / border-sides）
 - T1e 渐变：linear / repeating / radial / 多层叠加，`gradient-kinds`、`background-layers` 0.00%
+- 全量扫描：60 个样本 **41 PASS / 19 FAIL**，缺口见 [docs/RENDER-GAPS.md](docs/RENDER-GAPS.md)
 - 已知缺口：变换、裁剪、图片；60 例全量尚未覆盖
 - S2 布局 / S3 文字 / Rust：未开始
 
