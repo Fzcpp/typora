@@ -38,8 +38,18 @@ for (const node of golden.nodes) {
   children.get(parent).push(node);
 }
 
+const order = new Map(golden.nodes.map((node, index) => [node.path, index]));
+const isPositioned = (node) => {
+  const position = String((node.style || {}).position || "static");
+  return position === "relative" || position === "absolute" || position === "fixed" || position === "sticky";
+};
+const zValue = (node) => {
+  const value = Number.parseFloat(String((node.style || {}).zIndex ?? "auto"));
+  return Number.isFinite(value) ? value : 0;
+};
+
 let drawn = 0;
-const walk = (node, clips) => {
+const paint = (node, clips) => {
   renderer.setClip(clips);
   const style = node.style || {};
   if (node.painted) {
@@ -50,9 +60,15 @@ const walk = (node, clips) => {
   const next = /^(hidden|clip|auto|scroll)$/.test(overflow)
     ? clips.concat([{ rect: node.rect, style }])
     : clips;
-  for (const child of children.get(node.path) || []) walk(child, next);
+  const kids = children.get(node.path) || [];
+  const flow = kids.filter((child) => !isPositioned(child));
+  const positioned = kids.filter((child) => isPositioned(child));
+  for (const child of flow) paint(child, next);
+  // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
+  positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
+  for (const child of positioned) paint(child, next);
 };
-walk(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
+paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
 
 globalThis.__typoraRender = {
   engine: "typora",
