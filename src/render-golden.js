@@ -2,7 +2,7 @@
  * 黄金盒树 → gl2 像素。
  * 不跑布局：坐标直接来自 golden/<case>.json。
  */
-import { createRectRenderer, isTransparent } from "./gl/renderer.js";
+import { createRectRenderer } from "./gl/renderer.js";
 import { parseColor } from "./background.js";
 
 const response = await fetch(new URL("./golden.json", document.baseURI));
@@ -37,11 +37,7 @@ for (const node of golden.nodes) {
   const style = node.style || {};
   const [x, y, w, h] = node.rect || [];
   if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) continue;
-  if (!isTransparent(style.backgroundColor)) {
-    renderer.fill(node.rect, parseColor(style.backgroundColor));
-    drawn += 1;
-  }
-  renderer.border(node.rect, style);
+  if (renderer.draw(node.rect, style)) drawn += 1;
 }
 
 globalThis.__typoraRender = {

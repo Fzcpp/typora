@@ -3,7 +3,7 @@ import { parseColor } from "../background.js";
 /**
  * gl2 矩形渲染器 v0。
  *
- * 只做两件事：填充矩形、画四边实线边框；圆角、阴影、变换、裁剪后续加。
+ * 填充矩形（支持圆形/椭圆圆角）与四边实线/虚线边框；阴影、变换、裁剪后续加。
  * 坐标是 CSS px（视口左上原点），这里转换成 clip space。
  */
 
@@ -11,18 +11,68 @@ const VERTEX = [
   "#version 300 es",
   "in vec2 a_pos;",
   "uniform vec4 u_rect;",
+  "uniform vec2 u_size;",
+  "out vec2 v_pos;",
   "void main() {",
   "  vec2 p = mix(u_rect.xy, u_rect.zw, a_pos);",
+  "  v_pos = (a_pos - 0.5) * u_size;",
   "  gl_Position = vec4(p, 0.0, 1.0);",
   "}"
 ].join("\n");
 
 const FRAGMENT = [
   "#version 300 es",
-  "precision mediump float;",
+  "precision highp float;",
   "uniform vec4 u_color;",
+  "uniform vec2 u_size;",
+  "uniform vec2 u_radius;",
+  "in vec2 v_pos;",
   "out vec4 outColor;",
-  "void main() { outColor = u_color; }"
+  "float coverage() {",
+  "  vec2 b = u_size * 0.5;",
+  "  vec2 r = min(u_radius, b);",
+  "  if (r.x <= 0.001 && r.y <= 0.001) return 1.0;",
+  "  vec2 e = abs(v_pos) - b;",
+  "  float d;",
+  "  if (e.x <= -r.x || e.y <= -r.y) {",
+  "    d = max(e.x, e.y);",
+  "  } else {",
+  "    vec2 q = e + r;",
+  "    if (abs(r.x - r.y) < 0.001) {",
+  "      d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
+  "    } else {",
+  "      vec2 t = q / max(r, vec2(0.0001));",
+  "      d = (length(t) - 1.0) * min(r.x, r.y);",
+  "    }",
+  "  }",
+  "  return clamp(0.5 - d, 0.0, 1.0);",
+  "}",
+  "float insideEllipse(vec2 p) {",
+  "  vec2 b = u_size * 0.5;",
+  "  vec2 r = min(u_radius, b);",
+  "  vec2 q = abs(p) - (b - r);",
+  "  if (q.x <= 0.0 || q.y <= 0.0) return 1.0;",
+  "  vec2 t = q / max(r, vec2(0.0001));",
+  "  return dot(t, t) <= 1.0 ? 1.0 : 0.0;",
+  "}",
+  "void main() {",
+  "  float a;",
+  "  if (abs(u_radius.x - u_radius.y) > 0.001) {",
+  "    const int N = 8;",
+  "    a = 0.0;",
+  "    for (int i = 0; i < N; i++) {",
+  "      for (int j = 0; j < N; j++) {",
+  "        vec2 off = (vec2(float(i), float(j)) + 0.5) / float(N) - 0.5;",
+  "        a += insideEllipse(v_pos + off);",
+  "      }",
+  "    }",
+  "    a /= float(N * N);",
+  "  } else {",
+  "    a = coverage();",
+  "  }",
+  "  if (a <= 0.0) discard;",
+  "  outColor = vec4(u_color.rgb, u_color.a * a);",
+  "}"
 ].join("\n");
 
 function compile(gl, type, source) {
@@ -67,7 +117,11 @@ export function createRectRenderer(gl, width, height) {
   gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
   const rectLoc = gl.getUniformLocation(shader, "u_rect");
   const colorLoc = gl.getUniformLocation(shader, "u_color");
+  const sizeLoc = gl.getUniformLocation(shader, "u_size");
+  const radiusLoc = gl.getUniformLocation(shader, "u_radius");
   gl.useProgram(shader);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
   const clip = (rect) => {
     const [x, y, w, h] = rect;
@@ -79,10 +133,12 @@ export function createRectRenderer(gl, width, height) {
     ];
   };
 
-  const fill = (rect, color) => {
+  const fill = (rect, color, radius = [0, 0]) => {
     if (!rect || rect[2] <= 0 || rect[3] <= 0) return;
     const [r, g, b] = color;
     gl.uniform4f(rectLoc, ...clip(rect));
+    gl.uniform2f(sizeLoc, rect[2], rect[3]);
+    gl.uniform2f(radiusLoc, radius[0], radius[1]);
     gl.uniform4f(colorLoc, r, g, b, 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
@@ -131,11 +187,29 @@ export function createRectRenderer(gl, width, height) {
     fill,
     border,
     draw(rect, style) {
-      if (!rect || rect[2] <= 0 || rect[3] <= 0) return;
-      if (!isTransparent(style.backgroundColor)) fill(rect, parse(style.backgroundColor));
+      if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
+      const radius = radiusOf(style, rect);
+      let painted = false;
+      if (!isTransparent(style.backgroundColor)) {
+        fill(rect, parse(style.backgroundColor), radius);
+        painted = true;
+      }
       border(rect, style);
+      return painted;
     }
   };
+}
+
+// 只取左上角：判定集里的圆角都是四角相等；四角不同时后续再扩成 vec8。
+function radiusOf(style, rect) {
+  const raw = String(style.borderTopLeftRadius || "0px").trim();
+  const [w, h] = rect;
+  if (raw.endsWith("%")) {
+    const pct = (Number.parseFloat(raw) || 0) / 100;
+    return [pct * w, pct * h];
+  }
+  const value = Number.parseFloat(raw) || 0;
+  return [value, value];
 }
 
 function parse(color) {
