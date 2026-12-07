@@ -16,12 +16,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
 
 function parseArgs(argv) {
-  const out = { cases: [], outDir: path.join(root, "out"), viewport: "800x600" };
+  const out = { cases: [], outDir: path.join(root, "out"), viewport: "800x600", layout: "local" };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.cases.push(argv[++i]);
     else if (key === "--out") out.outDir = path.resolve(argv[++i]);
     else if (key === "--viewport") out.viewport = argv[++i];
+    else if (key.startsWith("--layout=")) out.layout = key.slice("--layout=".length);
   }
   return out;
 }
@@ -30,6 +31,17 @@ const config = parseArgs(process.argv.slice(2));
 if (!config.cases.length) {
   console.error("[build] 用法: node tools/build-page.mjs --case <id> [--case <id>]");
   process.exit(2);
+}
+
+const layout = config.layout === "switch" ? "switch" : "local";
+const targetRoot = layout === "switch" ? path.join(switchDir, "build-conformance-typora") : config.outDir;
+const bootImport = layout === "switch" ? "../src/boot.js" : "../../src/boot.js";
+if (layout === "switch") {
+  // 把 typora/src 复制到 switch 的构建目录，判定集的静态服务（根在 switch）才能加载它。
+  const srcOut = path.join(targetRoot, "src");
+  rmSync(srcOut, { recursive: true, force: true });
+  mkdirSync(targetRoot, { recursive: true });
+  cpSync(path.join(root, "src"), srcOut, { recursive: true });
 }
 
 const indexHtml = (id) => [
@@ -60,7 +72,7 @@ for (const id of config.cases) {
   if (!existsSync(path.join(buildDir, "compiled.json"))) {
     const run = spawnSync(process.execPath, [
       path.join(switchDir, "tools", "build-game.mjs"),
-      "conformance-" + id,
+      id,
       "--src", sourceDir,
       "--out", buildDir,
       "--viewport", config.viewport
@@ -70,14 +82,14 @@ for (const id of config.cases) {
       continue;
     }
   }
-  const outDir = path.join(config.outDir, id);
+  const outDir = path.join(targetRoot, id);
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
   cpSync(buildDir, outDir, { recursive: true });
   rmSync(path.join(outDir, "switch-boot.js"), { force: true });
-  writeFileSync(path.join(outDir, "typora-boot.js"), "import \"../../src/boot.js\";\n");
+  writeFileSync(path.join(outDir, "typora-boot.js"), "import \"" + bootImport + "\";\n");
   writeFileSync(path.join(outDir, "index.html"), indexHtml(id));
   built.push({ id, outDir });
 }
-for (const row of built) console.log("[build] " + row.id + " → " + path.relative(root, row.outDir));
+for (const row of built) console.log("[build] " + row.id + " → " + row.outDir);
 console.log("[build] " + built.length + " 个 typora 页面");
