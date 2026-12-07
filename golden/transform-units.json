@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:07:25.679Z",
+  "capturedAt": "2026-12-07T23:39:10.228Z",
   "nodes": [
     {
       "path": "body",
@@ -163,10 +163,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "360.625px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -317,10 +317,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "80.625px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -395,7 +395,13 @@
           "trimWidth": 192,
           "ascent": 86,
           "descent": 21,
-          "strutAscent": 102
+          "strutAscent": 102,
+          "text": "打砖",
+          "textOffset": 0,
+          "advances": [
+            96,
+            96
+          ]
         }
       ],
       "fontMetrics": {
@@ -491,8 +497,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "192px",
-        "height": "80.625px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -721,7 +727,12 @@
           "trimWidth": 96,
           "ascent": 86,
           "descent": 21,
-          "strutAscent": 102
+          "strutAscent": 102,
+          "text": "块",
+          "textOffset": 0,
+          "advances": [
+            96
+          ]
         }
       ],
       "fontMetrics": {
@@ -817,8 +828,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "96px",
-        "height": "80.625px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -965,8 +976,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "200px",
         "height": "80px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1118,8 +1129,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "60px",
         "height": "30px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1264,8 +1275,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "200px",
         "height": "80px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1417,8 +1428,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "60px",
         "height": "30px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:07:27.266Z",
+  "capturedAt": "2026-12-07T23:39:11.867Z",
   "nodes": [
     {
       "path": "body",
@@ -152,10 +152,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "368px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -379,9 +379,9 @@
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
         "width": "420px",
-        "height": "228px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -532,8 +532,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "219px",
-        "height": "34px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -615,7 +615,15 @@
           "trimWidth": 52,
           "ascent": 12,
           "descent": 3,
-          "strutAscent": 14
+          "strutAscent": 14,
+          "text": "开始游戏",
+          "textOffset": 0,
+          "advances": [
+            13,
+            13,
+            13,
+            13
+          ]
         }
       ],
       "fontMetrics": {
@@ -711,8 +719,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "80px",
-        "height": "34px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -792,7 +800,13 @@
           "trimWidth": 26,
           "ascent": 12,
           "descent": 3,
-          "strutAscent": 14
+          "strutAscent": 14,
+          "text": "设置",
+          "textOffset": 0,
+          "advances": [
+            13,
+            13
+          ]
         }
       ],
       "fontMetrics": {
@@ -888,8 +902,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "56px",
-        "height": "34px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -969,7 +983,14 @@
           "trimWidth": 39,
           "ascent": 12,
           "descent": 3,
-          "strutAscent": 14
+          "strutAscent": 14,
+          "text": "已禁用",
+          "textOffset": 0,
+          "advances": [
+            13,
+            13,
+            13
+          ]
         }
       ],
       "fontMetrics": {
@@ -1065,8 +1086,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "67px",
-        "height": "34px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -1355,8 +1376,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "18px",
         "height": "18px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "3px",
@@ -1503,8 +1524,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "102px",
-        "height": "28px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -1584,7 +1605,13 @@
           "trimWidth": 24,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 13
+          "strutAscent": 13,
+          "text": "排行",
+          "textOffset": 0,
+          "advances": [
+            12,
+            12
+          ]
         }
       ],
       "fontMetrics": {
@@ -1680,8 +1707,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "24px",
-        "height": "16px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -1760,7 +1787,13 @@
           "trimWidth": 24,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 13
+          "strutAscent": 13,
+          "text": "成就",
+          "textOffset": 0,
+          "advances": [
+            12,
+            12
+          ]
         }
       ],
       "fontMetrics": {
@@ -1856,8 +1889,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "24px",
-        "height": "16px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -2143,10 +2176,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "148.797px",
+        "width": "62%",
         "height": "10px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -2293,8 +2326,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "51px",
-        "height": "20px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -2510,7 +2543,13 @@
           "trimWidth": 24,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 13
+          "strutAscent": 13,
+          "text": "音效",
+          "textOffset": 0,
+          "advances": [
+            12,
+            12
+          ]
         }
       ],
       "fontMetrics": {
@@ -2606,8 +2645,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "24px",
-        "height": "16px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -2756,8 +2795,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "51px",
-        "height": "20px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -2973,7 +3012,13 @@
           "trimWidth": 24,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 13
+          "strutAscent": 13,
+          "text": "震动",
+          "textOffset": 0,
+          "advances": [
+            12,
+            12
+          ]
         }
       ],
       "fontMetrics": {
@@ -3069,8 +3114,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "24px",
-        "height": "16px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -3148,7 +3193,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "7",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -3244,8 +3294,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "6.60938px",
-        "height": "16px",
+        "width": "auto",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",
@@ -3416,10 +3466,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "128px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -3496,7 +3546,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "1",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -3592,10 +3647,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -3672,7 +3727,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "2",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -3768,10 +3828,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -3848,7 +3908,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "3",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -3944,10 +4009,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -4024,7 +4089,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "4",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -4120,10 +4190,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -4200,7 +4270,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "5",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -4296,10 +4371,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -4376,7 +4451,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "6",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -4472,10 +4552,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -4552,7 +4632,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "7",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -4648,10 +4733,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -4728,7 +4813,12 @@
           "trimWidth": 6.6,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 11
+          "strutAscent": 11,
+          "text": "8",
+          "textOffset": 0,
+          "advances": [
+            6.6
+          ]
         }
       ],
       "fontMetrics": {
@@ -4824,10 +4914,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "16px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",

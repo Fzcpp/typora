@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:07:24.202Z",
+  "capturedAt": "2026-12-07T23:39:07.979Z",
   "nodes": [
     {
       "path": "body",
@@ -163,10 +163,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "760px",
-        "height": "100px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -268,7 +268,32 @@
           "trimWidth": 336,
           "ascent": 17,
           "descent": 4,
-          "strutAscent": 17
+          "strutAscent": 17,
+          "text": "这一段文字足够长，用来验证省略号会不会出现",
+          "textOffset": 0,
+          "advances": [
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ]
         }
       ],
       "fontMetrics": {
@@ -365,9 +390,9 @@
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
         "width": "200px",
-        "height": "24px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -447,7 +472,16 @@
           "trimWidth": 40,
           "ascent": 17,
           "descent": 4,
-          "strutAscent": 17
+          "strutAscent": 17,
+          "text": "short",
+          "textOffset": 0,
+          "advances": [
+            7.41,
+            9.85,
+            10.17,
+            6.11,
+            6.46
+          ]
         }
       ],
       "fontMetrics": {
@@ -544,9 +578,9 @@
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
         "width": "200px",
-        "height": "24px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -639,7 +673,30 @@
           "trimWidth": 255.49,
           "ascent": 17,
           "descent": 4,
-          "strutAscent": 17
+          "strutAscent": 17,
+          "text": "这一段用 clip，直接裁掉不加省略号",
+          "textOffset": 0,
+          "advances": [
+            16,
+            16,
+            16,
+            16,
+            4.73,
+            8.02,
+            4.26,
+            4.26,
+            10.22,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ]
         }
       ],
       "fontMetrics": {
@@ -736,9 +793,9 @@
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
         "width": "260px",
-        "height": "24px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",

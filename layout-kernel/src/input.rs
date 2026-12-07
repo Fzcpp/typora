@@ -45,6 +45,15 @@ pub enum InlineEntry {
         /// 行盒上沿（DOM 探针）：只给 flex 容器基线用，不参与交叉尺寸。
         #[serde(default, rename = "strutAscent")]
         strut_ascent: f32,
+        /// 这段的原文：断行按字符切，回填行盒也按字符偏移切。
+        #[serde(default)]
+        text: Option<String>,
+        /// 这段在 node.text 里的起点（node.text 是各文本段按顺序拼起来的）。
+        #[serde(default, rename = "textOffset")]
+        text_offset: Option<usize>,
+        /// 逐字符步进（按字符边界切，与 Array.from(text) 对齐）：断行只用它，内核不碰字体。
+        #[serde(default)]
+        advances: Option<Vec<f32>>,
     },
     Element { path: String },
 }
@@ -92,6 +101,16 @@ pub struct Request {
     pub nodes: Vec<Node>,
 }
 
+/// 一行文字：字符区间 + 落点与基线（字符偏移相对 node.text）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LineBox {
+    pub start: usize,
+    pub end: usize,
+    pub x: f32,
+    pub width: f32,
+    pub baseline: f32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Box0 {
     pub path: String,
@@ -99,6 +118,9 @@ pub struct Box0 {
     pub rect: [f32; 4],
     /// content box [x, y, w, h]
     pub content: [f32; 4],
+    /// 这个节点自己排出来的文字行（没有文字就不发，省得结果变胖）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<LineBox>,
 }
 
 #[derive(Debug, Serialize)]

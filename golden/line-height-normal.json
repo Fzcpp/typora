@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:07:10.803Z",
+  "capturedAt": "2026-12-07T23:38:54.524Z",
   "nodes": [
     {
       "path": "body",
@@ -196,10 +196,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "202px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -285,7 +285,27 @@
           "ascent": 9,
           "descent": 2,
           "strutAscent": 11,
-          "normalLineHeight": 11
+          "normalLineHeight": 11,
+          "text": "生涯 12 场 · 最高 7 分",
+          "textOffset": 0,
+          "advances": [
+            10,
+            10,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            10,
+            5.86,
+            5.86,
+            5.86,
+            10,
+            10,
+            5.86,
+            5.86,
+            5.86,
+            10
+          ]
         }
       ],
       "fontMetrics": {
@@ -381,10 +401,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "14px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -467,7 +487,20 @@
           "ascent": 8,
           "descent": 2,
           "strutAscent": 10,
-          "normalLineHeight": 10
+          "normalLineHeight": 10,
+          "text": "关卡 3 / 12",
+          "textOffset": 0,
+          "advances": [
+            9,
+            9,
+            5.27,
+            5.27,
+            5.27,
+            5.27,
+            5.27,
+            5.27,
+            5.27
+          ]
         }
       ],
       "fontMetrics": {
@@ -563,10 +596,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "12px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -655,7 +688,25 @@
           "ascent": 9,
           "descent": 2,
           "strutAscent": 9,
-          "normalLineHeight": 11
+          "normalLineHeight": 11,
+          "text": "LOWPOLY ARCADE",
+          "textOffset": 0,
+          "advances": [
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86,
+            5.86
+          ]
         }
       ],
       "fontMetrics": {
@@ -751,10 +802,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "11px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -848,7 +899,14 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
-          "normalLineHeight": 21
+          "normalLineHeight": 21,
+          "text": "连击 ",
+          "textOffset": 0,
+          "advances": [
+            16,
+            16,
+            4.38
+          ]
         },
         {
           "type": "element",
@@ -861,7 +919,14 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
-          "normalLineHeight": 21
+          "normalLineHeight": 21,
+          "text": " 倍率",
+          "textOffset": 3,
+          "advances": [
+            4.38,
+            16,
+            16
+          ]
         }
       ],
       "fontMetrics": {
@@ -957,10 +1022,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "21px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1036,7 +1101,13 @@
           "ascent": 17,
           "descent": 4,
           "strutAscent": 17,
-          "normalLineHeight": 21
+          "normalLineHeight": 21,
+          "text": "×3",
+          "textOffset": 0,
+          "advances": [
+            11.31,
+            9.2
+          ]
         }
       ],
       "fontMetrics": {
@@ -1134,8 +1205,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "auto",
         "height": "auto",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1278,10 +1349,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "52px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1358,7 +1429,14 @@
           "ascent": 37,
           "descent": 9,
           "strutAscent": 42,
-          "normalLineHeight": 46
+          "normalLineHeight": 46,
+          "text": "打砖块",
+          "textOffset": 0,
+          "advances": [
+            40,
+            40,
+            40
+          ]
         }
       ],
       "fontMetrics": {
@@ -1456,8 +1534,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "auto",
         "height": "auto",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1548,7 +1626,31 @@
           "trimWidth": 177.67,
           "ascent": 12,
           "descent": 3,
-          "strutAscent": 14
+          "strutAscent": 14,
+          "text": "固定行高 20px 的混合 Mix 文本",
+          "textOffset": 0,
+          "advances": [
+            13,
+            13,
+            13,
+            13,
+            3.25,
+            6.5,
+            6.5,
+            6.5,
+            6.5,
+            3.25,
+            13,
+            13,
+            13,
+            3.25,
+            11.56,
+            3.61,
+            6.5,
+            3.25,
+            13,
+            13
+          ]
         }
       ],
       "fontMetrics": {
@@ -1644,10 +1746,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "20px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:07:02.265Z",
+  "capturedAt": "2026-12-07T23:38:46.135Z",
   "nodes": [
     {
       "path": "body",
@@ -141,10 +141,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "47px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -334,10 +334,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "47px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -431,7 +431,15 @@
           "ascent": 9,
           "descent": 2,
           "strutAscent": 11,
-          "normalLineHeight": 11
+          "normalLineHeight": 11,
+          "text": "音效：开",
+          "textOffset": 0,
+          "advances": [
+            10,
+            10,
+            10,
+            10
+          ]
         }
       ],
       "fontMetrics": {
@@ -590,7 +598,12 @@
           "ascent": 9,
           "descent": 2,
           "strutAscent": 9,
-          "normalLineHeight": 11
+          "normalLineHeight": 11,
+          "text": "·",
+          "textOffset": 0,
+          "advances": [
+            3.33
+          ]
         }
       ],
       "fontMetrics": {
@@ -688,8 +701,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "auto",
         "height": "auto",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -749,7 +762,16 @@
           "ascent": 9,
           "descent": 2,
           "strutAscent": 11,
-          "normalLineHeight": 11
+          "normalLineHeight": 11,
+          "text": "返回游戏厅",
+          "textOffset": 0,
+          "advances": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
         }
       ],
       "fontMetrics": {
@@ -847,8 +869,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "48px",
         "height": "28px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -942,7 +964,31 @@
           "ascent": 9,
           "descent": 2,
           "strutAscent": 11,
-          "normalLineHeight": 11
+          "normalLineHeight": 11,
+          "text": "同人学习项目 · 美术与音效全部程序生成",
+          "textOffset": 0,
+          "advances": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            2.5,
+            3.33,
+            2.5,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ]
         }
       ],
       "fontMetrics": {
@@ -1038,8 +1084,8 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "752px",
-        "height": "14px",
+        "width": "100%",
+        "height": "auto",
         "minWidth": "auto",
         "minHeight": "auto",
         "maxWidth": "none",

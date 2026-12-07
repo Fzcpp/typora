@@ -78,7 +78,8 @@ function collect() {
     "alignItems", "alignSelf", "flexGrow", "flexShrink", "flexBasis",
     "gridTemplateColumns", "gridTemplateRows", "gridAutoFlow", "gap",
     "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear",
-    "textTransform", "letterSpacing", "wordSpacing", "textOverflow", "textDecorationLine",
+    "textTransform", "letterSpacing", "wordSpacing", "textIndent", "wordBreak", "overflowWrap",
+    "textOverflow", "textDecorationLine",
     "webkitLineClamp", "webkitBoxOrient",
     // 布局内核（T3）要的：尺寸、定位偏移、间距、行内对齐。
     "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
@@ -87,6 +88,29 @@ function collect() {
     "gridColumnStart", "gridColumnEnd", "gridRowStart", "gridRowEnd",
     "objectFit", "objectPosition", "listStyleType"
   ];
+  // 尺寸类属性：getComputedStyle 报的是**用过的值**（auto 也被算成 px），
+  // 直接喂给布局内核等于把答案塞进题目——自动高度的段落因此永远"对"。
+  // 这几个键改成读作者写的值：没写就是 auto/auto 语义。
+  const SIZING_KEYS = {
+    width: "width", height: "height",
+    minWidth: "min-width", minHeight: "min-height",
+    maxWidth: "max-width", maxHeight: "max-height"
+  };
+  // 用例页是 file:// 打开的，跨源样式表的 cssRules 读不到；
+  // Typed OM 的 computedStyleMap 给的是**计算值**，auto 会原样保留。
+  const specifiedOf = (el, key) => {
+    const prop = SIZING_KEYS[key];
+    try {
+      const value = el.computedStyleMap().get(prop);
+      if (value != null) {
+        const text = String(value);
+        if (text) return text;
+      }
+    } catch { /* 老浏览器没有 Typed OM，退回 inline/computed */ }
+    const inline = el.style ? el.style.getPropertyValue(prop) : "";
+    if (inline) return inline;
+    return "auto";
+  };
   const snapshot = (cs) => {
     const style = {};
     for (const key of STYLE_KEYS) style[key] = cs[key];
@@ -278,7 +302,7 @@ function collect() {
     const cs = getComputedStyle(el);
     const rect = el.getBoundingClientRect();
     const style = {};
-    for (const key of STYLE_KEYS) style[key] = cs[key];
+    for (const key of STYLE_KEYS) style[key] = SIZING_KEYS[key] ? specifiedOf(el, key) : cs[key];
     const border = {
       left: num(cs.borderLeftWidth),
       top: num(cs.borderTopWidth),
@@ -364,9 +388,27 @@ function collect() {
         measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
       }
       const collapsing = !/^(pre|pre-wrap|pre-line|break-spaces)$/.test(String(cs.whiteSpace || "normal"));
+      // 逐字符步进：断行要用它，而内核不碰字体。按码点算前缀宽再取差，
+      // 这样每行的宽加回去就是 Chrome 的整段宽，不会一路上累积。
+      const advancesOf = (text) => {
+        const out = [];
+        let previous = 0;
+        let consumed = 0;
+        for (const ch of Array.from(text)) {
+          consumed += ch.length;
+          const width = measureCtx.measureText(text.slice(0, consumed)).width;
+          out.push(Math.round((width - previous) * 100) / 100);
+          previous = width;
+        }
+        return out;
+      };
+      // 文本段在 node.text 里的起点：node.text 是各文本节点按顺序拼的。
+      let textOffset = 0;
       for (const child of Array.from(el.childNodes)) {
         if (child.nodeType === 3) {
           const value = String(child.nodeValue || "");
+          const ownOffset = textOffset;
+          textOffset += value.length;
           if (!value.trim()) {
             // 纯空白文本节点在行内流里是「一个空格」：inline 元素之间的空隙就是它。
             // 折叠规则下量一个空格；flex 的匿名 item 会把它裁掉（trimWidth = 0）。
@@ -439,7 +481,10 @@ function collect() {
             ascent: Math.round(ascent * 100) / 100,
             descent: Math.round(descent * 100) / 100,
             strutAscent: segStrutAscent,
-            ...(normalLineHeight == null ? {} : { normalLineHeight })
+            ...(normalLineHeight == null ? {} : { normalLineHeight }),
+            text: value,
+            textOffset: ownOffset,
+            advances: advancesOf(value)
           });
         } else if (child.nodeType === 1) {
           const path2 = childPaths.get(child);

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:07:06.064Z",
+  "capturedAt": "2026-12-07T23:38:49.864Z",
   "nodes": [
     {
       "path": "body",
@@ -141,10 +141,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "800px",
-        "height": "292px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -310,10 +310,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "776px",
-        "height": "292px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -492,10 +492,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "776px",
-        "height": "80px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -784,8 +784,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "80px",
         "height": "80px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1074,8 +1074,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "80px",
         "height": "80px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1364,8 +1364,8 @@
         "webkitBoxOrient": "horizontal",
         "width": "80px",
         "height": "80px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1514,10 +1514,10 @@
         "textDecorationLine": "none",
         "webkitLineClamp": "none",
         "webkitBoxOrient": "horizontal",
-        "width": "776px",
-        "height": "200px",
-        "minWidth": "0px",
-        "minHeight": "0px",
+        "width": "auto",
+        "height": "auto",
+        "minWidth": "auto",
+        "minHeight": "auto",
         "maxWidth": "none",
         "maxHeight": "none",
         "top": "auto",
@@ -1594,7 +1594,12 @@
           "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7,
-          "strutAscent": 24
+          "strutAscent": 24,
+          "text": "1",
+          "textOffset": 0,
+          "advances": [
+            14.29
+          ]
         }
       ],
       "fontMetrics": {
@@ -1770,7 +1775,12 @@
           "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7,
-          "strutAscent": 24
+          "strutAscent": 24,
+          "text": "2",
+          "textOffset": 0,
+          "advances": [
+            14.29
+          ]
         }
       ],
       "fontMetrics": {
@@ -1946,7 +1956,12 @@
           "trimWidth": 14.29,
           "ascent": 24,
           "descent": 7,
-          "strutAscent": 24
+          "strutAscent": 24,
+          "text": "3",
+          "textOffset": 0,
+          "advances": [
+            14.29
+          ]
         }
       ],
       "fontMetrics": {

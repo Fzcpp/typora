@@ -9,7 +9,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::input::{Box0, InlineEntry, Node, Request, Response};
+use crate::input::{Box0, InlineEntry, LineBox, Node, Request, Response};
 use crate::style;
 
 #[derive(Clone, Copy, Default)]
@@ -63,6 +63,8 @@ struct Engine {
     /// path → 节点下标：inline 序列用 path 指回子盒。
     path_index: HashMap<String, usize>,
     out: Vec<Option<Box0>>,
+    /// 行内流排出来的文字行：`record` 的时候并进 Box0。
+    lines_of: HashMap<usize, Vec<LineBox>>,
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +168,8 @@ fn parse_line(start: &str, end: &str) -> (Option<usize>, usize) {
     (None, span_of(end_value))
 }
 
-/// 行内项：文本段（index 为 None）或 inline 级子盒。
+/// 行内项：文本单元（index 为 None）或 inline 级子盒。
+#[derive(Clone)]
 struct InlineItem {
     index: Option<usize>,
     /// 纯空白（折叠空格）：行首行尾要裁掉。
@@ -177,7 +180,57 @@ struct InlineItem {
     margin_left: f32,
     margin_right: f32,
     valign: String,
+    /// 文本单元：属于哪一段（inline 序列里的序号）。
+    run: Option<usize>,
+    /// 单元在 node.text 里的字符区间（结束不含）。
+    start: usize,
+    end: usize,
+    /// 折叠空白：行尾不计宽，行首裁掉。
+    space: bool,
+    /// 强制换行（white-space: pre 里的 \n）。
+    force_break: bool,
 }
+
+/// CJK 与全角标点：这些字符之间可以逐字断行。
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2E80..=0x9FFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x3000..=0x303F)
+}
+
+/// 不能出现在行首的字符（避头点）。
+const NO_BREAK_BEFORE: &str = "。、，．：；！？）］｝〉》」』】〕…‥％‰℃,.:;!?)]}%";
+/// 不能出现在行尾的字符（避尾点）。
+const NO_BREAK_AFTER: &str = "（［｛〈《「『【〔([{";
+
+/// 两个字符之间能不能断开。拉丁整词不断、CJK 逐字可断、标点遵守避头尾。
+fn can_break_between(prev: char, cur: char) -> bool {
+    if prev.is_whitespace() || cur.is_whitespace() { return true; }
+    if NO_BREAK_BEFORE.contains(cur) || NO_BREAK_AFTER.contains(prev) { return false; }
+    if prev == '-' || prev == '/' { return true; }
+    is_cjk(prev) || is_cjk(cur)
+}
+/// 把一段字符区间做成一个行内单元。
+fn push_unit(
+    items: &mut Vec<InlineItem>,
+    template: &InlineItem,
+    run: usize,
+    offset: usize,
+    start: usize,
+    end: usize,
+    width: f32,
+    space: bool,
+) {
+    let mut unit = template.clone();
+    unit.run = Some(run);
+    unit.start = offset + start;
+    unit.end = offset + end;
+    unit.width = width;
+    unit.space = space;
+    unit.is_space = space;
+    items.push(unit);
+}
+
 impl Engine {
     fn style_of(&self, index: usize) -> Value {
         self.nodes[index].style.clone()
@@ -214,7 +267,8 @@ impl Engine {
     }
 
     fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
-        self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content });
+        let lines = self.lines_of.remove(&index).unwrap_or_default();
+        self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content, lines });
     }
 
     /// 建 BFC 的盒不会和自己的子盒合并外边距（CSS 2.1 §8.3.1）。
@@ -279,7 +333,8 @@ impl Engine {
             }
             _ => (line_height * 0.8, line_height * 0.2),
         };
-        (ascent.max(0.0), descent.max(0.0))
+        // 下沿不夹到 0：line-height 小于字身时它是负的，夹了行盒就会高出来。
+        (ascent.max(0.0), descent)
     }
 
     fn line_height_of(&self, index: usize, font: f32) -> f32 {
@@ -454,8 +509,25 @@ impl Engine {
     /// 没有就用 canvas 的 fontBoundingBox。
     fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>, strut_ascent: f32) -> InlineItem {
         let base_ascent = if strut_ascent > 0.0 { strut_ascent } else { ascent };
-        let natural = normal.unwrap_or(ascent + descent).max(strut);
-        InlineItem { index: None, is_space: false, width, ascent: base_ascent, descent: (natural - base_ascent).max(0.0), margin_left: 0.0, margin_right: 0.0, valign: "baseline".to_string() }
+        // CSS 的半行距模型：inline box 高 = line-height，上沿 = 半行距 + 字身上沿。
+        // line-height 小于字身时半行距是负的，下沿也会是负的（Chrome 同样如此）。
+        let natural = normal.unwrap_or(ascent + descent);
+        let half = (strut - natural) / 2.0;
+        InlineItem {
+            index: None,
+            is_space: false,
+            width,
+            ascent: half + base_ascent,
+            descent: half + (natural - base_ascent).max(0.0),
+            margin_left: 0.0,
+            margin_right: 0.0,
+            valign: "baseline".to_string(),
+            run: None,
+            start: 0,
+            end: 0,
+            space: false,
+            force_break: false,
+        }
     }
 
     fn inline_element_item(&mut self, kid: usize, cw: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
@@ -545,14 +617,103 @@ impl Engine {
             margin_left: kid_margin.left,
             margin_right: kid_margin.right,
             valign: style::keyword(&kid_style, "verticalAlign", "baseline"),
+            run: None,
+            start: 0,
+            end: 0,
+            space: false,
+            force_break: false,
+        }
+    }
+
+    /// 把一段文本按断行规则切成单元。
+    ///
+    /// `advances` 是逐字符步进（按字符边界切）：断行只用它，内核不碰字体。
+    /// 非 `pre` 模式下连续空白折叠成一个空格；`pre` 模式下 `\n` 是强制换行。
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_units(
+        &self,
+        items: &mut Vec<InlineItem>,
+        run: usize,
+        text: &str,
+        advances: &[f32],
+        offset: usize,
+        ascent: f32,
+        descent: f32,
+        normal: Option<f32>,
+        strut: f32,
+        strut_ascent: f32,
+        preserve: bool,
+    ) {
+        let template = self.inline_text_item(0.0, ascent, descent, strut, normal, strut_ascent);
+        let total = text.chars().count();
+        // (字符, 步进, 原文本里的字符序号)
+        let mut chars: Vec<(char, f32, usize)> = Vec::new();
+        for (index, ch) in text.chars().enumerate() {
+            if ch == '\r' { continue; }
+            let advance = *advances.get(index).unwrap_or(&0.0);
+            if ch.is_whitespace() && !preserve {
+                if let Some((prev, _, _)) = chars.last() {
+                    if prev.is_whitespace() { continue; }
+                }
+                chars.push((' ', advance, index));
+                continue;
+            }
+            chars.push((ch, advance, index));
+        }
+        let mut start_original = chars.first().map(|entry| entry.2).unwrap_or(0);
+        let mut unit_space = chars.first().map(|entry| entry.0.is_whitespace()).unwrap_or(false);
+        let mut width = 0.0f32;
+        let mut open = false;
+        let mut prev: Option<char> = None;
+        for (ch, advance, original) in &chars {
+            if *ch == '\n' && preserve {
+                if open && *original > start_original {
+                    push_unit(items, &template, run, offset, start_original, *original, width, unit_space);
+                }
+                let mut forced = template.clone();
+                forced.run = Some(run);
+                forced.start = offset + *original;
+                forced.end = offset + *original;
+                forced.width = 0.0;
+                forced.force_break = true;
+                items.push(forced);
+                open = false;
+                width = 0.0;
+                prev = None;
+                start_original = original + 1;
+                unit_space = false;
+                continue;
+            }
+            let space = ch.is_whitespace();
+            let breakable = match prev {
+                Some(previous) => can_break_between(previous, *ch),
+                None => false,
+            };
+            if open && breakable {
+                push_unit(items, &template, run, offset, start_original, *original, width, unit_space);
+                start_original = *original;
+                unit_space = space;
+                width = 0.0;
+            } else if !open {
+                start_original = *original;
+                unit_space = space;
+                width = 0.0;
+            }
+            open = true;
+            width += *advance;
+            prev = Some(*ch);
+        }
+        if open {
+            push_unit(items, &template, run, offset, start_original, total, width, unit_space);
         }
     }
 
     /// 行内格式化上下文（IFC）。
     ///
-    /// 文字度量由平台给（`textMetrics` / `inline` 段），这里只负责：按真实顺序装行、
-    /// 按可用宽度断行、行高与基线取「行内各项与容器 strut 的最大值」，再逐项落位。
-    /// 未做：`vertical-align` 的 middle/top/bottom、双向文字、行内块内部的再断行。
+    /// 文字度量由平台给（`textMetrics` / `inline` 段），这里负责：按逐字符步进切成断行单元
+    /// → 按可用宽度装行（CJK 逐字可断、拉丁整词不断、标点不落行首）→ 行盒上下沿取
+    /// 「行内各项与容器 strut 的最大值」→ 逐项落位 → 把每段文字的行盒回填给绘制端。
+    /// 未做：双向文字、跨元素的行内盒子折断（inline 元素整体不可分）。
     fn inline_fill(
         &mut self,
         index: usize,
@@ -566,18 +727,37 @@ impl Engine {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let strut = self.line_height_of(index, font_size);
-        let nowrap = style::keyword(&style_value, "whiteSpace", "normal").contains("nowrap");
+        let white_space = style::keyword(&style_value, "whiteSpace", "normal");
+        let preserve = white_space.contains("pre");
+        let nowrap = white_space.contains("nowrap") || white_space == "pre";
+        let align = style::keyword(&style_value, "textAlign", "start");
+        let indent = style::resolved(&style::text_of(&style_value, "textIndent"), cw, font_size).unwrap_or(0.0);
 
         let mut items: Vec<InlineItem> = Vec::new();
         let entries = self.nodes[index].inline.clone().unwrap_or_default();
+        let mut run = 0usize;
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, .. } => {
-                        let mut item = self.inline_text_item(width, ascent, descent, strut, normal_line_height, 0.0);
-                        // trimWidth = 0 且本身有宽度 → 折叠空格。
-                        item.is_space = trim_width == Some(0.0) && width > 0.0;
-                        items.push(item);
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances } => {
+                        let offset = text_offset.unwrap_or(0);
+                        let units = advances.filter(|list| !list.is_empty());
+                        match (text, units) {
+                            (Some(value), Some(list)) if !value.is_empty() => {
+                                self.push_text_units(&mut items, run, &value, &list, offset, ascent, descent, normal_line_height, strut, strut_ascent, preserve);
+                            }
+                            _ => {
+                                // 没有逐字符步进：整段当原子项（断点由外面保证）。
+                                let mut item = self.inline_text_item(width, ascent, descent, strut, normal_line_height, strut_ascent);
+                                item.is_space = trim_width == Some(0.0) && width > 0.0;
+                                item.space = item.is_space;
+                                item.run = Some(run);
+                                item.start = offset;
+                                item.end = offset;
+                                items.push(item);
+                            }
+                        }
+                        run += 1;
                     }
                     InlineEntry::Element { path } => {
                         let kid = match self.path_index.get(&path) {
@@ -598,7 +778,9 @@ impl Engine {
         } else {
             // 退路：没有 inline 序列时用「自身文本 + inline 子盒」。
             if let Some(metrics) = self.nodes[index].text_metrics.clone() {
-                items.push(self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height, metrics.strut_ascent));
+                let mut item = self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height, metrics.strut_ascent);
+                item.run = Some(0);
+                items.push(item);
             }
             for kid in self.kids_of(index) {
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
@@ -612,20 +794,41 @@ impl Engine {
             }
         }
 
+        // 装行：单元级贪心。空白单元不参与「这一行是否超宽」，行首行尾的空白要裁掉。
         let mut lines: Vec<Vec<usize>> = Vec::new();
         let mut current: Vec<usize> = Vec::new();
         let mut used = 0.0f32;
+        let mut pending_gap = 0.0f32;
+        let mut first_line = true;
         for (slot, item) in items.iter().enumerate() {
-            // 行首的折叠空格要裁掉（CSS 的 white-space 处理）。
-            if item.is_space && current.is_empty() {
+            let extra = item.margin_left + item.width + item.margin_right;
+            if item.force_break {
+                if !current.is_empty() { lines.push(std::mem::take(&mut current)); }
+                used = 0.0;
+                pending_gap = 0.0;
+                first_line = false;
                 continue;
             }
-            let extra = item.margin_left + item.width + item.margin_right;
-            if !nowrap && !current.is_empty() && used + extra > cw + 0.01 {
-                lines.push(std::mem::take(&mut current));
+            if item.space {
+                if current.is_empty() { continue; }
+                pending_gap += extra;
+                current.push(slot);
+                continue;
+            }
+            let limit = if nowrap { f32::INFINITY } else if first_line { (cw - indent).max(0.0) } else { cw };
+            let need = used + pending_gap + extra;
+            if !nowrap && !current.is_empty() && need > limit + 0.01 {
+                // 行尾的空白不带进下一行，也不计入这一行的宽度。
+                while let Some(last) = current.last() {
+                    if items[*last].space { current.pop(); } else { break; }
+                }
+                if !current.is_empty() { lines.push(std::mem::take(&mut current)); }
                 used = extra;
+                pending_gap = 0.0;
+                first_line = false;
             } else {
-                used += extra;
+                used = need;
+                pending_gap = 0.0;
             }
             current.push(slot);
         }
@@ -640,6 +843,8 @@ impl Engine {
         };
         let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
         let mut line_top = cy;
+        let mut emitted: Vec<LineBox> = Vec::new();
+        let mut is_first_line = true;
         for line in &lines {
             let mut ascent = strut_ascent;
             let mut descent = strut_descent;
@@ -647,8 +852,6 @@ impl Engine {
                 let item = &items[*slot];
                 let height = item.ascent + item.descent;
                 match item.valign.as_str() {
-                    // middle：盒中线对齐「基线 + 父级 x-height/2」，
-                    // 所以它相对基线的上沿是 高/2 + x/2（不是减）。
                     "middle" => {
                         let above = height / 2.0 + x_height / 2.0;
                         ascent = ascent.max(above);
@@ -676,16 +879,35 @@ impl Engine {
                 }
             }
             let line_height = ascent + descent;
-            if std::env::var("TYPORA_DEBUG_INLINE").is_ok() {
-                eprintln!("[inline] {} line={:?} items={:?}", self.nodes[index].path, line, line.iter().map(|slot| (items[*slot].index, items[*slot].width)).collect::<Vec<_>>());
+            let line_limit = if nowrap { cw } else if is_first_line { (cw - indent).max(0.0) } else { cw };
+            // 可见宽度：首尾空白之后的区间，对齐只用它。
+            let first_vis = line.iter().position(|slot| !items[*slot].space).unwrap_or(line.len());
+            let last_vis = line.iter().rposition(|slot| !items[*slot].space).map(|value| value + 1).unwrap_or(first_vis);
+            let mut visible = 0.0f32;
+            if first_vis < last_vis {
+                for slot in &line[first_vis..last_vis] {
+                    visible += items[*slot].margin_left + items[*slot].width + items[*slot].margin_right;
+                }
             }
-            let mut cursor = cx;
+            let aligned = match align.as_str() {
+                "center" => ((line_limit - visible) / 2.0).max(0.0),
+                "right" | "end" => (line_limit - visible).max(0.0),
+                _ => 0.0,
+            };
+            let mut cursor = cx + if is_first_line { indent } else { 0.0 } + aligned;
+            // 同一文本段在同一行里的连续单元合并成一个行盒（Chrome 也是按文本节点报）。
+            let mut open: Option<(usize, usize, usize, f32, f32)> = None;
+            let mut spanned: Option<(usize, f32)> = None;
+            let flush = |open: &mut Option<(usize, usize, usize, f32, f32)>, emitted: &mut Vec<LineBox>, baseline: f32| {
+                if let Some((_, start, end, x, width)) = open.take() {
+                    if end > start && width > 0.0 {
+                        emitted.push(LineBox { start, end, x, width, baseline });
+                    }
+                }
+            };
             for slot in line {
                 let item = &items[*slot];
                 cursor += item.margin_left;
-                if std::env::var("TYPORA_DEBUG_INLINE").is_ok() {
-                    eprintln!("[ifc] {} item={:?} w={} x={}", self.nodes[index].path, item.index, item.width, cursor);
-                }
                 if let Some(kid) = item.index {
                     let height = item.ascent + item.descent;
                     let offset = match item.valign.as_str() {
@@ -695,38 +917,63 @@ impl Engine {
                         _ => ascent - item.ascent,
                     };
                     let y = line_top + offset;
-                    // 只有**零内边距边框**的裸行内元素才报字体盒（.tall 那样溢出上下沿）；
-                    // 带内边距/边框的（如 kbd）Chrome 报的是边框盒，走普通路径。
                     let is_bare_inline = self.display_of(kid) == "inline"
                         && self.intrinsic_chrome(kid, cw, font_size) <= 0.01;
+                    let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
+                    self.layout_box(kid, cursor, y, cw, font_size, base, Some((content_w, None)));
                     // 裸行内元素对外报的是**文字盒**（字体盒），不是内容盒：
                     // Chrome 的 client rect 对 inline 元素就是各片段文字盒的并集。
                     if is_bare_inline {
                         if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
                             let box_top = y + item.ascent - metrics.ascent;
                             let box_h = metrics.ascent + metrics.descent;
-                            // 宽度用元素自己的文字宽度：item.width 含内边距边框，
-                            // 而 Chrome 对裸行内元素报的是文字盒。
                             let box_w = metrics.width;
-                            self.record(
-                                kid,
-                                [cursor, box_top, box_w, box_h],
-                                [cursor, box_top, box_w, box_h],
-                            );
-                            cursor += item.width + item.margin_right;
-                            continue;
+                            if let Some(entry) = self.out[kid].as_mut() {
+                                entry.rect = [cursor, box_top, box_w, box_h];
+                                entry.content = [cursor, box_top, box_w, box_h];
+                            }
                         }
                     }
-                    let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
-                    self.layout_box(kid, cursor, y, cw, font_size, base, Some((content_w, None)));
+                    cursor += item.width + item.margin_right;
+                    continue;
+                }
+                let Some(run_index) = item.run else {
+                    cursor += item.width + item.margin_right;
+                    continue;
+                };
+                if item.space {
+                    // 行内空白：先记成「待提交」，同一段后面还有字才算进这一行。
+                    if let Some((run_now, _, end, _, width)) = open {
+                        if run_now == run_index {
+                            spanned = Some((end + (item.end - item.start), width + item.width));
+                        }
+                    }
+                    cursor += item.width + item.margin_right;
+                    continue;
+                }
+                match open {
+                    Some((run_now, start, end, x, width)) if run_now == run_index => {
+                        let (end, width) = spanned.take().unwrap_or((end, width));
+                        open = Some((run_now, start, end + (item.end - item.start), x, width + item.width));
+                    }
+                    _ => {
+                        flush(&mut open, &mut emitted, line_top + ascent);
+                        spanned = None;
+                        open = Some((run_index, item.start, item.end, cursor, item.width));
+                    }
                 }
                 cursor += item.width + item.margin_right;
             }
-            line_top += ascent + descent;
+            flush(&mut open, &mut emitted, line_top + ascent);
+            if std::env::var("TYPORA_DEBUG_INLINE").is_ok() {
+                eprintln!("[inline] {} line={:?} ascent={} descent={} x={}", self.nodes[index].path, line, ascent, descent, cx);
+            }
+            line_top += line_height;
+            is_first_line = false;
         }
+        self.lines_of.insert(index, emitted);
         (line_top - cy).max(0.0)
     }
-
     fn intrinsic_chrome(&self, index: usize, cw: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
@@ -1663,6 +1910,7 @@ pub fn run(request: &Request) -> Response {
         children,
         path_index,
         out: (0..request.nodes.len()).map(|_| None).collect(),
+        lines_of: HashMap::new(),
     };
     for index in 0..engine.nodes.len() {
         if engine.is_display_none(index) {
@@ -1693,6 +1941,7 @@ pub fn run(request: &Request) -> Response {
                 path: engine.nodes[index].path.clone(),
                 rect: [0.0, 0.0, 0.0, 0.0],
                 content: [0.0, 0.0, 0.0, 0.0],
+                lines: Vec::new(),
             },
         })
         .collect();

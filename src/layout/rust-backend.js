@@ -52,6 +52,8 @@ const parentPathOf = (path) => (path.includes('/') ? path.slice(0, path.lastInde
  */
 export function buildRequest(root, viewport, options = {}) {
   const measure = options.measure || (() => null);
+  // 逐字符步进：断行只用它。宿主没给就退回「整段原子」的旧路径。
+  const advances = options.advances || null;
   const nodes = [];
 
   const walk = (node, path) => {
@@ -67,17 +69,32 @@ export function buildRequest(root, viewport, options = {}) {
     const texts = [];
     const counters = new Map();
     const childPaths = new Map();
+    // 文本段在 node.text 里的起点：各文本节点按顺序拼，偏移也按顺序累加。
+    let textOffset = 0;
     for (const child of node.children || []) {
       const tag = String(child.tagName || child.tag || '').toLowerCase();
       if (TEXT_TAGS.has(tag) || child.tag === '#text') {
         const text = String(child.text == null ? child.nodeValue || '' : child.text);
         if (!text) continue;
+        const ownOffset = textOffset;
+        textOffset += text.length;
         texts.push(text);
         const metrics = measure(style, text);
         if (text.trim() && metrics) {
-          inline.push({ type: 'text', width: metrics.width, ascent: metrics.ascent, descent: metrics.descent, strutAscent: metrics.strutAscent || 0, ...(metrics.normalLineHeight ? { normalLineHeight: metrics.normalLineHeight } : {}), trimWidth: metrics.trimWidth == null ? metrics.width : metrics.trimWidth });
+          inline.push({
+            type: 'text',
+            width: metrics.width,
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+            strutAscent: metrics.strutAscent || 0,
+            ...(metrics.normalLineHeight ? { normalLineHeight: metrics.normalLineHeight } : {}),
+            trimWidth: metrics.trimWidth == null ? metrics.width : metrics.trimWidth,
+            text,
+            textOffset: ownOffset,
+            ...(advances ? { advances: advances(style, text) } : {})
+          });
         } else if (!text.trim()) {
-          inline.push({ type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0 });
+          inline.push({ type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: ownOffset });
         }
         continue;
       }
@@ -122,6 +139,8 @@ export function applyBoxes(root, response) {
     if (!node) continue;
     node.layout = { x: box.rect[0], y: box.rect[1], w: box.rect[2], h: box.rect[3] };
     node.contentLayout = { x: box.content[0], y: box.content[1], w: box.content[2], h: box.content[3] };
+    // 文字行：绘制端按 start/end 切 node.text，按 x/baseline 落点。
+    node.lines = Array.isArray(box.lines) ? box.lines : [];
     applied += 1;
   }
   return applied;
