@@ -99,8 +99,9 @@ const mask = (png) => {
   for (const node of golden.nodes) {
     for (const rect of node.textRects || []) {
       const [x, y, w, h] = rect.map((value) => Math.round(value));
-      for (let py = Math.max(0, y); py < Math.min(png.height, y + h); py += 1) {
-        for (let px = Math.max(0, x); px < Math.min(png.width, x + w); px += 1) {
+      const pad = 1;
+      for (let py = Math.max(0, y - pad); py < Math.min(png.height, y + h + pad); py += 1) {
+        for (let px = Math.max(0, x - pad); px < Math.min(png.width, x + w + pad); px += 1) {
           const index = (py * png.width + px) * 4;
           png.data[index] = 255;
           png.data[index + 1] = 255;

@@ -80,6 +80,11 @@ function collect() {
     "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear",
     "objectFit", "objectPosition"
   ];
+  const snapshot = (cs) => {
+    const style = {};
+    for (const key of STYLE_KEYS) style[key] = cs[key];
+    return style;
+  };
   const num = (value) => {
     const n = Number.parseFloat(String(value || "0"));
     return Number.isFinite(n) ? n : 0;
@@ -99,6 +104,11 @@ function collect() {
     }
     return out;
   };
+  // 量文字伪元素时先把真实伪元素藏掉，否则插入的 span 会被伪元素推到它后面。
+  const probeStyle = document.createElement("style");
+  probeStyle.textContent = "[data-typora-probe]::before{content:none!important}[data-typora-probe]::after{content:none!important}";
+  document.head.appendChild(probeStyle);
+
   const nodes = [];
   const walk = (el, nodePath) => {
     const cs = getComputedStyle(el);
@@ -175,6 +185,60 @@ function collect() {
       ...(layout ? { layout, contentLayout, matrix, origin } : {}),
       style
     });
+    // ::before / ::after：绝对定位按父盒算矩形；带文字的临时插 span 量行内盒。
+    for (const pseudo of ["::before", "::after"]) {
+      const pcs = getComputedStyle(el, pseudo);
+      const content = String(pcs.content || "none");
+      if (content === "none" || content === "normal") continue;
+      const background = String(pcs.backgroundColor || "");
+      const borderWidth = Number.parseFloat(pcs.borderTopWidth) || 0;
+      const visible = (background && background !== "rgba(0, 0, 0, 0)") || borderWidth > 0;
+      if (pcs.position === "absolute" || pcs.position === "fixed") {
+        const width = Number.parseFloat(pcs.width) || 0;
+        const height = Number.parseFloat(pcs.height) || 0;
+        const left = Number.parseFloat(pcs.left);
+        const right = Number.parseFloat(pcs.right);
+        const top = Number.parseFloat(pcs.top);
+        const bottom = Number.parseFloat(pcs.bottom);
+        const px = Number.isFinite(left) ? rect.left + left
+          : Number.isFinite(right) ? rect.left + rect.width - right - width
+          : rect.left;
+        const py = Number.isFinite(top) ? rect.top + top
+          : Number.isFinite(bottom) ? rect.top + rect.height - bottom - height
+          : rect.top;
+        nodes.push({
+          path: nodePath + pseudo, tag: pseudo, id: "", classes: [],
+          rect: [px, py, width, height], content: [px, py, width, height],
+          text: "", textRects: [], painted: visible && width > 0 && height > 0,
+          pseudo: true, style: snapshot(pcs)
+        });
+      } else if (content !== "\"\"" && content !== "''") {
+        const text = content.replace(/^["']|["']$/g, "");
+        const span = document.createElement("span");
+        span.textContent = text;
+        span.style.fontFamily = pcs.fontFamily;
+        span.style.fontSize = pcs.fontSize;
+        span.style.fontWeight = pcs.fontWeight;
+        span.style.fontStyle = pcs.fontStyle;
+        span.style.color = pcs.color;
+        span.style.marginLeft = pcs.marginLeft;
+        span.style.marginRight = pcs.marginRight;
+        span.style.whiteSpace = "pre";
+        el.setAttribute("data-typora-probe", "");
+        if (pseudo === "::before") el.insertBefore(span, el.firstChild); else el.appendChild(span);
+        const sr = span.getBoundingClientRect();
+        span.remove();
+        el.removeAttribute("data-typora-probe");
+        nodes.push({
+          path: nodePath + pseudo, tag: pseudo, id: "", classes: [],
+          rect: [sr.left, sr.top, sr.width, sr.height],
+          content: [sr.left, sr.top, sr.width, sr.height],
+          text, textRects: [[sr.left - 1, sr.top - 1, sr.width + 2, sr.height + 2]], painted: false,
+          pseudo: true, style: snapshot(pcs)
+        });
+      }
+    }
+
     const counters = new Map();
     for (const child of Array.from(el.children)) {
       if (SKIP.has(String(child.tagName || "").toUpperCase())) continue;
@@ -185,6 +249,7 @@ function collect() {
     }
   };
   walk(document.body, "body");
+  probeStyle.remove();
   return nodes;
 }
 

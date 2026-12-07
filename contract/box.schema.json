@@ -36,6 +36,7 @@
         "text": { "type": "string" },
         "textRects": { "type": "array", "items": { "$ref": "#/definitions/rect" } },
         "painted": { "type": "boolean" },
+        "pseudo": { "type": "boolean" },
         "bitmap": { "type": "string" },
         "natural": { "type": "array", "items": { "type": "number" } },
         "layout": { "$ref": "#/definitions/rect" },
