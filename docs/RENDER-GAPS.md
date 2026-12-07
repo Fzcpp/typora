@@ -1,6 +1,6 @@
 # 渲染缺口（2026-12-08）
 
-全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**48 PASS / 12 FAIL**。
+全量 60 个黄金样本，`node tools/render-all.mjs` 的结果：**52 PASS / 8 FAIL**。
 判定不看总像素比，而是「paint ≤ 0.5% 且最大连通块 ≤ 16px」；文本区域两边都遮掉。
 
 ## 已通过
@@ -12,14 +12,12 @@
 
 | 组 | 用例 | 根因 |
 | --- | --- | --- |
-| 图片 / 画布 | `image-object-fit`、`canvas-in-frame` | cover 裁切边缘半像素；canvas 在变换+圆角框里需要矩阵 |
+| 图片 / 画布 | `image-object-fit`、`canvas-in-frame` | cover 裁切边缘半像素；canvas 在变换+圆角框里的裁剪还差一点 |
 | 背景尺寸 / 文字裁切 | `background-clip`、`background-sizing` | `background-clip:text` 需要字形遮罩；`background-size / position` 未消费 |
 | 伪元素 / 运行时 DOM | `pseudo-content`、`dom-runtime` | 伪元素还没进黄金盒树；动态 DOM 等待时间不一致 |
-| 变换 | `transform-bounds`、`transform-units` | 没有矩阵；黄金只有变换后的 rect，缺未变换布局盒 |
 | 文字 / 动画 | `inline-baseline`、`list-markers`、`ui-controls`、`ui-animation` | 不画字；列表标记与 keyframes 未实现 |
 | 运行时 DOM | `dom-runtime` | 抽取等待时间与参考不一致，动态节点可能少 |
 
 ## 优先顺序
 
-4. 变换（`transform-bounds`、`transform-units`，约 0.2 万像素，但要先扩 schema）
 6. 文字与伪元素（T2）

@@ -54,7 +54,8 @@ node tools/render-golden.mjs --case radius-shadow   # 圆角/阴影未实现，�
 - T1f 裁剪：stencil 圆角裁剪栈，`overflow-clip` 0.00%
 - T1g 层序：普通流后画定位盒、按 z-index 排序，`paint-order`、`z-index` 0.00%
 - T1h 图片与 canvas：纹理上传 + object-fit，`canvas-image`、`canvas-pixels`、`canvas2d-draw` 0.00%
-- 全量扫描：60 个样本 **48 PASS / 12 FAIL**，缺口见 [docs/RENDER-GAPS.md](docs/RENDER-GAPS.md)
+- T1i 变换：未变换布局盒 + matrix + origin，`transform-bounds`、`transform-units` 0.00%
+- 全量扫描：60 个样本 **52 PASS / 8 FAIL**，缺口见 [docs/RENDER-GAPS.md](docs/RENDER-GAPS.md)
 - 已知缺口：变换、裁剪、图片；60 例全量尚未覆盖
 - S2 布局 / S3 文字 / Rust：未开始
 

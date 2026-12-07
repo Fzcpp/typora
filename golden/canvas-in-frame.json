@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T20:11:48.669Z",
+  "capturedAt": "2026-12-07T20:16:51.071Z",
   "nodes": [
     {
       "path": "body",
@@ -118,6 +118,30 @@
       "text": "",
       "textRects": [],
       "painted": true,
+      "layout": [
+        24,
+        24,
+        180,
+        140
+      ],
+      "contentLayout": [
+        34,
+        34,
+        160,
+        120
+      ],
+      "matrix": [
+        0.997564,
+        -0.0697565,
+        0.0697565,
+        0.997564,
+        0,
+        0
+      ],
+      "origin": [
+        90,
+        70
+      ],
       "style": {
         "display": "block",
         "position": "static",

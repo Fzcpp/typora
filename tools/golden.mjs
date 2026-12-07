@@ -124,6 +124,34 @@ function collect() {
       Math.max(0, rect.height - border.top - border.bottom - pad.top - pad.bottom)
     ];
     const area = rect.width * rect.height;
+    const transform = String(cs.transform || "none");
+    let layout = null;
+    let matrix = null;
+    let origin = null;
+    let contentLayout = null;
+    if (transform !== "none") {
+      // offset 系列不受自身 transform 影响；但为了稳，直接临时摘掉自身 transform 再量。
+      const previous = el.style.transform;
+      el.style.transform = "none";
+      const plain = el.getBoundingClientRect();
+      el.style.transform = previous;
+      layout = [plain.left, plain.top, plain.width, plain.height];
+      contentLayout = [
+        plain.left + border.left + pad.left,
+        plain.top + border.top + pad.top,
+        Math.max(0, plain.width - border.left - border.right - pad.left - pad.right),
+        Math.max(0, plain.height - border.top - border.bottom - pad.top - pad.bottom)
+      ];
+      const matrix2d = /^matrix\(([^)]+)\)$/.exec(transform);
+      const matrix3d = /^matrix3d\(([^)]+)\)$/.exec(transform);
+      if (matrix2d) matrix = matrix2d[1].split(",").map(Number);
+      else if (matrix3d) {
+        const v = matrix3d[1].split(",").map(Number);
+        matrix = [v[0], v[1], v[4], v[5], v[12], v[13]];
+      }
+      const originMatch = /^([\d.]+)px\s+([\d.]+)px$/.exec(String(cs.transformOrigin || ""));
+      origin = originMatch ? [Number(originMatch[1]), Number(originMatch[2])] : [0, 0];
+    }
     const tagName = String(el.tagName || "").toLowerCase();
     let bitmap = "";
     let natural = null;
@@ -144,6 +172,7 @@ function collect() {
       textRects: textRects(el),
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
+      ...(layout ? { layout, contentLayout, matrix, origin } : {}),
       style
     });
     const counters = new Map();

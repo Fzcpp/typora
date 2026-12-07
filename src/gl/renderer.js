@@ -1,6 +1,8 @@
 import { parseColor, parseColorAlpha } from "../background.js";
 
 const ZERO_RADII = [[0, 0], [0, 0], [0, 0], [0, 0]];
+// CSS matrix(a,b,c,d,e,f)；单位阵是 [1,0,0, 1,0,0]，不是 [1,0,0, 0,1,0]。
+const IDENTITY_TRANSFORM = { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] };
 
 /**
  * gl2 渲染器 v1。
@@ -14,11 +16,19 @@ const VERTEX = [
   "in vec2 a_pos;",
   "uniform vec4 u_rect;",
   "uniform vec2 u_size;",
+  "uniform vec2 u_canvas;",
+  "uniform mat3 u_matrix;",
+  "uniform vec2 u_origin;",
   "out vec2 v_pos;",
+  "vec2 applyTransform(vec2 p) {",
+  "  vec2 q = p - u_origin;",
+  "  return u_origin + (u_matrix * vec3(q, 1.0)).xy;",
+  "}",
   "void main() {",
   "  vec2 p = mix(u_rect.xy, u_rect.zw, a_pos);",
+  "  p = applyTransform(p);",
   "  v_pos = (a_pos - 0.5) * u_size;",
-  "  gl_Position = vec4(p, 0.0, 1.0);",
+  "  gl_Position = vec4(p.x / u_canvas.x * 2.0 - 1.0, 1.0 - p.y / u_canvas.y * 2.0, 0.0, 1.0);",
   "}"
 ].join("\n");
 
@@ -223,11 +233,18 @@ const POLY_VERTEX = [
   "uniform vec2 u_p1;",
   "uniform vec2 u_p2;",
   "uniform vec2 u_p3;",
+  "uniform vec2 u_canvas;",
+  "uniform mat3 u_matrix;",
+  "uniform vec2 u_origin;",
+  "vec2 applyTransform(vec2 p) {",
+  "  vec2 q = p - u_origin;",
+  "  return u_origin + (u_matrix * vec3(q, 1.0)).xy;",
+  "}",
   "void main() {",
   "  vec2 top = mix(u_p0, u_p1, a_pos.x);",
   "  vec2 bottom = mix(u_p3, u_p2, a_pos.x);",
-  "  vec2 p = mix(top, bottom, a_pos.y);",
-  "  gl_Position = vec4(p, 0.0, 1.0);",
+  "  vec2 p = applyTransform(mix(top, bottom, a_pos.y));",
+  "  gl_Position = vec4(p.x / u_canvas.x * 2.0 - 1.0, 1.0 - p.y / u_canvas.y * 2.0, 0.0, 1.0);",
   "}"
 ].join("\n");
 
@@ -461,16 +478,23 @@ export function createRectRenderer(gl, width, height) {
   gl.enableVertexAttribArray(position);
   gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
   const rectLoc = gl.getUniformLocation(shader, "u_rect");
+  const rectMatrix = gl.getUniformLocation(shader, "u_matrix");
+  const rectOrigin = gl.getUniformLocation(shader, "u_origin");
+  const rectCanvas = gl.getUniformLocation(shader, "u_canvas");
   const colorLoc = gl.getUniformLocation(shader, "u_color");
   const sizeLoc = gl.getUniformLocation(shader, "u_size");
   const radiusLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(shader, "u_r" + index));
   const hasRadiusLoc = gl.getUniformLocation(shader, "u_hasRadius");
   gl.useProgram(shader);
+  globalThis.__typoraGL = { program: shader, canvas: rectCanvas, matrix: rectMatrix, origin: rectOrigin, size: [width, height] };
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
   const polyShader = program(gl, POLY_VERTEX, POLY_FRAGMENT);
   const polyColor = gl.getUniformLocation(polyShader, "u_color");
+  const polyMatrix = gl.getUniformLocation(polyShader, "u_matrix");
+  const polyOrigin = gl.getUniformLocation(polyShader, "u_origin");
+  const polyCanvas = gl.getUniformLocation(polyShader, "u_canvas");
   const polyPoints = [0, 1, 2, 3].map((index) => gl.getUniformLocation(polyShader, "u_p" + index));
   const polyPos = gl.getAttribLocation(polyShader, "a_pos");
 
@@ -483,6 +507,9 @@ export function createRectRenderer(gl, width, height) {
   const insetHoleSize = gl.getUniformLocation(insetShader, "u_holeSize");
   const insetHoleLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(insetShader, "u_rh" + index));
   const insetPos = gl.getAttribLocation(insetShader, "a_pos");
+  const insetMatrix = gl.getUniformLocation(insetShader, "u_matrix");
+  const insetOrigin = gl.getUniformLocation(insetShader, "u_origin");
+  const insetCanvas = gl.getUniformLocation(insetShader, "u_canvas");
 
   const texProgram = program(gl, VERTEX, TEXTURE_FRAGMENT);
   const texRect = gl.getUniformLocation(texProgram, "u_rect");
@@ -490,6 +517,9 @@ export function createRectRenderer(gl, width, height) {
   const texUv = gl.getUniformLocation(texProgram, "u_uv");
   const texSampler = gl.getUniformLocation(texProgram, "u_tex");
   const texPos = gl.getAttribLocation(texProgram, "a_pos");
+  const texMatrix = gl.getUniformLocation(texProgram, "u_matrix");
+  const texOrigin = gl.getUniformLocation(texProgram, "u_origin");
+  const texCanvas = gl.getUniformLocation(texProgram, "u_canvas");
 
   const createTexture = (image) => {
     const texture = gl.createTexture();
@@ -509,7 +539,9 @@ export function createRectRenderer(gl, width, height) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(texPos);
     gl.vertexAttribPointer(texPos, 2, gl.FLOAT, false, 0, 0);
-    gl.uniform4f(texRect, ...clip(rect));
+    gl.uniform4f(texRect, ...frame(rect));
+    gl.uniform2f(texCanvas, width, height);
+    applyMatrix(texMatrix, texOrigin);
     gl.uniform2f(texSize, rect[2], rect[3]);
     gl.uniform4f(texUv, uv[0], uv[1], uv[2], uv[3]);
     gl.activeTexture(gl.TEXTURE0);
@@ -533,6 +565,9 @@ export function createRectRenderer(gl, width, height) {
   const gradHasRadius = gl.getUniformLocation(gradProgram, "u_hasRadius");
   const gradRadiusLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(gradProgram, "u_r" + index));
   const gradPosAttr = gl.getAttribLocation(gradProgram, "a_pos");
+  const gradMatrix = gl.getUniformLocation(gradProgram, "u_matrix");
+  const gradOrigin = gl.getUniformLocation(gradProgram, "u_origin");
+  const gradCanvas = gl.getUniformLocation(gradProgram, "u_canvas");
 
   const fillGradient = (rect, radii, spec) => {
     if (!spec || !spec.stops.length) return;
@@ -540,7 +575,9 @@ export function createRectRenderer(gl, width, height) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(gradPosAttr);
     gl.vertexAttribPointer(gradPosAttr, 2, gl.FLOAT, false, 0, 0);
-    gl.uniform4f(gradRect, ...clip(rect));
+    gl.uniform4f(gradRect, ...frame(rect));
+    gl.uniform2f(gradCanvas, width, height);
+    applyMatrix(gradMatrix, gradOrigin);
     gl.uniform2f(gradSize, rect[2], rect[3]);
     gl.uniform1i(gradKind, spec.kind);
     gl.uniform2f(gradDir, spec.dir[0], spec.dir[1]);
@@ -598,14 +635,18 @@ export function createRectRenderer(gl, width, height) {
   const targetA = makeTarget();
   const targetB = makeTarget();
 
-  const clip = (rect) => {
-    const [x, y, w, h] = rect;
-    return [
-      (x / width) * 2 - 1,
-      1 - (y / height) * 2,
-      ((x + w) / width) * 2 - 1,
-      1 - ((y + h) / height) * 2
-    ];
+  // u_rect 现在是 CSS 坐标 [x0, y0, x1, y1]，矩阵与 viewport 换算都在顶点着色器里。
+  const frame = (rect) => [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
+
+  let currentTransform = IDENTITY_TRANSFORM;
+  const applyMatrix = (matrixLoc, originLoc) => {
+    const m = currentTransform.matrix;
+    gl.uniformMatrix3fv(matrixLoc, false, new Float32Array([
+      m[0], m[1], 0,
+      m[2], m[3], 0,
+      m[4], m[5], 1
+    ]));
+    gl.uniform2f(originLoc, currentTransform.origin[0], currentTransform.origin[1]);
   };
 
   const fill = (rect, color, radii = ZERO_RADII, alpha = 1) => {
@@ -615,7 +656,9 @@ export function createRectRenderer(gl, width, height) {
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
     const [r, g, b] = color;
-    gl.uniform4f(rectLoc, ...clip(rect));
+    gl.uniform4f(rectLoc, ...frame(rect));
+    gl.uniform2f(rectCanvas, width, height);
+    applyMatrix(rectMatrix, rectOrigin);
     gl.uniform2f(sizeLoc, rect[2], rect[3]);
     for (let index = 0; index < 4; index += 1) {
       gl.uniform2f(radiusLocs[index], radii[index][0], radii[index][1]);
@@ -722,9 +765,10 @@ export function createRectRenderer(gl, width, height) {
     gl.enableVertexAttribArray(polyPos);
     gl.vertexAttribPointer(polyPos, 2, gl.FLOAT, false, 0, 0);
     for (let index = 0; index < 4; index += 1) {
-      const [x, y] = points[index];
-      gl.uniform2f(polyPoints[index], (x / width) * 2 - 1, 1 - (y / height) * 2);
+      gl.uniform2f(polyPoints[index], points[index][0], points[index][1]);
     }
+    gl.uniform2f(polyCanvas, width, height);
+    applyMatrix(polyMatrix, polyOrigin);
     gl.uniform4f(polyColor, color[0], color[1], color[2], 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
@@ -738,7 +782,9 @@ export function createRectRenderer(gl, width, height) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(insetPos);
     gl.vertexAttribPointer(insetPos, 2, gl.FLOAT, false, 0, 0);
-    gl.uniform4f(insetRect, ...clip(rect));
+    gl.uniform4f(insetRect, ...frame(rect));
+    gl.uniform2f(insetCanvas, width, height);
+    applyMatrix(insetMatrix, insetOrigin);
     gl.uniform2f(insetSize, rect[2], rect[3]);
     for (let index = 0; index < 4; index += 1) {
       gl.uniform2f(insetOuterLocs[index], radii[index][0], radii[index][1]);
@@ -783,6 +829,8 @@ export function createRectRenderer(gl, width, height) {
       gl.disable(gl.STENCIL_TEST);
       return;
     }
+    const savedTransform = currentTransform;
+    currentTransform = IDENTITY_TRANSFORM;
     gl.enable(gl.STENCIL_TEST);
     gl.clearStencil(0);
     gl.clear(gl.STENCIL_BUFFER_BIT);
@@ -798,6 +846,7 @@ export function createRectRenderer(gl, width, height) {
     gl.enable(gl.BLEND);
     gl.stencilFunc(gl.EQUAL, clips.length, 0xff);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+    currentTransform = savedTransform;
   };
 
   return {
@@ -813,8 +862,10 @@ export function createRectRenderer(gl, width, height) {
     border,
     setClip,
     createTexture,
-    draw(rect, style, bitmap, content) {
+    draw(rect, style, bitmap, content, transform) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
+      const savedTransform = currentTransform;
+      currentTransform = transform && transform.matrix ? transform : IDENTITY_TRANSFORM;
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
@@ -846,6 +897,7 @@ export function createRectRenderer(gl, width, height) {
         painted = true;
       }
       border(rect, style);
+      currentTransform = savedTransform;
       return painted;
     }
   };

@@ -67,8 +67,14 @@ const paint = (node, clips) => {
   renderer.setClip(clips);
   const style = node.style || {};
   if (node.painted) {
-    const [x, y, w, h] = node.rect || [];
-    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(node.rect, style, bitmaps.get(node.path), node.content)) drawn += 1;
+    const geometry = node.layout || node.rect;
+    const content = node.contentLayout || node.content;
+    const [x, y, w, h] = geometry || [];
+    // transform-origin 是相对 border box 的，着色器要视口坐标。
+    const transform = node.matrix
+      ? { matrix: node.matrix, origin: [geometry[0] + node.origin[0], geometry[1] + node.origin[1]] }
+      : null;
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(geometry, style, bitmaps.get(node.path), content, transform)) drawn += 1;
   }
   const overflow = String(style.overflow || "visible");
   const next = /^(hidden|clip|auto|scroll)$/.test(overflow)
@@ -90,5 +96,6 @@ globalThis.__typoraRender = {
   golden,
   canvas,
   gl,
+  renderer,
   drawn
 };

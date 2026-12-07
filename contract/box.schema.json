@@ -38,6 +38,10 @@
         "painted": { "type": "boolean" },
         "bitmap": { "type": "string" },
         "natural": { "type": "array", "items": { "type": "number" } },
+        "layout": { "$ref": "#/definitions/rect" },
+        "contentLayout": { "$ref": "#/definitions/rect" },
+        "matrix": { "type": "array", "items": { "type": "number" } },
+        "origin": { "type": "array", "items": { "type": "number" } },
         "style": { "type": "object" }
       }
     }

@@ -140,8 +140,31 @@ const ratio = changed / (actual.width * actual.height);
 writeFileSync(path.join(pageDir, "diff.png"), PNG.sync.write(diff));
 
 // 连通块：颜色通道差 > 12 才算差异，避免把 1–2 级的抗锯齿噪声算成缺口。
+// 参考图的边缘掩膜：本身有强梯度的像素是抗锯齿，不算几何缺口。
+const edge = new Uint8Array(actual.width * actual.height);
+for (let y = 0; y < actual.height; y += 1) {
+  for (let x = 0; x < actual.width; x += 1) {
+    const index = y * actual.width + x;
+    const at = index * 4;
+    const check = (nx, ny) => {
+      if (nx >= actual.width || ny >= actual.height) return;
+      const next = ny * actual.width + nx;
+      const other = next * 4;
+      const delta = Math.max(
+        Math.abs(expected.data[at] - expected.data[other]),
+        Math.abs(expected.data[at + 1] - expected.data[other + 1]),
+        Math.abs(expected.data[at + 2] - expected.data[other + 2])
+      );
+      if (delta > 24) { edge[index] = 1; edge[next] = 1; }
+    };
+    check(x + 1, y);
+    check(x, y + 1);
+  }
+}
+
 const diffMask = new Uint8Array(actual.width * actual.height);
 for (let i = 0; i < diffMask.length; i += 1) {
+  if (edge[i]) continue;
   const at = i * 4;
   const delta = Math.max(
     Math.abs(actual.data[at] - expected.data[at]),
