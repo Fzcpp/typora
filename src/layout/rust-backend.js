@@ -1,0 +1,155 @@
+/**
+ * Rust 布局后端（typora 内核）。
+ *
+ * 挂在 switch 的 layout 后端注册表上：
+ *   registerBackend('rust', (options) => createRustBackend(options));
+ *   setDefaultBackend('rust', { kernel });
+ *
+ * `kernel` 是 { layout(request) → response }：浏览器里由 wasm 提供（见 src/layout/wasm-kernel.js），
+ * 测试里可以直接注入一个假实现。请求/结果的形状与 layout-kernel 的契约一致：
+ *   请求 { viewport, nodes: [{ path, parent, tag, text, style, textMetrics?, inline?, fontMetrics? }] }
+ *   结果 { version, engine, nodes: [{ path, rect, content }] }
+ *
+ * 这一层只做两件事：UINode 树 → 请求；结果 → 写回 node.layout。
+ * 文字度量由平台给（options.measure），内核不碰字体。
+ */
+
+const TEXT_TAGS = new Set(['#text']);
+
+/**
+ * 计算样式 → 内核认的字符串表。数字按 px 处理（switch 的 Style 存的可能是数也可能是串）。
+ * @param {object} style
+ */
+export function styleFor(style = {}) {
+  const KEYS = [
+    'display', 'position', 'boxSizing', 'overflow', 'visibility', 'opacity', 'zIndex',
+    'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+    'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+    'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+    'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
+    'top', 'right', 'bottom', 'left',
+    'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing',
+    'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
+    'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignItems', 'alignSelf',
+    'flexGrow', 'flexShrink', 'flexBasis', 'order',
+    'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd',
+    'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap'
+  ];
+  const out = {};
+  for (const key of KEYS) {
+    const value = style[key];
+    if (value == null || value === '') continue;
+    out[key] = typeof value === 'number' ? value + 'px' : String(value);
+  }
+  return out;
+}
+
+const parentPathOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : null);
+
+/**
+ * UINode 树 → 内核请求。路径规则与黄金一致：body/div[1]/span[1]。
+ * 文本节点不单独成盒：拼进父节点的 text，并按顺序写进 inline 序列。
+ */
+export function buildRequest(root, viewport, options = {}) {
+  const measure = options.measure || (() => null);
+  const nodes = [];
+
+  const walk = (node, path) => {
+    const style = styleFor(node.style || {});
+    const entry = {
+      path,
+      parent: parentPathOf(path),
+      tag: String(node.tagName || node.tag || '').toLowerCase(),
+      text: '',
+      style
+    };
+    const inline = [];
+    const texts = [];
+    const counters = new Map();
+    const childPaths = new Map();
+    for (const child of node.children || []) {
+      const tag = String(child.tagName || child.tag || '').toLowerCase();
+      if (TEXT_TAGS.has(tag) || child.tag === '#text') {
+        const text = String(child.text == null ? child.nodeValue || '' : child.text);
+        if (!text) continue;
+        texts.push(text);
+        const metrics = measure(style, text);
+        if (text.trim() && metrics) {
+          inline.push({ type: 'text', width: metrics.width, ascent: metrics.ascent, descent: metrics.descent, strutAscent: metrics.strutAscent || 0, ...(metrics.normalLineHeight ? { normalLineHeight: metrics.normalLineHeight } : {}), trimWidth: metrics.trimWidth == null ? metrics.width : metrics.trimWidth });
+        } else if (!text.trim()) {
+          inline.push({ type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0 });
+        }
+        continue;
+      }
+      const index = (counters.get(tag) || 0) + 1;
+      counters.set(tag, index);
+      const childPath = path + '/' + tag + '[' + index + ']';
+      childPaths.set(child, childPath);
+      inline.push({ type: 'element', path: childPath });
+    }
+    entry.text = texts.join('');
+    entry.inline = inline;
+    const own = measure(style, entry.text);
+    if (own) entry.textMetrics = own;
+    const font = measure(style, null);
+    if (font) entry.fontMetrics = { ascent: font.ascent, descent: font.descent, strutAscent: font.strutAscent || 0, ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}) };
+    nodes.push(entry);
+    for (const [child, childPath] of childPaths) walk(child, childPath);
+  };
+
+  walk(root, String(root.tagName || root.tag || 'body').toLowerCase());
+  return { viewport: { width: viewport.width, height: viewport.height }, nodes };
+}
+
+/** 把内核结果写回树：node.layout 是 switch 绘制端与几何 getter 认的形状。 */
+export function applyBoxes(root, response) {
+  const byPath = new Map();
+  const walk = (node, path) => {
+    byPath.set(path, node);
+    const counters = new Map();
+    for (const child of node.children || []) {
+      const tag = String(child.tagName || child.tag || '').toLowerCase();
+      if (TEXT_TAGS.has(tag) || child.tag === '#text') continue;
+      const index = (counters.get(tag) || 0) + 1;
+      counters.set(tag, index);
+      walk(child, path + '/' + tag + '[' + index + ']');
+    }
+  };
+  walk(root, String(root.tagName || root.tag || 'body').toLowerCase());
+  let applied = 0;
+  for (const box of response.nodes || []) {
+    const node = byPath.get(box.path);
+    if (!node) continue;
+    node.layout = { x: box.rect[0], y: box.rect[1], w: box.rect[2], h: box.rect[3] };
+    node.contentLayout = { x: box.content[0], y: box.content[1], w: box.content[2], h: box.content[3] };
+    applied += 1;
+  }
+  return applied;
+}
+
+export function createRustBackend(options = {}) {
+  let root = null;
+  return {
+    kind: 'rust',
+    mount(next) {
+      root = next;
+    },
+    compute(viewport) {
+      if (!root) return false;
+      const kernel = options.kernel;
+      if (!kernel || typeof kernel.layout !== 'function') {
+        throw new Error('[typora] rust backend 需要 kernel.layout(request)');
+      }
+      const request = buildRequest(root, viewport, options);
+      const response = kernel.layout(request);
+      if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
+      applyBoxes(root, response);
+      return true;
+    },
+    dispose() {
+      root = null;
+    }
+  };
+}
+
+export default createRustBackend;
