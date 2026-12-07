@@ -919,6 +919,20 @@ pub fn run(request: &Request) -> Response {
         let root_y = engine.escaping_top(root, request.viewport.width, 16.0);
         engine.layout_box(root, root_margin.left, root_y, request.viewport.width, 16.0, None, None);
     }
-    let nodes_out: Vec<Box0> = engine.out.into_iter().flatten().collect();
+    // 兜底：没被任何容器排到的节点补零盒（Chrome 对它们也给 0 盒），
+    // 否则判定会把「路径没产出」算成「缺节点」。
+    let nodes_out: Vec<Box0> = engine
+        .out
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| match slot {
+            Some(item) => item,
+            None => Box0 {
+                path: engine.nodes[index].path.clone(),
+                rect: [0.0, 0.0, 0.0, 0.0],
+                content: [0.0, 0.0, 0.0, 0.0],
+            },
+        })
+        .collect();
     Response { version: 0, engine: "typora-layout-rust".to_string(), nodes: nodes_out }
 }
