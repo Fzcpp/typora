@@ -80,6 +80,11 @@ function collect() {
     "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear",
     "textTransform", "letterSpacing", "wordSpacing", "textOverflow", "textDecorationLine",
     "webkitLineClamp", "webkitBoxOrient",
+    // 布局内核（T3）要的：尺寸、定位偏移、间距、行内对齐。
+    "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
+    "top", "right", "bottom", "left", "aspectRatio", "order",
+    "rowGap", "columnGap", "alignContent", "justifyItems",
+    "gridColumnStart", "gridColumnEnd", "gridRowStart", "gridRowEnd",
     "objectFit", "objectPosition", "listStyleType"
   ];
   const snapshot = (cs) => {

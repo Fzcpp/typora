@@ -17,7 +17,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const goldenDir = path.join(root, "golden");
 
 function parseArgs(argv) {
-  const out = { tolerance: 0.5, all: false, canary: false };
+  const out = { tolerance: 0.5, all: false, canary: false, skipPseudo: false, layoutOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--all") out.all = true;
@@ -25,6 +25,8 @@ function parseArgs(argv) {
     else if (key === "--golden") out.golden = path.resolve(argv[++i]);
     else if (key === "--candidate") out.candidate = path.resolve(argv[++i]);
     else if (key === "--tolerance") out.tolerance = Number(argv[++i]);
+    else if (key === "--skip-pseudo") out.skipPseudo = true;
+    else if (key === "--layout-only") out.layoutOnly = true;
   }
   return out;
 }
@@ -32,7 +34,9 @@ function parseArgs(argv) {
 const config = parseArgs(process.argv.slice(2));
 const load = (file) => JSON.parse(readFileSync(file, "utf8"));
 
-function validate(doc, file) {
+// layoutOnly：只校验布局契约（path / rect / content）。布局内核不产出绘制字段，
+// 拿完整文档的规则去卡它只会得到一堆无关的结构错。
+function validate(doc, file, layoutOnly = false) {
   const errors = [];
   if (!doc || doc.version !== 0) errors.push("version 必须是 0");
   if (!doc || typeof doc.case !== "string" || !doc.case) errors.push("缺少 case");
@@ -58,31 +62,34 @@ function validate(doc, file) {
       if (cw > w + 0.01 || ch > h + 0.01) errors.push(at + ": content 大于 border box");
       if (cx < x - 0.01 || cy < y - 0.01) errors.push(at + ": content 起点越界");
     }
+    if (layoutOnly) continue;
     if (typeof node.painted !== "boolean") errors.push(at + ": painted 必须是布尔");
     if (!node.style || typeof node.style !== "object") errors.push(at + ": style 缺失");
   }
   return errors;
 }
 
-function compare(golden, candidate, tolerance) {
+function compare(golden, candidate, tolerance, skipPseudo = false) {
   const byPath = new Map(candidate.nodes.map((node) => [node.path, node]));
-  const known = new Set(golden.nodes.map((node) => node.path));
+  // 伪元素不是布局节点：内核不产出它们，判定时两边一起排除，免得把「缺」算成错。
+  const want = skipPseudo ? golden.nodes.filter((node) => !node.path.includes("::")) : golden.nodes;
+  const known = new Set(want.map((node) => node.path));
   const missing = [];
   const deltas = [];
-  for (const want of golden.nodes) {
-    const got = byPath.get(want.path);
-    if (!got) { missing.push(want.path); continue; }
+  for (const expected of want) {
+    const got = byPath.get(expected.path);
+    if (!got) { missing.push(expected.path); continue; }
     let max = 0;
-    for (let i = 0; i < 4; i += 1) max = Math.max(max, Math.abs(want.rect[i] - got.rect[i]));
-    if (max > tolerance) deltas.push({ path: want.path, delta: max });
+    for (let i = 0; i < 4; i += 1) max = Math.max(max, Math.abs(expected.rect[i] - got.rect[i]));
+    if (max > tolerance) deltas.push({ path: expected.path, delta: max });
   }
   const extra = candidate.nodes.filter((node) => !known.has(node.path)).map((node) => node.path);
   return { missing, extra, deltas };
 }
 
-function judge(golden, candidate, tolerance) {
-  const errors = validate(candidate, "candidate");
-  const diff = compare(golden, candidate, tolerance);
+function judge(golden, candidate, tolerance, skipPseudo = false, layoutOnly = false) {
+  const errors = validate(candidate, "candidate", layoutOnly);
+  const diff = compare(golden, candidate, tolerance, skipPseudo);
   const pass = errors.length === 0 && diff.missing.length === 0 && diff.extra.length === 0 && diff.deltas.length === 0;
   return { pass, errors, diff };
 }
@@ -141,7 +148,7 @@ for (const file of files) {
     continue;
   }
   const candidate = config.candidate ? load(config.candidate) : golden;
-  const result = judge(golden, candidate, config.tolerance);
+  const result = judge(golden, candidate, config.tolerance, config.skipPseudo, config.layoutOnly);
   if (!result.pass) failed += 1;
   report(path.relative(root, file) + " · " + golden.nodes.length + " 节点", result);
 }

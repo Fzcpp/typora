@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T21:18:13.724Z",
+  "capturedAt": "2026-12-07T21:41:40.153Z",
   "nodes": [
     {
       "path": "body",
@@ -113,6 +113,28 @@
         "wordSpacing": "0px",
         "textOverflow": "clip",
         "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "width": "760px",
+        "height": "208px",
+        "minWidth": "0px",
+        "minHeight": "0px",
+        "maxWidth": "none",
+        "maxHeight": "none",
+        "top": "auto",
+        "right": "auto",
+        "bottom": "auto",
+        "left": "auto",
+        "aspectRatio": "auto",
+        "order": "0",
+        "rowGap": "normal",
+        "columnGap": "normal",
+        "alignContent": "normal",
+        "justifyItems": "normal",
+        "gridColumnStart": "auto",
+        "gridColumnEnd": "auto",
+        "gridRowStart": "auto",
+        "gridRowEnd": "auto",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -151,7 +173,23 @@
           "text": "这一行居中，第二行也应该居中",
           "x": 52,
           "width": 196,
-          "baseline": 36
+          "baseline": 36,
+          "starts": [
+            0,
+            14,
+            28,
+            42,
+            56,
+            70,
+            84,
+            98,
+            112,
+            126,
+            140,
+            154,
+            168,
+            182
+          ]
         }
       ],
       "painted": true,
@@ -239,6 +277,28 @@
         "wordSpacing": "0px",
         "textOverflow": "clip",
         "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "width": "260px",
+        "height": "22px",
+        "minWidth": "0px",
+        "minHeight": "0px",
+        "maxWidth": "none",
+        "maxHeight": "none",
+        "top": "auto",
+        "right": "auto",
+        "bottom": "auto",
+        "left": "auto",
+        "aspectRatio": "auto",
+        "order": "0",
+        "rowGap": "normal",
+        "columnGap": "normal",
+        "alignContent": "normal",
+        "justifyItems": "normal",
+        "gridColumnStart": "auto",
+        "gridColumnEnd": "auto",
+        "gridRowStart": "auto",
+        "gridRowEnd": "auto",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -277,7 +337,24 @@
           "text": "这一行右对齐，第二行同样右对齐",
           "x": 70,
           "width": 210,
-          "baseline": 72
+          "baseline": 72,
+          "starts": [
+            0,
+            14,
+            28,
+            42,
+            56,
+            70,
+            84,
+            98,
+            112,
+            126,
+            140,
+            154,
+            168,
+            182,
+            196
+          ]
         }
       ],
       "painted": true,
@@ -365,6 +442,28 @@
         "wordSpacing": "0px",
         "textOverflow": "clip",
         "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "width": "260px",
+        "height": "22px",
+        "minWidth": "0px",
+        "minHeight": "0px",
+        "maxWidth": "none",
+        "maxHeight": "none",
+        "top": "auto",
+        "right": "auto",
+        "bottom": "auto",
+        "left": "auto",
+        "aspectRatio": "auto",
+        "order": "0",
+        "rowGap": "normal",
+        "columnGap": "normal",
+        "alignContent": "normal",
+        "justifyItems": "normal",
+        "gridColumnStart": "auto",
+        "gridColumnEnd": "auto",
+        "gridRowStart": "auto",
+        "gridRowEnd": "auto",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -427,31 +526,39 @@
           "text": "第一行",
           "x": 28,
           "width": 36,
-          "baseline": 113
-        },
-        {
-          "text": "第一行",
-          "x": 28,
-          "width": 36,
-          "baseline": 113
-        },
-        {
-          "text": "缩进两个空格",
-          "x": 41.19,
-          "width": 72.02,
-          "baseline": 131
+          "baseline": 113,
+          "starts": [
+            0,
+            12,
+            24
+          ]
         },
         {
           "text": "缩进两个空格",
           "x": 41.19,
           "width": 72.02,
-          "baseline": 131
+          "baseline": 131,
+          "starts": [
+            0,
+            12,
+            24,
+            36,
+            48,
+            60
+          ]
         },
         {
           "text": "再缩进四个",
           "x": 54.39,
           "width": 60,
-          "baseline": 149
+          "baseline": 149,
+          "starts": [
+            0,
+            12,
+            24,
+            36,
+            48
+          ]
         }
       ],
       "painted": true,
@@ -539,6 +646,28 @@
         "wordSpacing": "0px",
         "textOverflow": "clip",
         "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "width": "260px",
+        "height": "54px",
+        "minWidth": "0px",
+        "minHeight": "0px",
+        "maxWidth": "none",
+        "maxHeight": "none",
+        "top": "auto",
+        "right": "auto",
+        "bottom": "auto",
+        "left": "auto",
+        "aspectRatio": "auto",
+        "order": "0",
+        "rowGap": "normal",
+        "columnGap": "normal",
+        "alignContent": "normal",
+        "justifyItems": "normal",
+        "gridColumnStart": "auto",
+        "gridColumnEnd": "auto",
+        "gridRowStart": "auto",
+        "gridRowEnd": "auto",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
@@ -589,19 +718,29 @@
           "text": "保留   连续空格",
           "x": 28,
           "width": 91.8,
-          "baseline": 197
-        },
-        {
-          "text": "保留   连续空格",
-          "x": 28,
-          "width": 91.8,
-          "baseline": 197
+          "baseline": 197,
+          "starts": [
+            0,
+            12,
+            43.78,
+            55.78,
+            67.78,
+            79.78
+          ]
         },
         {
           "text": "并且保留换行",
           "x": 28,
           "width": 72,
-          "baseline": 215
+          "baseline": 215,
+          "starts": [
+            0,
+            12,
+            24,
+            36,
+            48,
+            60
+          ]
         }
       ],
       "painted": true,
@@ -689,6 +828,28 @@
         "wordSpacing": "0px",
         "textOverflow": "clip",
         "textDecorationLine": "none",
+        "webkitLineClamp": "none",
+        "webkitBoxOrient": "horizontal",
+        "width": "260px",
+        "height": "36px",
+        "minWidth": "0px",
+        "minHeight": "0px",
+        "maxWidth": "none",
+        "maxHeight": "none",
+        "top": "auto",
+        "right": "auto",
+        "bottom": "auto",
+        "left": "auto",
+        "aspectRatio": "auto",
+        "order": "0",
+        "rowGap": "normal",
+        "columnGap": "normal",
+        "alignContent": "normal",
+        "justifyItems": "normal",
+        "gridColumnStart": "auto",
+        "gridColumnEnd": "auto",
+        "gridRowStart": "auto",
+        "gridRowEnd": "auto",
         "objectFit": "fill",
         "objectPosition": "50% 50%",
         "listStyleType": "disc"
