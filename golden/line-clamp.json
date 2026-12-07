@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:04:00.682Z",
+  "capturedAt": "2026-12-07T22:08:17.949Z",
   "nodes": [
     {
       "path": "body",
@@ -259,7 +259,8 @@
       "textMetrics": {
         "width": 572,
         "ascent": 14,
-        "descent": 3
+        "descent": 3,
+        "xHeight": 7
       },
       "inline": [
         {

@@ -83,6 +83,7 @@ struct InlineItem {
     descent: f32,
     margin_left: f32,
     margin_right: f32,
+    valign: String,
 }
 impl Engine {
     fn style_of(&self, index: usize) -> Value {
@@ -123,14 +124,35 @@ impl Engine {
         self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content });
     }
 
-    /// 可穿透到父级外面的顶边距（自身没有上边框/内边距/文本时）。
+    /// 建 BFC 的盒不会和自己的子盒合并外边距（CSS 2.1 §8.3.1）。
+    /// 少了这一条：`overflow:hidden` 的面板会把子元素的 12px 边距顶到 body 外面。
+    fn is_bfc_root(&self, index: usize) -> bool {
+        let style_value = self.style_of(index);
+        let display = self.display_of(index);
+        let overflow = style::keyword(&style_value, "overflow", "visible");
+        let float_value = style::keyword(&style_value, "float", "none");
+        let position = self.position_of(index);
+        !matches!(overflow.as_str(), "visible")
+            || float_value != "none"
+            || matches!(position.as_str(), "absolute" | "fixed")
+            || display.contains("inline-block")
+            || display.contains("inline-flex")
+            || display.contains("inline-grid")
+            || display.contains("inline-table")
+            || display == "flow-root"
+            || display == "table-cell"
+            || display == "flex"
+            || display == "grid"
+    }
+
+    /// 可穿透到父级外面的顶边距（自身没有上边框/内边距/文本、且不建 BFC 时）。
     fn escaping_top(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let margin = edges(&style_value, "margin", containing_width, font_size);
         let padding = edges(&style_value, "padding", containing_width, font_size);
         let border = border_edges(&style_value, containing_width, font_size);
-        if border.top > 0.0 || padding.top > 0.0 || !self.nodes[index].text.trim().is_empty() {
+        if border.top > 0.0 || padding.top > 0.0 || !self.nodes[index].text.trim().is_empty() || self.is_bfc_root(index) {
             return margin.top;
         }
         for kid in self.kids_of(index) {
@@ -298,7 +320,7 @@ impl Engine {
     /// 行内项：文本段或 inline 级子盒。
     fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>) -> InlineItem {
         let line_box = normal.unwrap_or(ascent + descent).max(strut);
-        InlineItem { index: None, width, ascent, descent: (line_box - ascent).max(0.0), margin_left: 0.0, margin_right: 0.0 }
+        InlineItem { index: None, width, ascent, descent: (line_box - ascent).max(0.0), margin_left: 0.0, margin_right: 0.0, valign: "baseline".to_string() }
     }
 
     fn inline_element_item(&mut self, kid: usize, cw: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
@@ -326,6 +348,7 @@ impl Engine {
             descent: (outer_h - ascent).max(0.0),
             margin_left: kid_margin.left,
             margin_right: kid_margin.right,
+            valign: style::keyword(&kid_style, "verticalAlign", "baseline"),
         }
     }
 
@@ -407,14 +430,48 @@ impl Engine {
             lines.push(current);
         }
 
+        // 行盒：先按基线组与 middle 求上下沿，再让 top/bottom 贴到行盒边缘。
+        let x_height = match &self.nodes[index].text_metrics {
+            Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
+            _ => font_size * 0.5,
+        };
         let mut line_top = cy;
         for line in &lines {
             let mut ascent = strut * 0.8;
             let mut descent = strut * 0.2;
             for slot in line {
-                ascent = ascent.max(items[*slot].ascent);
-                descent = descent.max(items[*slot].descent);
+                let item = &items[*slot];
+                let height = item.ascent + item.descent;
+                match item.valign.as_str() {
+                    // middle：盒中线对齐「基线 + 父级 x-height/2」，
+                    // 所以它相对基线的上沿是 高/2 + x/2（不是减）。
+                    "middle" => {
+                        let above = height / 2.0 + x_height / 2.0;
+                        ascent = ascent.max(above);
+                        descent = descent.max(height - above);
+                    }
+                    "top" | "text-top" | "bottom" | "text-bottom" => {}
+                    _ => {
+                        ascent = ascent.max(item.ascent);
+                        descent = descent.max(item.descent);
+                    }
+                }
             }
+            // top/bottom 只贴行盒边缘：行盒本来就够高就不动它，只有装不下才往上/往下长。
+            for slot in line {
+                let item = &items[*slot];
+                let height = item.ascent + item.descent;
+                let line_height = ascent + descent;
+                if height <= line_height + 0.01 {
+                    continue;
+                }
+                match item.valign.as_str() {
+                    "top" | "text-top" => descent = descent.max(height - ascent),
+                    "bottom" | "text-bottom" => ascent = ascent.max(height - descent),
+                    _ => {}
+                }
+            }
+            let line_height = ascent + descent;
             if std::env::var("TYPORA_DEBUG_INLINE").is_ok() {
                 eprintln!("[inline] {} line={:?} items={:?}", self.nodes[index].path, line, line.iter().map(|slot| (items[*slot].index, items[*slot].width)).collect::<Vec<_>>());
             }
@@ -423,7 +480,14 @@ impl Engine {
                 let item = &items[*slot];
                 cursor += item.margin_left;
                 if let Some(kid) = item.index {
-                    let y = line_top + (ascent - item.ascent);
+                    let height = item.ascent + item.descent;
+                    let offset = match item.valign.as_str() {
+                        "middle" => ascent - (height / 2.0 + x_height / 2.0),
+                        "top" | "text-top" => 0.0,
+                        "bottom" | "text-bottom" => line_height - height,
+                        _ => ascent - item.ascent,
+                    };
+                    let y = line_top + offset;
                     let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
                     self.layout_box(kid, cursor, y, cw, font_size, base, Some((content_w, None)));
                 }
@@ -457,7 +521,7 @@ impl Engine {
         let font_size = self.font_size_of(index, font);
         let padding = edges(&style_value, "padding", cw, font_size);
         let border = border_edges(&style_value, cw, font_size);
-        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty();
+        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty() && !self.is_bfc_root(index);
         let mut cursor = cy;
         let mut pending = 0.0f32;
         let mut first = true;
@@ -473,7 +537,7 @@ impl Engine {
             pending = laid.bottom_margin;
             first = false;
         }
-        let escapes_bottom = border.bottom == 0.0 && padding.bottom == 0.0;
+        let escapes_bottom = border.bottom == 0.0 && padding.bottom == 0.0 && !self.is_bfc_root(index);
         if first {
             return 0.0;
         }

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T22:03:48.649Z",
+  "capturedAt": "2026-12-07T22:08:05.982Z",
   "nodes": [
     {
       "path": "body",
@@ -451,7 +451,8 @@
       "textMetrics": {
         "width": 24,
         "ascent": 11,
-        "descent": 3
+        "descent": 3,
+        "xHeight": 6
       },
       "inline": [
         {
@@ -782,7 +783,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {
@@ -947,7 +949,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {
@@ -1112,7 +1115,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {
@@ -1277,7 +1281,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {
@@ -1442,7 +1447,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {
@@ -1607,7 +1613,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {
@@ -1772,7 +1779,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {
@@ -1937,7 +1945,8 @@
       "textMetrics": {
         "width": 11,
         "ascent": 18,
-        "descent": 5
+        "descent": 5,
+        "xHeight": 10
       },
       "inline": [
         {

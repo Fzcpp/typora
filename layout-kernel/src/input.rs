@@ -18,6 +18,9 @@ pub struct TextMetrics {
     pub descent: f32,
     #[serde(default, rename = "normalLineHeight")]
     pub normal_line_height: Option<f32>,
+    /// x 的高度：vertical-align: middle 的偏移要按它算。
+    #[serde(default, rename = "xHeight")]
+    pub x_height: f32,
 }
 
 /// 行内内容序列：文本段带平台度量，元素段用 path 指回节点。

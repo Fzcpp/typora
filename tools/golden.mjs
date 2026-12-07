@@ -150,6 +150,8 @@ function collect() {
       measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
     }
     const m = measureCtx.measureText(text);
+    // x 的高度：vertical-align: middle 的偏移要按父级的 x-height 算。
+    const xHeight = Number(measureCtx.measureText("x").actualBoundingBoxAscent) || 0;
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     // line-height: normal 的真实行高要问布局（Chrome 会给字体再算上 line gap，
@@ -172,6 +174,7 @@ function collect() {
       width: Math.round(m.width * 100) / 100,
       ascent: Math.round(ascent * 100) / 100,
       descent: Math.round(descent * 100) / 100,
+      xHeight: Math.round(xHeight * 100) / 100,
       ...(normal == null ? {} : { normalLineHeight: Math.round(normal * 100) / 100 })
     };
   };

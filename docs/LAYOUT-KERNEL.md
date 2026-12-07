@@ -64,3 +64,23 @@
 
 未落地（下一步）：`vertical-align` 的 middle/top/bottom（`inline-baseline` 的 Δ5–9px 全在这里）、
 行盒高度在混合对齐下的精确构造、行内块内部的再断行、双向文字。
+
+### 行内流第二轮（vertical-align + BFC）
+
+已落地：
+
+- `vertical-align`：`middle` 的上沿是 **高/2 + 父级 x-height/2**（符号写反过一次，`inline-baseline` 的
+  徽标立刻差 6.6px）；`top`/`bottom` 只贴行盒边缘，行盒够高就不动，装不下才往对应方向长。
+- **BFC 根**（`overflow != visible`、`float`、`inline-block/inline-flex/inline-table`、`flex/grid`、
+  `table-cell`、绝对定位）不与子盒合并外边距。少了这条，`overflow:hidden` 的面板会把子元素的
+  12px 顶到 body 外面（`dom-semantics`/`storage-api` 的 `body Δ12` 就是这条）。
+- 黄金补 `xHeight`（canvas 量 "x" 的 actualBoundingBoxAscent），`middle` 要用它。
+
+轨迹：40 → 42（BFC）→ 43（middle 符号）。
+
+仍差的两类：
+
+- **混合字号的整行盒**：`inline-baseline` 的 `.big`（30px 行内文字）在 14px 行里，Chrome 让行盒
+  向上长出内容盒（div 高 29、字号盒 155..195），我们按 max(ascent/descent) 算成 40 高。
+- **行内块自身高度**：`inline-boxes` 的 `p[2]` 有 `middle` 的 kbd 与 24px 行内块，
+  高度 22 vs 期望 17——行内块高度应按它自己的行盒取，而不是我们的「内容 + 内边距」。
