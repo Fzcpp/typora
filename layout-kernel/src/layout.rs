@@ -75,6 +75,97 @@ struct Laid {
 /// flex item 的主轴/交叉轴尺寸覆盖：.0 = 内容宽，.1 = 内容高（None 表示按样式/内容）。
 type Forced = Option<(f32, Option<f32>)>;
 
+enum TrackSpec {
+    Fixed(f32),
+    Fr(f32),
+    Auto,
+}
+
+/// 顶层括号外的空白切分：`repeat(3, 1fr)` 里的空格不算分隔。
+fn split_top(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut buffer = String::new();
+    for ch in text.chars() {
+        match ch {
+            '(' => { depth += 1; buffer.push(ch); }
+            ')' => { depth -= 1; buffer.push(ch); }
+            c if c.is_whitespace() && depth == 0 => {
+                if !buffer.is_empty() { out.push(std::mem::take(&mut buffer)); }
+            }
+            _ => buffer.push(ch),
+        }
+    }
+    if !buffer.is_empty() { out.push(buffer); }
+    out
+}
+
+/// 轨道列表：支持 `Npx`、`Nfr`、`auto`、`minmax(a,b)`、`repeat(N, ...)`。
+fn parse_tracks(text: &str, available: f32, font: f32) -> Vec<TrackSpec> {
+    let mut out: Vec<TrackSpec> = Vec::new();
+    for token in split_top(text.trim()) {
+        if let Some(inner) = token.strip_prefix("repeat(") {
+            let inner = inner.trim_end_matches(')');
+            let mut parts = inner.splitn(2, ',');
+            let count = parts.next().unwrap_or("1").trim().parse::<usize>().unwrap_or(1);
+            let rest = parts.next().unwrap_or("");
+            let single = parse_tracks(rest, available, font);
+            for _ in 0..count.max(1) {
+                out.extend(single.iter().map(|spec| match spec {
+                    TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
+                    TrackSpec::Fr(value) => TrackSpec::Fr(*value),
+                    TrackSpec::Auto => TrackSpec::Auto,
+                }));
+            }
+            continue;
+        }
+        // minmax(a, b) 取上限：布局上按 b 走，收缩留给 min-width。
+        let token = if let Some(inner) = token.strip_prefix("minmax(") {
+            inner.trim_end_matches(')').splitn(2, ',').nth(1).unwrap_or("0px").trim().to_string()
+        } else {
+            token.clone()
+        };
+        out.push(match token.as_str() {
+            "auto" => TrackSpec::Auto,
+            "none" => TrackSpec::Auto,
+            _ => {
+                if let Some(value) = token.strip_suffix("fr") {
+                    TrackSpec::Fr(value.trim().parse::<f32>().unwrap_or(0.0))
+                } else if let Some(value) = token.strip_suffix('%') {
+                    TrackSpec::Fixed(available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0)
+                } else if let Some(value) = token.strip_suffix("px") {
+                    TrackSpec::Fixed(value.trim().parse::<f32>().unwrap_or(0.0))
+                } else {
+                    TrackSpec::Fixed(style::length(&token).unwrap_or(0.0))
+                }
+            }
+        });
+    }
+    let _ = font;
+    out
+}
+
+/// 解析一行/一列的起止：`1`、`span 2`、`auto`。返回 (起点, 跨度)。
+fn parse_line(start: &str, end: &str) -> (Option<usize>, usize) {
+    let span_of = |value: &str| -> usize {
+        let text = value.trim();
+        if let Some(rest) = text.strip_prefix("span") {
+            rest.trim().parse::<usize>().unwrap_or(1).max(1)
+        } else {
+            1
+        }
+    };
+    let start_value = start.trim();
+    let end_value = end.trim();
+    let start_index = start_value.parse::<usize>().ok();
+    if let Some(index) = start_index {
+        let span = span_of(end_value);
+        return (Some(index), span);
+    }
+    // 只写 `grid-column: span 2` 时 end 是 span，起点仍然 auto。
+    (None, span_of(end_value))
+}
+
 /// 行内项：文本段（index 为 None）或 inline 级子盒。
 struct InlineItem {
     index: Option<usize>,
@@ -237,6 +328,10 @@ impl Engine {
 
         let used_h = if self.is_flex_container(index) {
             self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
+        } else if self.is_table_container(index) {
+            self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
+        } else if self.is_grid_container(index) {
+            self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
         } else if self.has_inline_content(index) {
             self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         } else {
@@ -504,6 +599,375 @@ impl Engine {
         let padding = edges(&style_value, "padding", cw, font_size);
         let border = border_edges(&style_value, cw, font_size);
         padding.horizontal() + border.horizontal()
+    }
+
+    fn is_grid_container(&self, index: usize) -> bool {
+        self.display_of(index).contains("grid")
+    }
+
+    /// grid：轨道（fixed / fr / auto）+ gap + 显式放置 + 行优先自动填充。
+    /// 未做：`grid-auto-flow: column`、命名线、`subgrid`、自动行高按内容分配（按最大项近似）。
+    fn grid_layout(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+    ) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
+        let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
+        let mut columns = parse_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size);
+        let mut rows = parse_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size);
+
+        struct Cell {
+            index: usize,
+            col: usize,
+            col_span: usize,
+            row: usize,
+            row_span: usize,
+            explicit_col: bool,
+            explicit_row: bool,
+        }
+        let mut cells: Vec<Cell> = Vec::new();
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                continue;
+            }
+            let kid_style = self.style_of(kid);
+            let (col_start, col_span) = parse_line(
+                &style::text_of(&kid_style, "gridColumnStart"),
+                &style::text_of(&kid_style, "gridColumnEnd"),
+            );
+            let (row_start, row_span) = parse_line(
+                &style::text_of(&kid_style, "gridRowStart"),
+                &style::text_of(&kid_style, "gridRowEnd"),
+            );
+            cells.push(Cell {
+                index: kid,
+                col: col_start.map(|value| value.saturating_sub(1)).unwrap_or(0),
+                col_span,
+                row: row_start.map(|value| value.saturating_sub(1)).unwrap_or(0),
+                row_span,
+                explicit_col: col_start.is_some(),
+                explicit_row: row_start.is_some(),
+            });
+        }
+
+        // 占用表：行优先自动填充时跳过已被显式项占掉的格。
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let ensure = |occupied: &mut Vec<Vec<bool>>, rows: usize, cols: usize| {
+            while occupied.len() < rows { occupied.push(vec![false; cols.max(1)]); }
+            for row in occupied.iter_mut() { while row.len() < cols.max(1) { row.push(false); } }
+        };
+        let take = |occupied: &mut Vec<Vec<bool>>, row: usize, col: usize, row_span: usize, col_span: usize| {
+            ensure(occupied, row + row_span, col + col_span);
+            for r in row..row + row_span { for c in col..col + col_span { occupied[r][c] = true; } }
+        };
+        let free = |occupied: &Vec<Vec<bool>>, row: usize, col: usize, row_span: usize, col_span: usize| -> bool {
+            for r in row..row + row_span {
+                for c in col..col + col_span {
+                    if let Some(line) = occupied.get(r) {
+                        if *line.get(c).unwrap_or(&false) { return false; }
+                    }
+                }
+            }
+            true
+        };
+
+        let mut column_count = columns.len();
+        // 先放显式项（行列都有号）；再看只定行或只定列；最后自动。
+        let mut placed: Vec<usize> = Vec::new();
+        for (slot, cell) in cells.iter().enumerate() {
+            if cell.explicit_col && cell.explicit_row {
+                column_count = column_count.max(cell.col + cell.col_span);
+                take(&mut occupied, cell.row, cell.col, cell.row_span, cell.col_span);
+                placed.push(slot);
+            }
+        }
+        let mut row_count = occupied.len();
+        for slot in 0..cells.len() {
+            if placed.contains(&slot) { continue; }
+            let (col, col_span, row_span, explicit_col) = {
+                let cell = &cells[slot];
+                (cell.col, cell.col_span, cell.row_span, cell.explicit_col)
+            };
+            if !explicit_col { continue; }
+            let mut row = 0usize;
+            while !free(&occupied, row, col, row_span, col_span) { row += 1; }
+            cells[slot].row = row;
+            column_count = column_count.max(col + col_span);
+            take(&mut occupied, row, col, row_span, col_span);
+            placed.push(slot);
+        }
+        for slot in 0..cells.len() {
+            if placed.contains(&slot) { continue; }
+            let (row, row_span, col_span, explicit_row) = {
+                let cell = &cells[slot];
+                (cell.row, cell.row_span, cell.col_span, cell.explicit_row)
+            };
+            if !explicit_row { continue; }
+            let mut col = 0usize;
+            while !free(&occupied, row, col, row_span, col_span) { col += 1; }
+            cells[slot].col = col;
+            column_count = column_count.max(col + col_span);
+            take(&mut occupied, row, col, row_span, col_span);
+            placed.push(slot);
+        }
+        // 自动填充：行优先，从左到右找第一个放得下的位置。
+        let mut cursor_row = 0usize;
+        let mut cursor_col = 0usize;
+        for slot in 0..cells.len() {
+            if placed.contains(&slot) { continue; }
+            let (col_span, row_span) = {
+                let cell = &cells[slot];
+                (cell.col_span, cell.row_span)
+            };
+            let mut row = cursor_row;
+            let mut col = cursor_col;
+            loop {
+                if col + col_span > column_count.max(1) {
+                    col = 0;
+                    row += 1;
+                    continue;
+                }
+                if free(&occupied, row, col, row_span, col_span) { break; }
+                col += 1;
+                if col > column_count.max(1) { col = 0; row += 1; }
+            }
+            cells[slot].col = col;
+            cells[slot].row = row;
+            take(&mut occupied, row, col, row_span, col_span);
+            cursor_row = row;
+            cursor_col = col + col_span;
+            placed.push(slot);
+        }
+        for cell in &cells {
+            column_count = column_count.max(cell.col + cell.col_span);
+            row_count = row_count.max(cell.row + cell.row_span);
+        }
+
+        while columns.len() < column_count { columns.push(TrackSpec::Auto); }
+        while rows.len() < row_count { rows.push(TrackSpec::Auto); }
+
+        // 列宽：auto 先按占用项的最大内容宽，fr 再分剩下的空间。
+        let mut column_sizes: Vec<f32> = vec![0.0; column_count];
+        for (col, spec) in columns.iter().enumerate() {
+            if let TrackSpec::Fixed(value) = spec { column_sizes[col] = *value; }
+        }
+        for (slot, cell) in cells.iter().enumerate() {
+            if columns.get(cell.col).map(|spec| matches!(spec, TrackSpec::Auto)).unwrap_or(false) {
+                let width = self.intrinsic_width(cell.index, cw, font_size);
+                column_sizes[cell.col] = column_sizes[cell.col].max(width);
+                let _ = slot;
+            }
+        }
+        let gaps_w = column_gap * (column_count as f32 - 1.0).max(0.0);
+        let fixed_w: f32 = column_sizes.iter().sum();
+        let fr_sum: f32 = columns.iter().map(|spec| match spec { TrackSpec::Fr(value) => *value, _ => 0.0 }).sum();
+        if fr_sum > 0.0 {
+            let leftover = (cw - fixed_w - gaps_w).max(0.0);
+            for (col, spec) in columns.iter().enumerate() {
+                if let TrackSpec::Fr(value) = spec { column_sizes[col] = leftover * value / fr_sum; }
+            }
+        }
+
+        // 行高：模板固定值 + 其余按内容（显式高度或量一次）。
+        let mut row_sizes: Vec<f32> = vec![0.0; row_count];
+        for (row, spec) in rows.iter().enumerate() {
+            if let TrackSpec::Fixed(value) = spec { row_sizes[row] = *value; }
+        }
+        for cell in &cells {
+            if row_sizes[cell.row] > 0.0 { continue; }
+            let kid_style = self.style_of(cell.index);
+            let kid_font = self.font_size_of(cell.index, font_size);
+            let height = match style::resolved(&style::text_of(&kid_style, "height"), 0.0, kid_font) {
+                Some(value) => value,
+                None => {
+                    let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), kid_font, base, None);
+                    laid.rect[3]
+                }
+            };
+            row_sizes[cell.row] = row_sizes[cell.row].max(height);
+        }
+
+        // 落位。
+        for cell in &cells {
+            let mut x = cx;
+            for col in 0..cell.col { x += column_sizes[col] + column_gap; }
+            let mut y = cy;
+            for row in 0..cell.row { y += row_sizes[row] + row_gap; }
+            let mut width = 0.0f32;
+            for offset in 0..cell.col_span {
+                if let Some(size) = column_sizes.get(cell.col + offset) { width += *size; }
+            }
+            width += column_gap * (cell.col_span as f32 - 1.0).max(0.0);
+            let mut height = 0.0f32;
+            for offset in 0..cell.row_span {
+                if let Some(size) = row_sizes.get(cell.row + offset) { height += *size; }
+            }
+            height += row_gap * (cell.row_span as f32 - 1.0).max(0.0);
+            let kid_font = self.font_size_of(cell.index, font_size);
+            let kid_style = self.style_of(cell.index);
+            let kid_margin = edges(&kid_style, "margin", width, kid_font);
+            let kid_padding = edges(&kid_style, "padding", width, kid_font);
+            let kid_border = border_edges(&kid_style, width, kid_font);
+            let chrome = kid_padding.horizontal() + kid_border.horizontal();
+            let chrome_v = kid_padding.vertical() + kid_border.vertical();
+            let forced = Some(((width - kid_margin.horizontal() - chrome).max(0.0), Some((height - kid_margin.vertical() - chrome_v).max(0.0))));
+            self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, width, kid_font, base, forced);
+        }
+
+        let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
+        if ch > 0.0 { ch } else { total_rows.max(0.0) }
+    }
+
+    fn is_table_container(&self, index: usize) -> bool {
+        matches!(self.display_of(index).as_str(), "table" | "inline-table")
+    }
+
+    /// 单元格的 max-content 宽：内容宽度 + 内边距 + 边框。
+    fn cell_outer_width(&self, cell: usize, cw: f32, font: f32) -> f32 {
+        let style_value = self.style_of(cell);
+        let font_size = self.font_size_of(cell, font);
+        let padding = edges(&style_value, "padding", cw, font_size);
+        let border = border_edges(&style_value, cw, font_size);
+        let inner = self.intrinsic_width(cell, cw, font_size);
+        inner + padding.horizontal() + border.horizontal()
+    }
+
+    /// 表格：table-row / table-cell，缺省时按匿名行与匿名单元格处理；
+    /// 列宽取各列 max-content 后再把剩余空间按比例摊给各列，行高取该行最高单元格。
+    /// 未做：`border-collapse`、`table-layout: fixed` 的强制列宽、colspan/rowspan。
+    fn table_layout(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+    ) -> f32 {
+        let font_size = self.font_size_of(index, font);
+        struct CellRef {
+            node: usize,
+            real: bool,
+        }
+        let mut rows: Vec<(Option<usize>, Vec<CellRef>)> = Vec::new();
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                continue;
+            }
+            if self.display_of(kid) == "table-row" {
+                let mut cells = Vec::new();
+                for cell in self.kids_of(kid) {
+                    if self.is_display_none(cell) || self.is_out_of_flow(cell) {
+                        continue;
+                    }
+                    cells.push(CellRef { node: cell, real: self.display_of(cell) == "table-cell" });
+                }
+                rows.push((Some(kid), cells));
+            } else {
+                // 匿名行：这个子盒自成一格（不额外加内边距）。
+                rows.push((None, vec![CellRef { node: kid, real: self.display_of(kid) == "table-cell" }]));
+            }
+        }
+        let column_count = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
+        if column_count == 0 {
+            return 0.0;
+        }
+
+        let mut column_w: Vec<f32> = vec![0.0; column_count];
+        for (_, cells) in &rows {
+            for (col, cell) in cells.iter().enumerate() {
+                let width = if cell.real {
+                    self.cell_outer_width(cell.node, cw, font_size)
+                } else {
+                    self.intrinsic_width(cell.node, cw, font_size)
+                };
+                column_w[col] = column_w[col].max(width);
+            }
+        }
+        let total: f32 = column_w.iter().sum();
+        if total > 0.0 && total < cw {
+            for value in column_w.iter_mut() {
+                *value += (cw - total) * (*value / total);
+            }
+        }
+
+        // 行高：先按内容量一遍，再让同格高度的单元格共享。
+        let mut row_h: Vec<f32> = vec![0.0; rows.len()];
+        for (row_index, (_, cells)) in rows.iter().enumerate() {
+            for (col, cell) in cells.iter().enumerate() {
+                let width = column_w[col];
+                let style_value = self.style_of(cell.node);
+                let cell_font = self.font_size_of(cell.node, font_size);
+                let padding = edges(&style_value, "padding", width, cell_font);
+                let border = border_edges(&style_value, width, cell_font);
+                let inner_w = (width - padding.horizontal() - border.horizontal()).max(0.0);
+                let explicit = style::resolved(&style::text_of(&style_value, "height"), 0.0, cell_font);
+                let content_h = match explicit {
+                    Some(value) => value,
+                    None => {
+                        let used = self.block_fill(cell.node, 0.0, 0.0, inner_w, 0.0, cell_font, base);
+                        used
+                    }
+                };
+                row_h[row_index] = row_h[row_index].max(content_h + padding.vertical() + border.vertical());
+            }
+        }
+
+        let mut y = cy;
+        for (row_index, (row_node, cells)) in rows.iter().enumerate() {
+            let height = row_h[row_index];
+            if let Some(node) = row_node {
+                self.record(*node, [cx, y, cw, height], [cx, y, cw, height]);
+            }
+            let mut x = cx;
+            for (col, cell) in cells.iter().enumerate() {
+                let width = column_w[col];
+                let style_value = self.style_of(cell.node);
+                let cell_font = self.font_size_of(cell.node, font_size);
+                let margin = edges(&style_value, "margin", width, cell_font);
+                let padding = edges(&style_value, "padding", width, cell_font);
+                let border = border_edges(&style_value, width, cell_font);
+                let inner_w = (width - padding.horizontal() - border.horizontal()).max(0.0);
+                let inner_h = (height - padding.vertical() - border.vertical()).max(0.0);
+                let content_x = x + border.left + padding.left;
+                let content_y = y + border.top + padding.top;
+                if cell.real {
+                    // 单元格内容按 vertical-align 在格子里偏移。
+                    let used = self.block_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base);
+                    // 单元格默认 `vertical-align: baseline`：有文本的格与同行基线对齐（等价于贴顶），
+                    // 没有文本的格（内容是一个块）基线就是它的底边，于是贴底。
+                    let align = style::keyword(&style_value, "verticalAlign", "baseline");
+                    let has_text = !self.nodes[cell.node].text.trim().is_empty();
+                    let offset = match align.as_str() {
+                        "middle" => (inner_h - used) / 2.0,
+                        "bottom" => inner_h - used,
+                        "baseline" => if has_text { 0.0 } else { inner_h - used },
+                        _ => 0.0,
+                    };
+                    if offset > 0.01 {
+                        self.block_fill(cell.node, content_x, content_y + offset, inner_w, inner_h, cell_font, base);
+                    }
+                    self.record(cell.node, [x, y, width, height], [content_x, content_y, inner_w, inner_h]);
+                } else {
+                    // 匿名单元格：子盒自己就是格子里的内容。
+                    let kid_width = self.intrinsic_width(cell.node, cw, font_size);
+                    self.layout_box(cell.node, x + margin.left, y + margin.top, width, font_size, base, Some((kid_width, None)));
+                }
+                x += width;
+            }
+            y += height;
+            let _ = ch;
+        }
+        (y - cy).max(0.0)
     }
 
     /// 普通流堆叠。返回用掉的内容高度。

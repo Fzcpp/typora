@@ -84,3 +84,21 @@
   向上长出内容盒（div 高 29、字号盒 155..195），我们按 max(ascent/descent) 算成 40 高。
 - **行内块自身高度**：`inline-boxes` 的 `p[2]` 有 `middle` 的 kbd 与 24px 行内块，
   高度 22 vs 期望 17——行内块高度应按它自己的行盒取，而不是我们的「内容 + 内边距」。
+
+### grid（T3d）
+
+- 轨道解析：`Npx` / `Nfr` / `auto` / `N%` / `minmax(a,b)`（取上限）/ `repeat(N, …)`（含组合）。
+- 尺寸：先按 max-content 定 `auto` 列，再把剩余空间按 fr 权重摊给 `1fr` 列；行高按内容（显式高度优先）。
+- 放置：显式项（行列都有号）先占位 → 只定行/只定列的次之 → 其余行优先自动填充，跳过已占格；
+  占用表按跨度展开。
+
+`grid-tracks`、`grid-placement`、`flex-in-grid` 三个用例全部 0px（1fr 轨道 + gap + span 跨列跨行都对）。
+
+### table（T3d）
+
+- `display: table` → `table-row` → `table-cell`；**缺省时生成匿名行与匿名单元格**（`.anon` 里的块子盒各成一行）。
+- 列宽 = 各列单元格 max-content（内容 + 内边距 + 边框），总和小于表宽时按比例摊掉剩余空间；
+  行高 = 该行最高单元格，同格等高。
+- 单元格内 `vertical-align`：middle/bottom 直接偏移；默认 `baseline` 在**有文本的格**等价于贴顶、
+  **无文本的格**等价于贴底（内容是一个块，基线就是它的底边）——`table-layout` 的 8px 就是这么来的。
+- 未做：`border-collapse`、`table-layout: fixed` 的强制列宽、colspan/rowspan。
