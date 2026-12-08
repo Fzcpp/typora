@@ -398,21 +398,37 @@ function angleOf(text) {
 }
 
 function parseGradientStops(parts, total, radial) {
-  const raw = parts.map((part) => {
-    const colorMatch = /(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(part);
-    const color = colorMatch ? parseColorAlpha(colorMatch[1]) : [0, 0, 0, 1];
-    const rest = part.replace(colorMatch ? colorMatch[1] : "", "").trim();
-    const token = rest.split(/\s+/).filter(Boolean)[0] || null;
-    return { color, token };
-  });
-  const positions = raw.map((stop) => {
-    if (stop.token == null) return null;
-    const number = Number.parseFloat(stop.token);
+  // 停止点里颜色可以写成函数、#hex、transparent；位置可以有**两个**（`#2d6cdf 0 8px`
+  // 是「同一个颜色占 0→8px」，Chrome 会把它展开成两个停止点）。原来的实现只取第一个
+  // token，双位置被吞掉，`transparent` 也被当成不透明黑。
+  // 颜色必须用带括号的正则取：`rgb(45, 108, 223)` 内部有空格，按空格切会把颜色切碎。
+  const COLOR_RE = /(rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8}|\btransparent\b|\bcurrentcolor\b)/i;
+  const raw = [];
+  for (const part of parts) {
+    const colorMatch = COLOR_RE.exec(part);
+    const colorToken = colorMatch ? colorMatch[1] : null;
+    const color = colorToken ? parseColorAlpha(colorToken) : [0, 0, 0, 1];
+    const rest = colorToken ? part.replace(colorToken, " ") : part;
+    const tokens = rest.split(/\s+/).filter(Boolean);
+    raw.push({ color, tokens });
+  }
+  const toPosition = (token) => {
+    if (token == null) return null;
+    const number = Number.parseFloat(token);
     if (!Number.isFinite(number)) return null;
-    if (stop.token.endsWith("%")) return (number / 100) * total;
-    return radial ? number : number;
-  });
-  const result = raw.map((stop, index) => ({ color: stop.color, pos: positions[index] }));
+    return token.endsWith("%") ? (number / 100) * total : number;
+  };
+  // 双位置展开成两个停止点；单位置/无位置照旧。
+  const result = [];
+  for (const stop of raw) {
+    const positions = stop.tokens.map(toPosition).filter((value) => value != null);
+    if (positions.length >= 2) {
+      result.push({ color: stop.color, pos: positions[0] });
+      result.push({ color: stop.color, pos: positions[1] });
+    } else {
+      result.push({ color: stop.color, pos: positions.length ? positions[0] : null });
+    }
+  }
   if (result[0].pos == null) result[0].pos = 0;
   if (result[result.length - 1].pos == null) result[result.length - 1].pos = total;
   for (let index = 1; index < result.length - 1; index += 1) {
