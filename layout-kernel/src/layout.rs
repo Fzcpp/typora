@@ -511,7 +511,13 @@ impl Engine {
         // 表单控件（button/input/select/textarea）的 width:auto 是 shrink-to-fit，不是填满容器：
         // Chrome 把控件当「按内容定宽」的盒子，一个按钮在块流里不会横跨父级。
         let form_control = matches!(self.nodes[index].tag.as_str(), "button" | "input" | "select" | "textarea");
-        if form_control && width_css.is_none() && !matches!(forced, Some(_)) {
+        // 表单控件「收缩到内容宽」只适用于**行内级**盒子（inline-block 的 button/input）。
+        // 块级或网格/弹性项上的 width:auto 是填满/拉伸：Chrome 里 display:grid 的
+        // <button> 作为网格项会被 stretch 到列宽。不加这个判断，模式卡会先被量成
+        // 99.15 宽（46 + 12 + 9.15）并把行高算成 113.5，外层再按它定行高——
+        // 打砖块与水果忍者的模式卡都因此高 45px。
+        let inline_level = self.display_of(index).starts_with("inline");
+        if form_control && inline_level && width_css.is_none() && !matches!(forced, Some(_)) {
             let fit = self.intrinsic_width(index, containing_width, font_size);
             if fit > 0.0 && fit < content_w {
                 content_w = fit;
