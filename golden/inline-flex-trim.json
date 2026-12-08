@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:58:20.726Z",
+  "capturedAt": "2026-12-08T00:10:36.188Z",
   "nodes": [
     {
       "path": "body",
@@ -253,8 +253,8 @@
         "ascent": 9,
         "descent": 2,
         "xHeight": 5,
-        "strutAscent": 34,
-        "normalLineHeight": 36
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "inline": [
         {
@@ -267,9 +267,9 @@
           "trimWidth": 189.21,
           "ascent": 9,
           "descent": 2,
-          "strutAscent": 34,
-          "normalLineHeight": 25,
-          "naturalLineHeight": 25,
+          "strutAscent": 11,
+          "normalLineHeight": 14,
+          "naturalLineHeight": 14,
           "text": "\n  LOWPOLY ARCADE · 非官方复刻\n",
           "textOffset": 0,
           "advances": [
@@ -305,8 +305,8 @@
       "fontMetrics": {
         "ascent": 9,
         "descent": 2,
-        "strutAscent": 34,
-        "normalLineHeight": 36
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [
@@ -630,8 +630,8 @@
         "ascent": 9,
         "descent": 2,
         "xHeight": 5,
-        "strutAscent": 25,
-        "normalLineHeight": 28
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "inline": [
         {
@@ -665,9 +665,9 @@
           "trimWidth": 47.2,
           "ascent": 9,
           "descent": 2,
-          "strutAscent": 22,
-          "normalLineHeight": 25,
-          "naturalLineHeight": 25,
+          "strutAscent": 11,
+          "normalLineHeight": 14,
+          "naturalLineHeight": 14,
           "text": "\n  尾随空格  ",
           "textOffset": 7,
           "advances": [
@@ -686,8 +686,8 @@
       "fontMetrics": {
         "ascent": 9,
         "descent": 2,
-        "strutAscent": 25,
-        "normalLineHeight": 28
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "painted": true,
       "layout": [

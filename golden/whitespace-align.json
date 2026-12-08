@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-07T23:58:42.681Z",
+  "capturedAt": "2026-12-08T00:10:57.998Z",
   "nodes": [
     {
       "path": "body",
@@ -721,8 +721,8 @@
         "ascent": 11,
         "descent": 3,
         "xHeight": 6,
-        "strutAscent": 45,
-        "normalLineHeight": 48
+        "strutAscent": 13,
+        "normalLineHeight": 16
       },
       "inline": [
         {
@@ -731,8 +731,8 @@
           "trimWidth": 220.78,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 45,
-          "naturalLineHeight": 48,
+          "strutAscent": 13,
+          "naturalLineHeight": 16,
           "text": "第一行\n  缩进两个空格\n    再缩进四个",
           "textOffset": 0,
           "advances": [
@@ -764,8 +764,8 @@
       "fontMetrics": {
         "ascent": 11,
         "descent": 3,
-        "strutAscent": 45,
-        "normalLineHeight": 48
+        "strutAscent": 13,
+        "normalLineHeight": 16
       },
       "painted": true,
       "layout": [
@@ -957,8 +957,8 @@
         "ascent": 11,
         "descent": 3,
         "xHeight": 6,
-        "strutAscent": 29,
-        "normalLineHeight": 32
+        "strutAscent": 13,
+        "normalLineHeight": 16
       },
       "inline": [
         {
@@ -967,8 +967,8 @@
           "trimWidth": 170.39,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 29,
-          "naturalLineHeight": 32,
+          "strutAscent": 13,
+          "naturalLineHeight": 16,
           "text": "保留   连续空格\n并且保留换行",
           "textOffset": 0,
           "advances": [
@@ -994,8 +994,8 @@
       "fontMetrics": {
         "ascent": 11,
         "descent": 3,
-        "strutAscent": 29,
-        "normalLineHeight": 32
+        "strutAscent": 13,
+        "normalLineHeight": 16
       },
       "painted": true,
       "layout": [

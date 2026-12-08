@@ -444,6 +444,35 @@ impl Engine {
                 _ => {}
             }
         }
+        // aspect-ratio：高定算宽、宽定算高、两轴都 auto 时按宽度算高度。
+        // 比例作用在**内容盒**上（border-box 的宽高已经在上面折算过了）。
+        if replaced_h.is_none() {
+            let ratio_text = style::text_of(&style_value, "aspectRatio");
+            if !ratio_text.is_empty() && ratio_text != "auto" {
+                let mut parts = ratio_text.split('/');
+                let rw = parts.next().unwrap_or("").trim().parse::<f32>().unwrap_or(0.0);
+                let rh = match parts.next() {
+                    Some(value) => value.trim().parse::<f32>().unwrap_or(0.0),
+                    None => 1.0,
+                };
+                if rw > 0.0 && rh > 0.0 {
+                    let per_width = rh / rw;
+                    let width_auto = width_css.is_none() && !matches!(forced, Some(_));
+                    // 高度是否是「确定的」：CSS 写了 height，或外面强制给了高度。
+                    let height_definite = height_css.is_some() || forced_h.is_some();
+                    if !height_definite {
+                        replaced_h = Some(content_w * per_width);
+                    } else if width_auto {
+                        content_w = clamp_to(
+                            content_h / per_width,
+                            style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
+                            style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size),
+                        );
+                    }
+                }
+            }
+        }
+
         if let Some(value) = replaced_h {
             content_h = value.max(0.0);
         }
@@ -854,7 +883,13 @@ impl Engine {
                 continue;
             }
             if item.space {
-                if current.is_empty() { continue; }
+                // 行首空白：折叠模式下裁掉；pre 模式下它是真实宽度，要保留（影响 x）。
+                if current.is_empty() && !preserve { continue; }
+                if preserve {
+                    used += extra;
+                    current.push(slot);
+                    continue;
+                }
                 pending_gap += extra;
                 current.push(slot);
                 continue;

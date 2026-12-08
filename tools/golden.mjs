@@ -203,7 +203,8 @@ function collect() {
     host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
     host.style.font = font;
     host.style.lineHeight = "normal";
-    host.textContent = text;
+    // 探针只量一行：pre 文本里的换行会把探针撑成多行（12px 的 3 行给了 45/48）。
+    host.textContent = text.replace(/[\r\n]+/g, " ");
     const probe = document.createElement("span");
     probe.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
     host.appendChild(probe);
@@ -239,7 +240,8 @@ function collect() {
     host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
     host.style.font = font;
     host.style.lineHeight = "normal";
-    host.textContent = text;
+    // 探针只量一行：pre 文本里的换行会把探针撑成多行（12px 的 3 行给了 45/48）。
+    host.textContent = text.replace(/[\r\n]+/g, " ");
     const probe = document.createElement("span");
     probe.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
     host.appendChild(probe);
@@ -472,7 +474,7 @@ function collect() {
             }
             probe.style.font = font;
             probe.style.lineHeight = "normal";
-            probe.textContent = value;
+            probe.textContent = value.replace(/[\r\n]+/g, " ");
             naturalLineHeight = Math.round(probe.getBoundingClientRect().height * 100) / 100;
             if (cs.lineHeight === "normal") normalLineHeight = naturalLineHeight;
           }
@@ -486,7 +488,8 @@ function collect() {
             h.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
             h.style.font = font;
             h.style.lineHeight = "normal";
-            h.textContent = value;
+            // 探针要量**一行**的行盒：pre 文本里的换行会把探针撑成多行（3 行 → 45/48）。
+            h.textContent = value.replace(/[\r\n]+/g, " ");
             const p = document.createElement("span");
             p.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
             h.appendChild(p);
