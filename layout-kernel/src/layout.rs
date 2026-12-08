@@ -1549,8 +1549,68 @@ impl Engine {
             let kid_border = border_edges(&kid_style, width, kid_font);
             let chrome = kid_padding.horizontal() + kid_border.horizontal();
             let chrome_v = kid_padding.vertical() + kid_border.vertical();
-            let forced = Some(((width - kid_margin.horizontal() - chrome).max(0.0), Some((height - kid_margin.vertical() - chrome_v).max(0.0))));
+            // 自动行**不**强制高度：强制了子项就永远只有行高那么高，回算自然高度时拿到
+            // 的是自己被压扁后的值（菜单卡 60px，内容溢出到格子外）。先按内容排，
+            // 再由占用项撑行高，最后统一重排一次。
+            let row_auto = matches!(rows.get(cell.row), Some(TrackSpec::Auto));
+            let forced = Some((
+                (width - kid_margin.horizontal() - chrome).max(0.0),
+                if row_auto { None } else { Some((height - kid_margin.vertical() - chrome_v).max(0.0)) },
+            ));
             self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, width, ch, kid_font, base, forced);
+        }
+
+        // 自动行高回算：上面那次量的是「脱离子树」的内容高，容器一旦靠 grid 的
+        // min-content/auto 定尺，量出来的行高会比真实内容矮（菜单卡 60 vs 600），
+        // 子盒全溢出到格子外——绘制还看得见，命中测试与裁剪却按格子走，点击就落到
+        // 祖先上。这里按**落位后**的实际外框把自动行再撑一次，然后重排。
+        let mut grew = false;
+        for cell in &cells {
+            if cell.index == ANON { continue; }
+            if !rows.get(cell.row).map(|spec| matches!(spec, TrackSpec::Auto)).unwrap_or(false) { continue; }
+            // 行高按「边框盒 + 上下外边距」：格子撑的是外边距盒。
+            let (used, used_margin) = match self.out.get(cell.index).and_then(|slot| slot.as_ref()) {
+                Some(entry) => (entry.rect[3], {
+                    let kid_style = self.style_of(cell.index);
+                    let kid_font = self.font_size_of(cell.index, font_size);
+                    let margin = edges(&kid_style, "margin", cw, kid_font);
+                    margin.vertical()
+                }),
+                None => (0.0, 0.0),
+            };
+            let used = used + used_margin;
+            if used > row_sizes[cell.row] + 0.01 {
+                row_sizes[cell.row] = used;
+                grew = true;
+            }
+        }
+        if grew {
+            for cell in &cells {
+                let mut x = cx;
+                for col in 0..cell.col { x += column_sizes[col] + column_gap; }
+                let mut y = cy;
+                for row in 0..cell.row { y += row_sizes[row] + row_gap; }
+                let mut width = 0.0f32;
+                for offset in 0..cell.col_span {
+                    if let Some(size) = column_sizes.get(cell.col + offset) { width += *size; }
+                }
+                width += column_gap * (cell.col_span as f32 - 1.0).max(0.0);
+                let mut height = 0.0f32;
+                for offset in 0..cell.row_span {
+                    if let Some(size) = row_sizes.get(cell.row + offset) { height += *size; }
+                }
+                height += row_gap * (cell.row_span as f32 - 1.0).max(0.0);
+                if cell.index == ANON { continue; }
+                let kid_font = self.font_size_of(cell.index, font_size);
+                let kid_style = self.style_of(cell.index);
+                let kid_margin = edges(&kid_style, "margin", width, kid_font);
+                let kid_padding = edges(&kid_style, "padding", width, kid_font);
+                let kid_border = border_edges(&kid_style, width, kid_font);
+                let chrome = kid_padding.horizontal() + kid_border.horizontal();
+                let chrome_v = kid_padding.vertical() + kid_border.vertical();
+                let forced = Some(((width - kid_margin.horizontal() - chrome).max(0.0), Some((height - kid_margin.vertical() - chrome_v).max(0.0))));
+                self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, width, ch, kid_font, base, forced);
+            }
         }
 
         let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);

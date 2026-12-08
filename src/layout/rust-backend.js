@@ -83,12 +83,15 @@ const parentPathOf = (path) => {
  */
 export function buildRequest(root, viewport, options = {}) {
   const measure = options.measure || (() => null);
+  // 生产路径上节点的 `style` 是 boot 期的基线包，真正的计算值（继承、运行时 class 变化）
+  // 在布局样式里。注入 styleOf 让内核吃计算值；没注入时退回 node.style。
+  const styleOf = options.styleOf || ((node) => node.style || {});
   // 逐字符步进：断行只用它。宿主没给就退回「整段原子」的旧路径。
   const advances = options.advances || null;
   const nodes = [];
 
   const walk = (node, path) => {
-    const style = styleFor(node.style || {});
+    const style = styleFor(styleOf(node) || {});
     const entry = {
       path,
       parent: parentPathOf(path),
@@ -215,6 +218,9 @@ export function createRustBackend(options = {}) {
   let root = null;
   return {
     kind: 'rust',
+    // 同步后端：wasm 内核随调用就位，没有异步 init。少了这面旗，布局注册表会认为它
+    // 未就绪、每帧静默退回 js 后端（页面能开、但盒子全是 0）。
+    ready: true,
     mount(next) {
       root = next;
     },

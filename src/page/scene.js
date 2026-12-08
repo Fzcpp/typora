@@ -1,0 +1,204 @@
+/**
+ * 保留树 → GL2 绘制。
+ *
+ * 绘制序沿用 src/render-golden.js 的四阶段（CSS 2.1 附录 E）：普通流块级背景/边框 →
+ * 行内层与文字 → 定位盒。render-golden 那条路吃的是黄金节点数组，这里吃的是运行时
+ * 的 UINode 树，所以坐标/裁剪/文字都从活树现取。
+ */
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform } from "../text/glyphs.js";
+import { parseColorAlpha } from "../background.js";
+import { cssStyleOf } from "./css.js";
+
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+const isElement = (node) => node && (node.nodeType === undefined || node.nodeType === 1);
+const isText = (node) => node && node.nodeType === 3;
+
+const styleOfNode = (node) => (node.styleForPaint ? node.styleForPaint() : cssStyleOf(node.computedStyle || node.style || {}));
+
+const isPositioned = (style) => {
+  const position = String(style.position || "static");
+  return position === "relative" || position === "absolute" || position === "fixed" || position === "sticky";
+};
+const zValue = (style) => {
+  const value = Number.parseFloat(String(style.zIndex ?? "auto"));
+  return Number.isFinite(value) ? value : 0;
+};
+
+/** 元素自己的文本（各 #text 子节点按顺序拼接，与 rust-backend 的 text 口径一致）。 */
+export function ownTextOf(node) {
+  // 必须走 childNodes：`children` 只含元素，文本节点会被整个漏掉（行文本切成空串，
+  // 于是一条文字都不画，盒也按零宽算）。
+  let text = "";
+  for (const child of node.childNodes || node.children || []) {
+    if (isText(child)) text += String(child.textContent || child.nodeValue || "");
+  }
+  return text;
+}
+
+/** 盒：rust 内核写回 node.layout（{x,y,w,h}）。 */
+const boxOf = (node) => {
+  const box = node.layout;
+  if (!box) return null;
+  const values = [box.x, box.y, box.w, box.h];
+  return values.every(Number.isFinite) ? values : null;
+};
+
+export function createScenePainter({ renderer, viewport }) {
+  const atlas = createGlyphAtlas();
+  let textTexture = null;
+  const imageCache = new Map();
+  const canvasTextures = new Map();
+
+  const textureForImage = (src) => {
+    if (!src) return null;
+    const cacheKey = String(src);
+    const cached = imageCache.get(cacheKey);
+    if (cached) return cached;
+    const image = new Image();
+    image.src = cacheKey;
+    const entry = { image, texture: null, natural: [0, 0] };
+    imageCache.set(cacheKey, entry);
+    return entry;
+  };
+
+  /** canvas 节点（three 的 #stage）：每帧把缓冲重传进纹理。 */
+  const bitmapForCanvas = (node) => {
+    const canvas = node.attrs && node.attrs.canvasRef;
+    if (!canvas || !canvas.width || !canvas.height) return null;
+    let texture = canvasTextures.get(canvas);
+    if (!texture) {
+      texture = renderer.createTexture(canvas);
+      canvasTextures.set(canvas, texture);
+    } else {
+      renderer.updateTexture(texture, canvas);
+    }
+    return { texture, natural: [canvas.width, canvas.height] };
+  };
+
+  const bitmapForImage = (node, style) => {
+    const src = (node.attrs && node.attrs.src) || style.src;
+    const entry = textureForImage(src);
+    if (!entry || !entry.image.complete || !entry.image.naturalWidth) return null;
+    if (!entry.texture) {
+      entry.texture = renderer.createTexture(entry.image);
+      entry.natural = [entry.image.naturalWidth, entry.image.naturalHeight];
+    }
+    return { texture: entry.texture, natural: entry.natural };
+  };
+
+  /**
+   * 画一帧。
+   * @param {object} root UINode 根（body）
+   * @param {{background?: string}} options
+   */
+  function paint(root, options = {}) {
+    atlas.reset && atlas.reset();
+    const items = [];
+    const textPlan = [];
+
+    const collect = (node, clips, insideInline = false, insidePositioned = false) => {
+      if (!isElement(node)) return;
+      const geometry = boxOf(node);
+      const style = styleOfNode(node);
+      if (!geometry) return;
+      const visible = String(style.display || "block") !== "none"
+        && String(style.visibility || "visible") !== "hidden"
+        && Number.parseFloat(String(style.opacity ?? 1)) > 0
+        && geometry[2] > 0 && geometry[3] > 0;
+      const ownInline = String(style.display || "").includes("inline");
+      const ownClip = /^(hidden|clip|auto|scroll)$/.test(String(style.overflow || "visible"))
+        ? { rect: geometry, style } : null;
+      const next = ownClip ? clips.concat([ownClip]) : clips;
+      const contentBox = node.contentLayout
+        ? [node.contentLayout.x, node.contentLayout.y, node.contentLayout.w, node.contentLayout.h]
+        : geometry;
+      if (visible) {
+        const item = {
+          node, geometry, content: contentBox, style, clipChain: clips,
+          inlineLevel: ownInline || insideInline,
+          positioned: insidePositioned || isPositioned(style)
+        };
+        items.push(item);
+        const lines = Array.isArray(node.lines) ? node.lines : null;
+        if (lines && lines.length) {
+          const own = ownTextOf(node);
+          const font = fontOf(style);
+          const spacing = letterSpacingOf(style);
+          const planned = [];
+          for (const line of lines) {
+            const raw = line.text != null ? String(line.text) : own.slice(line.start, line.end);
+            const text = applyTextTransform(raw, style.textTransform);
+            if (!text) continue;
+            planned.push({ ...line, text });
+            atlas.prepare(font, spacing, text);
+          }
+          if (planned.length) textPlan.push({ item, font, spacing, lines: planned });
+        }
+      }
+      const kids = (node.children || []).filter(isElement);
+      const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
+      const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned);
+      positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
+      for (const kid of positioned) collect(kid, next, insideInline, true);
+    };
+
+    collect(root, []);
+
+    // 文字图集一次上传：所有行共享同一张纹理。
+    if (textPlan.length) {
+      if (!textTexture) textTexture = renderer.createTexture(atlas.canvas);
+      else renderer.updateTexture(textTexture, atlas.canvas);
+    }
+    const glyphsFor = (item) => {
+      const entry = textPlan.find((row) => row.item === item);
+      if (!entry) return null;
+      const color = parseColorAlpha(entry.item.style.color || "#000");
+      const quads = [];
+      for (const line of entry.lines) {
+        const run = atlas.lineQuads(entry.font, entry.spacing, line, color);
+        for (const quad of run.quads) {
+          quads.push({ ...quad, x: quad.x + Number(line.x || 0) * 0, y: quad.y });
+        }
+      }
+      return { texture: textTexture, quads, clips: item.clipChain };
+    };
+
+    renderer.clear(parseColorAlpha?.(options.background || "#000") || [0, 0, 0, 1]);
+    let drawn = 0;
+    const drawItem = (item, glyphs, extra) => {
+      renderer.setClip(item.clipChain);
+      // UINode 的 tagName 是大写（"CANVAS"）：不忽略大小写，游戏自己的画面会被当成无纹理节点。
+      const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
+      const bitmap = tag === "canvas"
+        ? bitmapForCanvas(item.node)
+        : (tag === "img" ? bitmapForImage(item.node, item.style) : null);
+      const transform = { matrix: IDENTITY, origin: [0, 0] };
+      if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
+    };
+
+    // 阶段 3/4：非定位、非行内层的块级背景与边框（不含文字）。
+    for (const item of items) {
+      if (item.positioned || item.inlineLevel) continue;
+      if (String(item.style.backgroundClip || "").includes("text")) continue;
+      drawItem(item, null, { skipText: true });
+    }
+    // 阶段 5：行内层背景 + 所有非定位文字。
+    for (const item of items) {
+      if (item.positioned) continue;
+      const glyphs = glyphsFor(item);
+      if (item.inlineLevel) drawItem(item, glyphs);
+      else if (glyphs) drawItem(item, glyphs, { skipBox: true });
+    }
+    // 阶段 8：定位盒压在文字之上。
+    for (const item of items) {
+      if (!item.positioned) continue;
+      drawItem(item, glyphsFor(item));
+    }
+    return { drawn, items: items.length, texts: textPlan.length };
+  }
+
+  return { paint };
+}
+
+export default createScenePainter;

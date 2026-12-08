@@ -663,6 +663,14 @@ export function createRectRenderer(gl, width, height) {
     return texture;
   };
 
+  // 每帧重传：游戏自己的 canvas（three 的 #stage）每帧都在变，只上传一次会冻在第一帧。
+  const updateTexture = (texture, image) => {
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+  };
+
   // natural：源图的真实像素尺寸；clampRect：允许采样的纹素区间 [x0, y0, x1, y1]（边界，非中心）。
   const fillTexture = (rect, texture, uv, options) => {
     const size = (options && options.natural) || [1, 1];
@@ -1248,6 +1256,7 @@ export function createRectRenderer(gl, width, height) {
     fill,
     border,
     setClip,
+    updateTexture,
     setBackgroundImages,
     createTexture,
     // options.skipBox / skipText：分阶段绘制用（块背景一遍、行内层含文字一遍）。
