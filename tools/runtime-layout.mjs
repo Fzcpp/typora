@@ -80,6 +80,9 @@ for (const id of cases) {
   page.on("pageerror", (error) => errors.push(String(error && error.message)));
   await page.goto("http://127.0.0.1:" + casePort + "/" + id + "/index.html", { waitUntil: "load" });
   await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
+  // 与黄金同一状态：参考图是冻结动画后抽的，采样前也要冻住，否则比的是不同帧。
+  await page.addStyleTag({ content: "*{animation:none!important;transition:none!important}" });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   let report;
   try {
     report = await page.evaluate(async ({ base, goldenNodes, viewport }) => {
@@ -121,6 +124,19 @@ for (const id of cases) {
         }
         return element;
       };
+      // 伪元素要的样式键（宿主计算值）：内核读的 + 绘制端画背景/边框/文字要的。
+      const PSEUDO_STYLE_KEYS = ["display", "position", "boxSizing", "color", "backgroundColor", "backgroundImage",
+        "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
+        "borderTopColor", "borderRightColor", "borderBottomColor", "borderLeftColor",
+        "borderTopStyle", "borderRightStyle", "borderBottomStyle", "borderLeftStyle",
+        "borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius",
+        "top", "right", "bottom", "left", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
+        "marginTop", "marginRight", "marginBottom", "marginLeft",
+        "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+        "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing",
+        "textAlign", "verticalAlign", "whiteSpace", "textTransform", "opacity", "zIndex",
+        "transform", "transformOrigin", "float", "clear", "overflow", "visibility", "listStyleType"];
+
       const build = (element, nodePath) => {
         const golden = byPath.get(nodePath);
         const node = {
@@ -160,6 +176,28 @@ for (const id of cases) {
         else if (tag === "video") node.intrinsicSize = { width: element.videoWidth || 300, height: element.videoHeight || 150 };
         else if (tag === "iframe") node.intrinsicSize = { width: Number(element.getAttribute("width")) || 300, height: Number(element.getAttribute("height")) || 150 };
         const counters = new Map();
+        // 伪元素：宿主额外的行内盒 / 绝对定位盒。content 支持字符串与 attr()。
+        const makePseudo = (which) => {
+          const pcs = getComputedStyle(element, "::" + which);
+          const content = String(pcs.content || "none");
+          let text = "";
+          let present = false;
+          if (content.length >= 2 && (content[0] === '"' || content[0] === "'")) {
+            present = true;
+            text = content.slice(1, -1);
+          } else if (content.indexOf("attr(") === 0) {
+            present = true;
+            text = element.getAttribute(content.slice(5, content.lastIndexOf(")")).trim()) || "";
+          }
+          if (!present) return null;
+          const style = {};
+          for (const key of PSEUDO_STYLE_KEYS) style[key] = pcs[key];
+          const node = { tag: "#pseudo", tagName: "#pseudo", pseudo: which, style, children: [] };
+          if (text) node.children.push({ tag: "#text", tagName: "#text", text, children: [] });
+          return node;
+        };
+        const beforePseudo = makePseudo("before");
+        if (beforePseudo) node.children.push(beforePseudo);
         for (const child of element.childNodes) {
           if (child.nodeType === 3) {
             const text = child.nodeValue || "";
@@ -173,6 +211,8 @@ for (const id of cases) {
           counters.set(tag, index);
           node.children.push(build(child, nodePath + "/" + tag + "[" + index + "]"));
         }
+        const afterPseudo = makePseudo("after");
+        if (afterPseudo) node.children.push(afterPseudo);
         return node;
       };
       const rootNode = build(document.body, "body");
@@ -227,13 +267,17 @@ for (const id of cases) {
         for (const child of node.children) {
           const tag = String(child.tag || "").toLowerCase();
           if (tag === "#text") continue;
+          if (child.pseudo) {
+            walkFull(child, nodePath + "::" + child.pseudo);
+            continue;
+          }
           const index = (counters.get(tag) || 0) + 1;
           counters.set(tag, index);
           walkFull(child, nodePath + "/" + tag + "[" + index + "]");
         }
       };
       walkFull(rootNode, "body");
-      return { nodes: out, emit, requestBytes: JSON.stringify(request).length };
+      return { nodes: out, emit, request, requestBytes: JSON.stringify(request).length };
     }, { base: "http://127.0.0.1:" + typoraPort, goldenNodes: golden.nodes.filter((node) => !node.path.includes("::")), viewport: golden.viewport });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 160));
@@ -243,9 +287,56 @@ for (const id of cases) {
   }
   const emitFile = args.emitDir ? path.join(path.resolve(args.emitDir), id + ".json") : (args.emit ? path.resolve(args.emit) : null);
   if (emitFile) {
+    // 列表标记：::marker 的盒是平台事实，用 CDP 直接取（与 golden.mjs 同一段逻辑），
+    // 生产里这一步由平台层（浏览器 CDP / 小程序排版）提供。
+    try {
+      const client = await page.context().newCDPSession(page);
+      const document = await client.send("DOM.getDocument", { depth: -1 });
+      const { nodeIds } = await client.send("DOM.querySelectorAll", { nodeId: document.root.nodeId, selector: "li" });
+      const items = report.emit.filter((node) => node.tag === "li");
+      for (let index = 0; index < nodeIds.length && index < items.length; index += 1) {
+        const { node } = await client.send("DOM.describeNode", { nodeId: nodeIds[index] });
+        const marker = (node.pseudoElements || []).find((entry) => entry.pseudoType === "marker");
+        if (!marker) continue;
+        const { model } = await client.send("DOM.getBoxModel", { nodeId: marker.nodeId });
+        const quad = model.content;
+        const xs = [quad[0], quad[2], quad[4], quad[6]];
+        const ys = [quad[1], quad[3], quad[5], quad[7]];
+        const raw = [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
+        const box = raw.map((value) => Math.round(value * 100) / 100);
+        const item = items[index];
+        const disc = !/decimal|number/i.test(String(item.style.listStyleType || ""));
+        let rect = box;
+        if (disc) {
+          const fontSize = Number.parseFloat(item.style.fontSize) || 16;
+          const diameter = 0.3533 * fontSize;
+          const cx = Math.floor(box[0] + box[2] / 2);
+          const cy = Math.floor(box[1] + 0.34 * fontSize);
+          rect = [cx - diameter / 2, cy - diameter / 2, diameter, diameter];
+        }
+        report.emit.push({
+          path: item.path + "::marker", tag: "::marker", id: "", classes: [],
+          rect, content: rect, layout: rect, contentLayout: rect, text: "", textRects: disc ? [] : [rect], lines: [],
+          painted: disc, pseudo: true,
+          style: {
+            ...item.style,
+            backgroundColor: item.style.markerColor || item.style.color,
+            backgroundImage: "none",
+            borderTopLeftRadius: "50%",
+            borderTopRightRadius: "50%",
+            borderBottomRightRadius: "50%",
+            borderBottomLeftRadius: "50%"
+          }
+        });
+      }
+      client.detach().catch(() => {});
+    } catch {
+      // 取不到 marker 盒就跳过；diff 会暴露。
+    }
     const { writeFileSync, mkdirSync } = await import("node:fs");
     mkdirSync(path.dirname(emitFile), { recursive: true });
     writeFileSync(emitFile, JSON.stringify({ version: 0, case: id, viewport: golden.viewport, nodes: report.emit }, null, 1));
+    writeFileSync(emitFile.replace(/\.json$/, ".request.json"), JSON.stringify(report.request, null, 1));
   }
   const got = new Map(report.nodes.map((node) => [node.path, node.layout]));
   const problems = [];

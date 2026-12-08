@@ -46,7 +46,12 @@ export function styleFor(style = {}) {
   return out;
 }
 
-const parentPathOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : null);
+// 伪元素的路径是 parent::before——没有多余的斜杠，按最后一个 / 切会切到祖父上去。
+const parentPathOf = (path) => {
+  const pseudoAt = path.indexOf('::');
+  if (pseudoAt >= 0) return path.slice(0, pseudoAt);
+  return path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : null;
+};
 
 /**
  * UINode 树 → 内核请求。路径规则与黄金一致：body/div[1]/span[1]。
@@ -107,6 +112,13 @@ export function buildRequest(root, viewport, options = {}) {
         }
         continue;
       }
+      // 伪元素不是 DOM 子节点：路径写成 parent::before，绘制端按 :: 拆父子。
+      if (child.pseudo) {
+        const pseudoPath = path + '::' + child.pseudo;
+        childPaths.set(child, pseudoPath);
+        inline.push({ type: 'element', path: pseudoPath });
+        continue;
+      }
       const index = (counters.get(tag) || 0) + 1;
       counters.set(tag, index);
       const childPath = path + '/' + tag + '[' + index + ']';
@@ -138,6 +150,10 @@ export function applyBoxes(root, response) {
     for (const child of node.children || []) {
       const tag = String(child.tagName || child.tag || '').toLowerCase();
       if (TEXT_TAGS.has(tag) || child.tag === '#text') continue;
+      if (child.pseudo) {
+        walk(child, path + '::' + child.pseudo);
+        continue;
+      }
       const index = (counters.get(tag) || 0) + 1;
       counters.set(tag, index);
       walk(child, path + '/' + tag + '[' + index + ']');

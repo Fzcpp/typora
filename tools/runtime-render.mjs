@@ -24,7 +24,10 @@ for (let i = 2; i < process.argv.length; i += 1) {
 }
 const ids = args.cases.length
   ? args.cases
-  : readdirSync(runtimeDir).filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -5)).sort();
+  : readdirSync(runtimeDir)
+    .filter((name) => name.endsWith(".json") && !name.endsWith(".request.json"))
+    .map((name) => name.slice(0, -5))
+    .sort();
 if (!ids.length) {
   console.error("[runtime-render] 没有运行时黄金：先跑 node tools/runtime-layout.mjs --all --emit-dir out/runtime");
   process.exit(2);
