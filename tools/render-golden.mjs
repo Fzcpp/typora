@@ -39,6 +39,7 @@ function parseArgs(argv) {
     else if (key === "--ink") out.ink = Number(argv[++i]);
     else if (key === "--mask") out.masks.push(argv[++i]);
     else if (key === "--text") out.text = true;
+    else if (key === "--report") out.report = path.resolve(argv[++i]);
     else if (key === "--no-text") out.text = false;
   }
   return out;
@@ -365,5 +366,21 @@ console.log(
   + shapeNote
   + (errors.length ? " · " + errors[0] : "")
 );
+// 机器可读的一份：判定集看板（typora 通道）要拿这些数当列，别解析百分比字符串。
+if (config.report) {
+  writeFileSync(config.report, JSON.stringify({
+    case: config.case,
+    pass,
+    ratio,
+    largest,
+    changed,
+    drawn,
+    shiftWorst: config.text ? shiftWorst : null,
+    shiftTotal: config.text ? shiftTotal : null,
+    centroidWorst: config.text ? centroidWorst : null,
+    shapeWorst,
+    errors
+  }, null, 1));
+}
 console.log("[render] 产物 " + path.relative(root, pageDir));
 process.exit(pass ? 0 : 1);
