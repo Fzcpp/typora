@@ -153,7 +153,7 @@ let drawn = 0;
 //  - 行内层内部仍按树序，后面的 inline-block 要盖住前面的行内背景（同例的绿方块盖蓝）。
 // 所以不能「把某个行内盒延后到全树之后」——那是把两件事都做错了。
 const items = [];
-const paint = (node, clips, parentWorld = IDENTITY, insideInline = false) => {
+const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, insidePositioned = false) => {
   const style = node.style || {};
   // 行内盒**内部**的一切都属于行内阶段（inline-block 里的块级子盒也在其父背景之上）。
   const ownInline = String(style.display || "").includes("inline");
@@ -176,6 +176,8 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false) => {
         geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips,
         // 行内层 = display 含 inline（inline / inline-block / inline-flex / inline-table）
         inlineLevel: ownInline || insideInline,
+        // 定位盒（及它内部的一切）属于阶段 8，压在普通流与文字之上。
+        positioned: insidePositioned || isPositioned(node),
         // background-clip:text 需要「背景 + 字形」在同一趟里合成，不拆。
         atomic: String(style.backgroundClip || "").includes("text")
       });
@@ -184,20 +186,21 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false) => {
   const kids = children.get(node.path) || [];
   const flow = kids.filter((child) => !isPositioned(child));
   const positioned = kids.filter((child) => isPositioned(child));
-  for (const child of flow) paint(child, next, world, insideInline || ownInline);
+  for (const child of flow) paint(child, next, world, insideInline || ownInline, insidePositioned);
   // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
   positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
-  for (const child of positioned) paint(child, next, world, insideInline);
+  for (const child of positioned) paint(child, next, world, insideInline, true);
 };
 paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
-// 阶段 3/4：块级后代的背景与边框（含图片、阴影），不含文字。
+// 阶段 3/4：**非定位**块级后代的背景与边框（含图片、阴影），不含文字。
 for (const item of items) {
-  if (item.inlineLevel || item.atomic) continue;
+  if (item.positioned || item.inlineLevel || item.atomic) continue;
   renderer.setClip(item.clipChain);
   if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true })) drawn += 1;
 }
-// 阶段 5：行内层的背景与边框 + 所有文字，按树序。
+// 阶段 5：非定位的行内层背景/边框 + 所有非定位文字，按树序。
 for (const item of items) {
+  if (item.positioned) continue;
   const bitmap = item.bitmap;
   renderer.setClip(item.clipChain);
   if (item.inlineLevel || item.atomic) {
@@ -205,6 +208,12 @@ for (const item of items) {
   } else if (item.glyphs) {
     renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true });
   }
+}
+// 阶段 8：定位盒（含它内部的普通流内容），背景 + 文字一起画，压在文字之上。
+for (const item of items) {
+  if (!item.positioned) continue;
+  renderer.setClip(item.clipChain);
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs)) drawn += 1;
 }
 
 globalThis.__typoraRender = {
