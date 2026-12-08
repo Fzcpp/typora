@@ -23,7 +23,10 @@ const pixelmatch = requireFromSwitch("pixelmatch");
 function parseArgs(argv) {
   // 总像素比之外再看最大连通块：虚线端点的抗锯齿是零散 1–3px，
   // 圆角/阴影/渐变缺口是成片的；只放宽总量会把后者一起放过去。
-  const out = { case: "box-sizing", threshold: 0.005, blob: 16, ink: 0.5, masks: [], text: process.env.TYPORA_TEXT === "1", outDir: path.join(root, "out", "render") };
+  // blobDelta：连通块只统计**可见**色差。原来用 12/255（≈4.7%），一整块渐变上
+  // 肉眼看不出的色差会连成上万像素的「结构差异」，于是出现 paint 0.00%、遮罩后 0px、
+  // 但连通块 11503px 的自相矛盾。32/255 ≈ 12.5% 才是肉眼可辨的量级。
+  const out = { case: "box-sizing", threshold: 0.005, blob: 16, blobDelta: 32, ink: 0.5, masks: [], text: process.env.TYPORA_TEXT === "1", outDir: path.join(root, "out", "render") };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.case = argv[++i];
@@ -32,6 +35,7 @@ function parseArgs(argv) {
     else if (key === "--out") out.outDir = path.resolve(argv[++i]);
     else if (key === "--threshold") out.threshold = Number(argv[++i]);
     else if (key === "--blob") out.blob = Number(argv[++i]);
+    else if (key === "--blob-delta") out.blobDelta = Number(argv[++i]);
     else if (key === "--ink") out.ink = Number(argv[++i]);
     else if (key === "--mask") out.masks.push(argv[++i]);
     else if (key === "--text") out.text = true;
@@ -299,7 +303,7 @@ const changed = pixelmatch(actual.data, expected.data, diff.data, actual.width, 
 const ratio = changed / (actual.width * actual.height);
 writeFileSync(path.join(pageDir, "diff.png"), PNG.sync.write(diff));
 
-// 连通块：颜色通道差 > 12 才算差异；边缘已在 pixelmatch 之前涂白。
+// 连通块：颜色通道差 > blobDelta（默认 32/255）才算差异；边缘已在 pixelmatch 之前涂白。
 const diffMask = new Uint8Array(actual.width * actual.height);
 for (let i = 0; i < diffMask.length; i += 1) {
   if (edge[i]) continue;
@@ -309,7 +313,7 @@ for (let i = 0; i < diffMask.length; i += 1) {
     Math.abs(actual.data[at + 1] - expected.data[at + 1]),
     Math.abs(actual.data[at + 2] - expected.data[at + 2])
   );
-  if (delta > 12) diffMask[i] = 1;
+  if (delta > config.blobDelta) diffMask[i] = 1;
 }
 let largest = 0;
 const seen = new Uint8Array(diffMask.length);
