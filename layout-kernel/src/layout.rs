@@ -662,18 +662,26 @@ impl Engine {
         let bottom_margin = if escapes_self { collapse(margin.bottom, escaped_bottom) } else { margin.bottom };
         Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin }
     }
-    /// 首个子盒是 inline 级，或自己带文本 → 走行内格式化。
+    /// 自己带文本，或**所有**在流子盒都是 inline 级 → 走行内格式化。
+    ///
+    /// 只看第一个子盒不够：.brand 的首个子盒是 p.eyebrow（inline-flex），整块被降级成
+    /// 行内流，后面的块级 h1 / p.lead 被行内流直接跳过——打砖块的标题区整块消失就是这个
+    /// 原因（h1 连 layout_box 都没进过）。CSS 的语义是：有块级子盒时容器是块格式化上下文。
     fn has_inline_content(&self, index: usize) -> bool {
-        if !self.nodes[index].text.trim().is_empty() {
-            return true;
-        }
+        let mut saw_inline = false;
         for kid in self.kids_of(index) {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
-            return self.display_of(kid).contains("inline");
+            if !self.display_of(kid).contains("inline") {
+                return false;
+            }
+            saw_inline = true;
         }
-        false
+        if saw_inline {
+            return true;
+        }
+        !self.nodes[index].text.trim().is_empty()
     }
 
     /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。
