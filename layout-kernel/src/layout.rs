@@ -1772,7 +1772,16 @@ impl Engine {
                         let half = (line_box - natural) / 2.0;
                         // 实测基线偏移优先（平台按实际 line-height 量的上沿）。
                         let base = if line_ascent > 0.0 { line_ascent } else { half + if strut_ascent > 0.0 { strut_ascent } else { ascent } };
-                        raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box), span: Some((run_index, offset, offset + count, base)) });
+                        // 匿名 flex item 的首尾空白被裁掉（width 用的是 trimWidth），行盒的字符
+                        // 区间也要一起裁，否则回填出来的行文本带着前后换行与空格。
+                        let mut trimmed_start = 0usize;
+                        let mut trimmed_end = count;
+                        if let Some(value) = text.as_ref() {
+                            let chars: Vec<char> = value.chars().collect();
+                            while trimmed_start < chars.len() && chars[trimmed_start].is_whitespace() { trimmed_start += 1; }
+                            while trimmed_end > trimmed_start && chars[trimmed_end - 1].is_whitespace() { trimmed_end -= 1; }
+                        }
+                        raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box), span: Some((run_index, offset + trimmed_start, offset + trimmed_end, base)) });
                         run_index += 1;
                     }
                     InlineEntry::Element { path } => {
