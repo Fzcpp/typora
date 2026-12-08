@@ -523,17 +523,34 @@ impl Engine {
         ];
         let child_base = if positioned { Some(abs_base) } else { base };
 
-        let (used_h, escaped_bottom) = if self.is_flex_container(index) {
+        let inline_content = self.has_inline_content(index);
+        let (mut used_h, mut escaped_bottom) = if self.is_flex_container(index) {
             (self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if self.is_table_container(index) {
             (self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if self.is_grid_container(index) {
             (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
-        } else if self.has_inline_content(index) {
+        } else if inline_content {
             (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else {
             self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         };
+        // 控件（button）的内容在内容盒里垂直居中：Chrome 的 UA 样式给按钮内部块
+        // align-items: center。高度被外面定住（flex stretch 或固定高）时，内容上下各留一半。
+        // ui-controls 的 .btn：内容盒 18、行盒 16，基线因此比内容盒顶低 1+12。
+        if self.nodes[index].tag == "button"
+            && (forced_h.is_some() || height_css.is_some())
+            && content_h > used_h + 0.01
+        {
+            let shifted = content_y + (content_h - used_h) / 2.0;
+            if inline_content {
+                used_h = self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base);
+            } else {
+                let (height, escaped) = self.block_fill(index, content_x, shifted, content_w, content_h, font_size, child_base);
+                used_h = height;
+                escaped_bottom = escaped;
+            }
+        }
 
         // replaced 元素的高度已经由固有尺寸定下来了，别再按子内容算一遍。
         if forced_h.is_none() && replaced_h.is_none() {
@@ -1686,7 +1703,13 @@ impl Engine {
                             entry.rect = [cx, top, metrics.width, box_h];
                             entry.content = [cx, top, metrics.width, box_h];
                         }
-                        cursor = top + box_h;
+                        // 裸行内元素撑起来的是**行盒**（它自己的 line-height 与父级 strut 取大），
+                        // 对外报的才是字体盒。dom-runtime 尾部 13px/20px 的 span：
+                        // 字体盒 19、行盒 20，块高差的 1px 全在这里。
+                        let line_box = self
+                            .line_height_of(kid, kid_font)
+                            .max(self.line_height_of(index, font_size));
+                        cursor = top + box_h.max(line_box);
                     }
                     None => {
                         cursor = laid.rect[1] + laid.rect[3];
