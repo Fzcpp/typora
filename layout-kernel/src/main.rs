@@ -6,9 +6,15 @@ use layout_kernel::{input, layout};
 
 fn main() {
     let mut buffer = String::new();
-    std::io::stdin()
-        .read_to_string(&mut buffer)
-        .expect("read stdin");
+    // 有参数就读文件：PowerShell 的管道会把 UTF-8 中文转码弄坏，调试时按文件读更稳。
+    match std::env::args().nth(1) {
+        Some(path) => buffer = std::fs::read_to_string(&path).expect("read request file"),
+        None => {
+            std::io::stdin()
+                .read_to_string(&mut buffer)
+                .expect("read stdin");
+        }
+    }
     let request: input::Request = match serde_json::from_str(&buffer) {
         Ok(value) => value,
         Err(error) => {
