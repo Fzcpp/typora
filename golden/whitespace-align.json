@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:09:02.275Z",
+  "capturedAt": "2026-12-08T03:33:58.081Z",
   "nodes": [
     {
       "path": "body",
@@ -741,10 +741,10 @@
           "trimWidth": 220.78,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 13,
-          "naturalLineHeight": 16,
-          "lineAscent": 13,
-          "lineBoxHeight": 18,
+          "strutAscent": 0,
+          "naturalLineHeight": null,
+          "lineAscent": 0,
+          "lineBoxHeight": 0,
           "text": "第一行\n  缩进两个空格\n    再缩进四个",
           "textOffset": 0,
           "advances": [
@@ -981,10 +981,10 @@
           "trimWidth": 170.39,
           "ascent": 11,
           "descent": 3,
-          "strutAscent": 13,
-          "naturalLineHeight": 16,
-          "lineAscent": 13,
-          "lineBoxHeight": 18,
+          "strutAscent": 0,
+          "naturalLineHeight": null,
+          "lineAscent": 0,
+          "lineBoxHeight": 0,
           "text": "保留   连续空格\n并且保留换行",
           "textOffset": 0,
           "advances": [

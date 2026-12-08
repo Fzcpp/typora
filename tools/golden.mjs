@@ -166,6 +166,91 @@ function collect() {
     }
     return out;
   };
+  // 度量宿主：字体度量必须在**元素自己的字体上下文**里量。
+  // 用 font 简写合成一份看着一样的字体是错的：同一份 computed 字符串，
+  // 「族从默认值继承」和「族显式写出来」在 Chrome 里挑的回退字体不同——
+  // transform-units 的 96px 汉字：继承时字体盒 127、基线在行盒顶下 78；
+  // 显式写 "Times New Roman" 时字体盒 107、基线 72，整整差 6px。
+  // 所以宿主挂在元素父级下，只覆盖元素自己相对父级改过的字体长属性。
+  // 字距/词距也属于「这段文字怎么排」：少了它们，text-mechanics 的 .06em 字距每字差 0.84px。
+  const FONT_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing"];
+  const metricHost = (el, cs) => {
+    let container = (el && el.parentElement) || document.body;
+    let inherited = true;
+    const containerTag = String(container.tagName || "").toLowerCase();
+    if (containerTag === "select" || containerTag === "optgroup" || containerTag === "datalist" || containerTag === "head") {
+      // 表单/元数据容器里放不进能布局的块，退回 body，并把字体全写成显式值。
+      container = document.body;
+      inherited = false;
+    }
+    const ccs = getComputedStyle(container);
+    const host = document.createElement("div");
+    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none";
+    for (const key of FONT_LONGHANDS) {
+      const value = String(cs[key] == null ? "" : cs[key]);
+      if (!value) continue;
+      if (!inherited || value !== String(ccs[key])) host.style[key] = value;
+    }
+    container.appendChild(host);
+    return host;
+  };
+  const round2 = (v) => Math.round(v * 100) / 100;
+  // 一段文字的布局度量：宽度、逐字符步进、行盒上下沿都从**同一字体上下文**里的真布局来。
+  // canvas 的 measureText 只能吃显式字体串，而字体族从默认值继承的元素在 Chrome 里
+  // 走另一套字体解析：line-height-normal 的 13px 默认族段落 canvas 整行 177.67、
+  // 布局 185.11（大写 M：11.56 对 12.7）。所以步进不能按 canvas 量。
+  // 多行文本（含换行）量不出一行，返回 null，调用端退回 canvas。
+  const runLayout = (el, cs, text) => {
+    const value = String(text == null ? "" : text);
+    if (!value.trim() || /[\r\n]/.test(value)) return null;
+    const host = metricHost(el, cs);
+    // 先量盒再插标记：零尺寸 marker 也参与行盒计算（96px 字号差 6.8px）。
+    const probe = () => {
+      const rect = host.getBoundingClientRect();
+      const marker = document.createElement("span");
+      marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+      host.appendChild(marker);
+      const ascent = marker.getBoundingClientRect().top - rect.top;
+      marker.remove();
+      return { height: rect.height, ascent };
+    };
+    host.style.lineHeight = "normal";
+    host.textContent = value;
+    const normalLine = probe();
+    host.style.lineHeight = cs.lineHeight || "normal";
+    const actualLine = probe();
+    const chars = [];
+    let offset = 0;
+    for (const ch of Array.from(value)) {
+      const start = offset;
+      offset += ch.length;
+      const range = document.createRange();
+      range.setStart(host.firstChild, start);
+      range.setEnd(host.firstChild, offset);
+      const rects = range.getClientRects();
+      const rect = rects.length ? rects[rects.length - 1] : null;
+      chars.push(rect ? { left: rect.left } : null);
+    }
+    const width = host.getBoundingClientRect().width;
+    host.remove();
+    // 宿主在 -9999px 处：把左沿平移到 0，最后一段步进才等于「整段宽 - 它自己的左沿」。
+    const origin = (chars.find((c) => c) || { left: 0 }).left;
+    for (const c of chars) if (c) c.left -= origin;
+    // 步进用相邻字符的左沿差：整段宽加回去就是布局宽，逐字累积不会漂。
+    const advances = chars.map((c, i) => {
+      if (!c) return null;
+      const next = chars[i + 1];
+      return next ? next.left - c.left : width - c.left;
+    });
+    return {
+      width,
+      advances,
+      naturalLineHeight: normalLine.height,
+      strutAscent: normalLine.ascent,
+      lineAscent: actualLine.ascent,
+      lineBoxHeight: actualLine.height
+    };
+  };
   // 每行可画的文字：从首个可见字符起算（前导空格不进 x），并给出基线。
   // 基线 = 行片段顶 + 字体 ascent；片段矩形和 canvas 度量来自同一个 Chrome。
   const measureCtx = document.createElement("canvas").getContext("2d");
@@ -196,7 +281,7 @@ function collect() {
   };
   // 平台度量：内核不碰字体，文本宽度与「normal 行高」这类数字只能从这里给。
   // 字体与行高都由同一个 Chrome 算，和片段矩形同源，避免两套度量互相打架。
-  const metricsOf = (cs, text) => {
+  const metricsOf = (cs, text, el) => {
     if (!text.trim()) return null;
     const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
       + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
@@ -210,17 +295,15 @@ function collect() {
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     // canvas 报的是**主字体**的度量；CJK 走回退字体时 Chrome 的行盒按回退字体算
     // （40px Cascadia 里「打砖块」行盒 52，canvas 给 46）。所以再用 DOM 探针按这段文本量一次。
-    const host = document.createElement("div");
-    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-    host.style.font = font;
+    const host = metricHost(el, cs);
     host.style.lineHeight = "normal";
     // 探针只量一行：pre 文本里的换行会把探针撑成多行（12px 的 3 行给了 45/48）。
     host.textContent = text.replace(/[\r\n]+/g, " ");
+    // 先量盒再插标记：零尺寸 marker 也参与行盒计算（96px 字号差 6.8px）。
+    const hostRect = host.getBoundingClientRect();
     const probe = document.createElement("span");
     probe.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
     host.appendChild(probe);
-    document.body.appendChild(host);
-    const hostRect = host.getBoundingClientRect();
     const strutAscent = probe.getBoundingClientRect().top - hostRect.top;
     const textLineHeight = hostRect.height;
     host.remove();
@@ -234,7 +317,7 @@ function collect() {
     };
   };
   // 字体度量（与文本无关时用 "Hg"，有文本时用文本本身，CJK 回退字体才量得对）。
-  const fontMetricsOf = (cs, sample) => {
+  const fontMetricsOf = (cs, sample, el) => {
     const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
       + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
     measureCtx.font = font;
@@ -247,17 +330,15 @@ function collect() {
     const m = measureCtx.measureText(text);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    const host = document.createElement("div");
-    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-    host.style.font = font;
+    const host = metricHost(el, cs);
     host.style.lineHeight = "normal";
     // 探针只量一行：pre 文本里的换行会把探针撑成多行（12px 的 3 行给了 45/48）。
     host.textContent = text.replace(/[\r\n]+/g, " ");
+    // 先量盒再插标记：零尺寸 marker 也参与行盒计算（96px 字号差 6.8px）。
+    const hostRect = host.getBoundingClientRect();
     const probe = document.createElement("span");
     probe.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
     host.appendChild(probe);
-    document.body.appendChild(host);
-    const hostRect = host.getBoundingClientRect();
     const strutAscent = probe.getBoundingClientRect().top - hostRect.top;
     const normal = hostRect.height;
     host.remove();
@@ -265,12 +346,9 @@ function collect() {
     let lineAscent = 0;
     let lineBoxHeight = 0;
     {
-      const lh = document.createElement("div");
-      lh.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-      lh.style.font = font;
+      const lh = metricHost(el, cs);
       lh.style.lineHeight = cs.lineHeight || "normal";
       lh.textContent = text.replace(/[\r\n]+/g, " ");
-      document.body.appendChild(lh);
       // 先量盒再插标记：marker 参与行盒计算，先插会把盒撑高、基线读数整体偏移
       // （96px 字号差 6.8px、13px 差 1px）。
       const lrect = lh.getBoundingClientRect();
@@ -493,71 +571,36 @@ function collect() {
           const m = measureCtx.measureText(layoutText);
           const ascent = m.fontBoundingBoxAscent || 0;
           const descent = m.fontBoundingBoxDescent || 0;
-          // 行盒高度用布局算的 normal 行高（含 line gap），不是 canvas 的 ascent+descent。
-          let normalLineHeight = null;
-          // 字体自然行高：**按这段真实文本量**。拿固定的 "Hg" 量会漏掉 CJK 回退字体
-          // （10px Cascadia 里 "Hg" 是 11，含汉字是 14），半行距就整条算错。
-          let naturalLineHeight = null;
-          {
-            let probe = document.getElementById("typora-line-probe");
-            if (!probe) {
-              probe = document.createElement("span");
-              probe.id = "typora-line-probe";
-              probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;display:inline-block";
-              document.body.appendChild(probe);
-            }
-            probe.style.font = font;
-            probe.style.lineHeight = "normal";
-            probe.textContent = value.replace(/[\r\n]+/g, " ");
-            naturalLineHeight = Math.round(probe.getBoundingClientRect().height * 100) / 100;
-            if (cs.lineHeight === "normal") normalLineHeight = naturalLineHeight;
-          }
+          // 一次宿主测量给出：整段宽、逐字符步进、自然行高、行盒上下沿。
+          // 行盒高度用布局算的 normal 行高（含 line gap），不是 canvas 的 ascent+descent；
+          // 字体自然行高按**这段真实文本量**（10px Cascadia 里 "Hg" 是 11，含汉字是 14）。
+          const run = runLayout(el, cs, layoutText);
+          const normalLineHeight = cs.lineHeight === "normal" && run ? round2(run.naturalLineHeight) : null;
+          const naturalLineHeight = run ? round2(run.naturalLineHeight) : null;
           // flex 的匿名 item 会裁掉首尾空白（含 letter-spacing 的一档），
           // 行内流则保留——两种容器要的宽度不一样，都量出来。
           // 行盒上沿（DOM 探针，CJK 回退字体才对）：**只**用于 flex 容器基线的取值，
           // 不要拿它替换 normalLineHeight —— 交叉尺寸用那个会整行高度漂移（试过，Δ12）。
-          let segStrutAscent = 0;
-          {
-            const h = document.createElement("div");
-            h.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-            h.style.font = font;
-            h.style.lineHeight = "normal";
-            // 探针要量**一行**的行盒：pre 文本里的换行会把探针撑成多行（3 行 → 45/48）。
-            h.textContent = value.replace(/[\r\n]+/g, " ");
-            const p = document.createElement("span");
-            p.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
-            h.appendChild(p);
-            document.body.appendChild(h);
-            segStrutAscent = Math.round((p.getBoundingClientRect().top - h.getBoundingClientRect().top) * 100) / 100;
-            h.remove();
-          }
+          const segStrutAscent = run ? round2(run.strutAscent) : 0;
           // 行盒上下沿：按**实际 line-height** 量一遍（半行距由 Chrome 自己分，
           // 内核直用这两个数，不再用「自然行高 + 半行距」去拟合）。
-          let lineAscent = 0;
-          let lineBoxHeight = 0;
-          {
-            const h = document.createElement("div");
-            h.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-            h.style.font = font;
-            h.style.lineHeight = cs.lineHeight || "normal";
-            h.textContent = value.replace(/[\r\n]+/g, " ");
-            document.body.appendChild(h);
-            // 先量盒再插标记：marker 参与行盒计算，先插会把盒撑高（96px 字号差 6.8px）。
-            const rect = h.getBoundingClientRect();
-            const p = document.createElement("span");
-            p.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
-            h.appendChild(p);
-            lineAscent = Math.round((p.getBoundingClientRect().top - rect.top) * 100) / 100;
-            lineBoxHeight = Math.round(rect.height * 100) / 100;
-            h.remove();
-          }
+          const lineAscent = run ? round2(run.lineAscent) : 0;
+          const lineBoxHeight = run ? round2(run.lineBoxHeight) : 0;
           const trimmed = value.trim();
-          const trimWidth = trimmed && trimmed !== value
-            ? Math.round(measureCtx.measureText(trimmed).width * 100) / 100
-            : Math.round(m.width * 100) / 100;
+          // 宽度也按布局：canvas 的字体解析在继承族的元素上和布局不是同一套。
+          const layoutWidth = run && run.width > 0 ? run.width : m.width;
+          let trimWidth = Math.round(layoutWidth * 100) / 100;
+          if (trimmed && trimmed !== value) {
+            const trimRun = runLayout(el, cs, transformText(trimmed, cs.textTransform));
+            trimWidth = Math.round(((trimRun && trimRun.width > 0) ? trimRun.width : measureCtx.measureText(trimmed).width) * 100) / 100;
+          }
+          const advances = advancesOf(layoutText).map((fallback, i) => {
+            const measured = run ? run.advances[i] : null;
+            return round2(Number.isFinite(measured) ? measured : fallback);
+          });
           entries.push({
             type: "text",
-            width: Math.round(m.width * 100) / 100,
+            width: round2(layoutWidth),
             trimWidth,
             ascent: Math.round(ascent * 100) / 100,
             descent: Math.round(descent * 100) / 100,
@@ -568,7 +611,7 @@ function collect() {
             lineBoxHeight,
             text: value,
             textOffset: ownOffset,
-            advances: advancesOf(layoutText)
+            advances
           });
         } else if (child.nodeType === 1) {
           const path2 = childPaths.get(child);
@@ -590,9 +633,9 @@ function collect() {
       ...(intrinsicOf(el) ? { intrinsic: intrinsicOf(el) } : {}),
       textRects: textRects(el),
       lines,
-      ...(metricsOf(cs, ownTextValue) ? { textMetrics: metricsOf(cs, ownTextValue) } : {}),
+      ...(metricsOf(cs, ownTextValue, el) ? { textMetrics: metricsOf(cs, ownTextValue, el) } : {}),
       inline: inlineOf(),
-      fontMetrics: fontMetricsOf(cs, ownTextValue),
+      fontMetrics: fontMetricsOf(cs, ownTextValue, el),
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
       layout, contentLayout,
@@ -634,10 +677,11 @@ function collect() {
           : content.replace(/^["']|["']$/g, "");
         const span = document.createElement("span");
         span.textContent = text;
-        span.style.fontFamily = pcs.fontFamily;
-        span.style.fontSize = pcs.fontSize;
-        span.style.fontWeight = pcs.fontWeight;
-        span.style.fontStyle = pcs.fontStyle;
+        // 伪元素的字体若与宿主一致就别显式写：写出来会换掉回退字体（见 metricHost）。
+        for (const key of FONT_LONGHANDS) {
+          const value = String(pcs[key] == null ? "" : pcs[key]);
+          if (value && value !== String(cs[key])) span.style[key] = value;
+        }
         span.style.color = pcs.color;
         span.style.marginLeft = pcs.marginLeft;
         span.style.marginRight = pcs.marginRight;

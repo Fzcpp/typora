@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:08:41.085Z",
+  "capturedAt": "2026-12-08T03:33:36.655Z",
   "nodes": [
     {
       "path": "body",
@@ -504,7 +504,7 @@
         "strutAscent": 32,
         "normalLineHeight": 40,
         "lineAscent": 23,
-        "lineBoxHeight": 23
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [

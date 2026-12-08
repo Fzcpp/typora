@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:08:43.380Z",
+  "capturedAt": "2026-12-08T03:33:38.892Z",
   "nodes": [
     {
       "path": "body",
@@ -274,7 +274,7 @@
         "strutAscent": 159,
         "normalLineHeight": 198,
         "lineAscent": 105,
-        "lineBoxHeight": 105
+        "lineBoxHeight": 90
       },
       "painted": true,
       "layout": [
@@ -460,7 +460,7 @@
         "strutAscent": 159,
         "normalLineHeight": 198,
         "lineAscent": 105,
-        "lineBoxHeight": 105
+        "lineBoxHeight": 90
       },
       "painted": true,
       "layout": [
@@ -647,7 +647,7 @@
         "strutAscent": 159,
         "normalLineHeight": 198,
         "lineAscent": 105,
-        "lineBoxHeight": 105
+        "lineBoxHeight": 90
       },
       "painted": true,
       "layout": [
@@ -834,7 +834,7 @@
         "strutAscent": 159,
         "normalLineHeight": 198,
         "lineAscent": 105,
-        "lineBoxHeight": 105
+        "lineBoxHeight": 90
       },
       "painted": true,
       "layout": [
@@ -1021,7 +1021,7 @@
         "strutAscent": 159,
         "normalLineHeight": 198,
         "lineAscent": 105,
-        "lineBoxHeight": 105
+        "lineBoxHeight": 90
       },
       "painted": true,
       "layout": [
@@ -1208,7 +1208,7 @@
         "strutAscent": 159,
         "normalLineHeight": 198,
         "lineAscent": 105,
-        "lineBoxHeight": 105
+        "lineBoxHeight": 90
       },
       "painted": true,
       "layout": [
@@ -1395,7 +1395,7 @@
         "strutAscent": 159,
         "normalLineHeight": 198,
         "lineAscent": 105,
-        "lineBoxHeight": 105
+        "lineBoxHeight": 90
       },
       "painted": true,
       "layout": [

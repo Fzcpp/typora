@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:08:27.224Z",
+  "capturedAt": "2026-12-08T03:33:22.690Z",
   "nodes": [
     {
       "path": "body",
@@ -555,8 +555,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 14.29,
-          "trimWidth": 14.29,
+          "width": 14.3,
+          "trimWidth": 14.3,
           "ascent": 24,
           "descent": 7,
           "strutAscent": 24,
@@ -566,7 +566,7 @@
           "text": "1",
           "textOffset": 0,
           "advances": [
-            14.29
+            14.3
           ]
         }
       ],
@@ -744,8 +744,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 14.29,
-          "trimWidth": 14.29,
+          "width": 14.3,
+          "trimWidth": 14.3,
           "ascent": 24,
           "descent": 7,
           "strutAscent": 24,
@@ -755,7 +755,7 @@
           "text": "2",
           "textOffset": 0,
           "advances": [
-            14.29
+            14.3
           ]
         }
       ],
@@ -933,8 +933,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 14.29,
-          "trimWidth": 14.29,
+          "width": 14.3,
+          "trimWidth": 14.3,
           "ascent": 24,
           "descent": 7,
           "strutAscent": 24,
@@ -944,7 +944,7 @@
           "text": "3",
           "textOffset": 0,
           "advances": [
-            14.29
+            14.3
           ]
         }
       ],
@@ -1122,8 +1122,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 14.29,
-          "trimWidth": 14.29,
+          "width": 14.3,
+          "trimWidth": 14.3,
           "ascent": 24,
           "descent": 7,
           "strutAscent": 24,
@@ -1133,7 +1133,7 @@
           "text": "4",
           "textOffset": 0,
           "advances": [
-            14.29
+            14.3
           ]
         }
       ],
@@ -1311,8 +1311,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 14.29,
-          "trimWidth": 14.29,
+          "width": 14.3,
+          "trimWidth": 14.3,
           "ascent": 24,
           "descent": 7,
           "strutAscent": 24,
@@ -1322,7 +1322,7 @@
           "text": "5",
           "textOffset": 0,
           "advances": [
-            14.29
+            14.3
           ]
         }
       ],
@@ -1500,8 +1500,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 14.29,
-          "trimWidth": 14.29,
+          "width": 14.3,
+          "trimWidth": 14.3,
           "ascent": 24,
           "descent": 7,
           "strutAscent": 24,
@@ -1511,7 +1511,7 @@
           "text": "6",
           "textOffset": 0,
           "advances": [
-            14.29
+            14.3
           ]
         }
       ],

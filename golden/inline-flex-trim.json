@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:08:40.339Z",
+  "capturedAt": "2026-12-08T03:33:35.894Z",
   "nodes": [
     {
       "path": "body",
@@ -266,14 +266,13 @@
         {
           "type": "text",
           "width": 219.85,
-          "trimWidth": 189.21,
+          "trimWidth": 189.22,
           "ascent": 9,
           "descent": 2,
-          "strutAscent": 11,
-          "normalLineHeight": 14,
-          "naturalLineHeight": 14,
-          "lineAscent": 11,
-          "lineBoxHeight": 14,
+          "strutAscent": 0,
+          "naturalLineHeight": null,
+          "lineAscent": 0,
+          "lineBoxHeight": 0,
           "text": "\n  LOWPOLY ARCADE · 非官方复刻\n",
           "textOffset": 0,
           "advances": [
@@ -644,7 +643,7 @@
       "inline": [
         {
           "type": "text",
-          "width": 70.18,
+          "width": 70.19,
           "trimWidth": 47.2,
           "ascent": 9,
           "descent": 2,
@@ -661,8 +660,8 @@
             11.8,
             11.8,
             11.8,
-            11.8,
-            7.66
+            11.81,
+            7.67
           ]
         },
         {
@@ -675,11 +674,10 @@
           "trimWidth": 47.2,
           "ascent": 9,
           "descent": 2,
-          "strutAscent": 11,
-          "normalLineHeight": 14,
-          "naturalLineHeight": 14,
-          "lineAscent": 11,
-          "lineBoxHeight": 14,
+          "strutAscent": 0,
+          "naturalLineHeight": null,
+          "lineAscent": 0,
+          "lineBoxHeight": 0,
           "text": "\n  尾随空格  ",
           "textOffset": 7,
           "advances": [
@@ -867,8 +865,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 23.6,
-          "trimWidth": 23.6,
+          "width": 23.61,
+          "trimWidth": 23.61,
           "ascent": 9,
           "descent": 2,
           "strutAscent": 11,
@@ -880,7 +878,7 @@
           "textOffset": 0,
           "advances": [
             11.8,
-            11.8
+            11.81
           ]
         }
       ],
@@ -1373,8 +1371,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 23.6,
-          "trimWidth": 23.6,
+          "width": 23.61,
+          "trimWidth": 23.61,
           "ascent": 9,
           "descent": 2,
           "strutAscent": 11,
@@ -1386,7 +1384,7 @@
           "textOffset": 0,
           "advances": [
             11.8,
-            11.8
+            11.81
           ]
         }
       ],
@@ -1562,8 +1560,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 23.6,
-          "trimWidth": 23.6,
+          "width": 23.61,
+          "trimWidth": 23.61,
           "ascent": 9,
           "descent": 2,
           "strutAscent": 11,
@@ -1575,7 +1573,7 @@
           "textOffset": 0,
           "advances": [
             11.8,
-            11.8
+            11.81
           ]
         }
       ],

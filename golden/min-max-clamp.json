@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:08:45.520Z",
+  "capturedAt": "2026-12-08T03:33:41.043Z",
   "nodes": [
     {
       "path": "body",
@@ -849,8 +849,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 66.46,
-          "trimWidth": 66.46,
+          "width": 66.47,
+          "trimWidth": 66.47,
           "ascent": 14,
           "descent": 3,
           "strutAscent": 14,
@@ -861,14 +861,14 @@
           "text": "clamp 字号",
           "textOffset": 0,
           "advances": [
-            6.42,
+            6.41,
             3.41,
-            7.07,
-            11.99,
+            7.08,
+            12,
             8.17,
-            3.79,
+            3.78,
             12.8,
-            12.8
+            12.83
           ]
         }
       ],

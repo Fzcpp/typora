@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:08:39.540Z",
+  "capturedAt": "2026-12-08T03:33:35.139Z",
   "nodes": [
     {
       "path": "body",
@@ -268,7 +268,7 @@
       "inline": [
         {
           "type": "text",
-          "width": 16.85,
+          "width": 16.86,
           "trimWidth": 13,
           "ascent": 14,
           "descent": 3,
@@ -280,7 +280,7 @@
           "textOffset": 0,
           "advances": [
             13,
-            3.85
+            3.86
           ]
         },
         {
@@ -297,7 +297,7 @@
         },
         {
           "type": "text",
-          "width": 98.69,
+          "width": 98.7,
           "trimWidth": 91,
           "ascent": 14,
           "descent": 3,
@@ -308,7 +308,7 @@
           "text": " 释放技能，再按 ",
           "textOffset": 2,
           "advances": [
-            3.85,
+            3.84,
             13,
             13,
             13,
@@ -316,7 +316,7 @@
             13,
             13,
             13,
-            3.85
+            3.86
           ]
         },
         {
@@ -325,7 +325,7 @@
         },
         {
           "type": "text",
-          "width": 42.85,
+          "width": 42.86,
           "trimWidth": 39,
           "ascent": 14,
           "descent": 3,
@@ -336,10 +336,10 @@
           "text": " 暂停。",
           "textOffset": 11,
           "advances": [
-            3.85,
+            3.84,
             13,
             13,
-            13
+            13.02
           ]
         }
       ],
@@ -514,8 +514,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 6.05,
-          "trimWidth": 6.05,
+          "width": 6.06,
+          "trimWidth": 6.06,
           "ascent": 10,
           "descent": 3,
           "strutAscent": 10,
@@ -526,7 +526,7 @@
           "text": "1",
           "textOffset": 0,
           "advances": [
-            6.05
+            6.06
           ]
         }
       ],
@@ -701,8 +701,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 6.05,
-          "trimWidth": 6.05,
+          "width": 6.06,
+          "trimWidth": 6.06,
           "ascent": 10,
           "descent": 3,
           "strutAscent": 10,
@@ -713,7 +713,7 @@
           "text": "2",
           "textOffset": 0,
           "advances": [
-            6.05
+            6.06
           ]
         }
       ],
@@ -888,8 +888,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 6.05,
-          "trimWidth": 6.05,
+          "width": 6.06,
+          "trimWidth": 6.06,
           "ascent": 10,
           "descent": 3,
           "strutAscent": 10,
@@ -900,7 +900,7 @@
           "text": "3",
           "textOffset": 0,
           "advances": [
-            6.05
+            6.06
           ]
         }
       ],
@@ -1075,8 +1075,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 6.05,
-          "trimWidth": 6.05,
+          "width": 6.06,
+          "trimWidth": 6.06,
           "ascent": 10,
           "descent": 3,
           "strutAscent": 10,
@@ -1087,7 +1087,7 @@
           "text": "P",
           "textOffset": 0,
           "advances": [
-            6.05
+            6.06
           ]
         }
       ],
@@ -1274,7 +1274,7 @@
         },
         {
           "type": "text",
-          "width": 68.85,
+          "width": 68.86,
           "trimWidth": 65,
           "ascent": 14,
           "descent": 3,
@@ -1285,12 +1285,12 @@
           "text": " 之后的文字",
           "textOffset": 0,
           "advances": [
-            3.85,
+            3.84,
             13,
             13,
             13,
             13,
-            13
+            13.02
           ]
         }
       ],
@@ -1474,8 +1474,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 72.95,
-          "trimWidth": 72.95,
+          "width": 72.97,
+          "trimWidth": 72.97,
           "ascent": 14,
           "descent": 3,
           "strutAscent": 14,
@@ -1485,15 +1485,15 @@
           "text": "middle 对齐",
           "textOffset": 0,
           "advances": [
-            12.18,
-            3.46,
-            8.32,
-            8.32,
-            3.46,
+            12.17,
+            3.47,
+            8.31,
+            8.31,
+            3.45,
             7.38,
-            3.85,
+            3.86,
             13,
-            13
+            13.02
           ]
         }
       ],

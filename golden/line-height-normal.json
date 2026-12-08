@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:11:25.687Z",
+  "capturedAt": "2026-12-08T03:33:38.120Z",
   "nodes": [
     {
       "path": "body",
@@ -495,8 +495,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 54.91,
-          "trimWidth": 54.91,
+          "width": 54.92,
+          "trimWidth": 54.92,
           "ascent": 8,
           "descent": 2,
           "strutAscent": 10,
@@ -510,12 +510,12 @@
             9,
             9,
             5.27,
+            5.28,
             5.27,
+            5.28,
             5.27,
-            5.27,
-            5.27,
-            5.27,
-            5.27
+            5.28,
+            5.28
           ]
         }
       ],
@@ -923,7 +923,7 @@
       "inline": [
         {
           "type": "text",
-          "width": 36.38,
+          "width": 36.39,
           "trimWidth": 32,
           "ascent": 17,
           "descent": 4,
@@ -937,7 +937,7 @@
           "advances": [
             16,
             16,
-            4.38
+            4.39
           ]
         },
         {
@@ -946,7 +946,7 @@
         },
         {
           "type": "text",
-          "width": 36.38,
+          "width": 36.39,
           "trimWidth": 32,
           "ascent": 17,
           "descent": 4,
@@ -960,7 +960,7 @@
           "advances": [
             4.38,
             16,
-            16
+            16.02
           ]
         }
       ],
@@ -1678,18 +1678,18 @@
         "descent": 3,
         "xHeight": 6,
         "strutAscent": 14,
-        "normalLineHeight": 18
+        "normalLineHeight": 17
       },
       "inline": [
         {
           "type": "text",
-          "width": 177.67,
-          "trimWidth": 177.67,
+          "width": 185.11,
+          "trimWidth": 185.11,
           "ascent": 12,
           "descent": 3,
           "strutAscent": 14,
-          "naturalLineHeight": 18,
-          "lineAscent": 14,
+          "naturalLineHeight": 17,
+          "lineAscent": 15,
           "lineBoxHeight": 20,
           "text": "固定行高 20px 的混合 Mix 文本",
           "textOffset": 0,
@@ -1698,22 +1698,22 @@
             13,
             13,
             13,
-            3.25,
-            6.5,
-            6.5,
-            6.5,
-            6.5,
-            3.25,
+            3.84,
+            7.63,
+            7.63,
+            8.2,
+            6.52,
+            3.84,
             13,
             13,
             13,
-            3.25,
-            11.56,
-            3.61,
-            6.5,
-            3.25,
+            3.84,
+            12.7,
+            3.45,
+            6.59,
+            3.84,
             13,
-            13
+            13.02
           ]
         }
       ],
@@ -1721,8 +1721,8 @@
         "ascent": 12,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 18,
-        "lineAscent": 14,
+        "normalLineHeight": 17,
+        "lineAscent": 15,
         "lineBoxHeight": 20
       },
       "painted": true,

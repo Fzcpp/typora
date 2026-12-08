@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:11:24.138Z",
+  "capturedAt": "2026-12-08T03:33:53.444Z",
   "nodes": [
     {
       "path": "body",
@@ -234,7 +234,7 @@
         "descent": 21,
         "strutAscent": 102,
         "normalLineHeight": 127,
-        "lineAscent": 72,
+        "lineAscent": 78,
         "lineBoxHeight": 80.64
       },
       "painted": true,
@@ -407,7 +407,7 @@
           "descent": 21,
           "strutAscent": 102,
           "naturalLineHeight": 127,
-          "lineAscent": 72,
+          "lineAscent": 78,
           "lineBoxHeight": 80.64,
           "text": "打砖",
           "textOffset": 0,
@@ -422,7 +422,7 @@
         "descent": 21,
         "strutAscent": 102,
         "normalLineHeight": 127,
-        "lineAscent": 72,
+        "lineAscent": 78,
         "lineBoxHeight": 80.64
       },
       "painted": true,
@@ -568,7 +568,7 @@
         "descent": 21,
         "strutAscent": 102,
         "normalLineHeight": 127,
-        "lineAscent": 72,
+        "lineAscent": 78,
         "lineBoxHeight": 80.64
       },
       "painted": true,
@@ -752,7 +752,7 @@
           "descent": 21,
           "strutAscent": 102,
           "naturalLineHeight": 127,
-          "lineAscent": 72,
+          "lineAscent": 78,
           "lineBoxHeight": 80.64,
           "text": "块",
           "textOffset": 0,
@@ -766,7 +766,7 @@
         "descent": 21,
         "strutAscent": 102,
         "normalLineHeight": 127,
-        "lineAscent": 72,
+        "lineAscent": 78,
         "lineBoxHeight": 80.64
       },
       "painted": true,
@@ -1062,9 +1062,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 17,
+        "normalLineHeight": 16,
         "lineAscent": 13,
-        "lineBoxHeight": 17
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [

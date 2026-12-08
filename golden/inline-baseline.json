@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:08:38.807Z",
+  "capturedAt": "2026-12-08T03:33:34.397Z",
   "nodes": [
     {
       "path": "body",
@@ -264,7 +264,7 @@
         },
         {
           "type": "text",
-          "width": 102.14,
+          "width": 102.16,
           "trimWidth": 98,
           "ascent": 15,
           "descent": 4,
@@ -282,7 +282,7 @@
             14,
             14,
             14,
-            14
+            14.02
           ]
         }
       ],
@@ -464,8 +464,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 39.79,
-          "trimWidth": 39.79,
+          "width": 39.8,
+          "trimWidth": 39.8,
           "ascent": 13,
           "descent": 3,
           "strutAscent": 13,
@@ -475,12 +475,12 @@
           "text": "middle",
           "textOffset": 0,
           "advances": [
-            11.24,
+            11.23,
+            3.2,
+            7.67,
+            7.67,
             3.19,
-            7.68,
-            7.68,
-            3.19,
-            6.81
+            6.83
           ]
         }
       ],
@@ -663,7 +663,7 @@
         },
         {
           "type": "text",
-          "width": 46.14,
+          "width": 46.16,
           "trimWidth": 42,
           "ascent": 15,
           "descent": 4,
@@ -677,7 +677,7 @@
             4.14,
             14,
             14,
-            14
+            14.02
           ]
         }
       ],
@@ -857,8 +857,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 19.66,
-          "trimWidth": 19.66,
+          "width": 19.67,
+          "trimWidth": 19.67,
           "ascent": 13,
           "descent": 3,
           "strutAscent": 13,
@@ -868,9 +868,9 @@
           "text": "top",
           "textOffset": 0,
           "advances": [
-            4.47,
-            7.53,
-            7.66
+            4.41,
+            7.59,
+            7.67
           ]
         }
       ],
@@ -1053,7 +1053,7 @@
         },
         {
           "type": "text",
-          "width": 46.14,
+          "width": 46.16,
           "trimWidth": 42,
           "ascent": 15,
           "descent": 4,
@@ -1067,7 +1067,7 @@
             4.14,
             14,
             14,
-            14
+            14.02
           ]
         }
       ],
@@ -1250,8 +1250,8 @@
       "inline": [
         {
           "type": "text",
-          "width": 43.01,
-          "trimWidth": 43.01,
+          "width": 43.02,
+          "trimWidth": 43.02,
           "ascent": 13,
           "descent": 3,
           "strutAscent": 13,
@@ -1264,9 +1264,9 @@
             7.66,
             7.63,
             4.47,
-            4.47,
-            7.53,
-            11.24
+            4.42,
+            7.58,
+            11.27
           ]
         }
       ],
@@ -1693,7 +1693,7 @@
         "strutAscent": 32,
         "normalLineHeight": 40,
         "lineAscent": 23,
-        "lineBoxHeight": 23
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
