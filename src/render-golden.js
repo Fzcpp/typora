@@ -139,6 +139,15 @@ for (const node of golden.nodes) {
 }
 
 const order = new Map(golden.nodes.map((node, index) => [node.path, index]));
+// backdrop-filter：判定出图也要走同一套模糊，否则 scene.js 里的 σ / 边沿改动一条都抓不到
+// （blur 的 σ 用 r/2 这个错活了很久，就是因为黄金路径根本没处理 backdrop-filter）。
+const paintBackdrop = (item) => {
+  const raw = item.style.backdropFilter || item.style.WebkitBackdropFilter;
+  if (!raw || !/blur\(/i.test(String(raw))) return;
+  const radius = Number.parseFloat(String(raw).replace(/^[^(]*\(/, ""));
+  if (Number.isFinite(radius) && radius > 0) renderer.backdropBlur(item.geometry, radius, item.style);
+};
+
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const compose = (a, b) => [
   a[0] * b[0] + a[2] * b[1],
@@ -218,6 +227,7 @@ paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
 // 阶段 3/4：**非定位**块级后代的背景与边框（含图片、阴影），不含文字。
 for (const item of items) {
   if (item.positioned || item.inlineLevel || item.atomic) continue;
+  paintBackdrop(item);
   renderer.setClip(item.clipChain);
   if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity })) drawn += 1;
 }
@@ -225,6 +235,7 @@ for (const item of items) {
 for (const item of items) {
   if (item.positioned) continue;
   const bitmap = item.bitmap;
+  paintBackdrop(item);
   renderer.setClip(item.clipChain);
   if (item.inlineLevel || item.atomic) {
     if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity })) drawn += 1;
@@ -235,6 +246,7 @@ for (const item of items) {
 // 阶段 8：定位盒（含它内部的普通流内容），背景 + 文字一起画，压在文字之上。
 for (const item of items) {
   if (!item.positioned) continue;
+  paintBackdrop(item);
   renderer.setClip(item.clipChain);
   if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity })) drawn += 1;
 }

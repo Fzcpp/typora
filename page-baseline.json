@@ -5,8 +5,8 @@
     "width": 800,
     "height": 997
   },
-  "percent": 4.75,
-  "meanDelta": 3.5,
+  "percent": 1.73,
+  "meanDelta": 2.1,
   "updated": "2026-12-09",
-  "notes": "group opacity + <br> 换行 + 外阴影内裁 + 偏移型内阴影之后 5.96% → 5.60% → 5.14% → 4.85% → 4.75%。剩余差异集中在 3D 场景边缘（backdrop 模糊核的边缘 clamp）、提示行与关卡标题/标语的字形（CJK shaping）。",
+  "notes": "backdrop-filter 的 σ 改成 CSS 语义的 r（原来按 r/2 算，模糊只有 Chrome 的一半）后 4.75% → 1.73%，场景带整片消失。剩余差异 66% 是文字字形（提示行 y=654、关卡标题 y=515、标语 y=399、提示行第二行 y=673）；另外 backdrop 模糊在画面左边沿仍偏锐（高频能量 2.72 对 1.98），源于我们的精确高斯与 Chrome 三次盒式在硬边上的形状差。",
 }

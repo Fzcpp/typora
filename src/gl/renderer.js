@@ -171,7 +171,7 @@ const BACKDROP_FRAGMENT = [
   "void main() {",
   "  vec4 sum = vec4(0.0);",
   "  float total = 0.0;",
-  "  for (int i = -11; i <= 11; i++) {",
+  "  for (int i = -21; i <= 21; i++) {",
   "    float w = exp(-float(i * i) / (2.0 * u_sigma * u_sigma));",
   "    sum += texture(u_tex, v_uv + u_step * float(i)) * w;",
   "    total += w;",
@@ -729,7 +729,10 @@ export function createRectRenderer(gl, width, height) {
    */
   const backdropBlur = (rect, radius, style) => {
     if (!(radius > 0) || !rect || rect[2] <= 0 || rect[3] <= 0) return false;
-    const sigma = radius / 2;
+    // CSS Filter Effects 的 blur(<length>) 里那个长度就是**标准差**（box-shadow 的 blur 才是 r/2）。
+    // 用 r/2 时实测模糊只有 Chrome 的一半：场景带高频能量 1.34 对 0.92，左边沿 4.48 对 1.98
+    // （原版自己关掉 backdrop-filter 是 2.37 / 10.57，作为「完全没模糊」的基准）。
+    const sigma = radius;
     // `copyTexSubImage2D` 从 alpha:false 的默认帧缓冲拷进 RGBA8 纹理是非法的
     // （GL_INVALID_OPERATION: Invalid copy texture format combination），走 readPixels。
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
