@@ -1172,6 +1172,16 @@ export function createRectRenderer(gl, width, height) {
       blurPass(targetA.texture, targetB.framebuffer, [spacing / width, 0]);
       blurPass(targetB.texture, targetA.framebuffer, [0, spacing / height]);
     }
+    // CSS 背景与边框：外阴影只画在**边框盒之外**，在内侧被边框盒裁掉。
+    // 不裁的话，半透明背景会把暗阴影透上来（羊了个羊的面板背景是 92% 不透明渐变，
+    // 面板内部实测被压暗 (5,6,4)）；而且 pixelmatch 的阈值看不见这种均匀小偏移，
+    // 判定集里 paint 一直是 0.00%，只能靠逐点数值比对抓到。
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+    gl.viewport(0, 0, width, height);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ZERO, gl.ZERO);
+    fill(rect, [0, 0, 0], radii, 1);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     composite(targetA.texture);
   };
 
