@@ -281,6 +281,15 @@ float 与 clear、行内格式化（行盒高度、基线、vertical-align、inl
 - **伪元素不占行内位置**：`::before` 的 content 不参与父级的行内流，
   带 inline 伪元素的节点文字起点会偏（`pseudo-content` x 12 vs 34.25）。
 - **表格格内的 vertical-align 只做 baseline/top/bottom 的近似**（`table-cell-align` 差 12px）。
+- **行盒上沿探针的两个坑（实测）**：
+  1. 零高 marker 会参与行盒计算。先插 marker 再量宿主盒，盒会被撑高（150px 字 + 90px 行高：
+     探针 105、真值 90），基线读数也偏（96px 字号偏 6.8px）。**正确顺序是先量宿主盒、
+     再插 marker 读基线**——实测 96px 的基线从 72 变回 78（真值 78）、13px 从 12 变回 13（真值 13）。
+  2. 顺序修对后仍有 1px 残差（Times 13px/20px 的样本：探针 14、真值 15），还差一层
+     （Chrome 内部用整数字体的 ascent/descent，探针拿到的只是行盒高度）。
+
+  现状：golden 的 inline `lineAscent` 探针**仍是先插 marker 的写法**（本次补丁命中了相邻的另一段），
+  这是下一步的具体改动点；改完预计 `transform-units` 与 `ui-controls` 两例转绿。
 - ~~级联路径上裸行内元素的行盒基线错位~~ **已定位并修复**：根因是单位无的 `line-height`。
   switch 把 `line-height: 34px` 存成数字 34，`styleFor` 原样传给浏览器时，CSS 把它当成
   **34 倍字号**（26px 字 → 884px 行盒），探针量出的基线跑到 452。修法：数字 ≥ 4 补 px，
