@@ -6,6 +6,9 @@
 export function parseColorAlpha(input) {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0, 0];
+  // `transparent` 是不透明黑的**反面**：解析不到就会落到函数末尾的 [0,0,0,1]，
+  // 于是每个透明背景的盒子都被刷成一块黑（整页黑条就是这么来的）。
+  if (text === "transparent") return [0, 0, 0, 0];
   const srgb = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)$/.exec(text);
   if (srgb) {
     const alpha = srgb[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(srgb[4])));

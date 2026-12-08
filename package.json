@@ -9,6 +9,7 @@
     "check:boxes": "node tools/verify-boxes.mjs --all",
     "canary": "node tools/verify-boxes.mjs --canary",
     "render": "node tools/render-golden.mjs",
-    "render:all": "node tools/render-all.mjs"
+    "render:all": "node tools/render-all.mjs",
+    "test": "node --test test/color.test.mjs"
   }
 }

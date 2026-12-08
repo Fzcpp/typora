@@ -98,14 +98,18 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
    * @param {{background?: string}} options
    */
   function paint(root, options = {}) {
+    const skipText = options.skipText === true;
+    const skipBoxes = options.skipBoxes === true;
     atlas.reset && atlas.reset();
     const items = [];
     const textPlan = [];
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false) => {
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000") => {
       if (!isElement(node)) return;
       const geometry = boxOf(node);
       const style = styleOfNode(node);
+      if (!style.color) style.color = inheritedColor;
+      const childColor = style.color;
       if (!geometry) return;
       const visible = String(style.display || "block") !== "none"
         && String(style.visibility || "visible") !== "hidden"
@@ -144,12 +148,12 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       const kids = (node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor);
     };
 
-    collect(root, []);
+    collect(root, [], false, false, "#000");
 
     // 文字图集一次上传：所有行共享同一张纹理。
     if (textPlan.length) {
@@ -157,6 +161,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       else renderer.updateTexture(textTexture, atlas.canvas);
     }
     const glyphsFor = (item) => {
+      if (skipText) return null;
       const entry = textPlan.find((row) => row.item === item);
       if (!entry) return null;
       const color = parseColorAlpha(entry.item.style.color || "#000");
@@ -185,6 +190,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
 
     // 阶段 3/4：非定位、非行内层的块级背景与边框（不含文字）。
     for (const item of items) {
+      if (skipBoxes) break;
       if (item.positioned || item.inlineLevel) continue;
       if (String(item.style.backgroundClip || "").includes("text")) continue;
       drawItem(item, null, { skipText: true });

@@ -111,9 +111,9 @@ export async function startTypora(options = {}) {
 
   // 4) 绘制换成 GL2。
   const renderer = createRectRenderer(gl, viewport.width, viewport.height);
-  // 绘制仍用节点自己的样式袋：直接喂级联样式会把继承来的 color/background 一起带进
-  // 绘制（每个盒都被填成黑），3D 画面也被盖住。级联→绘制的映射要单独做（下一步）。
-  const scene = createScenePainter({ renderer, viewport });
+  // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
+  // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
+  const scene = createScenePainter({ renderer, viewport, styleOf: styleOfNode });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
 
@@ -126,7 +126,8 @@ export async function startTypora(options = {}) {
     const dirty = forceDirty || compat.isDirty(root);
     if (dirty) {
       compat.layout(root, viewport);
-      lastFrame = scene.paint(root, { background });
+      const paintFlags = globalThis.__typoraPaintFlags || {};
+      lastFrame = scene.paint(root, { background, skipText: paintFlags.skipText === true, skipBoxes: paintFlags.skipBoxes === true });
       forceDirty = false;
     }
     requestAnimationFrame(frame);

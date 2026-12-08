@@ -61,6 +61,8 @@ function textOf(key, value) {
  */
 export function cssStyleOf(style = {}) {
   const out = {};
+  // 背景缺省必须是 transparent：渲染器拿不到 backgroundColor 时会按黑色兜底，
+  // 于是每个盒都被刷成一块黑（试过整页变黑的版本）。
   for (const [key, value] of Object.entries(style || {})) {
     if (key.startsWith("--")) continue;
     const text = textOf(key, value);
@@ -107,7 +109,16 @@ export function cssStyleOf(style = {}) {
       const text = imageTextOf(background);
       if (text !== "none") out.backgroundImage = text;
     }
-    if (background.color && !out.backgroundColor) out.backgroundColor = background.color;
+    // 计算样式里 backgroundColor 默认是 transparent（INITIAL_STYLE），别让它挡住
+    // background 简写里的真颜色——`.screen{background:rgba(5,14,12,.38)}` 的蒙版就靠这条。
+    if (background.color && (out.backgroundColor == null || out.backgroundColor === "transparent")) {
+      out.backgroundColor = background.color;
+    }
+  }
+  if (out.backgroundColor == null) out.backgroundColor = "transparent";
+  // `inherit` 不是颜色值：留给上层解析（沿树继承），别当黑色画。
+  for (const key of ["color", "backgroundColor", "backgroundImage"]) {
+    if (out[key] === "inherit") delete out[key];
   }
   return out;
 }
