@@ -539,11 +539,12 @@ function collect() {
             h.style.font = font;
             h.style.lineHeight = cs.lineHeight || "normal";
             h.textContent = value.replace(/[\r\n]+/g, " ");
+            document.body.appendChild(h);
+            // 先量盒再插标记：marker 参与行盒计算，先插会把盒撑高（96px 字号差 6.8px）。
+            const rect = h.getBoundingClientRect();
             const p = document.createElement("span");
             p.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
             h.appendChild(p);
-            document.body.appendChild(h);
-            const rect = h.getBoundingClientRect();
             lineAscent = Math.round((p.getBoundingClientRect().top - rect.top) * 100) / 100;
             lineBoxHeight = Math.round(rect.height * 100) / 100;
             h.remove();

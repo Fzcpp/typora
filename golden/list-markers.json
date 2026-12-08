@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T02:52:21.133Z",
+  "capturedAt": "2026-12-08T03:08:43.380Z",
   "nodes": [
     {
       "path": "body",
@@ -446,7 +446,7 @@
           "strutAscent": 159,
           "naturalLineHeight": 198,
           "lineAscent": 105,
-          "lineBoxHeight": 105,
+          "lineBoxHeight": 90,
           "text": "一",
           "textOffset": 0,
           "advances": [
@@ -633,7 +633,7 @@
           "strutAscent": 159,
           "naturalLineHeight": 198,
           "lineAscent": 105,
-          "lineBoxHeight": 105,
+          "lineBoxHeight": 90,
           "text": "二",
           "textOffset": 0,
           "advances": [
@@ -820,7 +820,7 @@
           "strutAscent": 159,
           "naturalLineHeight": 198,
           "lineAscent": 105,
-          "lineBoxHeight": 105,
+          "lineBoxHeight": 90,
           "text": "三",
           "textOffset": 0,
           "advances": [
@@ -1007,7 +1007,7 @@
           "strutAscent": 159,
           "naturalLineHeight": 198,
           "lineAscent": 105,
-          "lineBoxHeight": 105,
+          "lineBoxHeight": 90,
           "text": "四",
           "textOffset": 0,
           "advances": [
@@ -1194,7 +1194,7 @@
           "strutAscent": 159,
           "naturalLineHeight": 198,
           "lineAscent": 105,
-          "lineBoxHeight": 105,
+          "lineBoxHeight": 90,
           "text": "五",
           "textOffset": 0,
           "advances": [
@@ -1381,7 +1381,7 @@
           "strutAscent": 159,
           "naturalLineHeight": 198,
           "lineAscent": 105,
-          "lineBoxHeight": 105,
+          "lineBoxHeight": 90,
           "text": "六",
           "textOffset": 0,
           "advances": [

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T02:52:07.973Z",
+  "capturedAt": "2026-12-08T03:08:30.121Z",
   "nodes": [
     {
       "path": "body",
@@ -935,7 +935,7 @@
           "strutAscent": 32,
           "naturalLineHeight": 40,
           "lineAscent": 22,
-          "lineBoxHeight": 22,
+          "lineBoxHeight": 20,
           "text": "渐变标题",
           "textOffset": 0,
           "advances": [

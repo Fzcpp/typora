@@ -85,11 +85,13 @@ export function createTextMeasure(options = {}) {
     host.style.font = font;
     host.style.lineHeight = lineHeight || "normal";
     host.textContent = String(text).replace(/[\r\n]+/g, " ");
+    document.body.appendChild(host);
+    // 先把宿主盒量下来，再插标记：marker 会参与行盒计算，先插会把盒撑高、
+    // 读数整体偏移（96px 字号能差 6.8px）。
+    const rect = host.getBoundingClientRect();
     const marker = document.createElement("span");
     marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
     host.appendChild(marker);
-    document.body.appendChild(host);
-    const rect = host.getBoundingClientRect();
     const value = { ascent: marker.getBoundingClientRect().top - rect.top, box: rect.height };
     host.remove();
     probes.set(key, value);
