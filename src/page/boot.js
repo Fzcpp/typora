@@ -14,6 +14,7 @@ import { createTextMeasure } from "../text/measure.js";
 import { createRectRenderer } from "../gl/renderer.js";
 import { createScenePainter } from "./scene.js";
 import { cssStyleOf } from "./css.js";
+import { resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
 
 /** 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。 */
@@ -93,6 +94,32 @@ export async function startTypora(options = {}) {
   };
   const measure = createTextMeasure();
   const styleOfNode = (node) => compat.layoutStyleOf(node) || node.style || {};
+
+  // 绘制专用：先解视口单位（`clamp(38px,6vw,62px)` → 48px），再把 em/%/rem 字号按祖先
+  // 折算成 px。两者不做的话 canvas 拿到的是非法字体串（`.8em`），键帽里的数字画不出来。
+  // 度量与内核**不**参与，避免行宽跟着变（试过，整体会更差）。
+  const fontSizeCache = new WeakMap();
+  const relativeFontPx = (node) => {
+    if (!node) return 16;
+    const cached = fontSizeCache.get(node);
+    if (cached) return cached;
+    const raw = String(resolveViewportUnits({ ...(compat.layoutStyleOf(node) || {}) }, viewport).fontSize ?? "").trim();
+    let px = Number.parseFloat(raw);
+    const em = /^(-?[\d.]+)em$/.exec(raw);
+    const pct = /^(-?[\d.]+)%$/.exec(raw);
+    if (em) px = Number(em[1]) * relativeFontPx(node.parentElement);
+    else if (pct) px = (Number(pct[1]) / 100) * relativeFontPx(node.parentElement);
+    else if (/rem$/.test(raw)) px = Number.parseFloat(raw) * 16;
+    if (!Number.isFinite(px) || px <= 0) px = 16;
+    fontSizeCache.set(node, px);
+    return px;
+  };
+  const RELATIVE_FONT_RE = /(?:[\d.])em$|^[\d.]+%$|rem$/i;
+  const sceneStyleOf = (node) => {
+    const style = resolveViewportUnits({ ...styleOfNode(node) }, viewport);
+    const raw = String(style.fontSize ?? "").trim();
+    return RELATIVE_FONT_RE.test(raw) ? { ...style, fontSize: relativeFontPx(node) + "px" } : style;
+  };
   compat.registerBackend("rust", () => createRustBackend({
     kernel,
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
@@ -113,7 +140,7 @@ export async function startTypora(options = {}) {
   const renderer = createRectRenderer(gl, viewport.width, viewport.height);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
-  const scene = createScenePainter({ renderer, viewport, styleOf: styleOfNode });
+  const scene = createScenePainter({ renderer, viewport, styleOf: sceneStyleOf });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
 
