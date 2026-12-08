@@ -413,6 +413,16 @@ impl Engine {
             },
         };
 
+        // 表单控件（button/input/select/textarea）的 width:auto 是 shrink-to-fit，不是填满容器：
+        // Chrome 把控件当「按内容定宽」的盒子，一个按钮在块流里不会横跨父级。
+        let form_control = matches!(self.nodes[index].tag.as_str(), "button" | "input" | "select" | "textarea");
+        if form_control && width_css.is_none() && !matches!(forced, Some(_)) {
+            let fit = self.intrinsic_width(index, containing_width, font_size);
+            if fit > 0.0 && fit < content_w {
+                content_w = fit;
+            }
+        }
+
         // replaced 元素：固有尺寸当默认内容尺寸，只给一个轴时按固有宽高比缩放另一个轴
         // （CSS 2.1 §10.3.2 / §10.6.2）。canvas 的 width/height 属性就是它的固有尺寸。
         let mut replaced_h: Option<f32> = None;
@@ -853,7 +863,13 @@ impl Engine {
         let white_space = style::keyword(&style_value, "whiteSpace", "normal");
         let preserve = white_space.contains("pre");
         let nowrap = white_space.contains("nowrap") || white_space == "pre";
-        let align = style::keyword(&style_value, "textAlign", "start");
+        // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
+        let rtl = style::keyword(&style_value, "direction", "ltr") == "rtl";
+        let align = match style::keyword(&style_value, "textAlign", "start").as_str() {
+            "start" => if rtl { "right".to_string() } else { "left".to_string() },
+            "end" => if rtl { "left".to_string() } else { "right".to_string() },
+            other => other.to_string(),
+        };
         let indent = style::resolved(&style::text_of(&style_value, "textIndent"), cw, font_size).unwrap_or(0.0);
 
         let mut items: Vec<InlineItem> = Vec::new();
@@ -1585,17 +1601,28 @@ impl Engine {
                 }
             }
 
-            // 块容器里的裸行内元素：对外报文字盒，别按块盒铺满一行。
-            if self.display_of(kid) == "inline" {
-                if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
-                    let box_h = metrics.ascent + metrics.descent;
-                    let top = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
-                    self.record(kid, [cx, top, metrics.width, box_h], [cx, top, metrics.width, box_h]);
-                    cursor = top + box_h;
-                    pending = 0.0;
-                    first = false;
-                    continue;
+            // 块容器里的裸行内元素：对外报**文字盒**，但内容仍要真排一遍——
+            // 只 record 一个字体盒的话，它既没有行盒（绘制端画不出来），也没有 text-align。
+            if self.display_of(kid) == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
+                let top = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
+                let fit = self.intrinsic_width(kid, cw, kid_font);
+                let laid = self.layout_box(kid, cx, top, cw, ch, kid_font, base, Some((fit, None)));
+                match self.nodes[kid].text_metrics.clone() {
+                    Some(metrics) => {
+                        let box_h = metrics.ascent + metrics.descent;
+                        if let Some(entry) = self.out[kid].as_mut() {
+                            entry.rect = [cx, top, metrics.width, box_h];
+                            entry.content = [cx, top, metrics.width, box_h];
+                        }
+                        cursor = top + box_h;
+                    }
+                    None => {
+                        cursor = laid.rect[1] + laid.rect[3];
+                    }
                 }
+                pending = 0.0;
+                first = false;
+                continue;
             }
             let escape = self.escaping_top(kid, cw, font_size);
             let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
