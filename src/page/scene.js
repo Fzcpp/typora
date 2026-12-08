@@ -136,7 +136,9 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
           const spacing = letterSpacingOf(style);
           const planned = [];
           for (const line of lines) {
-            const raw = line.text != null ? String(line.text) : own.slice(line.start, line.end);
+            // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
+            // （「🔒 未解锁」显示成「🔒 未解」）。
+            const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
             const text = applyTextTransform(raw, style.textTransform);
             if (!text) continue;
             planned.push({ ...line, text });

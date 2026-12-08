@@ -265,7 +265,8 @@ for (const id of cases) {
         // 缩放拟合到 line.width 反而更准（试过用 advances 累加喂 starts：text-mechanics
         // 0.01% → 0.02%，连通块 33 → 40px，已回退）。
         const lines = (node.lines || []).map((line) => ({
-          text: ownText.slice(line.start, line.end),
+          // 码点下标 → 文本：emoji 是代理对，不能再按 UTF-16 下标切。
+          text: Array.from(ownText).slice(line.start, line.end).join(""),
           x: line.x,
           width: line.width,
           baseline: line.baseline,

@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+/**
+ * 页面级像素对比：原版 game.html 与 typora 适配页同视口截图，逐像素比。
+ *
+ *   node tools/page-diff.mjs [--game sheep-sheep] [--width 800] [--height 997] [--max 2.0]
+ *
+ * 输出：差异像素占比、按行/列聚合的最大差异带（便于定位是哪一块）、差异图。
+ * 退出码：0 在阈值内，1 超阈值，2 用法/环境错误。
+ */
+import { createRequire } from "node:module";
+import { createServer } from "node:http";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const project = path.resolve(root, "..");
+const site = path.join(project, "site");
+const { chromium } = createRequire(path.join(project, "switch", "package.json"))("playwright");
+
+const argv = process.argv.slice(2);
+const argOf = (name, fallback) => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : fallback; };
+const game = argOf("--game", "sheep-sheep");
+const width = Number(argOf("--width", "800"));
+const height = Number(argOf("--height", "997"));
+const maxPercent = Number(argOf("--max", "2"));
+const outDir = path.join(root, "out");
+mkdirSync(outDir, { recursive: true });
+
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".json": "application/json", ".css": "text/css; charset=utf-8", ".wasm": "application/wasm", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".glb": "model/gltf-binary", ".mp3": "audio/mpeg" };
+const server = createServer((request, response) => {
+  let url = decodeURIComponent(String(request.url || "/").split("?")[0]);
+  if (url.endsWith("/")) url += "index.html";
+  const file = path.join(site, url);
+  if (!file.startsWith(site) || !existsSync(file) || statSync(file).isDirectory()) { response.statusCode = 404; response.end("nf"); return; }
+  response.setHeader("content-type", MIME[path.extname(file)] || "application/octet-stream");
+  response.end(readFileSync(file));
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = server.address().port;
+
+const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
+const shots = {};
+for (const [label, url] of [["original", "/games/" + game + "/game.html"], ["typora", "/typora/" + game + "/index.html"]]) {
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  await page.goto("http://127.0.0.1:" + port + url, { waitUntil: "load" });
+  await page.waitForTimeout(4500);
+  // 冻住动画/过渡，避免两张图取到不同帧。
+  await page.addStyleTag({ content: "*{animation:none!important;transition:none!important}" });
+  await page.waitForTimeout(400);
+  const buffer = await page.screenshot();
+  shots[label] = buffer.toString("base64");
+  await page.close();
+}
+
+const differ = await browser.newPage({ viewport: { width, height } });
+const result = await differ.evaluate(async ({ a, b, w, h }) => {
+  const load = (data) => new Promise((resolve) => { const image = new Image(); image.onload = () => resolve(image); image.src = "data:image/png;base64," + data; });
+  const [imageA, imageB] = await Promise.all([load(a), load(b)]);
+  const canvas = document.createElement("canvas");
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const grab = (image) => { ctx.clearRect(0, 0, w, h); ctx.drawImage(image, 0, 0); return ctx.getImageData(0, 0, w, h); };
+  const dataA = grab(imageA).data;
+  const dataB = grab(imageB).data;
+  const diff = ctx.createImageData(w, h);
+  let changed = 0;
+  let sum = 0;
+  const rowHits = new Array(h).fill(0);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const i = (y * w + x) * 4;
+      const dr = Math.abs(dataA[i] - dataB[i]);
+      const dg = Math.abs(dataA[i + 1] - dataB[i + 1]);
+      const db = Math.abs(dataA[i + 2] - dataB[i + 2]);
+      const delta = Math.max(dr, dg, db);
+      sum += delta;
+      if (delta > 12) { changed += 1; rowHits[y] += 1; diff.data[i] = 255; diff.data[i + 1] = delta > 60 ? 255 : 0; diff.data[i + 2] = 0; diff.data[i + 3] = 255; }
+      else { diff.data[i] = dataA[i] * 0.35; diff.data[i + 1] = dataA[i + 1] * 0.35; diff.data[i + 2] = dataA[i + 2] * 0.35; diff.data[i + 3] = 255; }
+    }
+  }
+  // 差异最密的 5 个行带（相邻行合并）。
+  const bands = [];
+  let start = -1;
+  for (let y = 0; y <= h; y += 1) {
+    const hit = y < h && rowHits[y] > w * 0.05;
+    if (hit && start < 0) start = y;
+    if (!hit && start >= 0) { let total = 0; for (let k = start; k < y; k += 1) total += rowHits[k]; bands.push({ y: start, h: y - start, pixels: total }); start = -1; }
+  }
+  bands.sort((left, right) => right.pixels - left.pixels);
+  const canvas2 = document.createElement("canvas");
+  canvas2.width = w; canvas2.height = h;
+  canvas2.getContext("2d").putImageData(diff, 0, 0);
+  return { percent: (changed / (w * h)) * 100, meanDelta: sum / (w * h), bands: bands.slice(0, 5), image: canvas2.toDataURL("image/png") };
+}, { a: shots.original, b: shots.typora, w: width, h: height });
+
+const { writeFileSync } = await import("node:fs");
+writeFileSync(path.join(outDir, "page-diff-" + game + ".png"), Buffer.from(String(result.image).split(",")[1], "base64"));
+await browser.close();
+await new Promise((resolve) => server.close(resolve));
+
+console.log("[page-diff] " + game + " · " + width + "x" + height);
+console.log("  差异像素 " + result.percent.toFixed(2) + "% · 平均通道差 " + result.meanDelta.toFixed(1));
+console.log("  热点行带 " + result.bands.map((band) => "y=" + band.y + "(h" + band.h + ", " + band.pixels + "px)").join(" · "));
+process.exit(result.percent <= maxPercent ? 0 : 1);
