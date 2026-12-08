@@ -38,6 +38,8 @@ const tolerance = 3;
 const paintMax = 0.005;
 const blobMax = 16;
 const inkMax = 0.5;
+// 墨迹重量比（我们 / 原版）的容差：修复后全量最大 12.7%，修复前 #91 的行带 13%～24%。
+const inkMassMax = 0.15;
 // 用例编号与顺序来自判定集索引；缺了它看板就没有编号，直接报错。
 const caseIndexPath = path.join(switchDir, "conformance", "cases.json");
 if (!existsSync(caseIndexPath)) {
@@ -118,10 +120,12 @@ for (const id of ids) {
   if (existsSync(renderPng)) copyFileSync(renderPng, path.join(caseOut, "adapted.png"));
   if (existsSync(diffPng)) copyFileSync(diffPng, path.join(caseOut, "diff.png"));
   const ink = Number.isFinite(rendered.shiftWorst) ? round(rendered.shiftWorst, 2) : null;
+  const inkMass = Number.isFinite(rendered.inkMassWorst) ? round(rendered.inkMassWorst, 4) : null;
   const reasons = [];
   if (!(rendered.ratio <= paintMax)) reasons.push("paint");
   if (rendered.largest > blobMax) reasons.push("blob");
   if (ink != null && ink > inkMax) reasons.push("ink");
+  if (inkMass != null && inkMass > inkMassMax) reasons.push("ink-mass");
   if (boxes.mismatches > 0) reasons.push("rects");
   if (boxes.textMismatches > 0) reasons.push("text");
   if (boxes.onlyReference + boxes.onlyAdapted > 0) reasons.push("structure");
@@ -134,6 +138,7 @@ for (const id of ids) {
     paint: round(rendered.ratio, 4),
     blob: rendered.largest,
     ink,
+    inkMass,
     rects: boxes.mismatches,
     compared: boxes.compared,
     maxDelta: boxes.maxDelta,
@@ -146,6 +151,7 @@ for (const id of ids) {
     + " · paint " + (rendered.ratio * 100).toFixed(2) + "%"
     + " · 连通块 " + rendered.largest + "px"
     + (ink == null ? "" : " · 墨迹 " + ink + "px")
+    + (inkMass == null ? "" : " · 墨重 " + (inkMass * 100).toFixed(1) + "%")
     + " · 盒 " + boxes.mismatches + "/" + boxes.compared
     + (reasons.length ? " · " + reasons.join("+") : ""));
 }
@@ -154,7 +160,7 @@ writeFileSync(path.join(outDir, "report.json"), JSON.stringify({
   engine: "typora",
   updatedAt: new Date().toISOString(),
   viewport: viewport || { width: 800, height: 600 },
-  gate: { paintMax, blobMax, inkMax, tolerance },
+  gate: { paintMax, blobMax, inkMax, inkMassMax, tolerance },
   passed,
   total: rows.length,
   cases: rows

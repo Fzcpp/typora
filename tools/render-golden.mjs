@@ -26,7 +26,7 @@ function parseArgs(argv) {
   // blobDelta：连通块只统计**可见**色差。原来用 12/255（≈4.7%），一整块渐变上
   // 肉眼看不出的色差会连成上万像素的「结构差异」，于是出现 paint 0.00%、遮罩后 0px、
   // 但连通块 11503px 的自相矛盾。32/255 ≈ 12.5% 才是肉眼可辨的量级。
-  const out = { case: "box-sizing", threshold: 0.005, blob: 16, blobDelta: 32, ink: 0.5, masks: [], text: process.env.TYPORA_TEXT === "1", outDir: path.join(root, "out", "render") };
+  const out = { case: "box-sizing", threshold: 0.005, blob: 16, blobDelta: 32, ink: 0.5, inkMass: 0.15, masks: [], text: process.env.TYPORA_TEXT === "1", outDir: path.join(root, "out", "render") };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.case = argv[++i];
@@ -37,6 +37,7 @@ function parseArgs(argv) {
     else if (key === "--blob") out.blob = Number(argv[++i]);
     else if (key === "--blob-delta") out.blobDelta = Number(argv[++i]);
     else if (key === "--ink") out.ink = Number(argv[++i]);
+    else if (key === "--ink-mass") out.inkMass = Number(argv[++i]);
     else if (key === "--mask") out.masks.push(argv[++i]);
     else if (key === "--text") out.text = true;
     else if (key === "--report") out.report = path.resolve(argv[++i]);
@@ -247,6 +248,99 @@ if (config.text) {
     }
   }
 }
+// 墨迹重量（ink mass）：每个文本行带里「离该带背景色的偏离量之和」，两边比**比值**。
+// 行带由 lines 的 x/width/baseline 推出来：运行时表没有 textRects，mask() 因此不会盖掉文字，
+// 而剖面位移对「笔画更粗/更细」不敏感、pixelmatch 的边缘遮罩又正好涂掉抗锯齿像素——
+// 文字墨迹偏重 13%～60% 在上面两个口径里都是 0。这一条专看重量。
+// 墨迹质量用**三通道均值**：原版在 Windows 上是 LCD 亚像素（同一像素三通道是三个子像素的覆盖率），
+// 取最大通道会把原版抬高、把我们压低（白字行实测 0.852 的假象）；均值对 LCD 与灰度都守恒。
+const inkMassOf = (png, rect) => {
+  const [rx, ry, rw, rh] = rect.map((value) => Math.round(value));
+  const x0 = Math.max(0, rx);
+  const y0 = Math.max(0, ry);
+  const x1 = Math.min(png.width, rx + rw);
+  const y1 = Math.min(png.height, ry + rh);
+  if (x1 <= x0 || y1 <= y0) return 0;
+  // 背景色取带内出现最多的颜色（与重心口径一致）。
+  const tally = new Map();
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const at = (y * png.width + x) * 4;
+      const key = (png.data[at] << 16) | (png.data[at + 1] << 8) | png.data[at + 2];
+      tally.set(key, (tally.get(key) || 0) + 1);
+    }
+  }
+  let bgKey = 0;
+  let bgCount = -1;
+  for (const [key, count] of tally) if (count > bgCount) { bgCount = count; bgKey = key; }
+  const bg = [(bgKey >> 16) & 255, (bgKey >> 8) & 255, bgKey & 255];
+  let mass = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const at = (y * png.width + x) * 4;
+      const delta = (Math.abs(png.data[at] - bg[0]) + Math.abs(png.data[at + 1] - bg[1]) + Math.abs(png.data[at + 2] - bg[2])) / 3;
+      if (delta > 8) mass += delta;
+    }
+  }
+  return mass;
+};
+const inkBands = [];
+if (config.text) {
+  for (const node of golden.nodes) {
+    const size = Number.parseFloat(String((node.style || {}).fontSize || "16px")) || 16;
+    for (const line of node.lines || []) {
+      const width = Number(line && line.width);
+      const baseline = Number(line && line.baseline);
+      if (!(width > 0) || !Number.isFinite(baseline)) continue;
+      inkBands.push({
+        path: node.path,
+        text: String(line.text || "").slice(0, 24),
+        fullText: String(line.text || ""),
+        opacity: Number.parseFloat(String((node.style || {}).opacity ?? 1)),
+        rect: [Number(line.x) - 1, baseline - size * 1.1, width + 2, size * 1.5]
+      });
+    }
+  }
+}
+// 只对**可归因于光栅层**的行带入门，另两类照常报告但不算失败：
+//  - 自身 opacity < 1：组透明度语义不同（我们把文字与背景各乘一次，Chrome 是整体乘一次），
+//    attr-reflection 的禁用按钮因此差 61%，是合成层的缺口，不该由墨重门背；
+//  - 我们量的行宽与 Chrome 差 > 1%：字体回退不同（初始 font-family 在 Chrome 里解析成
+//    Microsoft YaHei，canvas 按字符串解析成 Times），墨迹差不可归因，grid-gap 因此差 22%。
+const shapeScale = new Map();
+for (const entry of state.shape || []) {
+  const scale = Number(entry.scale);
+  if (Number.isFinite(scale)) shapeScale.set(String(entry.path) + "\u0000" + String(entry.text || ""), scale);
+}
+let inkMassWorst = 0;
+let inkMassWorstAt = "";
+let inkMassSkippedWorst = 0;
+let inkMassSkippedAt = "";
+const inkMassRows = [];
+for (const band of inkBands) {
+  const want = inkMassOf(expected, band.rect);
+  const have = inkMassOf(actual, band.rect);
+  // 墨迹太少的行带（空白行、1px 装饰）噪声压过信号，不参与判定。
+  if (!(want > 2000)) continue;
+  const ratio = have / want;
+  const scale = shapeScale.get(band.path + "\u0000" + band.fullText);
+  const skip = band.opacity < 1
+    ? "组透明度"
+    : (Number.isFinite(scale) && Math.abs(scale - 1) > 0.01 ? "行宽差" : null);
+  inkMassRows.push({ path: band.path, text: band.text, want: Math.round(want), have: Math.round(have), ratio: Math.round(ratio * 1000) / 1000, skip });
+  const delta = Math.abs(ratio - 1);
+  if (skip) {
+    if (delta > inkMassSkippedWorst) {
+      inkMassSkippedWorst = delta;
+      inkMassSkippedAt = " @" + band.path + " ×" + ratio.toFixed(3) + "（" + skip + "）";
+    }
+    continue;
+  }
+  if (delta > inkMassWorst) {
+    inkMassWorst = delta;
+    inkMassWorstAt = " @" + band.path + " ×" + ratio.toFixed(3) + "「" + band.text + "」";
+  }
+}
 mask(actual);
 mask(expected);
 
@@ -346,7 +440,8 @@ for (let start = 0; start < diffMask.length; start += 1) {
 }
 
 const inkPass = !config.text || shiftWorst <= config.ink;
-const pass = ratio <= config.threshold && largest <= config.blob && inkPass && errors.length === 0;
+const inkMassPass = !config.text || inkMassWorst <= config.inkMass;
+const pass = ratio <= config.threshold && largest <= config.blob && inkPass && inkMassPass && errors.length === 0;
 // shaping 偏差：我们量出来的行宽与 Chrome 给的差多少（差距归因的「行」级）。
 let shapeWorst = { text: "", path: "", delta: 0 };
 for (const entry of state.shape) {
@@ -360,6 +455,8 @@ const shapeNote = config.text && shapeWorst.delta > 0.01
 const inkNote = config.text
   ? " · 位移 最大 " + shiftWorst.toFixed(2) + "px · 合计 " + shiftTotal.toFixed(2) + "px" + shiftWorstAt
     + " · 重心参考 " + centroidWorst.toFixed(2) + "px"
+    + " · 墨重 " + (inkMassWorst * 100).toFixed(1) + "%" + inkMassWorstAt
+    + (inkMassSkippedWorst > 0 ? " · 跳过 " + (inkMassSkippedWorst * 100).toFixed(1) + "%" + inkMassSkippedAt : "")
   : "";
 console.log(
   (pass ? "PASS " : "FAIL ") + config.case
@@ -383,6 +480,12 @@ if (config.report) {
     shiftWorst: config.text ? shiftWorst : null,
     shiftTotal: config.text ? shiftTotal : null,
     centroidWorst: config.text ? centroidWorst : null,
+    inkMassWorst: config.text ? inkMassWorst : null,
+    inkMassWorstAt: config.text ? inkMassWorstAt : "",
+    inkMassSkippedWorst: config.text ? inkMassSkippedWorst : null,
+    inkMassSkippedAt: config.text ? inkMassSkippedAt : "",
+    inkMassMax: config.inkMass,
+    inkMass: config.text ? inkMassRows : [],
     shapeWorst,
     shape: state.shape.map((entry) => ({ path: entry.path, text: String(entry.text).slice(0, 24), want: entry.want, got: entry.got, scale: entry.scale })),
     errors
