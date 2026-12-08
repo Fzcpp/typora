@@ -141,6 +141,17 @@ function collect() {
     }
     return null;
   };
+  // text-transform 改的是**真正排版的文本**：Chrome 的量与排版都按变换后的字符算
+  // （uppercase 的 "text transform sample" 比源文本宽 37px）。索引仍是 1:1，
+  // 所以行盒切片继续用源文本。
+  const transformText = (text, mode) => {
+    const value = String(text == null ? "" : text);
+    if (!mode || mode === "none") return value;
+    if (mode === "uppercase") return value.toUpperCase();
+    if (mode === "lowercase") return value.toLowerCase();
+    if (mode === "capitalize") return value.replace(/(^|\s)(\p{L})/gu, (all, lead, ch) => lead + ch.toUpperCase());
+    return value;
+  };
   const ownText = (el) => Array.from(el.childNodes)
     .filter((node) => node.nodeType === 3)
     .map((node) => node.nodeValue || "")
@@ -232,7 +243,7 @@ function collect() {
     }
     // 没有自身文本的元素，样本里要带一个 CJK 字：body 这类元素的行盒在含 CJK 的行里
     // 用的是回退字体的度量（16px 的 Times + 汉字：拉丁 14，回退 17）。
-    const text = sample && sample.trim() ? sample : "中Hg";
+    const text = sample && sample.trim() ? transformText(sample, cs.textTransform) : "中Hg";
     const m = measureCtx.measureText(text);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
@@ -476,7 +487,8 @@ function collect() {
             });
             continue;
           }
-          const m = measureCtx.measureText(value);
+          const layoutText = transformText(value, cs.textTransform);
+          const m = measureCtx.measureText(layoutText);
           const ascent = m.fontBoundingBoxAscent || 0;
           const descent = m.fontBoundingBoxDescent || 0;
           // 行盒高度用布局算的 normal 行高（含 line gap），不是 canvas 的 ascent+descent。
@@ -553,7 +565,7 @@ function collect() {
             lineBoxHeight,
             text: value,
             textOffset: ownOffset,
-            advances: advancesOf(value)
+            advances: advancesOf(layoutText)
           });
         } else if (child.nodeType === 1) {
           const path2 = childPaths.get(child);

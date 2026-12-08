@@ -10,6 +10,15 @@
  * 同一 (font, text) 只量一次。
  */
 
+// text-transform 改的是真正排版的文本：uppercase 比源文本宽（21 字符差 37px）。
+const transformText = (text, mode) => {
+  const value = String(text == null ? "" : text);
+  if (!mode || mode === "none") return value;
+  if (mode === "uppercase") return value.toUpperCase();
+  if (mode === "lowercase") return value.toLowerCase();
+  if (mode === "capitalize") return value.replace(/(^|\s)(\p{L})/gu, (all, lead, ch) => lead + ch.toUpperCase());
+  return value;
+};
 const CANVAS = () => {
   const canvas = document.createElement("canvas");
   canvas.width = 1;
@@ -97,8 +106,10 @@ export function createTextMeasure(options = {}) {
     const key = font + "|" + spacing + "|" + value;
     const cached = cache.get(key);
     if (cached) return cached;
+    // text-transform 改的是真正排版的文本（uppercase 更宽）：量与步进都用变换后的字符。
+    const layoutText = transformText(value, style && style.textTransform);
     apply(font, spacing);
-    const m = ctx.measureText(value || (options.sample || "中Hg"));
+    const m = ctx.measureText(layoutText || (options.sample || "中Hg"));
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     const xHeight = Number(ctx.measureText("x").actualBoundingBoxAscent) || 0;
