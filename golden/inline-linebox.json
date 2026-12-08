@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:36.937Z",
+  "capturedAt": "2026-12-08T01:20:19.709Z",
   "nodes": [
     {
       "path": "body",
@@ -85,7 +85,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -275,6 +277,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 22,
           "text": "文字",
           "textOffset": 0,
           "advances": [
@@ -294,6 +298,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 22,
           "text": "文字",
           "textOffset": 2,
           "advances": [
@@ -306,7 +312,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -480,6 +488,8 @@
           "descent": 8,
           "strutAscent": 32,
           "naturalLineHeight": 40,
+          "lineAscent": 23,
+          "lineBoxHeight": 23,
           "text": "大字",
           "textOffset": 0,
           "advances": [
@@ -492,7 +502,9 @@
         "ascent": 32,
         "descent": 8,
         "strutAscent": 32,
-        "normalLineHeight": 40
+        "normalLineHeight": 40,
+        "lineAscent": 23,
+        "lineBoxHeight": 23
       },
       "painted": true,
       "layout": [
@@ -670,6 +682,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 22,
           "text": "文字",
           "textOffset": 0,
           "advances": [
@@ -682,7 +696,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -826,7 +842,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1004,6 +1022,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 22,
           "text": "文字",
           "textOffset": 0,
           "advances": [
@@ -1016,7 +1036,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1169,7 +1191,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1313,7 +1337,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1485,6 +1511,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 22,
           "text": "标签",
           "textOffset": 0,
           "advances": [
@@ -1497,7 +1525,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1675,6 +1705,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 22,
           "text": "文字",
           "textOffset": 0,
           "advances": [
@@ -1687,7 +1719,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1840,7 +1874,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1984,7 +2020,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -2156,6 +2194,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 22,
           "text": "标签",
           "textOffset": 0,
           "advances": [
@@ -2168,7 +2208,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [

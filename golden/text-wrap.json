@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:52.100Z",
+  "capturedAt": "2026-12-08T01:20:34.937Z",
   "nodes": [
     {
       "path": "body",
@@ -85,7 +85,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -367,6 +369,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 20,
+          "lineBoxHeight": 28,
           "text": "自动高度的段落不写死高度，宽度固定之后文字一直排下去，行数由浏览器算出来，盒子的高度必须等于真实行数乘以行高，不能把整段当成一行塞进去。",
           "textOffset": 0,
           "advances": [
@@ -445,7 +449,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -649,6 +655,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 20,
+          "lineBoxHeight": 28,
           "text": "这一段强制不换行，即使宽度不够也保持单行，横向溢出到容器外面去。",
           "textOffset": 0,
           "advances": [
@@ -691,7 +699,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -975,6 +985,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 20,
+          "lineBoxHeight": 28,
           "text": "前缀 Supercalifragilisticexpialidociousistheword 后缀，超长的英文单词不能从中间断开，只能整词溢出。",
           "textOffset": 0,
           "advances": [
@@ -1057,7 +1069,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -1311,6 +1325,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 20,
+          "lineBoxHeight": 28,
           "text": "混排一行：",
           "textOffset": 0,
           "advances": [
@@ -1333,6 +1349,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 20,
+          "lineBoxHeight": 28,
           "text": "与小字在同一行，行盒按最高的行内盒撑开，第二行继续排下来看基线对不对。",
           "textOffset": 5,
           "advances": [
@@ -1378,7 +1396,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -1552,6 +1572,8 @@
           "descent": 7,
           "strutAscent": 28,
           "naturalLineHeight": 35,
+          "lineAscent": 27,
+          "lineBoxHeight": 34,
           "text": "大字",
           "textOffset": 0,
           "advances": [
@@ -1564,7 +1586,9 @@
         "ascent": 28,
         "descent": 7,
         "strutAscent": 28,
-        "normalLineHeight": 35
+        "normalLineHeight": 35,
+        "lineAscent": 27,
+        "lineBoxHeight": 34
       },
       "painted": true,
       "layout": [

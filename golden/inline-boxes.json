@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:35.436Z",
+  "capturedAt": "2026-12-08T01:20:18.227Z",
   "nodes": [
     {
       "path": "body",
@@ -63,7 +63,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -272,6 +274,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "按 ",
           "textOffset": 0,
           "advances": [
@@ -299,6 +303,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": " 释放技能，再按 ",
           "textOffset": 2,
           "advances": [
@@ -325,6 +331,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": " 暂停。",
           "textOffset": 11,
           "advances": [
@@ -339,7 +347,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -511,6 +521,8 @@
           "strutAscent": 10,
           "normalLineHeight": 13,
           "naturalLineHeight": 13,
+          "lineAscent": 10,
+          "lineBoxHeight": 13,
           "text": "1",
           "textOffset": 0,
           "advances": [
@@ -522,7 +534,9 @@
         "ascent": 10,
         "descent": 3,
         "strutAscent": 10,
-        "normalLineHeight": 13
+        "normalLineHeight": 13,
+        "lineAscent": 10,
+        "lineBoxHeight": 13
       },
       "painted": true,
       "layout": [
@@ -694,6 +708,8 @@
           "strutAscent": 10,
           "normalLineHeight": 13,
           "naturalLineHeight": 13,
+          "lineAscent": 10,
+          "lineBoxHeight": 13,
           "text": "2",
           "textOffset": 0,
           "advances": [
@@ -705,7 +721,9 @@
         "ascent": 10,
         "descent": 3,
         "strutAscent": 10,
-        "normalLineHeight": 13
+        "normalLineHeight": 13,
+        "lineAscent": 10,
+        "lineBoxHeight": 13
       },
       "painted": true,
       "layout": [
@@ -877,6 +895,8 @@
           "strutAscent": 10,
           "normalLineHeight": 13,
           "naturalLineHeight": 13,
+          "lineAscent": 10,
+          "lineBoxHeight": 13,
           "text": "3",
           "textOffset": 0,
           "advances": [
@@ -888,7 +908,9 @@
         "ascent": 10,
         "descent": 3,
         "strutAscent": 10,
-        "normalLineHeight": 13
+        "normalLineHeight": 13,
+        "lineAscent": 10,
+        "lineBoxHeight": 13
       },
       "painted": true,
       "layout": [
@@ -1060,6 +1082,8 @@
           "strutAscent": 10,
           "normalLineHeight": 13,
           "naturalLineHeight": 13,
+          "lineAscent": 10,
+          "lineBoxHeight": 13,
           "text": "P",
           "textOffset": 0,
           "advances": [
@@ -1071,7 +1095,9 @@
         "ascent": 10,
         "descent": 3,
         "strutAscent": 10,
-        "normalLineHeight": 13
+        "normalLineHeight": 13,
+        "lineAscent": 10,
+        "lineBoxHeight": 13
       },
       "painted": true,
       "layout": [
@@ -1254,6 +1280,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": " 之后的文字",
           "textOffset": 0,
           "advances": [
@@ -1270,7 +1298,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -1450,6 +1480,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "middle 对齐",
           "textOffset": 0,
           "advances": [
@@ -1469,7 +1501,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -1643,6 +1677,8 @@
           "descent": 6,
           "strutAscent": 25,
           "naturalLineHeight": 31,
+          "lineAscent": 19,
+          "lineBoxHeight": 20,
           "text": "大字",
           "textOffset": 0,
           "advances": [
@@ -1655,7 +1691,9 @@
         "ascent": 25,
         "descent": 6,
         "strutAscent": 25,
-        "normalLineHeight": 31
+        "normalLineHeight": 31,
+        "lineAscent": 19,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [

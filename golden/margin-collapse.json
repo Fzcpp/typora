@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:39.840Z",
+  "capturedAt": "2026-12-08T01:20:22.641Z",
   "nodes": [
     {
       "path": "body",
@@ -85,7 +85,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -238,7 +240,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -382,7 +386,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -526,7 +532,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -675,7 +683,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -819,7 +829,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -968,7 +980,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1112,7 +1126,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1256,7 +1272,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:36.188Z",
+  "capturedAt": "2026-12-08T01:20:18.980Z",
   "nodes": [
     {
       "path": "body",
@@ -74,7 +74,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -270,6 +272,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "\n  LOWPOLY ARCADE · 非官方复刻\n",
           "textOffset": 0,
           "advances": [
@@ -306,7 +310,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -448,7 +454,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -643,6 +651,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "  前导空格 ",
           "textOffset": 0,
           "advances": [
@@ -668,6 +678,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "\n  尾随空格  ",
           "textOffset": 7,
           "advances": [
@@ -687,7 +699,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -860,6 +874,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "加粗",
           "textOffset": 0,
           "advances": [
@@ -872,7 +888,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -1043,7 +1061,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -1185,7 +1205,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -1358,6 +1380,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "两段",
           "textOffset": 0,
           "advances": [
@@ -1370,7 +1394,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -1543,6 +1569,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "文本",
           "textOffset": 0,
           "advances": [
@@ -1555,7 +1583,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [

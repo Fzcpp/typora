@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:50.636Z",
+  "capturedAt": "2026-12-08T01:20:33.501Z",
   "nodes": [
     {
       "path": "body",
@@ -85,7 +85,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -319,6 +321,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 16,
+          "lineBoxHeight": 22,
           "text": "首行缩进两字符，这一段用来看 text-indent 是否只作用于第一行，并且 em 相对元素自身字号。",
           "textOffset": 0,
           "advances": [
@@ -381,7 +385,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -628,6 +634,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 16,
+          "lineBoxHeight": 22,
           "text": "这是一段很长很长的文字，用来验证 text-overflow ellipsis 在 nowrap 加 overflow hidden 下会截断并补上省略号",
           "textOffset": 0,
           "advances": [
@@ -715,7 +723,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -898,6 +908,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 16,
+          "lineBoxHeight": 22,
           "text": " 与文字垂直居中",
           "textOffset": 0,
           "advances": [
@@ -916,7 +928,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1090,6 +1104,8 @@
           "descent": 3,
           "strutAscent": 13,
           "naturalLineHeight": 16,
+          "lineAscent": 19,
+          "lineBoxHeight": 28,
           "text": "徽标",
           "textOffset": 0,
           "advances": [
@@ -1102,7 +1118,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 19,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -1293,6 +1311,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 16,
+          "lineBoxHeight": 22,
           "text": "text transform sample",
           "textOffset": 0,
           "advances": [
@@ -1324,7 +1344,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [

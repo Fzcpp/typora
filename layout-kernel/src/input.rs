@@ -24,6 +24,11 @@ pub struct TextMetrics {
     /// 这段文本在布局里的行盒上沿（DOM 探针量，CJK 回退字体按回退字体算）。
     #[serde(default, rename = "strutAscent")]
     pub strut_ascent: f32,
+    /// 按**实际 line-height** 量出来的行盒上沿与盒高：半行距由平台算，内核不再拟合。
+    #[serde(default, rename = "lineAscent")]
+    pub line_ascent: f32,
+    #[serde(default, rename = "lineBoxHeight")]
+    pub line_box_height: f32,
 }
 
 /// 行内内容序列：文本段带平台度量，元素段用 path 指回节点。
@@ -54,6 +59,11 @@ pub enum InlineEntry {
         /// 逐字符步进（按字符边界切，与 Array.from(text) 对齐）：断行只用它，内核不碰字体。
         #[serde(default)]
         advances: Option<Vec<f32>>,
+        /// 按实际 line-height 量的行盒上沿与盒高（有它就直用，不再拟合半行距）。
+        #[serde(default, rename = "lineAscent")]
+        line_ascent: f32,
+        #[serde(default, rename = "lineBoxHeight")]
+        line_box_height: f32,
         /// 这段文本的**字体自然行高**（按这段文字量，CJK 回退字体才对）：
         /// 半行距 = (line-height − 它) / 2，所以它必须按真实文本量，不能拿 "Hg" 顶替。
         #[serde(default, rename = "naturalLineHeight")]
@@ -101,6 +111,11 @@ pub struct FontMetrics {
     pub strut_ascent: f32,
     #[serde(default, rename = "normalLineHeight")]
     pub normal_line_height: Option<f32>,
+    /// 按实际 line-height 量的 strut 上沿与盒高：容器的行盒直接用它。
+    #[serde(default, rename = "lineAscent")]
+    pub line_ascent: f32,
+    #[serde(default, rename = "lineBoxHeight")]
+    pub line_box_height: f32,
 }
 
 #[derive(Debug, Deserialize)]

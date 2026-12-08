@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:43.404Z",
+  "capturedAt": "2026-12-08T01:20:26.207Z",
   "nodes": [
     {
       "path": "body",
@@ -63,7 +63,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -226,7 +228,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -375,7 +379,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -519,7 +525,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -704,6 +712,8 @@
           "strutAscent": 13,
           "normalLineHeight": 16,
           "naturalLineHeight": 16,
+          "lineAscent": 13,
+          "lineBoxHeight": 16,
           "text": "auto 高度不参与百分比",
           "textOffset": 0,
           "advances": [
@@ -727,7 +737,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [

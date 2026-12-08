@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:49.908Z",
+  "capturedAt": "2026-12-08T01:20:32.742Z",
   "nodes": [
     {
       "path": "body",
@@ -63,7 +63,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -291,6 +293,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 20,
+          "lineBoxHeight": 28,
           "text": "首行缩进三个字，第二行回到左边，这一段用来确认 text-indent 只作用于第一行。",
           "textOffset": 0,
           "advances": [
@@ -345,7 +349,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [
@@ -555,6 +561,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 20,
+          "lineBoxHeight": 28,
           "text": "百分比缩进，按包含块宽度计算，第二行同样不缩进。",
           "textOffset": 0,
           "advances": [
@@ -589,7 +597,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 20,
+        "lineBoxHeight": 28
       },
       "painted": true,
       "layout": [

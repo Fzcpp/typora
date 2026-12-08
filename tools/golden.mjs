@@ -250,11 +250,31 @@ function collect() {
     const strutAscent = probe.getBoundingClientRect().top - hostRect.top;
     const normal = hostRect.height;
     host.remove();
+    // 按实际 line-height 再量一遍：容器的 strut 行盒直接用它（内核不再拟合半行距）。
+    let lineAscent = 0;
+    let lineBoxHeight = 0;
+    {
+      const lh = document.createElement("div");
+      lh.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
+      lh.style.font = font;
+      lh.style.lineHeight = cs.lineHeight || "normal";
+      lh.textContent = text.replace(/[\r\n]+/g, " ");
+      const lp = document.createElement("span");
+      lp.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+      lh.appendChild(lp);
+      document.body.appendChild(lh);
+      const lrect = lh.getBoundingClientRect();
+      lineAscent = Math.round((lp.getBoundingClientRect().top - lrect.top) * 100) / 100;
+      lineBoxHeight = Math.round(lrect.height * 100) / 100;
+      lh.remove();
+    }
     return {
       ascent: Math.round(ascent * 100) / 100,
       descent: Math.round(descent * 100) / 100,
       strutAscent: Math.round(strutAscent * 100) / 100,
-      normalLineHeight: Math.round(normal * 100) / 100
+      normalLineHeight: Math.round(normal * 100) / 100,
+      lineAscent,
+      lineBoxHeight
     };
   };
   const textLines = (el, cs) => {
@@ -497,6 +517,25 @@ function collect() {
             segStrutAscent = Math.round((p.getBoundingClientRect().top - h.getBoundingClientRect().top) * 100) / 100;
             h.remove();
           }
+          // 行盒上下沿：按**实际 line-height** 量一遍（半行距由 Chrome 自己分，
+          // 内核直用这两个数，不再用「自然行高 + 半行距」去拟合）。
+          let lineAscent = 0;
+          let lineBoxHeight = 0;
+          {
+            const h = document.createElement("div");
+            h.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
+            h.style.font = font;
+            h.style.lineHeight = cs.lineHeight || "normal";
+            h.textContent = value.replace(/[\r\n]+/g, " ");
+            const p = document.createElement("span");
+            p.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+            h.appendChild(p);
+            document.body.appendChild(h);
+            const rect = h.getBoundingClientRect();
+            lineAscent = Math.round((p.getBoundingClientRect().top - rect.top) * 100) / 100;
+            lineBoxHeight = Math.round(rect.height * 100) / 100;
+            h.remove();
+          }
           const trimmed = value.trim();
           const trimWidth = trimmed && trimmed !== value
             ? Math.round(measureCtx.measureText(trimmed).width * 100) / 100
@@ -510,6 +549,8 @@ function collect() {
             strutAscent: segStrutAscent,
             ...(normalLineHeight == null ? {} : { normalLineHeight }),
             naturalLineHeight,
+            lineAscent,
+            lineBoxHeight,
             text: value,
             textOffset: ownOffset,
             advances: advancesOf(value)

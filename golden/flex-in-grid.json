@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:28.924Z",
+  "capturedAt": "2026-12-08T01:20:11.705Z",
   "nodes": [
     {
       "path": "body",
@@ -52,7 +52,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -237,7 +239,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -390,7 +394,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -534,7 +540,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -707,6 +715,8 @@
           "descent": 3,
           "strutAscent": 13,
           "naturalLineHeight": 16,
+          "lineAscent": 12,
+          "lineBoxHeight": 16,
           "text": "短",
           "textOffset": 0,
           "advances": [
@@ -718,7 +728,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -871,7 +883,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -1015,7 +1029,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -1199,6 +1215,8 @@
           "descent": 3,
           "strutAscent": 13,
           "naturalLineHeight": 16,
+          "lineAscent": 12,
+          "lineBoxHeight": 16,
           "text": "中等长度的说明文字 占两行",
           "textOffset": 0,
           "advances": [
@@ -1222,7 +1240,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -1375,7 +1395,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -1519,7 +1541,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -1728,6 +1752,8 @@
           "descent": 3,
           "strutAscent": 13,
           "naturalLineHeight": 16,
+          "lineAscent": 12,
+          "lineBoxHeight": 16,
           "text": "更长一些的说明文字 用来把这一格撑到三行以上看看",
           "textOffset": 0,
           "advances": [
@@ -1762,7 +1788,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 12,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [

@@ -65,6 +65,27 @@ export function createTextMeasure(options = {}) {
     return value;
   };
 
+  // 按**实际 line-height** 量行盒：半行距由平台分，内核直用这两个数。
+  const probeLine = (font, lineHeight, text) => {
+    if (typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
+    const key = "line|" + font + "|" + lineHeight + "|" + text;
+    const cached = probes.get(key);
+    if (cached) return cached;
+    const host = document.createElement("div");
+    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
+    host.style.font = font;
+    host.style.lineHeight = lineHeight || "normal";
+    host.textContent = String(text).replace(/[\r\n]+/g, " ");
+    const marker = document.createElement("span");
+    marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+    host.appendChild(marker);
+    document.body.appendChild(host);
+    const rect = host.getBoundingClientRect();
+    const value = { ascent: marker.getBoundingClientRect().top - rect.top, box: rect.height };
+    host.remove();
+    probes.set(key, value);
+    return value;
+  };
   /**
    * 量一段文本（text 为空时只给字体度量）。
    * @returns {{width:number, ascent:number, descent:number, strutAscent:number, normalLineHeight:number, xHeight:number, trimWidth:number, spaceWidth:number}}
@@ -83,6 +104,8 @@ export function createTextMeasure(options = {}) {
     const xHeight = Number(ctx.measureText("x").actualBoundingBoxAscent) || 0;
     const sample = value.trim() ? value : (options.sample || "中Hg");
     const layoutProbe = probe(font, sample);
+    // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
+    const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample);
     // 没有探针（无 DOM）时退回 canvas 的字体盒：上下沿与自然行高都由它给。
     const trimmed = value.trim();
     const trimWidth = trimmed && trimmed !== value ? ctx.measureText(trimmed).width : m.width;
@@ -94,7 +117,9 @@ export function createTextMeasure(options = {}) {
       normalLineHeight: layoutProbe.natural > 0 ? layoutProbe.natural : ascent + descent,
       xHeight,
       trimWidth,
-      spaceWidth: ctx.measureText(" ").width
+      spaceWidth: ctx.measureText(" ").width,
+      lineAscent: lineProbe.ascent,
+      lineBoxHeight: lineProbe.box
     };
     cache.set(key, result);
     return result;

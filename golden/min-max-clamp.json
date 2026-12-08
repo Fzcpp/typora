@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:41.267Z",
+  "capturedAt": "2026-12-08T01:20:24.052Z",
   "nodes": [
     {
       "path": "body",
@@ -52,7 +52,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -234,7 +236,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -378,7 +382,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -522,7 +528,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -666,7 +674,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 16
       },
       "painted": true,
       "layout": [
@@ -846,6 +856,8 @@
           "strutAscent": 14,
           "normalLineHeight": 17,
           "naturalLineHeight": 17,
+          "lineAscent": 14,
+          "lineBoxHeight": 17,
           "text": "clamp 字号",
           "textOffset": 0,
           "advances": [
@@ -864,7 +876,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 14,
+        "lineBoxHeight": 17
       },
       "painted": true,
       "layout": [

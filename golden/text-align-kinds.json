@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:49.224Z",
+  "capturedAt": "2026-12-08T01:20:32.030Z",
   "nodes": [
     {
       "path": "body",
@@ -85,7 +85,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -261,6 +263,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "左对齐",
           "textOffset": 0,
           "advances": [
@@ -274,7 +278,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -449,6 +455,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "居中",
           "textOffset": 0,
           "advances": [
@@ -461,7 +469,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -637,6 +647,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "右对齐",
           "textOffset": 0,
           "advances": [
@@ -650,7 +662,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -825,6 +839,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "反向",
           "textOffset": 0,
           "advances": [
@@ -837,7 +853,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [

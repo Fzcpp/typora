@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:30.352Z",
+  "capturedAt": "2026-12-08T01:20:13.143Z",
   "nodes": [
     {
       "path": "body",
@@ -52,7 +52,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -248,7 +250,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -439,6 +443,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "音效：开",
           "textOffset": 0,
           "advances": [
@@ -453,7 +459,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -610,6 +618,8 @@
           "strutAscent": 9,
           "normalLineHeight": 11,
           "naturalLineHeight": 11,
+          "lineAscent": 9,
+          "lineBoxHeight": 11,
           "text": "·",
           "textOffset": 0,
           "advances": [
@@ -621,7 +631,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 9,
-        "normalLineHeight": 11
+        "normalLineHeight": 11,
+        "lineAscent": 9,
+        "lineBoxHeight": 11
       },
       "painted": false,
       "layout": [
@@ -778,6 +790,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "返回游戏厅",
           "textOffset": 0,
           "advances": [
@@ -793,7 +807,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": false,
       "layout": [
@@ -984,6 +1000,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "同人学习项目 · 美术与音效全部程序生成",
           "textOffset": 0,
           "advances": [
@@ -1014,7 +1032,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [

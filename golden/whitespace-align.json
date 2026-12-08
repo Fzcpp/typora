@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:57.998Z",
+  "capturedAt": "2026-12-08T01:20:40.878Z",
   "nodes": [
     {
       "path": "body",
@@ -85,7 +85,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -271,6 +273,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 16,
+          "lineBoxHeight": 22,
           "text": "这一行居中，第二行也应该居中",
           "textOffset": 0,
           "advances": [
@@ -295,7 +299,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -482,6 +488,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 16,
+          "lineBoxHeight": 22,
           "text": "这一行右对齐，第二行同样右对齐",
           "textOffset": 0,
           "advances": [
@@ -507,7 +515,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 16,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -733,6 +743,8 @@
           "descent": 3,
           "strutAscent": 13,
           "naturalLineHeight": 16,
+          "lineAscent": 13,
+          "lineBoxHeight": 18,
           "text": "第一行\n  缩进两个空格\n    再缩进四个",
           "textOffset": 0,
           "advances": [
@@ -765,7 +777,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 18
       },
       "painted": true,
       "layout": [
@@ -969,6 +983,8 @@
           "descent": 3,
           "strutAscent": 13,
           "naturalLineHeight": 16,
+          "lineAscent": 13,
+          "lineBoxHeight": 18,
           "text": "保留   连续空格\n并且保留换行",
           "textOffset": 0,
           "advances": [
@@ -995,7 +1011,9 @@
         "ascent": 11,
         "descent": 3,
         "strutAscent": 13,
-        "normalLineHeight": 16
+        "normalLineHeight": 16,
+        "lineAscent": 13,
+        "lineBoxHeight": 18
       },
       "painted": true,
       "layout": [

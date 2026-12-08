@@ -322,6 +322,11 @@ impl Engine {
         let line_height = self.line_height_of(index, font_size);
         let raw = style::text_of(&style_value, "lineHeight");
         let (ascent, descent) = match &self.nodes[index].font_metrics {
+            // 平台量过基线偏移：上沿用实测值，盒高仍是容器的 line-height。
+            // （零高探针在 line-height < 字身时会把盒撑高——105 vs 90——所以盒高不能取探针的。）
+            Some(metrics) if metrics.line_ascent > 0.0 => {
+                (metrics.line_ascent, line_height - metrics.line_ascent)
+            }
             Some(metrics) if metrics.strut_ascent > 0.0 || metrics.ascent > 0.0 || metrics.descent > 0.0 => {
                 // 上沿优先用 DOM 探针量的（CJK 回退字体只有探针量得对）。
                 let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
@@ -778,8 +783,14 @@ impl Engine {
         strut: f32,
         strut_ascent: f32,
         preserve: bool,
+        line_ascent: f32,
+        line_box_height: f32,
     ) {
-        let template = self.inline_text_item(0.0, ascent, descent, strut, normal, strut_ascent);
+        let mut template = self.inline_text_item(0.0, ascent, descent, strut, normal, strut_ascent);
+        if line_ascent > 0.0 {
+            template.ascent = line_ascent;
+            template.descent = strut - line_ascent;
+        }
         let total = text.chars().count();
         // (字符, 步进, 原文本里的字符序号)
         let mut chars: Vec<(char, f32, usize)> = Vec::new();
@@ -880,18 +891,22 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height } => {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height } => {
                         let offset = text_offset.unwrap_or(0);
                         let units = advances.filter(|list| !list.is_empty());
                         // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
                         let natural = natural_line_height.or(normal_line_height);
                         match (text, units) {
                             (Some(value), Some(list)) if !value.is_empty() => {
-                                self.push_text_units(&mut items, run, &value, &list, offset, ascent, descent, natural, strut, strut_ascent, preserve);
+                                self.push_text_units(&mut items, run, &value, &list, offset, ascent, descent, natural, strut, strut_ascent, preserve, line_ascent, line_box_height);
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
                                 let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
+                                if line_ascent > 0.0 {
+                                    item.ascent = line_ascent;
+                                    item.descent = strut - line_ascent;
+                                }
                                 item.is_space = trim_width == Some(0.0) && width > 0.0;
                                 item.space = item.is_space;
                                 item.run = Some(run);
@@ -1722,7 +1737,7 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, natural_line_height, .. } => {
+                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, .. } => {
                         let text_w = trim_width.unwrap_or(width);
                         // 匿名 item 的行盒高按**容器**的 line-height（文本就是容器的内容）：
                         // 拿字身自然高会让 line-height:1 的 26px 字算出 31 的行盒、基线整体下沉。
@@ -1736,7 +1751,8 @@ impl Engine {
                         // 行盒高 = line-box，字身自然高 = natural，半行距 = (line-box − natural) / 2。
                         let natural = natural_line_height.unwrap_or(ascent + descent);
                         let half = (line_box - natural) / 2.0;
-                        let base = half + if strut_ascent > 0.0 { strut_ascent } else { ascent };
+                        // 实测基线偏移优先（平台按实际 line-height 量的上沿）。
+                        let base = if line_ascent > 0.0 { line_ascent } else { half + if strut_ascent > 0.0 { strut_ascent } else { ascent } };
                         raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box), span: Some((run_index, offset, offset + count, base)) });
                         run_index += 1;
                     }

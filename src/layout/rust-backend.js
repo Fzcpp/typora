@@ -103,6 +103,7 @@ export function buildRequest(root, viewport, options = {}) {
             // 运行时的 measure 本来就是按这段文本量的，所以它就是字体自然行高。
             ...(metrics.normalLineHeight ? { naturalLineHeight: metrics.normalLineHeight } : {}),
             trimWidth: metrics.trimWidth == null ? metrics.width : metrics.trimWidth,
+            ...(metrics.lineBoxHeight ? { lineAscent: metrics.lineAscent, lineBoxHeight: metrics.lineBoxHeight } : {}),
             text,
             textOffset: ownOffset,
             ...(advances ? { advances: advances(style, text) } : {})
@@ -132,7 +133,15 @@ export function buildRequest(root, viewport, options = {}) {
     // 字体度量按**节点自己的文本**量（没有自身文本才退回样本）：
     // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
     const font = measure(style, entry.text.trim() ? entry.text : null);
-    if (font) entry.fontMetrics = { ascent: font.ascent, descent: font.descent, strutAscent: font.strutAscent || 0, ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}) };
+    if (font) {
+      entry.fontMetrics = {
+        ascent: font.ascent,
+        descent: font.descent,
+        strutAscent: font.strutAscent || 0,
+        ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}),
+        ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {})
+      };
+    }
     nodes.push(entry);
     for (const [child, childPath] of childPaths) walk(child, childPath);
   };

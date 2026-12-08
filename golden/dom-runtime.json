@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:25.988Z",
+  "capturedAt": "2026-12-08T01:20:08.751Z",
   "nodes": [
     {
       "path": "body",
@@ -52,7 +52,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -215,7 +217,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -368,7 +372,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -541,6 +547,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "a",
           "textOffset": 0,
           "advances": [
@@ -552,7 +560,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -729,6 +739,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 17,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "运行时构建",
           "textOffset": 0,
           "advances": [
@@ -744,7 +756,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 17
+        "normalLineHeight": 17,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -920,6 +934,8 @@
           "descent": 8,
           "strutAscent": 32,
           "naturalLineHeight": 40,
+          "lineAscent": 22,
+          "lineBoxHeight": 22,
           "text": "渐变标题",
           "textOffset": 0,
           "advances": [
@@ -934,7 +950,9 @@
         "ascent": 32,
         "descent": 8,
         "strutAscent": 32,
-        "normalLineHeight": 40
+        "normalLineHeight": 40,
+        "lineAscent": 22,
+        "lineBoxHeight": 22
       },
       "painted": true,
       "layout": [
@@ -1110,6 +1128,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "前一张卡",
           "textOffset": 0,
           "advances": [
@@ -1124,7 +1144,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -1298,6 +1320,8 @@
           "descent": 3,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "开始",
           "textOffset": 0,
           "advances": [
@@ -1310,7 +1334,9 @@
         "ascent": 13,
         "descent": 3,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
@@ -1484,6 +1510,8 @@
           "descent": 4,
           "strutAscent": 15,
           "naturalLineHeight": 19,
+          "lineAscent": 15,
+          "lineBoxHeight": 20,
           "text": "换掉",
           "textOffset": 0,
           "advances": [
@@ -1496,7 +1524,9 @@
         "ascent": 15,
         "descent": 4,
         "strutAscent": 15,
-        "normalLineHeight": 19
+        "normalLineHeight": 19,
+        "lineAscent": 15,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [

@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:51.360Z",
+  "capturedAt": "2026-12-08T01:20:34.214Z",
   "nodes": [
     {
       "path": "body",
@@ -74,7 +74,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 18,
+        "lineBoxHeight": 24
       },
       "painted": true,
       "layout": [
@@ -273,6 +275,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 18,
+          "lineBoxHeight": 24,
           "text": "这一段文字足够长，用来验证省略号会不会出现",
           "textOffset": 0,
           "advances": [
@@ -304,7 +308,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 18,
+        "lineBoxHeight": 24
       },
       "painted": true,
       "layout": [
@@ -481,6 +487,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 18,
+          "lineBoxHeight": 24,
           "text": "short",
           "textOffset": 0,
           "advances": [
@@ -496,7 +504,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 18,
+        "lineBoxHeight": 24
       },
       "painted": true,
       "layout": [
@@ -686,6 +696,8 @@
           "descent": 4,
           "strutAscent": 17,
           "naturalLineHeight": 21,
+          "lineAscent": 18,
+          "lineBoxHeight": 24,
           "text": "这一段用 clip，直接裁掉不加省略号",
           "textOffset": 0,
           "advances": [
@@ -715,7 +727,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 18,
+        "lineBoxHeight": 24
       },
       "painted": true,
       "layout": [

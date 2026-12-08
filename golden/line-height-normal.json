@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T00:10:38.387Z",
+  "capturedAt": "2026-12-08T01:20:21.202Z",
   "nodes": [
     {
       "path": "body",
@@ -107,7 +107,9 @@
         "ascent": 14,
         "descent": 3,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -290,6 +292,8 @@
           "strutAscent": 11,
           "normalLineHeight": 14,
           "naturalLineHeight": 14,
+          "lineAscent": 11,
+          "lineBoxHeight": 14,
           "text": "生涯 12 场 · 最高 7 分",
           "textOffset": 0,
           "advances": [
@@ -316,7 +320,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 11,
-        "normalLineHeight": 14
+        "normalLineHeight": 14,
+        "lineAscent": 11,
+        "lineBoxHeight": 14
       },
       "painted": true,
       "layout": [
@@ -496,6 +502,8 @@
           "strutAscent": 10,
           "normalLineHeight": 12,
           "naturalLineHeight": 12,
+          "lineAscent": 10,
+          "lineBoxHeight": 12,
           "text": "关卡 3 / 12",
           "textOffset": 0,
           "advances": [
@@ -515,7 +523,9 @@
         "ascent": 8,
         "descent": 2,
         "strutAscent": 10,
-        "normalLineHeight": 12
+        "normalLineHeight": 12,
+        "lineAscent": 10,
+        "lineBoxHeight": 12
       },
       "painted": true,
       "layout": [
@@ -701,6 +711,8 @@
           "strutAscent": 9,
           "normalLineHeight": 11,
           "naturalLineHeight": 11,
+          "lineAscent": 9,
+          "lineBoxHeight": 11,
           "text": "LOWPOLY ARCADE",
           "textOffset": 0,
           "advances": [
@@ -725,7 +737,9 @@
         "ascent": 9,
         "descent": 2,
         "strutAscent": 9,
-        "normalLineHeight": 11
+        "normalLineHeight": 11,
+        "lineAscent": 9,
+        "lineBoxHeight": 11
       },
       "painted": true,
       "layout": [
@@ -916,6 +930,8 @@
           "strutAscent": 17,
           "normalLineHeight": 21,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 21,
           "text": "连击 ",
           "textOffset": 0,
           "advances": [
@@ -937,6 +953,8 @@
           "strutAscent": 17,
           "normalLineHeight": 21,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 21,
           "text": " 倍率",
           "textOffset": 3,
           "advances": [
@@ -950,7 +968,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1123,6 +1143,8 @@
           "strutAscent": 17,
           "normalLineHeight": 21,
           "naturalLineHeight": 21,
+          "lineAscent": 17,
+          "lineBoxHeight": 21,
           "text": "×3",
           "textOffset": 0,
           "advances": [
@@ -1135,7 +1157,9 @@
         "ascent": 17,
         "descent": 4,
         "strutAscent": 17,
-        "normalLineHeight": 21
+        "normalLineHeight": 21,
+        "lineAscent": 17,
+        "lineBoxHeight": 21
       },
       "painted": true,
       "layout": [
@@ -1284,7 +1308,9 @@
         "ascent": 37,
         "descent": 9,
         "strutAscent": 42,
-        "normalLineHeight": 52
+        "normalLineHeight": 52,
+        "lineAscent": 42,
+        "lineBoxHeight": 52
       },
       "painted": true,
       "layout": [
@@ -1458,6 +1484,8 @@
           "strutAscent": 42,
           "normalLineHeight": 52,
           "naturalLineHeight": 52,
+          "lineAscent": 42,
+          "lineBoxHeight": 52,
           "text": "打砖块",
           "textOffset": 0,
           "advances": [
@@ -1471,7 +1499,9 @@
         "ascent": 37,
         "descent": 9,
         "strutAscent": 42,
-        "normalLineHeight": 52
+        "normalLineHeight": 52,
+        "lineAscent": 42,
+        "lineBoxHeight": 52
       },
       "painted": true,
       "layout": [
@@ -1659,6 +1689,8 @@
           "descent": 3,
           "strutAscent": 14,
           "naturalLineHeight": 18,
+          "lineAscent": 14,
+          "lineBoxHeight": 20,
           "text": "固定行高 20px 的混合 Mix 文本",
           "textOffset": 0,
           "advances": [
@@ -1689,7 +1721,9 @@
         "ascent": 12,
         "descent": 3,
         "strutAscent": 14,
-        "normalLineHeight": 18
+        "normalLineHeight": 18,
+        "lineAscent": 14,
+        "lineBoxHeight": 20
       },
       "painted": true,
       "layout": [
