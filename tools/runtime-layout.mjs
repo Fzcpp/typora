@@ -30,6 +30,8 @@ for (let i = 2; i < process.argv.length; i += 1) {
   else if (key === "--all") args.all = true;
   else if (key === "--tolerance") args.tolerance = Number(process.argv[++i]);
   else if (key === "--verbose") args.verbose = true;
+  else if (key === "--emit") args.emit = process.argv[++i];
+  else if (key === "--emit-dir") args.emitDir = process.argv[++i];
 }
 if (!args.cases.length && !args.all) {
   console.error("[runtime] 用法: node tools/runtime-layout.mjs --case <id> | --all");
@@ -169,13 +171,55 @@ for (const id of cases) {
         }
       };
       walk(rootNode, "body");
-      return { nodes: out, requestBytes: JSON.stringify(request).length };
+      // 黄金形状的节点表：给 render-golden.mjs 用同一条绘制管线出图。
+      const emit = [];
+      const walkFull = (node, nodePath) => {
+        const box = node.layout || { x: 0, y: 0, w: 0, h: 0 };
+        const content = node.contentLayout || box;
+        const ownText = (node.children || []).filter((child) => String(child.tag || "") === "#text").map((child) => child.text || "").join("");
+        const style = node.style || {};
+        const lines = (node.lines || []).map((line) => ({
+          text: ownText.slice(line.start, line.end),
+          x: line.x,
+          width: line.width,
+          baseline: line.baseline,
+          starts: null
+        }));
+        emit.push({
+          path: nodePath,
+          tag: node.tag,
+          style,
+          text: ownText,
+          rect: [box.x, box.y, box.w, box.h],
+          layout: [box.x, box.y, box.w, box.h],
+          contentLayout: [content.x, content.y, content.w, content.h],
+          content: [content.x, content.y, content.w, content.h],
+          lines,
+          painted: style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity ?? 1) > 0 && box.w * box.h > 0
+        });
+        const counters = new Map();
+        for (const child of node.children) {
+          const tag = String(child.tag || "").toLowerCase();
+          if (tag === "#text") continue;
+          const index = (counters.get(tag) || 0) + 1;
+          counters.set(tag, index);
+          walkFull(child, nodePath + "/" + tag + "[" + index + "]");
+        }
+      };
+      walkFull(rootNode, "body");
+      return { nodes: out, emit, requestBytes: JSON.stringify(request).length };
     }, { base: "http://127.0.0.1:" + typoraPort, goldenNodes: golden.nodes.filter((node) => !node.path.includes("::")), viewport: golden.viewport });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 160));
     console.log(rows[rows.length - 1]);
     await page.close();
     continue;
+  }
+  const emitFile = args.emitDir ? path.join(path.resolve(args.emitDir), id + ".json") : (args.emit ? path.resolve(args.emit) : null);
+  if (emitFile) {
+    const { writeFileSync, mkdirSync } = await import("node:fs");
+    mkdirSync(path.dirname(emitFile), { recursive: true });
+    writeFileSync(emitFile, JSON.stringify({ version: 0, case: id, viewport: golden.viewport, nodes: report.emit }, null, 1));
   }
   const got = new Map(report.nodes.map((node) => [node.path, node.layout]));
   const problems = [];
