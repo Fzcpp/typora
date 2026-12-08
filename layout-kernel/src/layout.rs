@@ -266,6 +266,16 @@ impl Engine {
         if size > 0.0 { size } else { fallback }
     }
 
+    /// 只覆盖盒子、保留已排出来的行盒：表格格内由 layout_box 排好文字后，
+    /// table_layout 还要按列宽/行高再调一次盒子，直接 record 会把行盒清掉。
+    fn record_keep_lines(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
+        let lines = self.out[index]
+            .as_ref()
+            .map(|entry| entry.lines.clone())
+            .unwrap_or_default();
+        self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content, lines });
+    }
+
     fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
         let lines = self.lines_of.remove(&index).unwrap_or_default();
         if std::env::var("TYPORA_DEBUG_LINES").is_ok() {
@@ -1513,11 +1523,12 @@ impl Engine {
                         "baseline" => if has_text { 0.0 } else { inner_h - used },
                         _ => 0.0,
                     };
-                    if offset > 0.01 {
-                        self.block_fill(cell.node, content_x, content_y + offset, inner_w, inner_h, cell_font, base);
-                        let _ = offset;
-                    }
-                    self.record(cell.node, [x, y, width, height], [content_x, content_y, inner_w, inner_h]);
+                    // 真排一遍：格内文字要走 inline_fill 才会发行盒（block_fill 只堆子盒，
+                    // 单元格自己的文字根本不会被排），再按 vertical-align 的偏移落位。
+                    // layout_box 要的是**边框盒**原点（内边距由它自己加）：传内容盒原点会
+                    // 把 padding 重复计一次（整格偏 6px）。
+                    self.layout_box(cell.node, x + margin.left, y + margin.top + offset, cw, ch, cell_font, base, Some((inner_w, Some(inner_h))));
+                    self.record_keep_lines(cell.node, [x, y, width, height], [content_x, content_y, inner_w, inner_h]);
                 } else {
                     // 匿名单元格：子盒自己就是格子里的内容。
                     let kid_width = self.intrinsic_width(cell.node, cw, font_size);
