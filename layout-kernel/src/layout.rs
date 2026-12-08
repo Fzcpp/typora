@@ -1759,13 +1759,16 @@ impl Engine {
                 continue;
             }
             let kid = match items[slot].node { Some(value) => value, None => continue };
-            let forced = if row_axis { None } else { None };
-            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, forced);
-            items[slot].main = if row_axis {
-                (laid.content[2]).max(0.0)
+            if row_axis {
+                // 主轴 auto 的 flex item 是 fit-content：max-content 夹到可用主轴宽。
+                // 拿容器宽去排一遍会得到「填满容器」的宽度，一排按钮就全被撑开。
+                let max_content = self.intrinsic_width(kid, main_extent.max(0.0), font_size);
+                items[slot].main = if main_extent > 0.0 { max_content.min(main_extent) } else { max_content };
             } else {
-                (laid.content[3]).max(0.0)
-            };
+                // 主轴是高度：按内容量一遍（含子盒堆叠与换行）。
+                let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, None);
+                items[slot].main = (laid.content[3]).max(0.0);
+            }
         }
 
         // 分行。
@@ -1831,7 +1834,7 @@ impl Engine {
                         };
                         let kid = match item.node { Some(value) => value, None => continue };
                         let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, forced);
-                        if row_axis { laid.content[3] } else { laid.content[3] }
+                        laid.content[3]
                     }
                 };
                 // 行高与对齐按边框盒：content 尺寸 + 交叉轴 chrome。
