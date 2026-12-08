@@ -236,7 +236,10 @@ export function createTextMeasure(options = {}) {
     const cached = cache.get(key);
     if (cached) return cached;
     // 有真实元素时按**布局**量（与 measure 的宽度共用同一个 layoutRun）。
-    const run = layoutRun(font, spacing, host, value);
+    // text-transform 改的是真正排版的文本：advances 必须量变换后的字符
+    // （text-mechanics 的 .upper 漏了这一步，整行宽 164.83 而非 202.22，字形被压到 0.815 倍）。
+    const drawn = transformText(value, style && style.textTransform);
+    const run = layoutRun(font, spacing, host, drawn);
     if (run) {
       cache.set(key, run.advances);
       return run.advances;
@@ -245,9 +248,9 @@ export function createTextMeasure(options = {}) {
     const out = [];
     let previous = 0;
     let consumed = 0;
-    for (const ch of Array.from(value)) {
+    for (const ch of Array.from(drawn)) {
       consumed += ch.length;
-      const width = ctx.measureText(value.slice(0, consumed)).width;
+      const width = ctx.measureText(drawn.slice(0, consumed)).width;
       out.push(width - previous);
       previous = width;
     }

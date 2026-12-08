@@ -873,7 +873,13 @@ export function createRectRenderer(gl, width, height) {
       return;
     }
 
-    // 圆角 + 非等宽：暂时退回矩形四边（角上会差一点）。
+    // 圆角 + 各边不等宽：颜色与线型一致时仍画「外圆角环、内孔按边内缩」，角上不退化。
+    if (radii.some((value) => value[0] > 0 || value[1] > 0) && uniformColor && allSolid && solid(0)) {
+      insetFill(rect, parseColorAlpha(colors[0]), radii, { spread: 0, ox: 0, oy: 0, insets: { left, top, right, bottom } });
+      return;
+    }
+
+    // 圆角 + 非等宽 + 颜色/线型不一致：暂时退回矩形四边（角上会差一点）。
     if (radii.some((value) => value[0] > 0 || value[1] > 0)) {
       if (solid(0)) fill([x, y, w, top], parseColor(colors[0]));
       if (solid(1)) fill([x + w - right, y, right, h], parseColor(colors[1]));
@@ -958,10 +964,24 @@ export function createRectRenderer(gl, width, height) {
   };
 
   const insetFill = (rect, color, radii, shadow) => {
-    const spread = shadow.spread;
-    const holeW = Math.max(0, rect[2] - spread * 2);
-    const holeH = Math.max(0, rect[3] - spread * 2);
-    const holeRadii = radii.map((radius) => [Math.max(0, radius[0] - spread), Math.max(0, radius[1] - spread)]);
+    const spread = shadow.spread || 0;
+    // insets：各边内缩可以不同（圆角 + 各边不等宽的边框）。内孔圆角按对应两条边减，
+    // 与 Chrome 的内边圆角一致（不然角上会露一条直线）。
+    const insets = shadow.insets || null;
+    const left = insets ? insets.left : spread;
+    const top = insets ? insets.top : spread;
+    const right = insets ? insets.right : spread;
+    const bottom = insets ? insets.bottom : spread;
+    const holeW = Math.max(0, rect[2] - left - right);
+    const holeH = Math.max(0, rect[3] - top - bottom);
+    const holeRadii = insets
+      ? [
+        [Math.max(0, radii[0][0] - left), Math.max(0, radii[0][1] - top)],
+        [Math.max(0, radii[1][0] - right), Math.max(0, radii[1][1] - top)],
+        [Math.max(0, radii[2][0] - right), Math.max(0, radii[2][1] - bottom)],
+        [Math.max(0, radii[3][0] - left), Math.max(0, radii[3][1] - bottom)]
+      ]
+      : radii.map((radius) => [Math.max(0, radius[0] - spread), Math.max(0, radius[1] - spread)]);
     gl.useProgram(insetShader);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(insetPos);
@@ -974,7 +994,7 @@ export function createRectRenderer(gl, width, height) {
       gl.uniform2f(insetOuterLocs[index], radii[index][0], radii[index][1]);
       gl.uniform2f(insetHoleLocs[index], holeRadii[index][0], holeRadii[index][1]);
     }
-    gl.uniform2f(insetHoleOffset, shadow.ox, shadow.oy);
+    gl.uniform2f(insetHoleOffset, insets ? left : shadow.ox, insets ? top : shadow.oy);
     gl.uniform2f(insetHoleSize, holeW, holeH);
     gl.uniform4f(insetColor, color[0], color[1], color[2], color[3]);
     gl.uniform1f(insetOpacity, currentOpacity);
@@ -1124,7 +1144,11 @@ export function createRectRenderer(gl, width, height) {
       // background-clip:text：背景不直接上屏，改画进 FBO 由字形遮罩取色。
       const clipText = Boolean(glyphs && glyphs.quads && glyphs.quads.length && String(style.backgroundClip || "").includes("text"));
       const paintRect = backgroundBox(rect, style);
-      const paintRadii = String(style.backgroundClip || "border-box") === "border-box" ? radii : ZERO_RADII;
+      // background-clip 在多层背景时是**逗号列表**（"border-box, border-box"），
+      // 判等会直接落空、把圆角清零（background-layers 因此是直角）。
+      const clipList = String(style.backgroundClip || "border-box").split(",").map((value) => value.trim());
+      const allBorderClip = clipList.every((value) => value === "" || value === "border-box");
+      const paintRadii = allBorderClip ? radii : ZERO_RADII;
       const tint = parseColorAlpha(style.backgroundColor);
       if (tint[3] > 0 && !clipText) {
         fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);

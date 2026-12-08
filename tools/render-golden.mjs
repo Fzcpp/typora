@@ -379,6 +379,7 @@ if (config.report) {
     shiftTotal: config.text ? shiftTotal : null,
     centroidWorst: config.text ? centroidWorst : null,
     shapeWorst,
+    shape: state.shape.map((entry) => ({ path: entry.path, text: String(entry.text).slice(0, 24), want: entry.want, got: entry.got, scale: entry.scale })),
     errors
   }, null, 1));
 }

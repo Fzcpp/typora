@@ -64,3 +64,26 @@ canvas2d `fillText`、SVG `foreignObject`（转图片再画）、DOM 文字是�
 
 T3：布局重写与 Rust 内核（`src/layout/js.js` 2890 行）。先把「行内流 + 断行」从黄金接管，
 判定仍用现在的黄金数据：逐字符偏移、行盒、基线都能直接比对。
+
+## 肉眼点验的 9 条（2026-12-08，看板 v2 列）
+
+paint 门槛（0.5%）与连通块（16px）会放过「整体位移 1px、圆角缺失、字距被压」这类缺陷：
+那里只有边缘在变，比例极小。所以另用「可见色差（Δ>32/255）连通块」量一遍，逐条记在这里。
+判据：`node out/blobs2.mjs <golden> <render.png> <reference.png>`。
+
+| # | 用例 | 现象 | 根因 | 状态 |
+| --- | --- | --- | --- | --- |
+| 5 | inline-boxes | kbd 圆角变直角 | `border()` 对「圆角 + 各边不等宽」直接退回矩形四边 | **已修**：外圆角环 + 按边内缩的内孔 |
+| 11 | text-mechanics | 字距被压 0.815 倍 | `measure.advances()` 量的是原文，没走 `text-transform` | **已修**：advances 走变换后文本 |
+| 15 | background-layers | 多层背景是直角 | `backgroundClip` 是多层列表，`=== "border-box"` 判等落空 → 圆角清零 | **已修**：按逗号列表逐项判 |
+| 13 | overflow-clip | 圆角裁剪有硬台阶 | 圆角裁剪用模板缓冲，模板是二值的、没有覆盖率 | 待做：裁剪改走离屏目标 + SDF 遮罩 |
+| 16 | border-sides | 虚线段数差一段 | 虚线相位一致（6px 段 / 9px 周期），只有末尾残段处理不同 | 待做：末尾残段按 Chrome 的余量规则补 |
+| 23 | webgl-context | 两边都没有可见内容 | 用例只验 `getContext("webgl2")`，参考图本来就是空的；两边差异 0px | **无需改** |
+| 24 | background-sizing | 有 1px 细线与角偏差 | 平铺层按 `size/position` 取整的边界差（180x1 一条）；四角同 #13 的裁剪/渐变 AA | 待做：平铺边界按设备像素对齐 |
+| 37 | list-markers | 圆点边缘略糙 | 纯色圆角有 8×8 超采样，但边界量化到 1/64，细看仍比 Chrome 粗 | 待做：改为解析覆盖率（`fwidth`） |
+| 61 | inline-linebox | 蓝框上下沿薄带差 1px | 行盒上沿与 Chrome 差 1px（`vertical-align: middle` 与 inline-flex 基线仍有余量） | 待做：行盒的整数量化规则 |
+
+修完后按可见色差复量：background-layers 100 → **0 px**；text-mechanics 4675 → 3898 px
+（大块消失，剩下的是字形级）；inline-boxes 1554 → 1770 px（kbd 圆角改对后，剩下的集中在
+`vertical-align: middle` 那一段的字形位置）。
+
