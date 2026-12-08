@@ -155,6 +155,12 @@ export function buildRequest(root, viewport, options = {}) {
 
   const walk = (node, path, parentFontPx = 16) => {
     const base = styleFor(styleOf(node) || {});
+    // 继承来的字号必须**显式写下来**：样式里没有 fontSize 时，measure.js 的 fontOf 会退回
+    // 16px，而内核按继承到的父级字号排版——同一个元素两套字号。
+    // 打砖块的标题就是例子：h1 是 clamp(74px,12vw,136px)（解析成 96px），里面的 span
+    // 没有自己的 fontSize，度量按 16px 算（「打砖」宽 32 而非 192、行盒 21 而非 81），
+    // 整块标题塌成 0×0，页面上直接消失。
+    if (base.fontSize == null || base.fontSize === '') base.fontSize = parentFontPx + 'px';
     // 相对字号先折算成 px（见 relativeFontPx）：度量与内核必须看到同一个数。
     const fontPx = relativeFontPx(base.fontSize, parentFontPx);
     const usableFontPx = fontPx != null && Number.isFinite(fontPx) && fontPx > 0 ? fontPx : null;
