@@ -108,6 +108,17 @@ enum TrackSpec {
     Auto,
 }
 
+/// grid 里的一格：哪个节点（ANON = 容器自己的匿名文本）、占第几行列、跨几格、是否显式指定。
+struct Cell {
+    index: usize,
+    col: usize,
+    col_span: usize,
+    row: usize,
+    row_span: usize,
+    explicit_col: bool,
+    explicit_row: bool,
+}
+
 /// 顶层括号外的空白切分：`repeat(3, 1fr)` 里的空格不算分隔。
 fn split_top(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1302,15 +1313,6 @@ impl Engine {
         let mut columns = parse_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size);
         let mut rows = parse_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size);
 
-        struct Cell {
-            index: usize,
-            col: usize,
-            col_span: usize,
-            row: usize,
-            row_span: usize,
-            explicit_col: bool,
-            explicit_row: bool,
-        }
         let mut cells: Vec<Cell> = Vec::new();
         for kid in self.kids_of(index) {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
@@ -1504,8 +1506,68 @@ impl Engine {
             row_sizes[cell.row] = row_sizes[cell.row].max(height);
         }
 
-        // 落位。
+                // 第一趟：按自然尺寸排，只为拿到真实内容高。
+        self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx, cy, ch, font_size, base, index, false);
+
+        // 自动行高回算：容器靠 auto 行定尺时，行高必须由**落位后**的实际外框撑起来。
+        // 少了这一步，菜单卡只有 padding 那么高，子盒溢出格子外——底板不画，命中测试
+        // 落到祖先上，按钮点不动。
+        let mut grew = false;
         for cell in &cells {
+            if cell.index == ANON { continue; }
+            if !rows.get(cell.row).map(|spec| matches!(spec, TrackSpec::Auto)).unwrap_or(false) { continue; }
+            let used = match self.out.get(cell.index).and_then(|slot| slot.as_ref()) {
+                Some(entry) => {
+                    let kid_style = self.style_of(cell.index);
+                    let kid_font = self.font_size_of(cell.index, font_size);
+                    let margin = edges(&kid_style, "margin", cw, kid_font);
+                    entry.rect[3] + margin.vertical()
+                }
+                None => 0.0,
+            };
+            if used > row_sizes[cell.row] + 0.01 {
+                row_sizes[cell.row] = used;
+                grew = true;
+            }
+        }
+        // 第二趟：行高已定，stretch 的项这时才撑到行高（居中/靠端也按最终尺寸算）。
+        let _ = grew;
+        self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx, cy, ch, font_size, base, index, true);
+
+let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
+        if ch > 0.0 { ch } else { total_rows.max(0.0) }
+    }
+
+
+    /// 把格子里的项摆到各自的位置上。
+    ///
+    /// 三条语义缺一不可（羊了个羊的菜单卡三条全踩过）：
+    ///  - 显式 width/height 优先，不能被格子的可用尺寸覆盖；
+    ///  - justify-items / align-items 不是 stretch 时尺寸取 fit-content 并居中/靠端；
+    ///  - 高度 auto 时**不**强制成行高，否则回算自然高度拿到的只是被压扁后的值。
+    #[allow(clippy::too_many_arguments)]
+    fn place_grid(
+        &mut self,
+        cells: &[Cell],
+        rows: &[TrackSpec],
+        column_sizes: &[f32],
+        row_sizes: &[f32],
+        column_gap: f32,
+        row_gap: f32,
+        cx: f32,
+        cy: f32,
+        ch: f32,
+        font_size: f32,
+        base: Option<[f32; 4]>,
+        container: usize,
+        // 第一趟按自然尺寸排（行高要靠它回算），第二趟才把 stretch 的项撑到行高。
+        final_pass: bool,
+    ) {
+        let style_value = self.style_of(container);
+        let justify = grid_align_keyword(&style::keyword(&style_value, "justifyItems", "normal"));
+        let align = grid_align_keyword(&style::keyword(&style_value, "alignItems", "normal"));
+        let _ = rows;
+        for cell in cells {
             let mut x = cx;
             for col in 0..cell.col { x += column_sizes[col] + column_gap; }
             let mut y = cy;
@@ -1520,13 +1582,12 @@ impl Engine {
                 if let Some(size) = row_sizes.get(cell.row + offset) { height += *size; }
             }
             height += row_gap * (cell.row_span as f32 - 1.0).max(0.0);
+
             if cell.index == ANON {
                 // 匿名文本项：justify-items / align-items 决定它在格子里的位置；
                 // 不是 stretch 时尺寸是 shrink-to-fit（宽取最大内容宽，高取行盒高）。
-                let justify = grid_align_keyword(&style::keyword(&style_value, "justifyItems", "normal"));
-                let align = grid_align_keyword(&style::keyword(&style_value, "alignItems", "normal"));
-                let max_content = self.anonymous_text_width(index);
-                let natural_h = self.line_height_of(index, font_size);
+                let max_content = self.anonymous_text_width(container);
+                let natural_h = self.line_height_of(container, font_size);
                 let item_w = if justify == "stretch" { width } else { max_content.min(width) };
                 let item_h = if align == "stretch" { height } else { natural_h.min(height) };
                 let item_x = x + match justify {
@@ -1539,9 +1600,10 @@ impl Engine {
                     "end" => height - item_h,
                     _ => 0.0,
                 };
-                self.inline_fill(index, item_x, item_y, item_w, item_h, font_size, base, true);
+                self.inline_fill(container, item_x, item_y, item_w, item_h, font_size, base, true);
                 continue;
             }
+
             let kid_font = self.font_size_of(cell.index, font_size);
             let kid_style = self.style_of(cell.index);
             let kid_margin = edges(&kid_style, "margin", width, kid_font);
@@ -1549,72 +1611,43 @@ impl Engine {
             let kid_border = border_edges(&kid_style, width, kid_font);
             let chrome = kid_padding.horizontal() + kid_border.horizontal();
             let chrome_v = kid_padding.vertical() + kid_border.vertical();
-            // 自动行**不**强制高度：强制了子项就永远只有行高那么高，回算自然高度时拿到
-            // 的是自己被压扁后的值（菜单卡 60px，内容溢出到格子外）。先按内容排，
-            // 再由占用项撑行高，最后统一重排一次。
-            let row_auto = matches!(rows.get(cell.row), Some(TrackSpec::Auto));
-            let forced = Some((
-                (width - kid_margin.horizontal() - chrome).max(0.0),
-                if row_auto { None } else { Some((height - kid_margin.vertical() - chrome_v).max(0.0)) },
-            ));
-            self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, width, ch, kid_font, base, forced);
-        }
-
-        // 自动行高回算：上面那次量的是「脱离子树」的内容高，容器一旦靠 grid 的
-        // min-content/auto 定尺，量出来的行高会比真实内容矮（菜单卡 60 vs 600），
-        // 子盒全溢出到格子外——绘制还看得见，命中测试与裁剪却按格子走，点击就落到
-        // 祖先上。这里按**落位后**的实际外框把自动行再撑一次，然后重排。
-        let mut grew = false;
-        for cell in &cells {
-            if cell.index == ANON { continue; }
-            if !rows.get(cell.row).map(|spec| matches!(spec, TrackSpec::Auto)).unwrap_or(false) { continue; }
-            // 行高按「边框盒 + 上下外边距」：格子撑的是外边距盒。
-            let (used, used_margin) = match self.out.get(cell.index).and_then(|slot| slot.as_ref()) {
-                Some(entry) => (entry.rect[3], {
-                    let kid_style = self.style_of(cell.index);
-                    let kid_font = self.font_size_of(cell.index, font_size);
-                    let margin = edges(&kid_style, "margin", cw, kid_font);
-                    margin.vertical()
-                }),
-                None => (0.0, 0.0),
+            let border_box = style::keyword(&kid_style, "boxSizing", "content-box") == "border-box";
+            let avail_w = (width - kid_margin.horizontal()).max(0.0);
+            let declared_w = style::resolved(&style::text_of(&kid_style, "width"), width, kid_font);
+            let declared_h = style::resolved(&style::text_of(&kid_style, "height"), height, kid_font);
+            let content_w = match declared_w {
+                Some(value) => if border_box { (value - chrome).max(0.0) } else { value.max(0.0) },
+                None if justify == "stretch" => (avail_w - chrome).max(0.0),
+                None => self
+                    .intrinsic_width(cell.index, avail_w, kid_font)
+                    .min((avail_w - chrome).max(0.0))
+                    .max(0.0),
             };
-            let used = used + used_margin;
-            if used > row_sizes[cell.row] + 0.01 {
-                row_sizes[cell.row] = used;
-                grew = true;
+            let content_h = match declared_h {
+                Some(value) => Some(if border_box { (value - chrome_v).max(0.0) } else { value.max(0.0) }),
+                // 第一趟不撑：撑了子项就永远只有行高那么高，回算自然高度时拿到的是
+                // 自己被压扁后的值（菜单卡 60px → 内容溢出格子外）。
+                None if final_pass && align == "stretch" => Some((height - kid_margin.vertical() - chrome_v).max(0.0)),
+                None => None,
+            };
+            let forced = Some((content_w, content_h));
+            let laid = self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, avail_w, ch, kid_font, base, forced);
+            let used_w = laid.rect[2] + kid_margin.horizontal();
+            let used_h = laid.rect[3] + kid_margin.vertical();
+            let dx = match justify {
+                "center" => (width - used_w) / 2.0,
+                "end" => width - used_w,
+                _ => 0.0,
+            };
+            let dy = match align {
+                "center" => (height - used_h) / 2.0,
+                "end" => height - used_h,
+                _ => 0.0,
+            };
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                self.layout_box(cell.index, x + kid_margin.left + dx, y + kid_margin.top + dy, avail_w, ch, kid_font, base, forced);
             }
         }
-        if grew {
-            for cell in &cells {
-                let mut x = cx;
-                for col in 0..cell.col { x += column_sizes[col] + column_gap; }
-                let mut y = cy;
-                for row in 0..cell.row { y += row_sizes[row] + row_gap; }
-                let mut width = 0.0f32;
-                for offset in 0..cell.col_span {
-                    if let Some(size) = column_sizes.get(cell.col + offset) { width += *size; }
-                }
-                width += column_gap * (cell.col_span as f32 - 1.0).max(0.0);
-                let mut height = 0.0f32;
-                for offset in 0..cell.row_span {
-                    if let Some(size) = row_sizes.get(cell.row + offset) { height += *size; }
-                }
-                height += row_gap * (cell.row_span as f32 - 1.0).max(0.0);
-                if cell.index == ANON { continue; }
-                let kid_font = self.font_size_of(cell.index, font_size);
-                let kid_style = self.style_of(cell.index);
-                let kid_margin = edges(&kid_style, "margin", width, kid_font);
-                let kid_padding = edges(&kid_style, "padding", width, kid_font);
-                let kid_border = border_edges(&kid_style, width, kid_font);
-                let chrome = kid_padding.horizontal() + kid_border.horizontal();
-                let chrome_v = kid_padding.vertical() + kid_border.vertical();
-                let forced = Some(((width - kid_margin.horizontal() - chrome).max(0.0), Some((height - kid_margin.vertical() - chrome_v).max(0.0))));
-                self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, width, ch, kid_font, base, forced);
-            }
-        }
-
-        let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
-        if ch > 0.0 { ch } else { total_rows.max(0.0) }
     }
 
     fn is_table_container(&self, index: usize) -> bool {

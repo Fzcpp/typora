@@ -14,7 +14,12 @@
  * 文字度量由平台给（options.measure），内核不碰字体。
  */
 
+import { resolveLength } from '../../runtime/values.js';
+
 const TEXT_TAGS = new Set(['#text']);
+
+// 只有视口单位要在这里解析：% 要看包含块、em 要看父字号，都由内核自己算。
+const VIEWPORT_UNIT_RE = /(?:^|[^\w-])-?(?:\d*\.)?\d+(?:vmin|vmax|vw|vh)\b/i;
 
 // 这些属性的数字值带单位；其余（fontWeight、opacity、zIndex、flexGrow、order…）是无单位数。
 const LENGTH_KEYS = new Set([
@@ -70,6 +75,33 @@ export function styleFor(style = {}) {
   return out;
 }
 
+/**
+ * 把视口单位（vw/vh/vmin/vmax，含 calc/clamp 里的）解析成 px。
+ *
+ * 内核不认识视口：`max-height: calc(100vh - 40px)` 会被它求值成 0，于是盒高被钳到 0
+ * （羊了个羊的菜单卡只剩上下 padding，子盒溢出格子外，点击落到祖先上）。
+ * 视口只有运行时知道，所以在请求侧一次性解掉。
+ */
+export function resolveViewportUnits(style, viewport) {
+  if (!style || !viewport) return style;
+  const width = Number(viewport.width) || 0;
+  const height = Number(viewport.height) || 0;
+  // 先解字号：em/% 的基准要用它，后面的解析也要带上。
+  let fontSize = Number.parseFloat(String(style.fontSize));
+  if (typeof style.fontSize === "string" && VIEWPORT_UNIT_RE.test(style.fontSize)) {
+    const px = resolveLength(style.fontSize, { width, height, rootFontSize: 16 });
+    if (typeof px === "number") { style.fontSize = px + "px"; fontSize = px; }
+  }
+  if (!Number.isFinite(fontSize) || fontSize <= 0) fontSize = 16;
+  for (const key of Object.keys(style)) {
+    const value = style[key];
+    if (typeof value !== "string" || !VIEWPORT_UNIT_RE.test(value)) continue;
+    const px = resolveLength(value, { width, height, fontSize, rootFontSize: 16 });
+    if (typeof px === "number") style[key] = px + "px";
+  }
+  return style;
+}
+
 // 伪元素的路径是 parent::before——没有多余的斜杠，按最后一个 / 切会切到祖父上去。
 const parentPathOf = (path) => {
   const pseudoAt = path.indexOf('::');
@@ -91,7 +123,7 @@ export function buildRequest(root, viewport, options = {}) {
   const nodes = [];
 
   const walk = (node, path) => {
-    const style = styleFor(styleOf(node) || {});
+    const style = resolveViewportUnits(styleFor(styleOf(node) || {}), viewport);
     const entry = {
       path,
       parent: parentPathOf(path),
