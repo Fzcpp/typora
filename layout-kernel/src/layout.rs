@@ -379,11 +379,13 @@ impl Engine {
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();
 
+        let is_cell = self.display_of(index) == "table-cell";
         let width_css = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size);
         let mut content_w = match forced {
             Some((value, _)) => value,
             None => match width_css {
-                Some(value) if box_sizing == "border-box" => value - chrome,
+                // 表格格子的 width 也是边框盒（见 cell_outer_width）。
+                Some(value) if box_sizing == "border-box" || is_cell => value - chrome,
                 Some(value) => value,
                 None => containing_width - margin.horizontal() - chrome,
             },
@@ -964,7 +966,9 @@ impl Engine {
             }
             let limit = if nowrap { f32::INFINITY } else if first_line { (cw - indent).max(0.0) } else { cw };
             let need = used + pending_gap + extra;
-            if !nowrap && !current.is_empty() && need > limit + 0.01 {
+            // 容差 0.25px：逐字符步进是 2 位小数的量，累加后会比强制宽度多出零点几像素，
+            // 不放这点余量，一个 fit-content 的 inline 元素自己会「多换一行」。
+            if !nowrap && !current.is_empty() && need > limit + 0.25 {
                 // 行尾的空白不带进下一行，也不计入这一行的宽度。
                 while let Some(last) = current.last() {
                     if items[*last].space { current.pop(); } else { break; }
@@ -1364,6 +1368,11 @@ impl Engine {
         let font_size = self.font_size_of(cell, font);
         let padding = edges(&style_value, "padding", cw, font_size);
         let border = border_edges(&style_value, cw, font_size);
+        // 表格里格子的 width 按**边框盒**算（CSS 2.1 §17.5.2 的列宽算法）：
+        // width:120px + padding:6px 的格子，Chrome 报出来的边框盒就是 120。
+        if let Some(value) = style::resolved(&style::text_of(&style_value, "width"), cw, font_size) {
+            return value.max(0.0);
+        }
         let inner = self.intrinsic_width(cell, cw, font_size);
         inner + padding.horizontal() + border.horizontal()
     }
