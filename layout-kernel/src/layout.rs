@@ -175,8 +175,13 @@ struct InlineItem {
     /// 纯空白（折叠空格）：行首行尾要裁掉。
     is_space: bool,
     width: f32,
+    /// 定位用：盒顶到基线的距离（含边框/内边距，行内元素的外溢也算）。
     ascent: f32,
     descent: f32,
+    /// 行盒增长用：非原子行内盒只按 line-height 算，垂直边框/内边距不撑行盒
+    /// （CSS 2.1 §10.8；inline-boxes 的 kbd 上下各 1px 内边距 + 2px 底边框，撑出来就多 1px）。
+    /// 为 None 时就用 ascent/descent。
+    line_metrics: Option<(f32, f32)>,
     margin_left: f32,
     margin_right: f32,
     valign: String,
@@ -677,6 +682,7 @@ impl Engine {
             margin_left: 0.0,
             margin_right: 0.0,
             valign: "baseline".to_string(),
+            line_metrics: None,
             run: None,
             start: 0,
             end: 0,
@@ -694,6 +700,21 @@ impl Engine {
         let content_w = self.intrinsic_width(kid, cw, kid_font);
         let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)));
         let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
+        // 平台实测的「行盒顶到基线」距离：有它就直用（已含半行距，且用的是这段文本
+        // 真正解析到的字体）。它挂在 fontMetrics 上（每个节点都有），textMetrics 只兜底。
+        let measured_line_ascent = self.nodes[kid]
+            .font_metrics
+            .as_ref()
+            .map(|font| font.line_ascent)
+            .unwrap_or(0.0)
+            .max(self.nodes[kid].text_metrics.as_ref().map(|metrics| metrics.line_ascent).unwrap_or(0.0));
+        let kid_line_box = self.line_height_of(kid, kid_font);
+        // 非原子行内盒（display: inline）的垂直内边距与边框只外溢，不撑行盒。
+        let line_metrics = if self.display_of(kid) == "inline" && measured_line_ascent > 0.0 && kid_line_box > 0.0 {
+            Some((measured_line_ascent, kid_line_box - measured_line_ascent))
+        } else {
+            None
+        };
         // 基线：
         // - inline-flex / inline-grid：取**第一个 item** 的基线（flex 规范如此）；
         // - 有文本的 inline-block：取它第一行的基线（含半行距）；
@@ -751,14 +772,20 @@ impl Engine {
         } else {
             match &self.nodes[kid].text_metrics {
                 Some(metrics) => {
-                    // 半行距用**元素自己的 line-height**，不是字体自然行高：
-                    // .tall（30px 字、line-height 22）的行内盒 ascent = (22-40)/2 + 32 = 23。
-                    // 字体上下沿用 DOM 探针的（CJK 回退字体才对）。
-                    let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
-                    let natural = metrics.normal_line_height.unwrap_or(base_ascent + metrics.descent);
-                    let line_box = self.line_height_of(kid, kid_font);
-                    let half_leading = (line_box - natural) / 2.0;
-                    kid_border.top + kid_padding.top + half_leading + base_ascent
+                    // 行内盒的 ascent 直接用平台实测的「行盒顶到基线」距离（line_ascent）：
+                    // 它已含半行距，且用的是这段文本真正解析到的字体（CJK 走回退字体，
+                    // 自然行高里还带 line gap）。退回公式时半行距用元素自己的 line-height。
+                    // inline-boxes 的 .tall：实测 19，公式 (20-31)/2+25 = 19.5，整行基线差 0.5–1.5。
+                    // 实测值挂在 fontMetrics 上（每个节点都有）；textMetrics 只在没有它时兜底。
+                    let base_ascent = if measured_line_ascent > 0.0 {
+                        measured_line_ascent
+                    } else {
+                        let font_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                        let natural = metrics.normal_line_height.unwrap_or(font_ascent + metrics.descent);
+                        let line_box = self.line_height_of(kid, kid_font);
+                        (line_box - natural) / 2.0 + font_ascent
+                    };
+                    kid_border.top + kid_padding.top + base_ascent
                 }
                 None => outer_h,
             }
@@ -772,6 +799,7 @@ impl Engine {
             margin_left: kid_margin.left,
             margin_right: kid_margin.right,
             valign: style::keyword(&kid_style, "verticalAlign", "baseline"),
+            line_metrics,
             run: None,
             start: 0,
             end: 0,
@@ -1031,7 +1059,8 @@ impl Engine {
             let mut descent = strut_descent;
             for slot in line {
                 let item = &items[*slot];
-                let height = item.ascent + item.descent;
+                let (item_ascent, item_descent) = item.line_metrics.unwrap_or((item.ascent, item.descent));
+                let height = item_ascent + item_descent;
                 match item.valign.as_str() {
                     "middle" => {
                         let above = height / 2.0 + x_height / 2.0;
@@ -1040,8 +1069,8 @@ impl Engine {
                     }
                     "top" | "text-top" | "bottom" | "text-bottom" => {}
                     _ => {
-                        ascent = ascent.max(item.ascent);
-                        descent = descent.max(item.descent);
+                        ascent = ascent.max(item_ascent);
+                        descent = descent.max(item_descent);
                     }
                 }
             }
