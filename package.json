@@ -10,6 +10,7 @@
     "canary": "node tools/verify-boxes.mjs --canary",
     "render": "node tools/render-golden.mjs",
     "render:all": "node tools/render-all.mjs",
-    "test": "node --test test/color.test.mjs"
+    "test": "node --test test/color.test.mjs",
+    "check:page": "node tools/page-diff.mjs"
   }
 }

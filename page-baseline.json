@@ -1,0 +1,12 @@
+{
+  "_about": "页面级像素差异的当前基线（tools/page-diff.mjs）。改渲染后先跑它：低于基线才算进步，高于基线就是回归。",
+  "game": "sheep-sheep",
+  "viewport": {
+    "width": 800,
+    "height": 997
+  },
+  "percent": 5.96,
+  "meanDelta": 5.9,
+  "updated": "2026-12-08",
+  "notes": "剩余差异集中在 3D 场景边缘（模糊核）与提示行换行点（文本 shaping）。"
+}
