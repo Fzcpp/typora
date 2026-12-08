@@ -89,6 +89,22 @@ paint 门槛（0.5%）与连通块（16px）会放过「整体位移 1px、圆�
 - `#5 inline-boxes` 的 kbd「阴影方向反了」：`insetFill` 的 hole 偏移在着色器里是**居中坐标**，我按左上角传，结果「上 1px、下 2px」的边框把 2px 边推到了上方。改成 `(left-right)/2, (top-bottom)/2`。
 - 圆角/圆形覆盖率从 8×8 超采样改成解析式（`clamp(0.5 - d)`，SDF 距离本身就是像素单位），去掉三处循环。
 
+### 绘制顺序的正确形态（推翻上一版）
+
+上一版「把溢出的行内盒延后到全树之后」是错的：行内层内部**仍按树序**，`inline-linebox` 的绿方块（后面的 inline-block）必须盖住前面的蓝色行内背景。
+现在的做法（`src/render-golden.js`）是两趟，阶段按**最近的行内祖先**判定：
+
+1. 阶段 3/4：非行内层的背景与边框（`draw(..., null, { skipText: true })`）；
+2. 阶段 5：行内层（含其内部的块级子盒）的背景 + 所有文字，按树序（`{ skipBox: true }` 给纯文字的块）。
+
+每趟都要 `setClip(item.clipChain)`——第一版漏了这步，`overflow-clip` 的裁剪直接消失（paint 2.14%）。
+结果：`inline-linebox` 830 → 674 px，遮挡关系与参考一致（蓝 46–47、绿 48+）。
+
+### 待办：`pseudo-content` 的 1px
+
+黄金路径 0 px，运行时路径 blob 19px（阈值 16）：两个伪元素文字（`★`、attr 的 `A`）在运行时表里比参考低 1px，
+是行盒基线在「伪元素作为行内元素」时的量化差，与 #61 同源。
+
 
 修完后按可见色差复量：background-layers 100 → **0 px**；text-mechanics 4675 → 3898 px
 （大块消失，剩下的是字形级）；inline-boxes 1554 → 1770 px（kbd 圆角改对后，剩下的集中在

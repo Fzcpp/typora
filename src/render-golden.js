@@ -147,20 +147,16 @@ const zValue = (node) => {
 };
 
 let drawn = 0;
-// CSS 2.1 附录 E：同一层叠上下文里，**所有块级后代的背景/边框**先画，行内层（含文字）后画。
-// 溢出父盒的行内盒如果按 DOM 顺序画，会被后面兄弟的块背景盖掉（inline-linebox 的 .tall
-// 大字号背景溢出到下一行，蓝框底部就少了 3 行）。这里把「溢出的行内盒」延后到整棵树画完再补。
-const deferredInline = [];
-let deferring = true;
-const overflows = (child, parentRect) => {
-  const rect = child.layout || child.rect;
-  if (!rect || !parentRect) return false;
-  return rect[0] < parentRect[0] - 0.5 || rect[1] < parentRect[1] - 0.5
-    || rect[0] + rect[2] > parentRect[0] + parentRect[2] + 0.5
-    || rect[1] + rect[3] > parentRect[1] + parentRect[3] + 0.5;
-};
-const paint = (node, clips, parentWorld = IDENTITY) => {
+// CSS 2.1 附录 E 的绘制顺序：同一层叠上下文里，**块级后代的背景/边框**先全部画掉，
+// 行内层（行内盒的背景 + 所有文字）再按树序画一遍。两点都要满足：
+//  - 溢出父盒的行内背景要盖在后面的块背景上（inline-linebox 的 .tall 蓝框底部）；
+//  - 行内层内部仍按树序，后面的 inline-block 要盖住前面的行内背景（同例的绿方块盖蓝）。
+// 所以不能「把某个行内盒延后到全树之后」——那是把两件事都做错了。
+const items = [];
+const paint = (node, clips, parentWorld = IDENTITY, insideInline = false) => {
   const style = node.style || {};
+  // 行内盒**内部**的一切都属于行内阶段（inline-block 里的块级子盒也在其父背景之上）。
+  const ownInline = String(style.display || "").includes("inline");
   const geometry = node.layout || node.rect;
   const own = node.matrix ? aboutOrigin(node.matrix, node.origin, geometry) : IDENTITY;
   const world = compose(parentWorld, own);
@@ -175,29 +171,41 @@ const paint = (node, clips, parentWorld = IDENTITY) => {
     const transform = { matrix: world, origin: [0, 0] };
     const text = textQuads.get(node.path);
     const glyphs = text ? { ...text, clips: next } : null;
-    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 && renderer.draw(geometry, style, bitmaps.get(node.path), content, transform, glyphs)) drawn += 1;
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) {
+      items.push({
+        geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips,
+        // 行内层 = display 含 inline（inline / inline-block / inline-flex / inline-table）
+        inlineLevel: ownInline || insideInline,
+        // background-clip:text 需要「背景 + 字形」在同一趟里合成，不拆。
+        atomic: String(style.backgroundClip || "").includes("text")
+      });
+    }
   }
   const kids = children.get(node.path) || [];
   const flow = kids.filter((child) => !isPositioned(child));
   const positioned = kids.filter((child) => isPositioned(child));
-  for (const child of flow) {
-    const childStyle = child.style || {};
-    const inlineLevel = String(childStyle.display || "").includes("inline");
-    if (deferring && inlineLevel && overflows(child, geometry)) {
-      deferredInline.push({ node: child, clips: next, world });
-      continue;
-    }
-    paint(child, next, world);
-  }
+  for (const child of flow) paint(child, next, world, insideInline || ownInline);
   // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
   positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
-  for (const child of positioned) paint(child, next, world);
+  for (const child of positioned) paint(child, next, world, insideInline);
 };
 paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
-// 延后补画：此时块背景都在下面了；按延后顺序（DOM 顺序）补上，且不再二次延后。
-deferring = false;
-for (const item of deferredInline) paint(item.node, item.clips, item.world);
-deferredInline.length = 0;
+// 阶段 3/4：块级后代的背景与边框（含图片、阴影），不含文字。
+for (const item of items) {
+  if (item.inlineLevel || item.atomic) continue;
+  renderer.setClip(item.clipChain);
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true })) drawn += 1;
+}
+// 阶段 5：行内层的背景与边框 + 所有文字，按树序。
+for (const item of items) {
+  const bitmap = item.bitmap;
+  renderer.setClip(item.clipChain);
+  if (item.inlineLevel || item.atomic) {
+    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs)) drawn += 1;
+  } else if (item.glyphs) {
+    renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true });
+  }
+}
 
 globalThis.__typoraRender = {
   engine: "typora",

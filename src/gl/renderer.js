@@ -1138,7 +1138,9 @@ export function createRectRenderer(gl, width, height) {
     border,
     setClip,
     createTexture,
-    draw(rect, style, bitmap, content, transform, glyphs) {
+    // options.skipBox / skipText：分阶段绘制用（块背景一遍、行内层含文字一遍）。
+    draw(rect, style, bitmap, content, transform, glyphs, options = {}) {
+      const skipBox = options.skipBox === true;
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const savedTransform = currentTransform;
       const savedOpacity = currentOpacity;
@@ -1147,8 +1149,10 @@ export function createRectRenderer(gl, width, height) {
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
-      for (let index = shadows.length - 1; index >= 0; index -= 1) {
-        if (!shadows[index].inset) drawShadow(rect, radii, shadows[index]);
+      if (!skipBox) {
+        for (let index = shadows.length - 1; index >= 0; index -= 1) {
+          if (!shadows[index].inset) drawShadow(rect, radii, shadows[index]);
+        }
       }
       let painted = false;
       // background-clip:text：背景不直接上屏，改画进 FBO 由字形遮罩取色。
@@ -1160,28 +1164,29 @@ export function createRectRenderer(gl, width, height) {
       const allBorderClip = clipList.every((value) => value === "" || value === "border-box");
       const paintRadii = allBorderClip ? radii : ZERO_RADII;
       const tint = parseColorAlpha(style.backgroundColor);
-      if (tint[3] > 0 && !clipText) {
+      if (!skipBox && tint[3] > 0 && !clipText) {
         fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
         painted = true;
       }
       // 背景图层：先写的在上，倒序画；每层自己处理 size / position / repeat。
-      if (!clipText && drawBackgrounds(paintRect, paintRadii, style)) painted = true;
+      if (!skipBox && !clipText && drawBackgrounds(paintRect, paintRadii, style)) painted = true;
       // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
+        if (skipBox) break;
         const shadow = shadows[index];
         if (!shadow.inset || shadow.spread <= 0) continue;
         const tint = parseColorAlpha(shadow.color);
         if (tint[3] <= 0) continue;
         insetFill(rect, tint, radii, shadow);
       }
-      if (bitmap) {
+      if (!skipBox && bitmap) {
         const box = objectBox(style, content || rect, bitmap.natural);
         fillTexture(box.rect, bitmap.texture, box.uv, { natural: bitmap.natural });
         painted = true;
       }
-      border(rect, style);
+      if (!skipBox) border(rect, style);
       // 文字是内容层，画在背景与边框之上。字形块已由平台光栅化，这里只贴并着色。
-      if (glyphs && glyphs.quads && glyphs.quads.length) {
+      if (!options.skipText && glyphs && glyphs.quads && glyphs.quads.length) {
         // 文字属于内容层：要受本元素的 overflow 裁剪，背景与边框不受。
         if (glyphs.clips) setClip(glyphs.clips);
         let paintTexture = null;
