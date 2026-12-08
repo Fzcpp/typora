@@ -27,7 +27,9 @@ const outDir = path.join(switchDir, "verify-output", "conformance-typora");
 
 const args = { only: null };
 for (let i = 2; i < process.argv.length; i += 1) {
-  if (process.argv[i] === "--only") args.only = String(process.argv[++i] || "").split(",").filter(Boolean);
+  const arg = process.argv[i];
+  if (arg === "--only") args.only = String(process.argv[++i] || "").split(",").filter(Boolean);
+  else if (arg.startsWith("--only=")) args.only = arg.slice("--only=".length).split(",").filter(Boolean);
 }
 
 const v1ReportPath = path.join(switchDir, "verify-output", "conformance", "report.json");
@@ -36,9 +38,18 @@ if (!existsSync(v1ReportPath)) {
   process.exit(2);
 }
 const v1 = JSON.parse(readFileSync(v1ReportPath, "utf8"));
+// 盒容差沿用判定集口径；**通过与否只看 typora 自己的判据**（看板以 v2 为唯一指标）：
+// paint ≤0.5%（可见色差占比）、最大连通块 ≤16px、墨迹剖面位移 ≤0.5px，盒/文本/结构零差异。
 const tolerance = Number(v1.tolerance) || 1;
-const maxRatio = Number(v1.maxRatio) || 0.03;
+const paintMax = 0.005;
+const blobMax = 16;
+const inkMax = 0.5;
 const viewport = v1.viewport || { width: 800, height: 600 };
+const caseIndexPath = path.join(switchDir, "conformance", "cases.json");
+const caseNumber = new Map(
+  (existsSync(caseIndexPath) ? (JSON.parse(readFileSync(caseIndexPath, "utf8")).cases || []) : [])
+    .map((row) => [row.id, row.number])
+);
 const ids = (v1.cases || []).map((row) => row.id).filter((id) => !args.only || args.only.includes(id));
 if (!ids.length) { console.error("[typora] 没有可跑的用例"); process.exit(2); }
 
@@ -93,7 +104,8 @@ for (const id of ids) {
     path.join(root, "tools", "render-golden.mjs"),
     "--case", id,
     "--golden", tablePath,
-    "--report", reportFile
+    "--report", reportFile,
+    "--text"
   ], { encoding: "utf8" });
   if (!existsSync(reportFile)) {
     rows.push({ id, pass: false, pixels: null, glyph: null, rects: null, compared: null, maxDelta: null, text: null, onlyReference: 0, onlyAdapted: 0, reason: "出图失败: " + String(render.stderr || render.stdout || "").trim().split("\n").slice(-1)[0] });
@@ -107,8 +119,11 @@ for (const id of ids) {
   const diffPng = path.join(root, "out", "render", id, "diff.png");
   if (existsSync(renderPng)) copyFileSync(renderPng, path.join(caseOut, "adapted.png"));
   if (existsSync(diffPng)) copyFileSync(diffPng, path.join(caseOut, "diff.png"));
+  const ink = Number.isFinite(rendered.shiftWorst) ? round(rendered.shiftWorst, 2) : null;
   const reasons = [];
-  if (!(rendered.ratio <= maxRatio)) reasons.push("pixels");
+  if (!(rendered.ratio <= paintMax)) reasons.push("paint");
+  if (rendered.largest > blobMax) reasons.push("blob");
+  if (ink != null && ink > inkMax) reasons.push("ink");
   if (boxes.mismatches > 0) reasons.push("rects");
   if (boxes.textMismatches > 0) reasons.push("text");
   if (boxes.onlyReference + boxes.onlyAdapted > 0) reasons.push("structure");
@@ -117,9 +132,11 @@ for (const id of ids) {
   else if (v1Pass.get(id)) regressions += 1;
   rows.push({
     id,
+    number: caseNumber.get(id) == null ? null : caseNumber.get(id),
     pass,
-    pixels: round(rendered.ratio, 4),
-    glyph: null,
+    paint: round(rendered.ratio, 4),
+    blob: rendered.largest,
+    ink,
     rects: boxes.mismatches,
     compared: boxes.compared,
     maxDelta: boxes.maxDelta,
@@ -130,8 +147,9 @@ for (const id of ids) {
   });
   console.log((pass ? "PASS " : "FAIL ") + id
     + " · paint " + (rendered.ratio * 100).toFixed(2) + "%"
+    + " · 连通块 " + rendered.largest + "px"
+    + (ink == null ? "" : " · 墨迹 " + ink + "px")
     + " · 盒 " + boxes.mismatches + "/" + boxes.compared
-    + " · 最大Δ " + boxes.maxDelta + "px"
     + (reasons.length ? " · " + reasons.join("+") : ""));
 }
 
@@ -139,8 +157,7 @@ writeFileSync(path.join(outDir, "report.json"), JSON.stringify({
   engine: "typora",
   updatedAt: new Date().toISOString(),
   viewport,
-  tolerance,
-  maxRatio,
+  gate: { paintMax, blobMax, inkMax, tolerance },
   passed,
   total: rows.length,
   regressions,
