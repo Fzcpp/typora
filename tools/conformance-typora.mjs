@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 产出判定集的 **typora（v2）** 结论：与 v1 同构的 report.json + 每例对比图。
+ * 产出判定集在 **typora 引擎**下的结论：report.json + 每例对比图。
  *
  *   node tools/conformance-typora.mjs                 # 全量（读 out/runtime 里已发的运行时表）
  *   node tools/conformance-typora.mjs --only=a,b
@@ -8,10 +8,10 @@
  * 数据来源全部是 typora 自己的口径：
  *  - paint：运行时表交给同一条绘制管线出图，与 Chrome 参考图比（边缘遮罩比，同 render-golden）；
  *  - 盒/文本/结构：运行时表逐节点对比黄金的 layout（黄金就是 Chrome 真盒）；
- *  - 阈值取 v1 的 report.json（viewport/tolerance/maxRatio），两列才可比。
+ *  - 用例编号与顺序取判定集索引 switch/conformance/cases.json，盒容差取判定集规范的 3px。
  *
  * 产物写到 switch/verify-output/conformance-typora/：report.json + <id>/{adapted.png,diff.png}，
- * 正是 switch-lab 看板 v2 通道要的形状。
+ * 正是 switch-lab 看板要的形状。
  */
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -32,26 +32,24 @@ for (let i = 2; i < process.argv.length; i += 1) {
   else if (arg.startsWith("--only=")) args.only = arg.slice("--only=".length).split(",").filter(Boolean);
 }
 
-const v1ReportPath = path.join(switchDir, "verify-output", "conformance", "report.json");
-if (!existsSync(v1ReportPath)) {
-  console.error("[typora] 缺 v1 结论：" + v1ReportPath + "；先在 switch 里跑 node tools/conformance.mjs");
-  process.exit(2);
-}
-const v1 = JSON.parse(readFileSync(v1ReportPath, "utf8"));
-// 盒容差沿用判定集口径；**通过与否只看 typora 自己的判据**（看板以 v2 为唯一指标）：
+// 判据只看 typora 自己的口径：
 // paint ≤0.5%（可见色差占比）、最大连通块 ≤16px、墨迹剖面位移 ≤0.5px，盒/文本/结构零差异。
-const tolerance = Number(v1.tolerance) || 1;
+const tolerance = 3;
 const paintMax = 0.005;
 const blobMax = 16;
 const inkMax = 0.5;
-const viewport = v1.viewport || { width: 800, height: 600 };
+// 用例编号与顺序来自判定集索引；缺了它看板就没有编号，直接报错。
 const caseIndexPath = path.join(switchDir, "conformance", "cases.json");
-const caseNumber = new Map(
-  (existsSync(caseIndexPath) ? (JSON.parse(readFileSync(caseIndexPath, "utf8")).cases || []) : [])
-    .map((row) => [row.id, row.number])
-);
-const ids = (v1.cases || []).map((row) => row.id).filter((id) => !args.only || args.only.includes(id));
+if (!existsSync(caseIndexPath)) {
+  console.error("[typora] 缺用例索引：" + caseIndexPath);
+  process.exit(2);
+}
+const caseIndex = JSON.parse(readFileSync(caseIndexPath, "utf8")).cases || [];
+const caseNumber = new Map(caseIndex.map((row) => [row.id, row.number]));
+const ids = caseIndex.map((row) => row.id).filter((id) => !args.only || args.only.includes(id));
 if (!ids.length) { console.error("[typora] 没有可跑的用例"); process.exit(2); }
+// 视口口径由判定集固定，出报告时以实际读到的黄金为准。
+let viewport = null;
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "typora-v2-"));
 const round = (value, digits) => Number(Number(value).toFixed(digits));
@@ -89,8 +87,6 @@ const compareBoxes = (golden, table) => {
 mkdirSync(outDir, { recursive: true });
 const rows = [];
 let passed = 0;
-let regressions = 0;
-const v1Pass = new Map((v1.cases || []).map((row) => [row.id, row.pass === true]));
 
 for (const id of ids) {
   const tablePath = path.join(runtimeDir, id + ".json");
@@ -112,7 +108,9 @@ for (const id of ids) {
     continue;
   }
   const rendered = JSON.parse(readFileSync(reportFile, "utf8"));
-  const boxes = compareBoxes(JSON.parse(readFileSync(goldenPath, "utf8")), JSON.parse(readFileSync(tablePath, "utf8")));
+  const goldenDoc = JSON.parse(readFileSync(goldenPath, "utf8"));
+  if (!viewport && goldenDoc.viewport) viewport = goldenDoc.viewport;
+  const boxes = compareBoxes(goldenDoc, JSON.parse(readFileSync(tablePath, "utf8")));
   const caseOut = path.join(outDir, id);
   mkdirSync(caseOut, { recursive: true });
   const renderPng = path.join(root, "out", "render", id, "render.png");
@@ -129,7 +127,6 @@ for (const id of ids) {
   if (boxes.onlyReference + boxes.onlyAdapted > 0) reasons.push("structure");
   const pass = reasons.length === 0;
   if (pass) passed += 1;
-  else if (v1Pass.get(id)) regressions += 1;
   rows.push({
     id,
     number: caseNumber.get(id) == null ? null : caseNumber.get(id),
@@ -156,12 +153,10 @@ for (const id of ids) {
 writeFileSync(path.join(outDir, "report.json"), JSON.stringify({
   engine: "typora",
   updatedAt: new Date().toISOString(),
-  viewport,
+  viewport: viewport || { width: 800, height: 600 },
   gate: { paintMax, blobMax, inkMax, tolerance },
   passed,
   total: rows.length,
-  regressions,
-  stale: 0,
   cases: rows
 }, null, 2) + "\n");
 console.log("[typora] v2 结论 " + passed + "/" + rows.length + " → " + path.relative(root, outDir));

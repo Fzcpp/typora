@@ -154,7 +154,9 @@ export function createGlyphAtlas(options = {}) {
     const quads = [];
     let x = line.x;
     let drawn = 0;
-    const top = Math.round(line.baseline - ascent) - PAD;
+    // 基线取整用「四舍五入、.5 向下」：Chrome 的基线是 LayoutUnit 分数（72.484），
+    // 内核对齐后可能给到 72.5，round 会进位到 73、整行差 1px（inline-boxes 的 middle）。
+    const top = Math.floor(line.baseline + 0.4999) - ascent - PAD;
     for (let index = 0; index < chars.length; index += 1) {
       const ch = chars[index];
       const advance = (widths[index + 1] - widths[index]) * scale;
