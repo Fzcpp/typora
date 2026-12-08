@@ -818,6 +818,12 @@ export function createRectRenderer(gl, width, height) {
 
   // u_rect 现在是 CSS 坐标 [x0, y0, x1, y1]，矩阵与 viewport 换算都在顶点着色器里。
   const frame = (rect) => [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
+  // Chrome 对轴对齐矩形做像素吸附：分数边界 round 到整像素。MSAA 打开后不吸附
+  // 会在边界产生半覆盖（table-layout 的分界线、list-markers 的圆点都差 1px）。
+  const snapFrame = (rect) => [
+    Math.round(rect[0]), Math.round(rect[1]),
+    Math.round(rect[0] + rect[2]), Math.round(rect[1] + rect[3])
+  ];
 
   let currentTransform = IDENTITY_TRANSFORM;
   let currentOpacity = 1;
@@ -838,10 +844,23 @@ export function createRectRenderer(gl, width, height) {
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
     const [r, g, b] = color;
-    gl.uniform4f(rectLoc, ...frame(rect));
+    // 只有无变换（单位阵）时才吸附；变换过的盒子保持分数边界（旋转后吸附反而错）。
+    const m = currentTransform.matrix;
+    const axisAligned = m[1] === 0 && m[2] === 0 && m[0] === 1 && m[3] === 1;
+    // 真圆（50% 半径 = min(w,h)/2）按**原始分数边界**画：Chrome 对圆不吸附，
+    // round 会把 91.4975 压到 91、让边缘像素掉在圆外（list-markers 差 1px）。
+    const half = Math.min(rect[2], rect[3]) / 2;
+    const isCircle = radii.some((radius) => radius[0] >= half - 0.01 && radius[1] >= half - 0.01);
+    // 真圆（50% 半径）按原始分数边界 + 取整的直径：Chrome 的圆点边缘像素吸附到整
+    // 像素，白色核心与参考只差几个边缘像素；用 round 会把 91.4975 压到 91、
+    // 让右下的边界像素整列掉在圆外（list-markers 的横纵各差 1px）。
+    const box = isCircle && axisAligned
+      ? [Math.round(rect[0]), Math.round(rect[1]), Math.ceil(rect[0] + rect[2]), Math.ceil(rect[1] + rect[3])]
+      : (axisAligned ? snapFrame(rect) : frame(rect));
+    gl.uniform4f(rectLoc, ...box);
     gl.uniform2f(rectCanvas, width, height);
     applyMatrix(rectMatrix, rectOrigin);
-    gl.uniform2f(sizeLoc, rect[2], rect[3]);
+    gl.uniform2f(sizeLoc, isCircle ? Math.ceil(rect[2]) : (box[2] - box[0]), isCircle ? Math.ceil(rect[3]) : (box[3] - box[1]));
     for (let index = 0; index < 4; index += 1) {
       gl.uniform2f(radiusLocs[index], radii[index][0], radii[index][1]);
     }
