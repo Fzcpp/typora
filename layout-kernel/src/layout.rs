@@ -278,6 +278,7 @@ fn push_unit(
     end: usize,
     width: f32,
     space: bool,
+    strut: f32,
 ) {
     let mut unit = template.clone();
     unit.run = Some(run);
@@ -286,6 +287,12 @@ fn push_unit(
     unit.width = width;
     unit.space = space;
     unit.is_space = space;
+    // 纯空白段没有墨迹，但它的行内盒照样参与行盒增长：按 line-height（strut）算。
+    // 按字身 content area 算的话，font-size:96px / line-height:.84 的标题行盒会从
+    // 80.64 涨到 108.3——真实页面里 h1 与 span 之间的换行缩进就是一个纯空白段。
+    if space {
+        unit.line_metrics = Some((unit.ascent, strut - unit.ascent));
+    }
     items.push(unit);
 }
 
@@ -316,6 +323,24 @@ impl Engine {
 
     fn is_flex_container(&self, index: usize) -> bool {
         self.display_of(index).contains("flex")
+    }
+
+    /// 该盒是不是 flex/grid 容器里**在流**的项。这类项的 width:auto 由父级对齐决定
+    /// （默认 stretch 到整条轨道），不吃表单控件的 fit-content。
+    /// 反过来，普通块流里的 <button> width:auto 就是收缩到内容宽（dom-runtime 的 .btn）。
+    fn is_stretched_item(&self, index: usize) -> bool {
+        if self.is_out_of_flow(index) {
+            return false;
+        }
+        let parent_path = match self.nodes[index].parent.clone() {
+            Some(path) => path,
+            None => return false,
+        };
+        let parent = match self.path_index.get(&parent_path).copied() {
+            Some(value) => value,
+            None => return false,
+        };
+        self.is_flex_container(parent) || self.is_grid_container(parent)
     }
 
     fn font_size_of(&self, index: usize, fallback: f32) -> f32 {
@@ -480,13 +505,30 @@ impl Engine {
         let min_w = shrink(style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size));
         let max_w = shrink(style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size));
         content_w = clamp_to(content_w, min_w, max_w);
+        // min/max-height 同样是边框盒语义（CSS 2.1 §10.7）：border-box 时先减掉 padding+border。
+        // 直接当内容盒夹会让 `min-height:84px; padding:16px 18px; border:1px` 的卡片高 118
+        // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
+        let shrink_v = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome_v).max(0.0) } else { px });
+        let min_h_raw = style::text_of(&style_value, "minHeight");
+        let min_h_css = match style::resolved(&min_h_raw, containing_height, font_size) {
+            // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
+            Some(value) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
+            other => shrink_v(other),
+        };
+        let max_h_raw = style::text_of(&style_value, "maxHeight");
+        let max_h_css = match style::resolved(&max_h_raw, containing_height, font_size) {
+            Some(value) if max_h_raw.contains('%') && containing_height <= 0.0 => None,
+            other => shrink_v(other),
+        };
 
         // `margin-left/right: auto`：定宽/受限宽块级盒的水平居中（CSS 2.1 §10.3.3）。
         // 少了它，`max-width:540px; margin:0 auto` 的文字整体贴左。
         let auto_left = style::text_of(&style_value, "marginLeft") == "auto";
         let auto_right = style::text_of(&style_value, "marginRight") == "auto";
         let mut border_x = border_x;
-        if auto_left || auto_right {
+        // 只在**普通块流**里做：flex/grid 项的主轴 auto 外边距由父级的 flex 算法吸收
+        // （§9.5），这里再按整行宽居中会叠加两次。
+        if (auto_left || auto_right) && !self.is_stretched_item(index) {
             let free = (containing_width - margin.horizontal() - chrome - content_w).max(0.0);
             border_x += if auto_left && auto_right { free / 2.0 } else if auto_left { free } else { 0.0 };
         }
@@ -517,7 +559,10 @@ impl Engine {
         // 99.15 宽（46 + 12 + 9.15）并把行高算成 113.5，外层再按它定行高——
         // 打砖块与水果忍者的模式卡都因此高 45px。
         let inline_level = self.display_of(index).starts_with("inline");
-        if form_control && inline_level && width_css.is_none() && !matches!(forced, Some(_)) {
+        // 收缩到内容宽适用于「行内级」以及「不在 flex/grid 容器里的块级」控件；
+        // 被父级 stretch 的项（网格/弹性项）由对齐算宽，不能在这里先量一遍内容宽。
+        let shrinkable_control = inline_level || !self.is_stretched_item(index);
+        if form_control && shrinkable_control && width_css.is_none() && !matches!(forced, Some(_)) {
             let fit = self.intrinsic_width(index, containing_width, font_size);
             if fit > 0.0 && fit < content_w {
                 content_w = fit;
@@ -588,6 +633,14 @@ impl Engine {
             content_h = value.max(0.0);
         }
 
+        // 高度 auto 时 min-height 先定下内容高度：交叉轴对齐（align-items:center）、
+        // stretch 的拉伸目标与绝对定位基准都按它算，否则子盒会对齐进 0 高的内容盒、贴顶。
+        if height_css.is_none() && forced_h.is_none() && replaced_h.is_none() {
+            if let Some(value) = min_h_css {
+                content_h = content_h.max(value);
+            }
+        }
+
         let positioned = self.position_of(index) != "static";
         let abs_base = [
             border_x + border.left,
@@ -641,11 +694,7 @@ impl Engine {
                     content_h = content_h.min(limit * self.line_height_of(index, font_size));
                 }
             }
-            content_h = clamp_to(
-                content_h,
-                style::resolved(&style::text_of(&style_value, "minHeight"), 0.0, font_size),
-                style::resolved(&style::text_of(&style_value, "maxHeight"), 0.0, font_size),
-            );
+            content_h = clamp_to(content_h, min_h_css, max_h_css);
         }
 
         let rect = [border_x, border_y, content_w + chrome, content_h + chrome_v];
@@ -956,7 +1005,7 @@ impl Engine {
         for (ch, advance, original) in &chars {
             if *ch == '\n' && preserve {
                 if open && *original > start_original {
-                    push_unit(items, &template, run, offset, start_original, *original, width, unit_space);
+                    push_unit(items, &template, run, offset, start_original, *original, width, unit_space, strut);
                 }
                 let mut forced = template.clone();
                 forced.run = Some(run);
@@ -978,7 +1027,7 @@ impl Engine {
                 None => false,
             };
             if open && breakable {
-                push_unit(items, &template, run, offset, start_original, *original, width, unit_space);
+                push_unit(items, &template, run, offset, start_original, *original, width, unit_space, strut);
                 start_original = *original;
                 unit_space = space;
                 width = 0.0;
@@ -992,7 +1041,7 @@ impl Engine {
             prev = Some(*ch);
         }
         if open {
-            push_unit(items, &template, run, offset, start_original, total, width, unit_space);
+            push_unit(items, &template, run, offset, start_original, total, width, unit_space, strut);
         }
     }
 
@@ -1049,6 +1098,8 @@ impl Engine {
                             continue;
                         }
                         let units = advances.filter(|list| !list.is_empty());
+                        // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
+                        let blank_text = text.as_ref().map(|value| value.trim().is_empty()).unwrap_or(false);
                         // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
                         let natural = natural_line_height.or(normal_line_height);
                         match (text, units) {
@@ -1062,8 +1113,20 @@ impl Engine {
                                     item.ascent = line_ascent;
                                     item.descent = strut - line_ascent;
                                 }
-                                item.is_space = trim_width == Some(0.0) && width > 0.0;
+                                // 纯空白段（span 之间的换行缩进）：平台给的 ascent/descent 是 0/0，
+                                // 走半行距公式会得到 (strut/2, strut/2)，再和 strut 自身的上沿 68
+                                // 取 max，行盒就涨成 68+40.32=108.32（该是 80.64）。
+                                // 空白段对行盒的贡献就是容器 strut 本身。
+                                item.is_space = (trim_width == Some(0.0) || blank_text) && width > 0.0;
                                 item.space = item.is_space;
+                                if item.is_space {
+                                    // 用**容器**的 strut 上沿：空白段自己的 strutAscent 常缺（没有墨迹），
+                                    // 拿 0.8*strut 兜底会和容器上沿 68 取 max，行盒仍多出 3.5px。
+                                    let (sa, _) = self.strut_of(index, font_size);
+                                    item.ascent = if sa > 0.0 { sa } else { strut * 0.8 };
+                                    item.descent = strut - item.ascent;
+                                    item.line_metrics = Some((item.ascent, item.descent));
+                                }
                                 item.run = Some(run);
                                 item.start = offset;
                                 item.end = offset;
@@ -2129,6 +2192,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             chrome_main: f32,
             /// 交叉轴上的内边距 + 边框：行高与对齐按**边框盒**算，强制尺寸按内容盒传。
             chrome_cross: f32,
+            /// 主轴 margin:auto：CSS Flexbox §9.5，先于 justify-content 吸收剩余空间。
+            margin_auto_lead: bool,
+            margin_auto_trail: bool,
             /// 匿名文字 item：字符区间与行盒上沿（要回填行盒给绘制端）。
             span: Option<(usize, usize, usize, f32)>,
         }
@@ -2216,6 +2282,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         main: entry.width,
                         main_lead: 0.0,
                         main_trail: 0.0,
+                        margin_auto_lead: false,
+                        margin_auto_trail: false,
                         cross_lead: 0.0,
                         cross_trail: 0.0,
                         cross_css: entry.cross,
@@ -2231,6 +2299,13 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
             let kid_margin = edges(&kid_style, "margin", cw, kid_font);
+            // margin:auto 在主轴上要先于 justify-content 吸收剩余空间（CSS Flexbox §9.5），
+            // 不能靠 layout_box 里那条**块级**居中规则——那是按整行宽减自身宽算的，
+            // 会把 .progress-note 推到行外 122px。
+            let auto_left = style::text_of(&kid_style, "marginLeft") == "auto";
+            let auto_right = style::text_of(&kid_style, "marginRight") == "auto";
+            let auto_top = style::text_of(&kid_style, "marginTop") == "auto";
+            let auto_bottom = style::text_of(&kid_style, "marginBottom") == "auto";
             let kid_padding = edges(&kid_style, "padding", cw, kid_font);
             let kid_border = border_edges(&kid_style, cw, kid_font);
             let grow = style::resolved_px(&kid_style, "flexGrow", 0.0, kid_font);
@@ -2286,6 +2361,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 align,
                 chrome_main,
                 chrome_cross,
+                margin_auto_lead: if row_axis { auto_left } else { auto_top },
+                margin_auto_trail: if row_axis { auto_right } else { auto_bottom },
                 span: None,
             });
         }
@@ -2346,6 +2423,17 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             lines.push(current);
         }
 
+        if let Ok(want) = std::env::var("TYPORA_FLEX_PATH") {
+            if self.nodes[index].path == want {
+                eprintln!("[fx] path={} cw={:.2} ch={:.2} limit={:.2} wrap={} lines={} items={}", self.nodes[index].path, cw, ch, main_extent, wrap, lines.len(), items.len());
+                for (slot, item) in items.iter().enumerate() {
+                    eprintln!("[fx]   item#{} node={:?} main={:.2} lead={:.2} trail={:.2} grow={:.2} cross_css={:?}", slot, item.node, item.main, item.main_lead, item.main_trail, item.grow, item.cross_css);
+                }
+                for (line_index, line) in lines.iter().enumerate() {
+                    eprintln!("[fx]   line#{} slots={:?}", line_index, line);
+                }
+            }
+        }
         // 每行分配剩余主轴向空间。
         for line in &lines {
             let mut total = 0.0f32;
@@ -2425,6 +2513,23 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             }
             let gaps = if count > 1 { gap_main * (count as f32 - 1.0) } else { 0.0 };
             let rest = (limit - main_used - gaps).max(0.0);
+            // CSS Flexbox §9.5：这一行的 auto 外边距先平分剩余空间，剩下的才交给 justify-content。
+            // 打砖块/水果忍者的 .progress-note（margin-left:auto）就是这条。
+            let mut auto_units = 0usize;
+            for slot in line {
+                if items[*slot].margin_auto_lead { auto_units += 1; }
+                if items[*slot].margin_auto_trail { auto_units += 1; }
+            }
+            let rest = if auto_units > 0 && rest > 0.01 {
+                let each = rest / auto_units as f32;
+                for slot in line {
+                    if items[*slot].margin_auto_lead { items[*slot].main_lead = each; }
+                    if items[*slot].margin_auto_trail { items[*slot].main_trail = each; }
+                }
+                0.0
+            } else {
+                rest
+            };
             let (mut start, mut between) = (0.0f32, 0.0f32);
             match justify.as_str() {
                 "flex-end" | "end" | "right" => start = rest,
