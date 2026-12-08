@@ -46,6 +46,24 @@ for (const node of golden.nodes) {
     natural
   });
 }
+// background-image: url(...)：渲染是同步的，先把所有 url 解码成纹理再上屏。
+const bgImages = new Map();
+const urlPattern = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]+))\s*\)/g;
+for (const node of golden.nodes) {
+  const raw = String((node.style || {}).backgroundImage || "");
+  if (!raw.includes("url(")) continue;
+  for (const match of raw.matchAll(urlPattern)) {
+    const url = String(match[1] != null ? match[1] : (match[2] != null ? match[2] : match[3]) || "").trim();
+    if (bgImages.has(url)) continue;
+    const image = new Image();
+    image.src = url;
+    try { await image.decode(); } catch { continue; }
+    if (!image.naturalWidth) continue;
+    bgImages.set(url, { texture: renderer.createTexture(image), natural: [image.naturalWidth, image.naturalHeight] });
+  }
+}
+renderer.setBackgroundImages(bgImages);
+
 // 文字：先按所有行把字形光栅化进图集、一次上传，再逐行算贴块。
 // 贴块坐标是页面坐标，画的时候叠在节点的 world matrix 里，所以变换/裁剪/opacity 都自动生效。
 const atlas = createGlyphAtlas();

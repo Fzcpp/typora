@@ -59,6 +59,17 @@ const caseServer = createServer(serve(path.join(switchDir, "conformance", "cases
 await new Promise((resolve) => caseServer.listen(0, "127.0.0.1", resolve));
 const casePort = caseServer.address().port;
 
+// 交互用例：判定集在 switch/conformance/cases.json 里声明 clicks，v1 的对拍会用
+// 相同的坐标点一遍。这里必须同样点，否则抽出的运行时表是「没点过」的状态。
+const CASE_CLICKS = (() => {
+  const file = path.join(switchDir, 'conformance', 'cases.json');
+  if (!existsSync(file)) return new Map();
+  const index = JSON.parse(readFileSync(file, 'utf8'));
+  return new Map((index.cases || [])
+    .filter((entry) => Array.isArray(entry.clicks) && entry.clicks.length)
+    .map((entry) => [entry.id, entry.clicks]));
+})();
+
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
 const cases = args.all
   ? readdirSync(path.join(root, "golden")).filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -5)).sort()
@@ -80,6 +91,10 @@ for (const id of cases) {
   page.on("pageerror", (error) => errors.push(String(error && error.message)));
   await page.goto("http://127.0.0.1:" + casePort + "/" + id + "/index.html", { waitUntil: "load" });
   await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
+  for (const [x, y] of CASE_CLICKS.get(id) || []) {
+    await page.mouse.click(x, y);
+    await page.waitForTimeout(80);
+  }
   // 与黄金同一状态：参考图是冻结动画后抽的，采样前也要冻住，否则比的是不同帧。
   await page.addStyleTag({ content: "*{animation:none!important;transition:none!important}" });
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));

@@ -1108,6 +1108,90 @@ export function createRectRenderer(gl, width, height) {
     currentTransform = savedTransform;
   };
 
+  // background-image: url(...) 的纹理。图片必须由调用方预解码（渲染是同步的），
+  // 这里只按 url 查表；查不到就当作这一层没画。
+  let backgroundImages = new Map();
+  const setBackgroundImages = (images) => { backgroundImages = images || new Map(); };
+
+  /** background-size 的单个轴：auto 用源图尺寸，百分比按定位区域。 */
+  const sizeAxisFor = (token, area, auto) => {
+    const text = String(token == null ? "auto" : token).trim().toLowerCase();
+    if (!text || text === "auto") return auto;
+    const number = Number.parseFloat(text);
+    if (!Number.isFinite(number)) return auto;
+    return text.endsWith("%") ? (area * number) / 100 : number;
+  };
+
+  /** background-position 的单个轴：百分比按 (区域 - 尺寸) 的 CSS 规则。 */
+  const positionAxisFor = (token, area, size) => {
+    const text = String(token == null ? "" : token).trim().toLowerCase();
+    if (!text) return 0;
+    if (text === "left" || text === "top") return 0;
+    if (text === "center") return (area - size) / 2;
+    if (text === "right" || text === "bottom") return area - size;
+    const number = Number.parseFloat(text);
+    if (!Number.isFinite(number)) return 0;
+    return text.endsWith("%") ? ((area - size) * number) / 100 : number;
+  };
+
+  /** 一个图片背景层：cover/contain/auto + position + repeat，按圆角裁剪。 */
+  const drawImageLayer = (rect, radii, style, url, size, position, repeat) => {
+    const entry = backgroundImages.get(url);
+    if (!entry) return false;
+    const originRect = backgroundBox(rect, style, "backgroundOrigin");
+    const [naturalW, naturalH] = entry.natural;
+    const keyword = String(size || "auto").trim().toLowerCase();
+    let tileW = naturalW;
+    let tileH = naturalH;
+    if (keyword === "cover" || keyword === "contain") {
+      const scale = keyword === "cover"
+        ? Math.max(originRect[2] / naturalW, originRect[3] / naturalH)
+        : Math.min(originRect[2] / naturalW, originRect[3] / naturalH);
+      tileW = naturalW * scale;
+      tileH = naturalH * scale;
+    } else if (keyword !== "auto") {
+      const parts = keyword.split(/\s+/);
+      tileW = sizeAxisFor(parts[0], originRect[2], naturalW);
+      tileH = parts[1] == null ? tileW * (naturalH / naturalW) : sizeAxisFor(parts[1], originRect[3], naturalH);
+    }
+    if (!(tileW > 0) || !(tileH > 0)) return false;
+    const positionParts = String(position || "0% 0%").trim().split(/\s+/);
+    const offsets = [
+      positionAxisFor(positionParts[0], originRect[2], tileW),
+      positionAxisFor(positionParts[1] != null ? positionParts[1] : "center", originRect[3], tileH)
+    ];
+    const repeatText = String(repeat || "repeat").trim().toLowerCase();
+    const tiles = [];
+    if (repeatText === "no-repeat") tiles.push(offsets);
+    else {
+      const along = repeatText !== "repeat-y";
+      const across = repeatText !== "repeat-x";
+      const startX = along ? offsets[0] - Math.ceil(offsets[0] / tileW) * tileW : offsets[0];
+      const startY = across ? offsets[1] - Math.ceil(offsets[1] / tileH) * tileH : offsets[1];
+      for (let y = startY; y < originRect[3]; y += tileH) {
+        if (y + tileH <= 0) continue;
+        for (let x = startX; x < originRect[2]; x += tileW) {
+          if (x + tileW <= 0) continue;
+          tiles.push([x, y]);
+          if (!along) break;
+        }
+        if (!across) break;
+      }
+    }
+    const clipStyle = { borderRadius: style.borderRadius };
+    setClip([{ rect, style: clipStyle }]);
+    for (const [x, y] of tiles) {
+      fillTexture(
+        [originRect[0] + x, originRect[1] + y, tileW, tileH],
+        entry.texture,
+        [0, 0, 1, 1],
+        { natural: [naturalW, naturalH] }
+      );
+    }
+    setClip(null);
+    return true;
+  };
+
   const drawBackgrounds = (rect, radii, style, force) => {
     // background-clip:text 需要字形遮罩（T2）；现在画整盒会把标题变成一条渐变块。
     if (!force && String(style.backgroundClip || "").includes("text")) return false;
@@ -1123,6 +1207,14 @@ export function createRectRenderer(gl, width, height) {
       const size = sizes[index] || "auto";
       const position = positions[index] || "0% 0%";
       const repeat = repeats[index] || "repeat";
+      // 图片层：编译器与运行时都能给出 url(...)，渐变解析器认不出它。
+      // 三种写法分开处理：data URL 里常嵌另一种引号（svg 的 xmlns='…'）。
+      const urlMatch = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]+))\s*\)/.exec(image);
+      if (urlMatch) {
+        const url = urlMatch[1] != null ? urlMatch[1] : (urlMatch[2] != null ? urlMatch[2] : urlMatch[3]);
+        if (drawImageLayer(rect, radii, style, String(url || "").trim(), size, position, repeat)) painted = true;
+        continue;
+      }
       if (size === "auto" && position === "0% 0%" && repeat === "repeat") {
         const spec = parseGradients(image, rect)[0];
         if (spec) { fillGradient(rect, radii, spec); painted = true; }
@@ -1156,6 +1248,7 @@ export function createRectRenderer(gl, width, height) {
     fill,
     border,
     setClip,
+    setBackgroundImages,
     createTexture,
     // options.skipBox / skipText：分阶段绘制用（块背景一遍、行内层含文字一遍）。
     draw(rect, style, bitmap, content, transform, glyphs, options = {}) {
@@ -1196,7 +1289,23 @@ export function createRectRenderer(gl, width, height) {
         if (!shadow.inset || shadow.spread <= 0) continue;
         const tint = parseColorAlpha(shadow.color);
         if (tint[3] <= 0) continue;
-        insetFill(rect, tint, radii, shadow);
+        // Chrome 的内阴影从**边框外沿**开始画：孔 = 边框 + spread。只按 spread
+        // 内缩时，2px 边框 + 2px 环会算成 2px（css-var 的环少了整整 2px）。
+        const borderOf = (name) => {
+          const value = Number.parseFloat(String(style[name] != null ? style[name] : style.borderWidth));
+          return Number.isFinite(value) ? Math.max(0, value) : 0;
+        };
+        insetFill(rect, tint, radii, {
+          spread: shadow.spread,
+          ox: shadow.ox,
+          oy: shadow.oy,
+          insets: {
+            left: borderOf("borderLeftWidth") + shadow.spread,
+            top: borderOf("borderTopWidth") + shadow.spread,
+            right: borderOf("borderRightWidth") + shadow.spread,
+            bottom: borderOf("borderBottomWidth") + shadow.spread
+          }
+        });
       }
       if (!skipBox && bitmap) {
         const box = objectBox(style, content || rect, bitmap.natural);
