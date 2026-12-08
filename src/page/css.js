@@ -115,6 +115,15 @@ export function cssStyleOf(style = {}) {
       out.backgroundColor = background.color;
     }
   }
+  // letter-spacing 的 em 必须换成 px：canvas 的 ctx.letterSpacing 只认长度单位，
+  // 传 ".02em" 会被静默忽略——文本因此每个字符窄 0.34px（按钮宽 129 而非 131）。
+  if (typeof out.letterSpacing === "string") {
+    const em = /^(-?[\d.]+)em$/.exec(out.letterSpacing.trim());
+    if (em) {
+      const size = Number.parseFloat(String(out.fontSize));
+      if (Number.isFinite(size)) out.letterSpacing = Number(em[1]) * size + "px";
+    }
+  }
   if (out.backgroundColor == null) out.backgroundColor = "transparent";
   // `inherit` 不是颜色值：留给上层解析（沿树继承），别当黑色画。
   for (const key of ["color", "backgroundColor", "backgroundImage"]) {

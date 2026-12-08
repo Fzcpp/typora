@@ -93,6 +93,11 @@ export function resolveViewportUnits(style, viewport) {
     if (typeof px === "number") { style.fontSize = px + "px"; fontSize = px; }
   }
   if (!Number.isFinite(fontSize) || fontSize <= 0) fontSize = 16;
+  // 内核按 px 读字距；em 留到内核会被当 0（文本宽度整体偏窄）。
+  if (typeof style.letterSpacing === "string") {
+    const em = /^(-?[\d.]+)em$/.exec(style.letterSpacing.trim());
+    if (em) style.letterSpacing = Number(em[1]) * fontSize + "px";
+  }
   for (const key of Object.keys(style)) {
     const value = style[key];
     if (typeof value !== "string" || !VIEWPORT_UNIT_RE.test(value)) continue;
