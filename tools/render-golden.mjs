@@ -83,7 +83,12 @@ const browser = await chromium.launch({
   headless: true,
   ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {})
 });
-const page = await browser.newPage({ viewport: { width: 800, height: 600 }, deviceScaleFactor: 1 });
+// 视口跟黄金走：判定集固定 800x600，但游戏整页是别的尺寸（1334x750），
+// 写死会让画布尺寸和参考图对不上。
+const goldenViewport = (() => {
+  try { return JSON.parse(readFileSync(goldenFile, "utf8")).viewport || null; } catch { return null; }
+})();
+const page = await browser.newPage({ viewport: goldenViewport || { width: 800, height: 600 }, deviceScaleFactor: 1 });
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });
