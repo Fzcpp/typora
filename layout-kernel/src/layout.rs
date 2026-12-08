@@ -91,6 +91,17 @@ fn grid_align_keyword(value: &str) -> &'static str {
     }
 }
 
+/// align-content / justify-content 归一化：normal 在 grid 里等价 stretch。
+fn grid_content_keyword(value: &str) -> &'static str {
+    match value {
+        "" | "normal" | "stretch" => "stretch",
+        "start" | "flex-start" | "left" | "top" => "start",
+        "end" | "flex-end" | "right" | "bottom" => "end",
+        "center" | "safe center" | "unsafe center" => "center",
+        _ => "stretch",
+    }
+}
+
 /// flex item 的主轴尺寸按 min/max 夹一遍（box-sizing 语义与 layout_box 一致：
 /// border-box 时 min/max 含 padding+border）。
 fn clamp_main_size(style_value: &Value, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32) -> f32 {
@@ -411,6 +422,11 @@ impl Engine {
                 }
             }
             return font_size * 1.2;
+        }
+        // 无单位 line-height 是**倍数**（`font: 14px/1.5` → 21px）。把它当 px 会让
+        // 行盒塌成 1.5px，整块文字挤成一条线。
+        if let Ok(factor) = raw.parse::<f32>() {
+            if factor > 0.0 && factor < 4.0 { return factor * font_size; }
         }
         let value = style::resolved_px(&style_value, "lineHeight", font_size * 1.2, font_size);
         if value > 0.0 { value } else { font_size * 1.2 }
@@ -1506,8 +1522,50 @@ impl Engine {
             row_sizes[cell.row] = row_sizes[cell.row].max(height);
         }
 
-                // 第一趟：按自然尺寸排，只为拿到真实内容高。
-        self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx, cy, ch, font_size, base, index, false);
+                // 剩余空间分配：`align-content` / `justify-content`。
+        //
+        // 默认值 normal 在 grid 里等价 stretch：**auto 轨道**吃掉剩余空间。少这一步，
+        // 单一 auto 轨道就永远等于内容尺寸，`place-items:center` 因此没有着力点——
+        // 羊了个羊的菜单卡会贴在容器左上角，而不是居中。
+        let gaps_w = column_gap * (column_count as f32 - 1.0).max(0.0);
+        let gaps_h = row_gap * (row_count as f32 - 1.0).max(0.0);
+        let used_w: f32 = column_sizes.iter().sum::<f32>() + gaps_w;
+        let used_h: f32 = row_sizes.iter().take(row_count).sum::<f32>() + gaps_h;
+        let mut offset_x = 0.0f32;
+        let mut offset_y = 0.0f32;
+        let free_w = if cw > 0.0 { (cw - used_w).max(0.0) } else { 0.0 };
+        let free_h = if ch > 0.0 { (ch - used_h).max(0.0) } else { 0.0 };
+        if free_w > 0.5 {
+            match grid_content_keyword(&style::keyword(&style_value, "justifyContent", "normal")) {
+                "stretch" => {
+                    let autos: Vec<usize> = columns.iter().enumerate().filter(|(_, spec)| matches!(spec, TrackSpec::Auto)).map(|(index, _)| index).collect();
+                    if !autos.is_empty() {
+                        let share = free_w / autos.len() as f32;
+                        for index in autos { column_sizes[index] += share; }
+                    }
+                }
+                "center" => offset_x = free_w / 2.0,
+                "end" => offset_x = free_w,
+                _ => {}
+            }
+        }
+        if free_h > 0.5 {
+            match grid_content_keyword(&style::keyword(&style_value, "alignContent", "normal")) {
+                "stretch" => {
+                    let autos: Vec<usize> = rows.iter().enumerate().filter(|(_, spec)| matches!(spec, TrackSpec::Auto)).map(|(index, _)| index).collect();
+                    if !autos.is_empty() {
+                        let share = free_h / autos.len() as f32;
+                        for index in autos { row_sizes[index] += share; }
+                    }
+                }
+                "center" => offset_y = free_h / 2.0,
+                "end" => offset_y = free_h,
+                _ => {}
+            }
+        }
+
+        // 第一趟：按自然尺寸排，只为拿到真实内容高。        // 第一趟：按自然尺寸排，只为拿到真实内容高。
+        self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx + offset_x, cy + offset_y, ch, font_size, base, index, false);
 
         // 自动行高回算：容器靠 auto 行定尺时，行高必须由**落位后**的实际外框撑起来。
         // 少了这一步，菜单卡只有 padding 那么高，子盒溢出格子外——底板不画，命中测试
@@ -1532,7 +1590,7 @@ impl Engine {
         }
         // 第二趟：行高已定，stretch 的项这时才撑到行高（居中/靠端也按最终尺寸算）。
         let _ = grew;
-        self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx, cy, ch, font_size, base, index, true);
+        self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx + offset_x, cy + offset_y, ch, font_size, base, index, true);
 
 let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
         if ch > 0.0 { ch } else { total_rows.max(0.0) }
