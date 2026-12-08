@@ -507,6 +507,12 @@ impl Engine {
                 Some(value) => value.max(0.0),
                 None => used_h.max(text_h).max(0.0),
             };
+            // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
+            if let Ok(limit) = style::text_of(&style_value, "webkitLineClamp").parse::<f32>() {
+                if limit > 0.0 {
+                    content_h = content_h.min(limit * self.line_height_of(index, font_size));
+                }
+            }
             content_h = clamp_to(
                 content_h,
                 style::resolved(&style::text_of(&style_value, "minHeight"), 0.0, font_size),
@@ -558,6 +564,52 @@ impl Engine {
         let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
         if let Some(value) = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size) {
             return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
+        }
+        // flex 容器的 max-content 按 inline 序列算：文本段用**裁掉首尾空白**的宽度
+        // （匿名 flex item 就是裁过的，直接拿 text_metrics 会多算一截空白），
+        // 行方向是各 item 之和 + gap；列方向取最宽的那一项。
+        if self.is_flex_container(index) {
+            let row_flex = style::keyword(&style_value, "flexDirection", "row").starts_with("row");
+            let mut single = 0.0f32;
+            let mut total = 0.0f32;
+            let mut count = 0usize;
+            for entry in self.nodes[index].inline.clone().unwrap_or_default() {
+                let outer = match entry {
+                    InlineEntry::Text { width, trim_width, .. } => {
+                        let trimmed = trim_width.unwrap_or(width);
+                        if trimmed <= 0.01 {
+                            continue;
+                        }
+                        trimmed
+                    }
+                    InlineEntry::Element { path } => {
+                        let kid = match self.path_index.get(&path).copied() {
+                            Some(value) => value,
+                            None => continue,
+                        };
+                        if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                            continue;
+                        }
+                        let kid_style = self.style_of(kid);
+                        let kid_font = self.font_size_of(kid, font_size);
+                        let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+                        self.intrinsic_width(kid, containing_width, kid_font)
+                            + kid_margin.horizontal()
+                            + self.intrinsic_chrome(kid, containing_width, kid_font)
+                    }
+                };
+                single = single.max(outer);
+                total += outer;
+                count += 1;
+            }
+            if row_flex {
+                let gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
+                if count > 1 {
+                    total += gap * (count as f32 - 1.0);
+                }
+                return total;
+            }
+            return single;
         }
         let mut widest = 0.0f32;
         if let Some(metrics) = &self.nodes[index].text_metrics {
@@ -1585,8 +1637,11 @@ impl Engine {
         let mut justify = style::keyword(&style_value, "justifyContent", "normal");
         if justify == "normal" || justify == "flow-start" { justify = "flex-start".to_string(); }
         if justify == "flow-end" { justify = "flex-end".to_string(); }
+        // align-items: normal 才算 stretch；flex-start 的计算值是 flow-start，
+        // 它**不是** stretch（写成 stretch 会让 column 容器的子项全部填满宽度）。
         let mut align_items = style::keyword(&style_value, "alignItems", "normal");
-        if align_items == "normal" || align_items == "flow-start" { align_items = "stretch".to_string(); }
+        if align_items.is_empty() || align_items == "normal" { align_items = "stretch".to_string(); }
+        if align_items == "flow-start" { align_items = "flex-start".to_string(); }
         if align_items == "flow-end" { align_items = "flex-end".to_string(); }
         let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
         let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
@@ -1594,6 +1649,9 @@ impl Engine {
         let gap_cross = if row_axis { row_gap } else { column_gap };
         let main_extent = if row_axis { cw } else { ch };
         let cross_extent = if row_axis { ch } else { cw };
+        if std::env::var("TYPORA_DEBUG_FLEX").is_ok() {
+            eprintln!("[flexctx] {} row={} cw={} ch={} align_items={}", self.nodes[index].path, row_axis, cw, ch, align_items);
+        }
 
         struct Item {
             node: Option<usize>,
@@ -1827,14 +1885,17 @@ impl Engine {
                 let value = match item.cross_css {
                     Some(size) => size,
                     None => {
-                        let forced = if row_axis {
-                            Some((item.main, None))
-                        } else {
-                            Some(((cw - item.cross_lead - item.cross_trail).max(0.0), None))
-                        };
                         let kid = match item.node { Some(value) => value, None => continue };
-                        let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, forced);
-                        laid.content[3]
+                        if row_axis {
+                            // 交叉轴是高度：主轴宽度定下来后量内容高。
+                            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, None)));
+                            laid.content[3]
+                        } else {
+                            // 交叉轴是宽度：非 stretch 时取 fit-content，不是填满容器。
+                            let max_content = self.intrinsic_width(kid, cw, font_size);
+                            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((max_content, Some(item.main))));
+                            laid.content[2]
+                        }
                     }
                 };
                 // 行高与对齐按边框盒：content 尺寸 + 交叉轴 chrome。
@@ -2037,7 +2098,10 @@ pub fn run(request: &Request) -> Response {
         let root_style = engine.style_of(root);
         let root_margin = edges(&root_style, "margin", request.viewport.width, 16.0);
         let root_y = engine.escaping_top(root, request.viewport.width, 16.0);
-        engine.layout_box(root, root_margin.left, root_y, request.viewport.width, request.viewport.height, 16.0, None, None);
+        // 根节点没有定位祖先：绝对定位的包含块是**初始包含块**（视口大小的盒），
+        // 不是根元素自己的 padding box（body 高度为 0 时会把 top+bottom 解成 0）。
+        let initial = [0.0, 0.0, request.viewport.width, request.viewport.height];
+        engine.layout_box(root, root_margin.left, root_y, request.viewport.width, request.viewport.height, 16.0, Some(initial), None);
     }
     // 兜底：没被任何容器排到的节点补零盒（Chrome 对它们也给 0 盒），
     // 否则判定会把「路径没产出」算成「缺节点」。
