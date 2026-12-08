@@ -1417,7 +1417,7 @@ export function createRectRenderer(gl, width, height) {
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
         if (skipBox) break;
         const shadow = shadows[index];
-        if (!shadow.inset || shadow.spread <= 0) continue;
+        if (!shadow.inset) continue;
         const tint = parseColorAlpha(shadow.color);
         if (tint[3] <= 0) continue;
         // Chrome 的内阴影从**边框外沿**开始画：孔 = 边框 + spread。只按 spread
@@ -1426,6 +1426,42 @@ export function createRectRenderer(gl, width, height) {
           const value = Number.parseFloat(String(style[name] != null ? style[name] : style.borderWidth));
           return Number.isFinite(value) ? Math.max(0, value) : 0;
         };
+        if (shadow.spread <= 0) {
+          // 只带偏移的内阴影（inset 0 1px 0 rgba(255,255,255,.07)）：形状是内边盒平移 (ox, oy)，
+          // 可见部分 = 内边盒减去平移后的自己 —— 上沿/下沿一道 1px 亮线。
+          // 以前 spread <= 0 直接跳过，羊了个羊面板的这条高光线一条都没画
+          // （判定集看不见：单像素行低于 pixelmatch 阈值，只有逐点数值比对能抓到，见 #90）。
+          if (shadow.blur > 0) continue;
+          const inner = [
+            rect[0] + borderOf("borderLeftWidth"),
+            rect[1] + borderOf("borderTopWidth"),
+            Math.max(0, rect[2] - borderOf("borderLeftWidth") - borderOf("borderRightWidth")),
+            Math.max(0, rect[3] - borderOf("borderTopWidth") - borderOf("borderBottomWidth"))
+          ];
+          const insetX = Math.max(borderOf("borderLeftWidth"), borderOf("borderRightWidth"));
+          const insetY = Math.max(borderOf("borderTopWidth"), borderOf("borderBottomWidth"));
+          const innerRadii = radii.map((radius) => [Math.max(0, radius[0] - insetX), Math.max(0, radius[1] - insetY)]);
+          const hole = [
+            inner[0] + shadow.ox,
+            inner[1] + shadow.oy,
+            inner[2],
+            inner[3]
+          ];
+          gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+          gl.viewport(0, 0, width, height);
+          gl.disable(gl.BLEND);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          // 与 drawShadow 一致：关着混合直写「直通 alpha」进 FBO，合成时再乘一次，
+          // 开着 SRC_ALPHA 写会写成预乘形态、被 composite 又乘一次（30% 白只剩 3%）。
+          fill(inner, [tint[0], tint[1], tint[2]], innerRadii, tint[3]);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ZERO, gl.ZERO);
+          fill(hole, [0, 0, 0], innerRadii, 1);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          composite(targetA.texture);
+          continue;
+        }
         insetFill(rect, tint, radii, {
           spread: shadow.spread,
           ox: shadow.ox,

@@ -5,8 +5,8 @@
     "width": 800,
     "height": 997
   },
-  "percent": 4.85,
+  "percent": 4.75,
   "meanDelta": 3.5,
   "updated": "2026-12-09",
-  "notes": "group opacity + <br> 换行 + 外阴影内侧裁掉之后 5.96% → 5.60% → 5.14% → 4.85%。剩余差异集中在 3D 场景边缘（backdrop 模糊核边缘处理）、提示行与关卡标题的字形（CJK shaping）。",
+  "notes": "group opacity + <br> 换行 + 外阴影内裁 + 偏移型内阴影之后 5.96% → 5.60% → 5.14% → 4.85% → 4.75%。剩余差异集中在 3D 场景边缘（backdrop 模糊核的边缘 clamp）、提示行与关卡标题/标语的字形（CJK shaping）。",
 }
