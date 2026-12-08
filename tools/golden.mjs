@@ -270,11 +270,13 @@ function collect() {
       lh.style.font = font;
       lh.style.lineHeight = cs.lineHeight || "normal";
       lh.textContent = text.replace(/[\r\n]+/g, " ");
+      document.body.appendChild(lh);
+      // 先量盒再插标记：marker 参与行盒计算，先插会把盒撑高、基线读数整体偏移
+      // （96px 字号差 6.8px、13px 差 1px）。
+      const lrect = lh.getBoundingClientRect();
       const lp = document.createElement("span");
       lp.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
       lh.appendChild(lp);
-      document.body.appendChild(lh);
-      const lrect = lh.getBoundingClientRect();
       lineAscent = Math.round((lp.getBoundingClientRect().top - lrect.top) * 100) / 100;
       lineBoxHeight = Math.round(lrect.height * 100) / 100;
       lh.remove();
