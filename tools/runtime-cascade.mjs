@@ -210,7 +210,7 @@ for (const id of cases) {
       };
       walkFull(rootNode, "body", compiled.root);
       const dumpNode = request.nodes.find((node) => node.path === (window.__dumpPath || "")) || null;
-      return { nodes: out, emit, shapes, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
+      return { nodes: out, emit, shapes, request, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
     }, { typoraBase: "http://127.0.0.1:" + typoraPort, switchBase: "http://127.0.0.1:" + switchPort, viewport: golden.viewport, caseId: id });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 140));
@@ -223,6 +223,7 @@ for (const id of cases) {
     const { writeFileSync, mkdirSync } = await import("node:fs");
     mkdirSync(path.dirname(emitFile), { recursive: true });
     writeFileSync(emitFile, JSON.stringify({ version: 0, case: id, viewport: golden.viewport, nodes: report.emit }, null, 1));
+    writeFileSync(emitFile.replace(/\.json$/, ".request.json"), JSON.stringify(report.nodesInRequest ? report.request : {}, null, 1));
   }
   if (args.shapes) {
     for (const entry of report.shapes) shapeCount.set(entry, (shapeCount.get(entry) || 0) + 1);

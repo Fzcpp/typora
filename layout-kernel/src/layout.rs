@@ -268,6 +268,10 @@ impl Engine {
 
     fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
         let lines = self.lines_of.remove(&index).unwrap_or_default();
+        if std::env::var("TYPORA_DEBUG_LINES").is_ok() {
+            let first = lines.first().map(|line| line.baseline).unwrap_or(-1.0);
+            eprintln!("[record] {} lines={} first_baseline={} y={}", self.nodes[index].path, lines.len(), first, rect[1]);
+        }
         self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content, lines });
     }
 

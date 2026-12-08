@@ -281,8 +281,8 @@ float 与 clear、行内格式化（行盒高度、基线、vertical-align、inl
 - **伪元素不占行内位置**：`::before` 的 content 不参与父级的行内流，
   带 inline 伪元素的节点文字起点会偏（`pseudo-content` x 12 vs 34.25）。
 - **表格格内的 vertical-align 只做 baseline/top/bottom 的近似**（`table-cell-align` 差 12px）。
-- **级联路径上裸行内元素的行盒基线会错位**：`out/cascade/text-wrap.json` 里
-  `body/p[4]/span[1]` 的盒与 Chrome 一致（100,319.5,52,35），但行盒基线是 772、真值 347。
-  盒子对、行盒错，说明是「同一个节点被排了两次、后一次的行盒写在了靠后的位置」这类
-  问题，尚未定位。表现：`text-wrap` 在级联路径上 paint 0.06%（连通块 484px），
-  而 Chrome 样式路径是 0.00%。
+- ~~级联路径上裸行内元素的行盒基线错位~~ **已定位并修复**：根因是单位无的 `line-height`。
+  switch 把 `line-height: 34px` 存成数字 34，`styleFor` 原样传给浏览器时，CSS 把它当成
+  **34 倍字号**（26px 字 → 884px 行盒），探针量出的基线跑到 452。修法：数字 ≥ 4 补 px，
+  小于 4 按倍数保留。修后 `text-wrap` 的级联 paint 0.06% → 0.06%（连通块 484px，只剩细边），
+  `line-height-normal` 3.5% → 0.03%。

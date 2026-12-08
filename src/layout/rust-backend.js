@@ -57,6 +57,12 @@ export function styleFor(style = {}) {
       out[key] = String(value);
       continue;
     }
+    // line-height 的数字在 switch 里是 px，但 CSS 的无单位 line-height 是**倍数**：
+    // 原样传下去会被当成 34 倍字号（26px 字 → 884px 行盒）。小数字按倍数保留。
+    if (key === 'lineHeight') {
+      out[key] = value >= 4 ? value + 'px' : String(value);
+      continue;
+    }
     out[key] = LENGTH_KEYS.has(key) ? value + 'px' : String(value);
   }
   return out;
