@@ -21,7 +21,9 @@ document.body.appendChild(canvas);
 
 const gl = canvas.getContext("webgl2", {
   alpha: false,
-  antialias: false,
+  // 旋转/变换过的内容要靠 MSAA 才有边缘覆盖（canvas-in-frame 整块 rotate(-4deg)，
+  // 关掉抗锯齿就是硬台阶）。形状的圆角另有 SDF 覆盖率，两者不冲突。
+  antialias: true,
   depth: false,
   stencil: true,
   preserveDrawingBuffer: true
@@ -145,6 +147,18 @@ const zValue = (node) => {
 };
 
 let drawn = 0;
+// CSS 2.1 附录 E：同一层叠上下文里，**所有块级后代的背景/边框**先画，行内层（含文字）后画。
+// 溢出父盒的行内盒如果按 DOM 顺序画，会被后面兄弟的块背景盖掉（inline-linebox 的 .tall
+// 大字号背景溢出到下一行，蓝框底部就少了 3 行）。这里把「溢出的行内盒」延后到整棵树画完再补。
+const deferredInline = [];
+let deferring = true;
+const overflows = (child, parentRect) => {
+  const rect = child.layout || child.rect;
+  if (!rect || !parentRect) return false;
+  return rect[0] < parentRect[0] - 0.5 || rect[1] < parentRect[1] - 0.5
+    || rect[0] + rect[2] > parentRect[0] + parentRect[2] + 0.5
+    || rect[1] + rect[3] > parentRect[1] + parentRect[3] + 0.5;
+};
 const paint = (node, clips, parentWorld = IDENTITY) => {
   const style = node.style || {};
   const geometry = node.layout || node.rect;
@@ -166,12 +180,24 @@ const paint = (node, clips, parentWorld = IDENTITY) => {
   const kids = children.get(node.path) || [];
   const flow = kids.filter((child) => !isPositioned(child));
   const positioned = kids.filter((child) => isPositioned(child));
-  for (const child of flow) paint(child, next, world);
+  for (const child of flow) {
+    const childStyle = child.style || {};
+    const inlineLevel = String(childStyle.display || "").includes("inline");
+    if (deferring && inlineLevel && overflows(child, geometry)) {
+      deferredInline.push({ node: child, clips: next, world });
+      continue;
+    }
+    paint(child, next, world);
+  }
   // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
   positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
   for (const child of positioned) paint(child, next, world);
 };
 paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
+// 延后补画：此时块背景都在下面了；按延后顺序（DOM 顺序）补上，且不再二次延后。
+deferring = false;
+for (const item of deferredInline) paint(item.node, item.clips, item.world);
+deferredInline.length = 0;
 
 globalThis.__typoraRender = {
   engine: "typora",

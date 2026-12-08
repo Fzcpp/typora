@@ -25,7 +25,7 @@ document.body.appendChild(canvas);
 
 const gl = canvas.getContext("webgl2", {
   alpha: false,
-  antialias: false,
+  antialias: true,
   depth: false,
   stencil: false,
   premultipliedAlpha: false,

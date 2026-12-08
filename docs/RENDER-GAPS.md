@@ -76,12 +76,19 @@ paint 门槛（0.5%）与连通块（16px）会放过「整体位移 1px、圆�
 | 5 | inline-boxes | kbd 圆角变直角 | `border()` 对「圆角 + 各边不等宽」直接退回矩形四边 | **已修**：外圆角环 + 按边内缩的内孔 |
 | 11 | text-mechanics | 字距被压 0.815 倍 | `measure.advances()` 量的是原文，没走 `text-transform` | **已修**：advances 走变换后文本 |
 | 15 | background-layers | 多层背景是直角 | `backgroundClip` 是多层列表，`=== "border-box"` 判等落空 → 圆角清零 | **已修**：按逗号列表逐项判 |
-| 13 | overflow-clip | 圆角裁剪有硬台阶 | 圆角裁剪用模板缓冲，模板是二值的、没有覆盖率 | 待做：裁剪改走离屏目标 + SDF 遮罩 |
-| 16 | border-sides | 虚线段数差一段 | 虚线相位一致（6px 段 / 9px 周期），只有末尾残段处理不同 | 待做：末尾残段按 Chrome 的余量规则补 |
+| 13 | overflow-clip | 圆角裁剪有硬台阶 | 圆角裁剪用模板缓冲（二值）；顺带 MSAA 生效后为 28px | **改善**：44 → 28px，仍待离屏遮罩 |
+| 16 | border-sides | 虚线段数差一段 | 前 20 段逐段对齐；长边上 Chrome 的逐段吸附与我们的定周期会积累偏差。试过「按边长摊平」反而 702 → 1335px，已回退 | 待做：复刻 Chrome 的逐段吸附 |
 | 23 | webgl-context | 两边都没有可见内容 | 用例只验 `getContext("webgl2")`，参考图本来就是空的；两边差异 0px | **无需改** |
-| 24 | background-sizing | 有 1px 细线与角偏差 | 平铺层按 `size/position` 取整的边界差（180x1 一条）；四角同 #13 的裁剪/渐变 AA | 待做：平铺边界按设备像素对齐 |
-| 37 | list-markers | 圆点边缘略糙 | 纯色圆角有 8×8 超采样，但边界量化到 1/64，细看仍比 Chrome 粗 | 待做：改为解析覆盖率（`fwidth`） |
-| 61 | inline-linebox | 蓝框上下沿薄带差 1px | 行盒上沿与 Chrome 差 1px（`vertical-align: middle` 与 inline-flex 基线仍有余量） | 待做：行盒的整数量化规则 |
+| 24 | background-sizing | 有 1px 细线与角偏差 | `background-position` 的定位区域应是 **padding box**（`background-origin`），我们按 `border-box` 算，整体下沉 1px | **已修**：4023 → 0 px |
+| 37 | list-markers | 圆点边缘略糙 | 覆盖率已改解析式（`fwidth`），但圆环仍有 1008px 的 ±0.15 α 差异 | **改善**：1056 → 1008px，待逐像素核对 Skia 的 conic AA |
+| 61 | inline-linebox | 蓝框底部少 3 行 | **绘制顺序**：溢出父盒的行内盒被后面兄弟的块背景盖住；CSS 2.1 E.2 要求块背景全部先画 | **已修**：830 → 698 px（大带子消失），看板 blob 100 → 14px |
+
+### 追加（同轮）
+
+- `#56 canvas-in-frame` 锯齿：WebGL 上下文 `antialias: false`，整块被 `rotate(-4deg)` 旋转后边缘全是硬台阶。改 `antialias: true` 后可见差异降到 **4 px**。
+- `#5 inline-boxes` 的 kbd「阴影方向反了」：`insetFill` 的 hole 偏移在着色器里是**居中坐标**，我按左上角传，结果「上 1px、下 2px」的边框把 2px 边推到了上方。改成 `(left-right)/2, (top-bottom)/2`。
+- 圆角/圆形覆盖率从 8×8 超采样改成解析式（`clamp(0.5 - d)`，SDF 距离本身就是像素单位），去掉三处循环。
+
 
 修完后按可见色差复量：background-layers 100 → **0 px**；text-mechanics 4675 → 3898 px
 （大块消失，剩下的是字形级）；inline-boxes 1554 → 1770 px（kbd 圆角改对后，剩下的集中在

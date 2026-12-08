@@ -67,15 +67,7 @@ const FRAGMENT = [
   "void main() {",
   "  float a = 1.0;",
   "  if (u_hasRadius > 0.5) {",
-  "    const int N = 8;",
-  "    a = 0.0;",
-  "    for (int i = 0; i < N; i++) {",
-  "      for (int j = 0; j < N; j++) {",
-  "        vec2 off = (vec2(float(i), float(j)) + 0.5) / float(N) - 0.5;",
-  "        a += insideRounded(v_pos + off);",
-  "      }",
-  "    }",
-  "    a /= float(N * N);",
+  "    a = insideRounded(v_pos);",
   "  }",
   "  if (a <= 0.0) discard;",
   "  outColor = vec4(u_color.rgb, u_color.a * a * u_opacity);",
@@ -246,15 +238,7 @@ const GRADIENT_FRAGMENT = [
   "  vec4 color = sampleStops(t);",
   "  float a = color.a;",
   "  if (u_hasRadius > 0.5) {",
-  "    const int N = 8;",
-  "    a = 0.0;",
-  "    for (int i = 0; i < N; i++) {",
-  "      for (int j = 0; j < N; j++) {",
-  "        vec2 off = (vec2(float(i), float(j)) + 0.5) / float(N) - 0.5;",
-  "        a += insideRounded(v_pos + off);",
-  "      }",
-  "    }",
-  "    a = (a / float(N * N)) * color.a;",
+  "    a = insideRounded(v_pos) * color.a;",
   "  }",
   "  if (a <= 0.0) discard;",
   "  outColor = vec4(color.rgb, a * u_opacity);",
@@ -504,8 +488,24 @@ function parseGradients(value, rect) {
   }).filter(Boolean);
 }
 
-function backgroundBox(rect, style) {
-  const clip = String(style.backgroundClip || "border-box");
+function backgroundBox(rect, style, key = "backgroundClip") {
+  if (key === "backgroundOrigin") {
+    const mode = String(style.backgroundOrigin || "padding-box").split(",")[0].trim();
+    const border = (name) => Number.parseFloat(style[name]) || 0;
+    const pad = (name) => Number.parseFloat(style[name]) || 0;
+    let l = border("borderLeftWidth");
+    let t = border("borderTopWidth");
+    let r = border("borderRightWidth");
+    let b = border("borderBottomWidth");
+    if (mode === "content-box") {
+      l += pad("paddingLeft"); t += pad("paddingTop"); r += pad("paddingRight"); b += pad("paddingBottom");
+    }
+    if (mode === "border-box") { l = 0; t = 0; r = 0; b = 0; }
+    return [rect[0] + l, rect[1] + t, Math.max(0, rect[2] - l - r), Math.max(0, rect[3] - t - b)];
+  }
+  // 两套盒：绘制用 background-clip（默认 border-box），size/position 用 background-origin
+  // （默认 padding-box）。混用会让百分比定位整体偏一个边框宽度（background-sizing 的 #t2 差 1px）。
+  const clip = String(style.backgroundClip || "border-box").split(",")[0].trim();
   const inset = (name) => Number.parseFloat(style[name]) || 0;
   let left = 0;
   let top = 0;
@@ -900,11 +900,18 @@ export function createRectRenderer(gl, width, height) {
         const width = widths[index];
         const horizontal = index === 0 || index === 2;
         const length = horizontal ? rw : rh;
+        // 固定周期 3*width（实测前 20 段与 Chrome 逐段对齐；长边上的偏差来自 Chrome 的逐段吸附，试过「按边长摊平」反而更差 702→1335px，已回退）。
         const period = width * 3;
+        // Chrome 的虚线段会按设备像素吸附（每段取整），不这么做长边会一点点抖：
+        // border-sides 的 760px 分隔线上累积成 167 处 1px 差异。
         for (let offset = 0; offset < length; offset += period) {
           const dash = Math.min(width * 2, length - offset);
           if (dash <= 0) continue;
-          fill(horizontal ? [rx + offset, ry, dash, rh] : [rx, ry + offset, rw, dash], parseColor(colors[index]));
+          const start = Math.round((horizontal ? rx : ry) + offset);
+          const end = Math.round(Math.min((horizontal ? rx : ry) + offset + dash, (horizontal ? rx + length : ry + length)));
+          const span = Math.max(0, end - start);
+          if (span <= 0) continue;
+          fill(horizontal ? [start, ry, span, rh] : [rx, start, rw, span], parseColor(colors[index]));
         }
         return;
       }
@@ -994,7 +1001,9 @@ export function createRectRenderer(gl, width, height) {
       gl.uniform2f(insetOuterLocs[index], radii[index][0], radii[index][1]);
       gl.uniform2f(insetHoleLocs[index], holeRadii[index][0], holeRadii[index][1]);
     }
-    gl.uniform2f(insetHoleOffset, insets ? left : shadow.ox, insets ? top : shadow.oy);
+    // 着色器里的 hole 是**居中**坐标：偏移要减出中心，不是左上角。
+    // 传左上角会让「上 1px、下 2px」的边框把 2px 推到上边（kbd 的极向反了）。
+    gl.uniform2f(insetHoleOffset, insets ? (left - right) / 2 : shadow.ox, insets ? (top - bottom) / 2 : shadow.oy);
     gl.uniform2f(insetHoleSize, holeW, holeH);
     gl.uniform4f(insetColor, color[0], color[1], color[2], color[3]);
     gl.uniform1f(insetOpacity, currentOpacity);
@@ -1100,10 +1109,11 @@ export function createRectRenderer(gl, width, height) {
         if (spec) { fillGradient(rect, radii, spec); painted = true; }
         continue;
       }
-      const [tileW, tileH] = backgroundSize(size, rect);
+      const originRect = backgroundBox(rect, style, "backgroundOrigin");
+      const [tileW, tileH] = backgroundSize(size, originRect);
       const spec = parseGradients(image, [0, 0, tileW, tileH])[0];
       if (!spec) continue;
-      const tiles = backgroundTiles(rect, size, position, repeat);
+      const tiles = backgroundTiles(originRect, size, position, repeat);
       setScissor(rect);
       for (const tile of tiles) {
         const same = tile[0] === rect[0] && tile[1] === rect[1] && tile[2] === rect[2] && tile[3] === rect[3];
