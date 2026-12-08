@@ -175,7 +175,9 @@ for (const id of cases) {
             if (value.layers && value.layers.length) {
               // 绘制端按顶层逗号切 backgroundImage，每一项都得是图像函数：
               // 把 raw 里前导的颜色 token 摘掉（"#111a24 linear-gradient(...)"）。
-              const raw = String(value.raw || "");
+              // raw 是源码原文，带换行与缩进：夹在逗号之间的片段会以空白开头，
+              // 绘制端按逗号切完若不 trim 就匹配不到渐变函数。规范成单行更稳。
+              const raw = String(value.raw || "").replace(/\s+/g, " ").trim();
               const stripped = raw.replace(/^\s*(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)|transparent)\s+/i, "");
               plain.backgroundImage = stripped || "none";
             }
