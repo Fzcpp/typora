@@ -951,8 +951,19 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height } => {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only } => {
                         let offset = text_offset.unwrap_or(0);
+                        if advance_only {
+                            // 生成内容占位：只推进游标，不发行盒（伪元素盒由判定口径侧直接量）。
+                            let mut item = self.inline_text_item(width, ascent, descent, strut, natural_line_height.or(normal_line_height), strut_ascent);
+                            if line_ascent > 0.0 {
+                                item.ascent = line_ascent;
+                                item.descent = strut - line_ascent;
+                            }
+                            item.run = None;
+                            items.push(item);
+                            continue;
+                        }
                         let units = advances.filter(|list| !list.is_empty());
                         // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
                         let natural = natural_line_height.or(normal_line_height);

@@ -64,6 +64,11 @@ pub enum InlineEntry {
         line_ascent: f32,
         #[serde(default, rename = "lineBoxHeight")]
         line_box_height: f32,
+        /// 只占位、不产出行盒的生成内容（::before / ::after 的文字）：
+        /// 内核不建伪元素盒，但它在父级行内流里占的宽度必须算上，
+        /// 否则父级自己的文字会整体左移（pseudo-content 的 12 vs 34.25）。
+        #[serde(default, rename = "advanceOnly")]
+        advance_only: bool,
         /// 这段文本的**字体自然行高**（按这段文字量，CJK 回退字体才对）：
         /// 半行距 = (line-height − 它) / 2，所以它必须按真实文本量，不能拿 "Hg" 顶替。
         #[serde(default, rename = "naturalLineHeight")]
