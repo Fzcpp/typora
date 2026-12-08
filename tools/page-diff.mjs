@@ -48,9 +48,18 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ?
 const shots = {};
 // --baseline：两边都取原版，量「同一页面两次加载」的噪声（3D 场景在动的话这里会给出下限）。
 const baseline = argv.includes("--baseline");
+// 原版入口不是固定的：羊了个羊是 game.html，其余是 index.html（lowpoly.json 的 entry）。
+// 写死会让「入口不同」的游戏把原版取成 404 白页，像素差直接 100% 并把人引向错误方向。
+const entryOf = (id) => {
+  for (const name of ["game.html", "index.html"]) {
+    if (existsSync(path.join(site, "games", id, name))) return name;
+  }
+  return "index.html";
+};
+const originalUrl = "/games/" + game + "/" + entryOf(game);
 const pages = baseline
-  ? [["original", "/games/" + game + "/game.html"], ["typora", "/games/" + game + "/game.html"]]
-  : [["original", "/games/" + game + "/game.html"], ["typora", "/typora/" + game + "/index.html"]];
+  ? [["original", originalUrl], ["typora", originalUrl]]
+  : [["original", originalUrl], ["typora", "/typora/" + game + "/index.html"]];
 for (const [label, url] of pages) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
   // --skip-text：只关掉 typora 侧的文字绘制，用来量「文字占多少差异」。

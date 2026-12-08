@@ -5,7 +5,7 @@
  * 行内层与文字 → 定位盒。render-golden 那条路吃的是黄金节点数组，这里吃的是运行时
  * 的 UINode 树，所以坐标/裁剪/文字都从活树现取。
  */
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf } from "../text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf } from "../text/glyphs.js";
 import { parseColorAlpha } from "../background.js";
 import { cssStyleOf } from "./css.js";
 
@@ -165,6 +165,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
           const font = fontOf(style);
           const spacing = letterSpacingOf(style);
           const fill = textFillOf(style);
+          const stroke = textStrokeOf(style);
           const planned = [];
           for (const line of lines) {
             // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
@@ -173,9 +174,9 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
             const text = applyTextTransform(raw, style.textTransform);
             if (!text) continue;
             planned.push({ ...line, text });
-            atlas.prepare(font, spacing, text, fill);
+            atlas.prepare(font, spacing, text, fill, stroke);
           }
-          if (planned.length) textPlan.push({ item, font, spacing, fill, lines: planned });
+          if (planned.length) textPlan.push({ item, font, spacing, fill, stroke, lines: planned });
         }
       }
       const kids = (node.children || []).filter(isElement);
@@ -214,7 +215,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       if (!entry) return null;
       const quads = [];
       for (const line of entry.lines) {
-        const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill);
+        const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke);
         for (const quad of run.quads) quads.push(quad);
       }
       return { texture: textTexture, quads, clips: item.clipChain };

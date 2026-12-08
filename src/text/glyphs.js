@@ -76,6 +76,35 @@ const fillOf = (value) => {
 };
 
 /**
+ * 元素样式 → 描边参数（-webkit-text-stroke）。
+ *
+ * 描边必须烘进图集：canvas 的 strokeText 与 DOM 的 text-stroke 是同一套字形管线，
+ * 实测同宽度覆盖率吻合（6px：DOM 5178 / canvas 5183；2px：2472 / 2479）。
+ * 顺序是**先描边后填充**：Chrome 的填充盖在描边的内侧一半之上，反过来边缘会厚一圈。
+ */
+export function textStrokeOf(style = {}) {
+  // Chrome 的计算样式只有长属性；编译产物里则是结构化的 textStroke 简写。
+  // 两条路都认：判定链路吃黄金快照（长属性），生产页面吃编译规则（简写对象）。
+  const longWidth = style.webkitTextStrokeWidth != null ? style.webkitTextStrokeWidth : style.WebkitTextStrokeWidth;
+  if (longWidth != null && longWidth !== "" && longWidth !== "none") {
+    const width = Number.parseFloat(String(longWidth));
+    if (!(width > 0)) return null;
+    const longColor = style.webkitTextStrokeColor != null ? style.webkitTextStrokeColor : style.WebkitTextStrokeColor;
+    return { width, color: longColor ? String(longColor) : (style.color || "#000") };
+  }
+  const raw = style.textStroke != null ? style.textStroke : style.WebkitTextStroke;
+  if (!raw) return null;
+  if (typeof raw === "object") {
+    const width = Number(raw.width);
+    if (!(width > 0)) return null;
+    return { width, color: raw.color == null ? (style.color || "#000") : String(raw.color) };
+  }
+  const width = Number.parseFloat(String(raw));
+  if (!(width > 0)) return null;
+  return { width, color: style.color || "#000" };
+}
+
+/**
  * 元素样式 → 图集填充色。
  * background-clip:text 的字形只当遮罩用（着色器取图集 alpha），文字色是 transparent，
  * 必须用不透明色光栅化，否则遮罩全空、渐变字整条消失。
@@ -142,9 +171,13 @@ export function createGlyphAtlas(options = {}) {
     return widths;
   };
 
-  const cellFor = (font, letterSpacing, ch, bucket, fillRaw) => {
+  const cellFor = (font, letterSpacing, ch, bucket, fillRaw, strokeRaw) => {
     const fill = fillOf(fillRaw);
-    const key = font + "|" + (letterSpacing || "") + "|" + fill + "|" + ch + "|" + bucket;
+    const stroke = strokeRaw ? { width: Number(strokeRaw.width), color: fillOf(strokeRaw.color) } : null;
+    // 描边以字形轮廓为中线向外扩 width/2：cell 要留出这一圈，否则会被裁掉半条边。
+    const grow = stroke && stroke.width > 0 ? Math.ceil(stroke.width / 2) : 0;
+    const key = font + "|" + (letterSpacing || "") + "|" + fill + "|"
+      + (stroke ? "s" + stroke.width + "|" + stroke.color : "") + "|" + ch + "|" + bucket;
     const cached = cells.get(key);
     if (cached) return cached;
     if (overflow) return null;
@@ -153,8 +186,8 @@ export function createGlyphAtlas(options = {}) {
     const m = ctx.measureText(ch);
     const advance = m.width;
     const ink = (m.actualBoundingBoxRight || 0) + (m.actualBoundingBoxLeft || 0);
-    const width = Math.ceil(Math.max(advance, ink)) + PAD * 2;
-    const height = Math.ceil(ascent + descent) + PAD * 2;
+    const width = Math.ceil(Math.max(advance, ink) + grow * 2) + PAD * 2;
+    const height = Math.ceil(ascent + descent + grow * 2) + PAD * 2;
     if (penX + width > page) {
       penX = 0;
       penY += rowHeight;
@@ -165,12 +198,26 @@ export function createGlyphAtlas(options = {}) {
       return null;
     }
     const offset = bucket / BUCKETS;
+    const atX = penX + PAD + grow + offset;
+    const atY = penY + PAD + grow + ascent;
+    // 顺序：先填充、后描边。Chrome 的 -webkit-text-stroke 把描边画在填充**之上**
+    // （内侧一半压住字形边缘）：反过来的话亮色区域会整整宽出一个描边宽度
+    // （实测蓝色 #ff5a6e + 2px 深描边：原版亮区 3-4px，画反了是 5-7px，墨迹 +55%）。
+    // 空心字（color: transparent）两种顺序看不出差别，实心描边字一眼就能看出来。
     ctx.fillStyle = fill;
-    ctx.fillText(ch, penX + PAD + offset, penY + PAD + ascent);
+    ctx.fillText(ch, atX, atY);
+    if (stroke) {
+      ctx.lineWidth = stroke.width;
+      ctx.strokeStyle = stroke.color;
+      // Chrome（Skia）的文字描边用**圆角连接**：默认的 miter 会在笔画折角甩出尖刺，
+      // 把原版本来就有的小缺口填满（实测最大差异块 19×12、22px；换 round 后 11px 通过）。
+      ctx.lineJoin = "round";
+      ctx.strokeText(ch, atX, atY);
+    }
     const cell = {
       x: penX, y: penY, w: width, h: height,
       u0: penX / page, v0: penY / page,
-      advance
+      advance, grow
     };
     cells.set(key, cell);
     version += 1;
@@ -179,10 +226,10 @@ export function createGlyphAtlas(options = {}) {
     return cell;
   };
 
-  const prepare = (font, letterSpacing, text, fill) => {
+  const prepare = (font, letterSpacing, text, fill, stroke) => {
     for (const ch of Array.from(String(text))) {
       if (!ch.trim()) continue;
-      for (let bucket = 0; bucket < BUCKETS; bucket += 1) cellFor(font, letterSpacing, ch, bucket, fill);
+      for (let bucket = 0; bucket < BUCKETS; bucket += 1) cellFor(font, letterSpacing, ch, bucket, fill, stroke);
     }
   };
 
@@ -192,7 +239,7 @@ export function createGlyphAtlas(options = {}) {
    * 落点优先级：Chrome 给的逐字符偏移（line.starts）→ 我们自己量的步进。
    * 自己量的时候用 Chrome 的整行宽度做残差重分配，行尾不会越走越偏。
    */
-  const lineQuads = (font, letterSpacing, line, fill) => {
+  const lineQuads = (font, letterSpacing, line, fill, stroke) => {
     const { ascent } = metrics(font, letterSpacing);
     const widths = cumulative(font, letterSpacing, line.text);
     const chars = Array.from(line.text);
@@ -221,8 +268,8 @@ export function createGlyphAtlas(options = {}) {
           originX = floor;
           bucket = Math.min(BUCKETS - 1, Math.max(0, Math.round((pen - floor) * BUCKETS)));
         }
-        const cell = cellFor(font, letterSpacing, ch, bucket, fill);
-        if (cell) quads.push({ rect: [originX - PAD, top, cell.w, cell.h], uv: [cell.u0, cell.v0, cell.w / page, cell.h / page], color: WHITE_TINT });
+        const cell = cellFor(font, letterSpacing, ch, bucket, fill, stroke);
+        if (cell) quads.push({ rect: [originX - PAD - cell.grow, top - cell.grow, cell.w, cell.h], uv: [cell.u0, cell.v0, cell.w / page, cell.h / page], color: WHITE_TINT });
       }
       x += advance;
     }

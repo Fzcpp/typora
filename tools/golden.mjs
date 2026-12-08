@@ -71,6 +71,9 @@ function collect() {
     "borderTopColor", "borderRightColor", "borderBottomColor", "borderLeftColor",
     "borderTopStyle", "borderRightStyle", "borderBottomStyle", "borderLeftStyle",
     "borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius",
+    // -webkit-text-stroke：Chrome 不暴露简写，只有两个长属性。快照缺了它，
+    // 空心描边字（color: transparent）在判定链路里就是整段消失。
+    "webkitTextStrokeWidth", "webkitTextStrokeColor",
     "backgroundClip", "backgroundOrigin", "backgroundSize", "backgroundPosition", "backgroundRepeat",
     "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight",
     "color", "backgroundColor", "backgroundImage", "borderRadius",

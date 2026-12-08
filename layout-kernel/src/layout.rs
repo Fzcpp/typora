@@ -208,7 +208,13 @@ fn parse_line(start: &str, end: &str) -> (Option<usize>, usize) {
     let end_value = end.trim();
     let start_index = start_value.parse::<usize>().ok();
     if let Some(index) = start_index {
-        let span = span_of(end_value);
+        // `1 / 3` 是**起止线**（跨 2 行），不是 `span 2` 的写法。只认 span 会把跨行项
+        // 当单行：水果忍者的模式卡里 glyph 是 `grid-row: 1 / 3`，退化成单行后卡片
+        // 多出一行，高 125.5 而非 80.3，把整块内容顶高 27px。
+        let span = match end_value.parse::<usize>() {
+            Ok(end_index) => end_index.saturating_sub(index).max(1),
+            Err(_) => span_of(end_value),
+        };
         return (Some(index), span);
     }
     // 只写 `grid-column: span 2` 时 end 是 span，起点仍然 auto。
@@ -1438,7 +1444,15 @@ impl Engine {
         };
 
         let mut column_count = columns.len();
-        // 先放显式项（行列都有号）；再看只定行或只定列；最后自动。
+        // 按 CSS Grid §8.5 的自动放置顺序：
+        //   1) 行列都有号的先落位；
+        //   2) 只定行的：行固定，列从 0 找第一个放得下的；
+        //   3) 其余（自动 + 只定列）**按文档顺序**走同一个游标。
+        //
+        // 第 3 步不能拆成「先放只定列的、再放自动的」——那会让只定列的子项插到
+        // 它前面的自动项之前。水果忍者的模式卡就是反例：glyph(grid-row:1/3)、
+        // copy(自动)、best(grid-column:2)；提前放 best 会把它按在第 2 列第 1 行，
+        // copy 掉到第 1 列第 2 行，整张卡多一行（高 101.5 而非 80.3，整块内容顶高 14px）。
         let mut placed: Vec<usize> = Vec::new();
         for (slot, cell) in cells.iter().enumerate() {
             if cell.explicit_col && cell.explicit_row {
@@ -1450,25 +1464,11 @@ impl Engine {
         let mut row_count = occupied.len();
         for slot in 0..cells.len() {
             if placed.contains(&slot) { continue; }
-            let (col, col_span, row_span, explicit_col) = {
+            let (row, row_span, col_span, explicit_row, explicit_col) = {
                 let cell = &cells[slot];
-                (cell.col, cell.col_span, cell.row_span, cell.explicit_col)
+                (cell.row, cell.row_span, cell.col_span, cell.explicit_row, cell.explicit_col)
             };
-            if !explicit_col { continue; }
-            let mut row = 0usize;
-            while !free(&occupied, row, col, row_span, col_span) { row += 1; }
-            cells[slot].row = row;
-            column_count = column_count.max(col + col_span);
-            take(&mut occupied, row, col, row_span, col_span);
-            placed.push(slot);
-        }
-        for slot in 0..cells.len() {
-            if placed.contains(&slot) { continue; }
-            let (row, row_span, col_span, explicit_row) = {
-                let cell = &cells[slot];
-                (cell.row, cell.row_span, cell.col_span, cell.explicit_row)
-            };
-            if !explicit_row { continue; }
+            if !explicit_row || explicit_col { continue; }
             let mut col = 0usize;
             while !free(&occupied, row, col, row_span, col_span) { col += 1; }
             cells[slot].col = col;
@@ -1476,15 +1476,29 @@ impl Engine {
             take(&mut occupied, row, col, row_span, col_span);
             placed.push(slot);
         }
-        // 自动填充：行优先，从左到右找第一个放得下的位置。
+        // 自动填充：行优先，从左到右找第一个放得下的位置（只定列的项把游标移到那一列）。
         let mut cursor_row = 0usize;
         let mut cursor_col = 0usize;
         for slot in 0..cells.len() {
             if placed.contains(&slot) { continue; }
-            let (col_span, row_span) = {
+            let (col_span, row_span, explicit_col, cell_col) = {
                 let cell = &cells[slot];
-                (cell.col_span, cell.row_span)
+                (cell.col_span, cell.row_span, cell.explicit_col, cell.col)
             };
+            if explicit_col {
+                // 游标列往回退就换行，然后在这一列向下找空位（sparse 语义）。
+                if cell_col < cursor_col { cursor_row += 1; }
+                cursor_col = cell_col;
+                let mut explicit_row_at = cursor_row;
+                while !free(&occupied, explicit_row_at, cursor_col, row_span, col_span) { explicit_row_at += 1; }
+                cells[slot].row = explicit_row_at;
+                cells[slot].col = cursor_col;
+                column_count = column_count.max(cursor_col + col_span);
+                take(&mut occupied, explicit_row_at, cursor_col, row_span, col_span);
+                cursor_row = explicit_row_at;
+                placed.push(slot);
+                continue;
+            }
             let mut row = cursor_row;
             let mut col = cursor_col;
             loop {

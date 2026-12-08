@@ -141,6 +141,20 @@ export function cssStyleOf(style = {}) {
       if (Number.isFinite(size)) out.letterSpacing = Number(em[1]) * size + "px";
     }
   }
+  // -webkit-text-stroke 在编译产物里是结构化对象（{width, color}）：textOf 对没有 raw
+  // 的对象返回 null，整条描边被丢掉——空心标题（color: transparent）于是整段消失
+  // （水果忍者的标题「水果」二字）。这里原样透传，绘制端按 {width, color} 读。
+  const stroke = style && (style.textStroke || style.WebkitTextStroke);
+  if (stroke) {
+    if (typeof stroke === "object") {
+      const width = Number.parseFloat(String(stroke.width));
+      if (Number.isFinite(width) && width > 0) {
+        out.textStroke = { width, color: String(stroke.color == null ? "currentColor" : stroke.color) };
+      }
+    } else {
+      out.textStroke = String(stroke);
+    }
+  }
   if (out.backgroundColor == null) out.backgroundColor = "transparent";
   // `inherit` 不是颜色值：留给上层解析（沿树继承），别当黑色画。
   for (const key of ["color", "backgroundColor", "backgroundImage"]) {
