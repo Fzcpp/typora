@@ -131,6 +131,30 @@ for (const id of cases) {
         };
         // replaced 元素的固有尺寸由平台层给（生产里是 dom/canvas.js 维护 intrinsicSize）。
         const tag = node.tag;
+        // 变换：矩阵与原点（生产里由 switch 的 css/transform.js 从 style 算，这里先取计算值）。
+        const cs = getComputedStyle(element);
+        const transform = String(cs.transform || "none");
+        if (transform !== "none" && transform.indexOf("(") > 0) {
+          const inside = transform.slice(transform.indexOf("(") + 1, transform.lastIndexOf(")"));
+          const nums = inside.split(",").map(Number);
+          if (transform.indexOf("matrix3d") === 0) node.matrix = [nums[0], nums[1], nums[4], nums[5], nums[12], nums[13]];
+          else node.matrix = nums;
+          const parts = String(cs.transformOrigin || "").split(" ").map(Number.parseFloat);
+          node.origin = [Number.isFinite(parts[0]) ? parts[0] : 0, Number.isFinite(parts[1]) ? parts[1] : 0];
+        }
+        // 纹理来源：canvas 的绘制缓冲、img 的位图。生产里这是平台层的纹理上传。
+        if (tag === "canvas") {
+          try { node.bitmap = element.toDataURL(); node.natural = [element.width, element.height]; } catch { /* 跨源或空缓冲 */ }
+        } else if (tag === "img" && element.naturalWidth) {
+          try {
+            const buffer = document.createElement("canvas");
+            buffer.width = element.naturalWidth;
+            buffer.height = element.naturalHeight;
+            buffer.getContext("2d").drawImage(element, 0, 0);
+            node.bitmap = buffer.toDataURL();
+            node.natural = [element.naturalWidth, element.naturalHeight];
+          } catch { /* 图片加载失败就跳过，diff 会暴露 */ }
+        }
         if (tag === "canvas") node.intrinsicSize = { width: element.width || 300, height: element.height || 150 };
         else if (tag === "img" && element.naturalWidth) node.intrinsicSize = { width: element.naturalWidth, height: element.naturalHeight };
         else if (tag === "video") node.intrinsicSize = { width: element.videoWidth || 300, height: element.videoHeight || 150 };
@@ -195,7 +219,9 @@ for (const id of cases) {
           contentLayout: [content.x, content.y, content.w, content.h],
           content: [content.x, content.y, content.w, content.h],
           lines,
-          painted: style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity ?? 1) > 0 && box.w * box.h > 0
+          painted: style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity ?? 1) > 0 && box.w * box.h > 0,
+          ...(node.bitmap ? { bitmap: node.bitmap, natural: node.natural } : {}),
+          ...(node.matrix ? { matrix: node.matrix, origin: node.origin } : {})
         });
         const counters = new Map();
         for (const child of node.children) {
