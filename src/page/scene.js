@@ -27,6 +27,13 @@ const zValue = (style) => {
   return Number.isFinite(value) ? value : 0;
 };
 
+/** 元素自己的 opacity，缺省/非法一律按 1（空串 parseFloat 是 NaN，会把整棵子树画没）。 */
+export const opacityOf = (style) => {
+  const value = Number.parseFloat(String(style && style.opacity != null ? style.opacity : 1));
+  if (!Number.isFinite(value)) return 1;
+  return value < 0 ? 0 : (value > 1 ? 1 : value);
+};
+
 /** 元素自己的文本（各 #text 子节点按顺序拼接，与 rust-backend 的 text 口径一致）。 */
 export function ownTextOf(node) {
   // 必须走 childNodes：`children` 只含元素，文本节点会被整个漏掉（行文本切成空串，
@@ -104,16 +111,21 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
     const items = [];
     const textPlan = [];
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000") => {
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1) => {
       if (!isElement(node)) return;
       const geometry = boxOf(node);
       const style = styleOfNode(node);
       if (!style.color) style.color = inheritedColor;
       const childColor = style.color;
       if (!geometry) return;
+      // opacity 是**整组**属性：祖先的 .42 要一路乘到子树（Chrome 先把子树画进离屏缓冲再整体压暗）。
+      // 只在元素自己的盒上乘时，卡的背景看起来一样（单层 alpha 相乘等价），
+      // 但里面的文字与徽标仍是全亮——锁定卡的文字因此差 119/255。
+      const ownOpacity = opacityOf(style);
+      const groupOpacity = inheritedOpacity * ownOpacity;
       const visible = String(style.display || "block") !== "none"
         && String(style.visibility || "visible") !== "hidden"
-        && Number.parseFloat(String(style.opacity ?? 1)) > 0
+        && groupOpacity > 0
         && geometry[2] > 0 && geometry[3] > 0;
       const ownInline = String(style.display || "").includes("inline");
       const ownClip = /^(hidden|clip|auto|scroll)$/.test(String(style.overflow || "visible"))
@@ -125,6 +137,8 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       if (visible) {
         const item = {
           node, geometry, content: contentBox, style, clipChain: clips,
+          // 只传**祖先**累积透明度；本元素自己的 opacity 由 renderer.draw 乘，避免重复。
+          ancestorOpacity: inheritedOpacity,
           inlineLevel: ownInline || insideInline,
           positioned: insidePositioned || isPositioned(style)
         };
@@ -150,9 +164,9 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       const kids = (node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity);
     };
 
     collect(root, [], false, false, "#000");
@@ -192,7 +206,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
         ? bitmapForCanvas(item.node)
         : (tag === "img" ? bitmapForImage(item.node, item.style) : null);
       const transform = { matrix: IDENTITY, origin: [0, 0] };
-      const extra = { skipBox: skipBoxes, skipText };
+      const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
     };
 

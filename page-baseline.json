@@ -5,8 +5,8 @@
     "width": 800,
     "height": 997
   },
-  "percent": 5.96,
-  "meanDelta": 5.9,
-  "updated": "2026-12-08",
-  "notes": "剩余差异集中在 3D 场景边缘（模糊核）与提示行换行点（文本 shaping）。"
+  "percent": 5.6,
+  "meanDelta": 5.5,
+  "updated": "2026-12-09",
+  "notes": "group opacity 落地后 5.96% → 5.60%。剩余差异：3D 场景边缘（backdrop 模糊核）与提示行换行点（CJK shaping）；关卡卡内部还有约 (5,4,3) 的系统性偏暗，来自场景底纹。"
 }

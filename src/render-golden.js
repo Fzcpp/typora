@@ -5,6 +5,8 @@
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
 import { parseColor, parseColorAlpha } from "./background.js";
 import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform } from "./text/glyphs.js";
+// opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
+import { opacityOf } from "./page/scene.js";
 
 const response = await fetch(new URL("./golden.json", document.baseURI));
 if (!response.ok) throw new Error("[typora] 读取 golden.json 失败: HTTP " + response.status);
@@ -171,8 +173,10 @@ let drawn = 0;
 //  - 行内层内部仍按树序，后面的 inline-block 要盖住前面的行内背景（同例的绿方块盖蓝）。
 // 所以不能「把某个行内盒延后到全树之后」——那是把两件事都做错了。
 const items = [];
-const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, insidePositioned = false) => {
+const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, insidePositioned = false, parentOpacity = 1) => {
   const style = node.style || {};
+  // 祖先的 group opacity 一路乘下来；本元素自己的 opacity 由 renderer.draw 乘一次。
+  const groupOpacity = parentOpacity * opacityOf(style);
   // 行内盒**内部**的一切都属于行内阶段（inline-block 里的块级子盒也在其父背景之上）。
   const ownInline = String(style.display || "").includes("inline");
   const geometry = node.layout || node.rect;
@@ -183,7 +187,7 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
   const overflow = String(style.overflow || "visible");
   const ownClip = /^(hidden|clip|auto|scroll)$/.test(overflow) ? { rect: geometry, style, world } : null;
   const next = ownClip ? clips.concat([ownClip]) : clips;
-  if (node.painted) {
+  if (node.painted && groupOpacity > 0) {
     const content = node.contentLayout || node.content;
     const [x, y, w, h] = geometry || [];
     const transform = { matrix: world, origin: [0, 0] };
@@ -192,6 +196,7 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
     if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) {
       items.push({
         geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips,
+        ancestorOpacity: parentOpacity,
         // 行内层 = display 含 inline（inline / inline-block / inline-flex / inline-table）
         inlineLevel: ownInline || insideInline,
         // 定位盒（及它内部的一切）属于阶段 8，压在普通流与文字之上。
@@ -204,17 +209,17 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
   const kids = children.get(node.path) || [];
   const flow = kids.filter((child) => !isPositioned(child));
   const positioned = kids.filter((child) => isPositioned(child));
-  for (const child of flow) paint(child, next, world, insideInline || ownInline, insidePositioned);
+  for (const child of flow) paint(child, next, world, insideInline || ownInline, insidePositioned, groupOpacity);
   // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
   positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
-  for (const child of positioned) paint(child, next, world, insideInline, true);
+  for (const child of positioned) paint(child, next, world, insideInline, true, groupOpacity);
 };
 paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
 // 阶段 3/4：**非定位**块级后代的背景与边框（含图片、阴影），不含文字。
 for (const item of items) {
   if (item.positioned || item.inlineLevel || item.atomic) continue;
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity })) drawn += 1;
 }
 // 阶段 5：非定位的行内层背景/边框 + 所有非定位文字，按树序。
 for (const item of items) {
@@ -222,16 +227,16 @@ for (const item of items) {
   const bitmap = item.bitmap;
   renderer.setClip(item.clipChain);
   if (item.inlineLevel || item.atomic) {
-    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs)) drawn += 1;
+    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity })) drawn += 1;
   } else if (item.glyphs) {
-    renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true });
+    renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true, ancestorOpacity: item.ancestorOpacity });
   }
 }
 // 阶段 8：定位盒（含它内部的普通流内容），背景 + 文字一起画，压在文字之上。
 for (const item of items) {
   if (!item.positioned) continue;
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs)) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity })) drawn += 1;
 }
 
 globalThis.__typoraRender = {

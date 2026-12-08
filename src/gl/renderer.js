@@ -4,6 +4,12 @@ const ZERO_RADII = [[0, 0], [0, 0], [0, 0], [0, 0]];
 const WHITE = [1, 1, 1, 1];
 // CSS matrix(a,b,c,d,e,f)；单位阵是 [1,0,0, 1,0,0]，不是 [1,0,0, 0,1,0]。
 const IDENTITY_TRANSFORM = { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] };
+// opacity 缺省/非法按 1：空串或 auto 被 parseFloat 成 NaN 时会把整片画没。
+const clampOpacity = (value) => {
+  const number = Number.parseFloat(String(value == null ? 1 : value));
+  if (!Number.isFinite(number)) return 1;
+  return number < 0 ? 0 : (number > 1 ? 1 : number);
+};
 
 /**
  * gl2 渲染器 v1。
@@ -1371,7 +1377,8 @@ export function createRectRenderer(gl, width, height) {
       const savedTransform = currentTransform;
       const savedOpacity = currentOpacity;
       currentTransform = transform && transform.matrix ? transform : IDENTITY_TRANSFORM;
-      currentOpacity = style.opacity === undefined ? 1 : Number.parseFloat(style.opacity);
+      // ancestorOpacity：祖先累积的 group opacity（本元素自己的 opacity 在这里乘一次）。
+      currentOpacity = clampOpacity(style.opacity) * (options.ancestorOpacity === undefined ? 1 : clampOpacity(options.ancestorOpacity));
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
