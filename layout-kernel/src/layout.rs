@@ -1066,7 +1066,12 @@ impl Engine {
                         if !self.display_of(kid).contains("inline") {
                             continue;
                         }
-                        let item = self.inline_element_item(kid, cw, ch, font_size, base);
+                        // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
+                        // 不认它时两句话接成一长串（羊了个羊的提示行差 8142px）。
+                        let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
+                        if self.nodes[kid].tag == "br" {
+                            item.force_break = true;
+                        }
                         items.push(item);
                     }
                 }
@@ -1088,7 +1093,10 @@ impl Engine {
                 if !self.display_of(kid).contains("inline") {
                     continue;
                 }
-                let item = self.inline_element_item(kid, cw, ch, font_size, base);
+                let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
+                if self.nodes[kid].tag == "br" {
+                    item.force_break = true;
+                }
                 items.push(item);
             }
         }
@@ -1102,6 +1110,9 @@ impl Engine {
         for (slot, item) in items.iter().enumerate() {
             let extra = item.margin_left + item.width + item.margin_right;
             if item.force_break {
+                // <br> 自己的盒子落在**本行行尾**（宽 0、高为字体盒）：先把它挂进本行再封行，
+                // 否则它的 rect 停在 (0,0,0,0)，盒对拍恒差一个。
+                if item.index.is_some() && !current.is_empty() { current.push(slot); }
                 if !current.is_empty() { lines.push(std::mem::take(&mut current)); }
                 used = 0.0;
                 pending_gap = 0.0;
@@ -1248,6 +1259,27 @@ impl Engine {
                                 ];
                                 entry.content = [content_x, content_top, content_w, content_h];
                             }
+                        }
+                    }
+                    // <br>：Chrome 报的是行尾处「宽 0、高为字体盒」的盒子，垂直居中在本行的行盒里，
+                    // 不是它自己排出来的内容盒（12px + line-height 1.6 时是 16 高、下沉 1.575）。
+                    if self.nodes[kid].tag == "br" {
+                        let kid_font = self.font_size_of(kid, font_size);
+                        let (font_ascent, font_descent) = match self.nodes[kid].font_metrics.as_ref() {
+                            Some(metrics) => (metrics.ascent, metrics.descent),
+                            None => (kid_font * 0.8, kid_font * 0.2),
+                        };
+                        let font_box = if font_ascent + font_descent > 0.0 {
+                            font_ascent + font_descent
+                        } else {
+                            kid_font
+                        };
+                        // 垂直居中的那半行距取整：12px + line-height 1.6 时理论上沉 1.6，
+                        // Chrome 报的是 41（行顶 40），两处样本都落在「半个行距向下取整」上。
+                        let br_y = line_top + ((line_height - font_box) / 2.0).max(0.0).floor();
+                        if let Some(entry) = self.out[kid].as_mut() {
+                            entry.rect = [cursor, br_y, 0.0, font_box];
+                            entry.content = [cursor, br_y, 0.0, font_box];
                         }
                     }
                     cursor += item.width + item.margin_right;
