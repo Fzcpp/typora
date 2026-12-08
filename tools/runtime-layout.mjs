@@ -246,6 +246,9 @@ for (const id of cases) {
         const content = node.contentLayout || box;
         const ownText = (node.children || []).filter((child) => String(child.tag || "") === "#text").map((child) => child.text || "").join("");
         const style = node.style || {};
+        // 逐字符偏移**不**在这里补：内核给的是行盒（x/width/baseline），绘制端按字形宽
+        // 缩放拟合到 line.width 反而更准（试过用 advances 累加喂 starts：text-mechanics
+        // 0.01% → 0.02%，连通块 33 → 40px，已回退）。
         const lines = (node.lines || []).map((line) => ({
           text: ownText.slice(line.start, line.end),
           x: line.x,

@@ -154,19 +154,71 @@ export function createTextMeasure(options = {}) {
     const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample, host);
     // 没有探针（无 DOM）时退回 canvas 的字体盒：上下沿与自然行高都由它给。
     const trimmed = value.trim();
-    const trimWidth = trimmed && trimmed !== value ? ctx.measureText(trimmed).width : m.width;
+    // 宽度也按**布局**量（有元素上下文时）：canvas 只吃显式字体串，与布局不同源
+    // （默认族段落整行 177.67 对 185.11；inline-flex-trim 的行宽差 0.74px）。
+    const run = value ? layoutRun(font, spacing, host, layoutText) : null;
+    const layoutWidth = run ? run.width : 0;
+    const trimRun = trimmed && trimmed !== value
+      ? layoutRun(font, spacing, host, transformText(trimmed, style && style.textTransform))
+      : null;
+    const trimWidth = trimRun ? trimRun.width : (layoutWidth > 0 ? layoutWidth : m.width);
     const result = {
-      width: value ? m.width : 0,
+      width: value ? (layoutWidth > 0 ? layoutWidth : m.width) : 0,
       ascent,
       descent,
       strutAscent: layoutProbe.strutAscent > 0 ? layoutProbe.strutAscent : ascent,
       normalLineHeight: layoutProbe.natural > 0 ? layoutProbe.natural : ascent + descent,
       xHeight,
       trimWidth,
-      spaceWidth: ctx.measureText(" ").width,
+      // 折叠空格的宽度也按布局量：16px Times 里 canvas 给 4.0、布局给 4.73，
+      // 差的那 0.73px 会一路累积成整行偏移（inline-flex-trim 的第二行）。
+      spaceWidth: (layoutRun(font, spacing, host, " ") || { width: ctx.measureText(" ").width }).width,
       lineAscent: lineProbe.ascent,
       lineBoxHeight: lineProbe.box
     };
+    cache.set(key, result);
+    return result;
+  };
+
+  /**
+   * 按布局量一段文字：宽度 + 逐字符步进（同一宿主、同一字体上下文）。
+   * 没有元素上下文（或容器放不进可布局块）时返回 null，调用方退回 canvas。
+   */
+  const layoutRun = (font, spacing, host, text) => {
+    const value = text == null ? "" : String(text);
+    const key = "run|" + font + "|" + spacing + "|" + hostKey(host) + "|" + value;
+    const cached = cache.get(key);
+    if (cached) return cached;
+    if (typeof document === "undefined" || !document.body || typeof document.createRange !== "function"
+      || !host || /[\r\n]/.test(value)) {
+      return null;
+    }
+    const wrapper = probeHost(font, host);
+    wrapper.style.lineHeight = "normal";
+    wrapper.textContent = value;
+    const lefts = [];
+    let offset = 0;
+    for (const ch of Array.from(value)) {
+      const start = offset;
+      offset += ch.length;
+      const range = document.createRange();
+      range.setStart(wrapper.firstChild, start);
+      range.setEnd(wrapper.firstChild, offset);
+      const list = range.getClientRects();
+      lefts.push(list && list.length ? list[list.length - 1].left : null);
+    }
+    const width = wrapper.getBoundingClientRect().width;
+    wrapper.remove();
+    if (width <= 0) return null;
+    const first = lefts.find((left) => left != null);
+    const base = first == null ? 0 : first;
+    const measured = lefts.map((left, index) => {
+      if (left == null) return null;
+      const next = lefts[index + 1];
+      return next == null ? width - (left - base) : next - left;
+    });
+    if (!measured.every((step) => step != null)) return null;
+    const result = { width, advances: measured };
     cache.set(key, result);
     return result;
   };
@@ -183,39 +235,11 @@ export function createTextMeasure(options = {}) {
     const key = "adv|" + font + "|" + spacing + "|" + hostKey(host) + "|" + value;
     const cached = cache.get(key);
     if (cached) return cached;
-    // 有真实元素时按**布局**量：canvas 的 measureText 只能吃显式字体串，
-    // 与布局解析出的字体不是同一套（默认族段落整行 177.67 对 185.11）。
-    const canLayout = host && typeof document !== "undefined" && document.body
-      && typeof document.createRange === "function" && typeof host.getBoundingClientRect === "function"
-      && !/[\r\n]/.test(value);
-    if (canLayout) {
-      const wrapper = probeHost(font, host);
-      wrapper.style.lineHeight = "normal";
-      wrapper.textContent = value;
-      const lefts = [];
-      let offset = 0;
-      for (const ch of Array.from(value)) {
-        const start = offset;
-        offset += ch.length;
-        const range = document.createRange();
-        range.setStart(wrapper.firstChild, start);
-        range.setEnd(wrapper.firstChild, offset);
-        const list = range.getClientRects();
-        lefts.push(list && list.length ? list[list.length - 1].left : null);
-      }
-      const width = wrapper.getBoundingClientRect().width;
-      wrapper.remove();
-      const first = lefts.find((left) => left != null);
-      const base = first == null ? 0 : first;
-      const measured = lefts.map((left, index) => {
-        if (left == null) return null;
-        const next = lefts[index + 1];
-        return next == null ? width - (left - base) : next - left;
-      });
-      if (measured.every((value2) => value2 != null)) {
-        cache.set(key, measured);
-        return measured;
-      }
+    // 有真实元素时按**布局**量（与 measure 的宽度共用同一个 layoutRun）。
+    const run = layoutRun(font, spacing, host, value);
+    if (run) {
+      cache.set(key, run.advances);
+      return run.advances;
     }
     apply(font, spacing);
     const out = [];

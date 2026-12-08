@@ -153,8 +153,10 @@ export function buildRequest(root, viewport, options = {}) {
     }
     entry.text = texts.join('');
     entry.inline = inline;
+    // 没有自身文本的节点**不给** textMetrics：Chrome 里空的 inline-block / flex item
+    // 基线取底边，给了样本度量会把基线算成字体盒 ascent（inline-flex-trim 的圆点因此高 3.5px）。
     const own = measure(style, entry.text, node);
-    if (own) entry.textMetrics = own;
+    if (own && entry.text.trim()) entry.textMetrics = own;
     // 字体度量按**节点自己的文本**量（没有自身文本才退回样本）：
     // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
     const font = measure(style, entry.text.trim() ? entry.text : null, node);
