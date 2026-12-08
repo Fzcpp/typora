@@ -183,6 +183,12 @@ function collect() {
       container = document.body;
       inherited = false;
     }
+    // 隐藏子树里放不进能布局的宿主（宿主盒高会是 0）：退回 body，并把字体全写成显式。
+    if (inherited && container !== document.body) {
+      let laidOut = true;
+      try { laidOut = container.getClientRects().length > 0; } catch { /* 老浏览器没有 */ }
+      if (!laidOut) { container = document.body; inherited = false; }
+    }
     const ccs = getComputedStyle(container);
     const host = document.createElement("div");
     host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none";
