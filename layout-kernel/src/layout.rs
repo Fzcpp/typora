@@ -1686,14 +1686,21 @@ impl Engine {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, .. } => {
+                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, natural_line_height, .. } => {
                         let text_w = trim_width.unwrap_or(width);
-                        let line_box = normal_line_height.unwrap_or(ascent + descent);
+                        // 匿名 item 的行盒高按**容器**的 line-height（文本就是容器的内容）：
+                        // 拿字身自然高会让 line-height:1 的 26px 字算出 31 的行盒、基线整体下沉。
+                        let line_box = self.line_height_of(index, font_size);
+                        let _ = normal_line_height;
                         let offset = text_offset.unwrap_or(0);
                         let count = text.as_ref().map(|value| value.chars().count())
                             .or_else(|| advances.as_ref().map(|list| list.len()))
                             .unwrap_or(0);
-                        let base = if strut_ascent > 0.0 { strut_ascent } else { ascent };
+                        // 基线在匿名 item 的行盒里要算上半行距：
+                        // 行盒高 = line-box，字身自然高 = natural，半行距 = (line-box − natural) / 2。
+                        let natural = natural_line_height.unwrap_or(ascent + descent);
+                        let half = (line_box - natural) / 2.0;
+                        let base = half + if strut_ascent > 0.0 { strut_ascent } else { ascent };
                         raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box), span: Some((run_index, offset, offset + count, base)) });
                         run_index += 1;
                     }
