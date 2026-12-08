@@ -69,6 +69,23 @@ export function cssStyleOf(style = {}) {
     // switch 里行高常存数字（px），渲染器/字体串要 "20px"；无单位倍数保持原样。
     if (key === "lineHeight" && typeof value === "number" && value >= 4) out[key] = value + "px";
   }
+  // 边框简写：编译器给的是 borderWidth / borderColor / borderStyle（一个值或四值对象），
+  // 渲染器按四条边读。不展开就没有边框——关卡卡的卡片因此是空的。
+  const SIDES = ["Top", "Right", "Bottom", "Left"];
+  for (const [shorthand, suffix] of [["borderWidth", "Width"], ["borderColor", "Color"], ["borderStyle", "Style"]]) {
+    const value = out[shorthand];
+    if (value == null) continue;
+    for (const side of SIDES) {
+      const key = "border" + side + suffix;
+      if (out[key] != null) continue;
+      if (typeof value === "object" && value[side.toLowerCase()] != null) {
+        const one = value[side.toLowerCase()];
+        out[key] = suffix === "Width" && typeof one === "number" ? one + "px" : String(one);
+      } else {
+        out[key] = value;
+      }
+    }
+  }
   // 圆角：编译器可能给简写 borderRadius，渲染器读四个角与 borderRadius 两种。
   if (out.borderRadius != null) {
     if (out.borderTopLeftRadius == null) out.borderTopLeftRadius = out.borderRadius;
@@ -81,9 +98,16 @@ export function cssStyleOf(style = {}) {
     out.backgroundImage = imageTextOf(style.backgroundImage);
   }
   if (style && style.background != null && typeof style.background === "object") {
-    const text = imageTextOf(style.background);
-    if (text !== "none") out.backgroundImage = text;
-    if (style.background.color && !out.backgroundColor) out.backgroundColor = style.background.color;
+    const background = style.background;
+    // 只有渐变/图片层才写 backgroundImage；纯色背景的 raw 就是颜色本身，
+    // 塞进 backgroundImage 渲染器解析不了，等于背景整个丢失。
+    const layers = Array.isArray(background.layers) ? background.layers : [];
+    const hasImageLayer = layers.some((layer) => layer && (layer.type === "image" || layer.type === "linear" || layer.type === "radial"));
+    if (hasImageLayer) {
+      const text = imageTextOf(background);
+      if (text !== "none") out.backgroundImage = text;
+    }
+    if (background.color && !out.backgroundColor) out.backgroundColor = background.color;
   }
   return out;
 }

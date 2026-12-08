@@ -13,7 +13,10 @@ const IDENTITY = [1, 0, 0, 1, 0, 0];
 const isElement = (node) => node && (node.nodeType === undefined || node.nodeType === 1);
 const isText = (node) => node && node.nodeType === 3;
 
-const styleOfNode = (node) => (node.styleForPaint ? node.styleForPaint() : cssStyleOf(node.computedStyle || node.style || {}));
+// 绘制要用**级联**的计算样式，不是 boot 期的基线包：运行时创建的节点（关卡卡、徽标）
+// 基线包是空的，用它会画不出背景与边框。
+let styleResolver = (node) => cssStyleOf(node.computedStyle || node.style || {});
+const styleOfNode = (node) => styleResolver(node);
 
 const isPositioned = (style) => {
   const position = String(style.position || "static");
@@ -43,7 +46,10 @@ const boxOf = (node) => {
   return values.every(Number.isFinite) ? values : null;
 };
 
-export function createScenePainter({ renderer, viewport }) {
+export function createScenePainter({ renderer, viewport, styleOf }) {
+  if (typeof styleOf === "function") {
+    styleResolver = (node) => cssStyleOf(styleOf(node) || {});
+  }
   const atlas = createGlyphAtlas();
   let textTexture = null;
   const imageCache = new Map();

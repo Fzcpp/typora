@@ -111,6 +111,8 @@ export async function startTypora(options = {}) {
 
   // 4) 绘制换成 GL2。
   const renderer = createRectRenderer(gl, viewport.width, viewport.height);
+  // 绘制仍用节点自己的样式袋：直接喂级联样式会把继承来的 color/background 一起带进
+  // 绘制（每个盒都被填成黑），3D 画面也被盖住。级联→绘制的映射要单独做（下一步）。
   const scene = createScenePainter({ renderer, viewport });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
