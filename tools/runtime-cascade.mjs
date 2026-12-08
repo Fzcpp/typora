@@ -29,6 +29,7 @@ for (let i = 2; i < process.argv.length; i += 1) {
   else if (key === "--tolerance") args.tolerance = Number(process.argv[++i]);
   else if (key === "--verbose") args.verbose = true;
   else if (key === "--dump") args.dump = process.argv[++i];
+  else if (key === "--emit-dir") args.emitDir = process.argv[++i];
 }
 if (!args.cases.length && !args.all) {
   console.error("[cascade] 用法: node tools/runtime-cascade.mjs --case <id> | --all");
@@ -144,14 +145,56 @@ for (const id of cases) {
         }
       };
       walk(rootNode, "body");
+      // 黄金形状节点表：给同一条绘制管线出图（黄金只当参考图）。
+      const emit = [];
+      const walkFull = (node, nodePath, source) => {
+        const box = node.layout || { x: 0, y: 0, w: 0, h: 0 };
+        const content = node.contentLayout || box;
+        const ownText = (node.childNodes || []).filter((child) => child.nodeType === 3).map((child) => child.textContent || "").join("");
+        const style = node.__def ? node.__def.style || {} : {};
+        const resolved = node.style || {};
+        const lines = (node.lines || []).map((line) => ({ text: ownText.slice(line.start, line.end), x: line.x, width: line.width, baseline: line.baseline, starts: null }));
+        // 绘制端的样式词汇与 switch 的内部结构不同：background 在 switch 里是
+        // {type,layers,color}，绘制端要的是 backgroundColor / backgroundImage 字符串。
+        // 这里只做最小映射（纯色）；渐变层留作已知缺口。
+        const plain = {};
+        for (const [key, value] of Object.entries(resolved)) {
+          if (value == null) continue;
+          if (typeof value !== "object") { plain[key] = value; continue; }
+          if (key === "background" && value.color) plain.backgroundColor = value.color;
+        }
+        emit.push({
+          path: nodePath, tag: node.tagName, style: plain, text: ownText,
+          rect: [box.x, box.y, box.w, box.h], layout: [box.x, box.y, box.w, box.h],
+          contentLayout: [content.x, content.y, content.w, content.h], content: [content.x, content.y, content.w, content.h],
+          lines, painted: plain.display !== "none" && plain.visibility !== "hidden" && Number(plain.opacity ?? 1) > 0 && box.w * box.h > 0,
+          ...(source && source.bitmap ? { bitmap: source.bitmap, natural: source.natural } : {})
+        });
+        const counters = new Map();
+        for (const child of node.childNodes || []) {
+          const tag = String(child.tagName || child.tag || "").toLowerCase();
+          if (tag === "#text" || child.nodeType === 3) continue;
+          const index = (counters.get(tag) || 0) + 1;
+          counters.set(tag, index);
+          const def = child.__def || {};
+          walkFull(child, nodePath + "/" + tag + "[" + index + "]", def);
+        }
+      };
+      walkFull(rootNode, "body", compiled.root);
       const dumpNode = request.nodes.find((node) => node.path === (window.__dumpPath || "")) || null;
-      return { nodes: out, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
+      return { nodes: out, emit, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
     }, { typoraBase: "http://127.0.0.1:" + typoraPort, switchBase: "http://127.0.0.1:" + switchPort, viewport: golden.viewport, caseId: id });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 140));
     console.log(rows[rows.length - 1]);
     await page.close();
     continue;
+  }
+  const emitFile = args.emitDir ? path.join(path.resolve(args.emitDir), id + ".json") : null;
+  if (emitFile) {
+    const { writeFileSync, mkdirSync } = await import("node:fs");
+    mkdirSync(path.dirname(emitFile), { recursive: true });
+    writeFileSync(emitFile, JSON.stringify({ version: 0, case: id, viewport: golden.viewport, nodes: report.emit }, null, 1));
   }
   if (args.dump && report.dump) console.log("dump " + report.dump.path + " = " + JSON.stringify(report.dump.style));
   const got = new Map(report.nodes.map((node) => [node.path, node.layout]));

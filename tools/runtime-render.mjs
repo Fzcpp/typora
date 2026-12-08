@@ -15,12 +15,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const runtimeDir = path.join(root, "out", "runtime");
+let runtimeDir = path.join(root, "out", "runtime");
 const runner = path.join(root, "tools", "render-golden.mjs");
 
 const args = { cases: [] };
 for (let i = 2; i < process.argv.length; i += 1) {
   if (process.argv[i] === "--case") args.cases.push(process.argv[++i]);
+  else if (process.argv[i] === "--dir") runtimeDir = path.resolve(process.argv[++i]);
 }
 const ids = args.cases.length
   ? args.cases
