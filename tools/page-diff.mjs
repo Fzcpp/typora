@@ -24,6 +24,11 @@ const game = argOf("--game", "sheep-sheep");
 const width = Number(argOf("--width", "800"));
 const height = Number(argOf("--height", "997"));
 const maxPercent = Number(argOf("--max", "2"));
+// --region x,y,w,h：只统计这个矩形内的差异（用于把「3D 场景」与「卡片内部」分开量）。
+const regionRaw = argOf("--region", "");
+const region = regionRaw
+  ? regionRaw.split(",").map(Number)
+  : null;
 const outDir = path.join(root, "out");
 mkdirSync(outDir, { recursive: true });
 
@@ -41,8 +46,17 @@ const port = server.address().port;
 
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
 const shots = {};
-for (const [label, url] of [["original", "/games/" + game + "/game.html"], ["typora", "/typora/" + game + "/index.html"]]) {
+// --baseline：两边都取原版，量「同一页面两次加载」的噪声（3D 场景在动的话这里会给出下限）。
+const baseline = argv.includes("--baseline");
+const pages = baseline
+  ? [["original", "/games/" + game + "/game.html"], ["typora", "/games/" + game + "/game.html"]]
+  : [["original", "/games/" + game + "/game.html"], ["typora", "/typora/" + game + "/index.html"]];
+for (const [label, url] of pages) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  // --skip-text：只关掉 typora 侧的文字绘制，用来量「文字占多少差异」。
+  if (label === "typora" && argv.includes("--skip-text")) {
+    await page.addInitScript(() => { globalThis.__typoraPaintFlags = { skipText: true }; });
+  }
   await page.goto("http://127.0.0.1:" + port + url, { waitUntil: "load" });
   await page.waitForTimeout(4500);
   // 冻住动画/过渡，避免两张图取到不同帧。
@@ -54,7 +68,7 @@ for (const [label, url] of [["original", "/games/" + game + "/game.html"], ["typ
 }
 
 const differ = await browser.newPage({ viewport: { width, height } });
-const result = await differ.evaluate(async ({ a, b, w, h }) => {
+const result = await differ.evaluate(async ({ a, b, w, h, region }) => {
   const load = (data) => new Promise((resolve) => { const image = new Image(); image.onload = () => resolve(image); image.src = "data:image/png;base64," + data; });
   const [imageA, imageB] = await Promise.all([load(a), load(b)]);
   const canvas = document.createElement("canvas");
@@ -67,8 +81,14 @@ const result = await differ.evaluate(async ({ a, b, w, h }) => {
   let changed = 0;
   let sum = 0;
   const rowHits = new Array(h).fill(0);
-  for (let y = 0; y < h; y += 1) {
-    for (let x = 0; x < w; x += 1) {
+  const x0 = region ? Math.max(0, region[0]) : 0;
+  const y0 = region ? Math.max(0, region[1]) : 0;
+  const x1 = region ? Math.min(w, region[0] + region[2]) : w;
+  const y1 = region ? Math.min(h, region[1] + region[3]) : h;
+  let counted = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      counted += 1;
       const i = (y * w + x) * 4;
       const dr = Math.abs(dataA[i] - dataB[i]);
       const dg = Math.abs(dataA[i + 1] - dataB[i + 1]);
@@ -91,8 +111,8 @@ const result = await differ.evaluate(async ({ a, b, w, h }) => {
   const canvas2 = document.createElement("canvas");
   canvas2.width = w; canvas2.height = h;
   canvas2.getContext("2d").putImageData(diff, 0, 0);
-  return { percent: (changed / (w * h)) * 100, meanDelta: sum / (w * h), bands: bands.slice(0, 5), image: canvas2.toDataURL("image/png") };
-}, { a: shots.original, b: shots.typora, w: width, h: height });
+  return { percent: (changed / Math.max(1, counted)) * 100, meanDelta: sum / (w * h), bands: bands.slice(0, 5), image: canvas2.toDataURL("image/png") };
+}, { a: shots.original, b: shots.typora, w: width, h: height, region });
 
 const { writeFileSync } = await import("node:fs");
 writeFileSync(path.join(outDir, "page-diff-" + game + ".png"), Buffer.from(String(result.image).split(",")[1], "base64"));
