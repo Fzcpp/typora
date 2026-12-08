@@ -1574,6 +1574,8 @@ impl Engine {
             chrome_main: f32,
             /// 交叉轴上的内边距 + 边框：行高与对齐按**边框盒**算，强制尺寸按内容盒传。
             chrome_cross: f32,
+            /// 匿名文字 item：字符区间与行盒上沿（要回填行盒给绘制端）。
+            span: Option<(usize, usize, usize, f32)>,
         }
 
         // 条目顺序：inline 序列（文本段 + 元素）优先，没有就退回子元素。
@@ -1583,16 +1585,24 @@ impl Engine {
             node: Option<usize>,
             width: f32,
             cross: Option<f32>,
+            span: Option<(usize, usize, usize, f32)>,
         }
+        let mut run_index = 0usize;
         let mut raw: Vec<Raw> = Vec::new();
         let entries = self.nodes[index].inline.clone().unwrap_or_default();
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, .. } => {
+                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, .. } => {
                         let text_w = trim_width.unwrap_or(width);
                         let line_box = normal_line_height.unwrap_or(ascent + descent);
-                        raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box) });
+                        let offset = text_offset.unwrap_or(0);
+                        let count = text.as_ref().map(|value| value.chars().count())
+                            .or_else(|| advances.as_ref().map(|list| list.len()))
+                            .unwrap_or(0);
+                        let base = if strut_ascent > 0.0 { strut_ascent } else { ascent };
+                        raw.push(Raw { order: 0.0, node: None, width: text_w, cross: Some(line_box), span: Some((run_index, offset, offset + count, base)) });
+                        run_index += 1;
                     }
                     InlineEntry::Element { path } => {
                         let kid = match self.path_index.get(&path) {
@@ -1603,7 +1613,7 @@ impl Engine {
                             continue;
                         }
                         let order = style::resolved_px(&self.style_of(kid), "order", 0.0, font_size);
-                        raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None });
+                        raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None, span: None });
                     }
                 }
             }
@@ -1613,7 +1623,7 @@ impl Engine {
                     continue;
                 }
                 let order = style::resolved_px(&self.style_of(kid), "order", 0.0, font_size);
-                raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None });
+                raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None, span: None });
             }
         }
         raw.sort_by(|left, right| left.order.partial_cmp(&right.order).unwrap_or(std::cmp::Ordering::Equal));
@@ -1640,6 +1650,7 @@ impl Engine {
                         align: align_items.clone(),
                         chrome_main: 0.0,
                         chrome_cross: 0.0,
+                        span: entry.span,
                     });
                     continue;
                 }
@@ -1703,6 +1714,7 @@ impl Engine {
                 align,
                 chrome_main,
                 chrome_cross,
+                span: None,
             });
         }
 
@@ -1765,6 +1777,7 @@ impl Engine {
         }
 
         // 交叉轴游标：row 从 cy 往下排，column 从 cx 往右排（多行时换的是这一轴）。
+        let mut flex_lines: Vec<LineBox> = Vec::new();
         let mut cursor_cross = if row_axis { cy } else { cx };
         let cross_start = cursor_cross;
         for (line_index, line) in lines.iter().enumerate() {
@@ -1852,6 +1865,20 @@ impl Engine {
                 if std::env::var("TYPORA_DEBUG_FLEX").is_ok() {
                     eprintln!("[flex] row={row_axis} item={:?} line_cross={line_cross} natural={} cross_used={cross_used} main={} align={}", item.node, natural[*slot], item.main, item.align);
                 }
+                if item.node.is_none() {
+                    // 匿名文字 item：它就是一个行盒，基线 = 行盒上沿 + 上沿高度。
+                    if let Some((_, start_char, end_char, base_ascent)) = item.span {
+                        if end_char > start_char {
+                            flex_lines.push(LineBox {
+                                start: start_char,
+                                end: end_char,
+                                x: bx,
+                                width: item.main,
+                                baseline: by + base_ascent,
+                            });
+                        }
+                    }
+                }
                 if let Some(kid) = item.node {
                     self.layout_box(kid, bx, by, cw, ch, font_size, base, forced);
                 }
@@ -1862,6 +1889,7 @@ impl Engine {
             if line_index + 1 < lines.len() { cursor_cross += gap_cross; }
         }
 
+        self.lines_of.insert(index, flex_lines);
         if row_axis {
             (cursor_cross - cy).max(0.0)
         } else {
