@@ -535,8 +535,42 @@ function collect() {
         }
         return out;
       };
+      // 生成内容（::before / ::after）在父级行内流里占位：内核不建伪元素盒，
+      // 但它的宽度必须算上，否则宿主自己的文字会整体左移（pseudo-content：12 vs 34.25）。
+      // 只给宽度与行盒度量；内核按 advanceOnly 处理，不发行盒。
+      const pushGenerated = (which) => {
+        const pcs = getComputedStyle(el, which);
+        const content = String(pcs.content || "none");
+        if (content === "none" || content === "normal") return;
+        if (content === '"' + '"' || content === "''") return;
+        // 绝对/固定定位的生成盒不占行内位置。
+        if (pcs.position === "absolute" || pcs.position === "fixed") return;
+        if (!String(pcs.display || "").includes("inline")) return;
+        const attrMatch = /^attr\(\s*([\w-]+)\s*\)$/.exec(content);
+        const text = attrMatch ? String(el.getAttribute(attrMatch[1]) || "") : content.replace(/^['"]|['"]$/g, "");
+        if (!text.trim()) return;
+        const run = runLayout(el, pcs, text);
+        if (!run || !(run.width > 0)) return;
+        const margin = (Number.parseFloat(pcs.marginLeft) || 0) + (Number.parseFloat(pcs.marginRight) || 0);
+        entries.push({
+          type: "text",
+          width: round2(run.width + margin),
+          trimWidth: round2(run.width),
+          ascent: 0,
+          descent: 0,
+          strutAscent: round2(run.strutAscent),
+          naturalLineHeight: round2(run.naturalLineHeight),
+          lineAscent: round2(run.lineAscent),
+          lineBoxHeight: round2(run.lineBoxHeight),
+          text: "",
+          textOffset: 0,
+          advances: [],
+          advanceOnly: true
+        });
+      };
       // 文本段在 node.text 里的起点：node.text 是各文本节点按顺序拼的。
       let textOffset = 0;
+      pushGenerated("::before");
       for (const child of Array.from(el.childNodes)) {
         if (child.nodeType === 3) {
           const value = String(child.nodeValue || "");
@@ -618,6 +652,7 @@ function collect() {
           if (path2) entries.push({ type: "element", path: path2 });
         }
       }
+      pushGenerated("::after");
       return entries;
     };
     const ownTextValue = ownText(el);

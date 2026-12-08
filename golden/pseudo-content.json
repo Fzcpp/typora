@@ -6,7 +6,7 @@
     "height": 600
   },
   "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T03:33:43.960Z",
+  "capturedAt": "2026-12-08T04:02:12.820Z",
   "nodes": [
     {
       "path": "body",
@@ -960,6 +960,21 @@
       "inline": [
         {
           "type": "text",
+          "width": 22.25,
+          "trimWidth": 22.25,
+          "ascent": 0,
+          "descent": 0,
+          "strutAscent": 21,
+          "naturalLineHeight": 26,
+          "lineAscent": 20,
+          "lineBoxHeight": 24,
+          "text": "",
+          "textOffset": 0,
+          "advances": [],
+          "advanceOnly": true
+        },
+        {
+          "type": "text",
           "width": 40,
           "trimWidth": 40,
           "ascent": 21,
@@ -1302,6 +1317,21 @@
             20,
             20
           ]
+        },
+        {
+          "type": "text",
+          "width": 22.08,
+          "trimWidth": 14.08,
+          "ascent": 0,
+          "descent": 0,
+          "strutAscent": 21,
+          "naturalLineHeight": 26,
+          "lineAscent": 20,
+          "lineBoxHeight": 24,
+          "text": "",
+          "textOffset": 0,
+          "advances": [],
+          "advanceOnly": true
         }
       ],
       "fontMetrics": {
