@@ -53,12 +53,26 @@ const boxOf = (node) => {
   return values.every(Number.isFinite) ? values : null;
 };
 
+/** 递归清脏：只认 layout / paint 两个标记（style 标记是级联缓存的失效位，由 tree 自己管）。 */
+function clearDirtyTree(node) {
+  if (!node) return;
+  const dirty = node.dirty;
+  if (dirty) {
+    dirty.layout = false;
+    dirty.paint = false;
+  }
+  const kids = node._children || node.children;
+  if (!kids) return;
+  for (const kid of kids) clearDirtyTree(kid);
+}
+
 export function createScenePainter({ renderer, viewport, styleOf }) {
   if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
   }
   const atlas = createGlyphAtlas();
   let textTexture = null;
+  let textTextureVersion = -1;
   const imageCache = new Map();
   const canvasTextures = new Map();
 
@@ -175,10 +189,25 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
     collect(root, [], false, false, "#000");
 
     // 文字图集一次上传：所有行共享同一张纹理。
+    // 只有真的光栅化了新字形才重传：2048² RGBA 是 16MB，每次重绘都传一遍，
+    // 单这一项就能吃掉几毫秒，而绝大多数帧的图集没有任何变化。
     if (textPlan.length) {
-      if (!textTexture) textTexture = renderer.createTexture(atlas.canvas);
-      else renderer.updateTexture(textTexture, atlas.canvas);
+      if (!textTexture) {
+        textTexture = renderer.createTexture(atlas.canvas);
+        textTextureVersion = atlas.version;
+      } else if (textTextureVersion !== atlas.version) {
+        renderer.updateTexture(textTexture, atlas.canvas);
+        textTextureVersion = atlas.version;
+      }
     }
+    // 外部驱动的画布（three.js 的 #stage）：它的内容每帧都在变，但我们收不到 DOM 改动，
+    // 所以不能靠脏标记判断——由这里告诉帧循环「下一帧还要画，但不用重排」。
+    // 少了这条，首页的 3D 场景会被冻在第一帧（页面级像素差 0.50% → 65%）。
+    const dynamic = items.some((item) => {
+      const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
+      return tag === "canvas" && !!(item.node.attrs && item.node.attrs.canvasRef);
+    });
+
     const glyphsFor = (item) => {
       if (skipText) return null;
       const entry = textPlan.find((row) => row.item === item);
@@ -226,7 +255,17 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       if (!item.positioned) continue;
       drawItem(item);
     }
-    return { drawn, items: items.length, texts: textPlan.length, cells: atlas.size, overflow: atlas.overflow };
+    // 画完清脏。
+    //
+    // markDirty 会把标记一路传播到祖先，isDirty(root) 又递归检查整棵树；而这里
+    // 原来不清任何标记，于是**第一次改动之后每帧都判定为脏**，全量重排 + 全量重绘
+    // 永不停止：空闲帧 43ms、一次点击触发 7 帧、点击到看见变化 41ms（原版 17ms）。
+    // 必须按整棵树清，不能只清 items 里的：隐藏节点（display:none）、零尺寸盒子
+    // 不会进 items，留着标记就又是死循环。
+    // 整帧画在离屏 FBO 里，最后一次性贴到屏幕。
+    renderer.present();
+    clearDirtyTree(root);
+    return { drawn, items: items.length, texts: textPlan.length, cells: atlas.size, overflow: atlas.overflow, dynamic };
   }
 
   return { paint };

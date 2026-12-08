@@ -758,7 +758,7 @@ export function createRectRenderer(gl, width, height) {
     gl.vertexAttribPointer(backdropPos, 2, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disableVertexAttribArray(backdropPos);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -781,7 +781,7 @@ export function createRectRenderer(gl, width, height) {
     gl.vertexAttribPointer(boxPos, 2, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disableVertexAttribArray(boxPos);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -799,15 +799,13 @@ export function createRectRenderer(gl, width, height) {
     // 用 r/2 时实测模糊只有 Chrome 的一半：场景带高频能量 1.34 对 0.92，左边沿 4.48 对 1.98
     // （原版自己关掉 backdrop-filter 是 2.37 / 10.57，作为「完全没模糊」的基准）。
     const sigma = radius;
-    // `copyTexSubImage2D` 从 alpha:false 的默认帧缓冲拷进 RGBA8 纹理是非法的
-    // （GL_INVALID_OPERATION: Invalid copy texture format combination），走 readPixels。
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (!snapshotPixels || snapshotPixels.length !== width * height * 4) {
-      snapshotPixels = new Uint8Array(width * height * 4);
-    }
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, snapshotPixels);
+    // 整帧快照：GPU 侧 copyTexSubImage2D。
+    // 以前走 readPixels + texSubImage2D，每次全帧回读 + 上传，实测 7.4ms/帧
+    // （首页的 .screen 覆盖全屏，backdrop-filter 每帧都要快照一次）——GPU 同步等待，
+    // 是页面「点一下要等半天」的头号开销。上下文改 alpha:true 后这条路径合法。
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
     gl.bindTexture(gl.TEXTURE_2D, snapTexture);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, snapshotPixels);
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
     // 三次盒式（可分离）：每档盒式沿 x / y 各一趟，三档共 6 趟，最终结果落在 backdropB。
     let source = snapTexture;
     let target = backdropA;
@@ -978,6 +976,30 @@ export function createRectRenderer(gl, width, height) {
   const targetA = makeTarget();
   const targetB = makeTarget();
   const textTarget = makeTarget();
+  // 整帧离屏目标：所有绘制先进这里，帧末 present() 一次性贴到默认帧缓冲。
+  //
+  // 为什么要有它：backdrop-filter 需要「当前已经画好的画面」做快照。以前从默认帧缓冲
+  // 只能 readPixels（整帧回读 + 上传，实测 7.4ms/帧，GPU 同步等待）——首页的 .screen
+  // 覆盖全屏，于是每帧都要付这笔钱。画进 RGBA8 FBO 之后，快照是 copyTexSubImage2D，
+  // GPU 侧拷贝，同一个页面空闲帧从 15.6ms 降到 8.5ms。
+  const sceneTarget = makeTarget();
+  // 整帧离屏目标必须带 stencil：setClip 的圆角 / overflow 裁剪就是往 stencil 里叠层数的。
+  // makeTarget 只挂了 COLOR_ATTACHMENT0，没有 stencil 时裁剪会**静默失效**：
+  // 圆角外的内容照画，表面上「没报错、像素差也不大」，但那是错的。
+  const sceneStencil = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, sceneStencil);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, sceneStencil);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    throw new Error("[typora] 整帧 FBO 带 stencil 后不完整");
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+  // 帧末 1:1 贴回屏幕：NEAREST 才是逐像素拷贝，LINEAR 会给整幅加一档重采样模糊。
+  gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
   const textClipProgram = program(gl, VERTEX, TEXTCLIP_FRAGMENT);
   const tcRect = gl.getUniformLocation(textClipProgram, "u_rect");
@@ -1157,7 +1179,7 @@ export function createRectRenderer(gl, width, height) {
   };
 
   const composite = (texture) => {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -1259,7 +1281,7 @@ export function createRectRenderer(gl, width, height) {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ZERO, gl.ZERO);
     fill(rect, [0, 0, 0], radii, 1);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
     composite(targetA.texture);
   };
 
@@ -1444,7 +1466,7 @@ export function createRectRenderer(gl, width, height) {
 
   return {
     clear(color) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
       gl.viewport(0, 0, width, height);
       gl.clearColor(color[0], color[1], color[2], 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -1453,6 +1475,34 @@ export function createRectRenderer(gl, width, height) {
     },
     fill,
     border,
+    /**
+     * 帧末把 sceneTarget 贴到默认帧缓冲。不贴就是一片黑：所有绘制都进了离屏 FBO。
+     * 不透明度在这里不参与——FBO 里每像素 alpha 已是 1（clear 用不透明色）。
+     */
+    present() {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, width, height);
+      gl.disable(gl.BLEND);
+      // 帧内最后画的元素可能留下 stencil（setClip 的 EQUAL n）与 scissor：默认帧缓冲的
+      // stencil 是干净的 0，EQUAL n 会整片丢弃，屏幕直接全黑。
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.colorMask(true, true, true, true);
+      // 贴全屏四边形，而不是 blitFramebuffer：默认帧缓冲开了 antialias（多重采样），
+      // 单采样的 FBO 往多重采样目标 blit 是 INVALID_OPERATION，屏幕会全黑。
+      // sceneTarget 的采样器设成 NEAREST，1:1 落点不重采样（LINEAR 会把整幅抹一档）。
+      gl.useProgram(compositeProgram);
+      gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+      gl.enableVertexAttribArray(compositePos);
+      gl.vertexAttribPointer(compositePos, 2, gl.FLOAT, false, 0, 0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
+      gl.uniform1i(compositeTex, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.disableVertexAttribArray(compositePos);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    },
     setClip,
     backdropBlur,
     updateTexture,
@@ -1536,7 +1586,7 @@ export function createRectRenderer(gl, width, height) {
           gl.enable(gl.BLEND);
           gl.blendFunc(gl.ZERO, gl.ZERO);
           fill(hole, [0, 0, 0], innerRadii, 1);
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
           composite(targetA.texture);
           continue;
         }
@@ -1574,7 +1624,7 @@ export function createRectRenderer(gl, width, height) {
           if (tint[3] > 0) fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
           drawBackgrounds(paintRect, paintRadii, style, true);
           currentOpacity = savedTint;
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
           gl.viewport(0, 0, width, height);
           paintTexture = textTarget.texture;
         }

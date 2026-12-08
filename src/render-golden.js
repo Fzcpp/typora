@@ -250,6 +250,9 @@ for (const item of items) {
   if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity })) drawn += 1;
 }
 
+// 整帧在离屏 FBO 里，截图前贴到屏幕。
+renderer.present();
+
 globalThis.__typoraRender = {
   engine: "typora",
   mode: "gl2-rect",

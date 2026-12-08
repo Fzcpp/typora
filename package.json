@@ -11,6 +11,7 @@
     "render": "node tools/render-golden.mjs",
     "render:all": "node tools/render-all.mjs",
     "test": "node --test test/color.test.mjs",
-    "check:page": "node tools/page-diff.mjs"
+    "check:page": "node tools/page-diff.mjs",
+    "check:frame": "node tools/frame-budget.mjs"
   }
 }

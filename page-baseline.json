@@ -6,7 +6,7 @@
     "height": 997
   },
   "percent": 0.5,
-  "meanDelta": 1.5,
+  "meanDelta": 1.6,
   "updated": "2026-12-09",
-  "notes": "图集改为按文字自己的颜色光栅化后 1.06% → 0.50%，平均通道差 1.6 → 1.5，标语热点（y=399，1830px）退出前五。根因：Skia 的字形覆盖率按填充色分档（实测 15px 同一行文字，白字填充 / 文字色填充的覆盖率比：白与浅灰 1.000 · 黄青绿 1.053 · 薄荷橙紫 1.116 · 蓝灰 1.175 · 红 1.232 · 深绿近黑 1.296），图集一律白字再由着色器染色，于是非白文字墨迹偏重 5%～30%（标语薄荷 #a8bdb2 +11.6%，页面实测 +13.4%）。修法：cell 缓存键带上规范化后的 rgba() 串、把文字色烘进图集，贴块按白色 tint 贴（再乘一次文字色会把 rgb 与 alpha 都平方）；background-clip:text 的字形仍用白字，它只当遮罩。判定：新增「墨迹重量比」门（容差 15%，跳过自身 opacity<1 与我们量的行宽和 Chrome 差 >1% 两类），#91 text-ink-color 修复前墨重 23.8% FAIL、全量 75/91，修复后 91/91。剩余热点：y=376(h4,343px) · y=462(h6,329px) · y=365(h4,266px) · y=632(h1,204px) · y=560(h1,143px)。新发现（未修）：组透明度下我们把文字与背景各乘一次 opacity，Chrome 是整体乘一次（attr-reflection 禁用按钮墨重差 61%）；初始 font-family 在 Chrome 里解析成 Microsoft YaHei、canvas 按字符串解析成 Times（grid-gap 墨重差 22%，步进 8 对 9.39）。"
+  "notes": "图集按文字色光栅化（上一条）之后，本轮修的是「点一下要等半天」：脏标记永不复位 → 每帧全量重排 + 全量重绘。根因：markDirty 会把标记传播到祖先、isDirty(root) 递归检查整棵树，而 scene.paint 结束时不清任何标记，于是第一次改动之后每帧都判定为脏（空闲帧 43ms、一次点击触发 7 帧、点击到看见变化 41ms，原版 17ms）。修法三处：(1) scene.paint 结尾按整棵树清脏（不能只清 items：隐藏/零尺寸节点不进 items）；(2) 帧循环只在 root.dirty.layout 时调 compat.layout（markDirty 向上传播，root 标志就是聚合标志）；(3) 图集纹理只在新增字形时重传（2048² RGBA = 16MB，以前每次重绘都传）。另外把整帧改画进离屏 RGBA8 FBO（带 DEPTH_STENCIL，否则 setClip 的 stencil 裁剪会静默失效），帧末 1:1 贴回屏幕，backdrop-filter 的整帧快照从 readPixels（7.4ms/帧，GPU 同步）改成 copyTexSubImage2D。画布（three.js 的 #stage）内容每帧都变，由 scene.paint 返回 dynamic 让帧循环继续重绘但**不**重排——少了这条首页 3D 场景会冻在第一帧（像素差 0.50% → 65%）。实测：空闲重排 0/s、空闲帧 9ms（原 43ms）、点击中位 15.9ms（原 41.4ms，原版 17.1ms）、backdrop 7.36ms → 0.06ms、draw 2.0ms。回归门：新增 tools/frame-budget.mjs（空闲重排 0、每次改动只重排 1 次、点击延迟 ≤30ms），把清脏去掉跑到 FAIL（22 次/秒、改动后持续重排到 15 帧、点击 40.3ms）证明有牙齿。像素：0.50% / 平均通道差 1.6（离屏 FBO 往返使均值从 1.5 微升 0.1，差异像素占比不变）。剩余热点：y=376(h4,343px) · y=462(h6,327px) · y=365(h4,266px) · y=353(h2,130px) · y=581(h1,125px)。"
 }

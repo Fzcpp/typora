@@ -68,6 +68,8 @@ export async function startTypora(options = {}) {
   canvas.style.display = "block";
   document.body.appendChild(canvas);
   const gl = canvas.getContext("webgl2", {
+    // alpha:false 保持不变：整帧画在离屏 FBO（RGBA8）里，backdrop 的整帧快照从那个
+    // FBO 走 copyTexSubImage2D（GPU 侧拷贝），不需要默认帧缓冲带 alpha 通道。
     alpha: false, antialias: true, depth: false, stencil: true, premultipliedAlpha: false, preserveDrawingBuffer: true
   });
   if (!gl) throw new Error("[typora] WebGL2 不可用");
@@ -147,15 +149,29 @@ export async function startTypora(options = {}) {
   // 输入：指针事件打在可见画布上，命中测试走保留树（和 canvas2d 宿主同一套 events 层）。
   const input = compat.createInput(platform, () => root, () => canvas);
 
-  let forceDirty = true;
+  let forceLayout = true;
+  let forcePaint = true;
+  // 计数器给 tools/frame-budget.mjs：这条门要能区分「重排」与「重绘」，
+  // 否则看不到「每帧全量重排」这种病（曾经空闲帧 43ms、一次点击触发 7 帧）。
+  let layouts = 0;
+  let paints = 0;
   let lastFrame = null;
   const frame = () => {
-    const dirty = forceDirty || compat.isDirty(root);
+    const dirty = forcePaint || compat.isDirty(root);
     if (dirty) {
-      compat.layout(root, viewport);
+      // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
+      // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次
+      // 整棵树的 JSON 往返 + wasm 排版，那是白花的钱。
+      if (forceLayout || (root.dirty && root.dirty.layout)) {
+        compat.layout(root, viewport);
+        forceLayout = false;
+        layouts += 1;
+      }
       const paintFlags = globalThis.__typoraPaintFlags || {};
       lastFrame = scene.paint(root, { background, skipText: paintFlags.skipText === true, skipBoxes: paintFlags.skipBoxes === true });
-      forceDirty = false;
+      paints += 1;
+      // 画布内容由外部动画驱动：下一帧继续画，但**不**重排。
+      forcePaint = lastFrame.dynamic === true;
     }
     requestAnimationFrame(frame);
   };
@@ -167,8 +183,9 @@ export async function startTypora(options = {}) {
     mode: "gl2-page",
     canvas, gl, renderer, root, dom: booted.dom, platform, input,
     viewport, compiled,
-    refresh() { forceDirty = true; },
-    get lastFrame() { return lastFrame; }
+    refresh() { forceLayout = true; forcePaint = true; },
+    get lastFrame() { return lastFrame; },
+    get stats() { return { layouts, paints }; }
   };
   globalThis.__typora = app;
 

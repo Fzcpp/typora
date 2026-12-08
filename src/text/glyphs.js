@@ -97,6 +97,9 @@ export function createGlyphAtlas(options = {}) {
   const cells = new Map();
   const metricCache = new Map();
   const widthCache = new Map();
+  // 图集内容的版本号：新增 cell 或清空重来都 +1。绘制端靠它决定要不要重传纹理
+  // （2048² 的 RGBA 是 16MB，每次重绘都传一遍比画一遍还贵）。
+  let version = 0;
   let penX = 0;
   let penY = 0;
   let rowHeight = 0;
@@ -170,6 +173,7 @@ export function createGlyphAtlas(options = {}) {
       advance
     };
     cells.set(key, cell);
+    version += 1;
     penX += width;
     rowHeight = Math.max(rowHeight, height);
     return cell;
@@ -247,6 +251,7 @@ export function createGlyphAtlas(options = {}) {
     penY = 0;
     rowHeight = 0;
     overflow = 0;
+    version += 1;
   };
 
   return {
@@ -262,6 +267,7 @@ export function createGlyphAtlas(options = {}) {
       return widths[widths.length - 1];
     },
     get overflow() { return overflow; },
-    get size() { return cells.size; }
+    get size() { return cells.size; },
+    get version() { return version; }
   };
 }
