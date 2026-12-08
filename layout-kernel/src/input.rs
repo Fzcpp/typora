@@ -83,6 +83,10 @@ pub struct Node {
     /// 节点字体的度量（每个节点都有）：strut 行盒与半行距都用它。
     #[serde(default, rename = "fontMetrics")]
     pub font_metrics: Option<FontMetrics>,
+    /// replaced 元素的固有尺寸（canvas 的 width/height 属性、img 的 natural 尺寸）：
+    /// CSS 没给尺寸时它就是内容盒尺寸，只给一个轴时按宽高比缩放另一个轴。
+    #[serde(default)]
+    pub intrinsic: Option<[f32; 2]>,
 }
 
 /// 字体度量（与文本无关）：无文本容器的 strut 行盒要用它。

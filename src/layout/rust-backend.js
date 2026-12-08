@@ -65,6 +65,11 @@ export function buildRequest(root, viewport, options = {}) {
       text: '',
       style
     };
+    // replaced 元素（canvas 缓冲、img）的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸。
+    const intrinsic = node.intrinsicSize;
+    if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
+      entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
+    }
     const inline = [];
     const texts = [];
     const counters = new Map();

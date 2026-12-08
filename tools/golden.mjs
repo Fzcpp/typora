@@ -121,6 +121,26 @@ function collect() {
     return Number.isFinite(n) ? n : 0;
   };
   const rectOf = (r) => [r.left, r.top, r.width, r.height].map((n) => Math.round(n * 100) / 100);
+  // replaced 元素的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸（canvas 的 width/height 属性、
+  // img 的 natural 尺寸、iframe 的默认 300x150）。少了它，内核只能把 canvas 当普通块。
+  const intrinsicOf = (el) => {
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "canvas") return [el.width || 300, el.height || 150];
+    if (tag === "img") {
+      const width = el.naturalWidth || el.width || 0;
+      const height = el.naturalHeight || el.height || 0;
+      return width > 0 && height > 0 ? [width, height] : null;
+    }
+    if (tag === "video") {
+      const width = el.videoWidth || Number(el.getAttribute("width")) || 300;
+      const height = el.videoHeight || Number(el.getAttribute("height")) || 150;
+      return [width, height];
+    }
+    if (tag === "iframe") {
+      return [Number(el.getAttribute("width")) || 300, Number(el.getAttribute("height")) || 150];
+    }
+    return null;
+  };
   const ownText = (el) => Array.from(el.childNodes)
     .filter((node) => node.nodeType === 3)
     .map((node) => node.nodeValue || "")
@@ -508,6 +528,7 @@ function collect() {
       rect: rectOf(rect),
       content,
       text: ownTextValue,
+      ...(intrinsicOf(el) ? { intrinsic: intrinsicOf(el) } : {}),
       textRects: textRects(el),
       lines,
       ...(metricsOf(cs, ownTextValue) ? { textMetrics: metricsOf(cs, ownTextValue) } : {}),

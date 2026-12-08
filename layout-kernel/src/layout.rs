@@ -362,6 +362,7 @@ impl Engine {
         border_x: f32,
         border_y: f32,
         containing_width: f32,
+        containing_height: f32,
         font: f32,
         base: Option<[f32; 4]>,
         forced: Forced,
@@ -396,7 +397,12 @@ impl Engine {
 
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
-        let height_css = style::resolved(&style::text_of(&style_value, "height"), 0.0, font_size);
+        // 百分比高度按包含块的内容高度解；包含块高度不确定（auto）时按 CSS 语义退回 auto。
+        let height_raw = style::text_of(&style_value, "height");
+        let height_css = match style::resolved(&height_raw, containing_height, font_size) {
+            Some(value) if height_raw.contains('%') && containing_height <= 0.0 => None,
+            other => other,
+        };
         let forced_h = match forced { Some((_, value)) => value, None => None };
         let mut content_h = match forced_h {
             Some(value) => value.max(0.0),
@@ -406,6 +412,41 @@ impl Engine {
                 None => 0.0,
             },
         };
+
+        // replaced 元素：固有尺寸当默认内容尺寸，只给一个轴时按固有宽高比缩放另一个轴
+        // （CSS 2.1 §10.3.2 / §10.6.2）。canvas 的 width/height 属性就是它的固有尺寸。
+        let mut replaced_h: Option<f32> = None;
+        if let Some([intrinsic_w, intrinsic_h]) = self.nodes[index].intrinsic {
+            let ratio = if intrinsic_w > 0.0 && intrinsic_h > 0.0 { intrinsic_h / intrinsic_w } else { 0.0 };
+            match (width_css, height_css) {
+                (Some(_), None) => {
+                    if forced_h.is_none() {
+                        replaced_h = Some(if ratio > 0.0 { content_w * ratio } else { intrinsic_h });
+                    }
+                }
+                (None, Some(value)) => {
+                    let inner_h = if box_sizing == "border-box" { (value - chrome_v).max(0.0) } else { value };
+                    let width = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
+                    content_w = clamp_to(
+                        width,
+                        style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
+                        style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size),
+                    );
+                }
+                (None, None) => {
+                    content_w = clamp_to(
+                        intrinsic_w,
+                        style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
+                        style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size),
+                    );
+                    replaced_h = Some(intrinsic_h);
+                }
+                _ => {}
+            }
+        }
+        if let Some(value) = replaced_h {
+            content_h = value.max(0.0);
+        }
 
         let positioned = self.position_of(index) != "static";
         let abs_base = [
@@ -428,7 +469,8 @@ impl Engine {
             self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         };
 
-        if forced_h.is_none() {
+        // replaced 元素的高度已经由固有尺寸定下来了，别再按子内容算一遍。
+        if forced_h.is_none() && replaced_h.is_none() {
             let has_text = !self.nodes[index].text.trim().is_empty();
             let text_h = if has_text { self.line_height_of(index, font_size) } else { 0.0 };
             content_h = match height_css {
@@ -530,14 +572,14 @@ impl Engine {
         }
     }
 
-    fn inline_element_item(&mut self, kid: usize, cw: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
+    fn inline_element_item(&mut self, kid: usize, cw: f32, ch: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
         let kid_style = self.style_of(kid);
         let kid_font = self.font_size_of(kid, font_size);
         let kid_margin = edges(&kid_style, "margin", cw, kid_font);
         let kid_padding = edges(&kid_style, "padding", cw, kid_font);
         let kid_border = border_edges(&kid_style, cw, kid_font);
         let content_w = self.intrinsic_width(kid, cw, kid_font);
-        let laid = self.layout_box(kid, 0.0, 0.0, cw, kid_font, base, Some((content_w, None)));
+        let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)));
         let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
         // 基线：
         // - inline-flex / inline-grid：取**第一个 item** 的基线（flex 规范如此）；
@@ -720,7 +762,7 @@ impl Engine {
         cx: f32,
         cy: f32,
         cw: f32,
-        _ch: f32,
+        ch: f32,
         font: f32,
         base: Option<[f32; 4]>,
     ) -> f32 {
@@ -772,7 +814,7 @@ impl Engine {
                         if !self.display_of(kid).contains("inline") {
                             continue;
                         }
-                        let item = self.inline_element_item(kid, cw, font_size, base);
+                        let item = self.inline_element_item(kid, cw, ch, font_size, base);
                         items.push(item);
                     }
                 }
@@ -791,7 +833,7 @@ impl Engine {
                 if !self.display_of(kid).contains("inline") {
                     continue;
                 }
-                let item = self.inline_element_item(kid, cw, font_size, base);
+                let item = self.inline_element_item(kid, cw, ch, font_size, base);
                 items.push(item);
             }
         }
@@ -922,7 +964,7 @@ impl Engine {
                     let is_bare_inline = self.display_of(kid) == "inline"
                         && self.intrinsic_chrome(kid, cw, font_size) <= 0.01;
                     let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
-                    self.layout_box(kid, cursor, y, cw, font_size, base, Some((content_w, None)));
+                    self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)));
                     // 裸行内元素对外报的是**文字盒**（字体盒），不是内容盒：
                     // Chrome 的 client rect 对 inline 元素就是各片段文字盒的并集。
                     if is_bare_inline {
@@ -1171,7 +1213,7 @@ impl Engine {
             let height = match style::resolved(&style::text_of(&kid_style, "height"), 0.0, kid_font) {
                 Some(value) => value,
                 None => {
-                    let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), kid_font, base, None);
+                    let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None);
                     laid.rect[3]
                 }
             };
@@ -1202,7 +1244,7 @@ impl Engine {
             let chrome = kid_padding.horizontal() + kid_border.horizontal();
             let chrome_v = kid_padding.vertical() + kid_border.vertical();
             let forced = Some(((width - kid_margin.horizontal() - chrome).max(0.0), Some((height - kid_margin.vertical() - chrome_v).max(0.0))));
-            self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, width, kid_font, base, forced);
+            self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, width, ch, kid_font, base, forced);
         }
 
         let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
@@ -1344,7 +1386,7 @@ impl Engine {
                 } else {
                     // 匿名单元格：子盒自己就是格子里的内容。
                     let kid_width = self.intrinsic_width(cell.node, cw, font_size);
-                    self.layout_box(cell.node, x + margin.left, y + margin.top, width, font_size, base, Some((kid_width, None)));
+                    self.layout_box(cell.node, x + margin.left, y + margin.top, width, ch, font_size, base, Some((kid_width, None)));
                 }
                 x += width;
             }
@@ -1361,7 +1403,7 @@ impl Engine {
         cx: f32,
         cy: f32,
         cw: f32,
-        _ch: f32,
+        ch: f32,
         font: f32,
         base: Option<[std::primitive::f32; 4]>,
     ) -> (std::primitive::f32, std::primitive::f32) {
@@ -1433,7 +1475,7 @@ impl Engine {
                     if item.left { used_left += item.w; } else { used_right += item.w; }
                 }
                 let x = if is_left { cx + used_left } else { cx + cw - used_right - width };
-                let laid = self.layout_box(kid, x + kid_margin.left, y + kid_margin.top, cw, kid_font, base, None);
+                let laid = self.layout_box(kid, x + kid_margin.left, y + kid_margin.top, cw, ch, kid_font, base, None);
                 floats.push(FloatBox {
                     left: is_left,
                     top: y,
@@ -1470,7 +1512,7 @@ impl Engine {
             }
             let escape = self.escaping_top(kid, cw, font_size);
             let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
-            let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, font_size, base, None);
+            let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, ch, font_size, base, None);
             cursor = laid.rect[1] + laid.rect[3];
             pending = laid.bottom_margin;
             first = false;
@@ -1671,7 +1713,7 @@ impl Engine {
             }
             let kid = match items[slot].node { Some(value) => value, None => continue };
             let forced = if row_axis { None } else { None };
-            let laid = self.layout_box(kid, 0.0, 0.0, cw, font_size, base, forced);
+            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, forced);
             items[slot].main = if row_axis {
                 (laid.content[2]).max(0.0)
             } else {
@@ -1740,7 +1782,7 @@ impl Engine {
                             Some(((cw - item.cross_lead - item.cross_trail).max(0.0), None))
                         };
                         let kid = match item.node { Some(value) => value, None => continue };
-                        let laid = self.layout_box(kid, 0.0, 0.0, cw, font_size, base, forced);
+                        let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, forced);
                         if row_axis { laid.content[3] } else { laid.content[3] }
                     }
                 };
@@ -1811,7 +1853,7 @@ impl Engine {
                     eprintln!("[flex] row={row_axis} item={:?} line_cross={line_cross} natural={} cross_used={cross_used} main={} align={}", item.node, natural[*slot], item.main, item.align);
                 }
                 if let Some(kid) = item.node {
-                    self.layout_box(kid, bx, by, cw, font_size, base, forced);
+                    self.layout_box(kid, bx, by, cw, ch, font_size, base, forced);
                 }
                 main_cursor += item.main + item.main_lead + item.main_trail + item.chrome_main + gap_main + between;
                 let _ = slot_index;
@@ -1892,7 +1934,7 @@ impl Engine {
             _ => base[1] + margin.top,
         };
         let forced_h = if height_css.is_some() || (top.is_some() && bottom.is_some()) { Some(content_h) } else { None };
-        self.layout_box(index, border_x, border_y, base[2], font, Some(base), Some((content_w, forced_h)))
+        self.layout_box(index, border_x, border_y, base[2], base[3], font, Some(base), Some((content_w, forced_h)))
     }
 }
 
@@ -1929,7 +1971,7 @@ pub fn run(request: &Request) -> Response {
         let root_style = engine.style_of(root);
         let root_margin = edges(&root_style, "margin", request.viewport.width, 16.0);
         let root_y = engine.escaping_top(root, request.viewport.width, 16.0);
-        engine.layout_box(root, root_margin.left, root_y, request.viewport.width, 16.0, None, None);
+        engine.layout_box(root, root_margin.left, root_y, request.viewport.width, request.viewport.height, 16.0, None, None);
     }
     // 兜底：没被任何容器排到的节点补零盒（Chrome 对它们也给 0 盒），
     // 否则判定会把「路径没产出」算成「缺节点」。
