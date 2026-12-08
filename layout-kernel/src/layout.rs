@@ -475,6 +475,15 @@ impl Engine {
         let max_w = shrink(style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size));
         content_w = clamp_to(content_w, min_w, max_w);
 
+        // `margin-left/right: auto`：定宽/受限宽块级盒的水平居中（CSS 2.1 §10.3.3）。
+        // 少了它，`max-width:540px; margin:0 auto` 的文字整体贴左。
+        let auto_left = style::text_of(&style_value, "marginLeft") == "auto";
+        let auto_right = style::text_of(&style_value, "marginRight") == "auto";
+        let mut border_x = border_x;
+        if auto_left || auto_right {
+            let free = (containing_width - margin.horizontal() - chrome - content_w).max(0.0);
+            border_x += if auto_left && auto_right { free / 2.0 } else if auto_left { free } else { 0.0 };
+        }
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
         // 百分比高度按包含块的内容高度解；包含块高度不确定（auto）时按 CSS 语义退回 auto。
