@@ -77,6 +77,31 @@ struct Laid {
 /// flex item 的主轴/交叉轴尺寸覆盖：.0 = 内容宽，.1 = 内容高（None 表示按样式/内容）。
 type Forced = Option<(f32, Option<f32>)>;
 
+/// grid 里的匿名文本项：它没有自己的节点下标，用哨兵值表示。
+const ANON: usize = usize::MAX;
+
+/// grid 的 justify-items / align-items 归一化：normal 就是 stretch。
+fn grid_align_keyword(value: &str) -> &'static str {
+    match value {
+        "" | "normal" | "stretch" => "stretch",
+        "start" | "flex-start" | "flow-start" | "self-start" | "left" | "baseline" => "start",
+        "end" | "flex-end" | "flow-end" | "self-end" | "right" => "end",
+        "center" | "safe center" | "unsafe center" => "center",
+        _ => "stretch",
+    }
+}
+
+/// flex item 的主轴尺寸按 min/max 夹一遍（box-sizing 语义与 layout_box 一致：
+/// border-box 时 min/max 含 padding+border）。
+fn clamp_main_size(style_value: &Value, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32) -> f32 {
+    let border_box = style::keyword(style_value, "boxSizing", "content-box") == "border-box";
+    let (min_key, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
+    let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
+    let min = shrink(style::resolved(&style::text_of(style_value, min_key), basis, font));
+    let max = shrink(style::resolved(&style::text_of(style_value, max_key), basis, font));
+    clamp_to(main, min, max)
+}
+
 enum TrackSpec {
     Fixed(f32),
     Fr(f32),
@@ -532,7 +557,7 @@ impl Engine {
         } else if self.is_grid_container(index) {
             (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if inline_content {
-            (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
+            (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base, false), 0.0)
         } else {
             self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
         };
@@ -545,7 +570,7 @@ impl Engine {
         {
             let shifted = content_y + (content_h - used_h) / 2.0;
             if inline_content {
-                used_h = self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base);
+                used_h = self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, false);
             } else {
                 let (height, escaped) = self.block_fill(index, content_x, shifted, content_w, content_h, font_size, child_base);
                 used_h = height;
@@ -930,6 +955,8 @@ impl Engine {
         ch: f32,
         font: f32,
         base: Option<[f32; 4]>,
+        // 只排容器自己的文本段：grid 的匿名网格项用（元素子盒另有自己的格子）。
+        text_only: bool,
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
@@ -990,6 +1017,9 @@ impl Engine {
                         run += 1;
                     }
                     InlineEntry::Element { path } => {
+                        if text_only {
+                            continue;
+                        }
                         let kid = match self.path_index.get(&path) {
                             Some(value) => *value,
                             None => continue,
@@ -1013,6 +1043,9 @@ impl Engine {
                 items.push(item);
             }
             for kid in self.kids_of(index) {
+                if text_only {
+                    break;
+                }
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                     continue;
                 }
@@ -1156,20 +1189,28 @@ impl Engine {
                         _ => ascent - item.ascent,
                     };
                     let y = line_top + offset;
-                    let is_bare_inline = self.display_of(kid) == "inline"
-                        && self.intrinsic_chrome(kid, cw, font_size) <= 0.01;
                     let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
                     self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)));
-                    // 裸行内元素对外报的是**文字盒**（字体盒），不是内容盒：
-                    // Chrome 的 client rect 对 inline 元素就是各片段文字盒的并集。
-                    if is_bare_inline {
+                    // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
+                    // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
+                    // 行盒，不决定这个盒自己的高度（gradient-text 的 .tag 因此差 4px）。
+                    if self.display_of(kid) == "inline" {
                         if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
-                            let box_top = y + item.ascent - metrics.ascent;
-                            let box_h = metrics.ascent + metrics.descent;
-                            let box_w = metrics.width;
+                            let kid_style = self.style_of(kid);
+                            let kid_font = self.font_size_of(kid, font_size);
+                            let padding = edges(&kid_style, "padding", cw, kid_font);
+                            let border = border_edges(&kid_style, cw, kid_font);
+                            let content_top = y + item.ascent - metrics.ascent;
+                            let content_h = metrics.ascent + metrics.descent;
+                            let content_x = cursor + border.left + padding.left;
                             if let Some(entry) = self.out[kid].as_mut() {
-                                entry.rect = [cursor, box_top, box_w, box_h];
-                                entry.content = [cursor, box_top, box_w, box_h];
+                                entry.rect = [
+                                    cursor,
+                                    content_top - border.top - padding.top,
+                                    content_w + padding.horizontal() + border.horizontal(),
+                                    content_h + padding.vertical() + border.vertical(),
+                                ];
+                                entry.content = [content_x, content_top, content_w, content_h];
                             }
                         }
                     }
@@ -1228,6 +1269,20 @@ impl Engine {
         self.display_of(index).contains("grid")
     }
 
+    /// 匿名网格项的最大内容宽：容器自己的文本段（裁掉首尾空白）之和。
+    fn anonymous_text_width(&self, index: usize) -> f32 {
+        match &self.nodes[index].inline {
+            Some(entries) => entries
+                .iter()
+                .map(|entry| match entry {
+                    InlineEntry::Text { width, trim_width, .. } => trim_width.unwrap_or(*width),
+                    InlineEntry::Element { .. } => 0.0,
+                })
+                .sum(),
+            None => self.nodes[index].text_metrics.as_ref().map(|metrics| metrics.width).unwrap_or(0.0),
+        }
+    }
+
     /// grid：轨道（fixed / fr / auto）+ gap + 显式放置 + 行优先自动填充。
     /// 未做：`grid-auto-flow: column`、命名线、`subgrid`、自动行高按内容分配（按最大项近似）。
     fn grid_layout(
@@ -1278,6 +1333,27 @@ impl Engine {
                 row_span,
                 explicit_col: col_start.is_some(),
                 explicit_row: row_start.is_some(),
+            });
+        }
+
+        // 匿名网格项：容器自己的非空白文本会变成一个匿名 item 参与排格
+        // （CSS Grid §4；纯空白文本序列不渲染，不生成 item）。
+        let has_anon_text = match &self.nodes[index].inline {
+            Some(entries) => entries.iter().any(|entry| match entry {
+                InlineEntry::Text { width, trim_width, .. } => trim_width.unwrap_or(*width) > 0.01,
+                InlineEntry::Element { .. } => false,
+            }),
+            None => !self.nodes[index].text.trim().is_empty(),
+        };
+        if has_anon_text {
+            cells.push(Cell {
+                index: ANON,
+                col: 0,
+                col_span: 1,
+                row: 0,
+                row_span: 1,
+                explicit_col: false,
+                explicit_row: false,
             });
         }
 
@@ -1386,7 +1462,11 @@ impl Engine {
         }
         for (slot, cell) in cells.iter().enumerate() {
             if columns.get(cell.col).map(|spec| matches!(spec, TrackSpec::Auto)).unwrap_or(false) {
-                let width = self.intrinsic_width(cell.index, cw, font_size);
+                let width = if cell.index == ANON {
+                    self.anonymous_text_width(index)
+                } else {
+                    self.intrinsic_width(cell.index, cw, font_size)
+                };
                 column_sizes[cell.col] = column_sizes[cell.col].max(width);
                 let _ = slot;
             }
@@ -1408,13 +1488,17 @@ impl Engine {
         }
         for cell in &cells {
             if row_sizes[cell.row] > 0.0 { continue; }
-            let kid_style = self.style_of(cell.index);
-            let kid_font = self.font_size_of(cell.index, font_size);
-            let height = match style::resolved(&style::text_of(&kid_style, "height"), 0.0, kid_font) {
-                Some(value) => value,
-                None => {
-                    let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None);
-                    laid.rect[3]
+            let height = if cell.index == ANON {
+                self.line_height_of(index, font_size)
+            } else {
+                let kid_style = self.style_of(cell.index);
+                let kid_font = self.font_size_of(cell.index, font_size);
+                match style::resolved(&style::text_of(&kid_style, "height"), 0.0, kid_font) {
+                    Some(value) => value,
+                    None => {
+                        let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None);
+                        laid.rect[3]
+                    }
                 }
             };
             row_sizes[cell.row] = row_sizes[cell.row].max(height);
@@ -1436,6 +1520,28 @@ impl Engine {
                 if let Some(size) = row_sizes.get(cell.row + offset) { height += *size; }
             }
             height += row_gap * (cell.row_span as f32 - 1.0).max(0.0);
+            if cell.index == ANON {
+                // 匿名文本项：justify-items / align-items 决定它在格子里的位置；
+                // 不是 stretch 时尺寸是 shrink-to-fit（宽取最大内容宽，高取行盒高）。
+                let justify = grid_align_keyword(&style::keyword(&style_value, "justifyItems", "normal"));
+                let align = grid_align_keyword(&style::keyword(&style_value, "alignItems", "normal"));
+                let max_content = self.anonymous_text_width(index);
+                let natural_h = self.line_height_of(index, font_size);
+                let item_w = if justify == "stretch" { width } else { max_content.min(width) };
+                let item_h = if align == "stretch" { height } else { natural_h.min(height) };
+                let item_x = x + match justify {
+                    "center" => (width - item_w) / 2.0,
+                    "end" => width - item_w,
+                    _ => 0.0,
+                };
+                let item_y = y + match align {
+                    "center" => (height - item_h) / 2.0,
+                    "end" => height - item_h,
+                    _ => 0.0,
+                };
+                self.inline_fill(index, item_x, item_y, item_w, item_h, font_size, base, true);
+                continue;
+            }
             let kid_font = self.font_size_of(cell.index, font_size);
             let kid_style = self.style_of(cell.index);
             let kid_margin = edges(&kid_style, "margin", width, kid_font);
@@ -1982,6 +2088,24 @@ impl Engine {
             }
         }
 
+        // min/max 主轴尺寸：分配剩余空间之前先夹一遍，否则 free space 与 justify-content
+        // 的起点都按「未夹」的尺寸算，落位时盒子被 min-width 撑开就会挤掉后面的兄弟
+        // （button-center 的第二个按钮因此左移 13px）。
+        for slot in 0..items.len() {
+            let kid = match items[slot].node { Some(value) => value, None => continue };
+            let kid_style = self.style_of(kid);
+            let kid_font = self.font_size_of(kid, font_size);
+            let kid_padding = edges(&kid_style, "padding", cw, kid_font);
+            let kid_border = border_edges(&kid_style, cw, kid_font);
+            let chrome_main = if row_axis {
+                kid_padding.horizontal() + kid_border.horizontal()
+            } else {
+                kid_padding.vertical() + kid_border.vertical()
+            };
+            let basis = if row_axis { cw } else { ch };
+            items[slot].main = clamp_main_size(&kid_style, row_axis, chrome_main, basis, kid_font, items[slot].main);
+        }
+
         // 分行。
         let limit = if main_extent > 0.0 { main_extent } else { f32::INFINITY };
         let mut lines: Vec<Vec<usize>> = Vec::new();
@@ -2023,6 +2147,22 @@ impl Engine {
                     items[*slot].main = (items[*slot].main - (-free) * weight / shrink_sum).max(0.0);
                 }
             }
+        }
+
+        // 分配完再夹一次：min/max 是硬约束，grow 出来的尺寸也不能越过 max-width。
+        for slot in 0..items.len() {
+            let kid = match items[slot].node { Some(value) => value, None => continue };
+            let kid_style = self.style_of(kid);
+            let kid_font = self.font_size_of(kid, font_size);
+            let kid_padding = edges(&kid_style, "padding", cw, kid_font);
+            let kid_border = border_edges(&kid_style, cw, kid_font);
+            let chrome_main = if row_axis {
+                kid_padding.horizontal() + kid_border.horizontal()
+            } else {
+                kid_padding.vertical() + kid_border.vertical()
+            };
+            let basis = if row_axis { cw } else { ch };
+            items[slot].main = clamp_main_size(&kid_style, row_axis, chrome_main, basis, kid_font, items[slot].main);
         }
 
         // 交叉轴游标：row 从 cy 往下排，column 从 cx 往右排（多行时换的是这一轴）。
@@ -2134,7 +2274,18 @@ impl Engine {
                 if let Some(kid) = item.node {
                     self.layout_box(kid, bx, by, cw, ch, font_size, base, forced);
                 }
-                main_cursor += item.main + item.main_lead + item.main_trail + item.chrome_main + gap_main + between;
+                // 游标按**落位后的实际外框**走：layout_box 里的 min/max、控件 shrink-to-fit、
+                // 固有尺寸都可能让实际尺寸与度量时的 item.main 不同。
+                let used_main = match item.node {
+                    Some(kid) => self
+                        .out
+                        .get(kid)
+                        .and_then(|slot| slot.as_ref())
+                        .map(|entry| if row_axis { entry.rect[2] } else { entry.rect[3] })
+                        .unwrap_or(item.main + item.chrome_main),
+                    None => item.main + item.chrome_main,
+                };
+                main_cursor += used_main + item.main_lead + item.main_trail + gap_main + between;
                 let _ = slot_index;
             }
             cursor_cross += line_cross;
