@@ -5,8 +5,8 @@
     "width": 800,
     "height": 997
   },
-  "percent": 1.35,
-  "meanDelta": 1.9,
+  "percent": 1.06,
+  "meanDelta": 1.6,
   "updated": "2026-12-09",
-  "notes": "UA 默认样式补进级联最低层后 1.66% → 1.35%，关卡标题带 y=515（2399px）整条消失。该行现在与 Chrome 逐项一致：layout.h 17（Chrome 17）、line.x 88.271（Chrome 88.27）、line.width 104.457（Chrome 104.469）、baseline 526.95。根因：b/strong/th/h1-h6 的 font-weight:700 原来只在初始编译树里套（boot.applyBaselineStyle 只被 buildNode 调用），运行时 createElement 出来的元素拿不到；字重 400 时同一字体族的空格宽是 2.555 而不是 3.872（13px），整行窄 2.63px、居中起点右移 1.32px。剩余热点全是文字位置：提示行 y=654（3255px）、标语 y=399（1830px）、提示行二行 y=673（1007px）、按钮 y=602（656px）。待办：#91 ua-strong-bold 用例已写好但暂缓——它考的是**行内** <strong>（合成用例里没写 display:block），行内盒的字体盒高我们给 15、Chrome 给 17，属「行内盒取 bold 面字体盒」的独立问题；真实页面的 .level-card strong 是 display:block，已经正确。",
+  "notes": "提示行 <kbd> 的三处缺陷修完后 1.35% → 1.06%，提示行一带 3255px → 855px。根因：(1) 级联把 font-size 留成 '.8em'，measure 用它拼 canvas 字体串，canvas 按画布默认 10px 把 .8em 解成 8px（readback 就是 8px），键帽文字按 8px 量宽（数字 4.69 / Esc 12.11，Chrome 是 5.28 / 15.84）；(2) UA 表缺 code/kbd/samp/tt/pre 的 font-family: monospace，键帽继承了正文字体（9.6px 下 5.63 / 14.54）；(3) 内核 line_height_of 对已解析的 kid_font 又乘了一次 em（12×0.8×0.8=7.68，line-height:1.4 只有 10.75，Chrome 13.44），键帽矮 2.7px、ascent 16 对 12 把整行基线顶低 3.2px。修法：buildRequest 按父级已解析字号把 em/%/rem 折算成 px（度量与内核看到同一个数，内核那次重复折算随之失效），switch 的 uaStyleFor 补 monospace。修后与 Chrome 逐项一致：kbd 盒 304.66,651.73,19.28×18.44（Chrome 304.64,651.73,19.28×18.42）、行一基线 663.73（Chrome 663.73）、行一起点 210.67（Chrome 210.64）、p 盒 650.73/35.44（Chrome 650.73/35.42）。判定集仍 90/90，级联回路 40/90 → 41/90（em-font-size 由红转绿），switch v1 78/90 → 79/90。注意：conformance 用 Chrome 计算样式喂内核，font-size 已是 9.6px、fontFamily 已是 monospace，结构上看不见这两个缺陷，只有级联回路（tools/runtime-cascade.mjs）量得到。剩余热点：标语 y=399（1830px）、提示行二行 y=673（1007px）、提示行一行 y=654（855px）、按钮 y=602（656px）、y=462（447px）。"
 }

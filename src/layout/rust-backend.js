@@ -115,6 +115,32 @@ const parentPathOf = (path) => {
 };
 
 /**
+ * 相对字号 → px：em / % 按**父级已解析**的字号，rem 按 16。
+ *
+ * 必须在这里折算，否则同一个元素会被三套字号量：
+ *  - canvas 的 font 简写不认继承链：`400 .8em "Microsoft YaHei"` 被 Chrome 按**画布默认
+ *    10px** 解成 8px（readback 就是 `8px`），于是 `.8em` 的 <kbd> 文字按 8px 量宽
+ *    （数字 4.69、Esc 12.11，Chrome 布局是 5.28 / 15.84）；
+ *  - measure.js 的 DOM 探针把同一个串挂到 body 下，em 按 16px 解成 12.8px；
+ *  - 内核的 `font_size_of` 拿到**已解析**的 kid_font 还会再乘一次 em（12×0.8×0.8=7.68），
+ *    `line-height: 1.4` 于是只有 10.75（Chrome 13.44），键帽矮 2.7px、整行基线被顶低 3px。
+ * 折算成 px 后度量与内核看到的是同一个数，两边都不会再各自解释 em。
+ *
+ * px / 纯数字 / calc / clamp / 关键字返回 null：交给 resolveViewportUnits 与内核。
+ */
+function relativeFontPx(raw, parentPx) {
+  if (raw == null || raw === '') return null;
+  const text = String(raw).trim();
+  const em = /^(-?[\d.]+)em$/i.exec(text);
+  if (em) return Number(em[1]) * parentPx;
+  const rem = /^(-?[\d.]+)rem$/i.exec(text);
+  if (rem) return Number(rem[1]) * 16;
+  const percent = /^(-?[\d.]+)%$/.exec(text);
+  if (percent) return (Number(percent[1]) / 100) * parentPx;
+  return null;
+}
+
+/**
  * UINode 树 → 内核请求。路径规则与黄金一致：body/div[1]/span[1]。
  * 文本节点不单独成盒：拼进父节点的 text，并按顺序写进 inline 序列。
  */
@@ -127,8 +153,18 @@ export function buildRequest(root, viewport, options = {}) {
   const advances = options.advances || null;
   const nodes = [];
 
-  const walk = (node, path) => {
-    const style = resolveViewportUnits(styleFor(styleOf(node) || {}), viewport);
+  const walk = (node, path, parentFontPx = 16) => {
+    const base = styleFor(styleOf(node) || {});
+    // 相对字号先折算成 px（见 relativeFontPx）：度量与内核必须看到同一个数。
+    const fontPx = relativeFontPx(base.fontSize, parentFontPx);
+    const usableFontPx = fontPx != null && Number.isFinite(fontPx) && fontPx > 0 ? fontPx : null;
+    if (usableFontPx != null) base.fontSize = usableFontPx + 'px';
+    const style = resolveViewportUnits(base, viewport);
+    // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
+    const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
+    const ownFontPx = usableFontPx != null
+      ? usableFontPx
+      : (Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx);
     const entry = {
       path,
       parent: parentPathOf(path),
@@ -212,10 +248,10 @@ export function buildRequest(root, viewport, options = {}) {
       };
     }
     nodes.push(entry);
-    for (const [child, childPath] of childPaths) walk(child, childPath);
+    for (const [child, childPath] of childPaths) walk(child, childPath, ownFontPx);
   };
 
-  walk(root, String(root.tagName || root.tag || 'body').toLowerCase());
+  walk(root, String(root.tagName || root.tag || 'body').toLowerCase(), 16);
   return { viewport: { width: viewport.width, height: viewport.height }, nodes };
 }
 
