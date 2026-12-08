@@ -30,6 +30,8 @@ export function styleFor(style = {}) {
     'top', 'right', 'bottom', 'left',
     'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing',
     'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
+    // 内核读、但原来没映射的四条：漏了它们运行时等于永远走默认值。
+    'textIndent', 'direction', 'aspectRatio', 'webkitLineClamp',
     'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignItems', 'alignSelf',
     'flexGrow', 'flexShrink', 'flexBasis', 'order',
     'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd',
@@ -115,7 +117,9 @@ export function buildRequest(root, viewport, options = {}) {
     entry.inline = inline;
     const own = measure(style, entry.text);
     if (own) entry.textMetrics = own;
-    const font = measure(style, null);
+    // 字体度量按**节点自己的文本**量（没有自身文本才退回样本）：
+    // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
+    const font = measure(style, entry.text.trim() ? entry.text : null);
     if (font) entry.fontMetrics = { ascent: font.ascent, descent: font.descent, strutAscent: font.strutAscent || 0, ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}) };
     nodes.push(entry);
     for (const [child, childPath] of childPaths) walk(child, childPath);

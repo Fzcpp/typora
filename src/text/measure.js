@@ -49,7 +49,8 @@ export function createTextMeasure(options = {}) {
     host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
     host.style.font = font;
     host.style.lineHeight = "normal";
-    host.textContent = text;
+    // 探针只量**一行**：pre 文本里的换行会把探针撑成多行（12px 的 3 行给出 45/48）。
+    host.textContent = String(text).replace(/[\r\n]+/g, " ");
     const marker = document.createElement("span");
     marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
     host.appendChild(marker);
