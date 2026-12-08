@@ -160,6 +160,27 @@ const BACKDROP_VERTEX = [
   "}"
 ].join("\n");
 
+// 三次盒式：Chrome/Skia 的 CSS blur 不是精确高斯，是三次盒式近似。硬边上两者的
+// 过渡形状差约 1px（左边缘高频能量我们 2.72 对原版 1.98），所以按 Skia 的做法来。
+const BOX_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform vec2 u_step;",
+  "uniform int u_radius;",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec4 sum = vec4(0.0);",
+  "  float count = 0.0;",
+  "  for (int i = -u_radius; i <= u_radius; i++) {",
+  "    sum += texture(u_tex, v_uv + u_step * float(i));",
+  "    count += 1.0;",
+  "  }",
+  "  outColor = sum / count;",
+  "}",
+].join("\n");
+
 const BACKDROP_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
@@ -632,6 +653,23 @@ function parseShadows(value) {
   return splitTopLevel(text).map(parseShadow);
 }
 
+/**
+ * 三次盒式的三档半径（Kovesi 的经典拟合法）：三个同尺寸盒式叠加去逼近标准差 σ。
+ * w 是盒式宽度（tap 数），方差 (w²-1)/12，宽度取奇数；返回的是半径 (w-1)/2。
+ */
+function boxRadiiFor(sigma) {
+  const count = 3;
+  const ideal = Math.sqrt((12 * sigma * sigma) / count + 1);
+  let small = Math.floor(ideal);
+  if (small % 2 === 0) small -= 1;
+  if (small < 1) small = 1;
+  const large = small + 2;
+  const mixedIdeal = (12 * sigma * sigma - count * small * small - 4 * count * small - 3 * count) / (-4 * small - 4);
+  const mixed = Math.round(mixedIdeal);
+  const radii = [];
+  for (let index = 0; index < count; index += 1) radii.push(((index < mixed ? small : large) - 1) / 2);
+  return radii.map((value) => Math.max(1, Math.round(value)));
+}
 export function createRectRenderer(gl, width, height) {
   const shader = program(gl, VERTEX, FRAGMENT);
   const buffer = gl.createBuffer();
@@ -679,6 +717,11 @@ export function createRectRenderer(gl, width, height) {
 
   /* ---------------- backdrop-filter: blur ---------------- */
   const backdropProgram = program(gl, BACKDROP_VERTEX, BACKDROP_FRAGMENT);
+  const boxProgram = program(gl, BACKDROP_VERTEX, BOX_FRAGMENT);
+  const boxPos = gl.getAttribLocation(boxProgram, "a_pos");
+  const boxTexLoc = gl.getUniformLocation(boxProgram, "u_tex");
+  const boxStepLoc = gl.getUniformLocation(boxProgram, "u_step");
+  const boxRadiusLoc = gl.getUniformLocation(boxProgram, "u_radius");
   const backdropPos = gl.getAttribLocation(backdropProgram, "a_pos");
   const backdropBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
@@ -721,8 +764,31 @@ export function createRectRenderer(gl, width, height) {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   };
 
+  // 一趟盒式（1D）。半径单位是像素。
+  const boxPass = (source, target, stepX, stepY, radius) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.BLEND);
+    gl.useProgram(boxProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, source);
+    gl.uniform1i(boxTexLoc, 0);
+    gl.uniform2f(boxStepLoc, stepX / width, stepY / height);
+    gl.uniform1i(boxRadiusLoc, radius);
+    gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
+    gl.enableVertexAttribArray(boxPos);
+    gl.vertexAttribPointer(boxPos, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disableVertexAttribArray(boxPos);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  };
+
   /**
-   * 把屏幕当前内容模糊后贴回 rect（按 style 的圆角裁剪）。
+   * 三次盒式的三档半径（Kovesi 的经典拟合法）：用三个同尺寸的盒式叠加去逼近高斯，
    * @param {number[]} rect 目标盒子 [x, y, w, h]
    * @param {number} radius CSS blur(r)，sigma = r / 2
    * @param {object} style 用于圆角裁剪
@@ -742,11 +808,20 @@ export function createRectRenderer(gl, width, height) {
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, snapshotPixels);
     gl.bindTexture(gl.TEXTURE_2D, snapTexture);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, snapshotPixels);
-    backdropPass(snapTexture, backdropA, 1, 0, sigma);
-    backdropPass(backdropA, backdropB, 0, 1, sigma);
+    // 三次盒式（可分离）：每档盒式沿 x / y 各一趟，三档共 6 趟，最终结果落在 backdropB。
+    let source = snapTexture;
+    let target = backdropA;
+    for (const boxRadius of boxRadiiFor(sigma)) {
+      boxPass(source, target, 1, 0, boxRadius);
+      source = target;
+      target = target === backdropA ? backdropB : backdropA;
+      boxPass(source, target, 0, 1, boxRadius);
+      source = target;
+      target = target === backdropA ? backdropB : backdropA;
+    }
     // 快照的行序是「上=底部」，合成时把 v 翻过来。
     setClip(style ? [{ rect, style }] : null);
-    fillTexture(rect, backdropB, [0, 1, 1, -1], { natural: [width, height] });
+    fillTexture(rect, source, [0, 1, 1, -1], { natural: [width, height] });
     setClip(null);
     return true;
   };
