@@ -1111,7 +1111,10 @@ impl Engine {
                     // 行内空白：先记成「待提交」，同一段后面还有字才算进这一行。
                     if let Some((run_now, _, end, _, width)) = open {
                         if run_now == run_index {
-                            spanned = Some((end + (item.end - item.start), width + item.width));
+                            // 连续多个空白要**累加**：从 open 的 end 重算会把前面几个空白覆盖掉，
+                            // pre-wrap 里连续三个空格只有第一个算进行宽（行也少切两个字）。
+                            let (base_end, base_width) = spanned.unwrap_or((end, width));
+                            spanned = Some((base_end + (item.end - item.start), base_width + item.width));
                         }
                     }
                     cursor += item.width + item.margin_right;
