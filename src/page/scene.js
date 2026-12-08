@@ -168,16 +168,15 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       const quads = [];
       for (const line of entry.lines) {
         const run = atlas.lineQuads(entry.font, entry.spacing, line, color);
-        for (const quad of run.quads) {
-          quads.push({ ...quad, x: quad.x + Number(line.x || 0) * 0, y: quad.y });
-        }
+        for (const quad of run.quads) quads.push(quad);
       }
       return { texture: textTexture, quads, clips: item.clipChain };
     };
 
     renderer.clear(parseColorAlpha?.(options.background || "#000") || [0, 0, 0, 1]);
     let drawn = 0;
-    const drawItem = (item, glyphs, extra) => {
+    const drawItem = (item) => {
+      const glyphs = glyphsFor(item);
       renderer.setClip(item.clipChain);
       // UINode 的 tagName 是大写（"CANVAS"）：不忽略大小写，游戏自己的画面会被当成无纹理节点。
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
@@ -185,27 +184,23 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
         ? bitmapForCanvas(item.node)
         : (tag === "img" ? bitmapForImage(item.node, item.style) : null);
       const transform = { matrix: IDENTITY, origin: [0, 0] };
+      const extra = { skipBox: skipBoxes, skipText };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
     };
 
-    // 阶段 3/4：非定位、非行内层的块级背景与边框（不含文字）。
-    for (const item of items) {
-      if (skipBoxes) break;
-      if (item.positioned || item.inlineLevel) continue;
-      if (String(item.style.backgroundClip || "").includes("text")) continue;
-      drawItem(item, null, { skipText: true });
-    }
-    // 阶段 5：行内层背景 + 所有非定位文字。
+    // 绘制顺序：**按树序逐个元素画完**（背景 → 边框 → 文字），定位盒留到最后。
+    //
+    // 曾经照搬 render-golden 的两阶段（先所有块背景、再所有文字），在黄金用例上没问题，
+    // 但真实页面里「前一个兄弟的文字」会画到「后一个兄弟的背景」之上——羊了个羊的标题
+    // 幽灵一样透到关卡卡上面。Chrome 是按树序逐个元素绘制的。
     for (const item of items) {
       if (item.positioned) continue;
-      const glyphs = glyphsFor(item);
-      if (item.inlineLevel) drawItem(item, glyphs);
-      else if (glyphs) drawItem(item, glyphs, { skipBox: true });
+      drawItem(item);
     }
-    // 阶段 8：定位盒压在文字之上。
+    // 定位盒压在普通流之上（z-index 升序由 collect 保证）。
     for (const item of items) {
       if (!item.positioned) continue;
-      drawItem(item, glyphsFor(item));
+      drawItem(item);
     }
     return { drawn, items: items.length, texts: textPlan.length };
   }

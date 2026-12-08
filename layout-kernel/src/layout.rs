@@ -2491,7 +2491,14 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             }
             None => match (left, right) {
                 (Some(l), Some(r)) => (base[2] - l - r - margin.horizontal() - chrome).max(0.0),
-                _ => (base[2] - margin.horizontal() - chrome).max(0.0),
+                // 只给一侧 inset：宽度是 **shrink-to-fit** = min(max-content, 可用宽)，
+                // 不是包含块整宽。按整宽算的话关卡卡徽标会变成横贯卡片的长条，
+                // `right:6px` 也就落到外面去了。
+                (l, r) => {
+                    let offset = l.or(r).unwrap_or(0.0);
+                    let available = (base[2] - margin.horizontal() - chrome - offset).max(0.0);
+                    self.intrinsic_width(index, base[2], font_size).min(available).max(0.0)
+                }
             },
         };
         let content_h = match height_css {
