@@ -327,7 +327,8 @@ impl Engine {
         let raw = style::text_of(&style_value, "lineHeight");
         let (ascent, descent) = match &self.nodes[index].font_metrics {
             // 平台量过基线偏移：上沿用实测值，盒高仍是容器的 line-height。
-            // （零高探针在 line-height < 字身时会把盒撑高——105 vs 90——所以盒高不能取探针的。）
+            // 试过改回半行距公式：行盒判定 55 → 50、盒 61 → 59，所以实测整体更准。
+            // 它在少数样本上偏低（transform-units 96px 字号差 6.8px、13px 差 1px），另记。
             Some(metrics) if metrics.line_ascent > 0.0 => {
                 (metrics.line_ascent, line_height - metrics.line_ascent)
             }
