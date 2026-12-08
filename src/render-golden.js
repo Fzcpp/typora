@@ -4,7 +4,7 @@
  */
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
 import { parseColor, parseColorAlpha } from "./background.js";
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform } from "./text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
 
@@ -107,17 +107,16 @@ for (const node of golden.nodes) {
   // text-transform 改的是真正排版的文本，不是源文本。
   const transformed = node.lines.map((line) => ({ ...line, text: applyTextTransform(line.text, style.textTransform) }));
   const lines = planLines(node, style, font, spacing, transformed);
-  textPlan.push({ node, font, spacing, lines });
-  for (const line of lines) atlas.prepare(font, spacing, line.text);
+  const fill = textFillOf(style);
+  textPlan.push({ node, font, spacing, fill, lines });
+  for (const line of lines) atlas.prepare(font, spacing, line.text, fill);
 }
 const textTexture = textPlan.length ? renderer.createTexture(atlas.canvas) : null;
 const shape = [];
 for (const entry of textPlan) {
-  const style = entry.node.style || {};
-  const color = parseColorAlpha(style.color || "#000");
   const quads = [];
   for (const line of entry.lines) {
-    const run = atlas.lineQuads(entry.font, entry.spacing, line, color);
+    const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill);
     for (const quad of run.quads) quads.push(quad);
     // 量出来的整行宽 vs Chrome 的整行宽：这是 shaping 的偏差，也是差距归因的第三级（行）。
     if (Number(line.width) > 0) shape.push({ path: entry.node.path, text: line.text, want: line.width, got: Math.round(run.measured * 100) / 100, scale: Math.round(run.scale * 1000) / 1000 });

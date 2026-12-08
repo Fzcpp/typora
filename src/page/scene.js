@@ -5,7 +5,7 @@
  * 行内层与文字 → 定位盒。render-golden 那条路吃的是黄金节点数组，这里吃的是运行时
  * 的 UINode 树，所以坐标/裁剪/文字都从活树现取。
  */
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform } from "../text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf } from "../text/glyphs.js";
 import { parseColorAlpha } from "../background.js";
 import { cssStyleOf } from "./css.js";
 
@@ -107,7 +107,9 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
   function paint(root, options = {}) {
     const skipText = options.skipText === true;
     const skipBoxes = options.skipBoxes === true;
-    atlas.reset && atlas.reset();
+    // 图集满了才清空重来：平时保留 cell（颜色进缓存键后 cell 数成倍增长），
+    // 溢出后每帧给一次重新光栅化的机会，而不是从此所有字形都消失。
+    if (atlas.overflow) atlas.reset();
     const items = [];
     const textPlan = [];
 
@@ -148,6 +150,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
           const own = ownTextOf(node);
           const font = fontOf(style);
           const spacing = letterSpacingOf(style);
+          const fill = textFillOf(style);
           const planned = [];
           for (const line of lines) {
             // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
@@ -156,9 +159,9 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
             const text = applyTextTransform(raw, style.textTransform);
             if (!text) continue;
             planned.push({ ...line, text });
-            atlas.prepare(font, spacing, text);
+            atlas.prepare(font, spacing, text, fill);
           }
-          if (planned.length) textPlan.push({ item, font, spacing, lines: planned });
+          if (planned.length) textPlan.push({ item, font, spacing, fill, lines: planned });
         }
       }
       const kids = (node.children || []).filter(isElement);
@@ -180,10 +183,9 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       if (skipText) return null;
       const entry = textPlan.find((row) => row.item === item);
       if (!entry) return null;
-      const color = parseColorAlpha(entry.item.style.color || "#000");
       const quads = [];
       for (const line of entry.lines) {
-        const run = atlas.lineQuads(entry.font, entry.spacing, line, color);
+        const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill);
         for (const quad of run.quads) quads.push(quad);
       }
       return { texture: textTexture, quads, clips: item.clipChain };
@@ -224,7 +226,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       if (!item.positioned) continue;
       drawItem(item);
     }
-    return { drawn, items: items.length, texts: textPlan.length };
+    return { drawn, items: items.length, texts: textPlan.length, cells: atlas.size, overflow: atlas.overflow };
   }
 
   return { paint };

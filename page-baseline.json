@@ -5,8 +5,8 @@
     "width": 800,
     "height": 997
   },
-  "percent": 1.06,
-  "meanDelta": 1.6,
+  "percent": 0.5,
+  "meanDelta": 1.5,
   "updated": "2026-12-09",
-  "notes": "提示行 <kbd> 的三处缺陷修完后 1.35% → 1.06%，提示行一带 3255px → 855px。根因：(1) 级联把 font-size 留成 '.8em'，measure 用它拼 canvas 字体串，canvas 按画布默认 10px 把 .8em 解成 8px（readback 就是 8px），键帽文字按 8px 量宽（数字 4.69 / Esc 12.11，Chrome 是 5.28 / 15.84）；(2) UA 表缺 code/kbd/samp/tt/pre 的 font-family: monospace，键帽继承了正文字体（9.6px 下 5.63 / 14.54）；(3) 内核 line_height_of 对已解析的 kid_font 又乘了一次 em（12×0.8×0.8=7.68，line-height:1.4 只有 10.75，Chrome 13.44），键帽矮 2.7px、ascent 16 对 12 把整行基线顶低 3.2px。修法：buildRequest 按父级已解析字号把 em/%/rem 折算成 px（度量与内核看到同一个数，内核那次重复折算随之失效），switch 的 uaStyleFor 补 monospace。修后与 Chrome 逐项一致：kbd 盒 304.66,651.73,19.28×18.44（Chrome 304.64,651.73,19.28×18.42）、行一基线 663.73（Chrome 663.73）、行一起点 210.67（Chrome 210.64）、p 盒 650.73/35.44（Chrome 650.73/35.42）。判定集仍 90/90，级联回路 40/90 → 41/90（em-font-size 由红转绿），switch v1 78/90 → 79/90。注意：conformance 用 Chrome 计算样式喂内核，font-size 已是 9.6px、fontFamily 已是 monospace，结构上看不见这两个缺陷，只有级联回路（tools/runtime-cascade.mjs）量得到。剩余热点：标语 y=399（1830px）、提示行二行 y=673（1007px）、提示行一行 y=654（855px）、按钮 y=602（656px）、y=462（447px）。"
+  "notes": "图集改为按文字自己的颜色光栅化后 1.06% → 0.50%，平均通道差 1.6 → 1.5，标语热点（y=399，1830px）退出前五。根因：Skia 的字形覆盖率按填充色分档（实测 15px 同一行文字，白字填充 / 文字色填充的覆盖率比：白与浅灰 1.000 · 黄青绿 1.053 · 薄荷橙紫 1.116 · 蓝灰 1.175 · 红 1.232 · 深绿近黑 1.296），图集一律白字再由着色器染色，于是非白文字墨迹偏重 5%～30%（标语薄荷 #a8bdb2 +11.6%，页面实测 +13.4%）。修法：cell 缓存键带上规范化后的 rgba() 串、把文字色烘进图集，贴块按白色 tint 贴（再乘一次文字色会把 rgb 与 alpha 都平方）；background-clip:text 的字形仍用白字，它只当遮罩。判定：新增「墨迹重量比」门（容差 15%，跳过自身 opacity<1 与我们量的行宽和 Chrome 差 >1% 两类），#91 text-ink-color 修复前墨重 23.8% FAIL、全量 75/91，修复后 91/91。剩余热点：y=376(h4,343px) · y=462(h6,329px) · y=365(h4,266px) · y=632(h1,204px) · y=560(h1,143px)。新发现（未修）：组透明度下我们把文字与背景各乘一次 opacity，Chrome 是整体乘一次（attr-reflection 禁用按钮墨重差 61%）；初始 font-family 在 Chrome 里解析成 Microsoft YaHei、canvas 按字符串解析成 Times（grid-gap 墨重差 22%，步进 8 对 9.39）。"
 }

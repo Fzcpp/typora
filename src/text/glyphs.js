@@ -8,7 +8,12 @@
  * 所以这里也把字形原点四舍五入到整数再用 0 号桶光栅化。CJK 的步进本来就是整数，两种策略重合，
  * 拉丁字母一旦按分数落点就会比 Chrome 糊一圈抗锯齿（实测 ink +15%）。
  * 如果以后要在别的平台跑，把 SUBPIXEL_BUCKETS 打开即可（已留好桶的实现）。
+ *
+ * 图集烘焙**文字自己的颜色**（不是白字 + 着色器染色）：Skia 的字形覆盖率按填充色分档，
+ * 一律用白字会让非白文字的墨迹偏重 5%～30%，实测表见 cssFillOf。
  */
+
+import { parseColorAlpha } from "../background.js";
 
 const DEFAULT_PAGE = 2048;
 const PAD = 2;
@@ -39,6 +44,44 @@ export function letterSpacingOf(style = {}) {
   const raw = style.letterSpacing;
   if (!raw || raw === "normal") return "0px";
   return String(raw);
+}
+
+// 颜色烘进图集后，贴块在着色器里只能按白色 tint：再乘一次文字色会把 rgb 与 alpha 都平方。
+const WHITE_TINT = [1, 1, 1, 1];
+
+/**
+ * 计算样式里的颜色 → 图集填充色（规范化的 rgba() 串）。
+ *
+ * 必须用文字自己的颜色光栅化：Skia 的字形覆盖率按填充色分档（实测 15px 同一行文字，
+ * 白字填充 / 文字色填充 的覆盖率比）：白与浅灰 1.000 · 黄青绿 1.053 · 薄荷橙紫 1.116 ·
+ * 蓝灰 1.175 · 红 1.232 · 深绿近黑 1.296。羊了个羊标语（薄荷 #a8bdb2）因此偏重 11.6%，
+ * 与页面实测 +13.4% 吻合。规范化成同一个串，缓存键与 fillStyle 共用它，
+ * `rgb(168,189,178)` 与 `#a8bdb2` 也能共用一块 cell。
+ */
+export function cssFillOf(value) {
+  const [r, g, b, a] = parseColorAlpha(value == null || value === "" ? "#000000" : value);
+  const byte = (v) => Math.max(0, Math.min(255, Math.round((Number.isFinite(v) ? v : 0) * 255)));
+  const alpha = Number.isFinite(a) ? Math.max(0, Math.min(1, a)) : 1;
+  return "rgba(" + byte(r) + "," + byte(g) + "," + byte(b) + "," + (alpha >= 1 ? "1" : String(Math.round(alpha * 1000) / 1000)) + ")";
+}
+
+const fillCache = new Map();
+const fillOf = (value) => {
+  const raw = value == null ? "" : String(value);
+  const cached = fillCache.get(raw);
+  if (cached) return cached;
+  const fill = cssFillOf(raw);
+  fillCache.set(raw, fill);
+  return fill;
+};
+
+/**
+ * 元素样式 → 图集填充色。
+ * background-clip:text 的字形只当遮罩用（着色器取图集 alpha），文字色是 transparent，
+ * 必须用不透明色光栅化，否则遮罩全空、渐变字整条消失。
+ */
+export function textFillOf(style = {}) {
+  return String(style.backgroundClip || "").includes("text") ? "#ffffff" : (style.color || "#000");
 }
 
 export function createGlyphAtlas(options = {}) {
@@ -96,8 +139,9 @@ export function createGlyphAtlas(options = {}) {
     return widths;
   };
 
-  const cellFor = (font, letterSpacing, ch, bucket) => {
-    const key = font + "|" + (letterSpacing || "") + "|" + ch + "|" + bucket;
+  const cellFor = (font, letterSpacing, ch, bucket, fillRaw) => {
+    const fill = fillOf(fillRaw);
+    const key = font + "|" + (letterSpacing || "") + "|" + fill + "|" + ch + "|" + bucket;
     const cached = cells.get(key);
     if (cached) return cached;
     if (overflow) return null;
@@ -118,6 +162,7 @@ export function createGlyphAtlas(options = {}) {
       return null;
     }
     const offset = bucket / BUCKETS;
+    ctx.fillStyle = fill;
     ctx.fillText(ch, penX + PAD + offset, penY + PAD + ascent);
     const cell = {
       x: penX, y: penY, w: width, h: height,
@@ -130,20 +175,20 @@ export function createGlyphAtlas(options = {}) {
     return cell;
   };
 
-  const prepare = (font, letterSpacing, text) => {
+  const prepare = (font, letterSpacing, text, fill) => {
     for (const ch of Array.from(String(text))) {
       if (!ch.trim()) continue;
-      for (let bucket = 0; bucket < BUCKETS; bucket += 1) cellFor(font, letterSpacing, ch, bucket);
+      for (let bucket = 0; bucket < BUCKETS; bucket += 1) cellFor(font, letterSpacing, ch, bucket, fill);
     }
   };
 
   /**
-   * 一行文本 → 贴图块。坐标为页面坐标，颜色由调用方给。
+   * 一行文本 → 贴图块。坐标为页面坐标；颜色已烘进图集（fill），贴块按白色 tint 贴上去。
    *
    * 落点优先级：Chrome 给的逐字符偏移（line.starts）→ 我们自己量的步进。
    * 自己量的时候用 Chrome 的整行宽度做残差重分配，行尾不会越走越偏。
    */
-  const lineQuads = (font, letterSpacing, line, color) => {
+  const lineQuads = (font, letterSpacing, line, fill) => {
     const { ascent } = metrics(font, letterSpacing);
     const widths = cumulative(font, letterSpacing, line.text);
     const chars = Array.from(line.text);
@@ -172,8 +217,8 @@ export function createGlyphAtlas(options = {}) {
           originX = floor;
           bucket = Math.min(BUCKETS - 1, Math.max(0, Math.round((pen - floor) * BUCKETS)));
         }
-        const cell = cellFor(font, letterSpacing, ch, bucket);
-        if (cell) quads.push({ rect: [originX - PAD, top, cell.w, cell.h], uv: [cell.u0, cell.v0, cell.w / page, cell.h / page], color });
+        const cell = cellFor(font, letterSpacing, ch, bucket, fill);
+        if (cell) quads.push({ rect: [originX - PAD, top, cell.w, cell.h], uv: [cell.u0, cell.v0, cell.w / page, cell.h / page], color: WHITE_TINT });
       }
       x += advance;
     }
@@ -194,6 +239,16 @@ export function createGlyphAtlas(options = {}) {
     return { text: chars.slice(0, keep).join("") + tail, kept: keep };
   };
 
+  /** 清空图集重来：颜色进缓存键后 cell 数会成倍增长，溢出后要有一次重新光栅化的机会。 */
+  const reset = () => {
+    cells.clear();
+    ctx.clearRect(0, 0, page, page);
+    penX = 0;
+    penY = 0;
+    rowHeight = 0;
+    overflow = 0;
+  };
+
   return {
     canvas,
     page,
@@ -201,10 +256,12 @@ export function createGlyphAtlas(options = {}) {
     prepare,
     lineQuads,
     fit,
+    reset,
     measure: (font, letterSpacing, text) => {
       const widths = cumulative(font, letterSpacing, text);
       return widths[widths.length - 1];
     },
-    get overflow() { return overflow; }
+    get overflow() { return overflow; },
+    get size() { return cells.size; }
   };
 }
