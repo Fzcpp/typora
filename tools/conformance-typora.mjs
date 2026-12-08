@@ -92,7 +92,7 @@ for (const id of ids) {
   const tablePath = path.join(runtimeDir, id + ".json");
   const goldenPath = path.join(goldenDir, id + ".json");
   if (!existsSync(tablePath) || !existsSync(goldenPath)) {
-    rows.push({ id, pass: false, pixels: null, glyph: null, rects: null, compared: null, maxDelta: null, text: null, onlyReference: 0, onlyAdapted: 0, reason: "缺运行时表" });
+    rows.push({ id, number: caseNumber.get(id) == null ? null : caseNumber.get(id), pass: false, paint: null, blob: null, ink: null, rects: null, compared: null, maxDelta: null, text: null, onlyReference: 0, onlyAdapted: 0, reason: "缺运行时表" });
     continue;
   }
   const reportFile = path.join(tmp, id + ".json");
@@ -104,7 +104,7 @@ for (const id of ids) {
     "--text"
   ], { encoding: "utf8" });
   if (!existsSync(reportFile)) {
-    rows.push({ id, pass: false, pixels: null, glyph: null, rects: null, compared: null, maxDelta: null, text: null, onlyReference: 0, onlyAdapted: 0, reason: "出图失败: " + String(render.stderr || render.stdout || "").trim().split("\n").slice(-1)[0] });
+    rows.push({ id, number: caseNumber.get(id) == null ? null : caseNumber.get(id), pass: false, paint: null, blob: null, ink: null, rects: null, compared: null, maxDelta: null, text: null, onlyReference: 0, onlyAdapted: 0, reason: "出图失败: " + String(render.stderr || render.stdout || "").trim().split("\n").slice(-1)[0] });
     continue;
   }
   const rendered = JSON.parse(readFileSync(reportFile, "utf8"));
