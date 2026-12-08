@@ -30,6 +30,7 @@ for (let i = 2; i < process.argv.length; i += 1) {
   else if (key === "--verbose") args.verbose = true;
   else if (key === "--dump") args.dump = process.argv[++i];
   else if (key === "--emit-dir") args.emitDir = process.argv[++i];
+  else if (key === "--shapes") args.shapes = true;
 }
 if (!args.cases.length && !args.all) {
   console.error("[cascade] 用法: node tools/runtime-cascade.mjs --case <id> | --all");
@@ -64,6 +65,7 @@ const cases = args.all
 
 let passed = 0;
 let checked = 0;
+const shapeCount = new Map();
 const rows = [];
 for (const id of cases) {
   const goldenFile = path.join(root, "golden", id + ".json");
@@ -105,10 +107,16 @@ for (const id of cases) {
       treeApi.setActiveRules(compiled.rules || []);
       if (compiled.pseudoRules && treeApi.setActivePseudoRules) treeApi.setActivePseudoRules(compiled.pseudoRules);
       if (compiled.variables && treeApi.setActiveVariables) treeApi.setActiveVariables(compiled.variables);
+      const shapes = [];
       const applyStyle = (node) => {
         if (!node || node.nodeType !== 1) return;
         node.style = treeApi.resolveComputedStyle(node, compiled.rules || [], compiled.variables || {});
-        for (const child of node.children || []) applyStyle(child);
+        for (const [key, value] of Object.entries(node.style)) {
+          if (value != null && typeof value === "object") {
+            shapes.push(key + ":" + (Array.isArray(value) ? "array" : (value.type || Object.keys(value).slice(0, 4).join("|"))));
+          }
+        }
+        for (const child of node.childNodes || []) applyStyle(child);
       };
       applyStyle(rootNode);
       const measure = createTextMeasure();
@@ -154,14 +162,34 @@ for (const id of cases) {
         const style = node.__def ? node.__def.style || {} : {};
         const resolved = node.style || {};
         const lines = (node.lines || []).map((line) => ({ text: ownText.slice(line.start, line.end), x: line.x, width: line.width, baseline: line.baseline, starts: null }));
-        // 绘制端的样式词汇与 switch 的内部结构不同：background 在 switch 里是
-        // {type,layers,color}，绘制端要的是 backgroundColor / backgroundImage 字符串。
-        // 这里只做最小映射（纯色）；渐变层留作已知缺口。
+        // 绘制端的样式词汇与 switch 的内部结构不同，这里做序列化：
+        // - background 是 {type,layers,color,raw}：颜色给 backgroundColor，
+        //   有图层时把 raw 交给绘制端自己的 parseBackground 再解一遍；
+        // - boxShadow 是结构体，拼回 CSS 字符串。
         const plain = {};
         for (const [key, value] of Object.entries(resolved)) {
           if (value == null) continue;
           if (typeof value !== "object") { plain[key] = value; continue; }
-          if (key === "background" && value.color) plain.backgroundColor = value.color;
+          if (key === "background") {
+            if (value.color) plain.backgroundColor = value.color;
+            if (value.layers && value.layers.length) {
+              // 绘制端按顶层逗号切 backgroundImage，每一项都得是图像函数：
+              // 把 raw 里前导的颜色 token 摘掉（"#111a24 linear-gradient(...)"）。
+              const raw = String(value.raw || "");
+              const stripped = raw.replace(/^\s*(#[0-9a-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)|transparent)\s+/i, "");
+              plain.backgroundImage = stripped || "none";
+            }
+            continue;
+          }
+          if (key === "backgroundImage" && value.raw) { plain.backgroundImage = value.raw; continue; }
+          if (key === "boxShadow" && typeof value.x === "number") {
+            plain.boxShadow = (value.inset ? "inset " : "") + [value.x, value.y, value.blur, value.spread || 0].map((n) => (Number(n) || 0) + "px").join(" ") + " " + (value.color || "#000");
+            continue;
+          }
+          if (key === "boxShadowLayers" && Array.isArray(value) && value.length) {
+            plain.boxShadow = value.map((layer) => (layer.inset ? "inset " : "") + [layer.x, layer.y, layer.blur, layer.spread || 0].map((n) => (Number(n) || 0) + "px").join(" ") + " " + (layer.color || "#000")).join(", ");
+            continue;
+          }
         }
         emit.push({
           path: nodePath, tag: node.tagName, style: plain, text: ownText,
@@ -182,7 +210,7 @@ for (const id of cases) {
       };
       walkFull(rootNode, "body", compiled.root);
       const dumpNode = request.nodes.find((node) => node.path === (window.__dumpPath || "")) || null;
-      return { nodes: out, emit, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
+      return { nodes: out, emit, shapes, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
     }, { typoraBase: "http://127.0.0.1:" + typoraPort, switchBase: "http://127.0.0.1:" + switchPort, viewport: golden.viewport, caseId: id });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 140));
@@ -195,6 +223,9 @@ for (const id of cases) {
     const { writeFileSync, mkdirSync } = await import("node:fs");
     mkdirSync(path.dirname(emitFile), { recursive: true });
     writeFileSync(emitFile, JSON.stringify({ version: 0, case: id, viewport: golden.viewport, nodes: report.emit }, null, 1));
+  }
+  if (args.shapes) {
+    for (const entry of report.shapes) shapeCount.set(entry, (shapeCount.get(entry) || 0) + 1);
   }
   if (args.dump && report.dump) console.log("dump " + report.dump.path + " = " + JSON.stringify(report.dump.style));
   const got = new Map(report.nodes.map((node) => [node.path, node.layout]));
@@ -225,5 +256,9 @@ for (const id of cases) {
 
 await browser.close();
 for (const server of servers) await new Promise((resolve) => server.close(resolve));
+if (args.shapes) {
+  const rows = [...shapeCount.entries()].sort((a, b) => b[1] - a[1]);
+  console.log("[shapes] " + rows.map(([key, count]) => key + " × " + count).join(" · "));
+}
 console.log("[cascade] " + passed + "/" + cases.length + " 通过 · 节点 " + checked);
 process.exit(passed === cases.length ? 0 : 1);
