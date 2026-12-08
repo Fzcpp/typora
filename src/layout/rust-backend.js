@@ -116,7 +116,7 @@ export function buildRequest(root, viewport, options = {}) {
         const ownOffset = textOffset;
         textOffset += text.length;
         texts.push(text);
-        const metrics = measure(style, text);
+        const metrics = measure(style, text, node);
         if (text.trim() && metrics) {
           inline.push({
             type: 'text',
@@ -131,7 +131,7 @@ export function buildRequest(root, viewport, options = {}) {
             ...(metrics.lineBoxHeight ? { lineAscent: metrics.lineAscent, lineBoxHeight: metrics.lineBoxHeight } : {}),
             text,
             textOffset: ownOffset,
-            ...(advances ? { advances: advances(style, text) } : {})
+            ...(advances ? { advances: advances(style, text, node) } : {})
           });
         } else if (!text.trim()) {
           inline.push({ type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: ownOffset });
@@ -153,11 +153,11 @@ export function buildRequest(root, viewport, options = {}) {
     }
     entry.text = texts.join('');
     entry.inline = inline;
-    const own = measure(style, entry.text);
+    const own = measure(style, entry.text, node);
     if (own) entry.textMetrics = own;
     // 字体度量按**节点自己的文本**量（没有自身文本才退回样本）：
     // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
-    const font = measure(style, entry.text.trim() ? entry.text : null);
+    const font = measure(style, entry.text.trim() ? entry.text : null, node);
     if (font) {
       entry.fontMetrics = {
         ascent: font.ascent,

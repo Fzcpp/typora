@@ -104,10 +104,12 @@ for (const id of args.cases) {
         fontStyle: cs.fontStyle, letterSpacing: cs.letterSpacing
       };
       const text = node.text || "";
-      const measured = globalThis.__measure.measure(style, text);
+      // 带上真实元素：度量必须在它自己的字体上下文里量（与黄金同一条口径）。
+      const host = { host: element };
+      const measured = globalThis.__measure.measure(style, text, host);
       // 黄金的 fontMetrics 也是拿元素自身文本作探针样本（无自身文本才回退 "中Hg"），
       // 用 null 会强制走 "中Hg"，纯拉丁元素的回退字体差异会差出固定 2px。
-      const font = globalThis.__measure.measure(style, text.trim() ? text : null);
+      const font = globalThis.__measure.measure(style, text.trim() ? text : null, host);
       out.push({ path: node.path, measured, font, want: node.textMetrics || null, wantFont: node.fontMetrics || null });
     }
     return out;

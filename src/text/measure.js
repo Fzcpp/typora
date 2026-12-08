@@ -47,53 +47,85 @@ export function createTextMeasure(options = {}) {
     if ("letterSpacing" in ctx) ctx.letterSpacing = letterSpacing || "0px";
   };
 
+  // 探针宿主：探针必须在**元素自己的字体上下文**里量。
+  // 同一份 computed 字体串，「族从默认值继承」与「族显式写出来」在 Chrome 里走两套
+  // 字体解析（96px 汉字：字体盒 127/基线 78 对 107/72）。有真实元素时挂到它父级下，
+  // 只覆盖它自己相对父级改过的字体长属性；没有元素才退回 font 简写。
+  const hostIds = new WeakMap();
+  let nextHostId = 0;
+  const hostKey = (host) => {
+    if (!host) return "-";
+    let id = hostIds.get(host);
+    if (!id) { id = (nextHostId += 1); hostIds.set(host, id); }
+    return "@" + id;
+  };
+  const METRIC_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing"];
+  const probeHost = (font, host) => {
+    let inherited = !!(host && host.parentElement && typeof getComputedStyle === "function");
+    let container = inherited ? host.parentElement : document.body;
+    // 隐藏子树里放不进能布局的宿主（宿主盒高会是 0）：退回 body，并把字体全写成显式。
+    if (inherited && container !== document.body) {
+      let laidOut = true;
+      try { laidOut = container.getClientRects().length > 0; } catch { /* 老浏览器没有 */ }
+      if (!laidOut) { container = document.body; inherited = false; }
+    }
+    const wrapper = document.createElement("div");
+    wrapper.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none";
+    if (inherited) {
+      const cs = getComputedStyle(host);
+      const pcs = getComputedStyle(container);
+      for (const key of METRIC_LONGHANDS) {
+        const value = String(cs[key] == null ? "" : cs[key]);
+        if (value && value !== String(pcs[key])) wrapper.style[key] = value;
+      }
+    } else {
+      wrapper.style.font = font;
+    }
+    container.appendChild(wrapper);
+    return wrapper;
+  };
   // DOM 探针：返回 { strutAscent, natural }，用给定文本量布局真正用的行盒。
   // 无 DOM 宿主（小游戏运行时不带 document）没有探针：返回 0，调用方退回 canvas 度量。
-  const probe = (font, text) => {
+  const probe = (font, text, host) => {
     if (typeof document === "undefined" || !document.body) return { strutAscent: 0, natural: 0 };
-    const key = font + "|" + text;
+    const key = "p|" + font + "|" + hostKey(host) + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
-    const host = document.createElement("div");
-    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-    host.style.font = font;
-    host.style.lineHeight = "normal";
+    const wrapper = probeHost(font, host);
+    wrapper.style.lineHeight = "normal";
     // 探针只量**一行**：pre 文本里的换行会把探针撑成多行（12px 的 3 行给出 45/48）。
-    host.textContent = String(text).replace(/[\r\n]+/g, " ");
+    wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
+    // 先量盒再插标记：零尺寸 marker 也参与行盒计算。
+    const rect = wrapper.getBoundingClientRect();
     const marker = document.createElement("span");
     marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
-    host.appendChild(marker);
-    document.body.appendChild(host);
-    const rect = host.getBoundingClientRect();
+    wrapper.appendChild(marker);
     const value = {
       strutAscent: marker.getBoundingClientRect().top - rect.top,
       natural: rect.height
     };
-    host.remove();
+    wrapper.remove();
     probes.set(key, value);
     return value;
   };
 
   // 按**实际 line-height** 量行盒：半行距由平台分，内核直用这两个数。
-  const probeLine = (font, lineHeight, text) => {
+  const probeLine = (font, lineHeight, text, host) => {
     if (typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
-    const key = "line|" + font + "|" + lineHeight + "|" + text;
+    const key = "line|" + font + "|" + hostKey(host) + "|" + lineHeight + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
-    const host = document.createElement("div");
-    host.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-    host.style.font = font;
-    host.style.lineHeight = lineHeight || "normal";
-    host.textContent = String(text).replace(/[\r\n]+/g, " ");
-    document.body.appendChild(host);
+    const wrapper = probeHost(font, host);
+    wrapper.style.lineHeight = lineHeight || "normal";
+    wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
     // 先把宿主盒量下来，再插标记：marker 会参与行盒计算，先插会把盒撑高、
     // 读数整体偏移（96px 字号能差 6.8px）。
-    const rect = host.getBoundingClientRect();
+    const rect = wrapper.getBoundingClientRect();
     const marker = document.createElement("span");
     marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
-    host.appendChild(marker);
+    wrapper.appendChild(marker);
     const value = { ascent: marker.getBoundingClientRect().top - rect.top, box: rect.height };
-    host.remove();
+    wrapper.remove();
     probes.set(key, value);
     return value;
   };
@@ -101,11 +133,12 @@ export function createTextMeasure(options = {}) {
    * 量一段文本（text 为空时只给字体度量）。
    * @returns {{width:number, ascent:number, descent:number, strutAscent:number, normalLineHeight:number, xHeight:number, trimWidth:number, spaceWidth:number}}
    */
-  const measure = (style, text) => {
+  const measure = (style, text, node) => {
+    const host = node && node.host ? node.host : null;
     const font = fontOf(style || {});
     const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
     const value = text == null ? "" : String(text);
-    const key = font + "|" + spacing + "|" + value;
+    const key = font + "|" + spacing + "|" + hostKey(host) + "|" + value;
     const cached = cache.get(key);
     if (cached) return cached;
     // text-transform 改的是真正排版的文本（uppercase 更宽）：量与步进都用变换后的字符。
@@ -116,9 +149,9 @@ export function createTextMeasure(options = {}) {
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     const xHeight = Number(ctx.measureText("x").actualBoundingBoxAscent) || 0;
     const sample = value.trim() ? value : (options.sample || "中Hg");
-    const layoutProbe = probe(font, sample);
+    const layoutProbe = probe(font, sample, host);
     // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
-    const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample);
+    const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample, host);
     // 没有探针（无 DOM）时退回 canvas 的字体盒：上下沿与自然行高都由它给。
     const trimmed = value.trim();
     const trimWidth = trimmed && trimmed !== value ? ctx.measureText(trimmed).width : m.width;
@@ -142,13 +175,48 @@ export function createTextMeasure(options = {}) {
    * 逐字符步进（每个码点一个数）：断行只要它，内核不碰字体。
    * 按码点算前缀宽再取差，各行加回去就是整段宽，不会一路上累积误差。
    */
-  const advances = (style, text) => {
+  const advances = (style, text, node) => {
+    const host = node && node.host ? node.host : null;
     const font = fontOf(style || {});
     const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
     const value = text == null ? "" : String(text);
-    const key = "adv|" + font + "|" + spacing + "|" + value;
+    const key = "adv|" + font + "|" + spacing + "|" + hostKey(host) + "|" + value;
     const cached = cache.get(key);
     if (cached) return cached;
+    // 有真实元素时按**布局**量：canvas 的 measureText 只能吃显式字体串，
+    // 与布局解析出的字体不是同一套（默认族段落整行 177.67 对 185.11）。
+    const canLayout = host && typeof document !== "undefined" && document.body
+      && typeof document.createRange === "function" && typeof host.getBoundingClientRect === "function"
+      && !/[\r\n]/.test(value);
+    if (canLayout) {
+      const wrapper = probeHost(font, host);
+      wrapper.style.lineHeight = "normal";
+      wrapper.textContent = value;
+      const lefts = [];
+      let offset = 0;
+      for (const ch of Array.from(value)) {
+        const start = offset;
+        offset += ch.length;
+        const range = document.createRange();
+        range.setStart(wrapper.firstChild, start);
+        range.setEnd(wrapper.firstChild, offset);
+        const list = range.getClientRects();
+        lefts.push(list && list.length ? list[list.length - 1].left : null);
+      }
+      const width = wrapper.getBoundingClientRect().width;
+      wrapper.remove();
+      const first = lefts.find((left) => left != null);
+      const base = first == null ? 0 : first;
+      const measured = lefts.map((left, index) => {
+        if (left == null) return null;
+        const next = lefts[index + 1];
+        return next == null ? width - (left - base) : next - left;
+      });
+      if (measured.every((value2) => value2 != null)) {
+        cache.set(key, measured);
+        return measured;
+      }
+    }
     apply(font, spacing);
     const out = [];
     let previous = 0;

@@ -145,6 +145,9 @@ for (const id of cases) {
           style: golden ? { ...golden.style } : {},
           children: []
         };
+        // 度量上下文：文字度量要在这个真实元素的字体上下文里量
+        // （族「从默认值继承」与「显式写出」在 Chrome 里是两套字体解析）。
+        node.host = element;
         // replaced 元素的固有尺寸由平台层给（生产里是 dom/canvas.js 维护 intrinsicSize）。
         const tag = node.tag;
         // 变换：矩阵与原点（生产里由 switch 的 css/transform.js 从 style 算，这里先取计算值）。
@@ -193,6 +196,7 @@ for (const id of cases) {
           const style = {};
           for (const key of PSEUDO_STYLE_KEYS) style[key] = pcs[key];
           const node = { tag: "#pseudo", tagName: "#pseudo", pseudo: which, style, children: [] };
+          node.host = element;
           if (text) node.children.push({ tag: "#text", tagName: "#text", text, children: [] });
           return node;
         };
@@ -217,8 +221,8 @@ for (const id of cases) {
       };
       const rootNode = build(document.body, "body");
       const request = buildRequest(rootNode, viewport, {
-        measure: (style, text) => measure.measure(style, text),
-        advances: (style, text) => measure.advances(style, text)
+        measure: (style, text, node) => measure.measure(style, text, node),
+        advances: (style, text, node) => measure.advances(style, text, node)
       });
       const response = kernel.layout(request);
       applyBoxes(rootNode, response);
