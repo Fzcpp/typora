@@ -16,6 +16,16 @@
 
 const TEXT_TAGS = new Set(['#text']);
 
+// 这些属性的数字值带单位；其余（fontWeight、opacity、zIndex、flexGrow、order…）是无单位数。
+const LENGTH_KEYS = new Set([
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+  'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
+  'top', 'right', 'bottom', 'left', 'fontSize', 'letterSpacing', 'textIndent',
+  'rowGap', 'columnGap', 'gap', 'flexBasis'
+]);
+
 /**
  * 计算样式 → 内核认的字符串表。数字按 px 处理（switch 的 Style 存的可能是数也可能是串）。
  * @param {object} style
@@ -41,7 +51,13 @@ export function styleFor(style = {}) {
   for (const key of KEYS) {
     const value = style[key];
     if (value == null || value === '') continue;
-    out[key] = typeof value === 'number' ? value + 'px' : String(value);
+    // 只有长度类属性才补 px：switch 的计算样式存数字，给 fontWeight/opacity 也补 px 会
+    // 造出非法字体串（"400px 16px sans-serif"），canvas 退回默认字体、量出的宽度差一半。
+    if (typeof value !== 'number') {
+      out[key] = String(value);
+      continue;
+    }
+    out[key] = LENGTH_KEYS.has(key) ? value + 'px' : String(value);
   }
   return out;
 }
@@ -83,10 +99,13 @@ export function buildRequest(root, viewport, options = {}) {
     const childPaths = new Map();
     // 文本段在 node.text 里的起点：各文本节点按顺序拼，偏移也按顺序累加。
     let textOffset = 0;
-    for (const child of node.children || []) {
+    // childNodes 才有文本节点（switch 的 `children` 只给元素）；DOM 与 UINode 都认。
+    for (const child of node.childNodes || node.children || []) {
+      if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
       const tag = String(child.tagName || child.tag || '').toLowerCase();
-      if (TEXT_TAGS.has(tag) || child.tag === '#text') {
-        const text = String(child.text == null ? child.nodeValue || '' : child.text);
+      if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') {
+        // switch 的 UINode 文本节点用 textContent；DOM 节点用 nodeValue。
+        const text = String(child.text == null ? (child.nodeValue || child.textContent || '') : child.text);
         if (!text) continue;
         const ownOffset = textOffset;
         textOffset += text.length;

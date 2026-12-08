@@ -1,0 +1,186 @@
+#!/usr/bin/env node
+/**
+ * 运行时级联回路：页面 HTML + CSS → switch 的兼容层自己解样式 → wasm 内核 → 盒。
+ *
+ *   node tools/runtime-cascade.mjs --case text-wrap
+ *   node tools/runtime-cascade.mjs --all
+ *
+ * 与 runtime-layout.mjs 的区别：那边样式直接取 Chrome 的计算值（样式仍是平台给的），
+ * 这里样式由 switch 的 parseFragment + compileCSS + resolveComputedStyle 解出来——
+ * 也就是说除文字度量与绘制外，全链路都是我们自己的代码。
+ *
+ * 退出码：0 全过，1 有偏移，2 用法/环境错误。
+ */
+import { createRequire } from "node:module";
+import { createServer } from "node:http";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
+const { chromium } = createRequire(path.join(switchDir, "package.json"))("playwright");
+
+const args = { cases: [], all: false, tolerance: 1.5, verbose: false };
+for (let i = 2; i < process.argv.length; i += 1) {
+  const key = process.argv[i];
+  if (key === "--case") args.cases.push(process.argv[++i]);
+  else if (key === "--all") args.all = true;
+  else if (key === "--tolerance") args.tolerance = Number(process.argv[++i]);
+  else if (key === "--verbose") args.verbose = true;
+  else if (key === "--dump") args.dump = process.argv[++i];
+}
+if (!args.cases.length && !args.all) {
+  console.error("[cascade] 用法: node tools/runtime-cascade.mjs --case <id> | --all");
+  process.exit(2);
+}
+
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".wasm": "application/wasm", ".png": "image/png" };
+const serve = (base) => (request, response) => {
+  const url = decodeURIComponent(String(request.url || "/").split("?")[0]);
+  const file = path.join(base, url);
+  if (!file.startsWith(base) || !existsSync(file) || statSync(file).isDirectory()) { response.statusCode = 404; response.end("not found"); return; }
+  response.setHeader("content-type", MIME[path.extname(file)] || "application/octet-stream");
+  response.setHeader("access-control-allow-origin", "*");
+  response.end(readFileSync(file));
+};
+const servers = [
+  createServer(serve(root)),
+  createServer(serve(path.join(switchDir, "conformance", "cases"))),
+  createServer(serve(switchDir))
+];
+const ports = [];
+for (const server of servers) {
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  ports.push(server.address().port);
+}
+const [typoraPort, casePort, switchPort] = ports;
+
+const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
+const cases = args.all
+  ? readdirSync(path.join(root, "golden")).filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -5)).sort()
+  : args.cases;
+
+let passed = 0;
+let checked = 0;
+const rows = [];
+for (const id of cases) {
+  const goldenFile = path.join(root, "golden", id + ".json");
+  if (!existsSync(goldenFile)) { rows.push("ERROR " + id + " · 缺少黄金"); continue; }
+  const golden = JSON.parse(readFileSync(goldenFile, "utf8"));
+  const page = await browser.newPage({ viewport: { width: golden.viewport.width, height: golden.viewport.height }, deviceScaleFactor: 1 });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error && error.message)));
+  await page.goto("http://127.0.0.1:" + casePort + "/" + id + "/index.html", { waitUntil: "load" });
+  await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
+  let report;
+  try {
+    await page.evaluate((dumpPath) => { window.__dumpPath = dumpPath; }, args.dump ? "body/" + args.dump : "");
+    report = await page.evaluate(async ({ typoraBase, switchBase, viewport, caseId }) => {
+      const treeApi = await import(switchBase + "/src/ui/tree.js");
+      const { compileCSS } = await import(switchBase + "/src/css/compile.js");
+      const { createTextMeasure } = await import(typoraBase + "/src/text/measure.js");
+      const { buildRequest, applyBoxes } = await import(typoraBase + "/src/layout/rust-backend.js");
+      // 生产路径：构建产物 compiled.json（规则已编译）→ UINode 树。
+      // 不重新解析 HTML：正则解析器遇到嵌套同名标签会丢节点（290 vs 466）。
+      const compiled = await fetch(typoraBase + "/out/" + caseId + "/compiled.json").then((response) => response.json());
+      const makeNode = (definition) => {
+        if (!definition) return null;
+        if (definition.tag === "#text") {
+          const text = new treeApi.UINode("#text");
+          text.textContent = definition.text || "";
+          return text;
+        }
+        const node = new treeApi.UINode(definition.tag || "div", { id: definition.id || undefined, attrs: definition.attrs || {} });
+        for (const name of definition.classes || []) node.classList.add(name);
+        node.__def = definition;
+        for (const child of definition.children || []) {
+          const kid = makeNode(child);
+          if (kid) node.appendChild(kid);
+        }
+        return node;
+      };
+      const rootNode = makeNode(compiled.root);
+      treeApi.setActiveRules(compiled.rules || []);
+      if (compiled.pseudoRules && treeApi.setActivePseudoRules) treeApi.setActivePseudoRules(compiled.pseudoRules);
+      if (compiled.variables && treeApi.setActiveVariables) treeApi.setActiveVariables(compiled.variables);
+      const applyStyle = (node) => {
+        if (!node || node.nodeType !== 1) return;
+        node.style = treeApi.resolveComputedStyle(node, compiled.rules || [], compiled.variables || {});
+        for (const child of node.children || []) applyStyle(child);
+      };
+      applyStyle(rootNode);
+      const measure = createTextMeasure();
+      const bytes = await fetch(typoraBase + "/layout-kernel/target/wasm32-unknown-unknown/release/layout_kernel.wasm").then((response) => response.arrayBuffer());
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const api = instance.exports;
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      const kernel = {
+        layout(request) {
+          const input = encoder.encode(JSON.stringify(request));
+          const pointer = api.alloc(input.length);
+          new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
+          const length = api.layout_len(pointer, input.length);
+          return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
+        }
+      };
+      const request = buildRequest(rootNode, viewport, {
+        measure: (style, text) => measure.measure(style, text),
+        advances: (style, text) => measure.advances(style, text)
+      });
+      const response = kernel.layout(request);
+      applyBoxes(rootNode, response);
+      const out = [];
+      const walk = (node, nodePath) => {
+        out.push({ path: nodePath, layout: node.layout });
+        const counters = new Map();
+        for (const child of node.children || []) {
+          const tag = String(child.tagName || child.tag || "").toLowerCase();
+          if (tag === "#text") continue;
+          const index = (counters.get(tag) || 0) + 1;
+          counters.set(tag, index);
+          walk(child, nodePath + "/" + tag + "[" + index + "]");
+        }
+      };
+      walk(rootNode, "body");
+      const dumpNode = request.nodes.find((node) => node.path === (window.__dumpPath || "")) || null;
+      return { nodes: out, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
+    }, { typoraBase: "http://127.0.0.1:" + typoraPort, switchBase: "http://127.0.0.1:" + switchPort, viewport: golden.viewport, caseId: id });
+  } catch (error) {
+    rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 140));
+    console.log(rows[rows.length - 1]);
+    await page.close();
+    continue;
+  }
+  if (args.dump && report.dump) console.log("dump " + report.dump.path + " = " + JSON.stringify(report.dump.style));
+  const got = new Map(report.nodes.map((node) => [node.path, node.layout]));
+  const problems = [];
+  for (const node of golden.nodes) {
+    if (node.path.includes("::")) continue;
+    const want = Array.isArray(node.layout) ? node.layout : node.rect;
+    const have = got.get(node.path);
+    if (!have) { problems.push(node.path + " 缺盒"); continue; }
+    const values = [have.x, have.y, have.w, have.h];
+    const delta = Math.max(...want.map((value, index) => Math.abs(value - values[index])));
+    checked += 1;
+    if (delta > args.tolerance) {
+      problems.push(node.path + " Δ" + Math.round(delta * 100) / 100 + " want " + want.map((v) => Math.round(v)).join(",") + " got " + values.map((v) => Math.round(v)).join(","));
+    }
+  }
+  if (errors.length) problems.push("页面报错: " + errors[0].slice(0, 100));
+  if (!problems.length) {
+    passed += 1;
+    if (args.verbose) console.log("PASS " + id + " · rules " + report.rules + " · 节点 " + report.nodesInRequest);
+    await page.close();
+    continue;
+  }
+  rows.push("FAIL " + id + " · " + problems.slice(0, args.verbose ? 5 : 2).join(" · "));
+  console.log(rows[rows.length - 1]);
+  await page.close();
+}
+
+await browser.close();
+for (const server of servers) await new Promise((resolve) => server.close(resolve));
+console.log("[cascade] " + passed + "/" + cases.length + " 通过 · 节点 " + checked);
+process.exit(passed === cases.length ? 0 : 1);
