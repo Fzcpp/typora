@@ -275,3 +275,9 @@ float 与 clear、行内格式化（行盒高度、基线、vertical-align、inl
   要做对得把文本切成字体段（font run），按段求上下沿再合并。
 - **跨元素的行内折断**：inline 元素整体不可分，长 `<span>` 内部不会换行。
 - **flex 容器不跑 IFC**：容器自身文字按匿名 item 逐段发行盒，不参与断行。
+- **行盒的 half-leading 与 Chrome 差 0.8–1.5px**：Chrome 的行盒上沿按字体自身的
+  ascent/行距算，我们用的是 DOM 探针量到的整行上沿；小字号 + 显式行高时可见。
+  证据：`ui-interactive` 按钮基线 88.5 vs 87、`transform-units` 102.82 vs 102。
+- **伪元素不占行内位置**：`::before` 的 content 不参与父级的行内流，
+  带 inline 伪元素的节点文字起点会偏（`pseudo-content` x 12 vs 34.25）。
+- **表格格内的 vertical-align 只做 baseline/top/bottom 的近似**（`table-cell-align` 差 12px）。
