@@ -165,7 +165,7 @@ const BACKDROP_FRAGMENT = [
   "void main() {",
   "  vec4 sum = vec4(0.0);",
   "  float total = 0.0;",
-  "  for (int i = -8; i <= 8; i++) {",
+  "  for (int i = -11; i <= 11; i++) {",
   "    float w = exp(-float(i * i) / (2.0 * u_sigma * u_sigma));",
   "    sum += texture(u_tex, v_uv + u_step * float(i)) * w;",
   "    total += w;",

@@ -71,6 +71,23 @@ export function cssStyleOf(style = {}) {
     // switch 里行高常存数字（px），渲染器/字体串要 "20px"；无单位倍数保持原样。
     if (key === "lineHeight" && typeof value === "number" && value >= 4) out[key] = value + "px";
   }
+  // 阴影：编译器给的是结构化对象（或 boxShadowLayers 数组），渲染器按 CSS 文本解析。
+  // 不还原成文本阴影整层丢失——菜单卡下方那一大片差异就是它。
+  const shadowText = (shadow) => {
+    if (!shadow) return null;
+    if (typeof shadow === "string") return shadow;
+    if (Array.isArray(shadow)) {
+      const parts = shadow.map(shadowText).filter(Boolean);
+      return parts.length ? parts.join(", ") : null;
+    }
+    const px = (value) => (Number.isFinite(Number(value)) ? Number(value) + "px" : "0px");
+    return (shadow.inset ? "inset " : "") + px(shadow.x) + " " + px(shadow.y) + " " + px(shadow.blur) + " " + px(shadow.spread) + " " + String(shadow.color || "rgba(0,0,0,.3)");
+  };
+  if (out.boxShadow == null || typeof out.boxShadow === "object") {
+    const source = out.boxShadow != null ? out.boxShadow : style.boxShadowLayers;
+    const text = shadowText(source);
+    if (text) out.boxShadow = text;
+  }
   // 边框简写：编译器给的是 borderWidth / borderColor / borderStyle（一个值或四值对象），
   // 渲染器按四条边读。不展开就没有边框——关卡卡的卡片因此是空的。
   const SIDES = ["Top", "Right", "Bottom", "Left"];
