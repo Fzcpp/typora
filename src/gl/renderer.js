@@ -141,6 +141,39 @@ const TEXTURE_FRAGMENT = [
   "}"
 ].join("\n");
 
+// backdrop-filter：把当前画面当背景，做两趟可分离高斯再贴回去。
+// Chrome 的 CSS blur(r) 用 sigma = r/2。
+const BACKDROP_VERTEX = [
+  "#version 300 es",
+  "in vec2 a_pos;",
+  "out vec2 v_uv;",
+  "void main() {",
+  "  v_uv = a_pos;",
+  "  vec2 p = a_pos * 2.0 - 1.0;",
+  "  gl_Position = vec4(p.x, p.y, 0.0, 1.0);",
+  "}"
+].join("\n");
+
+const BACKDROP_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform vec2 u_step;",
+  "uniform float u_sigma;",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec4 sum = vec4(0.0);",
+  "  float total = 0.0;",
+  "  for (int i = -8; i <= 8; i++) {",
+  "    float w = exp(-float(i * i) / (2.0 * u_sigma * u_sigma));",
+  "    sum += texture(u_tex, v_uv + u_step * float(i)) * w;",
+  "    total += w;",
+  "  }",
+  "  outColor = sum / total;",
+  "}"
+].join("\n");
+
 // background-clip:text：字形 alpha 当遮罩，颜色按屏空间从「背景 FBO」里取。
 // FBO 里是预乘结果，这里先反预乘再交给直通 alpha 混合，避免二次乘 alpha。
 const TEXTCLIP_FRAGMENT = [
@@ -637,6 +670,77 @@ export function createRectRenderer(gl, width, height) {
   const insetCanvas = gl.getUniformLocation(insetShader, "u_canvas");
 
   const texProgram = program(gl, VERTEX, TEXTURE_FRAGMENT);
+
+  /* ---------------- backdrop-filter: blur ---------------- */
+  const backdropProgram = program(gl, BACKDROP_VERTEX, BACKDROP_FRAGMENT);
+  const backdropPos = gl.getAttribLocation(backdropProgram, "a_pos");
+  const backdropBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+  const makeScreenTarget = () => {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return texture;
+  };
+  const snapTexture = makeScreenTarget();
+  const backdropA = makeScreenTarget();
+  const backdropB = makeScreenTarget();
+  const backdropFbo = gl.createFramebuffer();
+  let snapshotPixels = null;
+
+  const backdropPass = (source, target, stepX, stepY, sigma) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.BLEND);
+    gl.useProgram(backdropProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, source);
+    gl.uniform1i(gl.getUniformLocation(backdropProgram, "u_tex"), 0);
+    gl.uniform2f(gl.getUniformLocation(backdropProgram, "u_step"), stepX / width, stepY / height);
+    gl.uniform1f(gl.getUniformLocation(backdropProgram, "u_sigma"), Math.max(0.5, sigma));
+    gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
+    gl.enableVertexAttribArray(backdropPos);
+    gl.vertexAttribPointer(backdropPos, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disableVertexAttribArray(backdropPos);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  };
+
+  /**
+   * 把屏幕当前内容模糊后贴回 rect（按 style 的圆角裁剪）。
+   * @param {number[]} rect 目标盒子 [x, y, w, h]
+   * @param {number} radius CSS blur(r)，sigma = r / 2
+   * @param {object} style 用于圆角裁剪
+   */
+  const backdropBlur = (rect, radius, style) => {
+    if (!(radius > 0) || !rect || rect[2] <= 0 || rect[3] <= 0) return false;
+    const sigma = radius / 2;
+    // `copyTexSubImage2D` 从 alpha:false 的默认帧缓冲拷进 RGBA8 纹理是非法的
+    // （GL_INVALID_OPERATION: Invalid copy texture format combination），走 readPixels。
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!snapshotPixels || snapshotPixels.length !== width * height * 4) {
+      snapshotPixels = new Uint8Array(width * height * 4);
+    }
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, snapshotPixels);
+    gl.bindTexture(gl.TEXTURE_2D, snapTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, snapshotPixels);
+    backdropPass(snapTexture, backdropA, 1, 0, sigma);
+    backdropPass(backdropA, backdropB, 0, 1, sigma);
+    // 快照的行序是「上=底部」，合成时把 v 翻过来。
+    setClip(style ? [{ rect, style }] : null);
+    fillTexture(rect, backdropB, [0, 1, 1, -1], { natural: [width, height] });
+    setClip(null);
+    return true;
+  };
   const texRect = gl.getUniformLocation(texProgram, "u_rect");
   const texSize = gl.getUniformLocation(texProgram, "u_size");
   const texUv = gl.getUniformLocation(texProgram, "u_uv");
@@ -1256,6 +1360,7 @@ export function createRectRenderer(gl, width, height) {
     fill,
     border,
     setClip,
+    backdropBlur,
     updateTexture,
     setBackgroundImages,
     createTexture,

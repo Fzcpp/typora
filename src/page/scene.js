@@ -179,6 +179,12 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
     let drawn = 0;
     const drawItem = (item) => {
       const glyphs = glyphsFor(item);
+      // backdrop-filter：先把背后的画面模糊贴回来，再画自己的背景（CSS 的合成语义）。
+      const backdrop = item.style.backdropFilter || item.style.WebkitBackdropFilter;
+      if (backdrop && /blur\(/i.test(backdrop)) {
+        const radius = Number.parseFloat(backdrop.replace(/^[^(]*\(/, ""));
+        if (Number.isFinite(radius) && radius > 0) renderer.backdropBlur(item.geometry, radius, item.style);
+      }
       renderer.setClip(item.clipChain);
       // UINode 的 tagName 是大写（"CANVAS"）：不忽略大小写，游戏自己的画面会被当成无纹理节点。
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
