@@ -416,11 +416,12 @@ impl Engine {
             },
         };
         if content_w < 0.0 { content_w = 0.0; }
-        content_w = clamp_to(
-            content_w,
-            style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
-            style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size),
-        );
+        // min/max-width 也受 box-sizing 影响：border-box 时它包含 padding+border，
+        // 直接当内容宽 clamp 会让 `min-width:131px; padding:0 24px` 的按钮宽出 50px。
+        let shrink = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome).max(0.0) } else { px });
+        let min_w = shrink(style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size));
+        let max_w = shrink(style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size));
+        content_w = clamp_to(content_w, min_w, max_w);
 
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
@@ -1377,7 +1378,9 @@ impl Engine {
         while rows.len() < row_count { rows.push(TrackSpec::Auto); }
 
         // 列宽：auto 先按占用项的最大内容宽，fr 再分剩下的空间。
-        let mut column_sizes: Vec<f32> = vec![0.0; column_count];
+        // 模板可能比格子占用到的行列更长（例如只有文本子项、或显式模板行多于自动放置），
+        // 尺寸表按「占用数」与「模板长度」的较大者分配，否则下面按模板写回时会越界 panic。
+        let mut column_sizes: Vec<f32> = vec![0.0; column_count.max(columns.len())];
         for (col, spec) in columns.iter().enumerate() {
             if let TrackSpec::Fixed(value) = spec { column_sizes[col] = *value; }
         }
@@ -1399,7 +1402,7 @@ impl Engine {
         }
 
         // 行高：模板固定值 + 其余按内容（显式高度或量一次）。
-        let mut row_sizes: Vec<f32> = vec![0.0; row_count];
+        let mut row_sizes: Vec<f32> = vec![0.0; row_count.max(rows.len())];
         for (row, spec) in rows.iter().enumerate() {
             if let TrackSpec::Fixed(value) = spec { row_sizes[row] = *value; }
         }
