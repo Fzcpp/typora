@@ -14,7 +14,7 @@ const clampOpacity = (value) => {
 /**
  * gl2 渲染器 v1。
  *
- * 矩形 / 圆角（圆形 SDF，椭圆 8x8 采样）/ 四边实线虚线边框 / 外阴影（FBO 两趟高斯）。
+ * 矩形 / 圆角（圆形 SDF，椭圆 8x8 采样）/ 四边实线虚线边框 / 外阴影（FBO 可分离模糊：小 σ 高斯、大 σ 三次盒式）。
  * 坐标是 CSS px（视口左上原点），转换成 clip space。
  */
 
@@ -342,33 +342,6 @@ const FULLSCREEN_VERTEX = [
   "void main() {",
   "  v_uv = a_pos;",
   "  gl_Position = vec4(a_pos * 2.0 - 1.0, 0.0, 1.0);",
-  "}"
-].join("\n");
-
-const BLUR_FRAGMENT = [
-  "#version 300 es",
-  "precision highp float;",
-  "uniform sampler2D u_tex;",
-  "uniform float u_opacity;",
-  "uniform vec2 u_step;",
-  "in vec2 v_uv;",
-  "out vec4 outColor;",
-  "void main() {",
-  "  float w0 = 0.227027;",
-  "  float w1 = 0.1945946;",
-  "  float w2 = 0.1216216;",
-  "  float w3 = 0.054054;",
-  "  float w4 = 0.016216;",
-  "  vec4 sum = texture(u_tex, v_uv) * w0;",
-  "  sum += texture(u_tex, v_uv + u_step) * w1;",
-  "  sum += texture(u_tex, v_uv - u_step) * w1;",
-  "  sum += texture(u_tex, v_uv + u_step * 2.0) * w2;",
-  "  sum += texture(u_tex, v_uv - u_step * 2.0) * w2;",
-  "  sum += texture(u_tex, v_uv + u_step * 3.0) * w3;",
-  "  sum += texture(u_tex, v_uv - u_step * 3.0) * w3;",
-  "  sum += texture(u_tex, v_uv + u_step * 4.0) * w4;",
-  "  sum += texture(u_tex, v_uv - u_step * 4.0) * w4;",
-  "  outColor = vec4(sum.rgb, sum.a * u_opacity);",
   "}"
 ].join("\n");
 
@@ -946,12 +919,6 @@ export function createRectRenderer(gl, width, height) {
   gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
 
-  const blurProgram = program(gl, FULLSCREEN_VERTEX, BLUR_FRAGMENT);
-  const blurTex = gl.getUniformLocation(blurProgram, "u_tex");
-  const blurStep = gl.getUniformLocation(blurProgram, "u_step");
-  const blurOpacity = gl.getUniformLocation(blurProgram, "u_opacity");
-  const blurPos = gl.getAttribLocation(blurProgram, "a_pos");
-
   const compositeProgram = program(gl, FULLSCREEN_VERTEX, COMPOSITE_FRAGMENT);
   const compositeTex = gl.getUniformLocation(compositeProgram, "u_tex");
   const compositePos = gl.getAttribLocation(compositeProgram, "a_pos");
@@ -1162,20 +1129,92 @@ export function createRectRenderer(gl, width, height) {
     side(3, [[x, y + h], [x, y], [x + left, y + top], [x + left, y + h - bottom]]);
   };
 
-  const blurPass = (source, destination, step) => {
+  // 阴影模糊的屏幕包围盒（变换后的四个角点）与 scissor。
+  const screenBounds = (rect) => {
+    const m = currentTransform.matrix;
+    const o = currentTransform.origin;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const qx = rect[0] + u * rect[2] - o[0];
+      const qy = rect[1] + v * rect[3] - o[1];
+      const px = o[0] + m[0] * qx + m[2] * qy + m[4];
+      const py = o[1] + m[1] * qx + m[3] * qy + m[5];
+      x0 = Math.min(x0, px);
+      y0 = Math.min(y0, py);
+      x1 = Math.max(x1, px);
+      y1 = Math.max(y1, py);
+    }
+    return [x0, y0, x1, y1];
+  };
+
+  const scissorBounds = (bounds, marginX, marginY) => {
+    const x0 = Math.max(0, Math.floor(bounds[0] - marginX));
+    const y0 = Math.max(0, Math.floor(bounds[1] - marginY));
+    const x1 = Math.min(width, Math.ceil(bounds[2] + marginX));
+    const y1 = Math.min(height, Math.ceil(bounds[3] + marginY));
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(x0, height - y1, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+  };
+
+  const shadowBlurPass = (source, destination, axis, pass, sigma) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, destination);
     gl.viewport(0, 0, width, height);
     gl.disable(gl.BLEND);
-    gl.useProgram(blurProgram);
-    gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
-    gl.enableVertexAttribArray(blurPos);
-    gl.vertexAttribPointer(blurPos, 2, gl.FLOAT, false, 0, 0);
+    const shaderProgram = pass.box ? boxProgram : backdropProgram;
+    const position = pass.box ? boxPos : backdropPos;
+    gl.useProgram(shaderProgram);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, source);
-    gl.uniform1i(blurTex, 0);
-    gl.uniform2f(blurStep, step[0], step[1]);
-    gl.uniform1f(blurOpacity, 1);
+    gl.uniform1i(gl.getUniformLocation(shaderProgram, "u_tex"), 0);
+    gl.uniform2f(
+      gl.getUniformLocation(shaderProgram, "u_step"),
+      axis === "x" ? 1 / width : 0,
+      axis === "y" ? 1 / height : 0
+    );
+    if (pass.box) gl.uniform1i(boxRadiusLoc, pass.reach);
+    else gl.uniform1f(gl.getUniformLocation(shaderProgram, "u_sigma"), sigma);
+    gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disableVertexAttribArray(position);
+  };
+
+  // 外阴影模糊：sigma = blur / 2。小 sigma 用 1px 间距的高斯，大 sigma 用三次盒式
+  // （Skia 对 CSS blur 的近似，backdrop-filter 走的是同一条路）。
+  // 早先是 9 抽头高斯、抽头间距 blur/4：blur=70 时抽头隔 17.5px，等于把硬边形状叠成 9 份副本，
+  // 阴影成了一道道台阶（#90 实测行间跳变 4.5，Chrome 是 0.9 以内的平滑渐变）。
+  // 每趟只写「上一趟有效区 - 本趟半径」，读到的都是上一趟真正写过的纹素；走完剩下的
+  // 形状外扩 reach 正好是模糊的支撑集，scissor 留在这里给擦除与合成用。
+  const blurShadow = (shape, sigma) => {
+    const passes = [];
+    if (sigma < 2) {
+      const taps = Math.max(1, Math.ceil(sigma * 3));
+      passes.push({ axis: "x", box: false, reach: taps }, { axis: "y", box: false, reach: taps });
+    } else {
+      for (const radius of boxRadiiFor(sigma)) {
+        passes.push({ axis: "x", box: true, reach: radius }, { axis: "y", box: true, reach: radius });
+      }
+    }
+    const bounds = screenBounds(shape);
+    const reach = (axis) => passes.reduce((sum, pass) => sum + (pass.axis === axis ? pass.reach : 0), 0);
+    let marginX = reach("x") * 2;
+    let marginY = reach("y") * 2;
+    let read = targetA.texture;
+    let write = targetB;
+    for (const pass of passes) {
+      if (pass.axis === "x") marginX -= pass.reach;
+      else marginY -= pass.reach;
+      scissorBounds(bounds, marginX, marginY);
+      shadowBlurPass(read, write.framebuffer, pass.axis, pass, sigma);
+      const nextRead = write.texture;
+      write = read === targetA.texture ? targetA : targetB;
+      read = nextRead;
+    }
+    // 趟数恒为偶数，结果落在 targetA。
   };
 
   const composite = (texture) => {
@@ -1266,12 +1305,7 @@ export function createRectRenderer(gl, width, height) {
     gl.clearColor(tint[0], tint[1], tint[2], 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     fill(srect, [tint[0], tint[1], tint[2]], sradii, tint[3]);
-    if (shadow.blur > 0) {
-      // Chrome 的 blur 是 sigma = blur/2 的高斯；9 tap 的间距取 sigma/2。
-      const spacing = shadow.blur / 4;
-      blurPass(targetA.texture, targetB.framebuffer, [spacing / width, 0]);
-      blurPass(targetB.texture, targetA.framebuffer, [0, spacing / height]);
-    }
+    if (shadow.blur > 0) blurShadow(srect, shadow.blur / 2);
     // CSS 背景与边框：外阴影只画在**边框盒之外**，在内侧被边框盒裁掉。
     // 不裁的话，半透明背景会把暗阴影透上来（羊了个羊的面板背景是 92% 不透明渐变，
     // 面板内部实测被压暗 (5,6,4)）；而且 pixelmatch 的阈值看不见这种均匀小偏移，
@@ -1283,6 +1317,8 @@ export function createRectRenderer(gl, width, height) {
     fill(rect, [0, 0, 0], radii, 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
     composite(targetA.texture);
+    // blurShadow 留下的 scissor 只覆盖模糊的支撑集，擦除与合成做完后要关掉。
+    if (shadow.blur > 0) gl.disable(gl.SCISSOR_TEST);
   };
 
   // 圆角裁剪：stencil 里逐层 INCR，绘制时只放行 stencil == 层数 的像素。
