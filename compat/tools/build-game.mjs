@@ -462,7 +462,8 @@ export async function buildGame(config = {}) {
     style: rule.style,
     important: rule.important === true,
     // Element-scoped custom properties travel with the rule.
-    ...(rule.vars ? { vars: rule.vars } : {})
+    ...(rule.vars ? { vars: rule.vars } : {}),
+    ...(rule.motion ? { motion: rule.motion } : {})
   }));
   const unsupported = collectUnsupported(compiledCss.diagnostics);
   const runtimeLengths = (compiledCss.diagnostics || []).filter((item) => item && item.category === 'runtime').length;
@@ -477,6 +478,9 @@ export async function buildGame(config = {}) {
     root: parsed.root,
     rules,
     pseudoRules: compiledCss.pseudoRules || [],
+    // @keyframes 与动画索引必须随产物走，否则运行时只有 animation-name 却找不到帧。
+    keyframes: compiledCss.keyframes || {},
+    animations: compiledCss.animations || [],
     variables: compiledCss.variables || {},
     // :root values for the custom properties the runtime resolves per element.
     dynamicVariables: compiledCss.dynamicVariables || {},

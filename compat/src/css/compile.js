@@ -9,12 +9,21 @@
  * Returned keys (kept stable for existing callers):
  *   rules, variables, diagnostics, unsupportedProperties
  * Additive keys:
- *   pseudoRules, deferredProperties, ignoredProperties, keyframes
+ *   pseudoRules, deferredProperties, ignoredProperties, keyframes, animations
+ *
+ * Motion (animation and transition properties) is NOT a layout or paint value. It is emitted
+ * as metadata on each rule (`rule.motion`) and mirrored into `rule.style` as raw
+ * strings so the existing cascade can hand the longhands to the runtime through
+ * resolveComputedStyle. The strings are never coerced and are absent from the
+ * layout engine's key list, so geometry (and the judgement set) is unchanged.
  */
 
 import { matches } from '../ui/tree.js';
 import { parseFontShorthand } from '../ui/text.js';
-import { IMPLEMENTED, SUPPORTED, BORDER_SIDES, LOGICAL_SIDES, classify } from './properties.js';
+import {
+  IMPLEMENTED, SUPPORTED, BORDER_SIDES, LOGICAL_SIDES, MOTION_PROPS,
+  classify
+} from './properties.js';
 import { normalizeSelector, splitPseudoElement, specificityOf, compareCascade } from './selector.js';
 import { mediaMatches } from './media.js';
 import {
@@ -53,6 +62,87 @@ function ratioOf(text) {
 }
 
 const KEYWORDS = new Set(['auto', 'none', 'inherit', 'initial', 'unset', 'revert', 'normal', 'transparent']);
+
+/* ------------------------------------------------------------------ */
+/* Motion metadata (animation* / transition*)                          */
+/* ------------------------------------------------------------------ */
+
+const TIME_TOKEN_RE = /^-?(?:\d+\.?\d*|\.\d+)(?:ms|s)$/i;
+const TIMING_KEYWORDS = new Set(['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end']);
+const DIRECTION_KEYWORDS = new Set(['normal', 'reverse', 'alternate', 'alternate-reverse']);
+const FILL_KEYWORDS = new Set(['none', 'forwards', 'backwards', 'both']);
+const PLAY_KEYWORDS = new Set(['running', 'paused']);
+
+function isTimingFunction(token) {
+  return TIMING_KEYWORDS.has(String(token).toLowerCase())
+    || /^(?:cubic-bezier|steps)\s*\(/i.test(String(token));
+}
+
+/**
+ * Expand the `animation` shorthand into the longhands the animation module
+ * reads from the computed style. Values stay raw strings: 's'/'ms',
+ * cubic-bezier(...), var(...) and 'infinite' must reach the runtime intact.
+ * The first time token is duration, the second is delay (CSS order is
+ * flexible, so keywords are classified by shape, not by position).
+ */
+export function animationShorthand(value) {
+  const fields = { animation: String(value) };
+  // A comma-separated list is several animations. The raw shorthand is kept
+  // intact; the longhands describe the first one (the common case).
+  const first = splitTopLevel(String(value), ',')[0] || '';
+  let times = 0;
+  let hasName = false;
+  for (const token of splitTopLevel(first, ' ')) {
+    if (!token) continue;
+    const lower = token.toLowerCase();
+    if (TIME_TOKEN_RE.test(token)) {
+      if (times === 0) fields.animationDuration = token;
+      else fields.animationDelay = token;
+      times += 1;
+      continue;
+    }
+    if (isTimingFunction(token)) { fields.animationTimingFunction = token; continue; }
+    if (DIRECTION_KEYWORDS.has(lower)) { fields.animationDirection = token; continue; }
+    if (FILL_KEYWORDS.has(lower) && hasName) { fields.animationFillMode = token; continue; }
+    if (PLAY_KEYWORDS.has(lower)) { fields.animationPlayState = token; continue; }
+    if (lower === 'infinite' || /^\d+(?:\.\d+)?$/.test(token)) {
+      fields.animationIterationCount = token;
+      continue;
+    }
+    // Anything else is the animation name (including 'none' before a name is
+    // seen). Comma-separated multiple animations keep the raw shorthand only.
+    fields.animationName = token;
+    hasName = true;
+  }
+  return fields;
+}
+
+/** Expand the `transition` shorthand into its four longhands. */
+export function transitionShorthand(value) {
+  const fields = { transition: String(value) };
+  const first = splitTopLevel(String(value), ',')[0] || '';
+  let times = 0;
+  for (const token of splitTopLevel(first, ' ')) {
+    if (!token) continue;
+    if (TIME_TOKEN_RE.test(token)) {
+      if (times === 0) fields.transitionDuration = token;
+      else fields.transitionDelay = token;
+      times += 1;
+      continue;
+    }
+    if (isTimingFunction(token)) { fields.transitionTimingFunction = token; continue; }
+    fields.transitionProperty = token;
+  }
+  return fields;
+}
+
+/** Motion declaration -> raw-string metadata fields. Never coerced. */
+export function motionDeclaration(key, value) {
+  if (key === 'animation') return animationShorthand(value);
+  if (key === 'transition') return transitionShorthand(value);
+  if (MOTION_PROPS.has(key)) return { [key]: String(value) };
+  return {};
+}
 
 /** Build the evaluation context for calc()/clamp()/min()/max() resolution. */
 function mathContext(options) {
@@ -188,6 +278,7 @@ export function compileCSS(source, options = {}) {
   const rules = [];
   const pseudoRules = [];
   const keyframes = {};
+  const animations = [];
   const unsupported = new Set();
   const deferred = new Set();
   const ignored = new Set();
@@ -241,6 +332,7 @@ export function compileCSS(source, options = {}) {
     const declarations = parseDeclarations(body);
     let sawDeclaration = false;
     const style = {};
+    const ruleMotion = {};
     const ruleVars = {};
     const counters = { increment: [], reset: [] };
     let importantRule = false;
@@ -261,6 +353,16 @@ export function compileCSS(source, options = {}) {
       if (kind === 'unsupported') {
         unsupported.add(key);
         report(trimmed, key, 'unknown property', 'unsupported');
+        continue;
+      }
+      if (kind === 'motion') {
+        // Emit as metadata, not as a coerced layout/paint value. The mirrored
+        // strings let the existing cascade expose them through
+        // resolveComputedStyle without changing any geometry key.
+        if (declaration.important) importantRule = true;
+        const fields = motionDeclaration(key, value);
+        Object.assign(ruleMotion, fields);
+        for (const [name, raw] of Object.entries(fields)) style[name] = raw;
         continue;
       }
       if (kind === 'deferred') {
@@ -301,6 +403,11 @@ export function compileCSS(source, options = {}) {
 
     function emit(rawSelector, sourceStyle, allowPseudo) {
       const split = splitPseudoElement(rawSelector);
+      const entryOrder = order++;
+      const motion = Object.keys(ruleMotion).length ? { ...ruleMotion } : null;
+      const remember = (selector) => {
+        if (motion) animations.push({ selector, motion, order: entryOrder, important: importantRule });
+      };
       if (split.pseudo) {
         if (!allowPseudo || (split.pseudo !== '::before' && split.pseudo !== '::after')) {
           report(normalizeSelector(rawSelector), '@pseudo', `${split.pseudo} rules are not painted`, 'at-rule');
@@ -314,26 +421,32 @@ export function compileCSS(source, options = {}) {
           selector: split.selector,
           pseudo: split.pseudo,
           specificity: specificityOf(split.selector),
-          order: order++,
+          order: entryOrder,
           style: pseudoStyle,
           content,
           counters: { increment: [...counters.increment], reset: [...counters.reset] },
           important: importantRule,
+          ...(motion ? { motion } : {}),
           ...(Object.keys(ruleVars).length ? { vars: ruleVars } : {})
         };
         delete pseudoStyle.content;
         pseudoRules.push(entry);
+        remember(split.selector);
         return;
       }
+      const selector = normalizeSelector(rawSelector);
       rules.push({
-        selector: normalizeSelector(rawSelector),
+        selector,
         specificity: specificityOf(rawSelector),
-        order: order++,
+        order: entryOrder,
         style: sourceStyle,
         important: importantRule,
+        // Motion is metadata, never a coerced geometry/paint value.
+        ...(motion ? { motion } : {}),
         // Custom declarations stay on the rule so the runtime can scope them.
         ...(Object.keys(ruleVars).length ? { vars: ruleVars } : {})
       });
+      remember(selector);
     }
   };
 
@@ -364,7 +477,8 @@ export function compileCSS(source, options = {}) {
     unsupportedProperties: [...unsupported],
     deferredProperties: [...deferred],
     ignoredProperties: [...ignored],
-    keyframes
+    keyframes,
+    animations
   };
 }
 

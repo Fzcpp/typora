@@ -6,10 +6,15 @@
  * absolute (rAF timestamp / performance.now()) so a throttled background tab
  * resumes at the right frame instead of replaying from zero.
  *
- * Only transform and opacity are interpolated (the two properties the game's
- * flying tile needs). Both are paint-only: ticking marks 'paint', never
- * 'layout'. The computed cascade is never touched — animated values live on
+ * transform, opacity, colours, border colours and box-shadow are interpolated.
+ * All of them are paint-only: ticking marks 'paint', never 'layout'. The
+ * computed cascade is never touched — animated values live on
  * node._animatedStyle and are removed when the animation finishes/cancels.
+ *
+ * Besides Element.animate(), this module also owns the CSS timeline: the
+ * compiler's @keyframes map is installed by boot.js via setActiveKeyframes(),
+ * and tree.js resolves animation / transition declarations into animations
+ * that share this registry and interpolators.
  */
 
 /* ------------------------------------------------------------------ */
@@ -18,6 +23,41 @@
 
 const ACTIVE = new Set();
 const NODE_ANIMATIONS = new WeakMap();
+
+/* ------------------------------------------------------------------ */
+/* CSS timeline inputs (@keyframes + reduced motion)                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * @keyframes collected by the CSS compiler, installed by boot.js through
+ * setActiveKeyframes(compiled.keyframes). Each entry is the compiler's frame
+ * array: [{ offset: '0%', style: {...} }, ...]. Kept here (not on UINode) so
+ * boot can install it before any node exists, just like setActiveRules().
+ */
+let ACTIVE_KEYFRAMES = {};
+
+export function setActiveKeyframes(map) {
+  ACTIVE_KEYFRAMES = map && typeof map === 'object' && !Array.isArray(map) ? { ...map } : {};
+}
+
+export function getActiveKeyframes() { return ACTIVE_KEYFRAMES; }
+
+export function keyframesOf(name) {
+  return ACTIVE_KEYFRAMES[String(name)] || null;
+}
+
+/** prefers-reduced-motion runtime switch; also detected from the host once. */
+let REDUCED_MOTION = false;
+try {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    REDUCED_MOTION = !!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+} catch {
+  // Non-browser hosts have no matchMedia; the explicit setter still works.
+}
+
+export function setReducedMotion(value) { REDUCED_MOTION = !!value; }
+export function isReducedMotion() { return REDUCED_MOTION; }
 
 function register(node, animation) {
   let set = NODE_ANIMATIONS.get(node);
@@ -177,6 +217,57 @@ export function resolveEasing(spec) {
 
 const camelKey = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
+/**
+ * Split a CSS value list on top-level commas. cubic-bezier(...) contains
+ * commas, so a naive split(',') would corrupt timing functions.
+ */
+export function splitCssList(value) {
+  const parts = [];
+  let depth = 0;
+  let quote = '';
+  let buffer = '';
+  for (const char of String(value == null ? '' : value)) {
+    if (quote) { buffer += char; if (char === quote) quote = ''; continue; }
+    if (char === '"' || char === "'") { quote = char; buffer += char; continue; }
+    if (char === '(') depth++;
+    else if (char === ')') depth = Math.max(0, depth - 1);
+    if (char === ',' && depth === 0) {
+      const part = buffer.trim();
+      if (part) parts.push(part);
+      buffer = '';
+      continue;
+    }
+    buffer += char;
+  }
+  const last = buffer.trim();
+  if (last) parts.push(last);
+  return parts;
+}
+
+/** Compiler keyframe offset ('0%', 'from', 'to', or a number) -> [0..1]. */
+function parseKeyframeOffset(raw) {
+  if (typeof raw === 'number') return Math.min(1, Math.max(0, raw));
+  const text = String(raw == null ? '' : raw).trim().toLowerCase();
+  if (text === 'from') return 0;
+  if (text === 'to') return 1;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(%)?$/.exec(text);
+  if (!match) return null;
+  const number = parseFloat(match[1]);
+  const value = match[2] ? number / 100 : number;
+  return Math.min(1, Math.max(0, value));
+}
+
+/** Compiler frame array -> normalizeKeyframes() input. */
+export function compiledKeyframesToFrames(frames) {
+  if (!Array.isArray(frames)) return [];
+  return frames.map((frame) => {
+    const out = { ...((frame && frame.style) || {}) };
+    const offset = parseKeyframeOffset(frame && frame.offset);
+    if (offset != null) out.offset = offset;
+    return out;
+  });
+}
+
 /** Interpolate two CSS length/angle tokens, preserving their unit. */
 export function interpolateValue(from, to, t) {
   const left = String(from == null ? '' : from).trim();
@@ -275,7 +366,17 @@ export function interpolateTransform(from, to, t) {
   return pieces.length ? pieces.join(' ') : 'none';
 }
 
-const SUPPORTED_PROPS = new Set(['transform', 'opacity']);
+const SUPPORTED_PROPS = new Set([
+  'transform', 'opacity',
+  'color', 'backgroundColor',
+  'borderColor', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor',
+  'boxShadow'
+]);
+
+const COLOR_PROPS = new Set([
+  'color', 'backgroundColor',
+  'borderColor', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor'
+]);
 
 /**
  * Normalise array or object keyframes into per-property tracks of
@@ -351,6 +452,95 @@ function lerpNumber(from, to, t) {
   return a + (b - a) * t;
 }
 
+/* ---- colour / box-shadow interpolation (P1: incoming-glow, land, etc.) ---- */
+
+const NAMED_COLORS = {
+  transparent: [0, 0, 0, 0],
+  black: [0, 0, 0, 1], white: [255, 255, 255, 1],
+  red: [255, 0, 0, 1], green: [0, 128, 0, 1], blue: [0, 0, 255, 1],
+  yellow: [255, 255, 0, 1], orange: [255, 165, 0, 1],
+  gray: [128, 128, 128, 1], grey: [128, 128, 128, 1],
+  silver: [192, 192, 192, 1], pink: [255, 192, 203, 1]
+};
+
+function parseColor(value) {
+  const text = String(value == null ? '' : value).trim().toLowerCase();
+  if (!text) return null;
+  if (text === 'transparent') return [0, 0, 0, 0];
+  if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, text)) return NAMED_COLORS[text].slice();
+  if (text.startsWith('#')) {
+    const hex = text.slice(1);
+    const part = (index, length) => parseInt(hex.substr(index, length), 16);
+    if (hex.length === 3) return [part(0, 1) * 17, part(1, 1) * 17, part(2, 1) * 17, 1];
+    if (hex.length === 4) return [part(0, 1) * 17, part(1, 1) * 17, part(2, 1) * 17, part(3, 1) * 17 / 255];
+    if (hex.length === 6) return [part(0, 2), part(2, 2), part(4, 2), 1];
+    if (hex.length === 8) return [part(0, 2), part(2, 2), part(4, 2), part(6, 2) / 255];
+    return null;
+  }
+  const match = /^rgba?\(([^)]*)\)$/.exec(text);
+  if (!match) return null;
+  const parts = match[1].split(/[\s,/]+/).filter(Boolean).map((token) => (
+    token.endsWith('%') ? parseFloat(token) * 2.55 : parseFloat(token)
+  ));
+  if (parts.length < 3 || !parts.slice(0, 3).every(Number.isFinite)) return null;
+  const alpha = parts.length > 3 && Number.isFinite(parts[3]) ? parts[3] : 1;
+  return [parts[0], parts[1], parts[2], alpha];
+}
+
+const clamp = (value, max) => Math.min(max, Math.max(0, value));
+const round3 = (value) => Math.round(value * 1000) / 1000;
+
+/** Interpolate any CSS colour we can parse into rgba() numeric components. */
+export function interpolateColor(from, to, t) {
+  const a = parseColor(from);
+  const b = parseColor(to);
+  if (!a || !b) return t < 0.5 ? String(from == null ? '' : from) : String(to == null ? '' : to);
+  return `rgba(${round3(clamp(a[0] + (b[0] - a[0]) * t, 255))}, `
+    + `${round3(clamp(a[1] + (b[1] - a[1]) * t, 255))}, `
+    + `${round3(clamp(a[2] + (b[2] - a[2]) * t, 255))}, `
+    + `${round3(clamp(a[3] + (b[3] - a[3]) * t, 1))})`;
+}
+
+/**
+ * Shadow parsing is deliberately shallow: only the first shadow, and only its
+ * x/y/blur lengths plus its colour. Anything unparseable degrades to a static
+ * end value instead of throwing.
+ */
+function parseShadow(value) {
+  const text = String(value == null ? '' : value).trim();
+  if (!text || text === 'none') return null;
+  const first = splitCssList(text)[0] || '';
+  const tokens = first.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return null;
+  let color = null;
+  const lengths = [];
+  let inset = false;
+  for (const token of tokens) {
+    if (token.toLowerCase() === 'inset') { inset = true; continue; }
+    if (parseColor(token)) { color = token; continue; }
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|%)?$/.test(token)) {
+      // CSS allows a unitless zero length; normalise it so px can interpolate.
+      lengths.push(/[a-z%]$/i.test(token) ? token : `${token}px`);
+    }
+  }
+  return { color, lengths, inset };
+}
+
+export function interpolateBoxShadow(from, to, t) {
+  const a = parseShadow(from);
+  const b = parseShadow(to);
+  if (!a || !b) return t < 0.5 ? String(from == null ? '' : from) : String(to == null ? '' : to);
+  const pieces = [];
+  const count = Math.max(a.lengths.length, b.lengths.length);
+  for (let i = 0; i < count; i++) {
+    pieces.push(interpolateValue(a.lengths[i] || '0px', b.lengths[i] || '0px', t));
+  }
+  if (a.color && b.color) pieces.push(interpolateColor(a.color, b.color, t));
+  else pieces.push(t < 0.5 ? (a.color || 'rgba(0,0,0,0)') : (b.color || 'rgba(0,0,0,0)'));
+  if (a.inset || b.inset) pieces.push('inset');
+  return pieces.join(' ');
+}
+
 /* ------------------------------------------------------------------ */
 /* Animation                                                          */
 /* ------------------------------------------------------------------ */
@@ -370,6 +560,15 @@ export class Animation {
     this.easing = resolveEasing(options.easing);
     this.playbackRate = Number(options.playbackRate) || 1;
 
+    // prefers-reduced-motion (or a game's `.01ms !important` downgrade block)
+    // must not leave an infinite animation running forever. Compress to one
+    // effectively-instant iteration; the first tick jumps to the end frame.
+    if (this._instant) {
+      this.duration = Math.min(this.duration, 0.01);
+      this.delay = 0;
+      if (!Number.isFinite(this.iterations) || this.iterations > 1) this.iterations = 1;
+    }
+
     this.onfinish = null;
     this.oncancel = null;
     this.finished = new Promise((resolve) => { this._resolveFinished = resolve; });
@@ -386,9 +585,37 @@ export class Animation {
 
   get currentTime() { return this._time; }
   get startTime() { return this._startTime; }
+  /** Reduced motion, or a <=1ms animation, is over in a single tick. */
+  get _instant() { return REDUCED_MOTION || (this.duration > 0 && this.duration <= 1); }
+
+  /**
+   * Jump to a local time without advancing the clock. Used to paint the first
+   * frame immediately (including negative delays) when an animation is built
+   * from computed style, so no frame flickers back to the base style.
+   */
+  seek(local) {
+    if (this._cancelled) return;
+    const activeDuration = this.duration * this.iterations;
+    if (activeDuration <= 0 || local >= activeDuration) { this._applyEnd(); return; }
+    if (local < 0) {
+      if (this.fill === 'backwards' || this.fill === 'both') this._render(0);
+      else this._clear();
+      return;
+    }
+    this._renderAt(local);
+  }
 
   /** Advance from an absolute timestamp (rAF timestamp or performance.now()). */
   tick(now) {
+    if (this._cancelled) return;
+    if (this._instant) {
+      if (this.playState !== 'running') return;
+      if (this._lastNow == null) { this._lastNow = now; this._startTime = now; }
+      this._time = this.delay + this.duration * this.iterations;
+      this._applyEnd();
+      this._finish();
+      return;
+    }
     if (this.playState !== 'running') return;
     if (this._lastNow == null) {
       this._lastNow = now;
@@ -462,6 +689,8 @@ export class Animation {
       const t = span > 0 ? Math.min(1, Math.max(0, (progress - from.offset) / span)) : 0;
       if (key === 'opacity') style.opacity = lerpNumber(from.value, to.value, t);
       else if (key === 'transform') style.transform = interpolateTransform(from.value, to.value, t);
+      else if (key === 'boxShadow') style.boxShadow = interpolateBoxShadow(from.value, to.value, t);
+      else if (COLOR_PROPS.has(key)) style[key] = interpolateColor(from.value, to.value, t);
       else style[key] = t >= 1 ? to.value : from.value;
     }
     this._style = style;
@@ -571,7 +800,14 @@ export class Animation {
 /** Create and register an animation on a UINode. */
 export function createAnimation(node, keyframes, options = {}) {
   const opts = typeof options === 'number' ? { duration: options } : (options || {});
-  return new Animation(node, normalizeKeyframes(keyframes), opts);
+  const animation = new Animation(node, normalizeKeyframes(keyframes), opts);
+  // CSS animations / transitions need their starting frame on the very first
+  // paint (a negative delay means "start mid-timeline"). Element.animate()
+  // callers traditionally wait for the first tick, so they keep opting out.
+  if (opts.immediate && !animation._instant && animation.playState === 'running') {
+    animation.seek(-animation.delay);
+  }
+  return animation;
 }
 
 /**

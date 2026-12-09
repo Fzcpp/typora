@@ -5,7 +5,11 @@
  * IGNORED     - accepted as a no-op because it has no effect on canvas output.
  * DEFERRED    - a real feature this round does not implement; it is reported
  *               as deferred instead of "unknown", so the build log stays
- *               honest without drowning in grid/animation noise.
+ *               honest without drowning in grid noise.
+ * MOTION      - animation and transition declarations. They are not layout or
+ *               paint values: compileCSS emits them as metadata (see MOTION_PROPS)
+ *               and mirrors the raw strings into style only so the cascade can
+ *               expose them to the runtime. No coercion, no geometry effect.
  */
 
 export const IMPLEMENTED = new Set([
@@ -74,10 +78,6 @@ export const DEFERRED = new Set([
   // Grid and advanced layout that this round does not implement.
   'gridTemplateAreas', 'gridArea',
   'gridAutoFlow', 'gridAutoRows', 'gridAutoColumns', 'placeContent', 'placeSelf',
-  // Motion is explicitly out of scope for this round.
-  'animation', 'animationName', 'animationDuration', 'animationDelay', 'animationTimingFunction',
-  'animationIterationCount', 'animationDirection', 'animationFillMode', 'animationPlayState',
-  'transition', 'transitionProperty', 'transitionDuration', 'transitionDelay', 'transitionTimingFunction',
   // Inline/text features the canvas painter does not model yet.
   'WebkitBoxOrient',
   'WebkitTextFillColor', 'textFillColor',
@@ -93,14 +93,31 @@ export const DEFERRED = new Set([
   'resize', 'zoom'
 ]);
 
+/**
+ * Motion declarations are compiled into metadata, never into layout geometry.
+ * The runtime reads the longhands (animationName / animationDuration / ... /
+ * transitionProperty / ...) from the computed style produced by resolveComputedStyle.
+ */
+export const ANIMATION_PROPS = new Set([
+  'animation', 'animationName', 'animationDuration', 'animationDelay', 'animationTimingFunction',
+  'animationIterationCount', 'animationDirection', 'animationFillMode', 'animationPlayState'
+]);
+
+export const TRANSITION_PROPS = new Set([
+  'transition', 'transitionProperty', 'transitionDuration', 'transitionDelay', 'transitionTimingFunction'
+]);
+
+export const MOTION_PROPS = new Set([...ANIMATION_PROPS, ...TRANSITION_PROPS]);
+
 export const SUPPORTED = new Set([...IMPLEMENTED, ...IGNORED]);
 
-/** @returns {'custom'|'implemented'|'ignored'|'deferred'|'unsupported'} */
+/** @returns {'custom'|'implemented'|'ignored'|'motion'|'deferred'|'unsupported'} */
 export function classify(key) {
   const name = String(key);
   if (name.startsWith('--')) return 'custom';
   if (IMPLEMENTED.has(name)) return 'implemented';
   if (IGNORED.has(name)) return 'ignored';
+  if (MOTION_PROPS.has(name)) return 'motion';
   if (DEFERRED.has(name)) return 'deferred';
   return 'unsupported';
 }
@@ -120,4 +137,7 @@ export const LOGICAL_SIDES = {
   insetBlock: ['top', 'bottom']
 };
 
-export default { IMPLEMENTED, IGNORED, DEFERRED, SUPPORTED, classify, BORDER_SIDES, LOGICAL_SIDES };
+export default {
+  IMPLEMENTED, IGNORED, DEFERRED, MOTION_PROPS, ANIMATION_PROPS, TRANSITION_PROPS,
+  SUPPORTED, classify, BORDER_SIDES, LOGICAL_SIDES
+};

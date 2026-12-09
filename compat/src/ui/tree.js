@@ -13,7 +13,10 @@
 import { specificityOf, compareCascade } from '../css/selector.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
-import { createAnimation, activeAnimationsOf, cancelAnimationsFor } from './animation.js';
+import {
+  createAnimation, activeAnimationsOf, cancelAnimationsFor,
+  compiledKeyframesToFrames, getActiveKeyframes, splitCssList
+} from './animation.js';
 
 function transformedRect(node) {
   const { x, y, w, h } = node.layout || {};
@@ -251,6 +254,60 @@ export class ClassList {
   [Symbol.iterator]() { return this.node._classes[Symbol.iterator](); }
 }
 
+/* ---- CSS transitions (started from the Style Proxy setter) ---- */
+
+const TRANSITION_ANIMATABLE = new Set([
+  'opacity', 'transform',
+  'color', 'backgroundColor',
+  'borderColor', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor',
+  'boxShadow'
+]);
+
+/**
+ * Find the transition that applies to `key`, using the CSS list-index rules:
+ * a specific property wins over `all`, and shorter lists repeat.
+ */
+function transitionSpecFor(node, key) {
+  const computed = node._computed;
+  if (!computed) return null; // boot baseline writes are not runtime transitions
+  const properties = splitCssList(
+    computed.transitionProperty != null ? computed.transitionProperty : computed.transition
+  );
+  if (!properties.length) return null;
+  let index = -1;
+  for (let i = 0; i < properties.length; i++) {
+    const name = String(properties[i]).trim().toLowerCase();
+    if (name === 'all') { if (index < 0) index = i; continue; }
+    if (kebabToCamel(name) === key) { index = i; break; }
+  }
+  if (index < 0) return null;
+  const durations = splitCssList(computed.transitionDuration).map((value) => cssTimeMs(value, 0));
+  const delays = splitCssList(computed.transitionDelay).map((value) => cssTimeMs(value, 0));
+  const easings = splitCssList(computed.transitionTimingFunction);
+  const duration = listAt(durations, index, 0);
+  if (!(duration > 0)) return null;
+  return { duration, delay: listAt(delays, index, 0), easing: String(listAt(easings, index, 'ease')) };
+}
+
+function startTransition(node, key, from, to, spec) {
+  const list = node._transitions || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    // A new transition on the same property replaces the old one, as in CSS.
+    if (list[i]._transitionKey === key) { list[i].cancel(); list.splice(i, 1); }
+  }
+  const animation = createAnimation(node, [{ [key]: from }, { [key]: to }], {
+    duration: spec.duration,
+    delay: spec.delay,
+    easing: spec.easing,
+    fill: 'backwards', // hold the old value during a positive delay
+    immediate: true
+  });
+  animation._transition = true;
+  animation._transitionKey = key;
+  list.push(animation);
+  node._transitions = list;
+}
+
 export class Style {
   constructor(node) {
     this.node = node;
@@ -265,11 +322,21 @@ export class Style {
         if (typeof prop === 'symbol') { target[prop] = value; return true; }
         const key = kebabToCamel(prop);
         if (globalThis.__styleTrace && (key === 'width' || key === 'height') && String(value) === '10') { globalThis.__styleTrace.push(target.node.tagName + '#' + (target.node.id || '') + '.' + key + '=' + value + ' :: ' + String(new Error().stack).split('\n').slice(1, 5).join(' | ')); }
+        // A transition starts from the *computed* value before the change, not
+        // from the old inline declaration. Only runtime writes (after the first
+        // cascade resolution) can transition; boot's baseline is static.
+        const spec = target.node._computed && TRANSITION_ANIMATABLE.has(key)
+          ? transitionSpecFor(target.node, key)
+          : null;
+        const from = spec ? layoutStyleOf(target.node)[key] : undefined;
         target._values[key] = value;
         // 运行时写入就是真内联：boot 期由规则派生出来的同一个键，从此按内联算。
         target.node._bootRuleKeys?.delete(key);
         target.node.markDirty(LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
         target.node.invalidateComputed();
+        if (spec && from !== undefined && value !== undefined && String(from) !== String(value)) {
+          startTransition(target.node, key, from, value, spec);
+        }
         return true;
       },
       has(target, prop) {
@@ -882,6 +949,86 @@ function cascadeOrder(rule) {
   return rule.specificity ? rule : { ...rule, specificity: specificityOf(rule.selector), order: rule.order ?? 0 };
 }
 
+/* ---- CSS @keyframes / animation* timeline (P1) ---- */
+
+function cssTimeMs(value, fallback = 0) {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(ms|s)?$/i.exec(String(value == null ? '' : value).trim());
+  if (!match) return fallback;
+  const number = parseFloat(match[1]);
+  if (!Number.isFinite(number)) return fallback;
+  return (match[2] || '').toLowerCase() === 's' ? number * 1000 : number;
+}
+
+function cssIterations(value, fallback = 1) {
+  const text = String(value == null ? '' : value).trim().toLowerCase();
+  if (text === 'infinite' || text === 'infinity') return Infinity;
+  const number = parseFloat(text);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+/** CSS repeats a shorter comma list cyclically. */
+function listAt(list, index, fallback) {
+  if (!list.length) return fallback;
+  return list[index % list.length];
+}
+
+/**
+ * Register / cancel CSS animations whenever the resolved animation* list
+ * changes (class switch, inline write, rule change). Animations live on the
+ * shared registry, so they tick and paint through the same overlay as
+ * Element.animate() — never on node.style or node._computed.
+ */
+function syncCssAnimations(node, computed) {
+  const rawName = computed.animationName != null ? computed.animationName : computed.animation;
+  const names = splitCssList(rawName).filter((name) => name && name.toLowerCase() !== 'none');
+  const durations = splitCssList(computed.animationDuration).map((value) => cssTimeMs(value, 0));
+  const delays = splitCssList(computed.animationDelay).map((value) => cssTimeMs(value, 0));
+  const easings = splitCssList(computed.animationTimingFunction);
+  const iterations = splitCssList(computed.animationIterationCount).map((value) => cssIterations(value, 1));
+  const directions = splitCssList(computed.animationDirection);
+  const fills = splitCssList(computed.animationFillMode);
+  const states = splitCssList(computed.animationPlayState);
+
+  const configs = names.map((name, index) => ({
+    name,
+    duration: listAt(durations, index, 0),
+    delay: listAt(delays, index, 0),
+    easing: String(listAt(easings, index, 'ease') || 'ease'),
+    iterations: listAt(iterations, index, 1),
+    direction: String(listAt(directions, index, 'normal') || 'normal').toLowerCase(),
+    fill: String(listAt(fills, index, 'none') || 'none').toLowerCase(),
+    playState: String(listAt(states, index, 'running') || 'running').toLowerCase()
+  }));
+
+  const signature = configs.map((config) => [
+    config.name, config.duration, config.delay, config.easing,
+    config.iterations, config.direction, config.fill, config.playState
+  ].join(':')).join('|');
+  if (node._cssAnimationSignature === signature) return;
+  node._cssAnimationSignature = signature;
+
+  for (const animation of node._cssAnimations || []) animation.cancel();
+  node._cssAnimations = [];
+
+  const keyframes = getActiveKeyframes();
+  for (const config of configs) {
+    const frames = keyframes[config.name];
+    if (!Array.isArray(frames) || !frames.length) continue;
+    const animation = createAnimation(node, compiledKeyframesToFrames(frames), {
+      duration: config.duration,
+      delay: config.delay,
+      easing: config.easing,
+      iterations: config.iterations,
+      direction: config.direction,
+      fill: config.fill,
+      immediate: true
+    });
+    animation._cssAnimation = true;
+    node._cssAnimations.push(animation);
+    if (config.playState === 'paused') animation.pause();
+  }
+}
+
 /**
  * Resolve the computed style of a node: inherited props -> cascaded rules
  * -> important rules -> inline style. The result is stored on node._computed.
@@ -945,6 +1092,9 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   }
   node._computed = computed;
   node._computedTouched = true;
+  // CSS animations are derived from the resolved cascade; a class/inline
+  // change invalidates _computed and re-syncs the animation list here.
+  syncCssAnimations(node, computed);
   return computed;
 }
 

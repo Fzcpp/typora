@@ -1,6 +1,7 @@
 import { UINode, matches, uaStyleFor, setActiveRules, setActivePseudoRules, setActiveVariables, layoutStyleOf } from './ui/tree.js';
 import { installDomShim } from './dom/shim.js';
 import { setFontLineHeightProvider } from './layout/js.js';
+import { setActiveKeyframes } from './ui/animation.js';
 
 /**
  * 启动期：把构建产物 CompiledDocument 变成运行时可用的 UINode 树。
@@ -224,6 +225,9 @@ export function boot(options = {}) {
   // Custom properties declared more than once stay var() and are resolved per
   // element; the :root values are their defaults.
   setActiveVariables(compiled.dynamicVariables || {});
+  // CSS @keyframes have no consumer unless the runtime receives them. The
+  // animation module resolves animation-name against this map.
+  setActiveKeyframes(compiled.keyframes || {});
   const canvasFactory = options.createCanvasNode || domCanvasFactory || createPolyfillCanvasNode;
   const context = { platform, rules, canvasFactory, canvasNodes: [] };
 
