@@ -1,0 +1,6 @@
+/* text-transform 改的是真正排版的文本：宽度按变换后的大写字母算，字距加在
+   变换之后的每个字符上。字号与字距都用整数，绕开 .06em 那类半像素 advance 的
+   量化残差（字距按变换后文本走已修，这里只锁机制本身）。 */
+body { margin: 0; padding: 24px; background: #0b0f14; color: #e6edf3; font: 24px/32px sans-serif; }
+.label { width: 720px; margin-bottom: 20px; text-transform: uppercase; letter-spacing: 2px; }
+.spaced { color: #ffb03a; letter-spacing: 5px; }

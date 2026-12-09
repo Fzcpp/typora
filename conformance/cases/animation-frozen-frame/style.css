@@ -1,0 +1,15 @@
+/* 动画冻结帧：paused + 负 delay 把 @keyframes 钉在 50% 那一帧。
+   动画声明用 ID 选择器 + !important，避免对拍工具注入的
+   *{animation:none!important} 把冻结帧抹掉——只验这张静态帧，不做时间采样。 */
+body { margin: 0; background: #0b0f14; }
+.stage { position: relative; margin: 20px; width: 520px; height: 180px; background: #111a24; }
+#pulse { position: absolute; left: 30px; top: 30px; width: 80px; height: 80px; background: #ffb03a;
+  animation: pulse-kf 2s linear infinite !important;
+  animation-play-state: paused !important;
+  animation-delay: -1s !important; }
+@keyframes pulse-kf { from { opacity: 0.2; } to { opacity: 1; } }
+#slide { position: absolute; left: 30px; top: 120px; width: 120px; height: 40px; background: #2d6cdf;
+  animation: slide-kf 2s linear infinite !important;
+  animation-play-state: paused !important;
+  animation-delay: -1s !important; }
+@keyframes slide-kf { from { background-color: #2d6cdf; } to { background-color: #2fbf71; } }

@@ -1,0 +1,18 @@
+/* background-origin 决定百分比 background-position 的定位区域：
+   padding-box 从边框内侧起算，border-box 连边框一起，content-box 还要扣掉内边距。
+   三块用同一张小块 no-repeat 渐变贴在右下角，偏移差就是边框/内边距的宽度。 */
+body { margin: 0; padding: 16px; background: #0b0f14; display: flex; gap: 12px; }
+.tile {
+  width: 140px; height: 100px;
+  padding: 20px;
+  border: 14px solid #e6edf3;
+  box-sizing: content-box;
+  background-color: #1a2430;
+  background-image: linear-gradient(135deg, #ff9f43 0 50%, #2d6cdf 50%);
+  background-size: 48px 48px;
+  background-repeat: no-repeat;
+  background-position: 100% 100%;
+}
+.pad { background-origin: padding-box; }
+.border { background-origin: border-box; }
+.content { background-origin: content-box; }

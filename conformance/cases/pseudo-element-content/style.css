@@ -1,0 +1,8 @@
+/* ::before / ::after 生成内容：字符串常量与 attr() 取到的属性值都进宿主行内流，
+   参与宽度与定位。全 ASCII + 整数行高，避开伪元素文字 1px 的基线量化残差。 */
+body { margin: 0; padding: 24px; background: #0b0f14; color: #e6edf3; font: 22px/32px sans-serif; }
+.tag { margin-bottom: 20px; }
+.tag::before { content: "PRE "; color: #ffb03a; }
+.tag::after { content: attr(data-level); margin-left: 12px; color: #2fbf71; }
+.note::before { content: ">> "; color: #4d8dff; }
+.note::after { content: attr(data-name); margin-left: 12px; color: #ff9f43; }

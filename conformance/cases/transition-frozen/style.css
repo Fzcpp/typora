@@ -1,0 +1,12 @@
+/* 过渡冻结帧：元素一开始就带 active 类（等价「类变化后」），
+   只验过渡声明存在时的静态末帧；对拍工具会禁用 transition，
+   所以两侧都直接落在末帧，不依赖时间轴推进。 */
+body { margin: 0; background: #0b0f14; }
+.stage { position: relative; margin: 20px; width: 520px; height: 180px; background: #111a24; }
+.card { position: absolute; left: 30px; top: 30px; width: 160px; height: 100px;
+  background: #2d6cdf; border-radius: 8px;
+  transition: transform 1s ease, border-radius 1s linear, width 1s ease; }
+.card.active { transform: translateX(200px) rotate(12deg); border-radius: 40px; width: 200px; }
+.swatch { position: absolute; left: 30px; top: 140px; width: 120px; height: 24px;
+  background: #2fbf71; transition: background-color 1s linear; }
+.swatch.active { background-color: #e04343; }

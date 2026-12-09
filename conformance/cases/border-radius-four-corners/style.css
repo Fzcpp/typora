@@ -1,0 +1,6 @@
+/* 四值 border-radius 按 左上 右上 右下 左下 分配；实线边框让每个角的圆弧都可见。 */
+body { margin: 0; padding: 20px; background: #0b0f14; display: flex; gap: 20px; }
+.tile { width: 220px; height: 160px; box-sizing: border-box;
+  border: 8px solid #e6edf3; background: #ff9f43; }
+.a { border-radius: 4px 12px 20px 28px; }
+.b { border-radius: 28px 20px 12px 4px; }

@@ -1,6 +1,6 @@
 {
   "_about": "机制判定集的编号表：一例一号，永不重排。加用例时在末尾追加并递增 next，runner 会拒绝没有编号的用例目录。",
-  "next": 102,
+  "next": 117,
   "cases": [
     {
       "number": 1,
@@ -536,6 +536,81 @@
       "number": 101,
       "id": "half-pixel-rounded-border",
       "added": "2026-12-09"
+    },
+    {
+      "number": 102,
+      "id": "background-origin-padding-box",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 103,
+      "id": "border-radius-four-corners",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 104,
+      "id": "box-shadow-multiple",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 105,
+      "id": "repeating-linear-gradient",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 106,
+      "id": "background-size-cover",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 107,
+      "id": "text-transform-letter-spacing",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 108,
+      "id": "flex-gap-align",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 109,
+      "id": "grid-template-rows",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 110,
+      "id": "overflow-hidden-rounded",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 111,
+      "id": "pseudo-element-content",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 112,
+      "id": "transform-origin-rotate",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 113,
+      "id": "opacity-group-ancestor",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 114,
+      "id": "animation-frozen-frame",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 115,
+      "id": "transition-frozen",
+      "added": "2026-12-10"
+    },
+    {
+      "number": 116,
+      "id": "hit-transform-visual",
+      "added": "2026-12-10"
     }
   ]
 }

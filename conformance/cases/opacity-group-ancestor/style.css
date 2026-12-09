@@ -1,0 +1,12 @@
+/* 祖先 opacity<1 是整组合成：.dim 的 .4 会一路乘到子树的背景与文字上。
+   只在元素自己的盒上乘 alpha、不传给子树时，卡片背景看着一样，
+   但标题、徽标与色条仍是全亮——差异明显可判。 */
+body { margin: 0; background: #0b0f14; }
+.panel { position: absolute; left: 40px; top: 40px; width: 460px; height: 220px;
+  background: #1b2b24; padding: 20px; }
+.dim { opacity: .4; }
+.card { width: 380px; height: 140px; padding: 16px;
+  background: linear-gradient(135deg, #a6e15c, #2d6cdf); }
+.title { display: block; color: #ffffff; font: 700 26px/1.3 "Segoe UI", sans-serif; }
+.tag { display: inline-block; margin-top: 10px; color: #ffd166; font: 700 20px/1.2 monospace; }
+.stripe { width: 220px; height: 18px; margin-top: 10px; background: #f25f5c; }

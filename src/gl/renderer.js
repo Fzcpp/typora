@@ -239,6 +239,7 @@ const GRADIENT_FRAGMENT = [
   "uniform float u_opacity;",
   "uniform int u_kind;",
   "uniform vec2 u_dir;",
+  "uniform vec2 u_tOrigin;",
   "uniform float u_len;",
   "uniform vec2 u_center;",
   "uniform vec2 u_radii;",
@@ -295,7 +296,10 @@ const GRADIENT_FRAGMENT = [
   "    vec2 d = (local - u_center) / max(u_radii, vec2(0.001));",
   "    t = length(d);",
   "  } else {",
-  "    t = dot(v_pos, u_dir) + u_len * 0.5;",
+  // CSS 渐变线穿过 background-origin（默认 padding box）的中心，长度按那个盒算；
+  // 画出来的矩形是 background-clip（默认 border box）。两者边框不等宽时中心不重合，
+  // 必须把 v_pos 平移到 origin 中心再投影，否则 repeating 的相位会偏一个边框宽。
+  "    t = dot(v_pos + u_tOrigin, u_dir) + u_len * 0.5;",
   "    if (u_kind == 1) t = mod(t, max(u_repeat, 0.001));",
   "  }",
   "  vec4 color = sampleStops(t);",
@@ -355,6 +359,20 @@ const COMPOSITE_FRAGMENT = [
   "in vec2 v_uv;",
   "out vec4 outColor;",
   "void main() { outColor = texture(u_tex, v_uv); }"
+].join("\n");
+
+// opacity 组的整帧合成：组 FBO 里已经是预乘色，整组只在这里乘一次 alpha。
+const GROUP_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform float u_opacity;",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec4 src = texture(u_tex, v_uv);",
+  "  outColor = vec4(src.rgb * u_opacity, src.a * u_opacity);",
+  "}"
 ].join("\n");
 
 function compile(gl, type, source) {
@@ -745,8 +763,7 @@ export function createRectRenderer(gl, width, height) {
     gl.vertexAttribPointer(backdropPos, 2, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disableVertexAttribArray(backdropPos);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
-    gl.viewport(0, 0, width, height);
+    bindDrawTarget();
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   };
@@ -768,8 +785,7 @@ export function createRectRenderer(gl, width, height) {
     gl.vertexAttribPointer(boxPos, 2, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disableVertexAttribArray(boxPos);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
-    gl.viewport(0, 0, width, height);
+    bindDrawTarget();
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   };
@@ -790,7 +806,7 @@ export function createRectRenderer(gl, width, height) {
     // 以前走 readPixels + texSubImage2D，每次全帧回读 + 上传，实测 7.4ms/帧
     // （首页的 .screen 覆盖全屏，backdrop-filter 每帧都要快照一次）——GPU 同步等待，
     // 是页面「点一下要等半天」的头号开销。上下文改 alpha:true 后这条路径合法。
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+    bindDrawTarget();
     gl.bindTexture(gl.TEXTURE_2D, snapTexture);
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
     // 三次盒式（可分离）：每档盒式沿 x / y 各一趟，三档共 6 趟，最终结果落在 backdropB。
@@ -823,16 +839,33 @@ export function createRectRenderer(gl, width, height) {
   const texOrigin = gl.getUniformLocation(texProgram, "u_origin");
   const texCanvas = gl.getUniformLocation(texProgram, "u_canvas");
 
+  // 纹理的实际像素尺寸可能与调用方给的 natural（逻辑源尺寸）不同：SVG 会先按放大倍率
+  // 重新光栅化。fillTexture 的钳位/采样要按实际纹素算，crop 仍按逻辑尺寸传入。
+  const textureSizes = new WeakMap();
+  const SVG_RASTER_SCALE = 5;
   const createTexture = (image) => {
+    let source = image;
+    // SVG 只按固有 40x40 解码，cover 放大 5 倍后 Chrome 是按目标尺寸重画矢量的；
+    // 直接放大 40x40 位图会把 1px 抗锯齿边糊成 5px 渐变。提前按 5 倍光栅化，
+    // 色带与圆边就落在和原版一致的整像素上。
+    if (/^data:image\/svg\+xml/i.test(String(image && image.src || "")) && image.naturalWidth) {
+      const canvas = document.createElement("canvas");
+      canvas.width = image.naturalWidth * SVG_RASTER_SCALE;
+      canvas.height = image.naturalHeight * SVG_RASTER_SCALE;
+      const context = canvas.getContext("2d");
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      source = canvas;
+    }
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    textureSizes.set(texture, { pixels: [source.width || 1, source.height || 1] });
     return texture;
   };
 
@@ -844,12 +877,21 @@ export function createRectRenderer(gl, width, height) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
   };
 
-  // natural：源图的真实像素尺寸；clampRect：允许采样的纹素区间 [x0, y0, x1, y1]（边界，非中心）。
+  // natural：源图的逻辑尺寸；clampRect：允许采样的源区间 [x0, y0, x1, y1]（边界，非中心）。
+  // SVG 纹理按更高倍率光栅化后，纹素坐标要同比放大，crop 的语义仍保持逻辑尺寸。
   const fillTexture = (rect, texture, uv, options) => {
-    const size = (options && options.natural) || [1, 1];
-    const crop = (options && options.clampRect) || [
-      uv[0] * size[0], uv[1] * size[1],
-      (uv[0] + uv[2]) * size[0], (uv[1] + uv[3]) * size[1]
+    const logical = (options && options.natural) || [1, 1];
+    const meta = textureSizes.get(texture);
+    const size = meta ? meta.pixels : logical;
+    const scaleX = logical[0] ? size[0] / logical[0] : 1;
+    const scaleY = logical[1] ? size[1] / logical[1] : 1;
+    const sourceCrop = (options && options.clampRect) || [
+      uv[0] * logical[0], uv[1] * logical[1],
+      (uv[0] + uv[2]) * logical[0], (uv[1] + uv[3]) * logical[1]
+    ];
+    const crop = [
+      sourceCrop[0] * scaleX, sourceCrop[1] * scaleY,
+      sourceCrop[2] * scaleX, sourceCrop[3] * scaleY
     ];
     const clampMinX = Math.min(crop[0] + 0.5, crop[2] - 0.5);
     const clampMinY = Math.min(crop[1] + 0.5, crop[3] - 0.5);
@@ -880,6 +922,7 @@ export function createRectRenderer(gl, width, height) {
   const gradSize = gl.getUniformLocation(gradProgram, "u_size");
   const gradKind = gl.getUniformLocation(gradProgram, "u_kind");
   const gradDir = gl.getUniformLocation(gradProgram, "u_dir");
+  const gradOriginOffset = gl.getUniformLocation(gradProgram, "u_tOrigin");
   const gradLen = gl.getUniformLocation(gradProgram, "u_len");
   const gradCenter = gl.getUniformLocation(gradProgram, "u_center");
   const gradRadii = gl.getUniformLocation(gradProgram, "u_radii");
@@ -907,6 +950,8 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform2f(gradSize, rect[2], rect[3]);
     gl.uniform1i(gradKind, spec.kind);
     gl.uniform2f(gradDir, spec.dir[0], spec.dir[1]);
+    const offset = spec.offset || [0, 0];
+    gl.uniform2f(gradOriginOffset, offset[0], offset[1]);
     gl.uniform1f(gradLen, spec.len);
     gl.uniform2f(gradCenter, spec.center[0], spec.center[1]);
     gl.uniform2f(gradRadii, spec.radii[0], spec.radii[1]);
@@ -1289,8 +1334,81 @@ export function createRectRenderer(gl, width, height) {
     // 趟数恒为偶数，结果落在 targetA。
   };
 
+  // ---- 祖先 opacity 的整组语义 ----------------------------------------------------
+  // 以前每个子树节点都把自己的 opacity 乘一遍：卡片背景 .4、上面文字再 .4，
+  // 结果是「背景的 .4 又从文字底下透出来」，墨重比原版高 52%。
+  // CSS 是把整棵子树画进透明缓冲，再按祖先 opacity 一次性合成。这里按相同口径：
+  // 遇到带 ancestorOpacity 的绘制就切到组 FBO（组内元素只乘自己的 opacity），
+  // 组结束时整张 FBO 只乘一次 alpha 合回父缓冲。
+  const groupProgram = program(gl, FULLSCREEN_VERTEX, GROUP_FRAGMENT);
+  const groupTexLoc = gl.getUniformLocation(groupProgram, "u_tex");
+  const groupAlphaLoc = gl.getUniformLocation(groupProgram, "u_opacity");
+  const groupPosLoc = gl.getAttribLocation(groupProgram, "a_pos");
+  const makeGroupTarget = () => {
+    const target = makeTarget();
+    const stencil = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    return target;
+  };
+  const groupTargets = [];
+  const groups = [];
+  let drawTarget = sceneTarget;
+  const bindDrawTarget = () => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
+    gl.viewport(0, 0, width, height);
+  };
+  const compositeGroup = (texture, alpha) => {
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.SCISSOR_TEST);
+    bindDrawTarget();
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(groupProgram);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+    gl.enableVertexAttribArray(groupPosLoc);
+    gl.vertexAttribPointer(groupPosLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(groupTexLoc, 0);
+    gl.uniform1f(groupAlphaLoc, alpha);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  };
+  const pushGroup = (absolute) => {
+    const depth = groups.length;
+    const target = groupTargets[depth] || (groupTargets[depth] = makeGroupTarget());
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+    gl.viewport(0, 0, width, height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    const parent = groups.length ? groups[groups.length - 1].absolute : 1;
+    groups.push({ absolute, alpha: parent > 0 ? absolute / parent : absolute, target });
+    drawTarget = target;
+  };
+  const popGroup = () => {
+    const group = groups.pop();
+    if (!group) return;
+    drawTarget = groups.length ? groups[groups.length - 1].target : sceneTarget;
+    compositeGroup(group.target.texture, group.alpha);
+  };
+  const syncGroups = (ancestor) => {
+    const want = clampOpacity(ancestor);
+    while (groups.length && groups[groups.length - 1].absolute > want + 1e-6) popGroup();
+    if (want >= 1) {
+      while (groups.length) popGroup();
+    } else if (!groups.length || Math.abs(groups[groups.length - 1].absolute - want) > 1e-6) {
+      while (groups.length) popGroup();
+      pushGroup(want);
+    }
+  };
+
   const composite = (texture) => {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -1387,7 +1505,7 @@ export function createRectRenderer(gl, width, height) {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ZERO, gl.ZERO);
     fill(rect, [0, 0, 0], radii, 1);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+    bindDrawTarget();
     composite(targetA.texture);
     // blurShadow 留下的 scissor 只覆盖模糊的支撑集，擦除与合成做完后要关掉。
     if (shadow.blur > 0) gl.disable(gl.SCISSOR_TEST);
@@ -1418,7 +1536,13 @@ export function createRectRenderer(gl, width, height) {
     gl.scissor(x0, height - y1, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
   };
 
+  // 记住最近一次调用方设的裁剪链：draw() 里可能因为 opacity 组切换 FBO，
+  // 新目标的 stencil 是空的，需要用同一份裁剪链重放一次。
+  let lastClips = null;
+  let lastClipTarget = null;
   const setClip = (clips) => {
+    lastClips = clips && clips.length ? clips : null;
+    lastClipTarget = drawTarget;
     if (!clips || clips.length === 0) {
       gl.disable(gl.STENCIL_TEST);
       return;
@@ -1498,8 +1622,20 @@ export function createRectRenderer(gl, width, height) {
     ];
     const repeatText = String(repeat || "repeat").trim().toLowerCase();
     const tiles = [];
-    if (repeatText === "no-repeat") tiles.push(offsets);
-    else {
+    if (repeatText === "no-repeat") {
+      // cover/contain 把图片放大到定位区之外再居中裁切；Chrome 的 drawImageRect 会把
+      // 采样钳在裁出来的 source rect 内。只给整张图做边界钳位时，边缘像素仍会双线性
+      // 混进被裁掉的那条色带（cover 的 40x40 图放大 5 倍后，上下各裁 40px）。
+      // 用定位区与 tile 的交集算 source rect，让第一行/最后一行只取裁切内的纹素。
+      const tileX = originRect[0] + offsets[0];
+      const tileY = originRect[1] + offsets[1];
+      const sx0 = Math.max(0, ((originRect[0] - tileX) / tileW) * naturalW);
+      const sy0 = Math.max(0, ((originRect[1] - tileY) / tileH) * naturalH);
+      const sx1 = Math.min(naturalW, ((originRect[0] + originRect[2] - tileX) / tileW) * naturalW);
+      const sy1 = Math.min(naturalH, ((originRect[1] + originRect[3] - tileY) / tileH) * naturalH);
+      if (sx1 > sx0 && sy1 > sy0) tiles.push({ offset: offsets, crop: [sx0, sy0, sx1, sy1] });
+      else tiles.push({ offset: offsets, crop: null });
+    } else {
       const along = repeatText !== "repeat-y";
       const across = repeatText !== "repeat-x";
       const startX = along ? offsets[0] - Math.ceil(offsets[0] / tileW) * tileW : offsets[0];
@@ -1519,12 +1655,14 @@ export function createRectRenderer(gl, width, height) {
     // stencil 蒙版必须用同一个矩阵，否则像卡槽这样被 translateX(-50%) 移过的元素，
     // 蒙版留在布局盒位置、纹理画在视觉位置，图片层会被整个裁掉。
     setClip([{ rect, style: clipStyle, world: currentTransform.matrix }]);
-    for (const [x, y] of tiles) {
+    for (const tile of tiles) {
+      const [x, y] = Array.isArray(tile) ? tile : tile.offset;
+      const crop = Array.isArray(tile) ? null : tile.crop;
       fillTexture(
         [originRect[0] + x, originRect[1] + y, tileW, tileH],
         entry.texture,
         [0, 0, 1, 1],
-        { natural: [naturalW, naturalH] }
+        { natural: [naturalW, naturalH], clampRect: crop || undefined }
       );
     }
     setClip(null);
@@ -1555,8 +1693,18 @@ export function createRectRenderer(gl, width, height) {
         continue;
       }
       if (size === "auto" && position === "0% 0%" && repeat === "repeat") {
-        const spec = parseGradients(image, rect)[0];
-        if (spec) { fillGradient(rect, radii, spec); painted = true; }
+        // 默认铺满时渐变线仍属于 background-origin（padding box）：长度与相位都要按它算。
+        // 绘制区域是 background-clip（border box），把中心差作为 u_tOrigin 传给着色器。
+        const originRect = backgroundBox(rect, style, "backgroundOrigin");
+        const spec = parseGradients(image, [0, 0, originRect[2], originRect[3]])[0];
+        if (spec) {
+          spec.offset = [
+            (originRect[0] + originRect[2] * 0.5) - (rect[0] + rect[2] * 0.5),
+            (originRect[1] + originRect[3] * 0.5) - (rect[1] + rect[3] * 0.5)
+          ];
+          fillGradient(rect, radii, spec);
+          painted = true;
+        }
         continue;
       }
       const originRect = backgroundBox(rect, style, "backgroundOrigin");
@@ -1577,6 +1725,9 @@ export function createRectRenderer(gl, width, height) {
 
   return {
     clear(color) {
+      // 新帧从干净的主缓冲开始；上一帧若有未闭合的组，present() 已经合掉了。
+      groups.length = 0;
+      drawTarget = sceneTarget;
       gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
       gl.viewport(0, 0, width, height);
       gl.clearColor(color[0], color[1], color[2], 1);
@@ -1591,6 +1742,8 @@ export function createRectRenderer(gl, width, height) {
      * 不透明度在这里不参与——FBO 里每像素 alpha 已是 1（clear 用不透明色）。
      */
     present() {
+      // 帧末还没闭合的 opacity 组在这里一次性合回主缓冲。
+      while (groups.length) popGroup();
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, width, height);
       gl.disable(gl.BLEND);
@@ -1626,8 +1779,12 @@ export function createRectRenderer(gl, width, height) {
       const savedTransform = currentTransform;
       const savedOpacity = currentOpacity;
       currentTransform = transform && transform.matrix ? transform : IDENTITY_TRANSFORM;
-      // ancestorOpacity：祖先累积的 group opacity（本元素自己的 opacity 在这里乘一次）。
-      currentOpacity = clampOpacity(style.opacity) * (options.ancestorOpacity === undefined ? 1 : clampOpacity(options.ancestorOpacity));
+      // ancestorOpacity 是**整组**：切到组 FBO 后组内只乘自己的 opacity，
+      // 组的 alpha 在 compositeGroup 里一次性乘。
+      const previousTarget = drawTarget;
+      syncGroups(options.ancestorOpacity === undefined ? 1 : options.ancestorOpacity);
+      currentOpacity = clampOpacity(style.opacity);
+      if (drawTarget !== previousTarget && lastClips && lastClipTarget !== drawTarget) setClip(lastClips);
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
@@ -1697,7 +1854,7 @@ export function createRectRenderer(gl, width, height) {
           gl.enable(gl.BLEND);
           gl.blendFunc(gl.ZERO, gl.ZERO);
           fill(hole, [0, 0, 0], innerRadii, 1);
-          gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+          bindDrawTarget();
           composite(targetA.texture);
           continue;
         }
@@ -1735,8 +1892,7 @@ export function createRectRenderer(gl, width, height) {
           if (tint[3] > 0) fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
           drawBackgrounds(paintRect, paintRadii, style, true);
           currentOpacity = savedTint;
-          gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
-          gl.viewport(0, 0, width, height);
+          bindDrawTarget();
           paintTexture = textTarget.texture;
         }
         for (const quad of glyphs.quads) {

@@ -1,0 +1,11 @@
+/* 自定义 transform-origin + rotate：三根色条形状相同，只有原点不同，
+   旋转后的落点因此不同；任一原点解析错都会让对应色条落到错误位置。 */
+body { margin: 0; background: #0b0f14; }
+.stage { position: relative; margin: 20px; width: 540px; height: 180px; background: #111a24; }
+.bar { position: absolute; width: 160px; height: 48px; }
+.bar.corner { left: 30px; top: 24px; background: #ffb03a;
+  transform-origin: 0 0; transform: rotate(35deg); }
+.bar.center { left: 30px; top: 100px; background: #2fbf71;
+  transform-origin: 50% 50%; transform: rotate(-35deg); }
+.bar.offset { left: 320px; top: 40px; background: #2d6cdf;
+  transform-origin: 30px 100%; transform: rotate(55deg); }

@@ -1,0 +1,9 @@
+/* 静态 transform 后的视觉位置：不模拟指针，只用可见布局验证。
+   金色块平移 + 旋转后应压在蓝色目标上，绿色中心小方块始终露在最上层；
+   transform 被忽略或被当成布局位移都会让重叠关系错。 */
+body { margin: 0; background: #0b0f14; }
+.stage { position: relative; margin: 20px; width: 520px; height: 200px; background: #111a24; }
+.target { position: absolute; left: 300px; top: 50px; width: 160px; height: 100px; background: #2d6cdf; }
+.pin { position: absolute; left: 360px; top: 80px; width: 40px; height: 40px; background: #2fbf71; z-index: 3; }
+.mover { position: absolute; left: 20px; top: 50px; width: 160px; height: 100px;
+  background: #ffb03a; transform: translateX(280px) rotate(18deg); z-index: 2; }

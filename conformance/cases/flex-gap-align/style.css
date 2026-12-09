@@ -1,0 +1,8 @@
+/* flex 行：gap 决定相邻项的间距，align-items:center 让高度不同的项在交叉轴居中。
+   用实心 div 与整数尺寸，避开按钮 UA 的 padding 和半像素边界。 */
+body { margin: 0; padding: 20px; background: #0b0f14; }
+.row { display: flex; align-items: center; gap: 16px; width: 620px; height: 120px; background: #121a2a; }
+.card { width: 140px; border-radius: 8px; }
+.card.a { height: 40px; background: #2d6cdf; }
+.card.b { height: 100px; background: #2fbf71; }
+.card.c { height: 64px; background: #ff9f43; }

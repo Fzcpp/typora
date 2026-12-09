@@ -1,0 +1,5 @@
+/* repeating-linear-gradient 把色标区间当作一个周期无限平铺；角度与色标都要解析对。 */
+body { margin: 0; padding: 20px; background: #0b0f14; }
+.tile { width: 320px; height: 90px; margin-bottom: 18px; border: 2px solid #22303d; }
+.a { background-image: repeating-linear-gradient(90deg, #2d6cdf 0 10px, #ff9f43 10px 20px); }
+.b { background-image: repeating-linear-gradient(45deg, #e04343 0 12px, #0b0f14 12px 24px); }
