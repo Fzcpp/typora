@@ -361,10 +361,6 @@ impl Engine {
 
     fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
         let lines = self.lines_of.remove(&index).unwrap_or_default();
-        if std::env::var("TYPORA_DEBUG_LINES").is_ok() {
-            let first = lines.first().map(|line| line.baseline).unwrap_or(-1.0);
-            eprintln!("[record] {} lines={} first_baseline={} y={}", self.nodes[index].path, lines.len(), first, rect[1]);
-        }
         self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content, lines });
     }
 
@@ -1399,9 +1395,6 @@ impl Engine {
                 cursor += item.width + item.margin_right;
             }
             flush(&mut open, &mut emitted, line_top + ascent);
-            if std::env::var("TYPORA_DEBUG_INLINE").is_ok() {
-                eprintln!("[inline] {} line={:?} ascent={} descent={} x={}", self.nodes[index].path, line, ascent, descent, cx);
-            }
             line_top += line_height;
             is_first_line = false;
         }
@@ -2174,9 +2167,6 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let gap_cross = if row_axis { row_gap } else { column_gap };
         let main_extent = if row_axis { cw } else { ch };
         let cross_extent = if row_axis { ch } else { cw };
-        if std::env::var("TYPORA_DEBUG_FLEX").is_ok() {
-            eprintln!("[flexctx] {} row={} cw={} ch={} align_items={}", self.nodes[index].path, row_axis, cw, ch, align_items);
-        }
 
         struct Item {
             node: Option<usize>,
@@ -2423,17 +2413,6 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             lines.push(current);
         }
 
-        if let Ok(want) = std::env::var("TYPORA_FLEX_PATH") {
-            if self.nodes[index].path == want {
-                eprintln!("[fx] path={} cw={:.2} ch={:.2} limit={:.2} wrap={} lines={} items={}", self.nodes[index].path, cw, ch, main_extent, wrap, lines.len(), items.len());
-                for (slot, item) in items.iter().enumerate() {
-                    eprintln!("[fx]   item#{} node={:?} main={:.2} lead={:.2} trail={:.2} grow={:.2} cross_css={:?}", slot, item.node, item.main, item.main_lead, item.main_trail, item.grow, item.cross_css);
-                }
-                for (line_index, line) in lines.iter().enumerate() {
-                    eprintln!("[fx]   line#{} slots={:?}", line_index, line);
-                }
-            }
-        }
         // 每行分配剩余主轴向空间。
         for line in &lines {
             let mut total = 0.0f32;
@@ -2579,9 +2558,6 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 } else {
                     Some((cross_used, Some(item.main)))
                 };
-                if std::env::var("TYPORA_DEBUG_FLEX").is_ok() {
-                    eprintln!("[flex] row={row_axis} item={:?} line_cross={line_cross} natural={} cross_used={cross_used} main={} align={}", item.node, natural[*slot], item.main, item.align);
-                }
                 if item.node.is_none() {
                     // 匿名文字 item：它就是一个行盒，基线 = 行盒上沿 + 上沿高度。
                     if let Some((_, start_char, end_char, base_ascent)) = item.span {
