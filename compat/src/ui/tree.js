@@ -13,6 +13,7 @@
 import { specificityOf, compareCascade } from '../css/selector.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
+import { createAnimation, activeAnimationsOf, cancelAnimationsFor } from './animation.js';
 
 function transformedRect(node) {
   const { x, y, w, h } = node.layout || {};
@@ -865,8 +866,14 @@ function syncPseudo(host, which) {
  */
 export function layoutStyleOf(node) {
   if (!node) return INITIAL_STYLE;
-  if (node._computed) return node._computed;
-  return resolveComputedStyle(node, ACTIVE_RULES);
+  const style = node._computed || resolveComputedStyle(node, ACTIVE_RULES);
+  // Web Animations overlay: the animation module writes paint-only values to
+  // node._animatedStyle. Apply them AFTER the cascade, on a fresh object, so
+  // the cached _computed stays clean and fill/cancel can undo them cleanly.
+  if (node._animatedStyle && Object.keys(node._animatedStyle).length) {
+    return { ...style, ...node._animatedStyle };
+  }
+  return style;
 }
 
 export function setActiveElementHook(hook) { activeElementHook = hook; }
@@ -1290,26 +1297,13 @@ export class UINode {
   }
 
   /**
-   * Web Animations API, minimally. Nothing is animated by the runtime, but
-   * teardown code (Lit cancels a component's animations on remove) calls it and
-   * a missing method took the whole page down.
+   * Web Animations API (P0). Animations are advanced by tickAnimations(now),
+   * which the host calls from its rAF loop; this node only owns the objects.
    */
-  getAnimations() { return []; }
+  getAnimations() { return activeAnimationsOf(this); }
 
-  animate() {
-    const animation = {
-      playState: 'finished',
-      finished: Promise.resolve(),
-      currentTime: 0,
-      startTime: 0,
-      playbackRate: 1,
-      onfinish: null,
-      oncancel: null,
-      play() {}, pause() {}, reverse() {}, cancel() {}, finish() {}, commitStyles() {},
-      updatePlaybackRate() {},
-      addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; }
-    };
-    return animation;
+  animate(keyframes, options) {
+    return createAnimation(this, keyframes, options);
   }
 
   getRootNode() {
@@ -1335,6 +1329,9 @@ export class UINode {
   }
   remove() {
     if (this.parentElement) this.parentElement.removeChild(this);
+    // An animation keeps a closure and an overlay on the node; dropping the
+    // node without cancelling leaks both and can repaint a detached ghost.
+    cancelAnimationsFor(this);
   }
   contains(node) {
     let current = node;

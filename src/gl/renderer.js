@@ -106,7 +106,10 @@ const INSET_FRAGMENT = [
   "  vec2 b = size * 0.5;",
   "  vec2 r = min(cornerRadius(p, r0, r1, r2, r3), b);",
   "  vec2 e = abs(p) - b;",
-  "  if (e.x <= -r.x || e.y <= -r.y) return step(max(e.x, e.y), 0.0);",
+  // 直边走与曲线分支相同的半像素覆盖：硬 step() 会让半像素 y 上的 1px 圆角环整行
+  // coverage = 0 被 discard（俯视按钮缺上边）。clamp(0.5 - d, 0, 1) 保留边缘抗锯齿，
+  // 整数对齐的盒子仍逐像素等价（边缘正好落在两个像素中心之间）。
+  "  if (e.x <= -r.x || e.y <= -r.y) return clamp(0.5 - max(e.x, e.y), 0.0, 1.0);",
   "  vec2 q = e + r;",
   "  if (abs(r.x - r.y) < 0.001) {",
   "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;",
@@ -384,6 +387,17 @@ export function isTransparent(color) {
     if (parts.length === 4 && parts[3] === 0) return true;
   }
   return false;
+}
+
+/**
+ * dashed / dotted 的「实段长 + 空段长」，按边框宽度取周期（Chrome 的口径）。
+ * 无圆角的 side() 用固定 3×宽度周期（#16 的逐段吸附已对齐），这里保持一致；
+ * 圆角兜底分支也复用它，避免同一条边画出两套节奏。
+ */
+function dashPattern(width, lineStyle) {
+  const unit = Math.max(1, width);
+  if (lineStyle === "dotted") return [unit, unit];
+  return [unit * 2, unit];
 }
 
 /** 顶层逗号切分，括号内的逗号不切。 */
@@ -1083,12 +1097,70 @@ export function createRectRenderer(gl, width, height) {
       return;
     }
 
-    // 圆角 + 非等宽 + 颜色/线型不一致：暂时退回矩形四边（角上会差一点）。
+    // 圆角 + 非实线 / 各边不一致：沿「外圆角环减内孔」按虚线周期切段。
+    // scissor 只截取环的输出区域，不动 stencil / 裁剪链；圆角与 alpha 都不丢。
     if (radii.some((value) => value[0] > 0 || value[1] > 0)) {
-      if (solid(0)) fill([x, y, w, top], parseColor(colors[0]));
-      if (solid(1)) fill([x + w - right, y, right, h], parseColor(colors[1]));
-      if (solid(2)) fill([x, y + h - bottom, w, bottom], parseColor(colors[2]));
-      if (solid(3)) fill([x, y, left, h], parseColor(colors[3]));
+      const m = currentTransform.matrix;
+      const axisAligned = m[1] === 0 && m[2] === 0 && m[0] === 1 && m[3] === 1;
+      if (!axisAligned) {
+        // 变换过的盒子不能按 CSS 坐标下 scissor，退回按边画（至少保住颜色 alpha）。
+        if (solid(0)) fill([x, y, w, top], parseColorAlpha(colors[0]));
+        if (solid(1)) fill([x + w - right, y, right, h], parseColorAlpha(colors[1]));
+        if (solid(2)) fill([x, y + h - bottom, w, bottom], parseColorAlpha(colors[2]));
+        if (solid(3)) fill([x, y, left, h], parseColorAlpha(colors[3]));
+        return;
+      }
+      const paintWidths = widths.map((width, index) => (solid(index) ? width : 0));
+      const insets = {
+        left: paintWidths[3], top: paintWidths[0],
+        right: paintWidths[1], bottom: paintWidths[2]
+      };
+      const savedScissor = gl.getParameter(gl.SCISSOR_TEST);
+      const savedBox = Array.from(gl.getParameter(gl.SCISSOR_BOX));
+      gl.enable(gl.SCISSOR_TEST);
+      const ring = (index, sx, sy, sw, sh) => {
+        const tint = parseColorAlpha(colors[index]);
+        if (tint[3] <= 0 || sw <= 0 || sh <= 0) return;
+        const x0 = Math.max(0, Math.floor(sx));
+        const y0 = Math.max(0, Math.floor(sy));
+        const x1 = Math.min(width, Math.ceil(sx + sw));
+        const y1 = Math.min(height, Math.ceil(sy + sh));
+        if (x1 <= x0 || y1 <= y0) return;
+        gl.scissor(x0, height - y1, x1 - x0, y1 - y0);
+        insetFill(rect, tint, radii, { spread: 0, ox: 0, oy: 0, insets });
+      };
+      // 四个圆角区整块画：虚线在角上按周长只有 1~2 段，实画可避免断角。
+      ring(0, x, y, radii[0][0], radii[0][1]);
+      ring(0, x + w - radii[1][0], y, radii[1][0], radii[1][1]);
+      ring(2, x, y + h - radii[3][1], radii[3][0], radii[3][1]);
+      ring(2, x + w - radii[2][0], y + h - radii[2][1], radii[2][0], radii[2][1]);
+      // 四边直段从圆角切线之后起算，避免与角区重复描画。
+      const spans = [
+        [0, x + radii[0][0], x + w - radii[1][0], true],
+        [1, y + radii[1][1], y + h - radii[2][1], false],
+        [2, x + radii[3][0], x + w - radii[2][0], true],
+        [3, y + radii[0][1], y + h - radii[3][1], false]
+      ];
+      for (const [index, start, end, horizontal] of spans) {
+        if (!solid(index) || end <= start) continue;
+        const thickness = paintWidths[index];
+        const [unitDash, unitGap] = dashPattern(thickness, styles[index]);
+        const dashed = styles[index] === "dashed" || styles[index] === "dotted";
+        const dashLength = dashed ? unitDash : end - start;
+        const gapLength = dashed ? unitGap : 0;
+        const cross = horizontal
+          ? (index === 0 ? y : y + h - thickness)
+          : (index === 1 ? x + w - thickness : x);
+        for (let offset = 0; offset < end - start; offset += dashLength + gapLength) {
+          const from = Math.round(start + offset);
+          const to = Math.round(Math.min(start + offset + dashLength, end));
+          if (to <= from) continue;
+          if (horizontal) ring(index, from, cross, to - from, thickness);
+          else ring(index, cross, from, thickness, to - from);
+        }
+      }
+      if (savedScissor) gl.scissor(...savedBox);
+      else gl.disable(gl.SCISSOR_TEST);
       return;
     }
 
@@ -1443,7 +1515,10 @@ export function createRectRenderer(gl, width, height) {
       }
     }
     const clipStyle = { borderRadius: style.borderRadius };
-    setClip([{ rect, style: clipStyle }]);
+    // 纹理四边形按 currentTransform 画（祖先的 translate/rotate/scale 已经合成进来），
+    // stencil 蒙版必须用同一个矩阵，否则像卡槽这样被 translateX(-50%) 移过的元素，
+    // 蒙版留在布局盒位置、纹理画在视觉位置，图片层会被整个裁掉。
+    setClip([{ rect, style: clipStyle, world: currentTransform.matrix }]);
     for (const [x, y] of tiles) {
       fillTexture(
         [originRect[0] + x, originRect[1] + y, tileW, tileH],

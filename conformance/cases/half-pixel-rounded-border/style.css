@@ -1,0 +1,4 @@
+body{margin:0;background:#0b1a14;font:13px/20px sans-serif}
+.hud{display:flex;align-items:center;height:73px;padding:0 12px;background:#13271d;margin-bottom:8px}
+.hud.integer{height:72px}
+.view-btn{box-sizing:border-box;width:600px;height:38px;padding:0;border:1px solid #a6e15c;border-radius:11px;background:rgba(9,22,19,.74)}

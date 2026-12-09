@@ -83,6 +83,7 @@ for (const [label, url] of pages) {
 }
 
 const differ = await browser.newPage({ viewport: { width, height } });
+async function diffPair(pair, suffix) {
 const result = await differ.evaluate(async ({ a, b, w, h, region }) => {
   const load = (data) => new Promise((resolve) => { const image = new Image(); image.onload = () => resolve(image); image.src = "data:image/png;base64," + data; });
   const [imageA, imageB] = await Promise.all([load(a), load(b)]);
@@ -130,7 +131,51 @@ const result = await differ.evaluate(async ({ a, b, w, h, region }) => {
 }, { a: shots.original, b: shots.typora, w: width, h: height, region });
 
 const { writeFileSync } = await import("node:fs");
-writeFileSync(path.join(outDir, "page-diff-" + game + ".png"), Buffer.from(String(result.image).split(",")[1], "base64"));
+writeFileSync(path.join(outDir, "page-diff-" + game + suffix + ".png"), Buffer.from(String(result.image).split(",")[1], "base64"));
+return result;
+}
+const result = await diffPair(shots, "");
+
+// --play：进入游戏、关掉新手指南后再对一次，专门覆盖菜单首屏看不到的卡槽/道具栏。
+if (argv.includes("--play")) {
+  const playShots = {};
+  for (const [label, url] of pages) {
+    const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+    if (label === "typora" && argv.includes("--skip-text")) {
+      await page.addInitScript(() => { globalThis.__typoraPaintFlags = { skipText: true }; });
+    }
+    await page.goto("http://127.0.0.1:" + port + url, { waitUntil: "load" });
+    if (url.indexOf("/typora/") >= 0) {
+      await page.waitForFunction(() => globalThis.__typora && globalThis.__typora.lastFrame, null, { timeout: 60000 });
+    } else {
+      await page.waitForTimeout(1200);
+    }
+    const clickText = async (pattern) => {
+      const point = await page.evaluate(({ label, pattern }) => {
+        const doc = label === "typora" ? globalThis.__typora.dom.document : document;
+        const el = [...doc.querySelectorAll("button")].find((b) => new RegExp(pattern).test(b.textContent || ""));
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      }, { label, pattern });
+      if (!point) return false;
+      await page.mouse.click(point.x, point.y);
+      await page.waitForTimeout(900);
+      return true;
+    };
+    await clickText("开始闯关");
+    await clickText("知道了|开始玩");
+    await page.addStyleTag({ content: "*{animation:none!important;transition:none!important}" });
+    await page.waitForTimeout(500);
+    playShots[label] = (await page.screenshot()).toString("base64");
+    await page.close();
+  }
+  const playResult = await diffPair(playShots, "-play");
+  console.log("  游戏中差异像素 " + playResult.percent.toFixed(2) + "% · 平均通道差 " + playResult.meanDelta.toFixed(1));
+  console.log("  游戏中热点行带 " + playResult.bands.map((band) => "y=" + band.y + "(h" + band.h + ", " + band.pixels + "px)").join(" · "));
+  if (playResult.percent > maxPercent) process.exitCode = 1;
+}
+
 await browser.close();
 await new Promise((resolve) => server.close(resolve));
 

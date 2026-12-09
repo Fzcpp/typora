@@ -16,11 +16,12 @@ import { createScenePainter } from "./scene.js";
 import { cssStyleOf } from "./css.js";
 import { resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
+import { createBackgroundImageRegistry } from "./background-images.js";
 
 /** 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。 */
 async function loadCompat(base) {
   const at = base.replace(/\/+$/, "");
-  const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule, transformModule] = await Promise.all([
+  const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule, transformModule, animationModule] = await Promise.all([
     import(at + "/boot.js"),
     import(at + "/platform/browser.js"),
     import(at + "/layout/index.js"),
@@ -28,7 +29,8 @@ async function loadCompat(base) {
     import(at + "/ui/painter.js"),
     import(at + "/ui/tree.js"),
     import(at + "/ui/events.js"),
-    import(at + "/css/transform.js")
+    import(at + "/css/transform.js"),
+    import(at + "/ui/animation.js")
   ]);
   return {
     boot: bootModule.boot,
@@ -41,7 +43,8 @@ async function loadCompat(base) {
     layoutStyleOf: treeModule.layoutStyleOf,
     createInput: eventModule.createInput,
     transformMatrix: transformModule.transformMatrix,
-    transformOrigin: transformModule.transformOrigin
+    transformOrigin: transformModule.transformOrigin,
+    tickAnimations: animationModule.tickAnimations
   };
 }
 
@@ -169,9 +172,26 @@ export async function startTypora(options = {}) {
   let layouts = 0;
   let paints = 0;
   let lastFrame = null;
-  const frame = () => {
+
+  // 4.5) 背景图纹理接线：renderer.drawBackgrounds() 只按 url 查表，线上必须先把图解码好。
+  // 解码完成只请求一次重绘（forcePaint），不强制重排，layouts 不会因纹理注册持续增长。
+  const backgroundImages = createBackgroundImageRegistry({
+    renderer,
+    readStyle: styleOfNode,
+    onTextureReady: () => { forcePaint = true; }
+  });
+  // 首屏各扫一遍：编译树（HTML 内联 url）与活树（级联结果，含 CSS 规则里的 url），URL 去重。
+  backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
+  backgroundImages.scan(root);
+
+  const frame = (now) => {
+    // Web Animations 用绝对时间推进，必须在 dirty 判断之前：tick 只标 paint，
+    // 不标 layout；同一帧里据此重新收集清单并出图，避免慢一帧。
+    compat.tickAnimations(now);
     const dirty = forcePaint || compat.isDirty(root);
     if (dirty) {
+      // [背景图] 独立接入点：增量注册运行时新增/变化的 backgroundImage（入槽图标、park-slot）。
+      backgroundImages.scan(root);
       // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
       // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次
       // 整棵树的 JSON 往返 + wasm 排版，那是白花的钱。
@@ -208,6 +228,8 @@ export async function startTypora(options = {}) {
       renderer, viewport, styleOf: sceneStyleOf,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
     });
+    // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。
+    backgroundImages.attachRenderer(renderer);
     forceLayout = true;
     forcePaint = true;
   };
@@ -222,7 +244,7 @@ export async function startTypora(options = {}) {
     engine: "typora",
     mode: "gl2-page",
     canvas, gl, get renderer() { return renderer; }, root, dom: booted.dom, platform, input,
-    viewport, compiled,
+    viewport, compiled, backgroundImages,
     refresh() { forceLayout = true; forcePaint = true; },
     resize: applyResize,
     get lastFrame() { return lastFrame; },
