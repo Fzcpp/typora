@@ -67,6 +67,12 @@ for (const [label, url] of pages) {
     await page.addInitScript(() => { globalThis.__typoraPaintFlags = { skipText: true }; });
   }
   await page.goto("http://127.0.0.1:" + port + url, { waitUntil: "load" });
+  // 适配页是 404 字节的加载页：compiled.json / wasm / 字体的到位时间随机器波动，
+  // 固定超时会让「有没有画出第一帧」变成随机数（同一份代码量出过 0.00% 与 13.90%）。
+  // 先等内核真的出帧，再给动画留稳定时间。
+  if (url.indexOf("/typora/") >= 0) {
+    await page.waitForFunction(() => globalThis.__typora && globalThis.__typora.lastFrame, null, { timeout: 60000 });
+  }
   await page.waitForTimeout(4500);
   // 冻住动画/过渡，避免两张图取到不同帧。
   await page.addStyleTag({ content: "*{animation:none!important;transition:none!important}" });
