@@ -2086,6 +2086,32 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 }
             }
 
+            // 块容器里的**行内级**子盒（inline-flex / inline-grid / inline-block）：要包成匿名块
+            // 并建行内格式化上下文（CSS 2.1 §9.2.1.1）：宽度收缩到内容宽，按合成基线（第一个
+            // 在流子盒的底边；flex 容器的基线取自第一个弹性项）对齐到容器 strut。少了这条
+            // .brand 会矮 6.5px——打砖块/水果忍者首页因此整页下移 3.28px。
+            let kid_display = self.display_of(kid);
+            if kid_display.starts_with("inline") && kid_display != "inline" {
+                let fit = self.intrinsic_width(kid, cw, kid_font).min((cw - kid_margin.horizontal()).max(0.0));
+                let top0 = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
+                let probe = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((fit, None)));
+                let base_off = match self.kids_of(kid).into_iter().find(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k)) {
+                    Some(first_kid) => self.out.get(first_kid).and_then(|slot| slot.as_ref())
+                        .map(|entry| entry.rect[1] + entry.rect[3] - probe.rect[1])
+                        .unwrap_or(probe.rect[3]),
+                    None => probe.rect[3],
+                };
+                let (strut_ascent, _) = self.strut_of(index, font_size);
+                let lead = (strut_ascent - base_off).max(0.0);
+                let outer = probe.rect[3] + kid_margin.top + kid_margin.bottom;
+                let line_box = self.line_height_of(index, font_size).max(lead + outer);
+                let laid = self.layout_box(kid, cx + kid_margin.left, top0 + lead + kid_margin.top, cw, ch, kid_font, base, Some((fit, None)));
+                cursor = top0 + line_box.max(lead + laid.rect[3] + kid_margin.top + kid_margin.bottom);
+                pending = 0.0;
+                first = false;
+                continue;
+            }
+
             // 块容器里的裸行内元素：对外报**文字盒**，但内容仍要真排一遍——
             // 只 record 一个字体盒的话，它既没有行盒（绘制端画不出来），也没有 text-align。
             if self.display_of(kid) == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
