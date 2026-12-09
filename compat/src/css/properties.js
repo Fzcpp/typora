@@ -109,6 +109,43 @@ export const TRANSITION_PROPS = new Set([
 
 export const MOTION_PROPS = new Set([...ANIMATION_PROPS, ...TRANSITION_PROPS]);
 
+/**
+ * Longhands of the two motion shorthands and their CSS initial values.
+ *
+ * A shorthand may declare a comma-separated list of animations/transitions.
+ * The runtime splits each longhand with splitCssList() and pairs the values by
+ * index, so every longhand must carry exactly one item per entry — omissions
+ * are padded with these initial values instead of being left blank.
+ * Kept here (next to the property sets) so the compiler and any inspector use
+ * the same field order and defaults.
+ */
+export const ANIMATION_LONGHANDS = [
+  'animationName', 'animationDuration', 'animationDelay', 'animationTimingFunction',
+  'animationIterationCount', 'animationDirection', 'animationFillMode', 'animationPlayState'
+];
+
+export const ANIMATION_INITIAL_VALUES = {
+  animationName: 'none',
+  animationDuration: '0s',
+  animationDelay: '0s',
+  animationTimingFunction: 'ease',
+  animationIterationCount: '1',
+  animationDirection: 'normal',
+  animationFillMode: 'none',
+  animationPlayState: 'running'
+};
+
+export const TRANSITION_LONGHANDS = [
+  'transitionProperty', 'transitionDuration', 'transitionTimingFunction', 'transitionDelay'
+];
+
+export const TRANSITION_INITIAL_VALUES = {
+  transitionProperty: 'all',
+  transitionDuration: '0s',
+  transitionTimingFunction: 'ease',
+  transitionDelay: '0s'
+};
+
 export const SUPPORTED = new Set([...IMPLEMENTED, ...IGNORED]);
 
 /** @returns {'custom'|'implemented'|'ignored'|'motion'|'deferred'|'unsupported'} */
@@ -139,5 +176,6 @@ export const LOGICAL_SIDES = {
 
 export default {
   IMPLEMENTED, IGNORED, DEFERRED, MOTION_PROPS, ANIMATION_PROPS, TRANSITION_PROPS,
+  ANIMATION_LONGHANDS, ANIMATION_INITIAL_VALUES, TRANSITION_LONGHANDS, TRANSITION_INITIAL_VALUES,
   SUPPORTED, classify, BORDER_SIDES, LOGICAL_SIDES
 };

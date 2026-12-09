@@ -4,9 +4,53 @@
  * (rewritten at build time) keep working.
  */
 
-function containsPoint(node, x, y) {
-  const { x: nx, y: ny, w, h } = node.layout;
+// Namespace import on purpose: `visualRectOf` is an additive export from
+// tree.js. A static named import would make this whole module fail to load in
+// builds that predate it; a missing namespace member is just `undefined`, and
+// visualBoxOf falls back to the untransformed layout box.
+import * as tree from './tree.js';
+
+/**
+ * The painted box of a node, in the same coordinates as `node.layout`.
+ *
+ * `tree.visualRectOf` accumulates ancestor transforms, so a flying card is hit
+ * where it is *seen*, not where layout left it. Reading it is side-effect free:
+ * nothing here calls markDirty/flushLayout or writes to the node.
+ */
+function visualBoxOf(node) {
+  const provider = tree.visualRectOf;
+  if (typeof provider === 'function') {
+    let rect;
+    try {
+      rect = provider(node);
+    } catch {
+      rect = null; // A bad rect must never break pointer dispatch.
+    }
+    const box = Array.isArray(rect)
+      ? { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }
+      : rect && {
+        x: rect.x ?? rect.left,
+        y: rect.y ?? rect.top,
+        w: rect.w ?? rect.width,
+        h: rect.h ?? rect.height
+      };
+    if (box && [box.x, box.y, box.w, box.h].every(Number.isFinite)) return box;
+  }
+  return node.layout;
+}
+
+function inBox(box, x, y) {
+  if (!box) return false;
+  const { x: nx, y: ny, w, h } = box;
+  if (![nx, ny, w, h].every(Number.isFinite)) return false;
   return x >= nx && x <= nx + w && y >= ny && y <= ny + h;
+}
+
+function containsPoint(node, x, y) {
+  // 视觉盒是主判据；布局盒作为兜底。悬停 transform 会把元素从光标下移开，
+  // 若只认视觉盒，`.mover:hover` 刚生效就会立刻丢 hover（光标停在旧位置）。
+  // 取并集既保住飞行/位移元素的视觉命中，又不会让 hover 自激抖动。
+  return inBox(visualBoxOf(node), x, y) || inBox(node.layout, x, y);
 }
 
 /** Find the topmost visible node at a viewport point. */

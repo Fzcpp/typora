@@ -22,6 +22,8 @@ import { matches } from '../ui/tree.js';
 import { parseFontShorthand } from '../ui/text.js';
 import {
   IMPLEMENTED, SUPPORTED, BORDER_SIDES, LOGICAL_SIDES, MOTION_PROPS,
+  ANIMATION_LONGHANDS, ANIMATION_INITIAL_VALUES,
+  TRANSITION_LONGHANDS, TRANSITION_INITIAL_VALUES,
   classify
 } from './properties.js';
 import { normalizeSelector, splitPseudoElement, specificityOf, compareCascade } from './selector.js';
@@ -79,20 +81,18 @@ function isTimingFunction(token) {
 }
 
 /**
- * Expand the `animation` shorthand into the longhands the animation module
- * reads from the computed style. Values stay raw strings: 's'/'ms',
- * cubic-bezier(...), var(...) and 'infinite' must reach the runtime intact.
- * The first time token is duration, the second is delay (CSS order is
- * flexible, so keywords are classified by shape, not by position).
+ * Parse one comma item of an `animation` shorthand into the longhands it
+ * actually declares. Values stay raw strings: 's'/'ms', cubic-bezier(...),
+ * var(...) and 'infinite' must reach the runtime intact. The first time token
+ * is duration, the second is delay (CSS order is flexible, so keywords are
+ * classified by shape, not by position). splitTopLevel keeps the commas inside
+ * cubic-bezier()/steps() and keeps a function token in one piece.
  */
-export function animationShorthand(value) {
-  const fields = { animation: String(value) };
-  // A comma-separated list is several animations. The raw shorthand is kept
-  // intact; the longhands describe the first one (the common case).
-  const first = splitTopLevel(String(value), ',')[0] || '';
+function parseAnimationItem(item) {
+  const fields = {};
   let times = 0;
   let hasName = false;
-  for (const token of splitTopLevel(first, ' ')) {
+  for (const token of splitTopLevel(String(item).trim(), ' ')) {
     if (!token) continue;
     const lower = token.toLowerCase();
     if (TIME_TOKEN_RE.test(token)) {
@@ -109,20 +109,40 @@ export function animationShorthand(value) {
       fields.animationIterationCount = token;
       continue;
     }
-    // Anything else is the animation name (including 'none' before a name is
-    // seen). Comma-separated multiple animations keep the raw shorthand only.
+    // Anything else is the animation name (including 'none' before a name is seen).
     fields.animationName = token;
     hasName = true;
   }
   return fields;
 }
 
-/** Expand the `transition` shorthand into its four longhands. */
-export function transitionShorthand(value) {
-  const fields = { transition: String(value) };
-  const first = splitTopLevel(String(value), ',')[0] || '';
+/**
+ * Expand the `animation` shorthand into the longhands the animation module
+ * reads from the computed style. A single animation keeps the original shape
+ * (only the longhands it declared). A comma-separated list emits EVERY
+ * longhand with one top-level-comma-separated item per animation, padding
+ * omissions with CSS initial values so the runtime can pair them by index
+ * (see splitCssList in ui/animation.js).
+ */
+export function animationShorthand(value) {
+  const raw = String(value);
+  const fields = { animation: raw };
+  const items = splitTopLevel(raw, ',').filter((item) => item.trim());
+  if (items.length <= 1) {
+    return Object.assign(fields, parseAnimationItem(items[0] || ''));
+  }
+  const parsed = items.map(parseAnimationItem);
+  for (const name of ANIMATION_LONGHANDS) {
+    fields[name] = parsed.map((item) => item[name] ?? ANIMATION_INITIAL_VALUES[name]).join(', ');
+  }
+  return fields;
+}
+
+/** Parse one comma item of a `transition` shorthand. */
+function parseTransitionItem(item) {
+  const fields = {};
   let times = 0;
-  for (const token of splitTopLevel(first, ' ')) {
+  for (const token of splitTopLevel(String(item).trim(), ' ')) {
     if (!token) continue;
     if (TIME_TOKEN_RE.test(token)) {
       if (times === 0) fields.transitionDuration = token;
@@ -132,6 +152,25 @@ export function transitionShorthand(value) {
     }
     if (isTimingFunction(token)) { fields.transitionTimingFunction = token; continue; }
     fields.transitionProperty = token;
+  }
+  return fields;
+}
+
+/**
+ * Expand the `transition` shorthand into its four longhands. Multiple
+ * transitions are emitted as aligned top-level comma lists, exactly like
+ * `animation`; a single transition keeps the original minimal shape.
+ */
+export function transitionShorthand(value) {
+  const raw = String(value);
+  const fields = { transition: raw };
+  const items = splitTopLevel(raw, ',').filter((item) => item.trim());
+  if (items.length <= 1) {
+    return Object.assign(fields, parseTransitionItem(items[0] || ''));
+  }
+  const parsed = items.map(parseTransitionItem);
+  for (const name of TRANSITION_LONGHANDS) {
+    fields[name] = parsed.map((item) => item[name] ?? TRANSITION_INITIAL_VALUES[name]).join(', ');
   }
   return fields;
 }
@@ -406,7 +445,16 @@ export function compileCSS(source, options = {}) {
       const entryOrder = order++;
       const motion = Object.keys(ruleMotion).length ? { ...ruleMotion } : null;
       const remember = (selector) => {
-        if (motion) animations.push({ selector, motion, order: entryOrder, important: importantRule });
+        if (!motion) return;
+        const entry = { selector, motion, order: entryOrder, important: importantRule };
+        // The index stays one entry per rule (the existing contract), but expose
+        // the names of every animation in the list so an inspector can see all
+        // of them, not only the first.
+        if (motion.animationName) {
+          entry.names = splitTopLevel(motion.animationName, ',')
+            .filter((name) => name && name.toLowerCase() !== 'none');
+        }
+        animations.push(entry);
       };
       if (split.pseudo) {
         if (!allowPseudo || (split.pseudo !== '::before' && split.pseudo !== '::after')) {

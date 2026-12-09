@@ -6,10 +6,16 @@
  * absolute (rAF timestamp / performance.now()) so a throttled background tab
  * resumes at the right frame instead of replaying from zero.
  *
- * transform, opacity, colours, border colours and box-shadow are interpolated.
- * All of them are paint-only: ticking marks 'paint', never 'layout'. The
- * computed cascade is never touched — animated values live on
- * node._animatedStyle and are removed when the animation finishes/cancels.
+ * transform, opacity, colours, border colours, box-shadow (multiple shadows /
+ * spread / inset), filter and clip-path are interpolated. All of them are
+ * paint-only: ticking marks 'paint', never 'layout'. The computed cascade is
+ * never touched — animated values live on node._animatedStyle and are removed
+ * when the animation finishes/cancels.
+ *
+ * CSS animation* longhands are comma lists: each index describes one animation
+ * (tree.js pairs them through splitCssList()). Every animation also emits the
+ * CSS animationstart / animationiteration / animationend events on both the
+ * Animation object and its node, independently of Web Animations' onfinish.
  *
  * Besides Element.animate(), this module also owns the CSS timeline: the
  * compiler's @keyframes map is installed by boot.js via setActiveKeyframes(),
@@ -303,11 +309,17 @@ const TRANSFORM_SPEC = {
   skewy: ['0deg']
 };
 
-function parseTransform(value) {
+/**
+ * Parse a CSS function list into [{ name, args }], names lowercased.
+ * Shared by transform, filter and clip-path: a comma inside a function's
+ * parentheses (polygon points, cubic-bezier controls) belongs to that
+ * function, so it must not split the list itself.
+ */
+function parseFunctions(value) {
   const text = String(value == null ? '' : value).trim();
   if (!text || text === 'none') return [];
   const functions = [];
-  const pattern = /([a-zA-Z]+)\(([^)]*)\)/g;
+  const pattern = /([a-zA-Z][\w-]*)\s*\(([^)]*)\)/g;
   let match;
   while ((match = pattern.exec(text))) {
     functions.push({
@@ -316,6 +328,14 @@ function parseTransform(value) {
     });
   }
   return functions;
+}
+
+function parseTransform(value) { return parseFunctions(value); }
+
+/** The unit suffix of a CSS number token ('' for a unitless number). */
+function unitOf(token) {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(.*)$/.exec(String(token == null ? '' : token).trim());
+  return match ? match[2].trim() : null;
 }
 
 /**
@@ -366,11 +386,172 @@ export function interpolateTransform(from, to, t) {
   return pieces.length ? pieces.join(' ') : 'none';
 }
 
+/* ---- filter / clip-path interpolation (P0: paint-only visual effects) ---- */
+
+const FILTER_SPEC = {
+  blur: ['0px'],
+  brightness: ['1'],
+  contrast: ['1'],
+  grayscale: ['0'],
+  'hue-rotate': ['0deg'],
+  invert: ['0'],
+  opacity: ['1'],
+  saturate: ['1'],
+  sepia: ['0']
+};
+
+/**
+ * Interpolate a filter function list by function name + occurrence, like
+ * transform. `none` inserts the identity functions so the effect fades in/out.
+ * Unknown functions or incompatible units fall back to the end frame instead
+ * of producing an invalid CSS value.
+ */
+export function interpolateFilter(from, to, t) {
+  const rightText = String(to == null ? '' : to).trim();
+  const leftText = String(from == null ? '' : from).trim();
+  const left = parseFunctions(leftText);
+  const right = parseFunctions(rightText);
+  if (!left.length && !right.length) return 'none';
+
+  const identity = (fn) => ({
+    name: fn.name,
+    args: (FILTER_SPEC[fn.name] || fn.args.map(() => '0')).slice()
+  });
+  // `none` <-> filter interpolates against the identity filter list.
+  const leftFns = left.length ? left : right.map(identity);
+  const rightFns = right.length ? right : left.map(identity);
+
+  for (const fn of [...leftFns, ...rightFns]) {
+    if (!FILTER_SPEC[fn.name]) return rightText || 'none';
+  }
+
+  const rightByName = new Map();
+  for (const fn of rightFns) {
+    if (!rightByName.has(fn.name)) rightByName.set(fn.name, []);
+    rightByName.get(fn.name).push(fn);
+  }
+  const taken = new Map();
+  const pieces = [];
+  for (const fn of leftFns) {
+    const options = rightByName.get(fn.name) || [];
+    const index = taken.get(fn.name) || 0;
+    taken.set(fn.name, index + 1);
+    const other = options[index] || { name: fn.name, args: FILTER_SPEC[fn.name] };
+    const count = Math.max(fn.args.length, other.args.length, 1);
+    const args = [];
+    for (let i = 0; i < count; i++) {
+      const a = fn.args[i] != null ? fn.args[i] : FILTER_SPEC[fn.name][i] || '0';
+      const b = other.args[i] != null ? other.args[i] : FILTER_SPEC[fn.name][i] || '0';
+      const ua = unitOf(a);
+      const ub = unitOf(b);
+      if (ua == null || ub == null || ua !== ub) return rightText || 'none';
+      args.push(interpolateValue(a, b, t));
+    }
+    pieces.push(`${fn.name}(${args.join(', ')})`);
+  }
+  for (const [name, functions] of rightByName) {
+    for (let i = taken.get(name) || 0; i < functions.length; i++) {
+      const target = functions[i].args;
+      const count = Math.max(target.length, 1);
+      const args = [];
+      for (let j = 0; j < count; j++) {
+        const a = FILTER_SPEC[name][j] || '0';
+        const b = target[j] != null ? target[j] : a;
+        const ua = unitOf(a);
+        const ub = unitOf(b);
+        if (ua == null || ub == null || ua !== ub) return rightText || 'none';
+        args.push(interpolateValue(a, b, t));
+      }
+      pieces.push(`${name}(${args.join(', ')})`);
+    }
+  }
+  return pieces.length ? pieces.join(' ') : 'none';
+}
+
+/**
+ * Interpolate inset() / circle() / polygon() clip paths. A shape change, a
+ * different polygon point count or an unsupported shape takes the end frame —
+ * interpolating incompatible geometry produces garbage and can crash the painter.
+ */
+export function interpolateClipPath(from, to, t) {
+  const rightText = String(to == null ? '' : to).trim();
+  const leftText = String(from == null ? '' : from).trim();
+  const left = parseFunctions(leftText);
+  const right = parseFunctions(rightText);
+  if (left.length !== 1 || right.length !== 1 || left[0].name !== right[0].name) {
+    return rightText || 'none';
+  }
+  const name = left[0].name;
+  const a = left[0].args;
+  const b = right[0].args;
+
+  if (name === 'inset') {
+    const la = a.join(' ').split(/\s+/).filter(Boolean);
+    const lb = b.join(' ').split(/\s+/).filter(Boolean);
+    // `round <border-radius>` is a different structure, not a length track.
+    if (la.some((token) => /round/i.test(token)) || lb.some((token) => /round/i.test(token))) return rightText;
+    if (la.length !== lb.length || !la.length) return rightText;
+    const out = [];
+    for (let i = 0; i < la.length; i++) {
+      if (unitOf(la[i]) == null || unitOf(la[i]) !== unitOf(lb[i])) return rightText;
+      out.push(interpolateValue(la[i], lb[i], t));
+    }
+    return `inset(${out.join(' ')})`;
+  }
+
+  if (name === 'circle') {
+    const parseCircle = (args) => {
+      const flat = args.join(' ').split(/\s+/).filter(Boolean);
+      const at = flat.indexOf('at');
+      const radius = flat[0];
+      const position = at >= 0 ? flat.slice(at + 1) : [];
+      if (!radius || !Number.isFinite(parseFloat(radius))) return null;
+      // Only numeric radius/position keywords are interpolable (closest-side,
+      // center, ... are deliberately left to the end frame).
+      if (at >= 0 && flat.slice(1, at).length) return null;
+      if (at < 0 && flat.length > 1) return null;
+      if (position.some((token) => !Number.isFinite(parseFloat(token)))) return null;
+      return { radius, position, at: at >= 0 };
+    };
+    const ca = parseCircle(a);
+    const cb = parseCircle(b);
+    if (!ca || !cb || ca.at !== cb.at || ca.position.length !== cb.position.length) return rightText;
+    if (unitOf(ca.radius) == null || unitOf(ca.radius) !== unitOf(cb.radius)) return rightText;
+    const out = [interpolateValue(ca.radius, cb.radius, t)];
+    if (ca.at) {
+      out.push('at');
+      for (let i = 0; i < ca.position.length; i++) {
+        if (unitOf(ca.position[i]) == null || unitOf(ca.position[i]) !== unitOf(cb.position[i])) return rightText;
+        out.push(interpolateValue(ca.position[i], cb.position[i], t));
+      }
+    }
+    return `circle(${out.join(' ')})`;
+  }
+
+  if (name === 'polygon') {
+    const pa = a.map((point) => point.split(/\s+/).filter(Boolean));
+    const pb = b.map((point) => point.split(/\s+/).filter(Boolean));
+    if (pa.length !== pb.length) return rightText;
+    const points = [];
+    for (let i = 0; i < pa.length; i++) {
+      if (pa[i].length !== pb[i].length) return rightText;
+      const coords = [];
+      for (let j = 0; j < pa[i].length; j++) {
+        if (unitOf(pa[i][j]) == null || unitOf(pa[i][j]) !== unitOf(pb[i][j])) return rightText;
+        coords.push(interpolateValue(pa[i][j], pb[i][j], t));
+      }
+      points.push(coords.join(' '));
+    }
+    return `polygon(${points.join(', ')})`;
+  }
+  return rightText;
+}
+
 const SUPPORTED_PROPS = new Set([
   'transform', 'opacity',
   'color', 'backgroundColor',
   'borderColor', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor',
-  'boxShadow'
+  'boxShadow', 'filter', 'clipPath'
 ]);
 
 const COLOR_PROPS = new Set([
@@ -501,44 +682,108 @@ export function interpolateColor(from, to, t) {
     + `${round3(clamp(a[3] + (b[3] - a[3]) * t, 1))})`;
 }
 
+/** Split on whitespace, but not inside colour functions such as rgba(...). */
+function splitTokens(value) {
+  const parts = [];
+  let depth = 0;
+  let quote = '';
+  let buffer = '';
+  for (const char of String(value == null ? '' : value)) {
+    if (quote) { buffer += char; if (char === quote) quote = ''; continue; }
+    if (char === '"' || char === "'") { quote = char; buffer += char; continue; }
+    if (char === '(') depth++;
+    else if (char === ')') depth = Math.max(0, depth - 1);
+    if (/\s/.test(char) && depth === 0) {
+      if (buffer) parts.push(buffer);
+      buffer = '';
+      continue;
+    }
+    buffer += char;
+  }
+  if (buffer) parts.push(buffer);
+  return parts;
+}
+
 /**
- * Shadow parsing is deliberately shallow: only the first shadow, and only its
- * x/y/blur lengths plus its colour. Anything unparseable degrades to a static
- * end value instead of throwing.
+ * Parse one shadow. `lengths` keeps x / y / blur / spread in CSS order (spread
+ * is simply the fourth length) and `inset` is preserved as a flag. An unknown
+ * structure is marked unsupported so interpolation can take the end frame.
  */
-function parseShadow(value) {
-  const text = String(value == null ? '' : value).trim();
-  if (!text || text === 'none') return null;
-  const first = splitCssList(text)[0] || '';
-  const tokens = first.split(/\s+/).filter(Boolean);
+function parseShadowOne(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!text || text.toLowerCase() === 'none') return null;
+  const tokens = splitTokens(text);
   if (!tokens.length) return null;
   let color = null;
   const lengths = [];
   let inset = false;
+  let unsupported = false;
   for (const token of tokens) {
     if (token.toLowerCase() === 'inset') { inset = true; continue; }
     if (parseColor(token)) { color = token; continue; }
-    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|%)?$/.test(token)) {
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[a-z%]+)?$/i.test(token)) {
       // CSS allows a unitless zero length; normalise it so px can interpolate.
       lengths.push(/[a-z%]$/i.test(token) ? token : `${token}px`);
+      continue;
     }
+    unsupported = true;
   }
-  return { color, lengths, inset };
+  return { color, lengths, inset, unsupported, raw: text };
 }
 
-export function interpolateBoxShadow(from, to, t) {
-  const a = parseShadow(from);
-  const b = parseShadow(to);
-  if (!a || !b) return t < 0.5 ? String(from == null ? '' : from) : String(to == null ? '' : to);
-  const pieces = [];
+/** Comma-separated shadows, paired by index during interpolation. */
+function parseShadowList(value) {
+  const text = String(value == null ? '' : value).trim();
+  if (!text || text.toLowerCase() === 'none') return null;
+  return splitCssList(text).map(parseShadowOne);
+}
+
+/** CSS pads a shorter shadow list with transparent zero shadows. */
+const ZERO_SHADOW = {
+  color: 'transparent',
+  lengths: ['0px', '0px', '0px', '0px'],
+  inset: false,
+  unsupported: false,
+  raw: '0 0 0px 0px transparent'
+};
+
+function interpolateOneShadow(a, b, t) {
+  if (!a || !b || a.unsupported || b.unsupported || a.inset !== b.inset) return b ? b.raw : '';
   const count = Math.max(a.lengths.length, b.lengths.length);
+  const pieces = [];
   for (let i = 0; i < count; i++) {
-    pieces.push(interpolateValue(a.lengths[i] || '0px', b.lengths[i] || '0px', t));
+    const left = a.lengths[i] || '0px';
+    const right = b.lengths[i] || '0px';
+    const ul = unitOf(left);
+    const ur = unitOf(right);
+    // Incompatible units (px vs em/%) or a structural change take the end frame.
+    if (ul == null || ur == null || ul !== ur) return b.raw;
+    pieces.push(interpolateValue(left, right, t));
   }
-  if (a.color && b.color) pieces.push(interpolateColor(a.color, b.color, t));
-  else pieces.push(t < 0.5 ? (a.color || 'rgba(0,0,0,0)') : (b.color || 'rgba(0,0,0,0)'));
+  const fromColor = a.color || 'transparent';
+  const toColor = b.color || 'transparent';
+  if (parseColor(fromColor) && parseColor(toColor)) pieces.push(interpolateColor(fromColor, toColor, t));
+  else pieces.push(toColor); // an unparseable colour takes the end frame
   if (a.inset || b.inset) pieces.push('inset');
   return pieces.join(' ');
+}
+
+/**
+ * Interpolate box-shadow lists: multiple shadows pair by index, blur and
+ * spread are ordinary length tracks, and inset is kept. Unsupported units or
+ * structures resolve to the end frame rather than throwing or emitting
+ * malformed CSS.
+ */
+export function interpolateBoxShadow(from, to, t) {
+  const a = parseShadowList(from);
+  const b = parseShadowList(to);
+  if (!a || !b) return t < 0.5 ? String(from == null ? '' : from) : String(to == null ? '' : to);
+  const count = Math.max(a.length, b.length);
+  const pieces = [];
+  for (let i = 0; i < count; i++) {
+    pieces.push(interpolateOneShadow(a[i] || ZERO_SHADOW, b[i] || ZERO_SHADOW, t));
+  }
+  return pieces.join(', ');
 }
 
 /* ------------------------------------------------------------------ */
@@ -559,6 +804,10 @@ export class Animation {
     this.direction = String(options.direction || 'normal').toLowerCase();
     this.easing = resolveEasing(options.easing);
     this.playbackRate = Number(options.playbackRate) || 1;
+    // CSS animation identity: used by animationstart / iteration / end events.
+    // Element.animate() callers can pass these too; they default to empty.
+    this.animationName = String(options.animationName || options.name || '');
+    this.pseudoElement = String(options.pseudoElement || '');
 
     // prefers-reduced-motion (or a game's `.01ms !important` downgrade block)
     // must not leave an infinite animation running forever. Compress to one
@@ -571,6 +820,11 @@ export class Animation {
 
     this.onfinish = null;
     this.oncancel = null;
+    // These are the CSS animation events — deliberately separate from the Web
+    // Animations `onfinish` / `oncancel` above.
+    this.onanimationstart = null;
+    this.onanimationiteration = null;
+    this.onanimationend = null;
     this.finished = new Promise((resolve) => { this._resolveFinished = resolve; });
     this.playState = 'running';
     this._time = 0;
@@ -580,6 +834,8 @@ export class Animation {
     this._applied = false;
     this._cancelled = false;
     this._listeners = new Map();
+    this._started = false;
+    this._lastIteration = 0;
     register(node, this);
   }
 
@@ -587,6 +843,41 @@ export class Animation {
   get startTime() { return this._startTime; }
   /** Reduced motion, or a <=1ms animation, is over in a single tick. */
   get _instant() { return REDUCED_MOTION || (this.duration > 0 && this.duration <= 1); }
+
+  /**
+   * CSS animation events are separate from Web Animations' `onfinish`:
+   * listeners registered through addEventListener/removeEventListener and the
+   * `onanimationstart` / `onanimationiteration` / `onanimationend` callbacks on
+   * this Animation object both fire, and a bubbling copy goes to its node.
+   */
+  _animationEvent(type, elapsedTime) {
+    const event = {
+      type,
+      animationName: this.animationName,
+      // Callers pass active time in ms; the DOM event reports seconds.
+      elapsedTime: Math.max(0, (Number(elapsedTime) || 0) / 1000),
+      pseudoElement: this.pseudoElement,
+      target: this,
+      currentTarget: this
+    };
+    this._emit(type, event);
+    const handler = this['on' + type];
+    if (typeof handler === 'function') handler.call(this, event);
+    if (this.node && typeof this.node.dispatchEvent === 'function') {
+      this.node.dispatchEvent({
+        ...event,
+        target: this.node,
+        currentTarget: this.node,
+        bubbles: true
+      });
+    }
+  }
+
+  _animationStart(elapsedTime) {
+    if (this._started) return;
+    this._started = true;
+    this._animationEvent('animationstart', elapsedTime);
+  }
 
   /**
    * Jump to a local time without advancing the clock. Used to paint the first
@@ -602,6 +893,7 @@ export class Animation {
       else this._clear();
       return;
     }
+    this._animationStart(local);
     this._renderAt(local);
   }
 
@@ -631,6 +923,7 @@ export class Animation {
       return;
     }
     const local = this._time - this.delay;
+    if (local >= 0) this._animationStart(local);
     if (local >= activeDuration) {
       this._applyEnd();
       this._finish();
@@ -647,6 +940,10 @@ export class Animation {
   _renderAt(local) {
     let progress = (local % this.duration) / this.duration;
     const iteration = Math.floor(local / this.duration);
+    if (iteration > this._lastIteration) {
+      this._lastIteration = iteration;
+      this._animationEvent('animationiteration', iteration * this.duration);
+    }
     const direction = this.direction;
     if (direction === 'reverse'
       || (direction === 'alternate' && iteration % 2 === 1)
@@ -666,6 +963,8 @@ export class Animation {
   }
 
   _applyEnd() {
+    const active = this.duration * this.iterations;
+    this._animationStart(Number.isFinite(active) ? active : 0);
     if (this.fill === 'forwards' || this.fill === 'both') {
       this._render(this.easing(this._finalProgress()));
     } else {
@@ -690,6 +989,8 @@ export class Animation {
       if (key === 'opacity') style.opacity = lerpNumber(from.value, to.value, t);
       else if (key === 'transform') style.transform = interpolateTransform(from.value, to.value, t);
       else if (key === 'boxShadow') style.boxShadow = interpolateBoxShadow(from.value, to.value, t);
+      else if (key === 'filter') style.filter = interpolateFilter(from.value, to.value, t);
+      else if (key === 'clipPath') style.clipPath = interpolateClipPath(from.value, to.value, t);
       else if (COLOR_PROPS.has(key)) style[key] = interpolateColor(from.value, to.value, t);
       else style[key] = t >= 1 ? to.value : from.value;
     }
@@ -708,6 +1009,10 @@ export class Animation {
     if (this.playState === 'finished' || this._cancelled) return;
     this.playState = 'finished';
     ACTIVE.delete(this);
+    // Zero-duration / instant animations end without ever reaching _renderAt.
+    if (!this._started) this._animationStart(this._time - this.delay);
+    const elapsed = this._time - this.delay;
+    this._animationEvent('animationend', Number.isFinite(elapsed) ? elapsed : 0);
     if (this._resolveFinished) this._resolveFinished();
     const handler = this.onfinish;
     if (typeof handler === 'function') {
@@ -721,6 +1026,8 @@ export class Animation {
     if (this.playState === 'finished') {
       this._time = 0;
       this._startTime = null;
+      this._started = false;
+      this._lastIteration = 0;
       this._clear();
       register(this.node, this);
     }
@@ -801,6 +1108,8 @@ export class Animation {
 export function createAnimation(node, keyframes, options = {}) {
   const opts = typeof options === 'number' ? { duration: options } : (options || {});
   const animation = new Animation(node, normalizeKeyframes(keyframes), opts);
+  // Generated ::before / ::after boxes carry the pseudo identity themselves.
+  if (!animation.pseudoElement && node && node._pseudo) animation.pseudoElement = String(node._pseudo);
   // CSS animations / transitions need their starting frame on the very first
   // paint (a negative delay means "start mid-timeline"). Element.animate()
   // callers traditionally wait for the first tick, so they keep opting out.

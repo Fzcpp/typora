@@ -50,9 +50,9 @@ test('animation / transition 声明产出为元数据，不再被 DEFERRED 静�
   assert.equal(motion.animationDirection, 'alternate');
   assert.equal(motion.animationFillMode, 'both');
   assert.equal(motion.animationPlayState, 'running');
-  assert.equal(motion.transitionProperty, 'transform');
-  assert.equal(motion.transitionDuration, '.2s');
-  assert.equal(motion.transitionTimingFunction, 'cubic-bezier(.3,.72,.26,1)');
+  assert.equal(motion.transitionProperty, 'transform, opacity');
+  assert.equal(motion.transitionDuration, '.2s, .3s');
+  assert.equal(motion.transitionTimingFunction, 'cubic-bezier(.3,.72,.26,1), ease');
   assert.equal(motion.transitionDelay, '50ms');
 
   // 顶层 animations 索引也存在，便于构建/诊断查看。

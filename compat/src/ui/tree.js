@@ -54,6 +54,74 @@ function transformedRect(node) {
   return { x: x0, y: y0, left: x0, top: y0, width: x1 - x0, height: y1 - y0, right: x1, bottom: y1 };
 }
 
+/**
+ * Visual bounding box for hit testing: the layout box passed through every
+ * transform from the root down to this node (ancestors accumulate). Layout
+ * coordinates are already absolute, so each ancestor's transform is applied
+ * around its own box origin in root -> node order. layoutStyleOf() includes the
+ * animation overlay, so the rect follows the current animated frame.
+ */
+export function visualRectOf(node) {
+  if (!node) return null;
+  // Hit testing calls this from pointer handlers, where forcing a layout pass
+  // would be re-entrant; callers use the layout already produced for the frame.
+  const { x, y, w, h } = node.layout || {};
+  const px0 = x || 0;
+  const py0 = y || 0;
+  const pw = w || 0;
+  const ph = h || 0;
+  const chain = [];
+  for (let current = node; current; current = current.parentElement) chain.unshift(current);
+  const top = chain[0] || node;
+  const ownStyle = layoutStyleOf(node);
+  const rootStyle = layoutStyleOf(top);
+  const context = {
+    fontSize: parseFloat(ownStyle.fontSize) || 16,
+    rootFontSize: parseFloat(rootStyle.fontSize) || 16,
+    viewportWidth: Number(top.layout && top.layout.w) || 0,
+    viewportHeight: Number(top.layout && top.layout.h) || 0
+  };
+  const transforms = [];
+  for (const current of chain) {
+    const style = layoutStyleOf(current);
+    const matrix = transformMatrix(style, current.layout.w, current.layout.h, context);
+    if (!matrix) continue;
+    transforms.push({
+      matrix,
+      origin: transformOrigin(style, current.layout.w, current.layout.h),
+      x: current.layout.x,
+      y: current.layout.y
+    });
+  }
+  if (!transforms.length) {
+    return {
+      x: px0, y: py0, left: px0, top: py0,
+      width: pw, height: ph, right: px0 + pw, bottom: py0 + ph
+    };
+  }
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const [cx, cy] of [[0, 0], [pw, 0], [pw, ph], [0, ph]]) {
+    let tx = px0 + cx;
+    let ty = py0 + cy;
+    for (const step of transforms) {
+      const ox = (step.x || 0) + step.origin.x;
+      const oy = (step.y || 0) + step.origin.y;
+      const dx = tx - ox;
+      const dy = ty - oy;
+      tx = step.matrix.a * dx + step.matrix.c * dy + step.matrix.e + ox;
+      ty = step.matrix.b * dx + step.matrix.d * dy + step.matrix.f + oy;
+    }
+    x0 = Math.min(x0, tx);
+    y0 = Math.min(y0, ty);
+    x1 = Math.max(x1, tx);
+    y1 = Math.max(y1, ty);
+  }
+  return { x: x0, y: y0, left: x0, top: y0, width: x1 - x0, height: y1 - y0, right: x1, bottom: y1 };
+}
+
 const kebabToCamel = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 const camelToKebab = (key) => String(key).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
 
@@ -980,7 +1048,10 @@ function listAt(list, index, fallback) {
  */
 function syncCssAnimations(node, computed) {
   const rawName = computed.animationName != null ? computed.animationName : computed.animation;
-  const names = splitCssList(rawName).filter((name) => name && name.toLowerCase() !== 'none');
+  // Keep `none` entries as index placeholders: the compiler pads every longhand
+  // to the same length, and dropping a name here would shift the pairing of
+  // durations/delays that follow it.
+  const names = splitCssList(rawName).filter((name) => name);
   const durations = splitCssList(computed.animationDuration).map((value) => cssTimeMs(value, 0));
   const delays = splitCssList(computed.animationDelay).map((value) => cssTimeMs(value, 0));
   const easings = splitCssList(computed.animationTimingFunction);
@@ -989,6 +1060,9 @@ function syncCssAnimations(node, computed) {
   const fills = splitCssList(computed.animationFillMode);
   const states = splitCssList(computed.animationPlayState);
 
+  // Every longhand is a comma list paired by index: animation: a 1s, b 2s
+  // reaches here as two names + two durations, so two animations are registered
+  // and both live on the shared registry/overlay. Short lists repeat (listAt).
   const configs = names.map((name, index) => ({
     name,
     duration: listAt(durations, index, 0),
@@ -1012,6 +1086,7 @@ function syncCssAnimations(node, computed) {
 
   const keyframes = getActiveKeyframes();
   for (const config of configs) {
+    if (config.name.toLowerCase() === 'none') continue;
     const frames = keyframes[config.name];
     if (!Array.isArray(frames) || !frames.length) continue;
     const animation = createAnimation(node, compiledKeyframesToFrames(frames), {
@@ -1021,6 +1096,8 @@ function syncCssAnimations(node, computed) {
       iterations: config.iterations,
       direction: config.direction,
       fill: config.fill,
+      animationName: config.name,
+      pseudoElement: node._pseudo || '',
       immediate: true
     });
     animation._cssAnimation = true;
@@ -1613,6 +1690,13 @@ export class UINode {
         if (record && record.once) node.removeEventListener(evt.type, handler);
         handler.call(node, evt);
         if (evt.cancelBubble || evt.propagationStopped) { stopped = true; break; }
+      }
+      // Element `on*` properties (onanimationstart, onanimationend, ...) are
+      // listeners too; games set them directly on nodes for CSS animations.
+      const onHandler = node['on' + evt.type];
+      if (typeof onHandler === 'function') {
+        onHandler.call(node, evt);
+        if (evt.cancelBubble || evt.propagationStopped) stopped = true;
       }
       if (stopped) break;
       if (!bubbles) break;
