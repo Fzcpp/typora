@@ -269,6 +269,32 @@ export function parseBox(value, convert = coerceLength, context = {}) {
 }
 
 
+/**
+ * Replace every `currentColor` token in a value with the colour inherited by
+ * the node that owns it. `currentColor` is not a build-time constant: it means
+ * "whatever `color` this element computed to", so the caller has to supply the
+ * resolved colour. The substitution is deliberately textual so it works for
+ * colours nested inside shadow/gradient strings as well as for plain values.
+ */
+const CURRENT_COLOR_RE = /\bcurrentcolor\b/gi;
+
+export function resolveCurrentColor(value, inheritedColor) {
+  const color = typeof inheritedColor === 'string' ? inheritedColor.trim() : '';
+  if (!color || color.toLowerCase() === 'currentcolor') return value;
+  if (value == null) return value;
+  if (typeof value === 'string') {
+    if (!/\bcurrentcolor\b/i.test(value)) return value;
+    return value.replace(CURRENT_COLOR_RE, color);
+  }
+  if (Array.isArray(value)) return value.map((item) => resolveCurrentColor(item, color));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [key, inner] of Object.entries(value)) out[key] = resolveCurrentColor(inner, color);
+    return out;
+  }
+  return value;
+}
+
 /** A CSS color token as {r,g,b,a} in 0..1, or null when it is not a color. */
 export function parseColorToken(value) {
   const text = String(value == null ? '' : value).trim().toLowerCase();
@@ -391,7 +417,9 @@ export function parseBorderShorthand(value, context = {}) {
  */
 export function parseShadowLayer(value) {
   const text = String(value ?? '').trim();
-  const colorMatch = /(#[\da-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)|transparent)/i.exec(text);
+  // `currentColor` must be kept as a token, not replaced by the old shadow
+  // default: the real colour comes from the element's inherited `color`.
+  const colorMatch = /(#[\da-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)|transparent|currentColor)/i.exec(text);
   const color = colorMatch?.[1] || 'rgba(0,0,0,0.35)';
   // Remove the colour first, then read the numbers: CSS allows unitless zero
   // offsets (`0 0 0 4px`), so matching only `\d+px` silently dropped them.
@@ -701,6 +729,6 @@ export function resolveOffset(token, size) {
 export default {
   splitTopLevel, splitSelectorList, evaluateMath, isMathExpression, coerceLength,
   coerceNumber, parseBox, boxTokens, parseBorderShorthand, parseShadow, parseShadowLayer, parseShadowLayers,
-  parseGradient, parseBackground,
+  resolveCurrentColor, parseGradient, parseBackground,
   parseContent, parseFilter, parseClipPath, resolveOffset
 };

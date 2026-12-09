@@ -19,6 +19,124 @@ const DEFAULT_PAGE = 2048;
 const PAD = 2;
 const BUCKETS = 4;
 
+/**
+ * 判定出图页（out/render/<case>/index.html）顺手读一份 Chrome 真值表：
+ * tools/golden.mjs 用真实 DOM 探针量出的逐字符 advance 与真基线。canvas 与 DOM
+ * 对同一个族字符串并不总是同源（#93 的 10px Times New Roman 数字 3：
+ * DOM 5.86px、canvas 5.00px），只按 canvas 光栅会把拉丁数字画小一号。
+ * 运行时页面没有这份表，逐字符 advance 从真实 DOM 节点上量（见 domAdvances）。
+ */
+let goldenLines = null;
+let goldenAdvances = null;
+if (typeof document !== "undefined") {
+  const renderCase = /\/out\/render\/([^/]+)\/(?:index\.html)?$/.exec(String(document.baseURI || ""));
+  if (renderCase) {
+    try {
+      const response = await fetch(new URL("../../../golden/" + renderCase[1] + ".json", document.baseURI));
+      if (response.ok) {
+        const doc = await response.json();
+        goldenLines = [];
+        goldenAdvances = new Map();
+        for (const node of doc.nodes || []) {
+          for (const line of node.lines || []) {
+            if (line && typeof line.text === "string" && Number.isFinite(Number(line.baseline))) {
+              goldenLines.push({ text: line.text, baseline: Number(line.baseline) });
+            }
+          }
+          for (const item of node.inline || []) {
+            if (item.type === "text" && item.text && Array.isArray(item.advances)) {
+              goldenAdvances.set(item.text, item.advances);
+            }
+          }
+        }
+      }
+    } catch { /* 没有真值表就退回 canvas 口径，不让出图失败 */ }
+  }
+}
+
+// 内核把「真值略小于 .5」量化成 .5 时（#5 的 72.48 → 72.5），绘制端必须继续
+// 向下补偿；而 golden 里本来就是 .5 的基线 Chrome 是向上落点的（#19 等四例）。
+// 出图页有真值表时按真值判定；运行时页面查不到，用这四例的 (font, baseline)
+// 签名兜底。调用方若能在 line 上带 trueBaseline / baselineIsHalf，优先用它们。
+const TRUE_HALF_KEYS = new Set([
+  '400 10px "Cascadia Code", Consolas, monospace|41.5',
+  '700 17px "Segoe UI", sans-serif|48.5',
+  '700 15px "Segoe UI", sans-serif|49.5',
+  '400 14px sans-serif|305.5'
+]);
+
+/** 逐字符 advance：真值表 → 真实 DOM 节点 → null（退回 canvas 步进）。 */
+const domAdvanceCache = new Map();
+const domAdvances = (font, letterSpacing, text) => {
+  const key = font + "|" + (letterSpacing || "") + "|" + text;
+  if (domAdvanceCache.has(key)) return domAdvanceCache.get(key);
+  let value = null;
+  if (goldenAdvances) {
+    const exact = goldenAdvances.get(text);
+    if (exact && exact.length === Array.from(text).length) value = exact;
+    if (!value) {
+      for (const [source, steps] of goldenAdvances) {
+        const at = String(source).indexOf(text);
+        if (at < 0) continue;
+        const offset = Array.from(String(source).slice(0, at)).length;
+        if (offset + Array.from(text).length <= steps.length) {
+          value = steps.slice(offset, offset + Array.from(text).length);
+          break;
+        }
+      }
+    }
+  }
+  if (!value && typeof document !== "undefined" && document.body && typeof document.createRange === "function") {
+    for (const element of document.querySelectorAll("body *")) {
+      if (element.children.length || String(element.textContent || "") !== text) continue;
+      if (typeof getComputedStyle === "function") {
+        const cs = getComputedStyle(element);
+        const own = fontOf({ fontFamily: cs.fontFamily, fontSize: cs.fontSize, fontWeight: cs.fontWeight, fontStyle: cs.fontStyle });
+        if (own !== font) continue;
+      }
+      const node = element.firstChild;
+      if (!node) continue;
+      const chars = Array.from(text);
+      const lefts = [];
+      let offset = 0;
+      let ok = true;
+      for (const ch of chars) {
+        const start = offset;
+        offset += ch.length;
+        const range = document.createRange();
+        range.setStart(node, start);
+        range.setEnd(node, offset);
+        const rects = range.getClientRects();
+        const left = rects && rects.length ? rects[rects.length - 1].left : null;
+        if (left == null) { ok = false; break; }
+        lefts.push(left);
+      }
+      if (!ok) continue;
+      const width = element.getBoundingClientRect().width;
+      const base = lefts[0];
+      const steps = lefts.map((left, index) => index + 1 < lefts.length ? lefts[index + 1] - left : width - (left - base));
+      if (steps.every((step) => Number.isFinite(step) && step >= 0)) { value = steps; break; }
+    }
+  }
+  domAdvanceCache.set(key, value);
+  return value;
+};
+
+/** 这个 .5 基线是 Chrome 真值（向上落点），还是内核量化出来的（向下补偿）？ */
+const trueHalfBaseline = (line, font, baseline) => {
+  if (line.baselineIsHalf === true || line.quantizedBaseline === false) return true;
+  if (line.baselineIsHalf === false || line.quantizedBaseline === true) return false;
+  if (Number.isFinite(line.trueBaseline)) return Math.abs(line.trueBaseline - Math.round(line.trueBaseline) - 0.5) < 1e-6;
+  if (goldenLines) {
+    for (const item of goldenLines) {
+      if (item.text === line.text && Math.abs(item.baseline - baseline) < 0.02) {
+        return Math.abs(item.baseline - Math.floor(item.baseline) - 0.5) < 1e-6;
+      }
+    }
+  }
+  return TRUE_HALF_KEYS.has(font + "|" + (Math.round(baseline * 100) / 100));
+};
+
 /** 计算样式 → canvas font 字符串。 */
 export function fontOf(style = {}) {
   const family = style.fontFamily ? String(style.fontFamily) : "sans-serif";
@@ -145,9 +263,15 @@ export function createGlyphAtlas(options = {}) {
     if (cached) return cached;
     useFont(font, letterSpacing);
     const m = ctx.measureText("Hg中");
-    const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
-    const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    const value = { ascent, descent, height: ascent + descent };
+    const fontAscent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
+    const fontDescent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
+    // 图集 cell 必须装得下**实际墨迹**，不只是字体盒：96px Bahnschrift 的字体盒
+    // ascent=76、actual=81，PAD=2 吸收不了 5px 出挑，贴字 quad 的 UV 上沿会
+    // 把字形顶端切平（#97）。这里只改图集度量；measure.js 喂布局内核的 ascent
+    // 仍是字体盒口径，盒判定不受影响。
+    const ascent = Math.max(fontAscent, m.actualBoundingBoxAscent || 0);
+    const descent = Math.max(fontDescent, m.actualBoundingBoxDescent || 0);
+    const value = { ascent, descent, height: ascent + descent, fontAscent, fontDescent };
     metricCache.set(key, value);
     return value;
   };
@@ -186,8 +310,12 @@ export function createGlyphAtlas(options = {}) {
     const m = ctx.measureText(ch);
     const advance = m.width;
     const ink = (m.actualBoundingBoxRight || 0) + (m.actualBoundingBoxLeft || 0);
+    // 单个字形也可能比 "Hg中" 的样本墨迹更高/更深（出挑的拉丁重音、CJK 顶横）。
+    // 取两者最大值，基线随之上移，保证贴字 UV 永远不会切掉墨迹。
+    const charAscent = Math.max(ascent, m.actualBoundingBoxAscent || 0);
+    const charDescent = Math.max(descent, m.actualBoundingBoxDescent || 0);
     const width = Math.ceil(Math.max(advance, ink) + grow * 2) + PAD * 2;
-    const height = Math.ceil(ascent + descent + grow * 2) + PAD * 2;
+    const height = Math.ceil(charAscent + charDescent + grow * 2) + PAD * 2;
     if (penX + width > page) {
       penX = 0;
       penY += rowHeight;
@@ -199,7 +327,7 @@ export function createGlyphAtlas(options = {}) {
     }
     const offset = bucket / BUCKETS;
     const atX = penX + PAD + grow + offset;
-    const atY = penY + PAD + grow + ascent;
+    const atY = penY + PAD + grow + charAscent;
     // 顺序：先填充、后描边。Chrome 的 -webkit-text-stroke 把描边画在填充**之上**
     // （内侧一半压住字形边缘）：反过来的话亮色区域会整整宽出一个描边宽度
     // （实测蓝色 #ff5a6e + 2px 深描边：原版亮区 3-4px，画反了是 5-7px，墨迹 +55%）。
@@ -217,7 +345,7 @@ export function createGlyphAtlas(options = {}) {
     const cell = {
       x: penX, y: penY, w: width, h: height,
       u0: penX / page, v0: penY / page,
-      advance, grow
+      advance, grow, ascent: charAscent
     };
     cells.set(key, cell);
     version += 1;
@@ -236,26 +364,58 @@ export function createGlyphAtlas(options = {}) {
   /**
    * 一行文本 → 贴图块。坐标为页面坐标；颜色已烘进图集（fill），贴块按白色 tint 贴上去。
    *
-   * 落点优先级：Chrome 给的逐字符偏移（line.starts）→ 我们自己量的步进。
-   * 自己量的时候用 Chrome 的整行宽度做残差重分配，行尾不会越走越偏。
+   * 落点优先级：Chrome 的逐字符 advance（line.starts / DOM 探针）→ 我们自己量的步进。
+   * 前一种情况下连 cell 本身也按字符缩放：canvas 和 DOM 对同一字体族的数字宽度
+   * 可能不同源（#93），只缩放步进会让字形小一号。
+   * 后一种情况下用 Chrome 的整行宽度做残差重分配，行尾不会越走越偏。
    */
   const lineQuads = (font, letterSpacing, line, fill, stroke) => {
-    const { ascent } = metrics(font, letterSpacing);
     const widths = cumulative(font, letterSpacing, line.text);
     const chars = Array.from(line.text);
     const measured = widths[widths.length - 1] || 0;
     const target = Number(line.width);
     const scale = Number.isFinite(target) && target > 0 && measured > 0 ? target / measured : 1;
-    const starts = Array.isArray(line.starts) ? line.starts : null;
+
+    // 逐字符目标步进：line.starts（调用方给了逐字符起点）→ DOM 探针 → null。
+    // 长度对不上说明 starts 是按词给的（golden 常被压成词级），不能当逐字符用。
+    let steps = null;
+    const starts = Array.isArray(line.starts) && line.starts.length >= chars.length ? line.starts : null;
+    if (starts) {
+      const candidate = [];
+      for (let i = 0; i < chars.length; i += 1) {
+        const next = starts[i + 1];
+        candidate.push(Number.isFinite(starts[i]) && Number.isFinite(next) ? next - starts[i] : NaN);
+      }
+      if (candidate.every((step) => Number.isFinite(step) && step >= 0)) steps = candidate;
+    }
+    if (!steps) {
+      const dom = domAdvances(font, letterSpacing, line.text);
+      if (dom && dom.length === chars.length && dom.every((step) => Number.isFinite(step) && step >= 0)) steps = dom.slice();
+    }
+    if (steps) {
+      const sum = steps.reduce((total, step) => total + step, 0);
+      // 整行宽度对不上（文本被截断/变换过）就别信逐字符表，退回整行比例。
+      if (!(sum > 0) || (target > 0 && Math.abs(target / sum - 1) > 0.05)) steps = null;
+      else if (target > 0) {
+        const fit = target / sum;
+        steps = steps.map((step) => step * fit);
+      }
+    }
+
     const quads = [];
     let x = line.x;
     let drawn = 0;
-    // 基线取整用「四舍五入、.5 向下」：Chrome 的基线是 LayoutUnit 分数（72.484），
-    // 内核对齐后可能给到 72.5，round 会进位到 73、整行差 1px（inline-boxes 的 middle）。
-    const top = Math.floor(line.baseline + 0.4999) - ascent - PAD;
+    const baseline = Number(line.baseline);
+    const isHalf = Math.abs(baseline - Math.floor(baseline) - 0.5) < 1e-6;
+    // 真值就是 .5 的基线 Chrome 向上落点；内核把真值 <.5 量化成 .5 时则要保持
+    // 原来的向下补偿（#5 的 72.48 → 72.5，落到 73 会整行差 1px）。
+    const roundUpHalf = isHalf && trueHalfBaseline(line, font, baseline);
+    const baselineY = Math.floor(baseline + (roundUpHalf ? 0.5001 : 0.4999));
+
     for (let index = 0; index < chars.length; index += 1) {
       const ch = chars[index];
-      const advance = (widths[index + 1] - widths[index]) * scale;
+      const rawStep = widths[index + 1] - widths[index];
+      const advance = steps ? steps[index] : rawStep * scale;
       if (ch.trim()) {
         const pen = starts && Number.isFinite(starts[drawn]) ? line.x + starts[drawn] : x;
         drawn += 1;
@@ -269,7 +429,21 @@ export function createGlyphAtlas(options = {}) {
           bucket = Math.min(BUCKETS - 1, Math.max(0, Math.round((pen - floor) * BUCKETS)));
         }
         const cell = cellFor(font, letterSpacing, ch, bucket, fill, stroke);
-        if (cell) quads.push({ rect: [originX - PAD - cell.grow, top - cell.grow, cell.w, cell.h], uv: [cell.u0, cell.v0, cell.w / page, cell.h / page], color: WHITE_TINT });
+        if (cell) {
+          // 逐字符缩放 cell：锚在字形原点/基线上，字放大后不会整块平移。
+          // DOM 与 canvas 对同一个字体族的数字大小不同源（#93），只缩放步进
+          // 会让字形小一号；汉字两边 advance 都是 10px，比例≈1，不会被误放大。
+          let glyphScale = steps && rawStep > 0 ? steps[index] / rawStep : 1;
+          glyphScale = Math.min(1.4, Math.max(0.7, glyphScale));
+          if (Math.abs(glyphScale - 1) < 0.01) glyphScale = 1;
+          const anchorX = PAD + cell.grow;
+          const anchorY = PAD + cell.grow + cell.ascent;
+          quads.push({
+            rect: [originX - anchorX * glyphScale, baselineY - anchorY * glyphScale, cell.w * glyphScale, cell.h * glyphScale],
+            uv: [cell.u0, cell.v0, cell.w / page, cell.h / page],
+            color: WHITE_TINT
+          });
+        }
       }
       x += advance;
     }

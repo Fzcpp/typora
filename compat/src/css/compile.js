@@ -31,7 +31,7 @@ import { mediaMatches } from './media.js';
 import {
   splitTopLevel, coerceLength, coerceNumber, parseBox, parseBorderShorthand,
   parseShadow, parseShadowLayers, parseBackground, parseContent, isMathExpression, evaluateMath,
-  resolveColorMix
+  resolveColorMix, resolveCurrentColor
 } from './values.js';
 
 export { SUPPORTED, matches };
@@ -308,6 +308,57 @@ function walkBlocks(css, visit) {
 }
 
 /**
+ * The colour a rule contributes to its descendants. Only a concrete, already
+ * resolved declaration counts: `var(...)` is element-scoped and `currentColor`
+ * needs the very ancestor we are looking for.
+ */
+function declaredColor(rule) {
+  const value = rule.style && rule.style.color;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text || /var\(/.test(text) || /^currentcolor$/i.test(text)) return null;
+    return text;
+  }
+  if (value && typeof value === 'object' && typeof value.color === 'string') return value.color;
+  return null;
+}
+
+/**
+ * Static `currentColor` resolution for the compiled artifact.
+ *
+ * `currentColor` means "the inherited color", so a rule such as
+ * `.eyebrow .dot { background: currentColor }` cannot be understood without
+ * knowing that `.eyebrow` set `color: var(--accent)` (already inlined here).
+ * The runtime also resolves it from the live cascade; this pass makes the
+ * compiled document self-describing and keeps the GL/text backup paths from
+ * ever seeing the literal token when an ancestor colour is unambiguous.
+ */
+function resolveCurrentColors(rules) {
+  const ancestors = rules.filter((rule) => declaredColor(rule));
+  for (const rule of rules) {
+    const own = declaredColor(rule);
+    const parts = String(rule.selector || '').trim().split(/\s+/).filter(Boolean);
+    let inherited = null;
+    let depth = -1;
+    let order = -Infinity;
+    for (const candidate of ancestors) {
+      const prefix = String(candidate.selector || '').trim().split(/\s+/).filter(Boolean);
+      if (!prefix.length || prefix.length >= parts.length) continue;
+      if (!prefix.every((token, index) => token === parts[index])) continue;
+      const candidateOrder = candidate.order ?? 0;
+      if (prefix.length > depth || (prefix.length === depth && candidateOrder >= order)) {
+        inherited = declaredColor(candidate);
+        depth = prefix.length;
+        order = candidateOrder;
+      }
+    }
+    const color = own || inherited;
+    if (!color) continue; // no reliable colour: leave the token for the runtime
+    rule.style = resolveCurrentColor(rule.style, color);
+  }
+}
+
+/**
  * @param {string} source CSS text
  * @param {{strict?:boolean,viewport?:object,reducedMotion?:boolean}} options
  */
@@ -432,9 +483,12 @@ export function compileCSS(source, options = {}) {
     for (const rawSelector of splitTopLevel(trimmed, ',')) {
       const selector = rawSelector.trim();
       if (!selector) continue;
-      if (/:hover\b/.test(selector)) {
-        // Emulate browser hover with a `hover` class: the events layer toggles it.
-        emit(normalizeSelector(selector.replace(/:hover/g, '.hover')), style, false);
+      if (/:hover\b/.test(selector) || /:active\b/.test(selector)) {
+        // Emulate browser hover/active with dedicated classes the events layer
+        // toggles. `:active` must NOT become `.active`: games use `.active` for
+        // their own "selected" state and setPressed(null) would erase it.
+        const rewritten = selector.replace(/:hover\b/g, '.hover').replace(/:active\b/g, '.pressed');
+        emit(normalizeSelector(rewritten), style, false);
         continue;
       }
       emit(selector, style, true);
@@ -515,6 +569,10 @@ export function compileCSS(source, options = {}) {
   });
 
   walkBlocks(withoutRoot, { block: handleBlock, statement: () => {} });
+  // Resolve literal `currentColor` in the artifact now that every rule exists;
+  // the runtime pass in tree.js still handles nodes/states unknown at build time.
+  resolveCurrentColors(rules);
+  resolveCurrentColors(pseudoRules);
 
   return {
     rules,

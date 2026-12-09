@@ -1,5 +1,5 @@
 import { fontString, resolveColor, lineHeightOf, wrapLines, measureTextCached } from './text.js';
-import { parseFilter, parseClipPath, resolveOffset } from '../css/values.js';
+import { parseFilter, parseClipPath, resolveOffset, resolveCurrentColor } from '../css/values.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { layoutStyleOf } from './tree.js';
 
@@ -613,6 +613,23 @@ function styleOf(node) {
 }
 
 /**
+ * The element's computed `color` — the value `currentColor` stands for.
+ * Runtime-created nodes and inline `color` writes both arrive through the
+ * cascade, so this is the one place the painter needs to look.
+ */
+function currentColorOf(style, fallback = '#000') {
+  const raw = style && style.color;
+  const value = typeof raw === 'string' ? raw
+    : (raw && typeof raw === 'object' && typeof raw.color === 'string' ? raw.color : null);
+  return value && value.trim() && !/^currentcolor$/i.test(value.trim()) ? value.trim() : fallback;
+}
+
+/** Resolve `currentColor` against the element before asking canvas for a colour. */
+function paintColor(value, style, fallback = '#000') {
+  return resolveColor(resolveCurrentColor(value, currentColorOf(style, fallback)), fallback);
+}
+
+/**
  * A gradient usable as a text fill. `-webkit-background-clip: text` paints the
  * background through the glyphs; canvas has no glyph path, but a gradient
  * fillStyle on fillText gives the same result for the linear case.
@@ -766,7 +783,7 @@ function background(ctx, node, x, y, w, h) {
   }
   roundRectPath(ctx, area.x, area.y, area.w, area.h, style.borderRadius);
   if (solid != null) {
-    ctx.fillStyle = resolveColor(solid, 'transparent');
+    ctx.fillStyle = paintColor(solid, style, 'transparent');
     ctx.fill();
   }
   if (hasLayers) {
@@ -832,7 +849,7 @@ function paintListMarker(ctx, node, style, x, y) {
   // same six sizes give (+6.2px on a 150px run, +1.7px on a 40px one).
   const centerY = lineTop + lineHeight / 2 + fontSize * 0.0433;
   const right = contentLeft - fontSize * 0.4;
-  const color = resolveColor(style.color, '#e6edf3');
+  const color = paintColor(style.color, style, '#e6edf3');
   ctx.save();
   if (type === 'disc' || type === 'circle' || type === 'square') {
     ctx.fillStyle = color;
@@ -936,7 +953,7 @@ function paintInsetShadows(ctx, node, style, x, y, w, h) {
     ctx.beginPath();
     roundedRectSubpath(ctx, x, y, w, h, cornerRadii(style.borderRadius, w, h));
     roundedRectSubpath(ctx, x + dx + spread, y + dy + spread, holeW, holeH, insetRadii(style.borderRadius, w, h, spread));
-    ctx.fillStyle = resolveColor(String(layer.color || 'rgba(0,0,0,0.35)'), 'rgba(0,0,0,0.35)');
+    ctx.fillStyle = paintColor(String(layer.color || 'rgba(0,0,0,0.35)'), style, 'rgba(0,0,0,0.35)');
     ctx.fill('evenodd');
     ctx.restore();
   }
@@ -990,7 +1007,7 @@ function dashPattern(width, lineStyle) {
  * rather than 9. Drawing with an integer period drifts a pixel by the far end,
  * so the dashes are painted as rects at fractional positions instead.
  */
-function paintDashes(ctx, side, info, pattern, x, y, w, h) {
+function paintDashes(ctx, side, info, pattern, x, y, w, h, style) {
   const horizontal = side === 'Top' || side === 'Bottom';
   const length = horizontal ? w : h;
   if (!(length > 0)) return;
@@ -1000,7 +1017,7 @@ function paintDashes(ctx, side, info, pattern, x, y, w, h) {
   const count = Math.max(1, Math.round(length / (dashLength + gapGuess)) + 1);
   const gap = count > 1 ? (length - count * dashLength) / (count - 1) : 0;
   const step = dashLength + gap;
-  ctx.fillStyle = resolveColor(info.color, '#000');
+  ctx.fillStyle = paintColor(info.color, style, '#000');
   for (let index = 0; index < count; index += 1) {
     const offset = index * step;
     if (horizontal) {
@@ -1054,7 +1071,7 @@ function border(ctx, node, x, y, w, h) {
     ctx.beginPath();
     roundedRectSubpath(ctx, x + half, y + half, Math.max(0, w - Top.width), Math.max(0, h - Top.width), strokeRadii);
     ctx.lineWidth = Top.width;
-    ctx.strokeStyle = resolveColor(Top.color, '#000');
+    ctx.strokeStyle = paintColor(Top.color, style, '#000');
     ctx.stroke();
     return;
   }
@@ -1075,17 +1092,17 @@ function border(ctx, node, x, y, w, h) {
     ctx.clip();
     const pattern = dashPattern(info.width, info.style);
     if (pattern) {
-      paintDashes(ctx, side, info, pattern, x, y, w, h);
+      paintDashes(ctx, side, info, pattern, x, y, w, h, style);
     } else {
       ringPath();
-      ctx.fillStyle = resolveColor(info.color, '#000');
+      ctx.fillStyle = paintColor(info.color, style, '#000');
       ctx.fill('evenodd');
     }
     ctx.restore();
   }
 }
 
-function textFill(ctx, value, x, y, w, h) {
+function textFill(ctx, value, style, x, y, w, h) {
   if (value && typeof value === 'object' && value.stops) {
     const vertical = value.direction !== 'horizontal';
     const gradient = vertical
@@ -1094,7 +1111,7 @@ function textFill(ctx, value, x, y, w, h) {
     for (const stop of value.stops) gradient.addColorStop(stop.offset, stop.color);
     return gradient;
   }
-  return resolveColor(value, '#000');
+  return paintColor(value, style, '#000');
 }
 
 function parseObjectPosition(value) {
@@ -1180,7 +1197,7 @@ function paintDecorations(ctx, style, line, tx, ty, fontSize, baselineOffset) {
   else if (align === 'right' || align === 'end') startX = tx - width;
   const thickness = Number(style.textDecorationThickness) || Math.max(1, Math.round(fontSize / 14));
   const underlineOffset = Number(style.textUnderlineOffset) || Math.round(fontSize * 0.16);
-  const color = resolveColor(style.textDecorationColor, resolveColor(style.color, '#000'));
+  const color = paintColor(style.textDecorationColor, style, paintColor(style.color, style, '#000'));
   ctx.fillStyle = color;
   const baseline = ty + baselineOffset;
   const lines = {
@@ -1224,8 +1241,8 @@ function paintText(ctx, node, x, y, w, h, options = {}) {
   // across the four characters.
   const fillBox = clipBox && clipBox.w > 0 && clipBox.h > 0 ? clipBox : { x, y, w, h };
   ctx.fillStyle = clipsBackgroundToText(style)
-    ? (gradientFillFor(ctx, style, fillBox.x, fillBox.y, fillBox.w, fillBox.h) || textFill(ctx, style.color, x, y, w, h))
-    : textFill(ctx, style.color, x, y, w, h);
+    ? (gradientFillFor(ctx, style, fillBox.x, fillBox.y, fillBox.w, fillBox.h) || textFill(ctx, style.color, style, x, y, w, h))
+    : textFill(ctx, style.color, style, x, y, w, h);
   // The layout hands us the line's baseline: drawing from it keeps glyphs and
   // boxes on the same grid (canvas 'top' is the em box, not the line box).
   const baselineY = Number.isFinite(options.baselineY) ? options.baselineY : null;
@@ -1241,7 +1258,7 @@ function paintText(ctx, node, x, y, w, h, options = {}) {
   }
   if (style.textShadow) {
     const shadow = style.textShadow;
-    ctx.shadowColor = shadow.color || 'rgba(0,0,0,0.5)';
+    ctx.shadowColor = paintColor(shadow.color || 'rgba(0,0,0,0.5)', style, 'rgba(0,0,0,0.5)');
     ctx.shadowBlur = Number(shadow.blur) || 0;
     ctx.shadowOffsetX = Number(shadow.x) || 0;
     ctx.shadowOffsetY = Number(shadow.y) || 0;
@@ -1281,7 +1298,7 @@ function paintText(ctx, node, x, y, w, h, options = {}) {
     ctx.fillText(line, tx, ty);
     if (stroke && typeof ctx.strokeText === 'function') {
       ctx.lineWidth = Number(stroke.width) || 1;
-      ctx.strokeStyle = resolveColor(stroke.color, '#000');
+      ctx.strokeStyle = paintColor(stroke.color, style, '#000');
       ctx.strokeText(line, tx, ty);
     }
     // Decorations are positioned from the text top, so hand them the top that

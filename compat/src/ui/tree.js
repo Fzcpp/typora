@@ -11,6 +11,7 @@
  */
 
 import { specificityOf, compareCascade } from '../css/selector.js';
+import { resolveCurrentColor } from '../css/values.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
 import {
@@ -141,6 +142,18 @@ export const INHERITED_PROPS = new Set([
   'textBaseline', 'textTransform', 'textShadow', 'textStroke', 'whiteSpace',
   'visibility', 'direction', 'cursor', 'pointerEvents', 'listStyleType'
   // (listStyleType inherits: `ul { list-style-type: disc }` reaches every li.)
+]);
+
+/**
+ * Values that may contain a literal `currentColor`. Resolving them here (once,
+ * on the computed style) keeps getComputedStyle, the painter and the GL text
+ * conversion on the same colour instead of each falling back to black.
+ */
+const COLOR_VALUE_KEYS = new Set([
+  'color', 'backgroundColor', 'background', 'backgroundImage',
+  'borderColor', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor',
+  'outlineColor', 'caretColor', 'columnRuleColor', 'textDecorationColor', 'textEmphasisColor',
+  'boxShadow', 'boxShadowLayers', 'textShadow', 'textStroke', 'WebkitTextStroke'
 ]);
 
 /** Initial values used when neither the cascade nor an ancestor sets a value. */
@@ -617,7 +630,9 @@ function matchNth(args, position) {
 function matchPseudo(node, pseudo) {
   const name = pseudo.name;
   if (name === 'hover') return node._classes.has('hover');
-  if (name === 'active') return node._classes.has('active');
+  // `:active` is compiled to `.pressed` (see css/compile.js): `.active` belongs
+  // to the game's own selected-state class and must never be toggled by input.
+  if (name === 'active') return node._classes.has('pressed');
   if (name === 'focus') return !!node._focused;
   if (name === 'focus-visible' || name === 'focus-within') return !!node._focused;
   if (name === 'first-child') return elementIndex(node) === 1;
@@ -1159,6 +1174,16 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     for (const key of Object.keys(rule.style)) important.add(key);
   }
   for (const key of Object.keys(inline)) important.delete(key);
+
+  // `currentColor` is the inherited `color`, which is already final at this
+  // point (inheritance + cascade + inline + important have all been applied).
+  const currentColor = typeof computed.color === 'string' && computed.color.trim()
+    && !/^currentcolor$/i.test(computed.color.trim())
+    ? computed.color.trim()
+    : INITIAL_STYLE.color;
+  for (const key of COLOR_VALUE_KEYS) {
+    if (computed[key] != null) computed[key] = resolveCurrentColor(computed[key], currentColor);
+  }
 
   Object.defineProperty(computed, 'important', { value: important, enumerable: false, configurable: true });
   // Element-scoped custom properties, resolved against this node's cascade.

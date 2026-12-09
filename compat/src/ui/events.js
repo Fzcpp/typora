@@ -9,6 +9,7 @@
 // builds that predate it; a missing namespace member is just `undefined`, and
 // visualBoxOf falls back to the untransformed layout box.
 import * as tree from './tree.js';
+import { flushLayout } from './layout-host.js';
 
 /**
  * The painted box of a node, in the same coordinates as `node.layout`.
@@ -90,14 +91,19 @@ export function createInput(platform, getRoot, getCanvas) {
   let pressed = null;
   let pressedClass = null;
   let startPoint = null;
+  let lastPoint = null;
+  // Touch-only devices must not keep a sticky hover after a tap: there is no
+  // cursor to move away, so Chrome would not leave the control hovered either.
+  const coarsePointer = Boolean(platform.getSystemInfoSync?.().pointerCoarse);
 
   /** `:active` and `:focus` only exist if someone sets them: a tap both presses
-   *  and focuses a control, and the focus has to survive the release. */
+   *  and focuses a control, and the focus has to survive the release. The class
+   *  is `pressed`, not `active` — games use `.active` for their own state. */
   const setPressed = (node) => {
     if (pressedClass === node) return;
-    if (pressedClass) pressedClass.classList.remove('active');
+    if (pressedClass) pressedClass.classList.remove('pressed');
     pressedClass = node;
-    if (pressedClass) pressedClass.classList.add('active');
+    if (pressedClass) pressedClass.classList.add('pressed');
   };
 
   const toLocal = (event) => {
@@ -117,8 +123,30 @@ export function createInput(platform, getRoot, getCanvas) {
     if (hovered) hovered.classList.add('hover');
   };
 
+  /**
+   * Re-evaluate `:hover` against the tree that exists *now*, at the last known
+   * pointer position. A click handler may rebuild the subtree (`innerHTML=''`),
+   * which drops the hovered node and leaves `hovered` pointing at a detached
+   * node; Chrome re-evaluates the element under a stationary cursor for us.
+   */
+  const refreshHover = () => {
+    const root = getRoot();
+    if (hovered && (!root || !root.contains(hovered))) {
+      hovered.classList.remove('hover');
+      hovered = null;
+    }
+    if (coarsePointer) { setHover(null); return; }
+    if (!root || !lastPoint) return;
+    // The replacement nodes have no layout until the next frame. Hit testing
+    // them here needs the same synchronous layout a browser getBoundingClientRect
+    // would force, otherwise every box is still 0×0 and we would clear hover.
+    flushLayout();
+    setHover(nearestInteractive(hitTest(root, lastPoint.x, lastPoint.y)));
+  };
+
   platform.onTouchStart((event) => {
     const point = toLocal(event);
+    lastPoint = point;
     startPoint = point;
     const target = nearestInteractive(hitTest(getRoot(), point.x, point.y));
     pressed = target;
@@ -146,6 +174,7 @@ export function createInput(platform, getRoot, getCanvas) {
 
   platform.onTouchMove((event) => {
     const point = toLocal(event);
+    lastPoint = point;
     setHover(nearestInteractive(hitTest(getRoot(), point.x, point.y)));
     const target = pressed || nearestInteractive(hitTest(getRoot(), point.x, point.y));
     if (target) {
@@ -158,6 +187,7 @@ export function createInput(platform, getRoot, getCanvas) {
 
   platform.onTouchEnd((event) => {
     const point = toLocal(event);
+    lastPoint = point;
     const hit = nearestInteractive(hitTest(getRoot(), point.x, point.y));
     const target = pressed || hit;
     if (target) {
@@ -170,6 +200,8 @@ export function createInput(platform, getRoot, getCanvas) {
         target.dispatchEvent({ type: 'click', clientX: point.x, clientY: point.y, bubbles: true });
       }
     }
+    // Must run AFTER click: the handler may have replaced the hovered node.
+    refreshHover();
     setPressed(null);
     pressed = null;
     startPoint = null;

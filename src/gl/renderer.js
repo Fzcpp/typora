@@ -44,6 +44,7 @@ const FRAGMENT = [
   "precision highp float;",
   "uniform vec4 u_color;",
   "uniform float u_opacity;",
+  "uniform float u_covPow;",
   "uniform vec2 u_size;",
   "uniform vec2 u_r0;",
   "uniform vec2 u_r1;",
@@ -76,6 +77,8 @@ const FRAGMENT = [
   "    a = insideRounded(v_pos);",
   "  }",
   "  if (a <= 0.0) discard;",
+  // 擦除路径用 >1 的指数压低边缘部分覆盖（c=1 仍为 1，不会在边框盒内漏光）。
+  "  if (u_covPow != 1.0) a = pow(a, u_covPow);",
   "  outColor = vec4(u_color.rgb, u_color.a * a * u_opacity);",
   "}"
 ].join("\n");
@@ -96,6 +99,12 @@ const INSET_FRAGMENT = [
   "uniform vec2 u_rh1;",
   "uniform vec2 u_rh2;",
   "uniform vec2 u_rh3;",
+  // 虚线：沿边框中线（外环内缩半个边框宽）的周长参数切段，角区计入弧长，相位连续。
+  "uniform float u_dashOn;",
+  "uniform vec4 u_dash;",      // x 段长 / y 周期 / z 保留 / w 相位
+  "uniform vec2 u_pathHalf;",  // 中线圆角盒的半宽半高
+  "uniform vec2 u_pathCenter;",
+  "uniform vec2 u_pathRadius;",
   "in vec2 v_pos;",
   "out vec4 outColor;",
   "vec2 cornerRadius(vec2 p, vec2 r0, vec2 r1, vec2 r2, vec2 r3) {",
@@ -119,10 +128,40 @@ const INSET_FRAGMENT = [
   "  float d = (length(t) - 1.0) * min(r.x, r.y);",
   "  return clamp(0.5 - d, 0.0, 1.0);",
   "}",
+  // 片元在边框中线圆角路径上的弧长参数。t=0 是左上圆角在顶边的切点，顺时针推进。
+  "float dashCoverage(vec2 pos) {",
+  "  const float Q = 1.57079632679;",
+  "  vec2 p = pos - u_pathCenter;",
+  "  vec2 r = max(u_pathRadius, vec2(0.0));",
+  "  vec2 s = max(u_pathHalf - r, vec2(0.0));",
+  "  float top = 2.0 * s.x;",
+  "  float side = 2.0 * s.y;",
+  "  float arc = Q * (r.x + r.y) * 0.5;",
+  "  bool east = p.x > 0.0;",
+  "  bool south = p.y > 0.0;",
+  "  float t = 0.0;",
+  "  if (abs(p.x) <= s.x + 0.0001) {",
+  "    t = south ? (top + arc + side + arc + (s.x - p.x)) : (p.x + s.x);",
+  "  } else if (abs(p.y) <= s.y + 0.0001) {",
+  "    t = east ? (top + arc + (p.y + s.y))",
+  "            : (top + arc + side + arc + top + arc + (s.y - p.y));",
+  "  } else {",
+  "    vec2 c = vec2(east ? s.x : -s.x, south ? s.y : -s.y);",
+  "    vec2 n = vec2((p.x - c.x) / max(r.x, 0.0001), (p.y - c.y) / max(r.y, 0.0001));",
+  "    float ang = atan(n.y, n.x);",
+  "    if (east && !south) t = top + (ang + Q) / Q * arc;",
+  "    else if (east && south) t = top + arc + side + ang / Q * arc;",
+  "    else if (!east && south) t = top + arc + side + arc + top + (ang - Q) / Q * arc;",
+  "    else { if (ang < 0.0) ang += 6.28318530718; t = top + arc + side + arc + top + arc + side + (ang - 3.14159265359) / Q * arc; }",
+  "  }",
+  "  float d = mod(t + u_dash.w, u_dash.y);",
+  "  return clamp(d + 0.5, 0.0, 1.0) * clamp(u_dash.x - d + 0.5, 0.0, 1.0);",
+  "}",
   "void main() {",
   "  float outer = rounded(v_pos, u_size, u_ro0, u_ro1, u_ro2, u_ro3);",
   "  float hole = rounded(v_pos - u_holeOffset, u_holeSize, u_rh0, u_rh1, u_rh2, u_rh3);",
   "  float a = outer * (1.0 - hole);",
+  "  if (u_dashOn > 0.5) a *= dashCoverage(v_pos);",
   "  if (a <= 0.0) discard;",
   "  outColor = vec4(u_color.rgb, u_color.a * a * u_opacity);",
   "}"
@@ -408,14 +447,26 @@ export function isTransparent(color) {
 }
 
 /**
- * dashed / dotted 的「实段长 + 空段长」，按边框宽度取周期（Chrome 的口径）。
- * 无圆角的 side() 用固定 3×宽度周期（#16 的逐段吸附已对齐），这里保持一致；
- * 圆角兜底分支也复用它，避免同一条边画出两套节奏。
+ * dashed / dotted 的段长与「猜测间距」：段长 Chrome 固定为 2×边框宽（dotted 为 1×），
+ * 间距才是沿路径摊开的那一维。#16/#100 的根因就是把间距也钉成 1×宽度。
  */
 function dashPattern(width, lineStyle) {
   const unit = Math.max(1, width);
   if (lineStyle === "dotted") return [unit, unit];
   return [unit * 2, unit];
+}
+
+/**
+ * 按路径长度算真实的虚线布局：段长不变，间距 = (长度 - 段数×段长) / 间隙数。
+ * open=true 用于一条直边（首尾都封口，间隙数 = 段数-1，#16 的 760px 分隔线）；
+ * open=false 用于闭合周长（角区已计入，间隙数 = 段数，#100 的圆角槽）。
+ */
+function dashLayout(length, width, lineStyle, open) {
+  const [dashLen, guessedGap] = dashPattern(width, lineStyle);
+  const count = Math.max(1, Math.round(length / (dashLen + guessedGap)) + (open ? 1 : 0));
+  const gaps = open ? count - 1 : count;
+  const gap = gaps > 0 ? Math.max(0, (length - count * dashLen) / gaps) : 0;
+  return { dashLen, gap, period: dashLen + gap, count };
 }
 
 /** 顶层逗号切分，括号内的逗号不切。 */
@@ -641,21 +692,24 @@ function backgroundTiles(rect, size, position, repeat) {
   return tiles;
 }
 
-function parseShadow(text) {
+function parseShadow(text, currentColor) {
   const source = String(text || "");
-  const colorMatch = /(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(source);
-  const color = colorMatch ? colorMatch[1] : "rgb(0, 0, 0)";
+  // currentColor 在这里兜底：编译器/兼容层若原样烘出字面量，也要用本节点的 color
+  // 解析，而不是退回不透明黑（#67 的真黑点是黑色阴影盖住绿色核心）。
+  const colorMatch = /(rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8}|\bcurrentcolor\b)/i.exec(source);
+  let color = colorMatch ? colorMatch[1] : "rgb(0, 0, 0)";
+  if (/^currentcolor$/i.test(color)) color = currentColor || "rgb(0, 0, 0)";
   const inset = /\binset\b/.test(source);
-  const rest = source.replace(color, "").replace(/\binset\b/g, "").trim();
+  const rest = source.replace(colorMatch ? colorMatch[0] : "", "").replace(/\binset\b/g, "").trim();
   const lengths = rest.split(/\s+/).map((value) => Number.parseFloat(value)).filter(Number.isFinite);
   const [ox = 0, oy = 0, blur = 0, spread = 0] = lengths;
   return { color, ox, oy, blur, spread, inset };
 }
 
-function parseShadows(value) {
+function parseShadows(value, currentColor) {
   const text = String(value || "").trim();
   if (!text || text === "none") return [];
-  return splitTopLevel(text).map(parseShadow);
+  return splitTopLevel(text).map((part) => parseShadow(part, currentColor));
 }
 
 /**
@@ -689,6 +743,7 @@ export function createRectRenderer(gl, width, height) {
   const rectCanvas = gl.getUniformLocation(shader, "u_canvas");
   const colorLoc = gl.getUniformLocation(shader, "u_color");
   const rectOpacity = gl.getUniformLocation(shader, "u_opacity");
+  const rectCovPow = gl.getUniformLocation(shader, "u_covPow");
   const sizeLoc = gl.getUniformLocation(shader, "u_size");
   const radiusLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(shader, "u_r" + index));
   const hasRadiusLoc = gl.getUniformLocation(shader, "u_hasRadius");
@@ -713,6 +768,11 @@ export function createRectRenderer(gl, width, height) {
   const insetHoleOffset = gl.getUniformLocation(insetShader, "u_holeOffset");
   const insetHoleSize = gl.getUniformLocation(insetShader, "u_holeSize");
   const insetHoleLocs = [0, 1, 2, 3].map((index) => gl.getUniformLocation(insetShader, "u_rh" + index));
+  const insetDashOn = gl.getUniformLocation(insetShader, "u_dashOn");
+  const insetDash = gl.getUniformLocation(insetShader, "u_dash");
+  const insetPathHalf = gl.getUniformLocation(insetShader, "u_pathHalf");
+  const insetPathCenter = gl.getUniformLocation(insetShader, "u_pathCenter");
+  const insetPathRadius = gl.getUniformLocation(insetShader, "u_pathRadius");
   const insetPos = gl.getAttribLocation(insetShader, "a_pos");
   const insetMatrix = gl.getUniformLocation(insetShader, "u_matrix");
   const insetOrigin = gl.getUniformLocation(insetShader, "u_origin");
@@ -806,9 +866,13 @@ export function createRectRenderer(gl, width, height) {
     // 以前走 readPixels + texSubImage2D，每次全帧回读 + 上传，实测 7.4ms/帧
     // （首页的 .screen 覆盖全屏，backdrop-filter 每帧都要快照一次）——GPU 同步等待，
     // 是页面「点一下要等半天」的头号开销。上下文改 alpha:true 后这条路径合法。
-    bindDrawTarget();
+    // 快照只能从单采样纹理取：多重采样 FBO 上 copyTexSubImage2D 是 INVALID_OPERATION。
+    // 先解析当前帧，取完再切回主目标继续画。
+    resolveScene();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
     gl.bindTexture(gl.TEXTURE_2D, snapTexture);
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     // 三次盒式（可分离）：每档盒式沿 x / y 各一趟，三档共 6 趟，最终结果落在 backdropB。
     let source = snapTexture;
     let target = backdropA;
@@ -1027,6 +1091,39 @@ export function createRectRenderer(gl, width, height) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
+  // #17/#56：整帧必须画在多重采样目标上，否则 rotate/skew 的斜边在单采样 FBO 里
+  // 被二值判决成台阶——默认帧缓冲的 antialias 救不到它（最后一次全屏四边形
+  // 每个像素 100% 覆盖，resolve 拿不到图元边缘覆盖率）。
+  // 颜色与 stencil 都必须是多重采样附件（同一 FBO 的附件 sample 数必须一致）。
+  const msaaSamples = Math.min(8, gl.getParameter(gl.MAX_SAMPLES) || 1);
+  const makeMsaaTarget = () => {
+    if (msaaSamples <= 1) return sceneTarget;
+    const framebuffer = gl.createFramebuffer();
+    const color = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, color);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, width, height);
+    const stencil = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, width, height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    if (!ok) return sceneTarget;
+    return { framebuffer, color, stencil };
+  };
+  const mainTarget = makeMsaaTarget();
+  // MSAA → 单采样纹理：只 blit 颜色（WebGL2 不允许不同采样数之间 blit stencil）。
+  const resolveScene = () => {
+    if (mainTarget === sceneTarget) return;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, mainTarget.framebuffer);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, sceneTarget.framebuffer);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  };
+
   const textClipProgram = program(gl, VERTEX, TEXTCLIP_FRAGMENT);
   const tcRect = gl.getUniformLocation(textClipProgram, "u_rect");
   const tcSize = gl.getUniformLocation(textClipProgram, "u_size");
@@ -1071,6 +1168,8 @@ export function createRectRenderer(gl, width, height) {
 
   let currentTransform = IDENTITY_TRANSFORM;
   let currentOpacity = 1;
+  // 擦除阴影内沿时压低边缘的部分覆盖；其余绘制恒为 1。
+  let coveragePow = 1;
   const applyMatrix = (matrixLoc, originLoc) => {
     const m = currentTransform.matrix;
     gl.uniformMatrix3fv(matrixLoc, false, new Float32Array([
@@ -1098,19 +1197,28 @@ export function createRectRenderer(gl, width, height) {
     // 真圆（50% 半径）按原始分数边界 + 取整的直径：Chrome 的圆点边缘像素吸附到整
     // 像素，白色核心与参考只差几个边缘像素；用 round 会把 91.4975 压到 91、
     // 让右下的边界像素整列掉在圆外（list-markers 的横纵各差 1px）。
-    const box = isCircle && axisAligned
+    // 但左上 round + 右下 ceil 在「分数顶边 + 整数尺寸」时会拉出 10px 的盒装 9px 的
+    // 圆（#67 的橘点 [16,58.296875,9,9]），圆被纵向拉长。只在盒尺寸与直径不一致
+    // 时按直径回拉右下边界，留 list-markers 的 round+ceil 口径不动。
+    const circleW = Math.ceil(rect[2]);
+    const circleH = Math.ceil(rect[3]);
+    let box = isCircle && axisAligned
       ? [Math.round(rect[0]), Math.round(rect[1]), Math.ceil(rect[0] + rect[2]), Math.ceil(rect[1] + rect[3])]
       : (axisAligned ? snapFrame(rect) : frame(rect));
+    if (isCircle && axisAligned && (box[2] - box[0] !== circleW || box[3] - box[1] !== circleH)) {
+      box = [box[0], box[1], box[0] + circleW, box[1] + circleH];
+    }
     gl.uniform4f(rectLoc, ...box);
     gl.uniform2f(rectCanvas, width, height);
     applyMatrix(rectMatrix, rectOrigin);
-    gl.uniform2f(sizeLoc, isCircle ? Math.ceil(rect[2]) : (box[2] - box[0]), isCircle ? Math.ceil(rect[3]) : (box[3] - box[1]));
+    gl.uniform2f(sizeLoc, isCircle ? circleW : (box[2] - box[0]), isCircle ? circleH : (box[3] - box[1]));
     for (let index = 0; index < 4; index += 1) {
       gl.uniform2f(radiusLocs[index], radii[index][0], radii[index][1]);
     }
     gl.uniform1f(hasRadiusLoc, radii.some((radius) => radius[0] > 0 || radius[1] > 0) ? 1 : 0);
     gl.uniform4f(colorLoc, r, g, b, alpha);
     gl.uniform1f(rectOpacity, currentOpacity);
+    gl.uniform1f(rectCovPow, coveragePow);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
@@ -1132,7 +1240,15 @@ export function createRectRenderer(gl, width, height) {
     // 四边等宽等色的圆角边框 = 外层圆角环，内孔半径减掉线宽。
     if (radii.some((value) => value[0] > 0 || value[1] > 0) && uniformWidth && uniformColor && allSolid && solid(0)) {
       const tint = parseColorAlpha(colors[0]);
-      insetFill(rect, tint, radii, { spread: top, ox: 0, oy: 0 });
+      // Chrome 把 1px 边框吸附到整像素；insetFill() 用的是未吸附的 frame(rect)，
+      // 半像素边界就会摊成两行半色（#101/#83/#96）。只在**这条快路径**吸附：
+      // insetFill() 还服务内阴影/背景/非均匀边框，全局吸附会回归。
+      const m = currentTransform.matrix;
+      const axisAligned = m[1] === 0 && m[2] === 0 && m[0] === 1 && m[3] === 1;
+      const ringRect = axisAligned
+        ? (() => { const f = snapFrame(rect); return [f[0], f[1], f[2] - f[0], f[3] - f[1]]; })()
+        : rect;
+      insetFill(ringRect, tint, radii, { spread: top, ox: 0, oy: 0 });
       return;
     }
 
@@ -1144,6 +1260,9 @@ export function createRectRenderer(gl, width, height) {
 
     // 圆角 + 非实线 / 各边不一致：沿「外圆角环减内孔」按虚线周期切段。
     // scissor 只截取环的输出区域，不动 stencil / 裁剪链；圆角与 alpha 都不丢。
+    // 零宽边框（如 .glyph / .mark 只有 border-radius）不是这一支的活：下面四个
+    // ring() 会拿 currentColor 画出内外同半径的 0.25 alpha 弧（#93）。
+    if (!widths.some((_, index) => solid(index))) return;
     if (radii.some((value) => value[0] > 0 || value[1] > 0)) {
       const m = currentTransform.matrix;
       const axisAligned = m[1] === 0 && m[2] === 0 && m[0] === 1 && m[3] === 1;
@@ -1160,10 +1279,42 @@ export function createRectRenderer(gl, width, height) {
         left: paintWidths[3], top: paintWidths[0],
         right: paintWidths[1], bottom: paintWidths[2]
       };
+      // 同色虚线：把弧长计入周长，沿中线路径连续切段；角区不再整块画实心，
+      // 四边也不再各自从切线相位归零（#100）。
+      if (uniformColor && (styles.every((style) => style === "dashed") || styles.every((style) => style === "dotted"))) {
+        const lineStyle = styles[0];
+        const insetX = (paintWidths[3] + paintWidths[1]) / 4;
+        const insetY = (paintWidths[0] + paintWidths[2]) / 4;
+        const pathWidth = w - (paintWidths[3] + paintWidths[1]) / 2;
+        const pathHeight = h - (paintWidths[0] + paintWidths[2]) / 2;
+        const radius = [
+          Math.max(0, (radii[0][0] + radii[1][0] + radii[2][0] + radii[3][0]) / 4) - insetX,
+          Math.max(0, (radii[0][1] + radii[1][1] + radii[2][1] + radii[3][1]) / 4) - insetY
+        ];
+        const half = [pathWidth / 2, pathHeight / 2];
+        const straightX = Math.max(0, half[0] - Math.max(0, radius[0]));
+        const straightY = Math.max(0, half[1] - Math.max(0, radius[1]));
+        const arc = (Math.PI / 2) * (Math.max(0, radius[0]) + Math.max(0, radius[1])) / 2;
+        const perimeter = 4 * (straightX + straightY) + 4 * arc;
+        const layout = dashLayout(perimeter, Math.max(1, paintWidths[0]), lineStyle, false);
+        insetFill(rect, parseColorAlpha(colors[0]), radii, {
+          spread: 0, ox: 0, oy: 0, insets,
+          dash: {
+            dashLen: layout.dashLen, period: layout.period, phase: 0,
+            half, radius: [Math.max(0, radius[0]), Math.max(0, radius[1])],
+            center: [
+              x + paintWidths[3] / 2 + pathWidth / 2 - (x + w / 2),
+              y + paintWidths[0] / 2 + pathHeight / 2 - (y + h / 2)
+            ]
+          }
+        });
+        return;
+      }
       const savedScissor = gl.getParameter(gl.SCISSOR_TEST);
       const savedBox = Array.from(gl.getParameter(gl.SCISSOR_BOX));
       gl.enable(gl.SCISSOR_TEST);
       const ring = (index, sx, sy, sw, sh) => {
+        if (!solid(index) || paintWidths[index] <= 0) return;
         const tint = parseColorAlpha(colors[index]);
         if (tint[3] <= 0 || sw <= 0 || sh <= 0) return;
         const x0 = Math.max(0, Math.floor(sx));
@@ -1211,28 +1362,44 @@ export function createRectRenderer(gl, width, height) {
 
     const side = (index, points) => {
       if (!solid(index)) return;
-      if (styles[index] === "dashed") {
-        const [rx, ry, rw, rh] = [
-          Math.min(...points.map((point) => point[0])),
-          Math.min(...points.map((point) => point[1])),
-          Math.max(...points.map((point) => point[0])) - Math.min(...points.map((point) => point[0])),
-          Math.max(...points.map((point) => point[1])) - Math.min(...points.map((point) => point[1]))
-        ];
+      if (styles[index] === "dashed" || styles[index] === "dotted") {
+        const rx = Math.min(...points.map((point) => point[0]));
+        const ry = Math.min(...points.map((point) => point[1]));
+        const rw = Math.max(...points.map((point) => point[0])) - rx;
+        const rh = Math.max(...points.map((point) => point[1])) - ry;
         const width = widths[index];
         const horizontal = index === 0 || index === 2;
         const length = horizontal ? rw : rh;
-        // 固定周期 3*width（实测前 20 段与 Chrome 逐段对齐；长边上的偏差来自 Chrome 的逐段吸附，试过「按边长摊平」反而更差 702→1335px，已回退）。
-        const period = width * 3;
-        // Chrome 的虚线段会按设备像素吸附（每段取整），不这么做长边会一点点抖：
-        // border-sides 的 760px 分隔线上累积成 167 处 1px 差异。
-        for (let offset = 0; offset < length; offset += period) {
-          const dash = Math.min(width * 2, length - offset);
-          if (dash <= 0) continue;
-          const start = Math.round((horizontal ? rx : ry) + offset);
-          const end = Math.round(Math.min((horizontal ? rx : ry) + offset + dash, (horizontal ? rx + length : ry + length)));
-          const span = Math.max(0, end - start);
-          if (span <= 0) continue;
-          fill(horizontal ? [start, ry, span, rh] : [rx, start, rw, span], parseColor(colors[index]));
+        const rgba = parseColorAlpha(colors[index]);
+        const tint = [rgba[0], rgba[1], rgba[2]];
+        // 段长锁死 2×宽度，间距按边长摊成小数：760px/3px = 85×6px + 84×2.976px。
+        // 旧的「固定 9px 周期 + 逐段 round」在长边上累积出 2px 相位漂移（#16）。
+        const layout = dashLayout(length, width, styles[index], true);
+        const along = horizontal ? rx : ry;
+        const drawSpan = (from, to, coverage) => {
+          if (to <= from || coverage <= 0) return;
+          const alpha = rgba[3] * Math.min(1, coverage);
+          if (alpha <= 0) return;
+          if (horizontal) fill([along + from, ry, to - from, rh], tint, ZERO_RADII, alpha);
+          else fill([rx, along + from, rw, to - from], tint, ZERO_RADII, alpha);
+        };
+        for (let segment = 0; segment < layout.count; segment += 1) {
+          // Chrome 的虚线相位落在半像素上（首段从 -0.5 开始，正好被边框盒裁掉左边），
+          // 这样长边上的段端才会出现参考图里那些 7px 的抗锯齿段。
+          const from = segment * layout.period - 0.13;
+          const to = Math.min(from + layout.dashLen, length);
+          if (to <= from) continue;
+          let run = null;
+          for (let pixel = Math.max(0, Math.floor(from)); pixel < Math.min(length, Math.ceil(to)); pixel += 1) {
+            const coverage = Math.min(pixel + 1, to) - Math.max(pixel, from);
+            if (coverage >= 0.999) {
+              if (run == null) run = pixel;
+            } else {
+              if (run != null) { drawSpan(run, pixel, 1); run = null; }
+              drawSpan(pixel, pixel + 1, coverage);
+            }
+          }
+          if (run != null) drawSpan(run, Math.ceil(to), 1);
         }
         return;
       }
@@ -1357,7 +1524,7 @@ export function createRectRenderer(gl, width, height) {
   };
   const groupTargets = [];
   const groups = [];
-  let drawTarget = sceneTarget;
+  let drawTarget = mainTarget;
   const bindDrawTarget = () => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     gl.viewport(0, 0, width, height);
@@ -1393,7 +1560,7 @@ export function createRectRenderer(gl, width, height) {
   const popGroup = () => {
     const group = groups.pop();
     if (!group) return;
-    drawTarget = groups.length ? groups[groups.length - 1].target : sceneTarget;
+    drawTarget = groups.length ? groups[groups.length - 1].target : mainTarget;
     compositeGroup(group.target.texture, group.alpha);
   };
   const syncGroups = (ancestor) => {
@@ -1405,6 +1572,24 @@ export function createRectRenderer(gl, width, height) {
       while (groups.length) popGroup();
       pushGroup(want);
     }
+  };
+
+  // 元素自身的 opacity<1：背景/边框/文字必须先在同一个组里合成，再整组乘一次 alpha。
+  // 以前 currentOpacity 被逐图元乘，禁用按钮的文字因此偏亮偏蓝（#65）。
+  // 判定出图把同一个元素拆成「盒阶段 + 文字阶段」两趟，组要跨两趟存活，
+  // 所以按元素盒缓存，而不是用上面那个随祖先透明度开合的 syncGroups 栈。
+  const ownGroups = new Map();
+  const ownGroupOrder = [];
+  const sealOwnGroup = (group) => {
+    if (!group) return;
+    drawTarget = group.baseTarget;
+    compositeGroup(group.target.texture, group.baseAbsolute > 0 ? group.absolute / group.baseAbsolute : group.absolute);
+    ownGroups.delete(group.key);
+    const index = ownGroupOrder.indexOf(group);
+    if (index >= 0) ownGroupOrder.splice(index, 1);
+  };
+  const sealAllOwnGroups = () => {
+    for (const group of [...ownGroupOrder]) sealOwnGroup(group);
   };
 
   const composite = (texture) => {
@@ -1471,6 +1656,14 @@ export function createRectRenderer(gl, width, height) {
     // 传左上角会让「上 1px、下 2px」的边框把 2px 推到上边（kbd 的极向反了）。
     gl.uniform2f(insetHoleOffset, insets ? (left - right) / 2 : shadow.ox, insets ? (top - bottom) / 2 : shadow.oy);
     gl.uniform2f(insetHoleSize, holeW, holeH);
+    const dash = shadow.dash || null;
+    gl.uniform1f(insetDashOn, dash ? 1 : 0);
+    if (dash) {
+      gl.uniform4f(insetDash, dash.dashLen, dash.period, 0, dash.phase || 0);
+      gl.uniform2f(insetPathHalf, dash.half[0], dash.half[1]);
+      gl.uniform2f(insetPathCenter, dash.center[0], dash.center[1]);
+      gl.uniform2f(insetPathRadius, dash.radius[0], dash.radius[1]);
+    }
     gl.uniform4f(insetColor, color[0], color[1], color[2], color[3]);
     gl.uniform1f(insetOpacity, currentOpacity);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -1503,8 +1696,16 @@ export function createRectRenderer(gl, width, height) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ZERO, gl.ZERO);
+    // 按边框盒的覆盖率擦除，而不是二值清零：ZERO/ZERO 会把着色器算出的半像素
+    // 覆盖整颗丢掉，外阴影的无模糊 spread 内沿就成了硬台阶（#28）。
+    // dst *= (1 - srcAlpha) 保留部分覆盖，与 Chrome 的抗锯齿裁剪一致。
+    gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+    const savedEraseOpacity = currentOpacity;
+    currentOpacity = 1; // 擦除只看几何覆盖率，不跟随元素自身的 alpha
+    coveragePow = 4;
     fill(rect, [0, 0, 0], radii, 1);
+    coveragePow = 1;
+    currentOpacity = savedEraseOpacity;
     bindDrawTarget();
     composite(targetA.texture);
     // blurShadow 留下的 scissor 只覆盖模糊的支撑集，擦除与合成做完后要关掉。
@@ -1727,11 +1928,13 @@ export function createRectRenderer(gl, width, height) {
     clear(color) {
       // 新帧从干净的主缓冲开始；上一帧若有未闭合的组，present() 已经合掉了。
       groups.length = 0;
-      drawTarget = sceneTarget;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+      ownGroups.clear();
+      ownGroupOrder.length = 0;
+      drawTarget = mainTarget;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, mainTarget.framebuffer);
       gl.viewport(0, 0, width, height);
       gl.clearColor(color[0], color[1], color[2], 1);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     },
@@ -1743,7 +1946,10 @@ export function createRectRenderer(gl, width, height) {
      */
     present() {
       // 帧末还没闭合的 opacity 组在这里一次性合回主缓冲。
+      sealAllOwnGroups();
       while (groups.length) popGroup();
+      // 把多重采样主缓冲解析成单采样纹理，随后仍按 1:1 NEAREST 贴屏。
+      resolveScene();
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, width, height);
       gl.disable(gl.BLEND);
@@ -1779,14 +1985,36 @@ export function createRectRenderer(gl, width, height) {
       const savedTransform = currentTransform;
       const savedOpacity = currentOpacity;
       currentTransform = transform && transform.matrix ? transform : IDENTITY_TRANSFORM;
-      // ancestorOpacity 是**整组**：切到组 FBO 后组内只乘自己的 opacity，
-      // 组的 alpha 在 compositeGroup 里一次性乘。
+      // ancestorOpacity 是**整组**：切到组 FBO 后组内图元不再乘 alpha，
+      // 组的 alpha 在 compositeGroup 里一次性乘（自身 opacity 也一样，#65）。
+      const ancestor = clampOpacity(options.ancestorOpacity === undefined ? 1 : options.ancestorOpacity);
+      syncGroups(ancestor);
+      // 别人的绘制不能落进这个元素的组：组只在自己的文字趟 / 单趟结束时合回，
+      // 或帧末由 present() 兜底。这样盒阶段与文字阶段共享同一个组，只乘一次 alpha。
+      const baseTarget = drawTarget;
+      const own = clampOpacity(style.opacity);
+      const ownKey = own < 1
+        ? `${Math.round(rect[0] * 100)},${Math.round(rect[1] * 100)},${Math.round(rect[2] * 100)},${Math.round(rect[3] * 100)}|${own}`
+        : null;
+      let ownGroup = ownKey ? ownGroups.get(ownKey) : null;
+      if (ownKey && !ownGroup) {
+        const target = makeGroupTarget();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+        gl.viewport(0, 0, width, height);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+        ownGroup = { key: ownKey, target, baseTarget, absolute: ancestor * own, baseAbsolute: ancestor };
+        ownGroups.set(ownKey, ownGroup);
+        ownGroupOrder.push(ownGroup);
+      }
       const previousTarget = drawTarget;
-      syncGroups(options.ancestorOpacity === undefined ? 1 : options.ancestorOpacity);
-      currentOpacity = clampOpacity(style.opacity);
+      if (ownGroup) drawTarget = ownGroup.target;
+      else drawTarget = baseTarget;
+      bindDrawTarget();
+      currentOpacity = 1;
       if (drawTarget !== previousTarget && lastClips && lastClipTarget !== drawTarget) setClip(lastClips);
       const radii = radiusOf(style, rect);
-      const shadows = parseShadows(style.boxShadow);
+      const shadows = parseShadows(style.boxShadow, style.color);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
       if (!skipBox) {
         for (let index = shadows.length - 1; index >= 0; index -= 1) {
@@ -1852,8 +2080,14 @@ export function createRectRenderer(gl, width, height) {
           // 开着 SRC_ALPHA 写会写成预乘形态、被 composite 又乘一次（30% 白只剩 3%）。
           fill(inner, [tint[0], tint[1], tint[2]], innerRadii, tint[3]);
           gl.enable(gl.BLEND);
-          gl.blendFunc(gl.ZERO, gl.ZERO);
+          // 同 drawShadow：按覆盖率擦除（#28），半像素边界不再二值截断。
+          gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+          const savedEraseOpacity = currentOpacity;
+          currentOpacity = 1;
+          coveragePow = 4;
           fill(hole, [0, 0, 0], innerRadii, 1);
+          coveragePow = 1;
+          currentOpacity = savedEraseOpacity;
           bindDrawTarget();
           composite(targetA.texture);
           continue;
@@ -1901,6 +2135,11 @@ export function createRectRenderer(gl, width, height) {
         }
         painted = true;
       }
+      if (ownGroup && (options.skipBox === true || (!options.skipBox && !options.skipText))) {
+        sealOwnGroup(ownGroup);
+      }
+      // 未合的组留着等同一元素的文字趟，但别的元素必须画回基础缓冲。
+      if (drawTarget !== baseTarget) { drawTarget = baseTarget; bindDrawTarget(); }
       currentTransform = savedTransform;
       currentOpacity = savedOpacity;
       return painted;

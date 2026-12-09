@@ -40,6 +40,19 @@ function imageTextOf(value) {
   return parts.length ? parts.join(", ") : "none";
 }
 
+const CURRENT_COLOR_RE = /\bcurrentcolor\b/gi;
+
+/**
+ * `currentColor` 是「元素继承来的 color」，不是颜色字面量。渲染器只读 CSS 文本，
+ * 所以必须在计算样式 → 文本的边界上换成真实颜色，否则 GL 拿不到 token 就按黑画。
+ */
+function resolveCurrentColor(value, style) {
+  if (typeof value !== 'string' || !/\bcurrentcolor\b/i.test(value)) return value;
+  const raw = style && typeof style.color === 'string' ? style.color.trim() : '';
+  const color = raw && !/^currentcolor$/i.test(raw) ? raw : '#000';
+  return value.replace(CURRENT_COLOR_RE, color);
+}
+
 /** 一个键的计算值 → CSS 文本。 */
 function textOf(key, value) {
   if (value == null) return null;
@@ -149,7 +162,7 @@ export function cssStyleOf(style = {}) {
     if (typeof stroke === "object") {
       const width = Number.parseFloat(String(stroke.width));
       if (Number.isFinite(width) && width > 0) {
-        out.textStroke = { width, color: String(stroke.color == null ? "currentColor" : stroke.color) };
+        out.textStroke = { width, color: resolveCurrentColor(String(stroke.color == null ? "currentColor" : stroke.color), style) };
       }
     } else {
       out.textStroke = String(stroke);
@@ -159,6 +172,10 @@ export function cssStyleOf(style = {}) {
   // `inherit` 不是颜色值：留给上层解析（沿树继承），别当黑色画。
   for (const key of ["color", "backgroundColor", "backgroundImage"]) {
     if (out[key] === "inherit") delete out[key];
+  }
+  // 颜色 token（`currentColor`）可能藏在任何颜色型文本里：阴影、边框、渐变、文字描边。
+  for (const key of Object.keys(out)) {
+    if (typeof out[key] === "string") out[key] = resolveCurrentColor(out[key], style);
   }
   return out;
 }

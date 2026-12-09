@@ -18,7 +18,7 @@
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,7 +30,9 @@ const pixelmatchModule = requireFromTypora("pixelmatch");
 const pixelmatch = pixelmatchModule.default || pixelmatchModule;
 
 const CASE = "hover-state";
-const TARGETS = ["#target", "#mover"];
+const TARGETS = ["#target", "#mover", "#rebuild"];
+// 点击后节点自我重建：光标不动时必须重新命中新节点，而不是留在旧节点上。
+const CLICK_TARGETS = new Set(["#rebuild"]);
 const VIEWPORT = { width: 800, height: 600 };
 const PAINT_MAX = 0.005;
 const fixtureDir = path.join(root, "tools", "fixtures", CASE);
@@ -60,6 +62,15 @@ const build = spawnSync(process.execPath, [
 if (build.status !== 0) {
   console.error("[hover] 夹具构建失败");
   process.exit(2);
+}
+// build-game 只打包带 src 的脚本；夹具里「点击后重建」的内联脚本要原样追加到
+// 适配版 bundle，才能保证原版 / 适配版跑的是同一份逻辑（而不是门里注入的替身）。
+const fixtureHtml = readFileSync(path.join(fixtureDir, "index.html"), "utf8");
+const inlineScripts = [...fixtureHtml.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)]
+  .map((match) => match[1])
+  .filter((code) => code.trim());
+if (inlineScripts.length) {
+  appendFileSync(path.join(buildDir, "game.iife.js"), "\n" + inlineScripts.join("\n") + "\n");
 }
 
 // 2) 组装 typora 页面：只换引导脚本，产物原样搬过去。
@@ -168,7 +179,40 @@ const capture = async (label, url, adapted) => {
     const name = selector.replace("#", "");
     writeFileSync(path.join(shotDir, label + "-" + name + "-hover.png"), PNG.sync.write(hover));
     writeFileSync(path.join(shotDir, label + "-" + name + "-back.png"), PNG.sync.write(back));
-    frames[selector] = { hover, back, hovered };
+    const frame = { hover, back, hovered };
+
+    if (CLICK_TARGETS.has(selector)) {
+      // 记住点击前的节点：重建后 getHovered() 必须指向新节点，不能是脱树的旧节点。
+      await page.evaluate(({ selector, adapted }) => {
+        globalThis.__hoverBefore = adapted
+          ? globalThis.__typora.dom.document.querySelector(selector)
+          : document.querySelector(selector);
+      }, { selector, adapted });
+      // 鼠标停在原地（不再 move）：Chrome 会因为 DOM 换新元素重新求值 :hover。
+      await page.mouse.click(target.x, target.y);
+      await page.waitForTimeout(500);
+      frame.click = read(await page.screenshot());
+      frame.clicked = await page.evaluate(({ selector, adapted }) => {
+        if (adapted) {
+          const app = globalThis.__typora;
+          const el = app.dom.document.querySelector(selector);
+          return {
+            className: el.className,
+            hovered: app.input.getHovered() === el,
+            replaced: globalThis.__hoverBefore !== el
+          };
+        }
+        const el = document.querySelector(selector);
+        const style = getComputedStyle(el);
+        return {
+          className: el.className,
+          transform: style.transform,
+          replaced: globalThis.__hoverBefore !== el
+        };
+      }, { selector, adapted });
+      writeFileSync(path.join(shotDir, label + "-" + name + "-click.png"), PNG.sync.write(frame.click));
+    }
+    frames[selector] = frame;
   }
   await page.close();
   return { idle, frames, errors };
@@ -197,6 +241,16 @@ for (const selector of TARGETS) {
   if (!(changedPixels > 0)) failures.push(selector + " 悬停后适配版像素没变（hover 无反应）");
   if (!(hoverRatio <= PAINT_MAX)) failures.push(selector + " 悬停帧与 Chrome 不一致 " + percent(hoverRatio));
   if (!(backRatio <= PAINT_MAX)) failures.push(selector + " 移开后没回到空闲帧 " + percent(backRatio));
+
+  if (CLICK_TARGETS.has(selector)) {
+    const clickRatio = ratio(mine.click, theirs.click);
+    console.log("[hover] " + selector + " · 点击重建帧差 " + percent(clickRatio)
+      + " · 适配版 " + JSON.stringify(mine.clicked) + " · 原版 " + JSON.stringify(theirs.clicked));
+    if (!(clickRatio <= PAINT_MAX)) failures.push(selector + " 点击重建后 hover 帧与 Chrome 不一致 " + percent(clickRatio));
+    if (!mine.clicked.replaced) failures.push(selector + " 点击后节点没有被重建");
+    if (!mine.clicked.hovered) failures.push(selector + " 点击重建后 getHovered() 没指向新节点");
+    if (!/\bhover\b/.test(mine.clicked.className)) failures.push(selector + " 点击重建后新节点没有 hover 类");
+  }
 }
 
 if (adapted.errors.length) console.log("[hover] 页面报错: " + JSON.stringify(adapted.errors));

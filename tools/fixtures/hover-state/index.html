@@ -5,11 +5,46 @@
 <title>typora · hover-state</title>
 <link rel="stylesheet" href="style.css">
 <script src="case.js" defer></script>
+<style>
+/* 点击后自我重建：click 里 innerHTML='' 再建一颗新按钮，光标不动时 :hover 必须仍然命中。
+   位移 12px + 换底色，确保像素差远超 0.5% 阈值。绝对定位放在空白处，避免把夹具里
+   按钮既有的 3px 盒高残差累加到新目标上（那样会让所有帧差一起顶到 0.5% 门槛）。 */
+#rebuild-host { position: absolute; left: 400px; top: 100px; }
+.rebuild {
+  display: block;
+  width: 150px;
+  height: 40px;
+  margin-top: 0;
+  border: 0;
+  border-radius: 8px;
+  background: #7b61ff;
+  color: #fff;
+  font-weight: 700;
+}
+.rebuild:hover { transform: translateY(-12px); background: #ff9f43; }
+</style>
 </head>
 <body>
 <div class="stage">
   <button class="btn primary" id="target" type="button">开始闯关</button>
   <button class="mover" id="mover" type="button">位移</button>
+  <div id="rebuild-host"></div>
 </div>
+<script>
+// 这段内联脚本同时被 hover-check 追加到适配版 bundle 末尾，两版跑同一份逻辑。
+const rebuildHost = document.getElementById('rebuild-host');
+function makeRebuildButton() {
+  rebuildHost.innerHTML = '';
+  const button = document.createElement('button');
+  button.id = 'rebuild';
+  button.className = 'rebuild';
+  button.type = 'button';
+  button.textContent = '点击后重建';
+  button.addEventListener('click', makeRebuildButton);
+  rebuildHost.appendChild(button);
+  return button;
+}
+makeRebuildButton();
+</script>
 </body>
 </html>

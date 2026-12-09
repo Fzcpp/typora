@@ -3,30 +3,58 @@
  * T0 空壳只需要这一条；T1 起由级联与绘制接管，这里保留为兜底。
  */
 
-export function parseColorAlpha(input) {
+/**
+ * Chrome/Skia quantises alpha to 8-bit premultiplied before compositing:
+ * round(alpha * 255) / 255. Using the raw float made `.03` white composite to
+ * 18,22,27 where the browser gave 19,23,27 (and `.06` the other way round).
+ */
+function quantizeAlpha(alpha) {
+  if (!(alpha > 0)) return 0;
+  if (alpha >= 1) return 1;
+  return Math.round(alpha * 255) / 255;
+}
+
+/**
+ * `currentColor` has no colour of its own: callers that know the element's
+ * inherited colour can pass it in. The GL pipeline normally sees the token
+ * already substituted by src/page/css.js; this is the last-resort conversion.
+ */
+export function parseColorAlpha(input, currentColor = "") {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0, 0];
+  if (text === "currentcolor") {
+    const inherited = String(currentColor || "").trim();
+    return inherited && inherited.toLowerCase() !== "currentcolor"
+      ? parseColorAlpha(inherited, "#000")
+      : [0, 0, 0, 1];
+  }
   // `transparent` 是不透明黑的**反面**：解析不到就会落到函数末尾的 [0,0,0,1]，
   // 于是每个透明背景的盒子都被刷成一块黑（整页黑条就是这么来的）。
   if (text === "transparent") return [0, 0, 0, 0];
   const srgb = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)$/.exec(text);
   if (srgb) {
     const alpha = srgb[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(srgb[4])));
-    return [Number(srgb[1]), Number(srgb[2]), Number(srgb[3]), alpha];
+    return [Number(srgb[1]), Number(srgb[2]), Number(srgb[3]), quantizeAlpha(alpha)];
   }
   const rgb = parseColor(text);
   const match = /^rgba\(([^)]+)\)$/.exec(text);
   if (match) {
     const parts = match[1].split(/[ ,/]+/).filter(Boolean).map(Number);
     const alpha = Number.isFinite(parts[3]) ? Math.max(0, Math.min(1, parts[3])) : 1;
-    return [rgb[0], rgb[1], rgb[2], alpha];
+    return [rgb[0], rgb[1], rgb[2], quantizeAlpha(alpha)];
   }
   return [rgb[0], rgb[1], rgb[2], 1];
 }
 
-export function parseColor(input) {
+export function parseColor(input, currentColor = "") {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0];
+  if (text === "currentcolor") {
+    const inherited = String(currentColor || "").trim();
+    return inherited && inherited.toLowerCase() !== "currentcolor"
+      ? parseColor(inherited, "#000")
+      : [0, 0, 0];
+  }
   const srgb = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*[\d.]+)?\)$/.exec(text);
   if (srgb) return [Number(srgb[1]), Number(srgb[2]), Number(srgb[3])];
   if (text[0] === "#") {
