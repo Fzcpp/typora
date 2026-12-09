@@ -1631,6 +1631,8 @@ impl Engine {
         }
         for cell in &cells {
             if row_sizes[cell.row] > 0.0 { continue; }
+            // 跨行项不参与 per-row 的 max：它按 CSS Grid §8.5 均摊（见下面那趟）。
+            if cell.row_span > 1 { continue; }
             let height = if cell.index == ANON {
                 self.line_height_of(index, font_size)
             } else {
@@ -1647,6 +1649,35 @@ impl Engine {
             row_sizes[cell.row] = row_sizes[cell.row].max(height);
         }
 
+        // 跨行项：按跨度从小到大，把超出已占高度的部分均摊到它跨的这几行（CSS Grid §8.5 第 3 步）。
+        let mut spanning: Vec<&Cell> = cells.iter().filter(|cell| cell.row_span > 1).collect();
+        spanning.sort_by_key(|cell| cell.row_span);
+        for cell in spanning {
+            let height = if cell.index == ANON {
+                self.line_height_of(index, font_size) * cell.row_span as f32
+            } else {
+                let kid_style = self.style_of(cell.index);
+                let kid_font = self.font_size_of(cell.index, font_size);
+                match style::resolved(&style::text_of(&kid_style, "height"), 0.0, kid_font) {
+                    Some(value) => value,
+                    None => {
+                        let col_last = (cell.col + cell.col_span).min(column_sizes.len());
+                        let mut col_w = column_gap * (col_last.saturating_sub(cell.col).saturating_sub(1) as f32);
+                        for col in cell.col..col_last { col_w += column_sizes[col]; }
+                        let laid = self.layout_box(cell.index, 0.0, 0.0, col_w.max(0.0), ch, kid_font, base, None);
+                        laid.rect[3]
+                    }
+                }
+            };
+            let last = (cell.row + cell.row_span).min(row_sizes.len());
+            if last <= cell.row { continue; }
+            let mut current = row_gap * ((last - cell.row).saturating_sub(1) as f32);
+            for row in cell.row..last { current += row_sizes[row]; }
+            if height > current + 0.01 {
+                let share = (height - current) / (last - cell.row) as f32;
+                for row in cell.row..last { row_sizes[row] += share; }
+            }
+        }
                 // 剩余空间分配：`align-content` / `justify-content`。
         //
         // 默认值 normal 在 grid 里等价 stretch：**auto 轨道**吃掉剩余空间。少这一步，
@@ -1698,6 +1729,8 @@ impl Engine {
         let mut grew = false;
         for cell in &cells {
             if cell.index == ANON { continue; }
+            // 跨行项同样跳过：它的 rect[3] 是自己的高，拿来抬单行最小值会把均摊结果作废。
+            if cell.row_span > 1 { continue; }
             if !rows.get(cell.row).map(|spec| matches!(spec, TrackSpec::Auto)).unwrap_or(false) { continue; }
             let used = match self.out.get(cell.index).and_then(|slot| slot.as_ref()) {
                 Some(entry) => {
