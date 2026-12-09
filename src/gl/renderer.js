@@ -1095,7 +1095,7 @@ export function createRectRenderer(gl, width, height) {
   // 被二值判决成台阶——默认帧缓冲的 antialias 救不到它（最后一次全屏四边形
   // 每个像素 100% 覆盖，resolve 拿不到图元边缘覆盖率）。
   // 颜色与 stencil 都必须是多重采样附件（同一 FBO 的附件 sample 数必须一致）。
-  const msaaSamples = Math.min(8, gl.getParameter(gl.MAX_SAMPLES) || 1);
+  const msaaSamples = Math.min(4, gl.getParameter(gl.SAMPLES) || 1, gl.getParameter(gl.MAX_SAMPLES) || 1);
   const makeMsaaTarget = () => {
     if (msaaSamples <= 1) return sceneTarget;
     const framebuffer = gl.createFramebuffer();
@@ -1529,9 +1529,13 @@ export function createRectRenderer(gl, width, height) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     gl.viewport(0, 0, width, height);
   };
-  const compositeGroup = (texture, alpha) => {
+  const compositeGroup = (texture, alpha, region) => {
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
+    if (region) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(region[0], height - region[3], region[2] - region[0], region[3] - region[1]);
+    }
     bindDrawTarget();
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -1545,6 +1549,7 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform1f(groupAlphaLoc, alpha);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    if (region) gl.disable(gl.SCISSOR_TEST);
   };
   const pushGroup = (absolute) => {
     const depth = groups.length;
@@ -1580,10 +1585,12 @@ export function createRectRenderer(gl, width, height) {
   // 所以按元素盒缓存，而不是用上面那个随祖先透明度开合的 syncGroups 栈。
   const ownGroups = new Map();
   const ownGroupOrder = [];
+  // 每帧新建全屏 FBO 会持续分配纹理/渲染缓冲：按序号池化复用，帧末只清引用。
+  const ownGroupPool = [];
   const sealOwnGroup = (group) => {
     if (!group) return;
     drawTarget = group.baseTarget;
-    compositeGroup(group.target.texture, group.baseAbsolute > 0 ? group.absolute / group.baseAbsolute : group.absolute);
+    compositeGroup(group.target.texture, group.baseAbsolute > 0 ? group.absolute / group.baseAbsolute : group.absolute, group.region);
     ownGroups.delete(group.key);
     const index = ownGroupOrder.indexOf(group);
     if (index >= 0) ownGroupOrder.splice(index, 1);
@@ -1948,28 +1955,34 @@ export function createRectRenderer(gl, width, height) {
       // 帧末还没闭合的 opacity 组在这里一次性合回主缓冲。
       sealAllOwnGroups();
       while (groups.length) popGroup();
-      // 把多重采样主缓冲解析成单采样纹理，随后仍按 1:1 NEAREST 贴屏。
-      resolveScene();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, width, height);
+      // 主缓冲与默认帧缓冲采样数相同，直接 blit：省掉「解析到纹理 + 全屏四边形」这一遍
+      // 整帧 pass（headless/hardware 实测每帧约 20ms）。backdrop 快照仍走 resolveScene()。
       gl.disable(gl.BLEND);
-      // 帧内最后画的元素可能留下 stencil（setClip 的 EQUAL n）与 scissor：默认帧缓冲的
-      // stencil 是干净的 0，EQUAL n 会整片丢弃，屏幕直接全黑。
       gl.disable(gl.STENCIL_TEST);
       gl.disable(gl.SCISSOR_TEST);
       gl.colorMask(true, true, true, true);
-      // 贴全屏四边形，而不是 blitFramebuffer：默认帧缓冲开了 antialias（多重采样），
-      // 单采样的 FBO 往多重采样目标 blit 是 INVALID_OPERATION，屏幕会全黑。
-      // sceneTarget 的采样器设成 NEAREST，1:1 落点不重采样（LINEAR 会把整幅抹一档）。
-      gl.useProgram(compositeProgram);
-      gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
-      gl.enableVertexAttribArray(compositePos);
-      gl.vertexAttribPointer(compositePos, 2, gl.FLOAT, false, 0, 0);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
-      gl.uniform1i(compositeTex, 0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      gl.disableVertexAttribArray(compositePos);
+      // 判定出图用 alpha:false 的画布，默认帧缓冲格式与 RGBA8 渲染缓冲不兼容，
+      // blit 会 INVALID_OPERATION（整幅黑）；那条路径保留「解析到纹理 + 贴四边形」。
+      const directBlit = mainTarget !== sceneTarget && gl.getContextAttributes()?.alpha !== false;
+      if (!directBlit) {
+        // 单采样纹理不能 blit 到多重采样默认帧缓冲，仍贴全屏四边形。
+        if (mainTarget !== sceneTarget) resolveScene();
+        gl.useProgram(compositeProgram);
+        gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+        gl.enableVertexAttribArray(compositePos);
+        gl.vertexAttribPointer(compositePos, 2, gl.FLOAT, false, 0, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
+        gl.uniform1i(compositeTex, 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.disableVertexAttribArray(compositePos);
+      } else {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, mainTarget.framebuffer);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+        gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, width, height);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     },
@@ -1998,12 +2011,27 @@ export function createRectRenderer(gl, width, height) {
         : null;
       let ownGroup = ownKey ? ownGroups.get(ownKey) : null;
       if (ownKey && !ownGroup) {
-        const target = makeGroupTarget();
+        const index = ownGroupOrder.length;
+        const target = ownGroupPool[index] || (ownGroupPool[index] = makeGroupTarget());
+        // 组纹理仍是全屏（UV 映射不变），但只清/只贴元素附近：每个半透明元素都做
+        // 一遍全屏 clear+blend 是稳态 20ms/帧的来源。变换元素退化为全屏避免裁掉内容。
+        const m = currentTransform.matrix;
+        const axisAligned = m[1] === 0 && m[2] === 0 && m[0] === 1 && m[3] === 1;
+        const margin = 48; // 容纳 spread / 模糊阴影与字形出挑
+        const region = axisAligned ? [
+          Math.max(0, Math.floor(rect[0] - margin)), Math.max(0, Math.floor(rect[1] - margin)),
+          Math.min(width, Math.ceil(rect[0] + rect[2] + margin)), Math.min(height, Math.ceil(rect[1] + rect[3] + margin))
+        ] : null;
         gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
         gl.viewport(0, 0, width, height);
         gl.clearColor(0, 0, 0, 0);
+        if (region) {
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(region[0], height - region[3], region[2] - region[0], region[3] - region[1]);
+        }
         gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
-        ownGroup = { key: ownKey, target, baseTarget, absolute: ancestor * own, baseAbsolute: ancestor };
+        if (region) gl.disable(gl.SCISSOR_TEST);
+        ownGroup = { key: ownKey, target, baseTarget, absolute: ancestor * own, baseAbsolute: ancestor, region };
         ownGroups.set(ownKey, ownGroup);
         ownGroupOrder.push(ownGroup);
       }
