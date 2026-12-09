@@ -84,6 +84,17 @@ function clearDirtyTree(node) {
   for (const kid of kids) clearDirtyTree(kid);
 }
 
+/** 树上有没有未画出的改动。比重新收集样式便宜得多，且命中后一次收集可复用多帧。 */
+function treeHasDirty(node) {
+  if (!node) return false;
+  const dirty = node.dirty;
+  if (dirty && (dirty.paint || dirty.layout)) return true;
+  for (const child of node._children || node.children || []) {
+    if (treeHasDirty(child)) return true;
+  }
+  return false;
+}
+
 export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin }) {
   if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
@@ -93,6 +104,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   let textTextureVersion = -1;
   const imageCache = new Map();
   const canvasTextures = new Map();
+  // 静态 UI 的绘制清单跨帧复用：只有树里出现脏标记时才重新收集样式/文字/变换。
+  let cachedItems = null;
+  let cachedTextPlan = null;
 
   const textureForImage = (src) => {
     if (!src) return null;
@@ -141,9 +155,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     const skipBoxes = options.skipBoxes === true;
     // 图集满了才清空重来：平时保留 cell（颜色进缓存键后 cell 数成倍增长），
     // 溢出后每帧给一次重新光栅化的机会，而不是从此所有字形都消失。
-    if (atlas.overflow) atlas.reset();
-    const items = [];
-    const textPlan = [];
+    const atlasOverflow = atlas.overflow;
+    if (atlasOverflow) atlas.reset();
+    let items = cachedItems || [];
+    let textPlan = cachedTextPlan || [];
 
     // transform 的长度要 em/rem/% 上下文：字号取自己的，rem 取根的，视口取画布的。
     const rootFontSize = (() => {
@@ -230,7 +245,15 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world);
     };
 
-    collect(root, [], false, false, "#000", 1, IDENTITY);
+    // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
+    // 直接复用上一帧的 items/textPlan，省掉整棵树的样式解析与文字规划。
+    if (!cachedItems || atlasOverflow || treeHasDirty(root)) {
+      items = [];
+      textPlan = [];
+      collect(root, [], false, false, "#000", 1, IDENTITY);
+      cachedItems = items;
+      cachedTextPlan = textPlan;
+    }
 
     // 文字图集一次上传：所有行共享同一张纹理。
     // 只有真的光栅化了新字形才重传：2048² RGBA 是 16MB，每次重绘都传一遍，
@@ -254,6 +277,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
 
     const glyphsFor = (item) => {
       if (skipText) return null;
+      if (item._glyphs) return item._glyphs;
       const entry = textPlan.find((row) => row.item === item);
       if (!entry) return null;
       const quads = [];
@@ -261,7 +285,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke);
         for (const quad of run.quads) quads.push(quad);
       }
-      return { texture: textTexture, quads, clips: item.clipChain };
+      item._glyphs = { texture: textTexture, quads, clips: item.clipChain };
+      return item._glyphs;
     };
 
     renderer.clear(parseColorAlpha?.(options.background || "#000") || [0, 0, 0, 1]);
