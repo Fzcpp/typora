@@ -57,7 +57,14 @@ export async function startTypora(options = {}) {
   const wasmHref = new URL(wasmUrl, document.baseURI).href;
   const compat = await loadCompat(compatUrl);
   const compiled = await (await fetch(compiledUrl)).json();
-  const viewport = compiled.viewport || { width: window.innerWidth, height: window.innerHeight };
+  // 视口必须是**实时窗口尺寸**：它同时喂布局（vw/vh、居中）、画布大小与绘制。
+  // 以前优先取 compiled.viewport——那是构建时烘焙的 800×997，于是所有访客都按那个尺寸排，
+  // 窗口比它宽时右边整片黑、3D 画布也不跟着缩放。compiled.viewport 只留作无 window 的兜底。
+  const liveSize = () => ({
+    width: Math.max(1, Math.round(window.innerWidth || 0)) || (compiled.viewport ? compiled.viewport.width : 1),
+    height: Math.max(1, Math.round(window.innerHeight || 0)) || (compiled.viewport ? compiled.viewport.height : 1)
+  });
+  const viewport = liveSize();
 
   // 1) 屏幕画布：整页可见面就是它。
   const canvas = document.createElement("canvas");
@@ -139,10 +146,10 @@ export async function startTypora(options = {}) {
   });
 
   // 4) 绘制换成 GL2。
-  const renderer = createRectRenderer(gl, viewport.width, viewport.height);
+  let renderer = createRectRenderer(gl, viewport.width, viewport.height);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
-  const scene = createScenePainter({ renderer, viewport, styleOf: sceneStyleOf });
+  let scene = createScenePainter({ renderer, viewport, styleOf: sceneStyleOf });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
 
@@ -177,13 +184,38 @@ export async function startTypora(options = {}) {
   };
   requestAnimationFrame(frame);
 
+  // 窗口尺寸变化：视口是布局与绘制的共同输入，重排一次并重建 GL 资源。
+  // 少了它，页面只在首次加载的尺寸下正确（内嵌 iframe 拉伸、窗口拖拽、旋转都会错位）。
+  let resizeQueued = false;
+  const applyResize = () => {
+    resizeQueued = false;
+    const next = liveSize();
+    if (next.width === viewport.width && next.height === viewport.height) return;
+    viewport.width = next.width;
+    viewport.height = next.height;
+    canvas.width = next.width;
+    canvas.height = next.height;
+    canvas.style.width = next.width + "px";
+    canvas.style.height = next.height + "px";
+    renderer = createRectRenderer(gl, viewport.width, viewport.height);
+    scene = createScenePainter({ renderer, viewport, styleOf: sceneStyleOf });
+    forceLayout = true;
+    forcePaint = true;
+  };
+  window.addEventListener("resize", () => {
+    if (resizeQueued) return;
+    resizeQueued = true;
+    requestAnimationFrame(applyResize);
+  });
+
   // 5) 跑游戏脚本：原版 bundle 在 shadow 掉 DOM 全局的函数作用域里执行。
   const app = {
     engine: "typora",
     mode: "gl2-page",
-    canvas, gl, renderer, root, dom: booted.dom, platform, input,
+    canvas, gl, get renderer() { return renderer; }, root, dom: booted.dom, platform, input,
     viewport, compiled,
     refresh() { forceLayout = true; forcePaint = true; },
+    resize: applyResize,
     get lastFrame() { return lastFrame; },
     get stats() { return { layouts, paints }; }
   };
