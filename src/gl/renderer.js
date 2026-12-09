@@ -1722,8 +1722,8 @@ function radiusOf(style, rect) {
   const w = rect[2];
   const h = rect[3];
   const names = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
-  return names.map((name) => {
-    const raw = String(style[name] || "0px").trim().split(/\s+/)[0];
+  const radii = names.map((name) => {
+    const raw = String(style[name] ?? style.borderRadius ?? "0px").trim().split(/\s+/)[0];
     if (raw.endsWith("%")) {
       const pct = (Number.parseFloat(raw) || 0) / 100;
       return [pct * w, pct * h];
@@ -1731,4 +1731,12 @@ function radiusOf(style, rect) {
     const value = Number.parseFloat(raw) || 0;
     return [value, value];
   });
+  // CSS 圆角溢出时要按同一比例缩放所有半径，而不是分别把 x/y 钳到半宽/半高。
+  // 原来 6px 高、40px 半径的轨道被画成 rx=40/ry=15 的半椭圆；Chrome 是 r=15 的半圆。
+  const sumsX = [radii[0][0] + radii[1][0], radii[3][0] + radii[2][0]];
+  const sumsY = [radii[0][1] + radii[3][1], radii[1][1] + radii[2][1]];
+  let scale = 1;
+  for (const sum of sumsX) if (sum > 0) scale = Math.min(scale, w / sum);
+  for (const sum of sumsY) if (sum > 0) scale = Math.min(scale, h / sum);
+  return radii.map(([rx, ry]) => [rx * scale, ry * scale]);
 }
