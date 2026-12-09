@@ -747,8 +747,8 @@ export function installDomShim(platform, root, options = {}) {
     parent: parentObject,
     top: parentObject,
     navigator: {
-      userAgent: 'switch-runtime',
-      platform: info.platform || 'switch',
+      userAgent: 'typora-runtime',
+      platform: info.platform || 'typora',
       language: 'zh-CN',
       languages: ['zh-CN'],
       maxTouchPoints: 5,

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * 把 switch 的构建产物组装成 typora 页面。
+ * 把判定用例编译成 typora 页面。
  *
  *   node tools/build-page.mjs --case box-sizing --case inline-boxes
  *
- * 复用 switch/tools/build-game.mjs 的编译结果（compiled.json + 资源），
- * 只替换引导脚本：页面加载 typora/src/boot.js，而不是 switch 的 canvas2d 运行时。
+ * 复用本仓库兼容层的 tools/build-game.mjs 产出 compiled.json 与资源，
+ * 只把引导脚本换成 typora 的：布局走 Rust 内核，绘制走 WebGL2。
  */
 import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -13,16 +13,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
+const compatDir = path.join(root, "compat");
 
 function parseArgs(argv) {
-  const out = { cases: [], outDir: path.join(root, "out"), viewport: "800x600", layout: "local" };
+  const out = { cases: [], outDir: path.join(root, "out"), viewport: "800x600" };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.cases.push(argv[++i]);
     else if (key === "--out") out.outDir = path.resolve(argv[++i]);
     else if (key === "--viewport") out.viewport = argv[++i];
-    else if (key.startsWith("--layout=")) out.layout = key.slice("--layout=".length);
   }
   return out;
 }
@@ -31,17 +30,6 @@ const config = parseArgs(process.argv.slice(2));
 if (!config.cases.length) {
   console.error("[build] 用法: node tools/build-page.mjs --case <id> [--case <id>]");
   process.exit(2);
-}
-
-const layout = config.layout === "switch" ? "switch" : "local";
-const targetRoot = layout === "switch" ? path.join(switchDir, "build-conformance-typora") : config.outDir;
-const bootImport = layout === "switch" ? "../src/boot.js" : "../../src/boot.js";
-if (layout === "switch") {
-  // 把 typora/src 复制到 switch 的构建目录，判定集的静态服务（根在 switch）才能加载它。
-  const srcOut = path.join(targetRoot, "src");
-  rmSync(srcOut, { recursive: true, force: true });
-  mkdirSync(targetRoot, { recursive: true });
-  cpSync(path.join(root, "src"), srcOut, { recursive: true });
 }
 
 const indexHtml = (id) => [
@@ -63,31 +51,35 @@ const indexHtml = (id) => [
 
 const built = [];
 for (const id of config.cases) {
-  const sourceDir = path.join(switchDir, "conformance", "cases", id);
-  const buildDir = path.join(switchDir, "build-conformance", id);
+  const sourceDir = path.join(root, "conformance", "cases", id);
   if (!existsSync(path.join(sourceDir, "index.html"))) {
     console.error("[build] 找不到用例: " + id);
     continue;
   }
-  if (!existsSync(path.join(buildDir, "compiled.json"))) {
-    const run = spawnSync(process.execPath, [
-      path.join(switchDir, "tools", "build-game.mjs"),
-      id,
-      "--src", sourceDir,
-      "--out", buildDir,
-      "--viewport", config.viewport
-    ], { cwd: switchDir, stdio: "inherit" });
-    if (run.status !== 0) {
-      console.error("[build] switch 构建失败: " + id);
-      continue;
-    }
-  }
-  const outDir = path.join(targetRoot, id);
+  const outDir = path.join(config.outDir, id);
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
-  cpSync(buildDir, outDir, { recursive: true });
-  rmSync(path.join(outDir, "switch-boot.js"), { force: true });
-  writeFileSync(path.join(outDir, "typora-boot.js"), "import \"" + bootImport + "\";\n");
+  const run = spawnSync(process.execPath, [
+    path.join(compatDir, "tools", "build-game.mjs"),
+    id,
+    "--src", sourceDir,
+    "--out", outDir,
+    "--viewport", config.viewport
+  ], { cwd: root, stdio: "inherit" });
+  if (run.status !== 0) {
+    console.error("[build] 兼容层编译失败: " + id);
+    continue;
+  }
+  writeFileSync(path.join(outDir, "typora-boot.js"), [
+    'import { startTypora } from "../../src/page/boot.js";',
+    "await startTypora({",
+    '  compatBase: "../../compat/src",',
+    '  wasmUrl: "../../layout-kernel/dist/layout_kernel.wasm",',
+    '  compiledUrl: "./compiled.json",',
+    '  scriptUrl: "./game.iife.js"',
+    "});",
+    ""
+  ].join("\n"));
   writeFileSync(path.join(outDir, "index.html"), indexHtml(id));
   built.push({ id, outDir });
 }

@@ -879,7 +879,7 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   // 原来只有**初始编译树**在 boot 的 applyBaselineStyle 里套过这张表，运行时 createElement
   // 出来的元素一张都没有。羊了个羊的关卡卡标题是运行时创建的 <strong>，于是字重落到 400：
   // 字形细了，同一字体族的空格宽也从 3.872 变 2.555（13px），整行窄 2.63px、居中后起点右移 1.32px。
-  // 放在级联里而不是 createElement 里，是因为两个运行时（switch v1 的 js 布局与 typora 的
+  // 放在级联里而不是 createElement 里，是因为两个运行时（v1 的 js 布局与 typora 的
   // wasm 内核）都从这里取计算样式，一处补两边都生效。
   Object.assign(computed, uaStyleFor(node.tagName, node.attrs));
   for (const rule of matched) {

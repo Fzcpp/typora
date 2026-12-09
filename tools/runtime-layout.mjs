@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 运行时请求回路：真页面（真字体）→ switch 形状的树 → 真实 measure/advances →
+ * 运行时请求回路：真页面（真字体）→ 兼容层形状的树 → 真实 measure/advances →
  * buildRequest → wasm 内核 → applyBoxes，再与黄金的 layout 逐节点比。
  *
  *   node tools/runtime-layout.mjs --case text-wrap
@@ -19,9 +19,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
-const requireFromSwitch = createRequire(path.join(switchDir, "package.json"));
-const { chromium } = requireFromSwitch("playwright");
+const requireFromTypora = createRequire(path.join(root, "package.json"));
+const { chromium } = requireFromTypora("playwright");
 
 const args = { cases: [], all: false, tolerance: 0.5, verbose: false };
 for (let i = 2; i < process.argv.length; i += 1) {
@@ -55,14 +54,14 @@ const serve = (base) => (request, response) => {
 const typoraServer = createServer(serve(root));
 await new Promise((resolve) => typoraServer.listen(0, "127.0.0.1", resolve));
 const typoraPort = typoraServer.address().port;
-const caseServer = createServer(serve(path.join(switchDir, "conformance", "cases")));
+const caseServer = createServer(serve(path.join(root, "conformance", "cases")));
 await new Promise((resolve) => caseServer.listen(0, "127.0.0.1", resolve));
 const casePort = caseServer.address().port;
 
-// 交互用例：判定集在 switch/conformance/cases.json 里声明 clicks，v1 的对拍会用
+// 交互用例：判定集在 conformance/cases.json 里声明 clicks，对拍会用
 // 相同的坐标点一遍。这里必须同样点，否则抽出的运行时表是「没点过」的状态。
 const CASE_CLICKS = (() => {
-  const file = path.join(switchDir, 'conformance', 'cases.json');
+  const file = path.join(root, 'conformance', 'cases.json');
   if (!existsSync(file)) return new Map();
   const index = JSON.parse(readFileSync(file, 'utf8'));
   return new Map((index.cases || [])
@@ -104,7 +103,13 @@ for (const id of cases) {
       const { createTextMeasure } = await import(base + "/src/text/measure.js");
       const { buildRequest, applyBoxes } = await import(base + "/src/layout/rust-backend.js");
       const measure = createTextMeasure();
-      const bytes = await fetch(base + "/layout-kernel/target/wasm32-unknown-unknown/release/layout_kernel.wasm").then((r) => r.arrayBuffer());
+      // 干净克隆只有 dist 里预编译好的 wasm；target 只是本机 Rust 开发的回退。
+      let wasmResponse = await fetch(base + "/layout-kernel/dist/layout_kernel.wasm");
+      if (!wasmResponse.ok) {
+        wasmResponse = await fetch(base + "/layout-kernel/target/wasm32-unknown-unknown/release/layout_kernel.wasm");
+      }
+      if (!wasmResponse.ok) throw new Error("缺内核 wasm（dist 与 target 都取不到）");
+      const bytes = await wasmResponse.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       const api = instance.exports;
       const encoder = new TextEncoder();
@@ -165,7 +170,7 @@ for (const id of cases) {
         node.host = element;
         // replaced 元素的固有尺寸由平台层给（生产里是 dom/canvas.js 维护 intrinsicSize）。
         const tag = node.tag;
-        // 变换：矩阵与原点（生产里由 switch 的 css/transform.js 从 style 算，这里先取计算值）。
+        // 变换：矩阵与原点（生产里由兼容层的 css/transform.js 从 style 算，这里先取计算值）。
         const cs = getComputedStyle(element);
         const transform = String(cs.transform || "none");
         if (transform !== "none" && transform.indexOf("(") > 0) {

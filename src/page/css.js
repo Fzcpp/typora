@@ -1,7 +1,7 @@
 /**
  * 计算样式 → GL 渲染器认的 CSS 文本。
  *
- * switch 的 layoutStyleOf 给的是数字长度与结构化渐变（{type:'linear', stops, raw}），
+ * 兼容层的 layoutStyleOf 给的是数字长度与结构化渐变（{type:'linear', stops, raw}），
  * 而 gl/renderer.js 直接在 CSS 文本上做解析（splitTopLevel / parseLinear）。这一层只做
  * 形状转换：数字 → px、结构化图层 → 原文（raw）、其余原样。
  */
@@ -56,7 +56,7 @@ function textOf(key, value) {
 }
 
 /**
- * @param {object} style switch 的计算样式
+ * @param {object} style 兼容层的计算样式
  * @returns {object} 渲染器可直接读的样式
  */
 export function cssStyleOf(style = {}) {
@@ -68,7 +68,7 @@ export function cssStyleOf(style = {}) {
     const text = textOf(key, value);
     if (text == null) continue;
     out[key] = text;
-    // switch 里行高常存数字（px），渲染器/字体串要 "20px"；无单位倍数保持原样。
+    // 兼容层里行高常存数字（px），渲染器/字体串要 "20px"；无单位倍数保持原样。
     if (key === "lineHeight" && typeof value === "number" && value >= 4) out[key] = value + "px";
   }
   // 阴影：编译器给的是结构化对象（或 boxShadowLayers 数组），渲染器按 CSS 文本解析。

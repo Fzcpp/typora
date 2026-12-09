@@ -14,9 +14,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
-const requireFromSwitch = createRequire(path.join(switchDir, "package.json"));
-const { chromium } = requireFromSwitch("playwright");
+const requireFromTypora = createRequire(path.join(root, "package.json"));
+const { chromium } = requireFromTypora("playwright");
 
 const args = { cases: [], tolerance: 0.5 };
 for (let i = 2; i < process.argv.length; i += 1) {
@@ -43,7 +42,7 @@ const serve = (base) => (request, response) => {
   response.end(readFileSync(file));
 };
 
-const caseServer = createServer(serve(path.join(switchDir, "conformance", "cases")));
+const caseServer = createServer(serve(path.join(root, "conformance", "cases")));
 await new Promise((resolve) => caseServer.listen(0, "127.0.0.1", resolve));
 const casePort = caseServer.address().port;
 const typoraServer = createServer(serve(root));

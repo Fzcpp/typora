@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const project = path.resolve(root, "..");
 const site = path.join(project, "site");
-const { chromium } = createRequire(path.join(project, "switch", "package.json"))("playwright");
+const { chromium } = createRequire(path.join(root, "package.json"))("playwright");
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : fallback; };

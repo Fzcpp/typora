@@ -1,7 +1,7 @@
 /**
  * Rust 布局后端（typora 内核）。
  *
- * 挂在 switch 的 layout 后端注册表上：
+ * 挂在兼容层的 layout 后端注册表上：
  *   registerBackend('rust', (options) => createRustBackend(options));
  *   setDefaultBackend('rust', { kernel });
  *
@@ -32,7 +32,7 @@ const LENGTH_KEYS = new Set([
 ]);
 
 /**
- * 计算样式 → 内核认的字符串表。数字按 px 处理（switch 的 Style 存的可能是数也可能是串）。
+ * 计算样式 → 内核认的字符串表。数字按 px 处理（兼容层的 Style 存的可能是数也可能是串）。
  * @param {object} style
  */
 export function styleFor(style = {}) {
@@ -58,13 +58,13 @@ export function styleFor(style = {}) {
   for (const key of KEYS) {
     const value = style[key];
     if (value == null || value === '') continue;
-    // 只有长度类属性才补 px：switch 的计算样式存数字，给 fontWeight/opacity 也补 px 会
+    // 只有长度类属性才补 px：兼容层的计算样式存数字，给 fontWeight/opacity 也补 px 会
     // 造出非法字体串（"400px 16px sans-serif"），canvas 退回默认字体、量出的宽度差一半。
     if (typeof value !== 'number') {
       out[key] = String(value);
       continue;
     }
-    // line-height 的数字在 switch 里是 px，但 CSS 的无单位 line-height 是**倍数**：
+    // line-height 的数字在兼容层里是 px，但 CSS 的无单位 line-height 是**倍数**：
     // 原样传下去会被当成 34 倍字号（26px 字 → 884px 行盒）。小数字按倍数保留。
     if (key === 'lineHeight') {
       out[key] = value >= 4 ? value + 'px' : String(value);
@@ -189,12 +189,12 @@ export function buildRequest(root, viewport, options = {}) {
     const childPaths = new Map();
     // 文本段在 node.text 里的起点：各文本节点按顺序拼，偏移也按顺序累加。
     let textOffset = 0;
-    // childNodes 才有文本节点（switch 的 `children` 只给元素）；DOM 与 UINode 都认。
+    // childNodes 才有文本节点（兼容层的 `children` 只给元素）；DOM 与 UINode 都认。
     for (const child of node.childNodes || node.children || []) {
       if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
       const tag = String(child.tagName || child.tag || '').toLowerCase();
       if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') {
-        // switch 的 UINode 文本节点用 textContent；DOM 节点用 nodeValue。
+        // 兼容层的 UINode 文本节点用 textContent；DOM 节点用 nodeValue。
         const text = String(child.text == null ? (child.nodeValue || child.textContent || '') : child.text);
         if (!text) continue;
         const ownOffset = textOffset;
@@ -261,7 +261,7 @@ export function buildRequest(root, viewport, options = {}) {
   return { viewport: { width: viewport.width, height: viewport.height }, nodes };
 }
 
-/** 把内核结果写回树：node.layout 是 switch 绘制端与几何 getter 认的形状。 */
+/** 把内核结果写回树：node.layout 是绘制端与几何 getter 认的形状。 */
 export function applyBoxes(root, response) {
   const byPath = new Map();
   const walk = (node, path) => {

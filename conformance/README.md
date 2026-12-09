@@ -1,21 +1,21 @@
 # 机制判定集（conformance suite）
 
-一个用例 = 一页纯 HTML/CSS，只考**一个机制**。runner 把每页用 switch 编译一遍，
-再和原版页面在同一视口、同一冻结时钟下对拍，逐例给出像素差、矩形偏差、文本与
-结构差异——把「像不像」拆成可归因的机制分数。
+一个用例 = 一页纯 HTML/CSS，只考**一个机制**。runner 把每页在真 Chrome 与 typora
+内核下各跑一遍，逐例给出像素差、矩形偏差、文本与结构差异——把「像不像」拆成可归因的机制分数。
 
 ## 运行
 
 ```powershell
-node tools/conformance.mjs                      # 全部用例（也可 npm run conformance）
-node tools/conformance.mjs --only=box-sizing    # 单个（用 node 直接跑，npm run -- 在 Windows 下会丢参数）
-node tools/conformance.mjs --width 800 --height 600 --maxRatio 0.02
+$env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
+node tools/reference.mjs --all                              # 原版 Chrome 生成参考图（本地产物）
+node tools/runtime-layout.mjs --all --emit-dir out/runtime  # 真字体/真度量的运行时表
+node tools/conformance-typora.mjs                           # 判定集结论（paint + 盒 + 墨迹）
 ```
 
-runner 自己在独立进程里起静态服务器（无第三方依赖），参考页取
-`/conformance/cases/<id>/`，适配产物取 `/build-conformance/<id>/`。
-产物与截图落在 `verify-output/conformance/<id>/`，汇总在
-`verify-output/conformance/report.json`。
+参考图只由原版 Chrome 生成（`reference.mjs`），任何实现都不能自己产出期望值。
+参考页取 `conformance/cases/<id>/index.html`，参考图落在
+`verify-output/conformance/<id>/reference.png`，结论在
+`verify-output/conformance-typora/report.json`。
 
 ## 编号
 

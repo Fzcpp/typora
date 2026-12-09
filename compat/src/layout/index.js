@@ -85,7 +85,7 @@ function warnOnce(backend, error) {
   if (backend.failureReported) return;
   backend.failureReported = true;
   if (typeof console !== 'undefined' && console.warn) {
-    console.warn('[switch] ' + backend.kind + ' layout backend unavailable, using js:', error && error.message ? error.message : error);
+    console.warn('[compat] ' + backend.kind + ' layout backend unavailable, using js:', error && error.message ? error.message : error);
   }
 }
 

@@ -2,11 +2,11 @@
  * typora 的游戏运行时（页面侧）。
  *
  * 分工：
- *   编译产物 + DOM shim + 级联 + 事件  ← 兼容层（switch 的 src/，平台无关，typora 不重写）
+ *   编译产物 + DOM shim + 级联 + 事件  ← 兼容层（typora/compat/src，平台无关，typora 不重写）
  *   布局                              ← typora 的 Rust 内核（wasm）
  *   绘制                              ← typora 的 WebGL2 渲染器（src/gl/renderer.js）
  *
- * 与 switch 的 canvas2d 宿主不同：这里没有离屏 2D 画布，UI 直接由 GL2 画到屏幕画布上；
+ * 与 v1 的 canvas2d 宿主不同：这里没有离屏 2D 画布，UI 直接由 GL2 画到屏幕画布上；
  * 游戏自己的 <canvas>（three 的 #stage）每帧当纹理叠进去。
  */
 import { createRustBackend } from "../layout/rust-backend.js";
@@ -53,8 +53,8 @@ export async function startTypora(options = {}) {
   if (!compatBase) throw new Error("[typora] 缺少 compatBase");
   if (!wasmUrl) throw new Error("[typora] 缺少 wasmUrl");
 
-  // 前缀是相对**页面**写的（../src、../../switch/src），而动态 import 会按
-  // 「导入方模块」的 URL 解析——那会少掉一层目录（/typora/switch/src）。
+  // 前缀是相对**页面**写的（../src、../compat/src），而动态 import 会按
+  // 「导入方模块」的 URL 解析——那会多掉一层目录（/typora/src/compat/src）。
   // 统一先按 document.baseURI 解成绝对 URL。
   const compatUrl = new URL(String(compatBase).replace(/\/+$/, "") + "/", document.baseURI).href;
   const wasmHref = new URL(wasmUrl, document.baseURI).href;

@@ -14,11 +14,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
-const requireFromSwitch = createRequire(path.join(switchDir, "package.json"));
-const { chromium } = requireFromSwitch("playwright");
-const { PNG } = requireFromSwitch("pngjs");
-const pixelmatch = requireFromSwitch("pixelmatch");
+const requireFromTypora = createRequire(path.join(root, "package.json"));
+const { chromium } = requireFromTypora("playwright");
+const { PNG } = requireFromTypora("pngjs");
+const pixelmatch = requireFromTypora("pixelmatch");
 
 function parseArgs(argv) {
   // 总像素比之外再看最大连通块：虚线端点的抗锯齿是零散 1–3px，
@@ -48,7 +47,7 @@ function parseArgs(argv) {
 
 const config = parseArgs(process.argv.slice(2));
 const goldenFile = config.golden || path.join(root, "golden", config.case + ".json");
-const referenceFile = config.reference || path.join(switchDir, "verify-output", "conformance", config.case, "reference.png");
+const referenceFile = config.reference || path.join(root, "verify-output", "conformance", config.case, "reference.png");
 if (!existsSync(goldenFile) || !existsSync(referenceFile)) {
   console.error("[render] 缺少输入: " + (!existsSync(goldenFile) ? goldenFile : referenceFile));
   process.exit(2);

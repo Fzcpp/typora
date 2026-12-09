@@ -16,7 +16,9 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const goldenDir = path.join(root, "golden");
 const outDir = path.join(root, "out", "layout-wasm");
-const wasmFile = path.join(root, "layout-kernel", "target", "wasm32-unknown-unknown", "release", "layout_kernel.wasm");
+const distWasm = path.join(root, "layout-kernel", "dist", "layout_kernel.wasm");
+const targetWasm = path.join(root, "layout-kernel", "target", "wasm32-unknown-unknown", "release", "layout_kernel.wasm");
+const wasmFile = existsSync(distWasm) ? distWasm : targetWasm;
 
 const args = { cases: [], all: false, tolerance: 0.5 };
 for (let i = 2; i < process.argv.length; i += 1) {

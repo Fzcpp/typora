@@ -3,9 +3,9 @@
  * 把一款游戏编译成 typora 适配页。
  *
  *   node tools/build-game.mjs sheep-sheep --out ../site/typora/sheep-sheep \
- *        --runtime-prefix ../src --compat-prefix ../../../switch/src --wasm ../layout_kernel.wasm
+ *        --runtime-prefix ../src --compat-prefix ../compat/src --wasm ../layout_kernel.wasm
  *
- * 编译（HTML/CSS → compiled.json、游戏 bundle）复用 compatible 层的 tools/build-game.mjs；
+ * 编译（HTML/CSS → compiled.json、游戏 bundle）由 typora 自带的兼容层编译器完成；
  * 这里只把引导脚本换成 typora 的：布局走 Rust 内核，绘制走 WebGL2。
  */
 import { existsSync, writeFileSync } from "node:fs";
@@ -13,10 +13,10 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
+const compatDir = path.join(root, "compat");
 
 // Windows 绝对路径要先转成 file:// URL，ESM 加载器不认 "d:" 这种协议。
-const { buildGame } = await import(pathToFileURL(path.join(switchDir, "tools", "build-game.mjs")).href);
+const { buildGame } = await import(pathToFileURL(path.join(compatDir, "tools", "build-game.mjs")).href);
 
 function parseArgs(argv) {
   const config = { game: "", src: "", out: "", viewport: null, runtimePrefix: "../../src" };
@@ -44,7 +44,7 @@ const relativeImport = (fromDir, target) => {
 
 const config = parseArgs(process.argv.slice(2));
 if (!config.game) {
-  console.error("[typora-build] 用法: node tools/build-game.mjs <gameId> [--out <目录>] [--runtime-prefix ../src] [--compat-prefix ../../../switch/src] [--wasm ../layout_kernel.wasm]");
+  console.error("[typora-build] 用法: node tools/build-game.mjs <gameId> [--out <目录>] [--runtime-prefix ../src] [--compat-prefix ../compat/src] [--wasm ../layout_kernel.wasm]");
   process.exit(2);
 }
 
@@ -56,8 +56,8 @@ const result = await buildGame({
   viewport: config.viewport || undefined
 });
 
-// 兼容层：DOM shim / 级联 / 事件 / 编译产物读取都在 switch 的 src 里（平台无关）。
-const compatPrefix = trim(config.compatPrefix) || relativeImport(outDir, path.join(switchDir, "src"));
+// 兼容层：DOM shim / 级联 / 事件 / 编译产物读取都在 typora 自带的 compat/src 里（平台无关）。
+const compatPrefix = trim(config.compatPrefix) || relativeImport(outDir, path.join(compatDir, "src"));
 const runtimePrefix = trim(config.runtimePrefix) || relativeImport(outDir, path.join(root, "src"));
 const wasm = trim(config.wasm) || relativeImport(outDir, path.join(root, "layout-kernel", "dist", "layout_kernel.wasm"));
 
@@ -73,7 +73,6 @@ const bootSource = [
   ""
 ].join("\n");
 writeFileSync(path.join(outDir, "typora-boot.js"), bootSource, "utf8");
-writeFileSync(path.join(outDir, "switch-boot.js"), "// typora 页面不用 switch 的引导脚本\n", "utf8");
 writeFileSync(path.join(outDir, "index.html"), [
   "<!doctype html>",
   "<html lang=\"zh-CN\">",

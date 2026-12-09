@@ -1,26 +1,26 @@
 # typora
 
-`switch` 的下一代布局与渲染引擎：**Rust 布局内核（wasm） + WebGL2 单一渲染后端**。
-与 `../switch` 同级，独立仓库。判定语料、DOM 兼容层、构建期编译仍由 `switch` 维护。
+低多边形游戏厅的 v2 布局与渲染引擎：**Rust 布局内核（wasm） + WebGL2 单一渲染后端**。
+独立仓库，判定语料、DOM 兼容层、构建期编译都在本仓库内（`conformance/` 与 `compat/`），不依赖 v1 仓库。
 
 ## 定位
 
 重写的是**引擎实现**，不是兼容层：
 
-| 层 | switch（v1） | typora（本仓库） |
+| 层 | v1（历史） | typora（本仓库） |
 | --- | --- | --- |
 | 布局 | `src/layout/js.js`（JS） | `layout-kernel/`（Rust → `wasm32-unknown-unknown`） |
 | 绘制 | `src/ui/painter.js`（canvas2d） | `src/gl/renderer.js`（WebGL2，批处理 + 图集 + SDF 圆角） |
 | 文字 | canvas2d `fillText` | 字形图集（按文字自身颜色光栅化）+ 可选 `-webkit-text-stroke` |
 | 入口 | `src/boot.js`（`mode: gl2 / exact`） | `src/page/boot.js`（整页可见面就是 GL 画布） |
 
-**不重写**：DOM shim、级联与选择器、事件、构建期 HTML/CSS 编译、平台文字度量。这些在 `switch/src`，由本仓库直接复用。
+**不重写**：DOM shim、级联与选择器、事件、构建期 HTML/CSS 编译、平台文字度量。这些收在本仓库 `compat/src`，随 typora 一起维护。
 
 ## 运行时数据流
 
 ```text
 compiled.json ──┐
-                ├─→ switch 兼容层（树 + 级联 + 事件）
+                ├─→ 兼容层（树 + 级联 + 事件）
 game.iife.js ───┘            │
                              ▼
              buildRequest（样式 + 文本度量 + inline 序列）
@@ -44,7 +44,9 @@ game.iife.js ───┘            │
 ```powershell
 $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 
-# 判定集：97 例机制用例，与 switch 共用语料
+# 判定集：97 例机制用例，语料在本仓库 conformance/
+npm ci                                                       # 自带依赖（esbuild/playwright/pngjs/pixelmatch）
+node tools/reference.mjs --all                               # 原版 Chrome 生成参考图（verify-output/，本地产物）
 node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 运行时请求回路（真字体、真度量）
 node tools/conformance-typora.mjs                            # 结论（paint + 盒 + 墨迹重量比）
 
@@ -88,13 +90,16 @@ npm test
 
 ```text
 layout-kernel/        Rust 布局内核（src/ + dist/layout_kernel.wasm）
+compat/src/           DOM shim / 级联 / 事件 / 编译产物读取（构建期编译器在 compat/tools/）
+conformance/          97 例判定语料（cases.json / cases/ / pending/）
 src/page/boot.js      页面运行时：视口、GL 画布、帧循环、resize
 src/gl/               WebGL2 渲染器（矩形/圆角/阴影/渐变/裁剪/变换/图集）
 src/text/             文字度量与字形图集
 src/layout/           buildRequest / applyBoxes（请求与结果的桥）
-tools/                golden / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout
+tools/                golden / reference / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout
 golden/               由原版 Chrome 生成的黄金样本（任何实现都不能自己产出期望值）
-test/                 单测
+verify-output/        本地对拍产物：reference.png / 判定集结论（gitignore）
+test/                 单测（含 compat/test 的级联回归）
 ```
 
 ## 已知缺口
@@ -104,4 +109,4 @@ test/                 单测
 - `line-height: normal` 与字体的上下沿拆分在 12px 等小字号下仍有 1px 级差异
 - 还有 6 款游戏未接入（3D 场景需要 WebGL 宿主之外的处理）
 
-判定集与「哪些机制 v1 还没实现、因此暂不入册」的清单见 `../switch/conformance/pending/README.md`。
+判定集与「哪些机制还没实现、因此暂不入册」的清单见 `conformance/pending/README.md`。

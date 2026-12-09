@@ -3,16 +3,27 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "switch 的 WebGL2 与 Rust 重写引擎",
+  "description": "低多边形游戏厅的 v2 引擎：Rust 布局内核（wasm） + WebGL2 单一渲染后端，自带兼容层与判定集",
   "scripts": {
+    "test": "node --test test/color.test.mjs compat/test/cascade-runtime.test.js",
     "golden": "node tools/golden.mjs",
+    "reference": "node tools/reference.mjs",
+    "check:conformance": "node tools/conformance-typora.mjs",
+    "check:runtime": "node tools/runtime-layout.mjs --all --emit-dir out/runtime",
+    "check:hover": "node tools/hover-check.mjs",
     "check:boxes": "node tools/verify-boxes.mjs --all",
     "canary": "node tools/verify-boxes.mjs --canary",
     "render": "node tools/render-golden.mjs",
     "render:all": "node tools/render-all.mjs",
-    "test": "node --test test/color.test.mjs",
     "check:page": "node tools/page-diff.mjs",
     "check:frame": "node tools/frame-budget.mjs",
-    "check:viewport": "node tools/viewport-adapt.mjs"
+    "check:viewport": "node tools/viewport-adapt.mjs",
+    "build:game": "node tools/build-game.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "pixelmatch": "^5.3.0",
+    "playwright": "^1.55.0",
+    "pngjs": "^7.0.0"
   }
 }

@@ -23,12 +23,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const project = path.resolve(root, "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(project, "switch"));
-const require = createRequire(path.join(switchDir, "package.json"));
-const { chromium } = require("playwright");
-const { PNG } = require("pngjs");
-const pixelmatchModule = require("pixelmatch");
+const requireFromTypora = createRequire(path.join(root, "package.json"));
+const { chromium } = requireFromTypora("playwright");
+const { PNG } = requireFromTypora("pngjs");
+const pixelmatchModule = requireFromTypora("pixelmatch");
 const pixelmatch = pixelmatchModule.default || pixelmatchModule;
 
 const CASE = "hover-state";
@@ -50,15 +48,15 @@ const MIME = {
   ".svg": "image/svg+xml"
 };
 
-// 1) 夹具编译：走 switch 的构建工具，产物与真实游戏同一条链路。
+// 1) 夹具编译：走本仓库兼容层的构建工具，产物与真实游戏同一条链路。
 rmSync(buildDir, { recursive: true, force: true });
 mkdirSync(buildDir, { recursive: true });
 const build = spawnSync(process.execPath, [
-  path.join(switchDir, "tools", "build-game.mjs"), CASE,
+  path.join(root, "compat", "tools", "build-game.mjs"), CASE,
   "--src", fixtureDir,
   "--out", buildDir,
   "--viewport", VIEWPORT.width + "x" + VIEWPORT.height
-], { cwd: switchDir, stdio: "inherit" });
+], { cwd: root, stdio: "inherit" });
 if (build.status !== 0) {
   console.error("[hover] 夹具构建失败");
   process.exit(2);
@@ -68,11 +66,10 @@ if (build.status !== 0) {
 rmSync(pageDir, { recursive: true, force: true });
 mkdirSync(pageDir, { recursive: true });
 cpSync(buildDir, pageDir, { recursive: true });
-rmSync(path.join(pageDir, "switch-boot.js"), { force: true });
 writeFileSync(path.join(pageDir, "typora-boot.js"), [
   'import { startTypora } from "../../src/page/boot.js";',
   "await startTypora({",
-  '  compatBase: "../../../switch/src",',
+  '  compatBase: "../../compat/src",',
   '  wasmUrl: "../../layout-kernel/dist/layout_kernel.wasm",',
   '  compiledUrl: "./compiled.json",',
   '  scriptUrl: "./game.iife.js"',
@@ -96,12 +93,12 @@ writeFileSync(path.join(pageDir, "index.html"), [
   ""
 ].join("\n"));
 
-// 3) 静态服务：根在仓库根，typora 与 switch 两个子仓库都要能取到。
+// 3) 静态服务：根在本仓库，夹具、适配页、兼容层和 wasm 都能取到。
 const server = createServer((request, response) => {
   let url = decodeURIComponent(String(request.url || "/").split("?")[0]);
   if (url.endsWith("/")) url += "index.html";
-  const file = path.join(project, url);
-  if (!file.startsWith(project) || !existsSync(file) || statSync(file).isDirectory()) {
+  const file = path.join(root, url);
+  if (!file.startsWith(root) || !existsSync(file) || statSync(file).isDirectory()) {
     response.statusCode = 404;
     response.end("nf");
     return;
@@ -177,8 +174,8 @@ const capture = async (label, url, adapted) => {
   return { idle, frames, errors };
 };
 
-const reference = await capture("reference", "/typora/tools/fixtures/" + CASE + "/index.html", false);
-const adapted = await capture("adapted", "/typora/out/" + CASE + "/index.html", true);
+const reference = await capture("reference", "/tools/fixtures/" + CASE + "/index.html", false);
+const adapted = await capture("adapted", "/out/" + CASE + "/index.html", true);
 
 await browser.close();
 await new Promise((resolve) => server.close(resolve));

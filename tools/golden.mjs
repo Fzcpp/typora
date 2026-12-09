@@ -5,7 +5,7 @@
  *   node tools/golden.mjs --case absolute-inset --case box-sizing
  *   node tools/golden.mjs --all
  *
- * 依赖 ../switch/node_modules 里的 playwright；CHROME 可指定浏览器。
+ * 依赖本仓库 node_modules 里的 playwright；CHROME 可指定浏览器。
  * 黄金样本只能由原版 Chrome 生成，任何实现都不能自己产出期望值。
  */
 import { createRequire } from "node:module";
@@ -14,10 +14,10 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
-const casesDir = path.join(switchDir, "conformance", "cases");
-const requireFromSwitch = createRequire(path.join(switchDir, "package.json"));
-const { chromium } = requireFromSwitch("playwright");
+const conformanceDir = path.join(root, "conformance");
+const casesDir = path.join(conformanceDir, "cases");
+const requireFromTypora = createRequire(path.join(root, "package.json"));
+const { chromium } = requireFromTypora("playwright");
 
 function parseArgs(argv) {
   const out = { cases: [], width: 800, height: 600, wait: 500, outDir: path.join(root, "golden") };
@@ -47,7 +47,7 @@ if (!config.cases.length) {
 mkdirSync(config.outDir, { recursive: true });
 
 // 与判定集同一份点击序列：参考截图是点击后的状态，黄金也必须是。
-const indexFile = path.join(switchDir, "conformance", "cases.json");
+const indexFile = path.join(conformanceDir, "cases.json");
 const caseIndex = existsSync(indexFile) ? JSON.parse(readFileSync(indexFile, "utf8")) : { cases: [] };
 const clicksById = new Map(
   (caseIndex.cases || []).filter((entry) => Array.isArray(entry.clicks) && entry.clicks.length)

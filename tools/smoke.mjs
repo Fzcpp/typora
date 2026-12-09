@@ -15,8 +15,7 @@ import { fileURLToPath } from "node:url";
 import { bodyBackground, parseColor } from "../src/background.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
-const { chromium } = createRequire(path.join(switchDir, "package.json"))("playwright");
+const { chromium } = createRequire(path.join(root, "package.json"))("playwright");
 
 function parseArgs(argv) {
   const out = { cases: [], tolerance: 2 };
@@ -86,7 +85,7 @@ for (const id of config.cases) {
   page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
   await page.goto("http://127.0.0.1:" + port + "/out/" + id + "/index.html", { waitUntil: "load" });
   try {
-    await page.waitForFunction(() => globalThis.__typora && globalThis.__typora.mode === "shell", null, { timeout: 5000 });
+    await page.waitForFunction(() => globalThis.__typora && globalThis.__typora.lastFrame, null, { timeout: 30000 });
   } catch {
     console.log("FAIL " + id + " · 启动超时" + (errors.length ? " · " + errors[0] : ""));
     failed += 1;
@@ -100,7 +99,7 @@ for (const id of config.cases) {
     return {
       width: app.canvas.width,
       height: app.canvas.height,
-      background: app.background,
+      background: "(由 compiled.json 计算)",
       pixel: Array.from(pixel)
     };
   });

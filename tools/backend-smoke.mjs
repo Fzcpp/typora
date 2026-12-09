@@ -4,16 +4,18 @@
  *
  *   node tools/backend-smoke.mjs
  *
- * 证明「switch 的树 → 内核 → 树」这条管子通了；保真度另由黄金判定负责。
+ * 证明「兼容层的树 → 内核 → 树」这条管子通了；保真度另由黄金判定负责。
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildRequest, applyBoxes, createRustBackend, styleFor } from "../src/layout/rust-backend.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const wasmFile = path.join(root, "layout-kernel", "target", "wasm32-unknown-unknown", "release", "layout_kernel.wasm");
+const distWasm = path.join(root, "layout-kernel", "dist", "layout_kernel.wasm");
+const targetWasm = path.join(root, "layout-kernel", "target", "wasm32-unknown-unknown", "release", "layout_kernel.wasm");
+const wasmFile = existsSync(distWasm) ? distWasm : targetWasm;
 const bytes = readFileSync(wasmFile);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;

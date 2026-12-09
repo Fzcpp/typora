@@ -8,9 +8,9 @@
  * 数据来源全部是 typora 自己的口径：
  *  - paint：运行时表交给同一条绘制管线出图，与 Chrome 参考图比（边缘遮罩比，同 render-golden）；
  *  - 盒/文本/结构：运行时表逐节点对比黄金的 layout（黄金就是 Chrome 真盒）；
- *  - 用例编号与顺序取判定集索引 switch/conformance/cases.json，盒容差取判定集规范的 3px。
+ *  - 用例编号与顺序取判定集索引 conformance/cases.json，盒容差取判定集规范的 3px。
  *
- * 产物写到 switch/verify-output/conformance-typora/：report.json + <id>/{adapted.png,diff.png}，
+ * 产物写到 verify-output/conformance-typora/：report.json + <id>/{adapted.png,diff.png}，
  * 正是 switch-lab 看板要的形状。
  */
 import { spawnSync } from "node:child_process";
@@ -20,10 +20,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
 const runtimeDir = path.join(root, "out", "runtime");
 const goldenDir = path.join(root, "golden");
-const outDir = path.join(switchDir, "verify-output", "conformance-typora");
+const outDir = path.join(root, "verify-output", "conformance-typora");
 
 const args = { only: null };
 for (let i = 2; i < process.argv.length; i += 1) {
@@ -41,7 +40,7 @@ const inkMax = 0.5;
 // 墨迹重量比（我们 / 原版）的容差：修复后全量最大 12.7%，修复前 #91 的行带 13%～24%。
 const inkMassMax = 0.15;
 // 用例编号与顺序来自判定集索引；缺了它看板就没有编号，直接报错。
-const caseIndexPath = path.join(switchDir, "conformance", "cases.json");
+const caseIndexPath = path.join(root, "conformance", "cases.json");
 if (!existsSync(caseIndexPath)) {
   console.error("[typora] 缺用例索引：" + caseIndexPath);
   process.exit(2);

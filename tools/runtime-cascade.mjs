@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * 运行时级联回路：页面 HTML + CSS → switch 的兼容层自己解样式 → wasm 内核 → 盒。
+ * 运行时级联回路：页面 HTML + CSS → 兼容层自己解样式 → wasm 内核 → 盒。
  *
  *   node tools/runtime-cascade.mjs --case text-wrap
  *   node tools/runtime-cascade.mjs --all
  *
  * 与 runtime-layout.mjs 的区别：那边样式直接取 Chrome 的计算值（样式仍是平台给的），
- * 这里样式由 switch 的 parseFragment + compileCSS + resolveComputedStyle 解出来——
+ * 这里样式由兼容层的 parseFragment + compileCSS + resolveComputedStyle 解出来——
  * 也就是说除文字度量与绘制外，全链路都是我们自己的代码。
  *
  * 退出码：0 全过，1 有偏移，2 用法/环境错误。
@@ -18,8 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const switchDir = path.resolve(process.env.SWITCH_DIR || path.join(root, "..", "switch"));
-const { chromium } = createRequire(path.join(switchDir, "package.json"))("playwright");
+const { chromium } = createRequire(path.join(root, "package.json"))("playwright");
 
 const args = { cases: [], all: false, tolerance: 1.5, verbose: false };
 for (let i = 2; i < process.argv.length; i += 1) {
@@ -46,17 +45,14 @@ const serve = (base) => (request, response) => {
   response.setHeader("access-control-allow-origin", "*");
   response.end(readFileSync(file));
 };
-const servers = [
-  createServer(serve(root)),
-  createServer(serve(path.join(switchDir, "conformance", "cases"))),
-  createServer(serve(switchDir))
-];
+// 用例与兼容层都在本仓库里，一个静态服务就够了。
+const servers = [createServer(serve(root))];
 const ports = [];
 for (const server of servers) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   ports.push(server.address().port);
 }
-const [typoraPort, casePort, switchPort] = ports;
+const [typoraPort] = ports;
 
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
 const cases = args.all
@@ -74,14 +70,14 @@ for (const id of cases) {
   const page = await browser.newPage({ viewport: { width: golden.viewport.width, height: golden.viewport.height }, deviceScaleFactor: 1 });
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error && error.message)));
-  await page.goto("http://127.0.0.1:" + casePort + "/" + id + "/index.html", { waitUntil: "load" });
+  await page.goto("http://127.0.0.1:" + typoraPort + "/conformance/cases/" + id + "/index.html", { waitUntil: "load" });
   await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
   let report;
   try {
     await page.evaluate((dumpPath) => { window.__dumpPath = dumpPath; }, args.dump ? "body/" + args.dump : "");
-    report = await page.evaluate(async ({ typoraBase, switchBase, viewport, caseId }) => {
-      const treeApi = await import(switchBase + "/src/ui/tree.js");
-      const { compileCSS } = await import(switchBase + "/src/css/compile.js");
+    report = await page.evaluate(async ({ typoraBase, viewport, caseId }) => {
+      const treeApi = await import(typoraBase + "/compat/src/ui/tree.js");
+      const { compileCSS } = await import(typoraBase + "/compat/src/css/compile.js");
       const { createTextMeasure } = await import(typoraBase + "/src/text/measure.js");
       const { buildRequest, applyBoxes } = await import(typoraBase + "/src/layout/rust-backend.js");
       // 生产路径：构建产物 compiled.json（规则已编译）→ UINode 树。
@@ -162,7 +158,7 @@ for (const id of cases) {
         const style = node.__def ? node.__def.style || {} : {};
         const resolved = node.style || {};
         const lines = (node.lines || []).map((line) => ({ text: ownText.slice(line.start, line.end), x: line.x, width: line.width, baseline: line.baseline, starts: null }));
-        // 绘制端的样式词汇与 switch 的内部结构不同，这里做序列化：
+        // 绘制端的样式词汇与兼容层的内部结构不同，这里做序列化：
         // - background 是 {type,layers,color,raw}：颜色给 backgroundColor，
         //   有图层时把 raw 交给绘制端自己的 parseBackground 再解一遍；
         // - boxShadow 是结构体，拼回 CSS 字符串。
@@ -213,7 +209,7 @@ for (const id of cases) {
       walkFull(rootNode, "body", compiled.root);
       const dumpNode = request.nodes.find((node) => node.path === (window.__dumpPath || "")) || null;
       return { nodes: out, emit, shapes, request, rules: (compiled.rules || []).length, nodesInRequest: request.nodes.length, dump: dumpNode };
-    }, { typoraBase: "http://127.0.0.1:" + typoraPort, switchBase: "http://127.0.0.1:" + switchPort, viewport: golden.viewport, caseId: id });
+    }, { typoraBase: "http://127.0.0.1:" + typoraPort, viewport: golden.viewport, caseId: id });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 140));
     console.log(rows[rows.length - 1]);
