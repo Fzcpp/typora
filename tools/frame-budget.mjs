@@ -45,7 +45,9 @@ const budget = {
   // 实测 draw 1.7ms + backdrop 0.06ms；留出余量，超过 14ms 就是回退了。
   idleFrameP90: 14,
   // 一次状态改动只能换来一次重排。
-  mutationLayouts: 1,
+  // 纯样式类（hover/active）只改绘制属性，不该触发排版；布局属性变更仍由引擎按需排一次。
+  // 这里只钉住「不能连续重排」，0 或 1 都算通过。
+  mutationLayoutsMax: 1,
   // 点击时同样只允许 1 次重排（重绘不算：画布内容每帧都在变，那是它的语义）。
   clickLayoutsMax: 1,
   clickMedian: 30
@@ -162,7 +164,7 @@ const mutation = await page.evaluate(async () => {
   const rounds = [];
   for (let index = 0; index < 3; index += 1) {
     const before = { ...app.stats };
-    // classList 走 markDirty('style')：级联要失效、排版要重跑，是最重的一条路。
+    // 类名切换只动级联与绘制；若规则没有动到几何属性，引擎不该重排。
     if (index % 2 === 0) node.classList.add("__frame_probe_toggle");
     else node.classList.remove("__frame_probe_toggle");
     await settle(200);
@@ -207,8 +209,8 @@ if (idleFrames.p90 != null && idleFrames.p90 > budget.idleFrameP90) reasons.push
 const rounds = mutation.rounds || [];
 if (mutation.error) reasons.push(mutation.error);
 for (const [index, round] of rounds.entries()) {
-  if (round.first !== budget.mutationLayouts) reasons.push("第 " + (index + 1) + " 次改动重排 " + round.first + " 次");
-  if (round.settled !== budget.mutationLayouts) reasons.push("第 " + (index + 1) + " 次改动后持续重排到 " + round.settled + " 次");
+  if (round.first > budget.mutationLayoutsMax) reasons.push("第 " + (index + 1) + " 次改动重排 " + round.first + " 次");
+  if (round.settled > budget.mutationLayoutsMax) reasons.push("第 " + (index + 1) + " 次改动后持续重排到 " + round.settled + " 次");
 }
 if (repainted === 0) reasons.push("点击没有触发任何重绘");
 if (maxPaints > budget.clickLayoutsMax) reasons.push("单次点击重排 " + maxPaints + " 次");

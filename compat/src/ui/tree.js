@@ -211,14 +211,18 @@ export function defaultDisplay(tag) {
 export class ClassList {
   constructor(node) { this.node = node; }
   add(...names) {
+    const layout = names.some((name) => name && LAYOUT_CLASSES.has(String(name)));
     for (const name of names) {
       if (name) this.node._classes.add(String(name));
     }
     this.node.markDirty('style');
+    if (layout) this.node.markDirty('layout');
   }
   remove(...names) {
+    const layout = names.some((name) => name && LAYOUT_CLASSES.has(String(name)));
     for (const name of names) this.node._classes.delete(String(name));
     this.node.markDirty('style');
+    if (layout) this.node.markDirty('layout');
   }
   contains(name) { return this.node._classes.has(String(name)); }
   toggle(name, force) {
@@ -236,8 +240,11 @@ export class ClassList {
   get length() { return this.node._classes.size; }
   get value() { return [...this.node._classes].join(' '); }
   set value(value) {
-    this.node._classes = new Set(String(value || '').split(/\s+/).filter(Boolean));
+    const next = new Set(String(value || '').split(/\s+/).filter(Boolean));
+    const layout = [...this.node._classes, ...next].some((name) => LAYOUT_CLASSES.has(String(name)));
+    this.node._classes = next;
     this.node.markDirty('style');
+    if (layout) this.node.markDirty('layout');
   }
   toString() { return this.value; }
   [Symbol.iterator]() { return this.node._classes[Symbol.iterator](); }
@@ -703,8 +710,23 @@ function variablesFor(node, parentComputed, matched, inline) {
   }
   return vars;
 }
+/**
+ * 类名 → 是否可能改变几何。hover/active 这类只改绘制属性，切类时不必重排；
+ * 这条表在 boot 装规则时算一次，切类时只查 Set，不再解析整份计算样式。
+ */
+let LAYOUT_CLASSES = new Set();
+function rebuildLayoutClasses() {
+  const set = new Set();
+  for (const rule of ACTIVE_RULES) {
+    const style = rule.style || {};
+    if (!Object.keys(style).some((key) => LAYOUT_PROPS.has(key))) continue;
+    for (const match of String(rule.selector || '').matchAll(/\.([A-Za-z0-9_-]+)/g)) set.add(match[1]);
+  }
+  LAYOUT_CLASSES = set;
+}
 export function setActiveRules(rules) {
   ACTIVE_RULES = Array.isArray(rules) ? rules : [];
+  rebuildLayoutClasses();
 }
 
 /** `::before` / `::after` rules, produced by the same compile pass as the cascade. */
@@ -1325,18 +1347,17 @@ export class UINode {
 
   setAttribute(name, value) {
     const key = String(name);
+    if (key === 'class') { this.className = value; return; }
     if (key === 'id') this.id = String(value);
-    else if (key === 'class') this.className = value;
     else {
       this.attrs[key] = value;
       // `hidden` is a boolean attribute: presence hides the node even when the
       // value is an empty string, and games toggle it through setAttribute too.
       if (key === 'hidden') this.hidden = true;
     }
-    // Attribute selectors and attr() generated content both read this, so the
-    // change is a style change, not just a repaint.
+    // 属性选择器 / attr() 可能改变几何，沿用保守口径：样式失效且重排一次。
     this.markDirty('style');
-    this.invalidateComputed();
+    this.markDirty('layout');
   }
   getAttribute(name) {
     if (name === 'id') return this.id;
@@ -1489,11 +1510,8 @@ export class UINode {
   markDirty(kind = 'paint') {
     this.dirty[kind] = true;
     this.dirty.paint = true;
-    // A style or structural change can move boxes: a class toggle switches
-    // display or adds a generated box, and an attribute change can alter
-    // `attr()` content. The geometry flush (getBoundingClientRect) only re-runs
-    // layout when this flag is set, so those kinds have to raise it too.
-    if (kind !== 'paint') this.dirty.layout = true;
+    // 只有显式 layout 变更才需要重排；style 变更由 invalidateStyle 判定几何是否真的变了。
+    if (kind === 'layout') this.dirty.layout = true;
     // The cascade is cached per node. A class or attribute change has to drop it,
     // otherwise `paint` keeps using the style from before the change: a clicked
     // button toggled its class and the canvas showed the old frame forever.
