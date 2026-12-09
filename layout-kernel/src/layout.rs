@@ -2726,12 +2726,19 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             (None, Some(value)) => base[0] + base[2] - value - margin.right - (content_w + chrome),
             _ => base[0] + margin.left,
         };
-        let border_y = match (top, bottom) {
+        let mut border_y = match (top, bottom) {
             (Some(value), _) => base[1] + value + margin.top,
             (None, Some(value)) => base[1] + base[3] - value - margin.bottom - (content_h + chrome_v),
             _ => base[1] + margin.top,
         };
         let forced_h = if height_css.is_some() || (top.is_some() && bottom.is_some()) { Some(content_h) } else { None };
+        // 只给 bottom 且高度由内容决定：上面的 border_y 是按 auto=0 算的，直接画会把
+        // 元素顶到 bottom 位置，实际盒高再往下长出去（羊了个羊工具栏/卡槽下移、被截断）。
+        // 先在临时 y 上跑一遍拿到真实高度，再按底边对齐重排一次。
+        if top.is_none() && bottom.is_some() && forced_h.is_none() {
+            let probe = self.layout_box(index, border_x, 0.0, base[2], base[3], font, Some(base), Some((content_w, forced_h)));
+            border_y = base[1] + base[3] - bottom.unwrap() - margin.bottom - probe.rect[3];
+        }
         self.layout_box(index, border_x, border_y, base[2], base[3], font, Some(base), Some((content_w, forced_h)))
     }
 }
