@@ -10,6 +10,24 @@ import { parseColorAlpha } from "../background.js";
 import { cssStyleOf } from "./css.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
+const compose = (a, b) => [
+  a[0] * b[0] + a[2] * b[1],
+  a[1] * b[0] + a[3] * b[1],
+  a[0] * b[2] + a[2] * b[3],
+  a[1] * b[2] + a[3] * b[3],
+  a[0] * b[4] + a[2] * b[5] + a[4],
+  a[1] * b[4] + a[3] * b[5] + a[5]
+];
+/** 绕 transform-origin 变换：原点是布局盒内的点，矩阵里先把它平移进去。 */
+const aboutOrigin = (matrix, origin, layout) => {
+  const ox = layout[0] + origin[0];
+  const oy = layout[1] + origin[1];
+  return [
+    matrix[0], matrix[1], matrix[2], matrix[3],
+    matrix[4] + ox - matrix[0] * ox - matrix[2] * oy,
+    matrix[5] + oy - matrix[1] * ox - matrix[3] * oy
+  ];
+};
 const isElement = (node) => node && (node.nodeType === undefined || node.nodeType === 1);
 const isText = (node) => node && node.nodeType === 3;
 
@@ -66,7 +84,7 @@ function clearDirtyTree(node) {
   for (const kid of kids) clearDirtyTree(kid);
 }
 
-export function createScenePainter({ renderer, viewport, styleOf }) {
+export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin }) {
   if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
   }
@@ -127,13 +145,37 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
     const items = [];
     const textPlan = [];
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1) => {
+    // transform 的长度要 em/rem/% 上下文：字号取自己的，rem 取根的，视口取画布的。
+    const rootFontSize = (() => {
+      const size = Number.parseFloat(String(styleOfNode(root)?.fontSize ?? ""));
+      return Number.isFinite(size) && size > 0 ? size : 16;
+    })();
+    const worldOf = (style, geometry, parentWorld) => {
+      if (!transformMatrix) return parentWorld;
+      const raw = style.transform;
+      if (raw == null || raw === "" || raw === "none") return parentWorld;
+      const matrix = transformMatrix(style, geometry[2], geometry[3], {
+        fontSize: Number.parseFloat(String(style.fontSize ?? "")) || rootFontSize,
+        rootFontSize,
+        viewportWidth: viewport.width,
+        viewportHeight: viewport.height
+      });
+      if (!matrix) return parentWorld;
+      const origin = transformOrigin
+        ? transformOrigin(style, geometry[2], geometry[3])
+        : { x: geometry[2] / 2, y: geometry[3] / 2 };
+      return compose(parentWorld, aboutOrigin([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f], [origin.x, origin.y], geometry));
+    };
+
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY) => {
       if (!isElement(node)) return;
       const geometry = boxOf(node);
       const style = styleOfNode(node);
       if (!style.color) style.color = inheritedColor;
       const childColor = style.color;
       if (!geometry) return;
+      // 变换沿祖先合成：子元素的坐标系已经落在父元素的变换里。
+      const world = worldOf(style, geometry, parentWorld);
       // opacity 是**整组**属性：祖先的 .42 要一路乘到子树（Chrome 先把子树画进离屏缓冲再整体压暗）。
       // 只在元素自己的盒上乘时，卡的背景看起来一样（单层 alpha 相乘等价），
       // 但里面的文字与徽标仍是全亮——锁定卡的文字因此差 119/255。
@@ -145,7 +187,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
         && geometry[2] > 0 && geometry[3] > 0;
       const ownInline = String(style.display || "").includes("inline");
       const ownClip = /^(hidden|clip|auto|scroll)$/.test(String(style.overflow || "visible"))
-        ? { rect: geometry, style } : null;
+        ? { rect: geometry, style, world } : null;
       const next = ownClip ? clips.concat([ownClip]) : clips;
       const contentBox = node.contentLayout
         ? [node.contentLayout.x, node.contentLayout.y, node.contentLayout.w, node.contentLayout.h]
@@ -153,6 +195,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       if (visible) {
         const item = {
           node, geometry, content: contentBox, style, clipChain: clips,
+          transform: { matrix: world, origin: [0, 0] },
           // 只传**祖先**累积透明度；本元素自己的 opacity 由 renderer.draw 乘，避免重复。
           ancestorOpacity: inheritedOpacity,
           inlineLevel: ownInline || insideInline,
@@ -182,12 +225,12 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       const kids = (node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world);
     };
 
-    collect(root, [], false, false, "#000");
+    collect(root, [], false, false, "#000", 1, IDENTITY);
 
     // 文字图集一次上传：所有行共享同一张纹理。
     // 只有真的光栅化了新字形才重传：2048² RGBA 是 16MB，每次重绘都传一遍，
@@ -237,7 +280,7 @@ export function createScenePainter({ renderer, viewport, styleOf }) {
       const bitmap = tag === "canvas"
         ? bitmapForCanvas(item.node)
         : (tag === "img" ? bitmapForImage(item.node, item.style) : null);
-      const transform = { matrix: IDENTITY, origin: [0, 0] };
+      const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
       const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
     };

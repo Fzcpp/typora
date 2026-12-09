@@ -1,0 +1,35 @@
+/* 悬浮三件套：位移、背景、阴影。都不带 transition，鼠标到位后一帧就是终态。
+   权重刻意写成 (0,3,0)：`.btn.primary` 只有 (0,2,0)，所以三条在 Chrome 里都真的生效。
+   判定集（render-golden 路径）测不到这条——它没有鼠标，矩阵还取自 Chrome 的计算样式。 */
+body { margin: 0; padding: 40px; background: #0b0f14; font: 14px/20px sans-serif; color: #e6edf3; }
+.btn {
+  border: 1px solid rgba(180, 240, 200, .18);
+  border-radius: 12px;
+  padding: 11px 18px;
+  background: rgba(255, 255, 255, .06);
+  font-weight: 700;
+}
+.btn.primary {
+  color: #10200f;
+  border-color: transparent;
+  background: linear-gradient(135deg, #d9ffa0, #a6e15c);
+  box-shadow: 0 8px 24px rgba(120, 200, 80, .28);
+}
+.btn.primary:hover {
+  transform: translateY(-2px);
+  background: #ffd24a;
+  box-shadow: 0 12px 30px rgba(120, 200, 80, .4);
+}
+/* 大位移：只挪 2px 的按钮会被 0.5% 的像素阈值吞掉，transform 漏画就测不出来了。 */
+.mover {
+  display: block;
+  width: 120px;
+  height: 40px;
+  margin-top: 24px;
+  border: 0;
+  border-radius: 8px;
+  background: #48c0e8;
+  color: #06121a;
+  font-weight: 700;
+}
+.mover:hover { transform: translateX(80px); }

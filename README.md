@@ -58,6 +58,10 @@ node tools/frame-budget.mjs
 # 视口自适应：多尺寸 + 真实 resize，--break 可复现旧行为的失败
 node tools/viewport-adapt.mjs
 
+# 页面路径悬浮门：真实鼠标悬停，位移 / 背景 / 阴影都要和 Chrome 一致
+# （判定集测不到：它没有鼠标，transform 矩阵还取自 Chrome 的计算样式）
+node tools/hover-check.mjs
+
 # 单测
 npm test
 ```
@@ -72,12 +76,13 @@ npm test
 | 游戏 | 1440×900 | 800×997 | 主要残差 |
 | --- | --- | --- | --- |
 | 羊了个羊 | **0.36%** | 0.50% | 亚像素：`br` 之后那行低 1px、`.dot` 偏 0.28px |
-| 打砖块 | 1.89% | 1.92% | `.title-slash` 的 `skewX` + `box-shadow` 绘制 |
+| 打砖块 | 1.51% | 1.65% | `.title-slash` 的 `skewX` 已随页面路径的 transform 一起画出来 |
 | 水果忍者 | **11.86%** | 13.38% | `.eyebrow` 内容宽等；其动画画布自身噪声 1.94% |
 
 门的状态：判定集 **97/97**、运行时表 **96/97**（差 `grid-row-span` 已知 2px）、
 帧预算 PASS（空闲重排 0/s、空闲帧中位 ~7.9ms、点击中位 ~18.7ms，原版约 17ms）、
-视口自适应 PASS（3 个尺寸 + resize）。
+视口自适应 PASS（3 个尺寸 + resize）、
+页面路径悬浮门 PASS（位移 + 背景 + 阴影，与 Chrome 逐像素对拍）。
 
 ## 目录
 

@@ -58,6 +58,7 @@ canvas2d `fillText`、SVG `foreignObject`（转图片再画）、DOM 文字是�
 | 断行 / shaping | 现在由 Chrome（黄金）给行；Rust 内核要在 T3 复刻，边界由逐字符偏移判定 |
 | 图片降采样 | 只用 GL 双线性，没有 mipmap；源图远大于盒子时会比 Chrome 锐 |
 | 动画 | 只按合成器当前帧抽一次，未做时间轴回路 |
+| 命中测试与变换 | 事件层按**布局盒**命中：元素被 transform 移走后，指针落在画出来的位置上可能点不到（hover 的 2px 位移影响很小，大位移会失效） |
 | 文字裁剪 + 裁剪栈 | `background-clip:text` 的离屏目标没接裁剪栈（标题一般不被裁） |
 
 ## 下一站

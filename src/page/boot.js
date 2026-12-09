@@ -20,14 +20,15 @@ import { parseColor } from "../background.js";
 /** 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。 */
 async function loadCompat(base) {
   const at = base.replace(/\/+$/, "");
-  const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule] = await Promise.all([
+  const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule, transformModule] = await Promise.all([
     import(at + "/boot.js"),
     import(at + "/platform/browser.js"),
     import(at + "/layout/index.js"),
     import(at + "/ui/layout-host.js"),
     import(at + "/ui/painter.js"),
     import(at + "/ui/tree.js"),
-    import(at + "/ui/events.js")
+    import(at + "/ui/events.js"),
+    import(at + "/css/transform.js")
   ]);
   return {
     boot: bootModule.boot,
@@ -38,7 +39,9 @@ async function loadCompat(base) {
     setLayoutHost: hostModule.setLayoutHost,
     isDirty: dirtyModule.isDirty,
     layoutStyleOf: treeModule.layoutStyleOf,
-    createInput: eventModule.createInput
+    createInput: eventModule.createInput,
+    transformMatrix: transformModule.transformMatrix,
+    transformOrigin: transformModule.transformOrigin
   };
 }
 
@@ -149,7 +152,10 @@ export async function startTypora(options = {}) {
   let renderer = createRectRenderer(gl, viewport.width, viewport.height);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
-  let scene = createScenePainter({ renderer, viewport, styleOf: sceneStyleOf });
+  let scene = createScenePainter({
+    renderer, viewport, styleOf: sceneStyleOf,
+    transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
+  });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
 
@@ -198,7 +204,10 @@ export async function startTypora(options = {}) {
     canvas.style.width = next.width + "px";
     canvas.style.height = next.height + "px";
     renderer = createRectRenderer(gl, viewport.width, viewport.height);
-    scene = createScenePainter({ renderer, viewport, styleOf: sceneStyleOf });
+    scene = createScenePainter({
+      renderer, viewport, styleOf: sceneStyleOf,
+      transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
+    });
     forceLayout = true;
     forcePaint = true;
   };
