@@ -1,0 +1,7 @@
+body{margin:0;background:#0b0f14}
+.stage{position:relative;width:240px;height:160px;margin:20px;background:#0f1620}
+.box{position:absolute;width:120px;height:100px;border-radius:8px}
+.a{left:0;top:0;background:#e4572e;z-index:1}
+.b{left:60px;top:30px;background:#2d6cdf;z-index:3}
+.c{left:120px;top:60px;background:#2fbf71;z-index:2}
+.plain{position:absolute;left:30px;top:70px;width:120px;height:60px;background:#c9a227;z-index:0}

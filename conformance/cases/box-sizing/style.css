@@ -1,0 +1,5 @@
+body{margin:0;background:#0b0f14;color:#e6edf3;font:12px sans-serif}
+.row{display:flex;gap:12px;padding:16px}
+.box{width:120px;height:40px;padding:10px;border:5px solid #ff9f43;background:#1b2430;box-sizing:content-box}
+.box.bb{box-sizing:border-box}
+.tag{margin:16px 0 0 16px;color:#8b98a5}

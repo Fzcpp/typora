@@ -1,0 +1,26 @@
+/* 常见控件都用元素搭出来（按钮/开关/标签页/进度条/复选框/角标）。
+   面板本身用纵向 flex 排：不引入 inline 行盒与基线游戏，让这个用例只考控件本身。
+   复选框用 appearance: none 去掉系统控件，两侧才都是我们画的方块。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/16px monospace; }
+.panel { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin: 12px; width: 420px; }
+.row { display: flex; gap: 8px; }
+.btn { display: block; padding: 8px 14px; border: 0; border-radius: 8px;
+  background: #1b2632; color: #cfe3f5; font: 700 13px/16px monospace; }
+.btn.primary { background: #2d6cdf; color: #ffffff; }
+.btn.ghost { background: transparent; border: 1px solid #2d3f52; }
+.btn:disabled { background: #16202b; color: #4b5a6b; }
+.switch { position: relative; display: block; width: 44px; height: 24px; border-radius: 12px; background: #1b2632; }
+.switch.is-on { background: #2fbf71; }
+.switch .knob { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+  background: #e8eef6; }
+.switch.is-on .knob { left: 23px; }
+.tabs { display: flex; gap: 6px; }
+.tab { display: block; padding: 6px 12px; border-radius: 8px; background: #16202b; color: #8fa3b8; }
+.tab.is-active { background: #35e0ff; color: #0b0f14; }
+.bar { display: block; width: 240px; height: 10px; border-radius: 5px; background: #1b2632; }
+.bar .fill { display: block; width: 62%; height: 10px; border-radius: 5px; background: #ffb03a; }
+.check { display: flex; align-items: center; gap: 6px; }
+.check input { appearance: none; -webkit-appearance: none; width: 14px; height: 14px;
+  border: 1px solid #4b5a6b; border-radius: 4px; background: #0b0f14; }
+.check input:checked { background: #2fbf71; border-color: #2fbf71; }
+.badge { display: block; padding: 2px 8px; border-radius: 999px; background: #ff6b6b; color: #0b0f14; font-weight: 700; }

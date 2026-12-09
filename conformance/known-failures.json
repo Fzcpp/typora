@@ -1,0 +1,6 @@
+{
+  "block-auto-height": "块级 auto 高度：容器里同时有替换元素（canvas）与跨行 flex 子节点时，容器的测量高度按「3 行」算（754.4），实际排好只有 354；子节点位置正确，只有容器盒子多 400.4。paint 0.00%，仅 rects 命中。",
+  "canvas-in-frame": "画布在「变换 + 圆角 + overflow:hidden + 边框」的框里：参考的 canvas client rect 含祖先变换（125.29×88.18），我们只报自身变换后的 120×80；像素差 1.73% 集中在画布区域，说明合成结果与旋转/裁切的关系还没对上。",
+  "table-cell-flex": "表格单元格里的 flex 行：列宽要取单元格内容的 max-content，而参考取到的是 flex 行里文字不换行时的宽度（.td.wide 291px），我们按可换行算成 86px，整表列宽分配跟着错（maxΔ 204.8）。",
+  "ui-animation": "CSS keyframes 不渲染：@keyframes 只被编译进产物，布局与绘制都没有人应用它。paused + animation-delay:-0.5s 时参考渲染 0.5s 那一帧（pulse 28×28、slide 位移 60px），我们保持基态（40×40、位移 0），像素差 11.8%。"
+}

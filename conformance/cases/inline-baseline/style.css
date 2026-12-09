@@ -1,0 +1,6 @@
+body{margin:0;padding:20px;background:#0b0f14;color:#e6edf3;font:14px/22px sans-serif}
+.row{margin-bottom:18px}
+.badge{display:inline-block;height:30px;line-height:30px;padding:0 12px;border-radius:8px;background:#2d6cdf;font-size:12px;vertical-align:middle}
+.top{vertical-align:top}
+.bottom{vertical-align:bottom}
+.big{font-size:30px}

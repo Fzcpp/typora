@@ -1,0 +1,5 @@
+/* `margin-left/right: auto` 于定宽/受限宽的块级盒 = 水平居中（CSS 2.1 §10.3.3）。
+   羊了个羊的 .tagline 是 `max-width:540px; margin:0 auto`：不居中就整体贴左。 */
+body { margin: 0; background: #0b0f14; color: #e8eef6; }
+.wrap { width: 700px; margin: 40px; background: #1a2430; padding: 10px 0; }
+.lead { max-width: 540px; margin: 0 auto; font: 15px/1.6 sans-serif; text-align: center; }

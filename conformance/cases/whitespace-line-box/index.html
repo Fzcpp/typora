@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · whitespace-line-box</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<!-- 真实页面的标题是这么写的：span 之间有换行与缩进。 -->
+<p class="tight"><span class="a">打砖</span>
+      <span class="b">块</span></p>
+<!-- 对照组：同样的盒子，行内只差「没有空白文本段」。 -->
+<p class="tight"><span class="a">打砖</span><span class="b">块</span></p>
+</body>
+</html>

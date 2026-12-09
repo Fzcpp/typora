@@ -1,0 +1,9 @@
+/* `[disabled]` 是作者样式里的属性选择器：脚本改 `.disabled` 必须反射回属性，
+   否则取消禁用的按钮永远灰着、禁用的按钮永远亮着。 */
+[disabled] { opacity: .35; background: #2a3340; color: #7d8899; }
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 12px; padding: 12px; }
+.btn {
+  padding: 10px 16px; border-radius: 9px; border: 1px solid #3a4552;
+  background: #2d6cdf; color: #eef4fb; font: 14px/1.4 "Segoe UI", sans-serif;
+}

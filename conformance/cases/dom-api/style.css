@@ -1,0 +1,9 @@
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/1.4 monospace; }
+#stage { margin: 12px; }
+#cells { display: flex; gap: 4px; margin-top: 12px; }
+/* 一格 = 80x160 = 12800 像素 = 视口的 2.7%：任何一条断言失败都会超过 2% 阈值，
+   不会因为「只有一格不对」被判定集放过。 */
+.cell { width: 80px; height: 160px; display: flex; align-items: center; justify-content: center;
+  color: #0b0f14; font: 700 20px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }

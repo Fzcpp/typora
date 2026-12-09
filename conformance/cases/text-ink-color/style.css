@@ -1,0 +1,17 @@
+/* 文字墨迹的**重量**必须跟文字色走。
+   图集若一律用白字在透明底上光栅化，Skia 的覆盖率会按填充色分档（实测 15px 同一行文字）：
+   白/浅灰 1.000 · 黄/青/绿 1.053 · 薄荷/橙/紫 1.116 · 蓝/灰 1.175 · 红 1.232 · 深绿/近黑 1.296。
+   羊了个羊标语（薄荷 #a8bdb2）因此墨迹偏重 11.6%，与页面实测 +13.4% 吻合。
+   .white 是对照组：文字色即白色时图集与文字色一致，不该有偏差。 */
+body {
+  margin: 0; background: #000; color: #fff;
+  font: 15px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+.ink { margin: 14px 16px; }
+.red { color: #ff4d4d; }
+.blue { color: #4d8dff; }
+.mint { color: #a8bdb2; }
+.big { color: #a8bdb2; font-size: 24px; }
+.white { color: #ffffff; }
+/* 块级即可：inline-block 会撞上「原子行内盒与兄弟的外边距不折叠」，那是另一个机制。 */
+.dark { color: #10200f; background: #e8f5e0; padding: 2px 8px; }

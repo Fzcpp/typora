@@ -1,0 +1,7 @@
+/* 只给一侧尺寸时按比例推另一侧；content-box 与 border-box 下比例的基准
+   不同；带边框时边框不参与比例。 */
+body { margin: 0; background: #0b0f14; }
+.wide { width: 160px; aspect-ratio: 16 / 9; margin: 12px; background: #2d6cdf; }
+.tall { height: 72px; aspect-ratio: 1; margin: 12px; background: #2fbf71; }
+.framed { width: 120px; aspect-ratio: 1; margin: 12px; box-sizing: border-box;
+  border: 6px solid #ff9f43; background: #b18cff; }

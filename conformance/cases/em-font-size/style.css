@@ -1,0 +1,8 @@
+/* kbd 的 font-size: .8em 要按父字号换算：解析不到就是键帽里的字和盒子都偏大。 */
+kbd {
+  display: inline-block; padding: 1px 6px; border: 1px solid #3a4552;
+  border-bottom-width: 2px; border-radius: 6px; background: rgba(255, 255, 255, .06);
+  font-size: .8em; line-height: 1.4; color: #a8bdb2;
+}
+body { margin: 0; background: #0b0f14; color: #e8eef6; font: 14px/1.6 "Segoe UI", sans-serif; }
+.hint { margin: 16px; }

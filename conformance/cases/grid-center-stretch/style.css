@@ -1,0 +1,7 @@
+/* 定高的 grid 容器里，单一 auto 轨道要按 align-content:normal（≈stretch）吃满，
+   place-items:center 再把它居中。羊了个羊的 .screen 正是这个结构：
+   少了轨道拉伸，卡片会贴到容器顶部（y=24 而不是居中）。 */
+body { margin: 0; background: #0b0f14; color: #e8eef6; }
+.stage { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; }
+.card { width: 300px; padding: 20px; background: #1a2430; border-radius: 12px; font: 14px/1.5 sans-serif; text-align: center; }
+.card p { margin: 0; }

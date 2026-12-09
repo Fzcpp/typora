@@ -1,0 +1,5 @@
+/* 行文本要按**码点**切，不是 UTF-16 下标：emoji 是代理对，按 JS 下标切会少一个字。
+   羊了个羊的关卡卡副标题是 `🔒 未解锁`，切错就显示成「🔒 未解」。 */
+body { margin: 0; background: #0b0f14; color: #e8eef6; }
+.card { width: 160px; margin: 40px; padding: 14px; background: #1a2430; border-radius: 12px; text-align: center; }
+.card small { display: block; color: #a8bdb2; font-size: 12px; line-height: 1.4; }

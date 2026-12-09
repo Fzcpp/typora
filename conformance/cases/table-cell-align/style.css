@@ -1,0 +1,14 @@
+/* 单元格把内容对齐到行里：top / middle / bottom 各一格，行高由最高的格子决定。
+   第二张表故意不写 display: table-row / table-cell，考匿名表格盒：块子元素
+   各成一行，而不是被丢掉或横排。 */
+body { margin: 0; background: #0b0f14; }
+.tbl { display: table; width: 360px; margin: 12px; }
+.tr { display: table-row; }
+.td { display: table-cell; width: 120px; padding: 6px; background: #121a2a; vertical-align: top; }
+.td.mid { vertical-align: middle; background: #16202c; }
+.td.bot { vertical-align: bottom; background: #1a2430; }
+.tall { width: 40px; height: 96px; background: #2d6cdf; }
+.short { width: 40px; height: 24px; background: #2fbf71; }
+.anon { display: table; width: 240px; margin: 12px; }
+.anon .box { width: 60px; height: 20px; background: #ff9f43; }
+.anon .second { background: #b18cff; }

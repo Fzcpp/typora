@@ -1,0 +1,16 @@
+/* 外阴影只画在**边框盒之外**：CSS 背景与边框规范要求「阴影在内侧被边框盒裁掉」。
+   羊了个羊的菜单面板是 box-shadow: 0 26px 70px rgba(0,0,0,.45)，而它的背景又是
+   92% 半透明的渐变——阴影一旦漏进内部，就会从半透明背景里透出暗色。
+   实测面板内部（完全没有子节点的横带）两侧稳定差 6，面板外围反而偏亮 5～7，
+   正是「内部漏画 + 外部模糊核偏紧」两个症状。 */
+body { margin: 0; background: #0b0f14; }
+.backdrop {
+  position: absolute; left: 40px; top: 40px; width: 420px; height: 300px;
+  background: rgb(160, 176, 133);
+}
+.panel {
+  position: absolute; left: 110px; top: 80px; width: 200px; height: 120px;
+  border-radius: 18px;
+  background: linear-gradient(160deg, rgba(20, 42, 36, .92), rgba(11, 26, 23, .9));
+  box-shadow: 0 26px 70px rgba(0, 0, 0, .45);
+}

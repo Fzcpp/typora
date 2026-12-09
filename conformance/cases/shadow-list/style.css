@@ -1,0 +1,18 @@
+/* 多重阴影 + 渐变底（羊了个羊的「开始闯关」就是这种组合）：
+   只解析第一层、丢掉 inset，或者渐变盖住阴影，按钮就没有泛光。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 20px; padding: 24px; align-items: center; }
+.glow {
+  width: 131px; height: 52px; border-radius: 14px;
+  background: linear-gradient(135deg, #a6e15c, #d6ff7a);
+  box-shadow: 0 8px 22px rgba(120, 200, 80, .32), inset 0 1px 0 rgba(255, 255, 255, .55);
+}
+.double {
+  width: 80px; height: 52px; border-radius: 10px; background: #1a2430;
+  box-shadow: 0 0 0 2px #2d6cdf, 0 10px 24px rgba(0, 0, 0, .45);
+}
+.ring {
+  width: 80px; height: 52px; border-radius: 10px;
+  background: linear-gradient(170deg, rgba(22, 44, 36, .95), rgba(8, 20, 17, .95));
+  box-shadow: 0 0 0 1px #a6e15c inset, 0 8px 24px rgba(0, 0, 0, .25);
+}

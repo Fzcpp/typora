@@ -1,0 +1,9 @@
+/* 显式网格线放格：span 跨列、跨行、grid-column-start/row-start 定点，
+   以及 gap 分开行列。显式项先落位，其余按文档顺序自动填充。 */
+body { margin: 0; background: #0b0f14; }
+.grid { display: grid; width: 344px; margin: 12px; gap: 8px;
+  grid-template-columns: 80px 80px 80px 80px; grid-template-rows: 36px 36px 36px; }
+.cell { background: #2d6cdf; }
+.wide { grid-column: 1 / span 2; background: #2fbf71; }
+.tall { grid-row: 2 / span 2; grid-column: 4; background: #ff9f43; }
+.pin { grid-column-start: 3; grid-row-start: 1; background: #b18cff; }

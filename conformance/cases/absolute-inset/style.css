@@ -1,0 +1,7 @@
+body{margin:0;background:#0b0f14;font:12px sans-serif}
+.stage{position:relative;width:300px;height:180px;margin:16px;background:#111a24}
+.pin{position:absolute;width:40px;height:40px;background:#2d6cdf}
+.tl{left:10px;top:10px}
+.br{right:10px;bottom:10px;background:#ff9f43}
+.stretch{left:60px;right:60px;top:60px;bottom:60px;width:auto;height:auto;background:#2fbf71}
+.centered{left:50%;top:50%;margin:-20px 0 0 -20px;background:#c94f4f}

@@ -1,0 +1,5 @@
+/* -webkit-line-clamp: 2 把块级文本截成两行并在行尾加省略号；行高显式写死，
+   免得字体度量把行数改掉。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 13px/20px sans-serif; }
+.clamp { width: 220px; margin: 14px; display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2; overflow: hidden; }

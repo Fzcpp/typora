@@ -1,0 +1,6 @@
+/* 复合类选择器（.card.active）必须同时满足两个类才命中，且优先级高于 .card。
+   羊了个羊的关卡卡就是靠它上色的：匹配不到就整块透明。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 16px; padding: 16px; }
+.card { width: 140px; height: 72px; border-radius: 10px; border: 1px solid #3a4552; background: #1a2430; color: #e8eef6; font: 13px/72px "Segoe UI", sans-serif; text-align: center; }
+.card.active { background: #2d6cdf; border-color: #a6e15c; box-shadow: 0 0 0 2px #a6e15c inset; color: #fff; }

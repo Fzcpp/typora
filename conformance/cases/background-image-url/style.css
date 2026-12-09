@@ -1,0 +1,13 @@
+/* background-image: url(data:) 必须被解析、解码并平铺；一层没画就是一整块底色。
+   这里只考「url 图层画不画」，所以三块都用固有尺寸平铺，不混 background-size。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 12px; padding: 12px; }
+.box {
+  width: 120px; height: 80px; border-radius: 8px;
+  background-color: #1a2430;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='12'%3E%3Crect width='12' height='12' fill='%232d6cdf'/%3E%3Crect x='12' width='12' height='12' fill='%23ff9f43'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+}
+.cover { background-position: 0 0; }
+.contain { background-position: 8px 4px; }
+.auto { background-position: center; }

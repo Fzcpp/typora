@@ -1,0 +1,1523 @@
+/**
+ * Minimal DOM-like node tree.
+ *
+ * It implements exactly the subset the existing games use (classList, style,
+ * textContent, querySelector, appendChild, addEventListener, ...), so the DOM
+ * shim stays thin and strict. Nodes carry dirty flags consumed by the painter.
+ *
+ * The tree also owns computed styles: resolveComputedStyle() walks the cascade
+ * (rules -> baseStyle -> inline) and inherits font/colour properties, so
+ * getComputedStyle() has a single source of truth.
+ */
+
+import { specificityOf, compareCascade } from '../css/selector.js';
+import { transformMatrix, transformOrigin } from '../css/transform.js';
+import { flushLayout } from './layout-host.js';
+
+function transformedRect(node) {
+  const { x, y, w, h } = node.layout || {};
+  // Computed style, not the flat boot bag: em/rem/viewport units in a transform
+  // need the resolved font size and the canvas viewport, and a node created at
+  // runtime only has them through the cascade.
+  let top = node;
+  while (top.parentElement) top = top.parentElement;
+  const own = layoutStyleOf(node);
+  const root = layoutStyleOf(top);
+  const context = {
+    fontSize: parseFloat(own.fontSize) || 16,
+    rootFontSize: parseFloat(root.fontSize) || 16,
+    viewportWidth: Number(top.layout && top.layout.w) || 0,
+    viewportHeight: Number(top.layout && top.layout.h) || 0
+  };
+  const matrix = transformMatrix(own, w, h, context);
+  if (!matrix || !(w > 0) || !(h > 0)) return null;
+  const origin = transformOrigin(own, w, h);
+  const corners = [[0, 0], [w, 0], [w, h], [0, h]];
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const [cx, cy] of corners) {
+    const px = cx - origin.x;
+    const py = cy - origin.y;
+    const tx = matrix.a * px + matrix.c * py + matrix.e + origin.x + x;
+    const ty = matrix.b * px + matrix.d * py + matrix.f + origin.y + y;
+    x0 = Math.min(x0, tx);
+    y0 = Math.min(y0, ty);
+    x1 = Math.max(x1, tx);
+    y1 = Math.max(y1, ty);
+  }
+  return { x: x0, y: y0, left: x0, top: y0, width: x1 - x0, height: y1 - y0, right: x1, bottom: y1 };
+}
+
+const kebabToCamel = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+const camelToKebab = (key) => String(key).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+
+const LAYOUT_PROPS = new Set([
+  'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'padding', 'paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom',
+  'margin', 'marginLeft', 'marginRight', 'marginTop', 'marginBottom',
+  'display', 'position', 'left', 'top', 'right', 'bottom',
+  'flex', 'flexGrow', 'flexShrink', 'flexDirection', 'alignItems',
+  'justifyContent', 'gap', 'hidden', 'overflow', 'zIndex'
+]);
+
+/** Properties that inherit in CSS and matter to the painter/text layer. */
+export const INHERITED_PROPS = new Set([
+  'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
+  'fontVariantNumeric', 'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign',
+  'textBaseline', 'textTransform', 'textShadow', 'textStroke', 'whiteSpace',
+  'visibility', 'direction', 'cursor', 'pointerEvents', 'listStyleType'
+  // (listStyleType inherits: `ul { list-style-type: disc }` reaches every li.)
+]);
+
+/** Initial values used when neither the cascade nor an ancestor sets a value. */
+export const INITIAL_STYLE = {
+  color: '#000',
+  fontFamily: '"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif',
+  fontSize: 16,
+  fontWeight: 400,
+  fontStyle: 'normal',
+  lineHeight: 'normal',
+  letterSpacing: 0,
+  textAlign: 'start',
+  textBaseline: 'alphabetic',
+  textTransform: 'none',
+  whiteSpace: 'normal',
+  direction: 'ltr',
+  visibility: 'visible',
+  pointerEvents: 'auto',
+  opacity: 1,
+  position: 'static',
+  overflow: 'visible',
+  zIndex: 'auto',
+  backgroundColor: 'transparent',
+  borderRadius: 0,
+  borderWidth: 0,
+  cursor: 'default',
+  mixBlendMode: 'normal',
+  filter: 'none',
+  clipPath: 'none',
+  transform: 'none'
+};
+
+/**
+ * HTML's default display values (the user-agent stylesheet).
+ *
+ * This has to be the real table, not a hand-picked subset: a tag missing from
+ * it silently becomes a block box, which turns an inline run into a stack of
+ * full-width lines (`<kbd>` inside a sentence laid out as three 720px rows).
+ * Only the two values this canvas UI distinguishes are listed.
+ */
+const INLINE_TAGS = new Set([
+  'a', 'abbr', 'acronym', 'b', 'bdi', 'bdo', 'big', 'br', 'cite', 'code', 'data',
+  'del', 'dfn', 'em', 'font', 'i', 'ins', 'kbd', 'label', 'mark', 'q', 'rp', 'rt',
+  'ruby', 's', 'samp', 'small', 'span', 'strike', 'strong', 'sub', 'sup', 'time',
+  'tt', 'u', 'var', 'wbr'
+]);
+
+/** Elements that are replaced or sized by the UA stylesheet, never by content. */
+const REPLACED_TAGS = new Set(['canvas', 'img', 'svg', 'video', 'iframe', 'object', 'embed', 'input', 'select', 'textarea', 'progress', 'meter']);
+
+/**
+ * User-agent box defaults for the elements games actually use.
+ *
+ * A browser gives <p> `margin: 1em 0`, headings their own margins and lists
+ * indentation. Without them every paragraph sat one line higher than the
+ * reference page. Author rules win over these: boot applies this table first.
+ */
+const UA_MARGINS = {
+  p: '1em 0',
+  h1: '.67em 0',
+  h2: '.83em 0',
+  h3: '1em 0',
+  h4: '1.33em 0',
+  h5: '1.67em 0',
+  h6: '2.33em 0',
+  ul: '1em 0',
+  ol: '1em 0',
+  dl: '1em 0',
+  blockquote: '1em 40px',
+  figure: '1em 40px',
+  pre: '1em 0',
+  hr: '.5em auto'
+};
+
+/** Indentation the UA sheet gives lists and quotes (padding-inline-start). */
+const UA_PADDING = { ul: '40px', ol: '40px', blockquote: '40px', figure: '40px' };
+
+/**
+ * Padding the UA sheet gives form controls (measured in Chrome: a 48px button
+ * reports `padding: 1px 6px`). Without it the content box is 12px wider and a
+ * two-line label fits on one line.
+ */
+const UA_CONTROL_PADDING = { button: '1px 6px', input: '1px 2px' };
+
+/** Tags html.css renders bold: `b, strong, th { font-weight: bolder }` and the headings. */
+const UA_BOLD = new Set(['b', 'strong', 'th', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+/**
+ * html.css 把这些标签的字体族设成 monospace：`code, kbd, samp, tt` 与 `pre`。
+ * 缺了它 <kbd>1</kbd> 会继承正文字体：9.6px 下「1」量成 5.63（monospace 是 5.28）、
+ * 「Esc」14.54（monospace 15.84），键帽宽度与整行居中都跟着偏。
+ * UA 层在继承之后套，所以它压得住继承来的字体族，作者规则仍然能覆盖。
+ */
+const UA_MONOSPACE = new Set(['code', 'kbd', 'samp', 'tt', 'pre']);
+
+/** User-agent styles for a tag: an empty object when the tag has none. */
+export function uaStyleFor(tag, attrs = null) {
+  const name = String(tag || '').toLowerCase();
+  if (name === '#text') return {};
+  const style = {};
+  if (UA_MARGINS[name]) style.margin = UA_MARGINS[name];
+  if (UA_PADDING[name]) style.paddingLeft = UA_PADDING[name];
+  // The UA sheet gives lists their marker type; li inherits it.
+  if (name === 'ul') style.listStyleType = 'disc';
+  if (name === 'ol') style.listStyleType = 'decimal';
+  // A button's label is centred inside a 1px 6px padded box, and the tag sheet
+  // bolds b/strong/th and the headings. Both were missing: `×3` inside a <b>
+  // drew at 400 and measured 0.9px narrower than the reference.
+  // Chromium's html.css gives checkboxes and radios `margin: 3px 3px 3px 4px`.
+  // Without it a `<label>` row lost 4px of leading space and 4px of height, so
+  // every checkbox row sat 4px high and 4px left of the reference.
+  const type = attrs && attrs.type ? String(attrs.type).toLowerCase() : '';
+  if (name === 'input' && (type === 'checkbox' || type === 'radio')) {
+    style.margin = '3px 3px 3px 4px';
+  }
+  if (UA_CONTROL_PADDING[name]) {
+    style.padding = UA_CONTROL_PADDING[name];
+    // `button, input { box-sizing: border-box }` is part of the same UA rule; the
+    // engine sizes every box from its content by default, so a 48px button came
+    // out 60px wide once it had padding.
+    style.boxSizing = 'border-box';
+  }
+  if (name === 'button') style.textAlign = 'center';
+  if (UA_BOLD.has(name)) style.fontWeight = 700;
+  if (UA_MONOSPACE.has(name)) style.fontFamily = 'monospace';
+  return style;
+}
+
+/** Default display value for a tag (canvas UI only needs block/inline/none). */
+export function defaultDisplay(tag) {
+  const name = String(tag || 'div').toLowerCase();
+  if (name === '#text') return 'inline';
+  if (INLINE_TAGS.has(name)) return 'inline';
+  // The UA sheet makes replaced elements inline-block; the layout backends map
+  // that to a block-level box that still sizes from its intrinsic dimensions.
+  if (REPLACED_TAGS.has(name)) return 'inline-block';
+  return 'block';
+}
+
+export class ClassList {
+  constructor(node) { this.node = node; }
+  add(...names) {
+    for (const name of names) {
+      if (name) this.node._classes.add(String(name));
+    }
+    this.node.markDirty('style');
+  }
+  remove(...names) {
+    for (const name of names) this.node._classes.delete(String(name));
+    this.node.markDirty('style');
+  }
+  contains(name) { return this.node._classes.has(String(name)); }
+  toggle(name, force) {
+    const on = force === undefined ? !this.contains(name) : !!force;
+    if (on) this.add(name); else this.remove(name);
+    return on;
+  }
+  replace(oldName, newName) {
+    if (!this.contains(oldName)) return false;
+    this.remove(oldName);
+    this.add(newName);
+    return true;
+  }
+  item(index) { return [...this.node._classes][index] ?? null; }
+  get length() { return this.node._classes.size; }
+  get value() { return [...this.node._classes].join(' '); }
+  set value(value) {
+    this.node._classes = new Set(String(value || '').split(/\s+/).filter(Boolean));
+    this.node.markDirty('style');
+  }
+  toString() { return this.value; }
+  [Symbol.iterator]() { return this.node._classes[Symbol.iterator](); }
+}
+
+export class Style {
+  constructor(node) {
+    this.node = node;
+    this._values = Object.create(null);
+    return new Proxy(this, {
+      get(target, prop) {
+        if (typeof prop === 'symbol') return target[prop];
+        if (prop in target) return target[prop];
+        return target._values[prop];
+      },
+      set(target, prop, value) {
+        if (typeof prop === 'symbol') { target[prop] = value; return true; }
+        const key = kebabToCamel(prop);
+        if (globalThis.__styleTrace && (key === 'width' || key === 'height') && String(value) === '10') { globalThis.__styleTrace.push(target.node.tagName + '#' + (target.node.id || '') + '.' + key + '=' + value + ' :: ' + String(new Error().stack).split('\n').slice(1, 5).join(' | ')); }
+        target._values[key] = value;
+        // 运行时写入就是真内联：boot 期由规则派生出来的同一个键，从此按内联算。
+        target.node._bootRuleKeys?.delete(key);
+        target.node.markDirty(LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
+        target.node.invalidateComputed();
+        return true;
+      },
+      has(target, prop) {
+        return prop in target || prop in target._values;
+      },
+      ownKeys(target) {
+        return Reflect.ownKeys(target._values);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop in target._values) {
+          return { configurable: true, enumerable: true, value: target._values[prop], writable: true };
+        }
+        return undefined;
+      }
+    });
+  }
+
+  get cssText() {
+    return Object.entries(this._values).map(([key, value]) => key.startsWith('--')
+      ? '' + key + ': ' + value
+      : camelToKebab(key) + ': ' + value).join('; ');
+  }
+  set cssText(text) {
+    for (const part of String(text ?? '').split(';')) {
+      const index = part.indexOf(':');
+      if (index < 0) continue;
+      const key = part.slice(0, index).trim();
+      const value = part.slice(index + 1).trim();
+      if (key) this[key] = value;
+    }
+  }
+  getPropertyValue(name) { return this._values[kebabToCamel(name)]; }
+  getPropertyPriority() { return ''; }
+  setProperty(name, value) { this[kebabToCamel(name)] = value; }
+  removeProperty(name) {
+    const key = kebabToCamel(name);
+    const previous = this._values[key];
+    delete this._values[key];
+    this.node.markDirty('paint');
+    this.node.invalidateComputed();
+    return previous ?? '';
+  }
+  item(index) { return Object.values(this._values)[index] ?? ''; }
+  get length() { return Object.keys(this._values).length; }
+  toJSON() { return { ...this._values }; }
+}
+
+/** Tiny fragment parser for `innerHTML = '<span>..</span>'` patterns. */
+export function parseFragment(html) {
+  /** @type {UINode[]} */
+  const nodes = [];
+  const source = String(html ?? '');
+  const pattern = /<([a-zA-Z][\w-]*)([^>]*)>([\s\S]*?)<\/\1>|<([a-zA-Z][\w-]*)([^>]*)\/?>/g;
+  let last = 0;
+  let match;
+  const pushText = (text) => {
+    if (!text) return;
+    const node = new UINode('#text');
+    node.textContent = text;
+    nodes.push(node);
+  };
+  const attrs = (raw) => {
+    const out = {};
+    const re = /([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+    let m;
+    while ((m = re.exec(raw || ''))) out[m[1]] = m[2] ?? m[3] ?? m[4];
+    return out;
+  };
+  while ((match = pattern.exec(source))) {
+    pushText(source.slice(last, match.index));
+    last = pattern.lastIndex;
+    const tag = match[1] || match[4];
+    const rawAttrs = match[2] || match[5] || '';
+    const inner = match[3] || '';
+    const node = new UINode(tag);
+    const parsed = attrs(rawAttrs);
+    if (parsed.id) node.id = parsed.id;
+    if (parsed.class) node.className = parsed.class;
+    if (parsed.style) {
+      for (const decl of parsed.style.split(';')) {
+        const [key, value] = decl.split(':');
+        if (key && value) node.style[kebabToCamel(key.trim())] = value.trim();
+      }
+    }
+    if (parsed.src) node.attrs.src = parsed.src;
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key === 'id' || key === 'class' || key === 'style' || key === 'src') continue;
+      node.setAttribute(key, value);
+    }
+    if (inner) {
+      if (/<[a-zA-Z]/.test(inner)) {
+        for (const child of parseFragment(inner)) node.appendChild(child);
+      } else {
+        node.textContent = inner;
+      }
+    }
+    nodes.push(node);
+  }
+  pushText(source.slice(last));
+  return nodes;
+}
+
+/* ------------------------------------------------------------------ */
+/* Selector engine                                                     */
+/* ------------------------------------------------------------------ */
+
+const compoundCache = new Map();
+
+function splitSelectorList(text) {
+  const parts = [];
+  let depth = 0;
+  let quote = '';
+  let buffer = '';
+  for (const char of String(text)) {
+    if (quote) { buffer += char; if (char === quote) quote = ''; continue; }
+    if (char === '"' || char === "'") { quote = char; buffer += char; continue; }
+    if (char === '(' || char === '[') depth++;
+    else if (char === ')' || char === ']') depth = Math.max(0, depth - 1);
+    if (char === ',' && depth === 0) { parts.push(buffer.trim()); buffer = ''; continue; }
+    buffer += char;
+  }
+  if (buffer.trim()) parts.push(buffer.trim());
+  return parts.filter(Boolean);
+}
+
+function parseAttribute(inner) {
+  const match = /^\s*([^\s~^$*|=]+)\s*(?:([~^$*|]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s]+)))?\s*$/.exec(inner);
+  if (!match) return null;
+  return { name: match[1], operator: match[2] || null, value: match[3] ?? match[4] ?? match[5] ?? '' };
+}
+
+function parseCompound(text) {
+  const cached = compoundCache.get(text);
+  if (cached) return cached;
+  const compound = { tag: '', id: '', classes: [], attributes: [], pseudos: [] };
+  let index = 0;
+  let ok = true;
+  while (index < text.length && ok) {
+    const char = text[index];
+    if (char === '*') { index++; continue; }
+    if (char === '#') {
+      const match = /^#([\w-]+)/.exec(text.slice(index));
+      if (!match) { ok = false; break; }
+      compound.id = match[1];
+      index += match[0].length;
+      continue;
+    }
+    if (char === '.') {
+      const match = /^\.([\w-]+)/.exec(text.slice(index));
+      if (!match) { ok = false; break; }
+      compound.classes.push(match[1]);
+      index += match[0].length;
+      continue;
+    }
+    if (char === '[') {
+      const end = text.indexOf(']', index);
+      if (end < 0) { ok = false; break; }
+      const attribute = parseAttribute(text.slice(index + 1, end));
+      if (!attribute) { ok = false; break; }
+      compound.attributes.push(attribute);
+      index = end + 1;
+      continue;
+    }
+    if (char === ':') {
+      const match = /^::?([\w-]+)(?:\(([^)]*)\))?/.exec(text.slice(index));
+      if (!match) { ok = false; break; }
+      compound.pseudos.push({ name: match[1].toLowerCase(), args: match[2] == null ? null : match[2].trim(), element: text[index + 1] === ':' });
+      index += match[0].length;
+      continue;
+    }
+    const tag = /^[a-zA-Z][\w-]*/.exec(text.slice(index));
+    if (!tag) { ok = false; break; }
+    compound.tag = tag[0].toLowerCase();
+    index += tag[0].length;
+  }
+  const result = ok ? compound : null;
+  if (compoundCache.size < 500) compoundCache.set(text, result);
+  return result;
+}
+
+function elementIndex(node) {
+  const parent = node.parentElement;
+  if (!parent) return 1;
+  let index = 0;
+  // A generated ::before/::after box is not a child element in the DOM.
+  for (const child of parent.children) {
+    index++;
+    if (child === node) return index;
+  }
+  return 0;
+}
+
+function matchNth(args, position) {
+  if (position <= 0) return false;
+  const text = String(args || '').replace(/\s+/g, '').toLowerCase();
+  if (!text) return false;
+  if (text === 'odd') return position % 2 === 1;
+  if (text === 'even') return position % 2 === 0;
+  const simple = /^([+-]?\d+)$/.exec(text);
+  if (simple) return position === parseInt(simple[1], 10);
+  const anb = /^([+-]?\d*)n([+-]\d+)?$/.exec(text);
+  if (!anb) return false;
+  const step = anb[1] === '' || anb[1] === '+' ? 1 : anb[1] === '-' ? -1 : parseInt(anb[1], 10);
+  const offset = anb[2] ? parseInt(anb[2], 10) : 0;
+  if (step === 0) return position === offset;
+  const delta = position - offset;
+  return delta % step === 0 && delta / step >= 0;
+}
+
+function matchPseudo(node, pseudo) {
+  const name = pseudo.name;
+  if (name === 'hover') return node._classes.has('hover');
+  if (name === 'active') return node._classes.has('active');
+  if (name === 'focus') return !!node._focused;
+  if (name === 'focus-visible' || name === 'focus-within') return !!node._focused;
+  if (name === 'first-child') return elementIndex(node) === 1;
+  if (name === 'last-child') {
+    const parent = node.parentElement;
+    if (!parent) return true;
+    const elements = parent.children;
+    return elements[elements.length - 1] === node;
+  }
+  if (name === 'only-child') {
+    const parent = node.parentElement;
+    return !parent || parent.children.length === 1;
+  }
+  if (name === 'nth-child') return matchNth(pseudo.args, elementIndex(node));
+  if (name === 'root') return !node.parentElement;
+  if (name === 'not') return !splitSelectorList(pseudo.args || '').some((part) => matches(node, part));
+  if (name === 'is' || name === 'where' || name === 'matches') {
+    return splitSelectorList(pseudo.args || '').some((part) => matches(node, part));
+  }
+  if (name === 'disabled') return !!(node.attrs && node.attrs.disabled);
+  if (name === 'enabled') return !(node.attrs && node.attrs.disabled);
+  // `setAttribute('checked', '')` is a *present* attribute: an empty string is
+  // falsy, so the old check missed every checkbox that was marked in HTML.
+  if (name === 'checked') {
+    return !!(node.attrs && ((node.attrs.checked != null && node.attrs.checked !== 'false')
+      || node.attrs['aria-checked'] === 'true'));
+  }
+  if (name === 'empty') return node.childNodes.length === 0 && !node._text;
+  // Unknown state pseudo-class: keep the rule applicable instead of dropping it.
+  return true;
+}
+
+function matchAttribute(node, attribute) {
+  const raw = node.getAttribute(attribute.name);
+  if (raw == null) return false;
+  const value = typeof raw === 'string' ? raw : String(raw);
+  if (!attribute.operator) return true;
+  const expected = attribute.value;
+  if (attribute.operator === '=') return value === expected;
+  if (attribute.operator === '~=') return value.split(/\s+/).includes(expected);
+  if (attribute.operator === '^=') return value.startsWith(expected);
+  if (attribute.operator === '$=') return value.endsWith(expected);
+  if (attribute.operator === '*=') return value.includes(expected);
+  if (attribute.operator === '|=') return value === expected || value.startsWith(expected + '-');
+  return false;
+}
+
+function matchCompound(node, compound) {
+  if (!compound) return false;
+  if (compound.tag && String(node.tagName).toLowerCase() !== compound.tag) return false;
+  if (compound.id && node.id !== compound.id) return false;
+  for (const name of compound.classes) {
+    if (!node._classes.has(name)) return false;
+  }
+  for (const attribute of compound.attributes) {
+    if (!matchAttribute(node, attribute)) return false;
+  }
+  for (const pseudo of compound.pseudos) {
+    if (pseudo.element) continue; // ::before / ::after never match a real node
+    if (!matchPseudo(node, pseudo)) return false;
+  }
+  return true;
+}
+
+function tokenizeComplex(selector) {
+  const parts = [];
+  let buffer = '';
+  let depth = 0;
+  let quote = '';
+  let relation = null;
+  const push = () => {
+    const text = buffer.trim();
+    if (text) parts.push({ text, relation: parts.length ? (relation || ' ') : null });
+    buffer = '';
+    relation = null;
+  };
+  for (let index = 0; index < selector.length; index++) {
+    const char = selector[index];
+    if (quote) { buffer += char; if (char === quote) quote = ''; continue; }
+    if (char === '"' || char === "'") { quote = char; buffer += char; continue; }
+    if (char === '(' || char === '[') { depth++; buffer += char; continue; }
+    if (char === ')' || char === ']') { depth = Math.max(0, depth - 1); buffer += char; continue; }
+    if (depth === 0 && /\s/.test(char)) { if (buffer) push(); continue; }
+    if (depth === 0 && (char === '>' || char === '+' || char === '~')) {
+      if (buffer) push();
+      if (parts.length) relation = char;
+      continue;
+    }
+    buffer += char;
+  }
+  if (buffer) push();
+  return parts;
+}
+
+function previousElementSibling(node) {
+  const parent = node.parentElement;
+  if (!parent) return null;
+  const siblings = parent.children;
+  const index = siblings.indexOf(node);
+  for (let cursor = index - 1; cursor >= 0; cursor--) {
+    if (siblings[cursor].nodeType === 1) return siblings[cursor];
+  }
+  return null;
+}
+
+function matchFrom(node, parts, index) {
+  const part = parts[index];
+  if (!part) return false;
+  if (!matchCompound(node, parseCompound(part.text))) return false;
+  if (index === 0) return true;
+  const relation = part.relation;
+  if (relation === '>') return node.parentElement ? matchFrom(node.parentElement, parts, index - 1) : false;
+  if (relation === '+') {
+    const previous = previousElementSibling(node);
+    return previous ? matchFrom(previous, parts, index - 1) : false;
+  }
+  if (relation === '~') {
+    let previous = previousElementSibling(node);
+    while (previous) {
+      if (matchFrom(previous, parts, index - 1)) return true;
+      previous = previousElementSibling(previous);
+    }
+    return false;
+  }
+  let ancestor = node.parentElement;
+  while (ancestor) {
+    if (matchFrom(ancestor, parts, index - 1)) return true;
+    ancestor = ancestor.parentElement;
+  }
+  return false;
+}
+
+/** Does a node match a selector (compound, combinators and comma lists)? */
+export function matches(node, selector) {
+  if (!node || node.nodeType === 3) return false;
+  const text = String(selector ?? '').trim();
+  if (!text) return false;
+  // A pseudo-element selector never names an element; matching it applied
+  // `*::-webkit-scrollbar` styles to every node.
+  if (text.includes('::')) return false;
+  for (const part of splitSelectorList(text)) {
+    const parts = tokenizeComplex(part);
+    if (parts.length && matchFrom(node, parts, parts.length - 1)) return true;
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Computed style                                                      */
+/* ------------------------------------------------------------------ */
+
+let activeElementHook = null;
+
+/**
+ * Compiled rules used when a computed style is resolved without an explicit
+ * rule list. Boot installs them; layout and the shim both read through here so
+ * a node created after boot resolves the same cascade a booted node does.
+ */
+let ACTIVE_RULES = [];
+
+/**
+ * Does this element itself set `property` (inline or through a matching rule)?
+ *
+ * A relative computed value ('.08em') is only the element's own when it declares
+ * it; otherwise it came from an ancestor whose font size is the right base.
+ */
+export function declaresProperty(node, property) {
+  if (!node || node.nodeType !== 1) return false;
+  const own = node.style ? node.style[property] : undefined;
+  if (own != null && own !== '') return true;
+  for (const rule of ACTIVE_RULES) {
+    if (!rule.style || rule.style[property] == null || rule.style[property] === '') continue;
+    if (matches(node, rule.selector)) return true;
+  }
+  return false;
+}
+
+/** Defaults for element-scoped custom properties, from the :root block. */
+let ACTIVE_VAR_DEFAULTS = {};
+
+export function setActiveVariables(vars) {
+  ACTIVE_VAR_DEFAULTS = vars && typeof vars === 'object' ? { ...vars } : {};
+}
+
+/**
+ * Substitute var() with the element's own variables.
+ *
+ * The compiler keeps a custom property as var() when it is declared more than
+ * once, because the winner is the element's: `.override { --accent: green }`
+ * restyles that subtree only. Everything else was resolved at build time.
+ */
+function substituteVars(value, vars, depth = 0) {
+  if (depth > 6 || typeof value !== 'string' || !value.includes('var(')) return value;
+  const next = value.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^()]*(?:\([^()]*\)[^()]*)*))?\)/g, (whole, name, fallback) => {
+    const found = vars[name];
+    if (found != null) return found;
+    return fallback == null ? '' : fallback.trim();
+  });
+  return next === value ? next : substituteVars(next, vars, depth + 1);
+}
+
+/** Every value of a computed style, with var() resolved for this element. */
+function applyElementVariables(computed, vars) {
+  for (const key of Object.keys(computed)) {
+    const value = computed[key];
+    if (typeof value === 'string') {
+      if (value.includes('var(')) computed[key] = substituteVars(value, vars);
+      continue;
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const inner of Object.keys(value)) {
+        const nested = value[inner];
+        if (typeof nested === 'string' && nested.includes('var(')) value[inner] = substituteVars(nested, vars);
+      }
+    }
+  }
+}
+
+/** The variables in scope for one element: defaults, ancestors, rules, inline. */
+function variablesFor(node, parentComputed, matched, inline) {
+  const vars = { ...ACTIVE_VAR_DEFAULTS };
+  if (parentComputed && parentComputed._vars) Object.assign(vars, parentComputed._vars);
+  for (const rule of matched) if (rule.vars) Object.assign(vars, rule.vars);
+  for (const [key, value] of Object.entries(inline)) {
+    if (key.startsWith('--') && value != null && value !== '') vars[key] = String(value);
+  }
+  return vars;
+}
+export function setActiveRules(rules) {
+  ACTIVE_RULES = Array.isArray(rules) ? rules : [];
+}
+
+/** `::before` / `::after` rules, produced by the same compile pass as the cascade. */
+let ACTIVE_PSEUDO_RULES = [];
+
+export function setActivePseudoRules(rules) {
+  ACTIVE_PSEUDO_RULES = Array.isArray(rules) ? rules : [];
+}
+
+/**
+ * Materialise `::before` / `::after` as real child boxes.
+ *
+ * The cascade already knew these rules (getComputedStyle(el, ::before) worked),
+ * but nothing built a box: every decorative bar, dot and badge was missing while
+ * the rest of the page matched. A pseudo element *is* a child box in CSS, so the
+ * layout engine gets one instead of the painter owning a second tree.
+ *
+ * Runs at the start of every layout pass: adding or dropping a class changes
+ * which rules match, so the decision is re-made and only the tree diff is applied.
+ */
+export function syncPseudoElements(root) {
+  if (!ACTIVE_PSEUDO_RULES.length || !root) return root;
+  const visit = (node) => {
+    if (!node || node.nodeType !== 1) return;
+    if (!node._pseudo) {
+      syncPseudo(node, '::before');
+      syncPseudo(node, '::after');
+    }
+    for (const child of node._children.slice()) visit(child);
+  };
+  visit(root);
+  return root;
+}
+
+/** The text a pseudo box renders, from its `content` value. */
+function pseudoText(host, content) {
+  if (!content) return '';
+  if (content.type === 'string') return String(content.value == null ? '' : content.value);
+  if (content.type === 'attr') {
+    const value = host.getAttribute ? host.getAttribute(content.value) : null;
+    return value == null ? '' : String(value);
+  }
+  // counter()/counters() need list bookkeeping the layout does not do yet.
+  return '';
+}
+
+/**
+ * Put a pseudo box's generated text in a #text child.
+ *
+ * Text stored on the element itself (`_text`) is painted by a different path:
+ * the element path has no line baseline and puts the *baseline* at the box top,
+ * so a generated star rose a whole line. A #text child goes through the same
+ * fragment/baseline pipeline as ordinary text.
+ */
+function setPseudoText(node, text) {
+  const run = node._children.find((child) => child.nodeType === 3) || null;
+  if (!text) {
+    if (run) {
+      const index = node._children.indexOf(run);
+      if (index >= 0) node._children.splice(index, 1);
+      run.parentElement = null;
+    }
+    return;
+  }
+  if (run) {
+    run._text = text;
+    run._computed = null;
+    return;
+  }
+  const created = new UINode('#text');
+  created._text = text;
+  created.parentElement = node;
+  node._children.push(created);
+}
+/** Create, update or drop one pseudo box of a host. */
+function syncPseudo(host, which) {
+  const matched = [];
+  for (const rule of ACTIVE_PSEUDO_RULES) {
+    if (rule.pseudo !== which) continue;
+    if (!matches(host, rule.selector)) continue;
+    matched.push(cascadeOrder(rule));
+  }
+  const existing = host._children.find((child) => child._pseudo === which) || null;
+  if (!matched.length) {
+    if (existing) {
+      const index = host._children.indexOf(existing);
+      if (index >= 0) host._children.splice(index, 1);
+      existing.parentElement = null;
+    }
+    return;
+  }
+  matched.sort(compareCascade);
+  const style = {};
+  let content = null;
+  for (const rule of matched) {
+    Object.assign(style, rule.style);
+    if (rule.content) content = rule.content;
+  }
+  const generated = !!content && content.type !== 'none';
+  if (!generated) {
+    if (existing) {
+      const index = host._children.indexOf(existing);
+      if (index >= 0) host._children.splice(index, 1);
+      existing.parentElement = null;
+    }
+    return;
+  }
+  const text = pseudoText(host, content);
+  if (existing) {
+    // A re-matched rule set updates the box in place; the node identity stays so
+    // an animation or a cached measurement does not see a brand new element.
+    existing.baseStyle = style;
+    existing._computed = null;
+    setPseudoText(existing, text);
+    return;
+  }
+  const node = new UINode('span');
+  node._pseudo = which;
+  node._pseudoHost = host;
+  node.baseStyle = style;
+  node._computed = null;
+  node._computedTouched = true;
+  node.parentElement = host;
+  if (which === '::before') host._children.unshift(node);
+  else host._children.push(node);
+  setPseudoText(node, text);
+}
+
+
+/**
+ * The style layout works from: the resolved cascade, not the flat bag boot
+ * wrote. `node.style` only holds what the build-time cascade put there, so a
+ * node created at runtime (`innerHTML`) had an empty bag while
+ * `getComputedStyle` reported the right values — layout and inspection
+ * disagreed on the same element.
+ */
+export function layoutStyleOf(node) {
+  if (!node) return INITIAL_STYLE;
+  if (node._computed) return node._computed;
+  return resolveComputedStyle(node, ACTIVE_RULES);
+}
+
+export function setActiveElementHook(hook) { activeElementHook = hook; }
+
+function cascadeOrder(rule) {
+  return rule.specificity ? rule : { ...rule, specificity: specificityOf(rule.selector), order: rule.order ?? 0 };
+}
+
+/**
+ * Resolve the computed style of a node: inherited props -> cascaded rules
+ * -> important rules -> inline style. The result is stored on node._computed.
+ */
+export function resolveComputedStyle(node, rules = [], variables = {}) {
+  const computed = { ...INITIAL_STYLE };
+  const parent = node.parentElement;
+  const parentComputed = parent ? (parent._computed || resolveComputedStyle(parent, rules, variables)) : null;
+  if (parentComputed) {
+    for (const key of INHERITED_PROPS) {
+      if (parentComputed[key] != null) computed[key] = parentComputed[key];
+    }
+  }
+  computed.display = defaultDisplay(node.tagName);
+  const matched = [];
+  for (const rule of rules) {
+    if (!matches(node, rule.selector)) continue;
+    matched.push(cascadeOrder(rule));
+  }
+  matched.sort(compareCascade);
+  const important = new Set();
+  // UA 默认样式是最低层：b/strong/th/h1-h6 → font-weight:700、button 的 padding/box-sizing/
+  // text-align、ul 的 list-style-type、input[type=checkbox] 的 margin…
+  // 原来只有**初始编译树**在 boot 的 applyBaselineStyle 里套过这张表，运行时 createElement
+  // 出来的元素一张都没有。羊了个羊的关卡卡标题是运行时创建的 <strong>，于是字重落到 400：
+  // 字形细了，同一字体族的空格宽也从 3.872 变 2.555（13px），整行窄 2.63px、居中后起点右移 1.32px。
+  // 放在级联里而不是 createElement 里，是因为两个运行时（switch v1 的 js 布局与 typora 的
+  // wasm 内核）都从这里取计算样式，一处补两边都生效。
+  Object.assign(computed, uaStyleFor(node.tagName, node.attrs));
+  for (const rule of matched) {
+    if (rule.important) continue;
+    Object.assign(computed, rule.style);
+  }
+  if (node.baseStyle) Object.assign(computed, node.baseStyle);
+  const bag = node.style && typeof node.style.toJSON === 'function' ? node.style.toJSON() : { ...node.style };
+  // boot 把 UA 表和命中的规则拍平进了 node.style。它们不是内联声明——级联已经在上面
+  // 重新算过一遍，再当内联叠一次就等于把规则钉死：加了类（hover/active/选中）压不过
+  // boot 时已有的值，去掉类也撤不掉。只有作者内联与运行时写入才算内联。
+  const bootKeys = node._bootRuleKeys;
+  let inline = bag;
+  if (bootKeys) {
+    inline = {};
+    for (const key of Object.keys(bag)) {
+      if (!bootKeys.has(key)) inline[key] = bag[key];
+    }
+  }
+  Object.assign(computed, inline);
+  for (const rule of matched) {
+    if (!rule.important) continue;
+    Object.assign(computed, rule.style);
+    for (const key of Object.keys(rule.style)) important.add(key);
+  }
+  for (const key of Object.keys(inline)) important.delete(key);
+
+  Object.defineProperty(computed, 'important', { value: important, enumerable: false, configurable: true });
+  // Element-scoped custom properties, resolved against this node's cascade.
+  if (Object.keys(ACTIVE_VAR_DEFAULTS).length) {
+    const vars = variablesFor(node, parentComputed, matched, inline);
+    applyElementVariables(computed, vars);
+    Object.defineProperty(computed, '_vars', { value: vars, enumerable: false, configurable: true });
+  }
+  node._computed = computed;
+  node._computedTouched = true;
+  return computed;
+}
+
+/** Read a computed value with the CSS initial value as fallback. */
+export function computedValue(node, name) {
+  const key = kebabToCamel(String(name));
+  const computed = node?._computed;
+  if (computed && key in computed && computed[key] !== undefined) return computed[key];
+  if (key in INITIAL_STYLE) return INITIAL_STYLE[key];
+  if (key === 'display') return defaultDisplay(node?.tagName);
+  return '';
+}
+
+/**
+ * Set an event field even when the object is a real `Event` with a read-only
+ * getter: an own property shadows the prototype accessor.
+ */
+function defineEventField(event, name, value) {
+  try {
+    Object.defineProperty(event, name, { value, configurable: true, writable: true, enumerable: true });
+  } catch {
+    // A frozen event keeps its own value; the walk continues regardless.
+  }
+}
+
+export class UINode {
+  constructor(type = 'div', options = {}) {
+    this.tagName = String(type).toUpperCase();
+    this.nodeType = this.tagName === '#TEXT' ? 3 : 1;
+    this.id = options.id || '';
+    this.role = options.role || null;
+    this.attrs = { ...(options.attrs || {}) };
+    this.data = { ...(options.data || {}) };
+    this._classes = new Set(options.class ? String(options.class).split(/\s+/) : []);
+    this.style = new Style(this);
+    this.classList = new ClassList(this);
+    // The retained tree keeps every child in one array so layout and painting see
+    // text nodes; the DOM-facing views below filter down to what a real DOM
+    // reports (children: elements only, childNodes: no generated boxes).
+    this._children = [];
+    this.parentElement = null;
+    this._text = options.text || '';
+    this._hidden = !!options.hidden;
+    this.dirty = { layout: true, paint: true };
+    this.layout = { x: 0, y: 0, w: 0, h: 0 };
+    this._listeners = new Map();
+    this._clip = false;
+    this._focused = false;
+    this._computed = null;
+    this._computedTouched = false;
+    // boot 期由规则派生、拍平进 style 的键；resolveComputedStyle 不把它们当内联。
+    this._bootRuleKeys = null;
+    this.baseStyle = null;
+    // Resolved padding/border of the last layout pass, written by the layout
+    // backend so clientWidth can report the padding box without duplicating
+    // the length resolver here.
+    this._frame = null;
+  }
+
+  get nodeName() { return this.tagName; }
+  /** `img.src = url` is a property in the DOM; the painter draws from `attrs`. */
+  get src() { return this.attrs.src || ''; }
+  set src(value) {
+    this.attrs.src = String(value == null ? '' : value);
+    // A new source changes the intrinsic size, so the box has to be re-laid out.
+    this.markDirty('layout');
+  }
+  get ownerDocument() {
+    let node = this;
+    while (node.parentElement) node = node.parentElement;
+    return node._ownerDocument || null;
+  }
+  /** Real DOM children: text nodes and generated boxes are not elements. */
+  get children() {
+    return this._children.filter((child) => child.nodeType === 1 && !child._pseudo);
+  }
+
+  /** Real DOM childNodes: everything the document holds, generated boxes aside. */
+  get childNodes() {
+    return this._children.filter((child) => !child._pseudo);
+  }
+
+  get firstChild() { return this.childNodes[0] || null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  get firstElementChild() { return this._children.find((child) => child.nodeType === 1 && !child._pseudo) || null; }
+  get lastElementChild() {
+    for (let index = this._children.length - 1; index >= 0; index--) {
+      if (this._children[index].nodeType === 1 && !this._children[index]._pseudo) return this._children[index];
+    }
+    return null;
+  }
+  get childElementCount() { return this.children.length; }
+  get nextElementSibling() {
+    const parent = this.parentElement;
+    if (!parent) return null;
+    const index = parent._children.indexOf(this);
+    for (let cursor = index + 1; cursor < parent._children.length; cursor++) {
+      if (parent._children[cursor].nodeType === 1 && !parent._children[cursor]._pseudo) return parent._children[cursor];
+    }
+    return null;
+  }
+  get previousElementSibling() { return previousElementSibling(this); }
+  get className() { return this.classList.value; }
+  set className(value) { this.classList.value = value; }
+
+  get title() { return this.attrs.title ?? ''; }
+  set title(value) { this.attrs.title = String(value ?? ''); }
+  /** `input.checked` reflects the attribute, like the DOM property. */
+  get checked() { return this.attrs.checked != null && this.attrs.checked !== 'false'; }
+  set checked(value) {
+    if (value) this.attrs.checked = 'true';
+    else delete this.attrs.checked;
+    this.markDirty('paint');
+  }
+  get disabled() { return !!this.attrs.disabled; }
+  set disabled(value) { this.attrs.disabled = !!value; this.markDirty('paint'); }
+  get tabIndex() { return this.attrs.tabIndex ?? -1; }
+  set tabIndex(value) { this.attrs.tabIndex = Number(value) || 0; }
+
+  // Reading geometry forces a synchronous layout, like a browser does.
+  // clientWidth/clientHeight are the padding box, offsetWidth/offsetHeight the
+  // border box (CSSOM View); games size canvases from clientWidth.
+  get clientWidth() {
+    flushLayout();
+    const frame = this._frame;
+    return Math.round(Math.max(0, this.layout.w - (frame ? frame.borderLeft + frame.borderRight : 0)));
+  }
+  get clientHeight() {
+    flushLayout();
+    const frame = this._frame;
+    return Math.round(Math.max(0, this.layout.h - (frame ? frame.borderTop + frame.borderBottom : 0)));
+  }
+  get clientLeft() { flushLayout(); return this._frame ? this._frame.borderLeft : 0; }
+  get clientTop() { flushLayout(); return this._frame ? this._frame.borderTop : 0; }
+  get offsetWidth() { flushLayout(); return Math.round(this.layout.w); }
+  get offsetHeight() { flushLayout(); return Math.round(this.layout.h); }
+  get scrollTop() { return this.data.scrollTop || 0; }
+  set scrollTop(value) { this.data.scrollTop = Number(value) || 0; this.markDirty('paint'); }
+  get scrollLeft() { return 0; }
+  set scrollLeft(_value) {}
+
+  get dataset() {
+    const node = this;
+    return new Proxy({}, {
+      get(_target, prop) {
+        if (typeof prop !== 'string') return undefined;
+        const value = node.attrs['data-' + camelToKebab(prop)];
+        return value == null ? undefined : String(value);
+      },
+      set(_target, prop, value) {
+        node.setAttribute('data-' + camelToKebab(String(prop)), value);
+        return true;
+      },
+      has(_target, prop) {
+        return typeof prop === 'string' && ('data-' + camelToKebab(prop)) in node.attrs;
+      },
+      ownKeys() {
+        return Object.keys(node.attrs)
+          .filter((key) => key.startsWith('data-'))
+          .map((key) => key.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase()));
+      },
+      getOwnPropertyDescriptor() { return { configurable: true, enumerable: true, writable: true }; }
+    });
+  }
+
+  get textContent() {
+    if (this.nodeType === 3) return this._text;
+    // Generated content is not part of textContent: a browser does not report a
+    // ::before string through it, and neither does this tree.
+    const kids = this._children.filter((child) => !child._pseudo);
+    if (!kids.length) return this._text;
+    return this._text + kids.map((child) => child.textContent).join('');
+  }
+  set textContent(value) {
+    const text = String(value ?? '');
+    for (const child of this._children) child.parentElement = null;
+    this._children.length = 0;
+    if (this.nodeType === 3) {
+      this._text = text;
+    } else {
+      // DOM semantics: assigning textContent replaces the children with one
+      // Text node. Keeping the string on the element instead would hide it
+      // from flow layout, which measures children, so an element whose text
+      // came from textContent/innerText collapsed to a 0x0 box.
+      this._text = '';
+      if (text !== '') {
+        const node = new UINode('#text');
+        node._text = text;
+        this.appendChild(node);
+      }
+    }
+    this.markDirty('paint');
+    this.invalidateComputed();
+  }
+
+  get innerHTML() { return this.textContent; }
+  set innerHTML(html) {
+    this.textContent = '';
+    for (const node of parseFragment(html)) this.appendChild(node);
+  }
+
+  get innerText() { return this.textContent; }
+  set innerText(value) { this.textContent = value; }
+
+  get hidden() { return this._hidden; }
+  set hidden(value) {
+    const next = !!value;
+    if (this._hidden !== next) {
+      this._hidden = next;
+      // `hidden` 是布尔属性，必须反射回 attrs：作者样式里可以写 `[hidden]` 规则
+      // （羊了个羊用 `[hidden]{display:none !important}`），取消隐藏时要让它停止匹配。
+      // 只改内存标志并把 display 留在缓存里，盒子就再也回不来。
+      if (next) this.attrs.hidden = '';
+      else delete this.attrs.hidden;
+      this.markDirty('layout');
+      this.invalidateComputed();
+    }
+  }
+
+  /**
+   * Does this node take part in layout? `display: none` (and the `hidden`
+   * attribute) take it out; `visibility: hidden` does not — the box keeps its
+   * geometry and only stops painting, so layout and measurement must still see
+   * it. Conflating the two collapsed every `visibility: hidden` spacer.
+   */
+  get visible() {
+    if (this.hidden) return false;
+    return String(layoutStyleOf(this).display) !== 'none';
+  }
+
+  /** Does this node paint? A hidden-but-present box still occupies space. */
+  get painted() {
+    if (!this.visible) return false;
+    return String(layoutStyleOf(this).visibility || 'visible') !== 'hidden';
+  }
+
+  appendChild(child) {
+    if (!child) return child;
+    if (child.parentElement) child.parentElement.removeChild(child);
+    child.parentElement = this;
+    this._children.push(child);
+    this.markDirty('layout');
+    this.invalidateComputed();
+    return child;
+  }
+
+  insertBefore(child, reference) {
+    if (!reference) return this.appendChild(child);
+    const index = this._children.indexOf(reference);
+    if (index < 0) return this.appendChild(child);
+    if (child.parentElement) child.parentElement.removeChild(child);
+    child.parentElement = this;
+    this._children.splice(index, 0, child);
+    this.markDirty('layout');
+    this.invalidateComputed();
+    return child;
+  }
+
+  removeChild(child) {
+    const index = this._children.indexOf(child);
+    if (index >= 0) {
+      this._children.splice(index, 1);
+      child.parentElement = null;
+      this.markDirty('layout');
+      this.invalidateComputed();
+    }
+    return child;
+  }
+
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node == null) continue;
+      this.appendChild(typeof node === 'string' ? new UINode('#text', { text: node }) : node);
+    }
+  }
+  prepend(...nodes) {
+    const reference = this.firstChild;
+    for (const node of nodes) {
+      if (node == null) continue;
+      this.insertBefore(typeof node === 'string' ? new UINode('#text', { text: node }) : node, reference);
+    }
+  }
+
+  /* ---- Element.insertAdjacent* / before / after / replaceWith ---- */
+
+  /** Where insertAdjacent* inserts, in the same terms insertBefore uses. */
+  _adjacentPoint(position) {
+    const where = String(position == null ? '' : position).trim().toLowerCase();
+    const parent = this.parentElement;
+    if (where === 'beforebegin') return parent ? { parent, reference: this } : null;
+    if (where === 'afterbegin') return { parent: this, reference: this._children[0] || null };
+    if (where === 'beforeend') return { parent: this, reference: null };
+    if (where === 'afterend') {
+      if (!parent) return null;
+      const index = parent._children.indexOf(this);
+      return { parent, reference: parent._children[index + 1] || null };
+    }
+    return null;
+  }
+
+  insertAdjacentElement(position, element) {
+    const point = this._adjacentPoint(position);
+    if (!point || !element || element.nodeType == null) return null;
+    point.parent.insertBefore(element, point.reference);
+    return element;
+  }
+
+  insertAdjacentText(position, text) {
+    return this.insertAdjacentElement(position, new UINode('#text', { text: String(text == null ? '' : text) }));
+  }
+
+  insertAdjacentHTML(position, markup) {
+    const point = this._adjacentPoint(position);
+    if (!point) return;
+    const holder = new UINode('div');
+    holder.innerHTML = String(markup == null ? '' : markup);
+    for (const child of [...holder._children]) point.parent.insertBefore(child, point.reference);
+  }
+
+  before(...nodes) {
+    const parent = this.parentElement;
+    if (!parent) return;
+    for (const node of nodes) {
+      if (node == null) continue;
+      parent.insertBefore(typeof node === 'string' ? new UINode('#text', { text: node }) : node, this);
+    }
+  }
+
+  after(...nodes) {
+    const parent = this.parentElement;
+    if (!parent) return;
+    const index = parent._children.indexOf(this);
+    const reference = parent._children[index + 1] || null;
+    for (const node of nodes) {
+      if (node == null) continue;
+      parent.insertBefore(typeof node === 'string' ? new UINode('#text', { text: node }) : node, reference);
+    }
+  }
+
+  replaceWith(...nodes) {
+    const parent = this.parentElement;
+    if (!parent) return;
+    const index = parent._children.indexOf(this);
+    const reference = parent._children[index + 1] || null;
+    for (const node of nodes) {
+      if (node == null) continue;
+      parent.insertBefore(typeof node === 'string' ? new UINode('#text', { text: node }) : node, reference);
+    }
+    this.remove();
+  }
+
+  /**
+   * Web Animations API, minimally. Nothing is animated by the runtime, but
+   * teardown code (Lit cancels a component's animations on remove) calls it and
+   * a missing method took the whole page down.
+   */
+  getAnimations() { return []; }
+
+  animate() {
+    const animation = {
+      playState: 'finished',
+      finished: Promise.resolve(),
+      currentTime: 0,
+      startTime: 0,
+      playbackRate: 1,
+      onfinish: null,
+      oncancel: null,
+      play() {}, pause() {}, reverse() {}, cancel() {}, finish() {}, commitStyles() {},
+      updatePlaybackRate() {},
+      addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; }
+    };
+    return animation;
+  }
+
+  getRootNode() {
+    let current = this;
+    while (current.parentElement) current = current.parentElement;
+    return current;
+  }
+
+  /**
+   * Lit renders into a shadow root. Emulating one would put every child one box
+   * deeper and change the geometry, so the host itself plays the root.
+   */
+  attachShadow() {
+    this._shadowRoot = this;
+    return this;
+  }
+
+  get shadowRoot() { return this._shadowRoot || null; }
+
+  replaceChildren(...nodes) {
+    for (const child of [...this._children]) this.removeChild(child);
+    this.append(...nodes);
+  }
+  remove() {
+    if (this.parentElement) this.parentElement.removeChild(this);
+  }
+  contains(node) {
+    let current = node;
+    while (current) {
+      if (current === this) return true;
+      current = current.parentElement;
+    }
+    return false;
+  }
+
+  setAttribute(name, value) {
+    const key = String(name);
+    if (key === 'id') this.id = String(value);
+    else if (key === 'class') this.className = value;
+    else {
+      this.attrs[key] = value;
+      // `hidden` is a boolean attribute: presence hides the node even when the
+      // value is an empty string, and games toggle it through setAttribute too.
+      if (key === 'hidden') this.hidden = true;
+    }
+    // Attribute selectors and attr() generated content both read this, so the
+    // change is a style change, not just a repaint.
+    this.markDirty('style');
+    this.invalidateComputed();
+  }
+  getAttribute(name) {
+    if (name === 'id') return this.id;
+    if (name === 'class') return this.className;
+    return this.attrs[name];
+  }
+  getAttributeNames() { return Object.keys(this.attrs); }
+  hasAttribute(name) { return this.getAttribute(name) !== undefined; }
+  removeAttribute(name) {
+    if (name === 'id') this.id = '';
+    else if (name === 'class') this.className = '';
+    else {
+      delete this.attrs[name];
+      if (name === 'hidden') this.hidden = false;
+    }
+    this.markDirty('paint');
+    this.invalidateComputed();
+  }
+  toggleAttribute(name, force) {
+    const on = force === undefined ? !this.hasAttribute(name) : !!force;
+    if (on) this.setAttribute(name, '');
+    else this.removeAttribute(name);
+    return on;
+  }
+
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  querySelectorAll(selector) {
+    const found = [];
+    const visit = (node) => {
+      for (const child of node._children) {
+        if (matches(child, selector)) found.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return found;
+  }
+  matches(selector) { return matches(this, selector); }
+  closest(selector) {
+    let node = this;
+    while (node) {
+      if (node.nodeType === 1 && matches(node, selector)) return node;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  /** Deep copy, attributes and inline style included (DOM `cloneNode`). */
+  cloneNode(deep = false) {
+    const copy = new UINode(this.nodeType === 3 ? '#text' : String(this.tagName).toLowerCase(), {
+      id: this.id,
+      role: this.role,
+      attrs: { ...this.attrs },
+      data: { ...this.data },
+      class: this.className,
+      text: this._text,
+      hidden: this._hidden
+    });
+    Object.assign(copy.style._values, this.style._values);
+    if (this._bootRuleKeys) copy._bootRuleKeys = new Set(this._bootRuleKeys);
+    if (deep) {
+      for (const child of this._children) {
+        if (child._pseudo) continue;
+        copy.appendChild(child.cloneNode(true));
+      }
+    }
+    return copy;
+  }
+
+  addEventListener(type, handler, options) {
+    if (typeof handler !== 'function') return;
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    const once = !!(options && typeof options === 'object' && options.once);
+    this._listeners.get(type).add({ handler, once });
+  }
+  removeEventListener(type, handler) {
+    const records = this._listeners.get(type);
+    if (!records) return;
+    for (const record of [...records]) {
+      if (record.handler === handler) records.delete(record);
+    }
+  }
+  /**
+   * Dispatch with the browser contract: `target` stays the dispatching node,
+   * `currentTarget` walks the ancestors, `stopPropagation` ends the walk,
+   * `preventDefault` is reported back through the return value, and
+   * `{ once: true }` removes the listener before it runs a second time.
+   *
+   * The event object is the caller's own: a real `Event` instance cannot have its
+   * read-only fields assigned, so they are redefined as own properties — that is
+   * how a handler can still see `event.target` and `defaultPrevented`.
+   */
+  dispatchEvent(event) {
+    const evt = event && typeof event === 'object' ? event : { type: String(event) };
+    if (!evt.type) return true;
+    if (evt.target == null) defineEventField(evt, 'target', this);
+    const bubbles = evt.bubbles !== false;
+    let node = this;
+    let stopped = false;
+    while (node && !stopped) {
+      defineEventField(evt, 'currentTarget', node);
+      const records = [...(node._listeners.get(evt.type) || [])];
+      for (const record of records) {
+        const handler = typeof record === 'function' ? record : record.handler;
+        if (typeof handler !== 'function') continue;
+        if (record && record.once) node.removeEventListener(evt.type, handler);
+        handler.call(node, evt);
+        if (evt.cancelBubble || evt.propagationStopped) { stopped = true; break; }
+      }
+      if (stopped) break;
+      if (!bubbles) break;
+      node = node.parentElement;
+    }
+    defineEventField(evt, 'currentTarget', null);
+    return !evt.defaultPrevented;
+  }
+
+  focus() {
+    if (activeElementHook) activeElementHook(this);
+    this._focused = true;
+    this.dispatchEvent({ type: 'focus', bubbles: false });
+  }
+  blur() {
+    if (this._focused) {
+      this._focused = false;
+      this.dispatchEvent({ type: 'blur', bubbles: false });
+    }
+  }
+
+  getBoundingClientRect() {
+    flushLayout();
+    const transformed = transformedRect(this);
+    if (transformed) return transformed;
+    const { x, y, w, h } = this.layout;
+    return { x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h };
+  }
+
+  /** Invalidate cached computed styles for this subtree (cascade changed). */
+  invalidateComputed() {
+    if (this._computed == null && !this._computedTouched) return;
+    this._computed = null;
+    this._computedTouched = true;
+    for (const child of this._children) {
+      child._computed = null;
+      child._computedTouched = true;
+      child.invalidateComputed();
+    }
+  }
+
+  markDirty(kind = 'paint') {
+    this.dirty[kind] = true;
+    this.dirty.paint = true;
+    // A style or structural change can move boxes: a class toggle switches
+    // display or adds a generated box, and an attribute change can alter
+    // `attr()` content. The geometry flush (getBoundingClientRect) only re-runs
+    // layout when this flag is set, so those kinds have to raise it too.
+    if (kind !== 'paint') this.dirty.layout = true;
+    // The cascade is cached per node. A class or attribute change has to drop it,
+    // otherwise `paint` keeps using the style from before the change: a clicked
+    // button toggled its class and the canvas showed the old frame forever.
+    if (kind === 'style') this.invalidateComputed();
+    if (this.parentElement) this.parentElement.markDirty(kind);
+  }
+
+  clearDirty() {
+    this.dirty.layout = false;
+    this.dirty.paint = false;
+  }
+
+  toJSON() {
+    return {
+      type: this.tagName,
+      id: this.id,
+      class: this.classList.value,
+      role: this.role,
+      text: this._text,
+      style: this.style.toJSON(),
+      layout: { ...this.layout },
+      children: this._children.map((child) => child.toJSON())
+    };
+  }
+}
+
+export default UINode;

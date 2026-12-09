@@ -1,0 +1,30 @@
+/* Each layer carries its own size, position and repeat. A gradient without
+   `background-size` fills the box; with one it becomes a tile that repeats, so
+   the painter has to clip and offset every layer separately. */
+body { margin: 0; padding: 20px; background: #0b0f14; display: flex; flex-wrap: wrap; gap: 16px; }
+.tile { width: 180px; height: 120px; border: 1px solid #22303d; }
+#t1 {
+  background-image: radial-gradient(circle, #ffb03a 0 40%, transparent 41%);
+  background-size: 20px 20px;
+  background-repeat: repeat;
+}
+#t2 {
+  background-image: linear-gradient(#48c0e8, #48c0e8);
+  background-size: 100% 8px;
+  background-position: 0 100%;
+  background-repeat: no-repeat;
+}
+#t3 {
+  background-image:
+    linear-gradient(90deg, rgba(255, 90, 110, .9), rgba(255, 90, 110, 0)),
+    radial-gradient(circle, #7ee081 0 30%, transparent 31%);
+  background-size: 50% 100%, 18px 18px;
+  background-position: 100% 0, 10px 10px;
+  background-repeat: no-repeat, repeat;
+}
+#t4 {
+  background-image: linear-gradient(160deg, #2d6cdf, #a6e15c);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}

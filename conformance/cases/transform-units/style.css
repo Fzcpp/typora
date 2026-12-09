@@ -1,0 +1,33 @@
+/* Transform lengths resolve in em/rem/% against the element, not against 1px.
+   `translateY(.05em)` on a 96px inline-block is 4.8px; reading the number
+   alone made it 0.05px and the box landed 4.5px high. */
+html { font-size: 20px; }
+body { margin: 0; padding: 24px; background: #0b0f14; color: #e8eef6; }
+.title {
+  display: flex;
+  align-items: center;
+  font-size: 96px;
+  line-height: .84;
+}
+.slash {
+  display: inline-block;
+  width: 20px;
+  height: 64px;
+  margin: 0 .06em;
+  background: #ffb03a;
+  transform: skewX(-18deg) translateY(.05em);
+}
+.stage { margin: 40px 0; width: 200px; height: 80px; background: #111a24; }
+.moved {
+  width: 60px;
+  height: 30px;
+  font-size: 12px;
+  background: #48c0e8;
+  transform: translate(10%, 2em);
+}
+.moved2 {
+  width: 60px;
+  height: 30px;
+  background: #7ee081;
+  transform: translate(-1.5rem, .5em);
+}

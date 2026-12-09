@@ -1,0 +1,11 @@
+/* 表格单元格里放 flex 行：列宽由单元格内容的 max-content 决定，而单元格的
+   max-content 来自 flex 行（图标 + 可换行文字），两条链路必须接上。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/16px monospace; }
+.tbl { display: table; width: 380px; margin: 12px; }
+.tr { display: table-row; }
+.td { display: table-cell; padding: 6px; vertical-align: top; background: #2d6cdf; }
+.td.wide { background: #2fbf71; }
+.td.num { background: #b18cff; text-align: right; }
+.row { display: flex; align-items: flex-start; gap: 6px; }
+.ico { flex: none; width: 8px; height: 8px; margin-top: 4px; background: #0b0f14; }
+.txt { flex: 1; min-width: 0; }

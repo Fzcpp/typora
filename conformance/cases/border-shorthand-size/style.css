@@ -1,0 +1,6 @@
+/* `border: 2px solid` 是简写：展开成四条边后，盒子的宽高要把边框算进去。
+   只留简写时布局内核按 borderTopWidth 读不到边框，盒子比 Chrome 小 4px
+   （羊了个羊的按钮 129×50 而非 131×52，卡片高度跟着错）。 */
+body { margin: 0; background: #0b0f14; color: #e8eef6; }
+.card { margin: 30px; padding: 12px 18px; border: 2px solid #a6e15c; border-radius: 10px; font: 15px/1.5 sans-serif; width: 240px; }
+.card p { margin: 0; }

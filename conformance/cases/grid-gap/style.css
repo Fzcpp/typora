@@ -1,0 +1,5 @@
+/* `gap: 10px` 是 row-gap / column-gap 的简写；不展开，轨道宽度就按「不含间距」分配，
+   四列各宽 7.5px（羊了个羊关卡卡 171 vs 163）。 */
+body { margin: 0; background: #0b0f14; }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; width: 600px; margin: 20px; }
+.grid i { display: block; height: 40px; background: #2d6cdf; border-radius: 6px; }

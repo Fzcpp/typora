@@ -1,0 +1,5 @@
+/* WebGL link: the context must be a real WebGL2 context (three.js decides its
+   shader dialect with instanceof), textures may come from our canvas nodes, and
+   the drawing buffer must survive long enough to be composited. */
+body { margin: 0; padding: 24px; background: #0b0f14; }
+canvas { display: block; border: 1px solid #22303d; }

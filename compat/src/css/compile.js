@@ -1,0 +1,671 @@
+/**
+ * Build-time CSS subset compiler.
+ *
+ * It does not try to be a browser. It expands CSS variables, converts the
+ * properties the games actually use into style objects, stamps every rule with
+ * the specificity triple and source order the runtime needs, and reports what
+ * it cannot represent so the build fails loudly instead of drawing wrong.
+ *
+ * Returned keys (kept stable for existing callers):
+ *   rules, variables, diagnostics, unsupportedProperties
+ * Additive keys:
+ *   pseudoRules, deferredProperties, ignoredProperties, keyframes
+ */
+
+import { matches } from '../ui/tree.js';
+import { parseFontShorthand } from '../ui/text.js';
+import { IMPLEMENTED, SUPPORTED, BORDER_SIDES, LOGICAL_SIDES, classify } from './properties.js';
+import { normalizeSelector, splitPseudoElement, specificityOf, compareCascade } from './selector.js';
+import { mediaMatches } from './media.js';
+import {
+  splitTopLevel, coerceLength, coerceNumber, parseBox, parseBorderShorthand,
+  parseShadow, parseShadowLayers, parseBackground, parseContent, isMathExpression, evaluateMath,
+  resolveColorMix
+} from './values.js';
+
+export { SUPPORTED, matches };
+
+const SIDE_NAMES = ['Top', 'Right', 'Bottom', 'Left'];
+
+const LENGTH_PROPS = new Set([
+  'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'left', 'top', 'right', 'bottom', 'gap', 'rowGap', 'columnGap', 'flexBasis',
+  'borderRadius', 'fontSize', 'letterSpacing', 'wordSpacing', 'textUnderlineOffset',
+  'outlineOffset', 'textIndent', 'borderWidth', 'borderTopWidth', 'borderRightWidth',
+  'borderBottomWidth', 'borderLeftWidth', 'marginTop', 'marginRight', 'marginBottom',
+  'marginLeft', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft'
+]);
+
+const NUMBER_PROPS = new Set(['opacity', 'zIndex', 'flexGrow', 'flexShrink', 'order']);
+
+/**
+ * `aspect-ratio` is a ratio, not a number: `16 / 9` coerced by parseFloat became
+ * 16, and a 160px-wide box came out 10px tall instead of 90.
+ */
+function ratioOf(text) {
+  const parts = String(text).trim().split('/');
+  const values = parts.map((part) => parseFloat(part));
+  if (parts.length > 1) {
+    return values[0] > 0 && values[1] > 0 ? values[0] / values[1] : null;
+  }
+  const single = values[0];
+  return Number.isFinite(single) && single > 0 ? single : null;
+}
+
+const KEYWORDS = new Set(['auto', 'none', 'inherit', 'initial', 'unset', 'revert', 'normal', 'transparent']);
+
+/** Build the evaluation context for calc()/clamp()/min()/max() resolution. */
+function mathContext(options) {
+  const viewport = options.viewport || {};
+  const width = viewport.width ?? viewport.windowWidth ?? viewport.screenWidth;
+  const height = viewport.height ?? viewport.windowHeight ?? viewport.screenHeight;
+  return {
+    width: width ?? null,
+    height: height ?? null,
+    min: width != null && height != null ? Math.min(width, height) : null,
+    max: width != null && height != null ? Math.max(width, height) : null,
+    rootFontSize: options.rootFontSize ?? viewport.rootFontSize ?? null,
+    fontSize: null
+  };
+}
+
+function stripComments(source) {
+  return String(source || '').replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+/**
+ * Collect every custom property declaration, regardless of the rule block.
+ *
+ * The count matters: a name declared more than once is not a constant, because
+ * the winner depends on the element (a child that overrides it only restyles
+ * that subtree). Those stay as var() and are resolved per element at runtime;
+ * everything else remains a build-time constant.
+ */
+function collectCustomProperties(css) {
+  const variables = {};
+  const counts = new Map();
+  const pattern = /(?:^|[;{\s])(--[\w-]+)\s*:\s*([^;{}]*)/g;
+  let match;
+  while ((match = pattern.exec(css))) {
+    const value = match[2].trim();
+    if (!value) continue;
+    variables[match[1]] = value;
+    counts.set(match[1], (counts.get(match[1]) || 0) + 1);
+  }
+  return { variables, counts };
+}
+
+/**
+ * Resolve var() references, including chains and fallback values, and then any
+ * `color-mix()` the substitution just completed: the mix is usually written as
+ * `color-mix(in srgb, var(--cyan) 14%, var(--panel))`, so it can only be resolved
+ * once the variables are in.
+ */
+export function resolveVars(value, variables = {}, depth = 0, keep = null) {
+  return resolveColorMix(resolveVarReferences(value, variables, depth, keep));
+}
+
+function resolveVarReferences(value, variables = {}, depth = 0, keep = null) {
+  if (depth > 8 || value == null) return value;
+  const output = String(value);
+  if (!output.includes('var(')) return output;
+  const next = output.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^)]*))?\)/g, (whole, name, fallback) => {
+    // A per-element variable stays in the value; the runtime substitutes it
+    // once the element's own cascade is known.
+    if (keep && keep.has(name)) return whole;
+    const found = variables[name];
+    if (found != null) return found;
+    if (fallback != null && fallback.trim()) return resolveVarReferences(fallback.trim(), variables, depth + 1);
+    return '';
+  });
+  return next === output ? output : resolveVarReferences(next, variables, depth + 1);
+}
+
+function parseDeclarations(body) {
+  const declarations = [];
+  for (const part of splitTopLevel(body, ';')) {
+    const index = part.indexOf(':');
+    if (index < 0) continue;
+    const rawKey = part.slice(0, index).trim();
+    let value = part.slice(index + 1).trim();
+    if (!rawKey || !value) continue;
+    let important = false;
+    if (/!\s*important\s*$/i.test(value)) {
+      important = true;
+      value = value.replace(/!\s*important\s*$/i, '').trim();
+    }
+    // `color-mix()` is resolved here, before any property-specific parser:
+    // background/filter/shadow parsing would otherwise keep the raw function and
+    // canvas ignores a fillStyle it cannot parse (cards painted nothing).
+    declarations.push({ key: kebabToCamel(rawKey), value: resolveColorMix(value), important });
+  }
+  return declarations;
+}
+
+const kebabToCamel = (key) => {
+  const value = String(key).trim();
+  if (value.startsWith('--')) return value; // CSS custom properties stay verbatim
+  if (/\.Webkit-/.test(value) || /^-webkit-/.test(value)) {
+    return 'Webkit' + value.replace(/^(-webkit-|Webkit-)/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+      .replace(/^([a-z])/, (c) => c.toUpperCase());
+  }
+  return value.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+};
+
+function walkBlocks(css, visit) {
+  let index = 0;
+  while (index < css.length) {
+    const open = css.indexOf('{', index);
+    const semicolon = css.indexOf(';', index);
+    if (open < 0) break;
+    let prelude = css.slice(index, open);
+    // Skip statement at-rules such as @import url(...); before the selector.
+    if (semicolon >= 0 && semicolon < open) {
+      const statement = css.slice(index, semicolon + 1).trim();
+      if (statement.startsWith('@')) visit.statement?.(statement);
+      prelude = css.slice(semicolon + 1, open);
+    }
+    let depth = 1;
+    let cursor = open + 1;
+    while (cursor < css.length && depth > 0) {
+      if (css[cursor] === '{') depth++;
+      else if (css[cursor] === '}') depth--;
+      cursor++;
+    }
+    const body = css.slice(open + 1, depth === 0 ? cursor - 1 : css.length);
+    visit.block(prelude.trim(), body);
+    index = cursor;
+  }
+}
+
+/**
+ * @param {string} source CSS text
+ * @param {{strict?:boolean,viewport?:object,reducedMotion?:boolean}} options
+ */
+export function compileCSS(source, options = {}) {
+  const diagnostics = [];
+  const ctx = mathContext(options);
+  const rules = [];
+  const pseudoRules = [];
+  const keyframes = {};
+  const unsupported = new Set();
+  const deferred = new Set();
+  const ignored = new Set();
+  let order = 0;
+
+  const css = stripComments(source);
+  const collected = collectCustomProperties(css);
+  const variables = collected.variables;
+  // A name declared more than once depends on the element; leave those as var()
+  // for the runtime and keep the rest as build-time constants.
+  const dynamic = new Set();
+  for (const [name, count] of collected.counts) if (count > 1) dynamic.add(name);
+  // The :root value becomes the runtime default for a scoped variable.
+  const rootDefaults = {};
+  // Resolve custom-property chains once so var() consumers see final values.
+  for (const key of Object.keys(variables)) {
+    if (dynamic.has(key)) continue;
+    variables[key] = resolveVars(variables[key], variables);
+  }
+
+  const report = (selector, property, message, category) => {
+    diagnostics.push({ selector, property, message, category });
+  };
+
+  const handleBlock = (selectorText, body, media) => {
+    const trimmed = selectorText.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('@')) {
+      const name = /^@([\w-]+)/.exec(trimmed)?.[1]?.toLowerCase() || 'rule';
+      report(trimmed.split('{')[0].trim(), '@rule', `@${name} rules are not compiled`, 'at-rule');
+      if (name === 'keyframes') {
+        const label = trimmed.replace(/^@keyframes\s+/i, '').trim();
+        keyframes[label] = parseKeyframes(body);
+        return;
+      }
+      if (name === 'media') {
+        if (mediaMatches(trimmed.replace(/^@media\s+/i, ''), options)) {
+          walkBlocks(body, { block: handleBlock, statement: () => {} });
+        }
+        return;
+      }
+      if (name === 'supports') {
+        if (supportsMatches(trimmed.replace(/^@supports\s+/i, ''))) {
+          walkBlocks(body, { block: handleBlock, statement: () => {} });
+        }
+        return;
+      }
+      return; // font-face, page, layer ... intentionally skipped
+    }
+
+    const declarations = parseDeclarations(body);
+    let sawDeclaration = false;
+    const style = {};
+    const ruleVars = {};
+    const counters = { increment: [], reset: [] };
+    let importantRule = false;
+    for (const declaration of declarations) {
+      const key = declaration.key;
+      const value = resolveVars(declaration.value, variables, 0, dynamic);
+      if (!value) continue;
+      const kind = classify(key);
+      if (kind === 'custom') {
+        // Kept on the rule so the runtime can scope it to the matched elements.
+        // It counts as a declaration: a rule that only overrides variables is
+        // not empty and must survive.
+        ruleVars[key] = declaration.value.trim();
+        sawDeclaration = true;
+        continue;
+      }
+      sawDeclaration = true;
+      if (kind === 'unsupported') {
+        unsupported.add(key);
+        report(trimmed, key, 'unknown property', 'unsupported');
+        continue;
+      }
+      if (kind === 'deferred') {
+        deferred.add(key);
+        report(trimmed, key, 'known property, not implemented in this round', 'deferred');
+        continue;
+      }
+      if (kind === 'ignored') {
+        ignored.add(key);
+        continue;
+      }
+      if (declaration.important) importantRule = true;
+      if (value.includes('var(')) {
+        // Element-scoped value: it must stay a string so the runtime can
+        // substitute it once the element variables are known.
+        style[key] = value;
+        continue;
+      }
+      if (key === 'counterIncrement') counters.increment.push(value);
+      if (key === 'counterReset') counters.reset.push(value);
+      applyDeclaration(style, key, value, ctx, (property, message, category = 'value') => report(trimmed, property, message, category));
+    }
+
+    // Keep rules whose declarations were all deferred/ignored: dropping them
+    // would shift source order and hide selectors from the cascade.
+    if (!sawDeclaration) return;
+
+    for (const rawSelector of splitTopLevel(trimmed, ',')) {
+      const selector = rawSelector.trim();
+      if (!selector) continue;
+      if (/:hover\b/.test(selector)) {
+        // Emulate browser hover with a `hover` class: the events layer toggles it.
+        emit(normalizeSelector(selector.replace(/:hover/g, '.hover')), style, false);
+        continue;
+      }
+      emit(selector, style, true);
+    }
+
+    function emit(rawSelector, sourceStyle, allowPseudo) {
+      const split = splitPseudoElement(rawSelector);
+      if (split.pseudo) {
+        if (!allowPseudo || (split.pseudo !== '::before' && split.pseudo !== '::after')) {
+          report(normalizeSelector(rawSelector), '@pseudo', `${split.pseudo} rules are not painted`, 'at-rule');
+          return;
+        }
+        const pseudoStyle = { ...sourceStyle };
+        const content = pseudoStyle.content && typeof pseudoStyle.content === 'object'
+          ? pseudoStyle.content
+          : parseContent(pseudoStyle.content);
+        const entry = {
+          selector: split.selector,
+          pseudo: split.pseudo,
+          specificity: specificityOf(split.selector),
+          order: order++,
+          style: pseudoStyle,
+          content,
+          counters: { increment: [...counters.increment], reset: [...counters.reset] },
+          important: importantRule,
+          ...(Object.keys(ruleVars).length ? { vars: ruleVars } : {})
+        };
+        delete pseudoStyle.content;
+        pseudoRules.push(entry);
+        return;
+      }
+      rules.push({
+        selector: normalizeSelector(rawSelector),
+        specificity: specificityOf(rawSelector),
+        order: order++,
+        style: sourceStyle,
+        important: importantRule,
+        // Custom declarations stay on the rule so the runtime can scope them.
+        ...(Object.keys(ruleVars).length ? { vars: ruleVars } : {})
+      });
+    }
+  };
+
+  const withoutRoot = css.replace(/:root\s*(?:,[^{]*)?\{([^{}]*)\}/gi, (_match, body) => {
+    // :root only contributes custom properties, already collected above.
+    for (const declaration of parseDeclarations(body)) {
+      if (!declaration.key.startsWith('--')) continue;
+      const raw = declaration.value.trim();
+      if (dynamic.has(declaration.key)) {
+        // Keep the root value as the runtime default; the element may override it.
+        rootDefaults[declaration.key] = raw;
+        variables[declaration.key] = raw;
+        continue;
+      }
+      variables[declaration.key] = resolveVars(raw, variables);
+    }
+    return '';
+  });
+
+  walkBlocks(withoutRoot, { block: handleBlock, statement: () => {} });
+
+  return {
+    rules,
+    pseudoRules,
+    variables,
+    dynamicVariables: rootDefaults,
+    diagnostics,
+    unsupportedProperties: [...unsupported],
+    deferredProperties: [...deferred],
+    ignoredProperties: [...ignored],
+    keyframes
+  };
+}
+
+function parseKeyframes(body) {
+  const frames = [];
+  walkBlocks(body, {
+    block(selectorText, frameBody) {
+      const style = {};
+      for (const declaration of parseDeclarations(frameBody)) {
+        if (classify(declaration.key) !== 'implemented') continue;
+        style[declaration.key] = coerceValue(declaration.key, resolveVars(declaration.value, {}), {});
+      }
+      frames.push({ offset: selectorText, style });
+    },
+    statement() {}
+  });
+  return frames;
+}
+
+function supportsMatches(condition) {
+  const text = String(condition).trim().toLowerCase();
+  if (!text) return false;
+  if (/^not\b/.test(text)) return false;
+  const declarations = text.match(/\(([^)]+)\)/g) || [];
+  if (!declarations.length) return false;
+  return declarations.every((entry) => {
+    const body = entry.slice(1, -1).trim();
+    const index = body.indexOf(':');
+    if (index < 0) return false;
+    const key = kebabToCamel(body.slice(0, index).trim());
+    const kind = classify(key);
+    return kind === 'implemented' || kind === 'ignored';
+  });
+}
+
+function coerceValue(key, value, ctx, warn) {
+  // `color-mix(in srgb, ...)` has to become a real color before it reaches the
+  // painter: canvas silently ignores a fillStyle it cannot parse, which left
+  // every card that mixes a tint into the panel with no background at all.
+  const source = String(value);
+  const text = (/color-mix\(/i.test(source) ? resolveColorMix(source) : source).trim();
+  const RUNTIME_UNIT_RE = /(?:\d|\.)(?:vw|vh|vmin|vmax|rem|em|%)/i;
+  if (!text) return text;
+  const keyword = text.toLowerCase();
+  if (isMathExpression(text)) {
+    // 依赖运行时的表达式（vw/vh/rem/em/%）不能在这里求值：ctx 是构建视口，
+    // 会把 clamp(38px,6vw,62px) 钉成 48px（羊了个羊的标题因此比原版小一圈）。
+    if (RUNTIME_UNIT_RE.test(text)) {
+      warn?.(key, 'runtime unit inside a math expression: left to the runtime', 'runtime');
+      return text;
+    }
+    const resolved = evaluateMath(text, ctx);
+    if (resolved != null) return resolved;
+    warn?.(key, 'length expression resolved by the layout engine at runtime', 'runtime');
+    return text;
+  }
+  if (key === 'aspectRatio') {
+    const ratio = ratioOf(text);
+    return ratio == null ? text : ratio;
+  }
+  if (LENGTH_PROPS.has(key)) return coerceLength(text, ctx);
+  if (NUMBER_PROPS.has(key)) return coerceNumber(text);
+  if (key === 'lineHeight') {
+    if (keyword === 'normal') return 'normal';
+    // Unitless line-height is a multiplier; keep it as a string so the text
+    // layer can multiply by the resolved font size. px becomes a number.
+    if (/^-?(?:\d+\.?\d*|\.\d+)$/.test(text)) return text;
+    return coerceLength(text, ctx);
+  }
+  if (key === 'borderRadius' && /%/.test(text)) return text;
+  if (KEYWORDS.has(keyword)) return keyword;
+  return text;
+}
+
+/** Expand one declaration into style entries (shorthands -> longhands). */
+function applyDeclaration(style, key, value, ctx, warn) {
+  const set = (name, raw) => { style[name] = coerceValue(name, raw, ctx, warn); };
+
+  if (key === 'padding' || key === 'margin') {
+    const box = parseBox(value, coerceLength, ctx);
+    if (!box) return;
+    style[key] = { top: box.top, right: box.right, bottom: box.bottom, left: box.left };
+    for (const side of SIDE_NAMES) set(key + side, box[side.toLowerCase()]);
+    return;
+  }
+  if (LOGICAL_SIDES[key]) {
+    const box = parseBox(value, coerceLength, ctx);
+    if (!box) return;
+    const [first, second] = LOGICAL_SIDES[key];
+    set(first, boxTokensOf(value)[0] ?? box.top);
+    set(second, boxTokensOf(value)[1] ?? boxTokensOf(value)[0] ?? box.top);
+    return;
+  }
+  // `place-items` / `place-content` / `place-self`：单值同时给两轴，双值先对齐后主轴。
+  // 不展开的话运行时拿不到 justifyItems/alignItems，羊了个羊的 `.screen{place-items:center}`
+  // 就完全失效——菜单卡贴左上角，而不是居中。
+  // `gap` 是 row-gap / column-gap 的简写：不展开，flex/grid 的间距就是 0
+  // （羊了个羊的关卡卡四列各宽 171 而不是 163.5）。
+  if (key === 'gap' || key === 'gridGap') {
+    const parts = splitTopLevel(String(value == null ? '' : value).trim(), ' ').filter(Boolean);
+    if (!parts.length) return;
+    set('rowGap', parts[0]);
+    set('columnGap', parts[1] != null ? parts[1] : parts[0]);
+    return;
+  }
+  if (key === 'placeItems' || key === 'placeContent' || key === 'placeSelf') {
+    const parts = splitTopLevel(String(value == null ? '' : value).trim(), ' ').filter(Boolean);
+    if (!parts.length) return;
+    const first = parts[0];
+    const second = parts[1] != null ? parts[1] : first;
+    if (key === 'placeItems') { set('alignItems', first); set('justifyItems', second); }
+    else if (key === 'placeContent') { set('alignContent', first); set('justifyContent', second); }
+    else { set('alignSelf', first); set('justifySelf', second); }
+    return;
+  }
+  if (key === 'inset') {
+    const box = parseBox(value, coerceLength, ctx);
+    if (!box) return;
+    set('top', box.top);
+    set('right', box.right);
+    set('bottom', box.bottom);
+    set('left', box.left);
+    return;
+  }
+  if (key === 'border') {
+    const parsed = parseBorderShorthand(value, ctx);
+    style.borderWidth = parsed.width;
+    style.borderColor = parsed.color;
+    style.borderStyle = parsed.style;
+    // 也要展开成四条边：布局内核按 borderTopWidth 这类长写读，只留简写它会当 0 ——
+    // 盒子因此比 Chrome 窄/矮 2px（羊了个羊的按钮 129×50 而非 131×52）。
+    for (const side of SIDE_NAMES) {
+      style['border' + side + 'Width'] = parsed.width;
+      style['border' + side + 'Color'] = parsed.color;
+      style['border' + side + 'Style'] = parsed.style;
+    }
+    return;
+  }
+  if (BORDER_SIDES[key]) {
+    const side = BORDER_SIDES[key];
+    const parsed = parseBorderShorthand(value, ctx);
+    style[`border${side}Width`] = parsed.width;
+    style[`border${side}Color`] = parsed.color;
+    style[`border${side}Style`] = parsed.style;
+    return;
+  }
+  if (key === 'borderWidth' || key === 'borderColor' || key === 'borderStyle') {
+    const suffix = key.slice('border'.length);
+    const parts = splitTopLevel(value, ' ');
+    const values = parts.length ? parts : [value];
+    const sides = ['top', 'right', 'bottom', 'left'];
+    const mapped = { top: values[0], right: values[1] ?? values[0], bottom: values[2] ?? values[0], left: values[3] ?? values[1] ?? values[0] };
+    for (const side of sides) {
+      const name = 'border' + side[0].toUpperCase() + side.slice(1) + suffix;
+      set(name, mapped[side]);
+    }
+    set(key, values[0]);
+    return;
+  }
+  if (key === 'flex') {
+    const lower = String(value == null ? '' : value).trim().toLowerCase();
+    // `flex: none` is 0 0 auto, `auto` is 1 1 auto, `initial` is 0 1 auto
+    // (CSS Flexbox 7.1.1). Reading a keyword as a grow factor left `flex: none`
+    // shrinkable, so a 10px dot next to a flexible label collapsed to 0.
+    if (lower === 'none' || lower === 'auto' || lower === 'initial') {
+      style.flex = lower;
+      style.flexGrow = lower === 'auto' ? 1 : 0;
+      style.flexShrink = lower === 'none' ? 0 : 1;
+      style.flexBasis = 'auto';
+      return;
+    }
+    const parts = splitTopLevel(value, ' ');
+    const grow = parts[0] != null ? coerceNumber(parts[0]) : 0;
+    const shrink = parts[1] != null ? coerceNumber(parts[1]) : 1;
+    // One or two numbers mean a 0% basis; only an explicit third value overrides it
+    // (`flex: 0` used to fall back to auto, which is `flex: none`'s basis).
+    const basis = parts[2] != null ? coerceLength(parts[2], ctx) : 0;
+    style.flex = typeof grow === 'number' ? grow : coerceLength(value, ctx);
+    style.flexGrow = grow;
+    style.flexShrink = shrink;
+    style.flexBasis = basis;
+    return;
+  }
+  if (key === 'flexFlow') {
+    const parts = splitTopLevel(value, ' ');
+    for (const part of parts) {
+      if (/wrap/.test(part)) style.flexWrap = part;
+      else style.flexDirection = part;
+    }
+    return;
+  }
+  if (key === 'textDecoration') {
+    style.textDecoration = value;
+    for (const part of splitTopLevel(value, ' ')) {
+      if (/^(underline|overline|line-through|none)$/i.test(part)) style.textDecorationLine = part.toLowerCase();
+      else if (/^(solid|double|dotted|dashed|wavy)$/i.test(part)) style.textDecorationStyle = part.toLowerCase();
+      else if (/^(#[\da-fA-F]{3,8}|rgba?\(|hsla?\(|transparent)/i.test(part)) style.textDecorationColor = part;
+    }
+    return;
+  }
+  // grid-column / grid-row / grid-area 是简写，两个排版后端都只读长属性
+  // （内核的 parse_line 取 gridColumnStart/gridColumnEnd）。不展开的话
+  // `grid-column: 2` 等于没写，那个子项被自动放进第 1 列——水果忍者的模式卡
+  // 因此多出一行、整张卡高 101.5 而非 80.3，把整块内容顶高 14px。
+  if (key === 'gridColumn' || key === 'gridRow') {
+    const parts = splitTopLevel(String(value == null ? '' : value), '/').map((part) => part.trim()).filter(Boolean);
+    const prefix = key;
+    // 简写本身也要留着：v1 的 JS 排版读的是 gridColumn / gridRow 原文，
+    // 只写长属性会让它整条丢失（#35 grid-placement 的 5/6 个盒当场错位）。
+    style[key] = value;
+    if (parts.length) style[prefix + 'Start'] = parts[0];
+    style[prefix + 'End'] = parts.length > 1 ? parts[1] : 'auto';
+    return;
+  }
+  if (key === 'gridArea') {
+    const parts = String(value == null ? '' : value).split('/').map((part) => part.trim());
+    if (parts[0] !== undefined && parts[0] !== '') style.gridRowStart = parts[0];
+    if (parts[1] !== undefined && parts[1] !== '') style.gridColumnStart = parts[1];
+    if (parts[2] !== undefined && parts[2] !== '') style.gridRowEnd = parts[2];
+    if (parts[3] !== undefined && parts[3] !== '') style.gridColumnEnd = parts[3];
+    return;
+  }
+  if (key === 'textStroke' || key === 'WebkitTextStroke') {
+    const parsed = parseBorderShorthand(value, ctx);
+    style.textStroke = { width: parsed.width || 1, color: parsed.color || 'currentColor' };
+    return;
+  }
+  if (key === 'boxShadow') {
+    // Keep every layer: the painter draws hard spread rings and one soft shadow
+    // per pass, and a single mixed layer would lose the glow.
+    const layers = parseShadowLayers(value);
+    style.boxShadow = layers[0] || parseShadow('none');
+    style.boxShadowLayers = layers;
+    return;
+  }
+  if (key === 'textShadow') {
+    style.textShadow = parseShadow(value);
+    return;
+  }
+  if (key === 'background' || key === 'backgroundImage') {
+    // Always store the layer model so the painter never sees a raw string.
+    const parsed = parseBackground(value) || { type: 'background', layers: [], color: null, raw: String(value ?? ''), unsupported: [] };
+    style[key] = parsed;
+    // Report what the painter cannot represent instead of drawing it wrong.
+    if (parsed.unsupported.length) {
+      warn?.(key, 'unsupported background function: ' + parsed.unsupported.join(', '));
+    }
+    return;
+  }
+  if (key === 'content') {
+    style.content = parseContent(value);
+    return;
+  }
+  if (key === 'font') {
+    // Expand the shorthand so the cascade resolves font-size/weight/family
+    // independently of the (canvas-incompatible) `/line-height` form.
+    style.font = value;
+    const parsed = parseFontShorthand(value);
+    if (parsed) {
+      style.fontStyle = parsed.fontStyle;
+      style.fontWeight = parsed.fontWeight;
+      style.fontSize = parsed.fontSize;
+      style.fontFamily = parsed.fontFamily;
+      // The `font` shorthand *resets* line-height to `normal` when it omits the
+      // `/ <line-height>` part (CSS Fonts 3 §4). Leaving it unset kept the parent's
+      // 20px, so `kbd { font: 11px monospace }` inside `body { font: 13px/20px }`
+      // laid its digits out against a 20px strut and put them 4px too low.
+      style.lineHeight = parsed.lineHeight != null ? parsed.lineHeight : 'normal';
+    }
+    return;
+  }
+  if (key === 'transform' || key === 'filter' || key === 'backdropFilter' || key === 'WebkitBackdropFilter' || key === 'clipPath' || key === 'mixBlendMode') {
+    style[key] = value;
+    return;
+  }
+  if (key === 'backgroundPosition' || key === 'backgroundSize' || key === 'objectPosition') {
+    style[key] = value;
+    return;
+  }
+  set(key, value);
+}
+
+function boxTokensOf(value) {
+  return splitTopLevel(String(value).trim(), ' ');
+}
+
+/** Compute the final style of a node from matching compiled rules. */
+export function resolveStyle(node, rules = [], variables = {}) {
+  const style = {};
+  const ordered = [...rules]
+    .map((rule) => (rule.specificity
+      ? rule
+      : { ...rule, specificity: specificityOf(rule.selector), order: rule.order ?? 0 }))
+    .sort(compareCascade);
+  for (const rule of ordered) {
+    if (!matches(node, rule.selector)) continue;
+    for (const [key, value] of Object.entries(rule.style)) {
+      style[key] = typeof value === 'string' && value.includes('var(') ? resolveVars(value, variables) : value;
+    }
+  }
+  return style;
+}
+
+export default compileCSS;

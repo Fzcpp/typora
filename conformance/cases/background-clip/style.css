@@ -1,0 +1,11 @@
+/* background-clip 的三种取值：背景色与背景图都受它裁切，border-box 会画到
+   边框下面，padding-box 停在边框内侧，content-box 只留内容区。 */
+body { margin: 0; background: #0b0f14; }
+/* 内边距要够厚：content-box 的缺口就是这一圈 padding（约 2 万像素，4.4%），
+   太薄的话差异面积会落到 2% 阈值之下，变成假通过。 */
+.pad, .content, .normal { width: 200px; height: 90px; margin: 14px; padding: 30px;
+  border: 12px solid #e6edf3; background-color: #ff9f43;
+  background-image: linear-gradient(#2d6cdf, #2d6cdf); }
+.pad { background-clip: padding-box; }
+.content { background-clip: content-box; }
+.normal { background-clip: border-box; }

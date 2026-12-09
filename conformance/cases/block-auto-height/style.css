@@ -1,0 +1,10 @@
+/* 块级 auto 高度：容器高度必须等于它排好的子节点总高。
+   里层是 flex-wrap 容器（六个 100x60 的块，800 视口里一行放得下），
+   容器要是按「量出来的行数」而不是「排好的高度」算，下面的标记就会掉下去。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/1.4 monospace; }
+#card { margin: 12px; background: #16202b; }
+.tag { height: 20px; background: #2d6cdf; }
+#wrap { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; }
+.chip { width: 100px; height: 60px; display: flex; align-items: center; justify-content: center;
+  background: #2fbf71; color: #0b0f14; font: 700 18px/1 monospace; }
+canvas { display: block; border: 1px solid #22303d; }

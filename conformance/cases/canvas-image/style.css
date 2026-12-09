@@ -1,0 +1,4 @@
+/* 一块 320x240 的 2D 画布：只考图像相关的绘制面（drawImage 采样、图案平铺、
+   合成模式、裁剪与状态栈、阴影、虚线）。画布按绘制缓冲原样合成，不缩放。 */
+body { margin: 0; background: #0b0f14; }
+canvas { display: block; margin: 12px; border: 1px solid #22303d; }

@@ -1,0 +1,6 @@
+body{margin:0;background:#0b0f14;font:12px sans-serif}
+.wrap{display:flex;gap:18px;padding:20px}
+.dot{width:24px;height:24px;border-radius:50%;background:#ffb03a;box-shadow:0 0 0 4px rgba(255,176,58,.15),0 0 18px rgba(255,176,58,.55)}
+.pill{width:120px;height:40px;border-radius:20px;background:#2d6cdf}
+.ellipse{width:120px;height:40px;border-radius:50%;background:#2fbf71}
+.hard{width:60px;height:24px;background:#c94f4f;border-radius:6px;box-shadow:0 4px 0 #6a1f1f}

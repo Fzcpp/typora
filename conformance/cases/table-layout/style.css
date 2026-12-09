@@ -1,0 +1,9 @@
+/* display:table / table-row / table-cell：列宽按内容取最大值并跨行一致，
+   同一行的单元格等高。内容用固定尺寸盒子，避免字体度量。 */
+body { margin: 0; background: #0b0f14; }
+.tbl { display: table; width: 300px; margin: 12px; }
+.tr { display: table-row; }
+.td { display: table-cell; padding: 4px 6px; background: #2d6cdf; }
+.td.wide { background: #2fbf71; }
+.sw { width: 60px; height: 20px; background: #e6edf3; }
+.sw2 { width: 100px; height: 28px; background: #ffb03a; }

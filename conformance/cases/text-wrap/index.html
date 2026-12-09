@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · text-wrap</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<p class="a" id="cjk">自动高度的段落不写死高度，宽度固定之后文字一直排下去，行数由浏览器算出来，盒子的高度必须等于真实行数乘以行高，不能把整段当成一行塞进去。</p>
+<p class="b" id="nowrap">这一段强制不换行，即使宽度不够也保持单行，横向溢出到容器外面去。</p>
+<p class="c" id="longword">前缀 Supercalifragilisticexpialidociousistheword 后缀，超长的英文单词不能从中间断开，只能整词溢出。</p>
+<p class="d" id="mixed">混排一行：<span class="big">大字</span>与小字在同一行，行盒按最高的行内盒撑开，第二行继续排下来看基线对不对。</p>
+</body>
+</html>

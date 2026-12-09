@@ -1,0 +1,14 @@
+/* line-height 小于字体 content area 时的行盒高度。
+   .game-title 是 font-size:96px + line-height:.84：Chrome 的行盒是 96*0.84=80.64，
+   行内盒（span）的 content area 反而是字体的 ascent+descent（约 96*1.128=108.3）。
+   三个容易错的地方：
+   1) 行盒高度取行内盒的 content area → 每条紧凑行高都高出一截（这里 27.7px）；
+   2) 只对纯文本行对、带行内 span 的行仍取 content area → 第二条仍是错的；
+   3) 有行内块（.bar，显式高度）时行盒应由它撑起，不受紧凑行高影响。 */
+body { margin: 0; background: #0b0f14; color: #e7eef7; font-family: "Segoe UI", sans-serif; }
+p { margin: 0 0 24px; padding: 0 20px; }
+.tight { font-size: 96px; line-height: .84; font-weight: 900; }
+.tight-mixed { font-size: 96px; line-height: .84; font-weight: 900; }
+.tight-mixed .solid { color: #ffb03a; }
+.tight-inlineblock { font-size: 40px; line-height: .84; }
+.tight-inlineblock .bar { display: inline-block; width: 18px; height: 64px; background: #ffb03a; vertical-align: baseline; }

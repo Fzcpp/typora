@@ -1,0 +1,19 @@
+/* 真点击：四个按钮摆在固定坐标上，判定集按 cases.json 里的 clicks 点它们。
+   b1 点击后切 is-on（变色）；b2 点完鼠标停在上面，:hover 变色；
+   b3 点完获得焦点，:focus 出现 focus ring；b4 是 disabled，点击必须没反应。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/16px monospace; }
+.b { position: absolute; width: 200px; height: 140px; border: 0; padding: 0;
+  background: #1b2632; color: #cfe3f5; font: 700 16px/140px monospace; text-align: center; }
+#b1 { left: 12px; top: 12px; }
+#b2 { left: 12px; top: 164px; }
+#b3 { left: 224px; top: 12px; }
+#b4 { left: 224px; top: 164px; }
+#b1.is-on { background: #2fbf71; color: #0b0f14; }
+#b2:hover { background: #2d6cdf; color: #ffffff; }
+#b3:focus { box-shadow: 0 0 0 3px #35e0ff; }
+#b4:disabled { background: #16202b; color: #4b5a6b; }
+#cells { position: absolute; left: 12px; top: 320px; display: flex; gap: 4px; }
+.cell { width: 100px; height: 120px; display: flex; align-items: center; justify-content: center;
+  color: #0b0f14; font: 700 22px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }

@@ -1,0 +1,11 @@
+/* var() 的四种情形：带兜底、变量引用变量、子元素覆盖同名变量、
+   var 出现在 transform 里。 */
+:root { --pad: 12px; --accent: #2d6cdf; --chain: var(--accent); --dx: 24px; }
+body { margin: 0; background: #0b0f14; }
+/* 卡片要够大：子元素覆盖 --accent 失效时，整张卡片的底色都不对（约 7 万像素），
+   小卡片会让这点差异落到 2% 阈值之下。 */
+.card { width: 400px; height: 160px; margin: 12px; padding: var(--pad); background: var(--accent);
+  border-radius: var(--radius, 8px); }
+.override { --accent: #2fbf71; }
+.chain { width: 60px; height: 20px; margin: 12px; background: var(--chain); }
+.shift { width: 40px; height: 20px; margin: 12px; background: #ff9f43; transform: translateX(var(--dx)); }

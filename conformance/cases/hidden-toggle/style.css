@@ -1,0 +1,12 @@
+/* [hidden] 用作者规则强制 display:none；脚本取消 hidden 后必须重新回到布局。
+   级联结果被缓存住、只标脏布局不清缓存，就会留下一个再也显示不出来的盒子。 */
+[hidden] { display: none !important; }
+body { margin: 0; background: #0b0f14; }
+/* overflow:hidden 让 .stack 自成 BFC：末尾子元素的下外边距留在盒内，
+   这一例只考 hidden 的开关，不把外边距合并混进来。 */
+.stack { width: 200px; margin: 12px; overflow: hidden; }
+.box { height: 24px; margin-bottom: 8px; background: #2d6cdf; }
+.a { background: #ff9f43; }
+.b { background: #2fbf71; }
+.c { background: #b18cff; }
+.d { background: #e6edf3; }

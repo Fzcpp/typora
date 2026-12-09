@@ -1,0 +1,12 @@
+/* 纯空白文本段不能把行盒撑到字体的 content area。
+   .game-title 是 font-size:96px + line-height:.84：Chrome 的行盒 96*0.84=80.64，
+   而字体的 ascent+descent 是 96*1.128=108.3。行内 span 之间只要有换行/缩进，
+   就多出一个纯空白文本段；如果按它自己的字身量行盒，整块标题就高 27.7px，
+   并把页面下方所有内容整体推下 10.6px。
+   两个容易错的地方：
+   1) 空白段宽度为 0 就直接跳过，但它仍然参与了行盒高度；
+   2) 只在段首段尾裁空白，段中间的空白段照样撑高。 */
+body { margin: 0; background: #0b0f14; color: #e7eef7; font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+p { margin: 0 0 24px; padding: 0 20px; font-size: 96px; line-height: .84; font-weight: 900; }
+.a { color: #ffb03a; }
+.b { color: #7c8b9c; }

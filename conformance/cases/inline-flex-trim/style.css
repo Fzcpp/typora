@@ -1,0 +1,17 @@
+/* Anonymous flex items trim the white space around their text. A collapsed
+   leading space kept its advance, and with letter-spacing it also kept one
+   spacing step, so a letter-spaced inline-flex eyebrow came out 7.7px too
+   wide. */
+body { margin: 0; padding: 24px; background: #0b0f14; color: #e8eef6; }
+.row {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0 0 16px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  letter-spacing: .18em;
+  text-transform: uppercase;
+}
+.row i { width: 7px; height: 7px; border-radius: 50%; background: #ffb03a; }
+.row b { font-weight: 700; }

@@ -1,0 +1,5 @@
+body{margin:0;padding:24px;background:#0b0f14;font:13px/20px sans-serif;color:#e6edf3}
+.stage{position:relative;width:200px;height:120px;background:#111a24;margin-bottom:18px}
+.rot{position:absolute;left:40px;top:20px;width:100px;height:60px;background:#e4572e;transform:rotate(20deg)}
+.scaled{position:absolute;left:40px;top:20px;width:100px;height:60px;background:#2d6cdf;transform:scale(1.25)}
+.skewed{position:absolute;left:40px;top:20px;width:100px;height:60px;background:#2fbf71;transform:skewX(12deg)}

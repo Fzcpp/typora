@@ -1,0 +1,9 @@
+/* 绝对定位 + 只给 right 时，宽度是 shrink-to-fit，不是包含块整宽。
+   羊了个羊的关卡卡徽标（.level-card .badge）就是 `top:-8px; right:6px`：
+   按整宽算的话徽标会变成横贯卡片的长条，`right` 也就白写了。 */
+body { margin: 0; background: #0b0f14; color: #e8eef6; }
+.wrap { position: relative; width: 300px; height: 80px; margin: 40px; background: #1a2430; border-radius: 12px; }
+.badge {
+  position: absolute; top: -8px; right: 6px; padding: 2px 7px; border-radius: 8px;
+  background: #a6e15c; color: #10200f; font-size: 10px; font-weight: 800; line-height: 1.2;
+}

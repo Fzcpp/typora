@@ -1,0 +1,12 @@
+/* 每一格对应 case.js 里的一条存储语义断言（Web Storage 是按字符串存取）。 */
+body { margin: 0; background: #0b0f14; }
+/* 两个盒都自成 BFC：这一例只考存储语义，不把外边距合并混进来。 */
+#host { overflow: hidden; }
+.col { width: 220px; margin: 12px; overflow: hidden; }
+.cell { height: 16px; margin-bottom: 6px; background: #2d6cdf; }
+.c1 { background: #2fbf71; }
+.c2 { background: #ff9f43; }
+.c3 { background: #b18cff; }
+.c4 { background: #ffb03a; }
+.c5 { background: #e6edf3; }
+.c6 { background: #7ee081; }

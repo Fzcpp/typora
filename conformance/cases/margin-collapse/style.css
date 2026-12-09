@@ -1,0 +1,12 @@
+/* 三种外边距合并：相邻兄弟取较大值（16 而不是 26）、子元素上外边距穿出
+   父盒（父盒 height:auto 且无 padding/border 时高度为 0）、末尾子元素的
+   下外边距不撑高父盒。 */
+body { margin: 0; background: #0b0f14; }
+.sibling { width: 200px; margin: 12px; }
+.sibling .a { height: 20px; margin-bottom: 16px; background: #2d6cdf; }
+.sibling .b { height: 20px; margin-top: 10px; background: #2fbf71; }
+.parent { width: 200px; margin: 12px; background: #121a2a; }
+.parent .head { height: 16px; margin-top: 18px; background: #ff9f43; }
+.tail { width: 200px; margin: 12px; }
+.tail .last { height: 20px; margin-bottom: 24px; background: #b18cff; }
+.after { width: 200px; height: 10px; margin: 12px; background: #e6edf3; }

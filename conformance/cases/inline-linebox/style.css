@@ -1,0 +1,9 @@
+/* 行盒的竖直起点到底在哪：行内大字号把行盒顶高、行内块 40px 下沉、
+   inline-flex 有显式高度与自动高度两种基线。全部用固定尺寸盒子，不依赖字体度量。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/22px sans-serif; }
+.line { background: #121a2a; }
+.tall { font-size: 30px; background: #2d6cdf; }
+.box { display: inline-block; width: 40px; height: 40px; background: #2fbf71; vertical-align: baseline; }
+.flexrow { display: inline-flex; align-items: center; gap: 8px; height: 24px; padding: 0 6px; background: #ff9f43; }
+.flexauto { display: inline-flex; align-items: center; gap: 8px; padding: 0 6px; background: #b18cff; }
+.dot { display: block; width: 8px; height: 8px; background: #0b0f14; }

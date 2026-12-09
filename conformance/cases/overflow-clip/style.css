@@ -1,0 +1,5 @@
+body{margin:0;padding:20px;background:#0b0f14}
+.clip{width:160px;height:80px;overflow:hidden;background:#111a24;margin-bottom:16px;border-radius:8px}
+.free{width:160px;height:80px;overflow:visible;background:#111a24}
+.inner{width:260px;height:140px;background:linear-gradient(90deg,#e4572e,#2d6cdf)}
+.label{width:260px;height:30px;background:#2fbf71}

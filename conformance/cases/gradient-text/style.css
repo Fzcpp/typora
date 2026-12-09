@@ -1,0 +1,12 @@
+/* 渐变文字：背景画在字形里（-webkit-background-clip: text + 透明字色）。
+   不支持就会变成一条渐变块或者透明字（标题完全看不见）。 */
+body { margin: 0; background: #0b0f14; }
+.logo {
+  margin: 0; padding: 12px 16px; font: 900 48px/1.05 "Segoe UI", sans-serif;
+  background: linear-gradient(180deg, #ffffff 0%, #d9eccf 55%, #a6e15c 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.tag {
+  margin-left: 8px; padding: 4px 10px; border-radius: 9px; font-size: 16px;
+  background: #7ee081; color: #10200f; -webkit-background-clip: border-box; background-clip: border-box;
+}

@@ -1,0 +1,6 @@
+/* 画布被放进「带边框 + 圆角 + overflow:hidden + rotate」的框里：游戏画布按内容盒
+   合成，外层的变换/裁剪/圆角都要作用在合成结果上，错一处整块就跑位或被裁掉。 */
+body { margin: 0; background: #0b0f14; }
+.frame { margin: 24px; width: 160px; height: 120px; padding: 8px; border: 2px solid #22303d;
+  border-radius: 10px; background: #111a24; overflow: hidden; transform: rotate(-4deg); }
+canvas { display: block; width: 120px; height: 80px; margin: 8px auto; }

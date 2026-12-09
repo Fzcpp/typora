@@ -1,0 +1,9 @@
+/* 三种渐变：repeating-linear-gradient 的平铺条纹、带角度与多色标的
+   linear-gradient、椭圆 radial-gradient 的中心与半径。 */
+body { margin: 0; background: #0b0f14; }
+.repeat { width: 200px; height: 60px; margin: 12px;
+  background-image: repeating-linear-gradient(90deg, #2d6cdf 0 8px, transparent 8px 16px); }
+.angled { width: 200px; height: 80px; margin: 12px;
+  background-image: linear-gradient(45deg, #ff9f43, #b18cff 40%, #2fbf71 80%); }
+.radial { width: 180px; height: 120px; margin: 12px;
+  background-image: radial-gradient(ellipse at 30% 20%, #ffb03a 0 20%, transparent 60%); }

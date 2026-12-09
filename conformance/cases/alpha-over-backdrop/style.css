@@ -1,0 +1,15 @@
+/* 半透明背景必须叠在**自己的 backdrop** 上，而不是页面底色。
+   羊了个羊的关卡卡是 rgba(166,225,92,.18) 叠在 .menu-screen(rgba(5,14,12,.38)) 上，
+   backdrop 是暗绿 (27,43,36)。若合成时漏掉 backdrop、或把已被覆盖的底当白的算，
+   卡片整片会偏暗：实测 typora 卡内每像素差 (8,12,10)，蓝通道贡献恰好为 0。
+   两处同时考：单层（.18 / .38 两个 alpha）与两层嵌套（.18 上叠 .25 白）。 */
+body { margin: 0; background: #0b0f14; }
+.backdrop {
+  position: absolute; left: 40px; top: 40px; width: 320px; height: 240px;
+  background: rgb(27, 43, 36);
+}
+.soft { position: absolute; }
+.soft.a { left: 40px; top: 40px; width: 130px; height: 60px; background: rgba(166, 225, 92, .18); }
+.soft.b { left: 40px; top: 140px; width: 130px; height: 60px; background: rgba(166, 225, 92, .38); }
+.soft.stack { left: 200px; top: 40px; width: 90px; height: 160px; background: rgba(166, 225, 92, .18); }
+.soft.stack .inner { position: absolute; left: 12px; top: 12px; width: 66px; height: 50px; background: rgba(255, 255, 255, .25); }

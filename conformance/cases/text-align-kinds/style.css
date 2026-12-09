@@ -1,0 +1,8 @@
+/* 四种行内对齐：left / center / right / 右到左文本。盒子宽度固定、文本
+   不换行，只考对齐基准点的位置。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 13px/20px sans-serif; }
+.box { width: 200px; height: 24px; margin: 12px; background: #121a2a; white-space: nowrap; }
+.left { text-align: left; }
+.center { text-align: center; }
+.right { text-align: right; }
+.rtl { direction: rtl; text-align: start; }

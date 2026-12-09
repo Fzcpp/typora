@@ -1,0 +1,6 @@
+body{margin:0;background:#0b0f14;font:12px sans-serif}
+.wrap{padding:16px;display:flex;flex-direction:column;gap:10px}
+.a{width:min(50%, 160px);height:24px;background:#2d6cdf}
+.b{width:clamp(80px, 30vw, 200px);height:24px;background:#ff9f43}
+.c{width:calc(100% - 120px);height:24px;background:#2fbf71}
+.d{font-size:clamp(10px, 1.6vw, 18px);background:#1b2430;padding:4px;color:#e6edf3}

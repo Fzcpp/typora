@@ -1,0 +1,11 @@
+/* 按钮里的文字要垂直、水平居中：按钮默认是 inline-block + text-align:center，
+   我们改 flex 之后必须真的居中（羊了个羊的「玩法说明」原来偏下）。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 12px; padding: 16px; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 131px; height: 52px; padding: 0 24px; border-radius: 14px;
+  border: 1px solid #3a4552; font: 700 17px/1 "Segoe UI", sans-serif;
+}
+.primary { background: #a6e15c; color: #10200f; border-color: #a6e15c; }
+.ghost { background: rgba(255, 255, 255, .06); color: #a6e15c; }

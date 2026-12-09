@@ -1,0 +1,9 @@
+* { box-sizing: border-box; }
+body { margin: 20px; font: 15px/1.5 "Segoe UI", sans-serif; background: #0b0f14; color: #e7eef7; }
+.brand { width: 420px; margin-bottom: 20px; }
+.lh1 { line-height: 1; }
+.lh2 { line-height: 2; }
+.nobm .eyebrow { margin-bottom: 0; }
+.eyebrow { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 16px; font-size: 10px; }
+.eyebrow i { width: 6px; height: 6px; border-radius: 50%; background: #ffb03a; }
+.title { margin: 0; font-size: 40px; line-height: 1; }

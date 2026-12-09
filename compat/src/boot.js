@@ -1,0 +1,247 @@
+import { UINode, matches, uaStyleFor, setActiveRules, setActivePseudoRules, setActiveVariables, layoutStyleOf } from './ui/tree.js';
+import { installDomShim } from './dom/shim.js';
+import { setFontLineHeightProvider } from './layout/js.js';
+
+/**
+ * 启动期：把构建产物 CompiledDocument 变成运行时可用的 UINode 树。
+ *
+ * 这里只做「编译产物 → 节点基线样式」的静态级联：
+ * - 规则按 specificity → order 升序应用（后应用的覆盖先应用的）；
+ * - 编译期内联 style 在规则之后写入（同一条基线里内联优先级最高）；
+ * - 继承、动态 class/属性变化后的重算、getComputedStyle 都归 CSS 引擎（C），此处不重复实现。
+ */
+
+/** src/dom/canvas.js（C 提供）存在时优先使用；不存在时退回下面的最小 canvas 节点。 */
+let domCanvasFactory = null;
+let domCanvasSource = 'polyfill';
+try {
+  const module = await import('./dom/canvas.js');
+  const factory = module.createCanvasNode || module.default;
+  if (typeof factory === 'function') {
+    domCanvasFactory = factory;
+    domCanvasSource = 'dom/canvas.js';
+  }
+} catch {
+  // C 的 canvas.js 尚未落地：保持启动链路可用，并在 boot 结果里标注 canvasFactorySource。
+}
+
+/**
+ * 兜底 canvas 节点（契约 2.4 的最小子集）。C 的 src/dom/canvas.js 到位后自动让位。
+ * @param {any} platform
+ * @param {object} attrs
+ */
+export function createPolyfillCanvasNode(platform, attrs = {}) {
+  const width = Math.max(1, Number(attrs.width) || 300);
+  const height = Math.max(1, Number(attrs.height) || 150);
+  const canvasRef = platform.createCanvas(width, height);
+  const node = new UINode('canvas', { attrs: { ...attrs } });
+  node.width = width;
+  node.height = height;
+  node.intrinsicSize = { width, height };
+  node.attrs.canvasRef = canvasRef;
+  node.getContext = (type = '2d') => canvasRef.getContext(type);
+  node.toDataURL = (...args) => (canvasRef.toDataURL ? canvasRef.toDataURL(...args) : '');
+  return node;
+}
+
+/** specificity → order 升序。返回新数组，不改调用方数据。 */
+export function sortRules(rules = []) {
+  return [...rules].sort((left, right) => {
+    // CSS cascade: !important declarations beat every normal declaration,
+    // regardless of specificity, so they must be applied last.
+    const important = (left.important ? 1 : 0) - (right.important ? 1 : 0);
+    if (important !== 0) return important;
+    const a = left.specificity || [0, 0, 0];
+    const b = right.specificity || [0, 0, 0];
+    for (let index = 0; index < 3; index++) {
+      const delta = (Number(a[index]) || 0) - (Number(b[index]) || 0);
+      if (delta !== 0) return delta;
+    }
+    return (Number(left.order) || 0) - (Number(right.order) || 0);
+  });
+}
+
+function applyBaselineStyle(node, data, context) {
+  // 记下哪些键是**规则派生**的（UA 表 + 命中的规则）。resolveComputedStyle 不再把它们
+  // 当内联压住级联：类一变（`:hover` → `.hover`、`:active`、游戏自己切类）规则就该重新
+  // 说话，否则悬浮/按下/选中全都改不动 boot 时已有的值。拍平本身留着——布局后端与绘制器
+  // 的兜底还在直接读 node.style。
+  const ruleKeys = new Set();
+  const write = (key, value, fromRule) => {
+    node.style[key] = value;
+    if (fromRule) ruleKeys.add(key); else ruleKeys.delete(key);
+  };
+  // The UA sheet comes first so every author declaration overrides it.
+  for (const [key, value] of Object.entries(uaStyleFor(node.tagName, node.attrs))) write(key, value, true);
+  const lateImportant = [];
+  // `[hidden] { display: none }` 不能拍平进 node.style：这份基线在运行时被当成内联
+  // 声明（resolveComputedStyle 里最后叠加），取消隐藏后 rule 不再匹配，但内联的
+  // display:none 再也撤不掉 —— 羊了个羊的 HUD/卡槽整层就是这么丢的。隐藏本身已经由
+  // node.hidden（visible/painted/布局）负责，这里只丢掉这一条 display。
+  const hiddenAtBoot = Object.prototype.hasOwnProperty.call(node.attrs, 'hidden');
+  const isHiddenRule = (selector) => hiddenAtBoot && /\[hidden\]/.test(String(selector || ''));
+  const writeRuleStyle = (rule) => {
+    const skipDisplay = isHiddenRule(rule.selector);
+    for (const [key, value] of Object.entries(rule.style)) {
+      if (skipDisplay && key === 'display') continue;
+      write(key, value, true);
+    }
+  };
+  for (const rule of context.rules) {
+    if (!rule.style) continue;
+    if (!matches(node, rule.selector)) continue;
+    if (rule.important) { lateImportant.push(rule); continue; }
+    writeRuleStyle(rule);
+  }
+  // 作者内联（HTML 上的 style 属性）是真的内联：必须压过任何规则，包括 hover。
+  for (const [key, value] of Object.entries(data.style || {})) write(key, value, false);
+  for (const rule of lateImportant) writeRuleStyle(rule);
+  node._bootRuleKeys = ruleKeys;
+}
+
+/**
+ * Text for a '#text' node.
+ *
+ * The build-time tokenizer collapses whitespace runs because that is what
+ * white-space:normal renders, and it keeps the untouched run on the node when
+ * the two differ. Whether that run comes back is a layout question, so the
+ * parent's computed white-space decides it here instead of at build time
+ * (the tokenizer has no cascade to consult).
+ */
+function textContentFor(data, parent) {
+  const folded = data.text ?? '';
+  const source = data.raw;
+  if (source == null || !parent) return folded;
+  let keyword = 'normal';
+  try {
+    keyword = String(layoutStyleOf(parent).whiteSpace || 'normal').trim().toLowerCase();
+  } catch {
+    keyword = 'normal';
+  }
+  if (keyword === 'pre' || keyword === 'pre-wrap' || keyword === 'break-spaces') return String(source);
+  // pre-line keeps newlines but still collapses the other white space runs.
+  if (keyword === 'pre-line') return String(source).replace(/[^\S\n]+/g, ' ').replace(/ ?\n ?/g, '\n');
+  return folded;
+}
+
+function buildNode(data, context, parent = null) {
+  if (!data) return null;
+  const tag = String(data.tag || 'div');
+  const classes = Array.isArray(data.classes) ? data.classes : [];
+  const classText = classes.join(' ');
+
+  if (tag === '#text') {
+    const node = new UINode('#text');
+    node.textContent = textContentFor(data, parent);
+    if (parent) parent.appendChild(node);
+    // 文本节点不参与级联，颜色/字号由父节点继承（C 负责）。
+    return node;
+  }
+
+  const attrs = { ...(data.attrs || {}) };
+  if (data.id) attrs.id = data.id;
+  if (classText) attrs.class = classText;
+
+  let node;
+  if (tag.toLowerCase() === 'canvas') {
+    node = context.canvasFactory(context.platform, attrs);
+    if (!node || typeof node.appendChild !== 'function') {
+      throw new Error('[boot] createCanvasNode(platform, attrs) 必须返回 UINode 兼容的 canvas 节点');
+    }
+    context.canvasNodes.push(node);
+  } else {
+    node = new UINode(tag, { attrs });
+  }
+
+  if (data.id) node.id = data.id;
+  if (classText) node.className = classText;
+  if (Object.prototype.hasOwnProperty.call(attrs, 'hidden')) node.hidden = true;
+
+  // 先接到父节点，后代选择器才能在递归子节点时看到完整祖先链。
+  if (parent) parent.appendChild(node);
+
+  applyBaselineStyle(node, data, context);
+
+  // `data` is a compiled JSON node: its key is `children`, not the live array.
+  for (const child of data.children || []) buildNode(child, context, node);
+
+  // Adjacent text runs are one inline run in CSS. Keeping them as separate
+  // nodes would lay each one over the whole content box and paint on top of
+  // each other, so merge them and drop source-formatting whitespace.
+  if (node._children.length) {
+    const merged = [];
+    for (const child of node._children) {
+      const last = merged[merged.length - 1];
+      if (child.nodeType === 3 && last && last.nodeType === 3) {
+        last.textContent = String(last.textContent) + String(child.textContent);
+        continue;
+      }
+      merged.push(child);
+    }
+    node._children.length = 0;
+    for (const child of merged) {
+      child.parentElement = node;
+      node._children.push(child);
+    }
+  }
+  return node;
+}
+
+/**
+ * 用编译产物启动运行时。
+ *
+ * @param {{
+ *   platform: any,
+ *   compiled: any,
+ *   host?: 'auto'|'canvas2d'|'webgl',
+ *   installGlobals?: boolean,
+ *   createCanvasNode?: (platform:any, attrs:object) => any
+ * }} options
+ * @returns {{ root: any, dom: any, rules: any[], canvasNodes: any[], canvasFactorySource: string }}
+ */
+export function boot(options = {}) {
+  const { platform, compiled } = options;
+  if (!platform) throw new Error('[boot] platform is required');
+  if (!compiled || !compiled.root) throw new Error('[boot] compiled.root is required');
+
+  // `line-height: normal` needs the strut of the fonts a run really uses, and
+  // canvas cannot report the fallback font's metrics. A browser host can measure
+  // it in the real document; without that capability the layout keeps the
+  // primary font's strut.
+  setFontLineHeightProvider(
+    typeof platform.fontLineHeight === 'function'
+      ? (font, sample) => platform.fontLineHeight(font, sample)
+      : null
+  );
+
+  const rules = sortRules(compiled.rules || []);
+  // Layout resolves computed styles against this cascade; runtime-created nodes
+  // need it just as much as the ones booted here.
+  setActiveRules(rules);
+  // ::before / ::after become real child boxes during layout; the rules come
+  // from the same compile pass as the cascade.
+  setActivePseudoRules(compiled.pseudoRules || []);
+  // Custom properties declared more than once stay var() and are resolved per
+  // element; the :root values are their defaults.
+  setActiveVariables(compiled.dynamicVariables || {});
+  const canvasFactory = options.createCanvasNode || domCanvasFactory || createPolyfillCanvasNode;
+  const context = { platform, rules, canvasFactory, canvasNodes: [] };
+
+  const root = buildNode(compiled.root, context);
+  const dom = installDomShim(platform, root, {
+    installGlobals: options.installGlobals !== false,
+    rules,
+    variables: compiled.variables || {},
+    pseudoRules: compiled.pseudoRules || []
+  });
+
+  return {
+    root,
+    dom,
+    rules,
+    canvasNodes: context.canvasNodes,
+    canvasFactorySource: options.createCanvasNode ? 'injected' : domCanvasSource
+  };
+}
+
+export default boot;

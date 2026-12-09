@@ -1,0 +1,13 @@
+/* 视口 800x600 下三条查询：min-width 命中、max-width 不命中、带 and 的组合命中。
+   编译期按 --viewport 求值，所以「不该生效的那条」也必须真的不生效。 */
+body { margin: 0; background: #0b0f14; }
+.box { width: 120px; height: 40px; margin: 12px; background: #2d6cdf; }
+@media (min-width: 600px) {
+  .wide-only { width: 200px; background: #2fbf71; }
+}
+@media (max-width: 500px) {
+  .narrow-only { width: 200px; background: #ff9f43; }
+}
+@media (orientation: landscape) and (min-width: 600px) {
+  .both { height: 80px; background: #b18cff; }
+}

@@ -1,0 +1,940 @@
+import {
+  UINode, setActiveElementHook, resolveComputedStyle, INITIAL_STYLE, defaultDisplay
+} from '../ui/tree.js';
+import { createCanvasNode } from './canvas.js';
+import { mediaMatches } from '../css/media.js';
+import { lineHeightOf } from '../ui/text.js';
+
+/**
+ * Strict DOM shim. It exposes only the APIs the existing games actually use.
+ * Any unmapped member throws, so an incomplete port fails fast in the browser
+ * instead of surfacing later on a real device.
+ */
+
+const camel = (name) => {
+  const text = String(name);
+  if (text.startsWith('--')) return text;
+  return text.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+};
+
+const PIXEL_PROPS = new Set([
+  'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'left', 'top', 'right', 'bottom', 'gap', 'rowGap', 'columnGap', 'flexBasis',
+  'fontSize', 'letterSpacing', 'wordSpacing', 'lineHeight', 'borderRadius',
+  'borderWidth', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft'
+]);
+
+/**
+ * Web APIs a browser window really has. Reading one of these and finding it
+ * unmapped is a porting error the adapter must report loudly; reading any
+ * other name is just a global that does not exist, which is `undefined` in a
+ * browser. Library probes (three.js reads `window.__THREE__`) must not abort
+ * the game.
+ */
+const BROWSER_WINDOW_APIS = new Set([
+  'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'Worker', 'SharedWorker', 'ServiceWorker',
+  'indexedDB', 'localStorage', 'sessionStorage', 'caches', 'navigator', 'location', 'history',
+  'screen', 'matchMedia', 'getComputedStyle', 'getSelection', 'requestIdleCallback',
+  'IntersectionObserver', 'MutationObserver', 'ResizeObserver', 'PerformanceObserver',
+  'performance', 'crypto', 'URL', 'URLSearchParams', 'Blob', 'File', 'FileReader', 'FormData',
+  'DOMParser', 'XMLSerializer', 'TextEncoder', 'TextDecoder', 'atob', 'btoa', 'structuredClone',
+  'queueMicrotask', 'alert', 'confirm', 'prompt', 'open', 'close', 'focus', 'blur', 'stop',
+  'scroll', 'scrollTo', 'scrollBy', 'postMessage', 'addEventListener', 'removeEventListener',
+  'dispatchEvent', 'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout',
+  'setInterval', 'clearInterval', 'devicePixelRatio', 'innerWidth', 'innerHeight',
+  'outerWidth', 'outerHeight', 'pageXOffset', 'pageYOffset', 'scrollX', 'scrollY',
+  'Image', 'Audio', 'AudioContext', 'OffscreenCanvas', 'CanvasRenderingContext2D',
+  'WebGLRenderingContext', 'HTMLElement', 'Element', 'Node', 'CustomEvent', 'Event',
+  'KeyboardEvent', 'MouseEvent', 'PointerEvent', 'TouchEvent', 'Notification', 'geolocation'
+]);
+
+function strictProxy(target, label, knownApis = null) {
+  return new Proxy(target, {
+    get(object, property) {
+      if (typeof property === 'symbol') return object[property];
+      if (property in object) return object[property];
+      if (knownApis && !knownApis.has(String(property))) return undefined;
+      throw new Error('[strict-dom] ' + label + '.' + String(property) + ' is not mapped by the adapter');
+    },
+    set(object, property, value) {
+      object[property] = value;
+      return true;
+    },
+    has(object, property) { return property in object; },
+    ownKeys(object) { return Reflect.ownKeys(object); },
+    getOwnPropertyDescriptor(object, property) {
+      return Reflect.getOwnPropertyDescriptor(object, property);
+    }
+  });
+}
+
+function formatLength(value) {
+  if (typeof value === 'number') return value + 'px';
+  return String(value);
+}
+
+function formatComputedValue(key, value) {
+  if (value == null) return '';
+  if (typeof value === 'number') return PIXEL_PROPS.has(key) ? value + 'px' : String(value);
+  if (typeof value === 'object') {
+    if ('top' in value && 'left' in value) {
+      return [value.top, value.right, value.bottom, value.left].map(formatLength).join(' ');
+    }
+    if ('width' in value && 'color' in value) return '1px ' + value.color;
+    if ('x' in value && 'color' in value) return value.x + 'px ' + value.y + 'px ' + value.blur + 'px ' + value.color;
+    if (value.stops || value.layers) return value.raw || '';
+    return '';
+  }
+  return String(value);
+}
+
+/** Minimal URLSearchParams so `new URLSearchParams(location.search)` works. */
+class ShimURLSearchParams {
+  constructor(init = '') {
+    this._entries = [];
+    if (init == null) return;
+    if (typeof init === 'string') {
+      for (const pair of init.replace(/^\?/, '').split('&')) {
+        if (!pair) continue;
+        const index = pair.indexOf('=');
+        const key = index < 0 ? pair : pair.slice(0, index);
+        const value = index < 0 ? '' : pair.slice(index + 1);
+        this._entries.push([decodePart(key), decodePart(value)]);
+      }
+      return;
+    }
+    if (Array.isArray(init)) {
+      for (const entry of init) this._entries.push([String(entry[0]), String(entry[1] ?? '')]);
+      return;
+    }
+    if (typeof init === 'object') {
+      for (const [key, value] of Object.entries(init)) this._entries.push([String(key), String(value ?? '')]);
+    }
+  }
+  get size() { return this._entries.length; }
+  get(name) {
+    const key = String(name);
+    const found = this._entries.find((entry) => entry[0] === key);
+    return found ? found[1] : null;
+  }
+  getAll(name) {
+    const key = String(name);
+    return this._entries.filter((entry) => entry[0] === key).map((entry) => entry[1]);
+  }
+  has(name) { return this._entries.some((entry) => entry[0] === String(name)); }
+  append(name, value) { this._entries.push([String(name), String(value)]); }
+  set(name, value) {
+    const key = String(name);
+    const target = this._entries.find((entry) => entry[0] === key);
+    if (target) target[1] = String(value);
+    else this._entries.push([key, String(value)]);
+  }
+  delete(name) { this._entries = this._entries.filter((entry) => entry[0] !== String(name)); }
+  sort() { this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); }
+  forEach(callback, thisArg) {
+    for (const [key, value] of this._entries) callback.call(thisArg, value, key, this);
+  }
+  *entries() { yield* this._entries; }
+  *keys() { for (const [key] of this._entries) yield key; }
+  *values() { for (const [, value] of this._entries) yield value; }
+  [Symbol.iterator]() { return this.entries(); }
+  toString() {
+    return this._entries
+      .map(([key, value]) => encodePart(key) + '=' + encodePart(value))
+      .join('&');
+  }
+}
+
+function decodePart(value) {
+  try { return decodeURIComponent(String(value).replace(/\+/g, ' ')); } catch { return String(value); }
+}
+function encodePart(value) {
+  return encodeURIComponent(String(value)).replace(/%20/g, '+');
+}
+
+/** AudioParam-like object: every scheduling call is accepted and ignored. */
+function audioParam(value = 0) {
+  return {
+    value,
+    defaultValue: value,
+    minValue: -3.4e38,
+    maxValue: 3.4e38,
+    setValueAtTime() { return this; },
+    linearRampToValueAtTime() { return this; },
+    exponentialRampToValueAtTime() { return this; },
+    setTargetAtTime() { return this; },
+    setValueCurveAtTime() { return this; },
+    cancelScheduledValues() { return this; },
+    cancelAndHoldAtTime() { return this; }
+  };
+}
+
+function audioNode(extra = {}) {
+  return {
+    connect(target) { return target; },
+    disconnect() {},
+    ...extra
+  };
+}
+
+/** WebAudio stub: enough of the graph to run procedural audio without sound. */
+class ShimAudioContext {
+  constructor() {
+    this.state = 'running';
+    this.sampleRate = 44100;
+    this.currentTime = 0;
+    this.baseLatency = 0;
+    this.destination = audioNode({ maxChannelCount: 2 });
+    this.listener = audioNode({ positionX: audioParam(0), positionY: audioParam(0), positionZ: audioParam(0) });
+    this.onstatechange = null;
+  }
+  createGain() { return audioNode({ gain: audioParam(1) }); }
+  createDynamicsCompressor() {
+    return audioNode({
+      threshold: audioParam(-24), knee: audioParam(30), ratio: audioParam(12),
+      attack: audioParam(0.003), release: audioParam(0.25), reduction: 0
+    });
+  }
+  createBufferSource() {
+    return audioNode({
+      buffer: null, loop: false, loopStart: 0, loopEnd: 0,
+      playbackRate: audioParam(1), detune: audioParam(0), onended: null,
+      start() {}, stop() {}, addEventListener() {}, removeEventListener() {}
+    });
+  }
+  createOscillator() {
+    return audioNode({
+      type: 'sine', frequency: audioParam(440), detune: audioParam(0), onended: null,
+      start() {}, stop() {}, setPeriodicWave() {}, addEventListener() {}, removeEventListener() {}
+    });
+  }
+  createBiquadFilter() {
+    return audioNode({
+      type: 'lowpass', frequency: audioParam(350), Q: audioParam(1), gain: audioParam(0), detune: audioParam(0)
+    });
+  }
+  createStereoPanner() { return audioNode({ pan: audioParam(0) }); }
+  createPanner() { return audioNode({ positionX: audioParam(0), positionY: audioParam(0), positionZ: audioParam(0) }); }
+  createConvolver() { return audioNode({ buffer: null, normalize: true }); }
+  createWaveShaper() { return audioNode({ curve: null, oversample: 'none' }); }
+  createDelay() { return audioNode({ delayTime: audioParam(0) }); }
+  createAnalyser() {
+    return audioNode({
+      fftSize: 2048, frequencyBinCount: 1024, smoothingTimeConstant: 0.8,
+      getByteFrequencyData() {}, getByteTimeDomainData() {}, getFloatFrequencyData() {}
+    });
+  }
+  createChannelMerger() { return audioNode({ numberOfInputs: 6 }); }
+  createChannelSplitter() { return audioNode({ numberOfOutputs: 6 }); }
+  createBuffer(channels = 1, length = 1, sampleRate = 44100) {
+    const data = [];
+    for (let index = 0; index < Math.max(1, channels); index++) data.push(new Float32Array(Math.max(1, length)));
+    return {
+      numberOfChannels: Math.max(1, channels),
+      length: Math.max(1, length),
+      sampleRate,
+      duration: Math.max(1, length) / (sampleRate || 44100),
+      getChannelData: (index) => data[index] || data[0]
+    };
+  }
+  decodeAudioData(_data, onSuccess) {
+    const buffer = this.createBuffer(1, 1, this.sampleRate);
+    if (typeof onSuccess === 'function') onSuccess(buffer);
+    return Promise.resolve(buffer);
+  }
+  resume() { this.state = 'running'; return Promise.resolve(); }
+  suspend() { this.state = 'suspended'; return Promise.resolve(); }
+  close() { this.state = 'closed'; return Promise.resolve(); }
+  addEventListener() {}
+  removeEventListener() {}
+}
+
+/**
+ * Install a global without throwing on read-only host properties.
+ * Browsers expose `document`/`window` as getter-only accessors and `location`
+ * is unforgeable, so plain assignment throws in ESM strict mode.
+ */
+function defineGlobal(key, value, force = false) {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+    if (descriptor && !descriptor.configurable) return false;
+    if (!force && globalThis[key] != null) return false;
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      enumerable: descriptor ? descriptor.enumerable : true,
+      writable: true,
+      value
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** ResizeObserver stub: emits one deferred entry per observed node. */
+class ShimResizeObserver {
+  constructor(callback) {
+    this.callback = typeof callback === 'function' ? callback : () => {};
+    this.targets = new Set();
+  }
+  observe(target) {
+    if (!target) return;
+    this.targets.add(target);
+    Promise.resolve().then(() => this.report([target]));
+  }
+  report(targets) {
+    const entries = [];
+    for (const target of this.targets) {
+      if (!targets.includes(target)) continue;
+      const rect = typeof target.getBoundingClientRect === 'function'
+        ? target.getBoundingClientRect()
+        : { width: 0, height: 0, top: 0, left: 0 };
+      entries.push({
+        target,
+        contentRect: { ...rect, width: rect.width, height: rect.height },
+        borderBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+        contentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }]
+      });
+    }
+    if (entries.length) this.callback(entries, this);
+  }
+  unobserve(target) { this.targets.delete(target); }
+  disconnect() { this.targets.clear(); }
+}
+
+class ShimIntersectionObserver {
+  constructor(callback) { this.callback = typeof callback === 'function' ? callback : () => {}; }
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+  takeRecords() { return []; }
+}
+
+export function installDomShim(platform, root, options = {}) {
+  const strict = options.strict ?? platform.strict ?? true;
+  const info = platform.getSystemInfoSync();
+  const live = {
+    width: options.viewport?.width ?? info.windowWidth ?? info.screenWidth ?? 375,
+    height: options.viewport?.height ?? info.windowHeight ?? info.screenHeight ?? 667,
+    pixelRatio: info.pixelRatio || 1
+  };
+  const rules = options.rules || root.styleRules || [];
+  const variables = options.variables || {};
+  const pseudoRules = options.pseudoRules || [];
+
+  const windowListeners = new Map();
+  const documentListeners = new Map();
+  let activeElement = root;
+
+  /**
+   * Event objects. Every DOM event constructor takes the same `(type, init)`
+   * shape and differs only in the fields it carries, so the typed ones extend a
+   * small base instead of each re-implementing bubbling flags.
+   *
+   * `new MouseEvent('click', { clientX: 12 })` used to fall back to this base,
+   * which dropped clientX/clientY and made a synthetic click land at (0, 0).
+   */
+  class ShimEvent {
+    constructor(type, init = {}) {
+      this.type = String(type == null ? '' : type);
+      this.detail = init.detail;
+      this.bubbles = !!init.bubbles;
+      this.cancelable = !!init.cancelable;
+      this.composed = !!init.composed;
+      this.defaultPrevented = false;
+      this.propagationStopped = false;
+      this.cancelBubble = false;
+      this.target = null;
+      this.currentTarget = null;
+      this.timeStamp = Date.now();
+    }
+    preventDefault() {
+      if (this.cancelable) this.defaultPrevented = true;
+      this.returnValue = false;
+    }
+    stopPropagation() { this.propagationStopped = true; this.cancelBubble = true; }
+    stopImmediatePropagation() { this.stopPropagation(); }
+    composedPath() { return this.target ? [this.target] : []; }
+    get isTrusted() { return false; }
+  }
+  class ShimMouseEvent extends ShimEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.clientX = Number(init.clientX) || 0;
+      this.clientY = Number(init.clientY) || 0;
+      this.screenX = Number(init.screenX) || 0;
+      this.screenY = Number(init.screenY) || 0;
+      this.movementX = Number(init.movementX) || 0;
+      this.movementY = Number(init.movementY) || 0;
+      this.offsetX = this.clientX;
+      this.offsetY = this.clientY;
+      this.button = Number(init.button) || 0;
+      this.buttons = Number(init.buttons) || 0;
+      this.ctrlKey = !!init.ctrlKey;
+      this.shiftKey = !!init.shiftKey;
+      this.altKey = !!init.altKey;
+      this.metaKey = !!init.metaKey;
+    }
+  }
+  class ShimPointerEvent extends ShimMouseEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.pointerId = Number(init.pointerId) || 1;
+      this.pointerType = init.pointerType || 'touch';
+      this.width = Number(init.width) || 1;
+      this.height = Number(init.height) || 1;
+      this.pressure = Number(init.pressure) || 0;
+      this.isPrimary = init.isPrimary !== false;
+    }
+  }
+  class ShimKeyboardEvent extends ShimEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.key = init.key || '';
+      this.code = init.code || '';
+      this.keyCode = Number(init.keyCode) || 0;
+      this.which = this.keyCode;
+      this.repeat = !!init.repeat;
+      this.ctrlKey = !!init.ctrlKey;
+      this.shiftKey = !!init.shiftKey;
+      this.altKey = !!init.altKey;
+      this.metaKey = !!init.metaKey;
+    }
+  }
+  class ShimTouchEvent extends ShimEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.touches = init.touches || [];
+      this.targetTouches = init.targetTouches || [];
+      this.changedTouches = init.changedTouches || [];
+    }
+  }
+  class ShimFocusEvent extends ShimEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.relatedTarget = init.relatedTarget || null;
+    }
+  }
+  class ShimMessageEvent extends ShimEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.data = init.data;
+      this.origin = init.origin || '';
+    }
+  }
+  class CustomEvent extends ShimEvent {}
+  class Event extends ShimEvent {}
+  class MouseEvent extends ShimMouseEvent {}
+  class PointerEvent extends ShimPointerEvent {}
+  class KeyboardEvent extends ShimKeyboardEvent {}
+  class TouchEvent extends ShimTouchEvent {}
+  class FocusEvent extends ShimFocusEvent {}
+  class MessageEvent extends ShimMessageEvent {}
+
+  const addListener = (store) => (type, handler) => {
+    if (!store.has(type)) store.set(type, new Set());
+    store.get(type).add(handler);
+  };
+  const removeListener = (store) => (type, handler) => { store.get(type)?.delete(handler); };
+  const dispatchTo = (store, event) => {
+    for (const handler of [...(store.get(event.type) || [])]) {
+      if (typeof handler === 'function') handler(event);
+      else if (handler && typeof handler.handleEvent === 'function') handler.handleEvent(event);
+    }
+    return !event.defaultPrevented;
+  };
+  const dispatch = (store) => (event) => {
+    dispatchTo(store, event);
+    return !event.defaultPrevented;
+  };
+
+  const getComputedStyle = (element, pseudoElement = null) => {
+    const target = element && element.style ? element : root;
+    let computed;
+    if (pseudoElement) {
+      const base = String(pseudoElement).startsWith('::') ? pseudoElement : '::' + pseudoElement;
+      computed = { ...INITIAL_STYLE };
+      for (const rule of pseudoRules) {
+        if (rule.pseudo !== base) continue;
+        if (!target.matches?.(rule.selector)) continue;
+        Object.assign(computed, rule.style);
+      }
+    } else {
+      computed = resolveComputedStyle(target, rules, variables);
+    }
+    const important = computed.important || new Set();
+    const api = {
+      getPropertyValue(name) {
+        const key = camel(name);
+        if (key === 'lineHeight') return lineHeightOf(computed) + 'px';
+        if (key in computed) return formatComputedValue(key, computed[key]);
+        if (key === 'display') return defaultDisplay(target.tagName);
+        const initial = INITIAL_STYLE[key];
+        return initial == null ? '' : formatComputedValue(key, initial);
+      },
+      getPropertyPriority(name) { return important.has(camel(name)) ? 'important' : ''; },
+      item(index) { return Object.values(computed)[index] ?? ''; },
+      get length() { return Object.keys(computed).length; },
+      get cssText() { return Object.entries(computed).map(([key, value]) => key + ': ' + formatComputedValue(key, value)).join('; '); },
+      get [Symbol.toStringTag]() { return 'CSSStyleDeclaration'; }
+    };
+    return new Proxy(api, {
+      get(object, property) {
+        if (typeof property === 'symbol' || property in object) return object[property];
+        return api.getPropertyValue(String(property));
+      },
+      has(object, property) { return property in object || camel(String(property)) in computed; }
+    });
+  };
+
+  const createMediaQueryList = (query) => {
+    const listeners = new Set();
+    const evaluate = () => mediaMatches(query, {
+      viewport: { width: live.width, height: live.height },
+      reducedMotion: options.reducedMotion,
+      colorScheme: options.colorScheme,
+      pointerCoarse: info.pointerCoarse,
+      devicePixelRatio: live.pixelRatio
+    });
+    const list = {
+      media: String(query),
+      onchange: null,
+      get matches() { return evaluate(); },
+      addListener(handler) { if (handler) listeners.add(handler); },
+      removeListener(handler) { listeners.delete(handler); },
+      addEventListener(type, handler) { if (type === 'change' && handler) listeners.add(handler); },
+      removeEventListener(type, handler) { if (type === 'change') listeners.delete(handler); },
+      dispatchEvent(event) { for (const handler of listeners) handler(event); return true; }
+    };
+    return list;
+  };
+
+  class ShimImage {
+    constructor(width = 0, height = 0) {
+      this.naturalWidth = width;
+      this.naturalHeight = height;
+      this.width = width;
+      this.height = height;
+      this.complete = false;
+      this.crossOrigin = null;
+      this.alt = '';
+      this.onload = null;
+      this.onerror = null;
+      this._src = '';
+      this._listeners = new Map();
+    }
+    get src() { return this._src; }
+    set src(value) {
+      this._src = String(value ?? '');
+      this._load();
+    }
+    addEventListener(type, handler) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(handler);
+    }
+    removeEventListener(type, handler) { this._listeners.get(type)?.delete(handler); }
+    dispatchEvent(event) {
+      for (const handler of this._listeners.get(event.type) || []) handler(event);
+      return true;
+    }
+    _load() {
+      if (!this._src || typeof platform.loadImage !== 'function') return;
+      try {
+        Promise.resolve(platform.loadImage(this._src)).then((result) => {
+          if (!result) return;
+          this.naturalWidth = result.width ?? result.naturalWidth ?? 0;
+          this.naturalHeight = result.height ?? result.naturalHeight ?? 0;
+          this.width = this.naturalWidth;
+          this.height = this.naturalHeight;
+          // The canvas wrapper unwraps `_source`, so a decoded `Image` can be
+          // handed straight to drawImage/createPattern.
+          this._source = result.image || null;
+          this.complete = true;
+          this.onload?.({ type: 'load', target: this });
+          this.dispatchEvent({ type: 'load', target: this });
+        }).catch(() => {
+          this.onerror?.({ type: 'error', target: this });
+        });
+      } catch { /* image loading is best effort */ }
+    }
+  }
+
+  class ShimAudio {
+    constructor(src = '') {
+      this.src = String(src ?? '');
+      this.volume = 1;
+      this.muted = false;
+      this.loop = false;
+      this.currentTime = 0;
+      this.duration = 0;
+      this.paused = true;
+      this.preload = 'auto';
+      this._listeners = new Map();
+      this._handle = null;
+    }
+    _ensureHandle() {
+      if (this._handle || typeof platform.createAudio !== 'function') return this._handle;
+      try { this._handle = platform.createAudio(this.src); } catch { this._handle = null; }
+      return this._handle;
+    }
+    play() {
+      this.paused = false;
+      try { this._ensureHandle()?.play?.(); } catch { /* silent stub */ }
+      return Promise.resolve();
+    }
+    pause() { this.paused = true; try { this._handle?.stop?.(); } catch { /* stub */ } }
+    stop() { this.paused = true; this.currentTime = 0; try { this._handle?.stop?.(); } catch { /* stub */ } }
+    load() { return undefined; }
+    cloneNode() { return new ShimAudio(this.src); }
+    canPlayType() { return ''; }
+    setAttribute(name, value) { this[name] = value; }
+    getAttribute(name) { return this[name] ?? null; }
+    addEventListener(type, handler) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(handler);
+    }
+    removeEventListener(type, handler) { this._listeners.get(type)?.delete(handler); }
+    dispatchEvent(event) { for (const handler of this._listeners.get(event.type) || []) handler(event); return true; }
+  }
+
+  /**
+   * A Storage over the platform capability.
+   *
+   * The platform may not implement storage at all (the browser host did not, so
+   * every game's `localStorage` probe threw and the game decided its save was
+   * unreadable). A missing capability falls back to an in-memory map, which is
+   * also what a fresh browser profile looks like.
+   */
+  const storageFrom = (getter, setter, remover) => {
+    const memory = new Map();
+    const read = typeof getter === 'function' ? getter : (key) => memory.get(key);
+    const write = typeof setter === 'function' ? setter : (key, value) => memory.set(key, value);
+    const drop = typeof remover === 'function' ? remover : (key) => memory.delete(key);
+    return {
+      getItem: (key) => {
+        const value = read(String(key));
+        return value == null ? null : String(value);
+      },
+      setItem: (key, value) => write(String(key), String(value)),
+      removeItem: (key) => drop(String(key)),
+      clear() {
+        for (const key of [...memory.keys()]) drop(key);
+        memory.clear();
+      },
+      key: (index) => {
+        const keys = [...memory.keys()];
+        return keys[Number(index)] ?? null;
+      },
+      get length() { return memory.size; }
+    };
+  };
+
+  const documentObject = {
+    body: root,
+    documentElement: new UINode('html'),
+    head: new UINode('head'),
+    hidden: !!info.background,
+    readyState: 'complete',
+    visibilityState: info.background ? 'hidden' : 'visible',
+    title: '',
+    createElement(tag) {
+      const name = String(tag || 'div').toLowerCase();
+      if (name === 'canvas') return createCanvasNode(platform, {});
+      if (name === 'image') return new ShimImage();
+      return new UINode(name);
+    },
+    createTextNode(text) {
+      const node = new UINode('#text');
+      node.textContent = text;
+      return node;
+    },
+    getElementById(id) { return root.querySelector('#' + String(id)); },
+    getElementsByClassName(name) {
+      return root.querySelectorAll('.' + String(name).trim().split(/\s+/).join('.'));
+    },
+    getElementsByTagName(tag) { return root.querySelectorAll(String(tag)); },
+    querySelector(selector) { return root.querySelector(selector); },
+    querySelectorAll(selector) { return root.querySelectorAll(selector); },
+    hasFocus() { return typeof platform.hasFocus === 'function' ? !!platform.hasFocus() : true; },
+    get activeElement() { return activeElement; },
+    set activeElement(node) { activeElement = node; },
+    fonts: {
+      status: 'loaded',
+      ready: Promise.resolve([]),
+      check: () => true,
+      load: () => Promise.resolve([]),
+      add() {},
+      delete() {},
+      clear() {},
+      forEach() {},
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    addEventListener: addListener(documentListeners),
+    removeEventListener: removeListener(documentListeners),
+    dispatchEvent: dispatch(documentListeners)
+  };
+
+  // A cross-origin WindowProxy exposes only these members, and library code
+  // probes them (top.opener, top.closed) to decide whether it runs in a frame.
+  // Unknown members stay undefined instead of throwing, like a foreign window.
+  const parentObject = {
+    postMessage(message, targetOrigin) {
+      return platform.postMessage?.(message, targetOrigin) || false;
+    },
+    closed: false,
+    opener: null,
+    length: 0
+  };
+  parentObject.self = parentObject;
+  parentObject.parent = parentObject;
+  parentObject.top = parentObject;
+  parentObject.window = parentObject;
+  parentObject.frames = parentObject;
+
+  const sessionStore = new Map();
+
+  const windowObject = {
+    document: documentObject,
+    get innerWidth() { return live.width; },
+    set innerWidth(value) { live.width = Number(value) || live.width; },
+    get innerHeight() { return live.height; },
+    set innerHeight(value) { live.height = Number(value) || live.height; },
+    get outerWidth() { return live.width; },
+    get outerHeight() { return live.height; },
+    get devicePixelRatio() { return live.pixelRatio; },
+    screen: {
+      width: info.screenWidth ?? live.width,
+      height: info.screenHeight ?? live.height,
+      availWidth: info.screenWidth ?? live.width,
+      availHeight: info.screenHeight ?? live.height
+    },
+    scrollX: 0,
+    scrollY: 0,
+    pageXOffset: 0,
+    pageYOffset: 0,
+    CustomEvent,
+    Event,
+    KeyboardEvent,
+    MouseEvent,
+    PointerEvent,
+    TouchEvent,
+    FocusEvent,
+    MessageEvent,
+    HTMLElement: UINode,
+    Element: UINode,
+    Node: UINode,
+    HTMLCanvasElement: UINode,
+    Image: ShimImage,
+    Audio: ShimAudio,
+    AudioContext: ShimAudioContext,
+    webkitAudioContext: ShimAudioContext,
+    URLSearchParams: ShimURLSearchParams,
+    getComputedStyle,
+    matchMedia: createMediaQueryList,
+    location: {
+      search: queryToSearch(platform.getLaunchQuery?.() || {}),
+      hash: '',
+      pathname: '/',
+      href: '',
+      origin: '',
+      reload() { /* no-op in mini game */ },
+      replace() {},
+      assign() {}
+    },
+    parent: parentObject,
+    top: parentObject,
+    navigator: {
+      userAgent: 'switch-runtime',
+      platform: info.platform || 'switch',
+      language: 'zh-CN',
+      languages: ['zh-CN'],
+      maxTouchPoints: 5,
+      onLine: true,
+      vibrate() { /* no-op */ }
+    },
+    // Page storage is string-valued and starts empty, like a fresh browser
+    // profile. Going through the platform's wx-style storage returned '' for a
+    // missing key (JSON.parse('') throws) and shared state with the real page.
+    localStorage: storageFrom(),
+    sessionStorage: storageFrom(
+      (key) => sessionStore.get(key),
+      (key, value) => sessionStore.set(key, value),
+      (key) => sessionStore.delete(key)
+    ),
+    addEventListener: addListener(windowListeners),
+    removeEventListener: removeListener(windowListeners),
+    dispatchEvent: (event) => {
+      dispatchTo(documentListeners, event);
+      dispatchTo(windowListeners, event);
+      return !event.defaultPrevented;
+    },
+    postMessage(message) {
+      windowObject.dispatchEvent({ type: 'message', data: message, origin: '' });
+      return true;
+    },
+    requestAnimationFrame: (callback) => platform.raf(callback),
+    cancelAnimationFrame: (id) => platform.caf(id),
+    requestIdleCallback: (callback) => globalThis.setTimeout(() => callback({ didTimeout: false, timeRemaining: () => 16 }), 1),
+    cancelIdleCallback: (id) => globalThis.clearTimeout(id),
+    // Host timer functions reject a foreign `this` ("Illegal invocation"),
+    // so they must be called through wrappers instead of being handed out bare.
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (...args) => globalThis.clearTimeout(...args),
+    setInterval: (...args) => globalThis.setInterval(...args),
+    clearInterval: (...args) => globalThis.clearInterval(...args),
+    queueMicrotask: (callback) => (globalThis.queueMicrotask ?? ((cb) => Promise.resolve().then(cb)))(callback),
+    performance: globalThis.performance || { now: () => platform.now() },
+    console: globalThis.console,
+    alert() {},
+    confirm() { return true; },
+    prompt() { return null; },
+    close() {},
+    open() { return null; },
+    focus() {},
+    blur() {},
+    scrollTo() {},
+    scrollBy() {}
+  };
+  windowObject.window = windowObject;
+  windowObject.self = windowObject;
+  windowObject.globalThis = windowObject;
+
+  // documentElement wraps body so `html body .x` selectors resolve.
+  if (!root.parentElement) {
+    documentObject.documentElement.appendChild(root);
+  }
+  root._ownerDocument = documentObject;
+
+  setActiveElementHook((node) => { activeElement = node || root; });
+
+  const normalizeKeyEvent = (raw = {}) => {
+    const code = raw.code ?? raw.keyCode ?? raw.which ?? 0;
+    const event = {
+      type: raw.type || 'keydown',
+      key: raw.key ?? raw.keyName ?? '',
+      code: typeof code === 'string' ? code : '',
+      keyCode: typeof code === 'number' ? code : 0,
+      which: typeof code === 'number' ? code : 0,
+      altKey: !!raw.altKey,
+      ctrlKey: !!raw.ctrlKey,
+      metaKey: !!raw.metaKey,
+      shiftKey: !!raw.shiftKey,
+      repeat: !!raw.repeat,
+      isComposing: false,
+      defaultPrevented: false,
+      propagationStopped: false,
+      target: activeElement || documentObject,
+      currentTarget: documentObject,
+      timeStamp: raw.timeStamp ?? Date.now(),
+      get isTrusted() { return true; },
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      stopImmediatePropagation() { this.propagationStopped = true; },
+      getModifierState() { return false; }
+    };
+    return event;
+  };
+
+  platform.onKeyDown?.((raw) => {
+    const event = normalizeKeyEvent({ ...raw, type: 'keydown' });
+    dispatchTo(documentListeners, event);
+    if (!event.propagationStopped) dispatchTo(windowListeners, event);
+  });
+
+  const documentValue = strict ? strictProxy(documentObject, 'document') : documentObject;
+  const windowValue = strict ? strictProxy(windowObject, 'window', BROWSER_WINDOW_APIS) : windowObject;
+  // window.document / document.defaultView must be the same object the game sees.
+  windowObject.document = documentValue;
+  documentObject.defaultView = windowValue;
+
+  // Games branch on window.parent !== window to detect an embedded host (the
+  // hub iframe). Reporting the real state keeps behaviour identical to the
+  // original page instead of always claiming "embedded".
+  const embedded = typeof platform.isEmbedded === 'function' ? !!platform.isEmbedded() : false;
+  if (!embedded) {
+    windowObject.parent = windowValue;
+    windowObject.top = windowValue;
+  }
+
+  // Games use bare globals (location, localStorage, requestAnimationFrame, ...).
+  const aliases = {
+      location: windowObject.location,
+      navigator: windowObject.navigator,
+      localStorage: windowObject.localStorage,
+      sessionStorage: windowObject.sessionStorage,
+      requestAnimationFrame: windowObject.requestAnimationFrame,
+      cancelAnimationFrame: windowObject.cancelAnimationFrame,
+      requestIdleCallback: windowObject.requestIdleCallback,
+      cancelIdleCallback: windowObject.cancelIdleCallback,
+      matchMedia: windowObject.matchMedia,
+      getComputedStyle,
+      Image: ShimImage,
+      Audio: ShimAudio,
+      AudioContext: ShimAudioContext,
+      webkitAudioContext: ShimAudioContext,
+      CustomEvent,
+      Event,
+      KeyboardEvent,
+      MouseEvent,
+      PointerEvent,
+      TouchEvent,
+      FocusEvent,
+      MessageEvent,
+      HTMLElement: UINode,
+      Element: UINode,
+      Node: UINode,
+      ResizeObserver: ShimResizeObserver,
+      IntersectionObserver: ShimIntersectionObserver,
+      devicePixelRatio: live.pixelRatio
+  };
+  aliases.URLSearchParams = ShimURLSearchParams;
+
+  if (options.installGlobals !== false) {
+    defineGlobal('document', documentValue, true);
+    defineGlobal('window', windowValue, true);
+    for (const [key, value] of Object.entries(aliases)) {
+      defineGlobal(key, value, options.overwriteGlobals === true);
+    }
+    for (const [key, read] of Object.entries({ innerWidth: () => live.width, innerHeight: () => live.height })) {
+      if (globalThis[key] == null) {
+        Object.defineProperty(globalThis, key, { configurable: true, get: read });
+      }
+    }
+  }
+
+  const $ = (selector, scope = documentValue) => scope.querySelector(selector);
+  const $$ = (selector, scope = documentValue) => scope.querySelectorAll(selector);
+
+  platform.onShow?.(() => {
+    documentObject.hidden = false;
+    documentObject.visibilityState = 'visible';
+    documentObject.dispatchEvent({ type: 'visibilitychange', bubbles: false });
+    windowObject.dispatchEvent({ type: 'focus', bubbles: false });
+  });
+  platform.onHide?.(() => {
+    documentObject.hidden = true;
+    documentObject.visibilityState = 'hidden';
+    documentObject.dispatchEvent({ type: 'visibilitychange', bubbles: false });
+    windowObject.dispatchEvent({ type: 'blur', bubbles: false });
+  });
+
+  /** Update the live viewport (called by the runtime on platform resize). */
+  const setViewport = (viewport = {}) => {
+    if (viewport.width != null) live.width = viewport.width;
+    if (viewport.height != null) live.height = viewport.height;
+    if (viewport.pixelRatio != null) live.pixelRatio = viewport.pixelRatio;
+    windowObject.dispatchEvent({ type: 'resize', width: live.width, height: live.height });
+  };
+
+  return { document: documentValue, window: windowValue, $, $$, CustomEvent, getComputedStyle, setViewport, globals: aliases };
+}
+
+function queryToSearch(query) {
+  const pairs = Object.entries(query || {}).map(([key, value]) => encodePart(key) + '=' + encodePart(value));
+  return pairs.length ? '?' + pairs.join('&') : '';
+}
+
+export default installDomShim;

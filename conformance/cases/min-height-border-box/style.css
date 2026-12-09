@@ -1,0 +1,24 @@
+/* min-height 定的是**边框盒**的高度（box-sizing: border-box 下）。
+   打砖块 / 水果忍者的模式卡：min-height:84px + padding:16px 18px + border:1px，
+   内容只有 46px 高的图标，所以 Chrome 给的卡高是 84 而不是 46+32+2=80，更不是 84+32+2=118。
+   两个容易错的地方：
+   1) 把 min-height 当成内容盒高度 → 卡高 = min-height + padding + border（多出 34px）；
+   2) 只在 flex 容器里对，块级还在按内容盒算 → 第二条 .plain 仍是错的。 */
+* { box-sizing: border-box; }
+body { margin: 0; background: #0b0f14; color: #e7eef7; font: 15px/1.5 "Segoe UI", sans-serif; }
+.row { display: flex; flex-direction: column; gap: 16px; width: 320px; margin: 20px; }
+.card {
+  display: flex; align-items: center; gap: 14px;
+  min-height: 84px; padding: 16px 18px;
+  border: 1px solid #2a3240; border-radius: 14px; background: #141b27;
+}
+.plain {
+  display: block;
+  min-height: 84px; padding: 16px 18px;
+  border: 1px solid #2a3240; border-radius: 14px; background: #1a2230;
+}
+.glyph { display: grid; place-items: center; flex: 0 0 auto; width: 46px; height: 46px; border-radius: 12px; background: #ffb03a; }
+.glyph.small { width: 20px; height: 20px; }
+.copy { display: flex; flex-direction: column; }
+.copy b { font-size: 17px; line-height: 1.4; }
+.copy small { font-size: 10px; line-height: 1.4; color: #8a94a6; }

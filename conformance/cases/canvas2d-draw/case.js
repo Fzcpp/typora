@@ -1,0 +1,55 @@
+// conformance case: canvas2d-draw
+// 2D 画布的常用绘制面：纯色矩形、线性/径向渐变、状态栈与变换、圆与圆弧、
+// globalAlpha 与遮罩式合成。判定只比像素，没有文字。
+globalThis.__case = 'canvas2d-draw';
+(function draw() {
+  const canvas = document.getElementById('cv');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = '#0f1520';
+  ctx.fillRect(0, 0, 320, 220);
+  ctx.fillStyle = '#2d6cdf';
+  ctx.fillRect(10, 10, 80, 50);
+  const linear = ctx.createLinearGradient(100, 10, 180, 10);
+  linear.addColorStop(0, '#ff9f43');
+  linear.addColorStop(1, '#2fbf71');
+  ctx.fillStyle = linear;
+  ctx.fillRect(100, 10, 80, 50);
+  const radial = ctx.createRadialGradient(240, 35, 4, 240, 35, 34);
+  radial.addColorStop(0, '#e8eef6');
+  radial.addColorStop(1, '#0f1520');
+  ctx.fillStyle = radial;
+  ctx.fillRect(200, 10, 80, 50);
+  ctx.save();
+  ctx.translate(60, 110);
+  ctx.rotate(Math.PI / 6);
+  ctx.fillStyle = '#b18cff';
+  ctx.fillRect(-34, -12, 68, 24);
+  ctx.restore();
+  ctx.beginPath();
+  ctx.arc(170, 110, 30, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffb03a';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(230, 140);
+  ctx.lineTo(280, 80);
+  ctx.lineTo(300, 140);
+  ctx.closePath();
+  ctx.fillStyle = '#7ee081';
+  ctx.fill();
+  ctx.strokeStyle = '#e8eef6';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(20, 180);
+  ctx.bezierCurveTo(80, 150, 160, 210, 300, 170);
+  ctx.stroke();
+  ctx.globalAlpha = 0.45;
+  ctx.fillStyle = '#ff6b6b';
+  ctx.fillRect(20, 150, 120, 40);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.fillStyle = '#4f8cff';
+  ctx.fillRect(90, 160, 120, 40);
+  ctx.globalCompositeOperation = 'source-over';
+})();

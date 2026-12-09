@@ -1,0 +1,4 @@
+/* 一块 320x220 的 2D 画布，铺在页面左上角：像素按绘制缓冲原样合成，
+   不做缩放，避免采样方式差异。 */
+body { margin: 0; background: #0b0f14; }
+canvas { display: block; margin: 12px; border: 1px solid #22303d; }

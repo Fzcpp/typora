@@ -1,0 +1,8 @@
+/* 指针事件要带上主键信息：游戏普遍以 `event.button === 0` 过滤左键。 */
+body { margin: 0; background: #0b0f14; }
+.pad {
+  margin: 20px; width: 240px; height: 140px; border-radius: 10px;
+  background-color: #1a2430; border: 1px solid #3a4552;
+}
+.pad[data-button="0"] { background-color: #2fbf71; border-color: #2fbf71; }
+.pad[data-button="other"] { background-color: #ff9f43; border-color: #ff9f43; }

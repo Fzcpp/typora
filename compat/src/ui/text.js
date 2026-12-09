@@ -1,0 +1,178 @@
+/** Text helpers shared by the painter and by measurement code. */
+
+export const DEFAULT_FONT_FAMILY = '"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif';
+
+const FONT_KEYWORDS = /^(inherit|initial|unset|revert|revert-layer)$/i;
+const SYSTEM_FONTS = /^(caption|icon|menu|message-box|small-caption|status-bar)$/i;
+const WEIGHT_KEYWORDS = { normal: 400, bold: 700, bolder: 700, lighter: 300 };
+
+/**
+ * Parse a CSS `font` shorthand. Canvas font syntax rejects the `/line-height`
+ * part, so the shorthand is split into components instead of being passed on.
+ * @returns {{fontStyle:string, fontWeight:number, fontSize:number, lineHeight:string|null, fontFamily:string}|null}
+ */
+export function parseFontShorthand(value) {
+  const source = String(value ?? '').trim();
+  if (!source || FONT_KEYWORDS.test(source) || SYSTEM_FONTS.test(source)) return null;
+  const match = /^(?:(normal|italic|oblique)\s+)?(?:(normal|bold|bolder|lighter|[1-9]00)\s+)?((?:\d*\.?\d+)(?:px|em|rem|%|pt|vw|vh)?)(?:\s*\/\s*((?:\d*\.?\d+)(?:px|em|rem|%)?))?\s+(.+)$/i.exec(source);
+  if (!match) return null;
+  const [, rawStyle, rawWeight, rawSize, rawLineHeight, rawFamily] = match;
+  const family = rawFamily.trim();
+  const fontSize = convertFontSize(rawSize);
+  if (!family || fontSize == null) return null;
+  let fontWeight = WEIGHT_KEYWORDS[(rawWeight || 'normal').toLowerCase()] ?? Number(rawWeight);
+  if (!Number.isFinite(fontWeight)) fontWeight = 400;
+  return {
+    fontStyle: (rawStyle || 'normal').toLowerCase(),
+    fontWeight,
+    fontSize,
+    lineHeight: rawLineHeight ? rawLineHeight.trim() : null,
+    fontFamily: family
+  };
+}
+
+function convertFontSize(token) {
+  const text = String(token ?? '').trim();
+  if (!text) return null;
+  const number = parseFloat(text);
+  if (!Number.isFinite(number)) return null;
+  if (text.endsWith('%')) return (16 * number) / 100;
+  if (text.endsWith('em') || text.endsWith('rem')) return 16 * number;
+  if (text.endsWith('pt')) return (number * 4) / 3;
+  return number;
+}
+
+export function fontString(style = {}) {
+  const fontStyle = style.fontStyle && style.fontStyle !== 'normal' ? style.fontStyle + ' ' : '';
+  const hasComponents = style.fontSize != null || style.fontFamily != null || style.fontWeight != null;
+  if (!hasComponents && typeof style.font === 'string' && style.font.trim() && !FONT_KEYWORDS.test(style.font.trim())) {
+    const parsed = parseFontShorthand(style.font);
+    if (parsed) {
+      const prefix = parsed.fontStyle && parsed.fontStyle !== 'normal' ? parsed.fontStyle + ' ' : '';
+      return prefix + parsed.fontWeight + ' ' + parsed.fontSize + 'px ' + parsed.fontFamily;
+    }
+    return style.font;
+  }
+  const weight = style.fontWeight || 400;
+  const size = style.fontSize || 16;
+  const family = style.fontFamily || DEFAULT_FONT_FAMILY;
+  return fontStyle + weight + ' ' + size + 'px ' + family;
+}
+
+/** Resolve CSS line-height to px for a resolved font size. */
+export function lineHeightOf(style = {}) {
+  const fontSize = Number(style.fontSize) || 16;
+  const raw = style.lineHeight;
+  if (raw == null || raw === '' || raw === 'normal') return fontSize * 1.2;
+  if (typeof raw === 'number') return raw;
+  const text = String(raw).trim();
+  const number = parseFloat(text);
+  if (!Number.isFinite(number)) return fontSize * 1.2;
+  if (text.endsWith('%')) return (fontSize * number) / 100;
+  if (text.endsWith('em')) return fontSize * number;
+  if (/^[-\d.]+$/.test(text)) return fontSize * number; // unitless multiplier
+  return number;
+}
+
+export function resolveColor(value, fallback = '#000') {
+  if (value == null) return fallback;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && value.color) return value.color;
+  return fallback;
+}
+
+/** Measure a line of text using a 1x1 scratch canvas context. */
+export function measureText(text, style = {}, context = null) {
+  const ctx = context || globalThis.document?.createElement?.('canvas')?.getContext?.('2d');
+  if (!ctx) return { width: String(text).length * (style.fontSize || 16) * 0.6, height: style.fontSize || 16 };
+  ctx.font = fontString(style);
+  const metrics = ctx.measureText(String(text));
+  return {
+    width: metrics.width,
+    height: metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent || style.fontSize || 16
+  };
+}
+
+const measureCache = new Map();
+const MEASURE_CACHE_LIMIT = 4000;
+
+function measureKey(text, font, letterSpacing, maxWidth) {
+  return font + '|' + letterSpacing + '|' + maxWidth + '|' + text;
+}
+
+/** Cached single-line width: font + content + constraint form the key. */
+export function measureTextCached(ctx, text, style = {}, maxWidth = 0) {
+  const content = String(text ?? '');
+  const font = fontString(style);
+  const letterSpacing = style.letterSpacing == null ? '' : String(style.letterSpacing);
+  const key = measureKey(content, font, letterSpacing, maxWidth);
+  const cached = measureCache.get(key);
+  if (cached != null) return cached;
+  if (ctx.font !== font) ctx.font = font;
+  // Canvas measures letter-spacing only when the context carries it; without
+  // this every tracked run is under-measured and neighbouring items overlap.
+  if ('letterSpacing' in ctx) ctx.letterSpacing = letterSpacing || '0px';
+  const width = ctx.measureText(content).width;
+  if (measureCache.size > MEASURE_CACHE_LIMIT) measureCache.clear();
+  measureCache.set(key, width);
+  return width;
+}
+
+function tokenizeText(text) {
+  return String(text).match(/[A-Za-z0-9]+(?:['_-][A-Za-z0-9]+)*|\s+|./gu) || [];
+}
+
+function wrap(text, style, font, letterSpacing, width, measure) {
+  const paragraphs = String(text).split('\n');
+  if (style.whiteSpace === 'nowrap' || width <= 0) return paragraphs;
+  const lines = [];
+  for (const paragraph of paragraphs) {
+    let line = '';
+    for (const token of tokenizeText(paragraph)) {
+      const candidate = line + token;
+      if (line && measure(candidate, font, letterSpacing) > width) {
+        lines.push(line.trimEnd());
+        line = token.trimStart();
+      } else {
+        line = candidate;
+      }
+    }
+    lines.push(line.trimEnd());
+  }
+  return lines;
+}
+
+/**
+ * Wrap text for a constraint width, cached by font + content + width.
+ * @param {CanvasRenderingContext2D} ctx
+ */
+export function wrapLines(ctx, text, style = {}, maxWidth = 0) {
+  const font = fontString(style);
+  const letterSpacing = style.letterSpacing == null ? '' : String(style.letterSpacing);
+  const key = 'lines|' + measureKey(String(text ?? ''), font, letterSpacing, maxWidth) + '|' + (style.whiteSpace || '');
+  const cached = measureCache.get(key);
+  if (cached) return cached;
+  if (ctx.font !== font) ctx.font = font;
+  if ('letterSpacing' in ctx) ctx.letterSpacing = letterSpacing || '0px';
+  const lines = wrap(text, style, font, letterSpacing, maxWidth, (candidate) => {
+    const candidateKey = measureKey(candidate, font, letterSpacing, 0);
+    let width = measureCache.get(candidateKey);
+    if (width == null) {
+      width = ctx.measureText(candidate).width;
+      if (measureCache.size > MEASURE_CACHE_LIMIT) measureCache.clear();
+      measureCache.set(candidateKey, width);
+    }
+    return width;
+  });
+  if (measureCache.size > MEASURE_CACHE_LIMIT) measureCache.clear();
+  measureCache.set(key, lines);
+  return lines;
+}
+
+export function clearMeasureCache() { measureCache.clear(); }
+export function measureCacheSize() { return measureCache.size; }
+
+export default {
+  fontString, lineHeightOf, resolveColor, measureText, measureTextCached, wrapLines,
+  parseFontShorthand, clearMeasureCache, measureCacheSize, DEFAULT_FONT_FAMILY
+};

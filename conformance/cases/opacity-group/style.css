@@ -1,0 +1,13 @@
+/* 元素 opacity 是**整组**合成：祖先的 .42 会一路乘到子元素上。
+   羊了个羊的锁定关卡卡是 .level-card:disabled { opacity: .42 }，
+   卡里的文字与徽标都该一起变淡。只在元素自己的盒上乘、不传给子树时，
+   卡的背景看起来一样（单层 alpha 相乘等价），但文字与徽标仍是全亮——
+   实测 typora 的锁定卡文字差 119/255。 */
+body { margin: 0; background: #0b0f14; }
+.panel {
+  position: absolute; left: 40px; top: 40px; width: 400px; height: 200px;
+  background: rgb(27, 43, 36); padding: 20px;
+}
+.dim { opacity: .42; }
+.box { width: 160px; height: 48px; background: #a6e15c; }
+.label { display: block; margin-top: 12px; color: #e8f5c8; font: 700 20px "Segoe UI", sans-serif; }

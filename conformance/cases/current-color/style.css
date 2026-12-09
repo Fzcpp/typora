@@ -1,0 +1,12 @@
+/* currentColor 取的是**继承来的** color：写在父元素上，子元素只用 currentColor。
+   取不到就是透明底 + 黑色阴影（羊了个羊 eyebrow 前面那个点就是这样变黑的）。 */
+body { margin: 0; background: #0b0f14; }
+.eyebrow { margin: 0; padding: 12px 16px; font: 800 12px/1.4 "Segoe UI", sans-serif; letter-spacing: .16em; }
+.green { color: #a6e15c; }
+.amber { color: #ffb03a; }
+.dot {
+  display: inline-block; width: 9px; height: 9px; margin-right: 8px;
+  border-radius: 50%; background: currentColor; box-shadow: 0 0 12px currentColor;
+  vertical-align: middle;
+}
+.bar { margin: 12px 16px; width: 120px; height: 10px; border-radius: 5px; color: #35e0ff; background: currentColor; }

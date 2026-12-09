@@ -1,0 +1,7 @@
+body{margin:0;padding:20px;background:#0b0f14;font:13px/20px sans-serif}
+.stack{width:180px;height:90px;margin-bottom:16px;border-radius:10px;
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.28), rgba(255,255,255,0) 60%),
+    radial-gradient(circle at 70% 30%, rgba(255,176,58,.85), rgba(255,176,58,0) 60%),
+    linear-gradient(90deg, #2d6cdf, #2fbf71);}
+.plain{width:180px;height:90px;background:#111a24 linear-gradient(180deg, #e4572e, #2d6cdf);border-radius:6px}

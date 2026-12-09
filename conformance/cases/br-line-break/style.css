@@ -1,0 +1,8 @@
+/* <br> 是**强制换行**：它把行内内容切成两个行盒，之后的内容必须另起一行。
+   羊了个羊的提示行正是 .hint-line 里夹了一个 <br>（「…暂停<br>顶栏「俯视 / 3D」…」）。
+   不认 <br> 时两句话接成一长串、换行点整个跑掉：实测该行带差 8142px，
+   占整页差异的 1% 以上。 */
+body { margin: 0; background: #0b0f14; color: #e8eef6; }
+.hint { width: 720px; margin: 40px auto 0; font: 400 12px "Segoe UI", sans-serif; line-height: 1.6; text-align: center; color: #9fb0a8; }
+kbd { font: 700 11px "Segoe UI", sans-serif; padding: 1px 5px; border-radius: 5px; background: #1b2a24; color: #cfe3d6; }
+.short { width: 720px; margin: 24px auto 0; font: 700 16px "Segoe UI", sans-serif; text-align: center; }

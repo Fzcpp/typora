@@ -1,0 +1,11 @@
+/* line-height: normal is the font's own strut, and the strut of the fonts the
+   run really uses: CJK glyphs come from a fallback font, whose ascent and
+   descent are taller than the Latin primary. A 10px Cascadia line is 14px,
+   not the 11px the Latin metrics alone give. */
+body { margin: 0; padding: 24px; background: #0b0f14; color: #e8eef6; }
+p { margin: 0 0 12px; }
+.mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 10px; }
+.tiny { font-size: 9px; }
+.ui { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 16px; }
+.big { font-family: "Cascadia Code", Consolas, monospace; font-size: 40px; }
+.fixed { font-size: 13px; line-height: 20px; }

@@ -1,0 +1,15 @@
+/* UI 动画：keyframes 用 animation-play-state: paused + 负 delay 钉在固定帧，
+   两侧都该渲染 0.5s 那一帧；driven 由 rAF 用冻结的 performance.now() 算位置。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/16px monospace; }
+.stage { position: relative; margin: 16px; width: 420px; height: 120px; background: #111a24; }
+.pulse { position: absolute; left: 16px; top: 16px; width: 40px; height: 40px; background: #ffb03a;
+  animation: pulse 1s linear infinite; animation-play-state: paused; animation-delay: -0.5s; }
+@keyframes pulse { 0% { transform: scale(0.4); opacity: 0.2; } 100% { transform: scale(1); opacity: 1; } }
+.slide { position: absolute; left: 100px; top: 16px; width: 30px; height: 40px; background: #2d6cdf;
+  animation: slide 1s linear infinite; animation-play-state: paused; animation-delay: -0.5s; }
+@keyframes slide { from { transform: translateX(0); } to { transform: translateX(120px); } }
+.cell { display: inline-flex; align-items: center; justify-content: center; width: 100px; height: 120px;
+  color: #0b0f14; font: 700 22px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+#cells { margin: 0 16px; }

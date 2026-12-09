@@ -1,0 +1,8 @@
+/* 定位盒与普通流盒的绘制先后：.rel 是 position: relative、z-index: auto，它的
+   绝对定位子盒要画在后面那个普通流盒之上（CSS 2.1 附录 E 阶段 8）。按文档顺序
+   画的话，蓝色块会盖住橘色块——重叠区 200x140 是 5.8%，一眼能判出来。 */
+body { margin: 0; background: #0b0f14; }
+.scene { position: relative; width: 300px; height: 260px; margin: 12px; }
+.rel { position: relative; width: 40px; height: 40px; }
+.abs { position: absolute; left: 20px; top: 20px; width: 200px; height: 200px; background: #ff9f43; }
+.flow { width: 240px; height: 160px; margin-top: 40px; background: #2d6cdf; }

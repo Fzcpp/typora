@@ -1,0 +1,12 @@
+/* 两层半透明叠在一起：半透明容器（.38 纯色）+ 半透明渐变面板（.92 → .9）。
+   羊了个羊的菜单就是这个形状——.screen 是 rgba(5,14,12,.38)，里面 .menu-card 是
+   linear-gradient(160deg, rgba(20,42,36,.92), rgba(11,26,23,.9))，底下是模糊过的 3D 场景。
+   实测面板内「无子节点」的横带上两侧稳定差 6（红/绿通道），而 #84（半透明纯色叠纯色底）
+   与 #87（半透明渐变叠纯色底）都是 0.00%，所以缺口在「渐变 × 半透明底」这一层。 */
+body { margin: 0; background: rgb(160, 176, 133); }
+.screen { position: absolute; inset: 0; background: rgba(5, 14, 12, .38); }
+.panel {
+  position: absolute; left: 24px; top: 40px; width: 700px; height: 420px;
+  border: 1px solid rgba(180, 240, 200, .18); border-radius: 22px;
+  background: linear-gradient(160deg, rgba(20, 42, 36, .92), rgba(11, 26, 23, .9));
+}

@@ -1,0 +1,7 @@
+/* 浮动盒并排在同一行、clear 在浮动之后换行、父盒不被浮动撑高。
+   用固定尺寸盒子而不是文字，避免字体度量参与判定。 */
+body { margin: 0; background: #0b0f14; }
+.wrap { width: 320px; height: 120px; margin: 12px; background: #121a2a; }
+.pic { float: left; width: 80px; height: 80px; background: #2d6cdf; }
+.pic.small { width: 56px; height: 40px; background: #2fbf71; }
+.tail { clear: both; height: 20px; background: #ff9f43; }

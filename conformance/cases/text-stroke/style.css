@@ -1,0 +1,17 @@
+/* -webkit-text-stroke：描边字。空心标题（color: transparent）与实心描边都要一致。
+   图集若不支持描边，空心标题会整段消失（水果忍者的「水果」二字就是这么丢的）。
+   Chrome 的描边宽度等于 canvas strokeText 的 lineWidth（实测 15px 覆盖率 5178 对 5183）；
+   而且描边画在**填充之下**（的一半被填充盖住），顺序反了边缘会厚一圈。 */
+body { margin: 0; background: #0b0f14; color: #f3ead8; font-family: "Microsoft YaHei", sans-serif; }
+.outline {
+  margin: 24px 20px 0; font-size: 72px; line-height: 1.1; font-weight: 700;
+  color: transparent; -webkit-text-stroke: 6px rgba(243, 234, 216, .74);
+}
+.filled {
+  margin: 12px 20px 0; font-size: 40px; line-height: 1.2; font-weight: 700;
+  color: #ff5a6e; -webkit-text-stroke: 2px #14181f;
+}
+.mixed {
+  margin: 16px 20px 0; font-size: 22px; line-height: 1.6;
+  color: #9fb0c0; -webkit-text-stroke: 1px #40e0ff;
+}

@@ -1,0 +1,14 @@
+/* 每一格对应 case.js 里的一条 DOM 语义断言：语义对才画一格，
+   少一格、错一格都会在几何上体现出来。 */
+body { margin: 0; background: #0b0f14; }
+/* 两个盒都自成 BFC：这一例只考 DOM 语义，不把外边距合并混进来。 */
+#host { overflow: hidden; }
+.col { width: 220px; margin: 12px; overflow: hidden; }
+.cell { height: 16px; margin-bottom: 6px; background: #2d6cdf; }
+.c1 { background: #2fbf71; }
+.c2 { background: #ff9f43; }
+.c3 { background: #b18cff; }
+.c4 { background: #ffb03a; }
+.c5 { background: #e6edf3; }
+.c6 { background: #7ee081; }
+.c7 { background: #ff6b6b; }

@@ -1,0 +1,6 @@
+body{margin:0;background:#0b0f14;color:#e6edf3;font:12px sans-serif}
+.row{display:flex;width:300px;margin:16px}
+.row div{height:36px;background:#2d6cdf}
+.a{width:200px;flex-shrink:0;background:#ff9f43}
+.b{width:200px;flex-shrink:1}
+.c{width:200px;flex-shrink:2;background:#2fbf71}

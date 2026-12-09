@@ -1,0 +1,11 @@
+/* flex 行里的按钮高度由**行盒**决定：font 17px/700 的 normal 行高是 22，
+   加 padding 14×2 + border 1×2 = 52。若把行盒按 20 算，整个按钮矮 2px，
+   卡片高度、按钮基线跟着全错（羊了个羊的 .menu-actions）。
+   这里带上游戏里真实存在的两个条件：letter-spacing: .02em 与 flex-wrap: wrap。 */
+body { margin: 0; background: #0b0f14; color: #e8eef6; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin: 40px 0; }
+.btn {
+  display: block; padding: 14px 30px; border: 1px solid #3a4552; border-radius: 14px;
+  background: #a6e15c; color: #10200f; font: 700 17px "Segoe UI", sans-serif; box-sizing: border-box;
+  letter-spacing: .02em;
+}

@@ -1,0 +1,7 @@
+/* filter: drop-shadow 按「可见形状」投影（含圆角，不像 box-shadow 那样投盒子）。
+   羊了个羊的标题与徽标都用了它，不实现就是完全没有立体感。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 20px; padding: 24px; }
+.chip { width: 72px; height: 40px; border-radius: 12px; display: grid; place-items: center; font: 700 15px/1 "Segoe UI", sans-serif; }
+.one { background: #a6e15c; color: #10200f; filter: drop-shadow(0 4px 0 rgba(0, 0, 0, .22)) drop-shadow(0 12px 26px rgba(0, 0, 0, .3)); }
+.two { background: #b18cff; color: #140a26; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, .35)); }

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · inline line box</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<div class="line" id="l1">文字<span class="tall" id="tall">大字</span>文字</div>
+<div class="line" id="l2"><span class="box" id="box"></span>文字</div>
+<div class="line" id="l3"><span class="flexrow" id="fr1"><i class="dot" id="d1"></i><span id="t1">标签</span></span>文字</div>
+<div class="line" id="l4"><span class="flexauto" id="fr2"><i class="dot" id="d2"></i><span id="t2">标签</span></span>文字</div>
+</body>
+</html>

@@ -1,0 +1,19 @@
+/* 主轴上的 margin:auto（CSS Flexbox §9.5）：auto 外边距先于 justify-content
+   平分这一行的剩余空间。打砖块 / 水果忍者的 .progress-note（margin-left:auto）
+   靠它贴右，内核早前把「块级居中」那条按整行宽减自身宽算的规则套到 flex 项上，
+   结果这个 note 被推出行外 122px。
+   两个容易错的地方：
+   1) 用整行宽算 free（不含前面的兄弟），单项越靠后越偏；
+   2) 分配完 auto 还让 justify-content 再分一次剩余空间。
+   交叉轴故意用 center：baseline 与混合字号的对齐是另一条机制，别混进这一例。 */
+* { box-sizing: border-box; }
+body { margin: 0; background: #0b0f14; color: #e7eef7; font: 11px/1.6 "Segoe UI", sans-serif; }
+.bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+  width: 420px; margin: 20px 0 0 20px; padding: 10px 14px;
+  border: 1px solid #2a3240; border-radius: 10px; background: rgba(255, 255, 255, .03);
+}
+.label { color: #7c8b9c; letter-spacing: .1em; }
+.value { font-size: 12px; color: #ffb03a; }
+.note { margin-left: auto; font-size: 10px; color: #8a94a6; }
+.centered { margin: 0 auto; color: #c8ff57; }

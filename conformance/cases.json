@@ -1,0 +1,521 @@
+{
+  "_about": "机制判定集的编号表：一例一号，永不重排。加用例时在末尾追加并递增 next，runner 会拒绝没有编号的用例目录。",
+  "next": 98,
+  "cases": [
+    {
+      "number": 1,
+      "id": "absolute-inset",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 2,
+      "id": "box-sizing",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 3,
+      "id": "flex-shrink",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 4,
+      "id": "grid-tracks",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 5,
+      "id": "inline-boxes",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 6,
+      "id": "min-max-clamp",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 7,
+      "id": "percentage-height",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 8,
+      "id": "radius-shadow",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 9,
+      "id": "inline-baseline",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 10,
+      "id": "text-indent",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 11,
+      "id": "text-mechanics",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 12,
+      "id": "text-overflow",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 13,
+      "id": "overflow-clip",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 14,
+      "id": "z-index",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 15,
+      "id": "background-layers",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 16,
+      "id": "border-sides",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 17,
+      "id": "transform-bounds",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 18,
+      "id": "flex-wrap-rows",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 19,
+      "id": "inline-flex-trim",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 20,
+      "id": "line-height-normal",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 21,
+      "id": "transform-units",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 22,
+      "id": "whitespace-align",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 23,
+      "id": "webgl-context",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 24,
+      "id": "background-sizing",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 25,
+      "id": "dom-runtime",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 26,
+      "id": "aspect-ratio",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 27,
+      "id": "background-clip",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 28,
+      "id": "box-shadow-inset",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 29,
+      "id": "canvas2d-draw",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 30,
+      "id": "css-vars",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 31,
+      "id": "dom-semantics",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 32,
+      "id": "flex-alignment",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 33,
+      "id": "float-wrap",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 34,
+      "id": "gradient-kinds",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 35,
+      "id": "grid-placement",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 36,
+      "id": "line-clamp",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 37,
+      "id": "list-markers",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 38,
+      "id": "margin-collapse",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 39,
+      "id": "pseudo-content",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 40,
+      "id": "storage-api",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 41,
+      "id": "table-layout",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 42,
+      "id": "text-align-kinds",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 43,
+      "id": "visibility-display",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 44,
+      "id": "table-cell-align",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 45,
+      "id": "media-query",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 46,
+      "id": "paint-order",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 47,
+      "id": "canvas-image",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 48,
+      "id": "dom-api",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 49,
+      "id": "event-dispatch",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 50,
+      "id": "canvas-pixels",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 51,
+      "id": "image-object-fit",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 52,
+      "id": "raf-timing",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 53,
+      "id": "block-auto-height",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 54,
+      "id": "flex-in-grid",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 55,
+      "id": "absolute-in-flex",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 56,
+      "id": "canvas-in-frame",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 57,
+      "id": "table-cell-flex",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 58,
+      "id": "ui-controls",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 59,
+      "id": "ui-animation",
+      "added": "2026-12-07"
+    },
+    {
+      "number": 60,
+      "id": "ui-interactive",
+      "added": "2026-12-07",
+      "clicks": [
+        [
+          112,
+          82
+        ],
+        [
+          112,
+          234
+        ],
+        [
+          324,
+          82
+        ],
+        [
+          324,
+          234
+        ]
+      ]
+    },
+    {
+      "number": 61,
+      "id": "inline-linebox",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 62,
+      "id": "text-wrap",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 63,
+      "id": "hidden-toggle",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 64,
+      "id": "background-image-url",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 65,
+      "id": "attr-reflection",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 66,
+      "id": "pointer-button",
+      "added": "2026-12-08",
+      "clicks": [
+        [
+          140,
+          90
+        ]
+      ]
+    },
+    {
+      "number": 67,
+      "id": "current-color",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 68,
+      "id": "css-var",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 69,
+      "id": "shadow-list",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 70,
+      "id": "em-font-size",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 71,
+      "id": "selector-compound",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 72,
+      "id": "pointer-events",
+      "added": "2026-12-08",
+      "clicks": [
+        [
+          80,
+          60
+        ]
+      ]
+    },
+    {
+      "number": 73,
+      "id": "button-center",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 74,
+      "id": "gradient-text",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 75,
+      "id": "filter-drop-shadow",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 76,
+      "id": "max-height-vh",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 77,
+      "id": "grid-center-stretch",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 78,
+      "id": "absolute-shrink",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 79,
+      "id": "emoji-line",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 80,
+      "id": "margin-auto-center",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 81,
+      "id": "grid-gap",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 82,
+      "id": "flex-item-lineheight",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 83,
+      "id": "border-shorthand-size",
+      "added": "2026-12-08"
+    },
+    {
+      "number": 84,
+      "id": "alpha-over-backdrop",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 85,
+      "id": "opacity-group",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 86,
+      "id": "br-line-break",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 87,
+      "id": "gradient-alpha-layer",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 88,
+      "id": "alpha-stack-gradient",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 89,
+      "id": "shadow-clip-inside",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 90,
+      "id": "inset-shadow-offset",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 91,
+      "id": "text-ink-color",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 92,
+      "id": "text-stroke",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 93,
+      "id": "grid-row-span",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 94,
+      "id": "min-height-border-box",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 95,
+      "id": "tight-line-height",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 96,
+      "id": "flex-auto-margin",
+      "added": "2026-12-09"
+    },
+    {
+      "number": 97,
+      "id": "whitespace-line-box",
+      "added": "2026-12-09"
+    }
+  ]
+}

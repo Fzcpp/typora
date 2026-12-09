@@ -1,0 +1,7 @@
+/* pointer-events: none 的覆盖层要让事件落到下面那层（羊了个羊的 vignette 与
+   play-ui 都是这种叠法）。整层吞事件，牌就点不动。 */
+body { margin: 0; background: #0b0f14; }
+.stage { position: relative; width: 240px; height: 140px; margin: 20px; }
+.under { position: absolute; inset: 0; border-radius: 10px; background: #1a2430; border: 1px solid #3a4552; }
+.under[data-hit="1"] { background: #2fbf71; border-color: #2fbf71; }
+.over { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(ellipse at 50% 50%, transparent 40%, rgba(0, 0, 0, .45) 100%); }

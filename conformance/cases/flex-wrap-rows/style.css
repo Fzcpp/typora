@@ -1,0 +1,15 @@
+/* A wrapped flex row takes the cross size of the items in it. Pulling in an
+   extra strut made the second row 21px where the reference has 16px, which
+   centred the whole start screen 2.5px too high. */
+body { margin: 0; padding: 24px; background: #0b0f14; color: #e8eef6; font-size: 10px; }
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 5px 10px;
+  font-size: 10px;
+}
+.btn { width: 48px; height: 28px; border: 0; font-size: 10px; background: #1b2632; color: #cfe3f5; }
+.dot { display: none; }
+.note { width: 100%; text-align: center; color: #7d8fa3; font-size: 10px; }

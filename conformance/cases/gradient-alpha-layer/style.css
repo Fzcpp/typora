@@ -1,0 +1,16 @@
+/* 渐变本身带 alpha：linear-gradient(rgba(...)), 叠在自己的 backdrop 上。
+   羊了个羊的面板是 linear-gradient(160deg, --panel-2, --panel)，两端分别是
+   rgba(20,42,36,.92) 与 rgba(11,26,23,.9)——半透明渐变，下面的模糊场景要透上来。
+   实测面板上「无子节点」的横带两侧差 3～8（随 x 平滑变化），说明渐变与 alpha 的
+   合成不是简单纯色情形（#84 只覆盖了半透明纯色）。
+   .flat 是对照组：同一个盒改成半透明纯色，用来把「渐变」与「alpha」两个变量分开。 */
+body { margin: 0; background: #0b0f14; }
+.backdrop {
+  position: absolute; left: 40px; top: 40px; width: 420px; height: 360px;
+  background: rgb(160, 176, 133);
+}
+.glass {
+  position: absolute; left: 20px; top: 20px; width: 180px; height: 140px;
+  background: linear-gradient(160deg, rgba(20, 42, 36, .92), rgba(11, 26, 23, .9));
+}
+.glass.flat { left: 220px; top: 20px; background: rgba(11, 26, 23, .9); }

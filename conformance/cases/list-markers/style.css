@@ -1,0 +1,9 @@
+/* 列表标记：disc 与 decimal 的标记画在内容盒左侧的 padding 区里，
+   列表项的块盒从 padding-inline-start 之后开始。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 13px/20px sans-serif; }
+/* 标记只有 0.35em 大小：字号太小的话「完全没画标记」的差异面积会低于 2% 阈值，
+   变成假通过。这里把字号放大、行高压紧，让标记本身有 2% 以上的面积。 */
+ul, ol { margin: 12px; padding-left: 140px; font-size: 150px; line-height: 0.6; }
+.disc { list-style-type: disc; }
+.decimal { list-style-type: decimal; }
+li { padding: 2px 0; }

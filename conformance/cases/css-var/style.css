@@ -1,0 +1,9 @@
+/* 主题色是运行时 `documentElement.style.setProperty("--tone", …)` 写上去的：
+   自定义属性必须在每次解析时读当前值，只用编译期快照就会整块透明。 */
+:root { --tone: #2d6cdf; --ring: #a6e15c; }
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 16px; padding: 16px; }
+.box { width: 120px; height: 72px; border-radius: 10px; border: 2px solid transparent; }
+.solid { background: var(--tone); }
+.ring { border-color: var(--ring); box-shadow: 0 0 0 2px var(--ring) inset; }
+.alpha { background: var(--tone-soft); border-color: var(--tone); }

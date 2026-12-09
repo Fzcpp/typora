@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · text mechanics</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<div class="indent" id="indent">首行缩进两字符，这一段用来看 text-indent 是否只作用于第一行，并且 em 相对元素自身字号。</div>
+<div class="ellipsis" id="ellipsis">这是一段很长很长的文字，用来验证 text-overflow ellipsis 在 nowrap 加 overflow hidden 下会截断并补上省略号</div>
+<div class="valign" id="valign"><span class="badge" id="badge">徽标</span> 与文字垂直居中</div>
+<div class="upper" id="upper">text transform sample</div>
+</body>
+</html>

@@ -1,0 +1,11 @@
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/1.4 monospace; }
+#stage { margin: 12px; }
+#cells { display: flex; gap: 4px; margin-top: 12px; flex-wrap: wrap; }
+/* 一格 100x200 = 20000 像素 = 视口 4.2%：任一断言失败都超过 2% 阈值。 */
+.cell { width: 100px; height: 200px; display: flex; align-items: flex-start; justify-content: center;
+  padding-top: 10px; box-sizing: border-box; color: #0b0f14; font: 700 26px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+.row { display: flex; gap: 10px; align-items: flex-start; }
+.shot { width: 80px; height: 80px; background: #16202b; }
+.shot img { display: block; width: 80px; height: 80px; }

@@ -1,0 +1,47 @@
+/* Everything below is built by the script, so every style it needs has to come
+   from the cascade rather than from the flat bag the build wrote. This is the
+   shape of a Vite/Lit page: an empty shell plus a runtime DOM. */
+/* 行高必须显式：`line-height: normal` 随字体的 hhea/OS2 度量变化 —— 14px 下
+   Segoe UI / Noto Sans 是 19px，DejaVu Sans / Arial 是 16px，Linux CI 与 Windows
+   会差 3px，而这一例要判的是「运行时节点走级联」，不是字体度量。
+   表单控件的 UA `line-height: normal` 由语料里的真实按钮覆盖（容差内）。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e8eef6;
+  font-family: "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 14px; line-height: 20px; }
+.card {
+  width: 240px;
+  padding: 12px 16px;
+  border: 1px solid #35407a;
+  border-radius: 10px;
+  background: rgba(14, 19, 48, 0.86);
+}
+.card .icon {
+  display: inline-block;
+  width: 18px; height: 18px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: #35e0ff;
+  text-align: center;
+  font-style: normal;
+  color: #0b0f14;
+}
+.card .label { font-size: 13px; letter-spacing: .1em; }
+.title {
+  margin: 16px 0 0;
+  font-size: 30px;
+  font-weight: 700;
+  background-image: linear-gradient(90deg, #35e0ff, #b18cff);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.btn {
+  display: block;
+  margin-top: 12px;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, #35e0ff 18%, #0e1330);
+  color: #e8eef6;
+  font-size: 14px;
+  line-height: 20px;
+}

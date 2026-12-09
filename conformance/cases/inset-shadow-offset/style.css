@@ -1,0 +1,17 @@
+/* 内阴影不带 spread、只带偏移时，阴影形状 = 内边（padding box）平移 (ox, oy)，
+   可见部分 = 内边盒减去平移后的自己 —— 也就是「上沿 1px 一道亮线」。
+   羊了个羊的面板就是 box-shadow: 0 26px 70px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.07)。
+   原实现遇到 spread <= 0 的内阴影直接 continue，整条白线一条都不画。
+   .faint 用真实值 .07，.strong 放大到 .30 让这个机制在判定里更明确。 */
+body { margin: 0; background: #0b0f14; }
+.backdrop {
+  position: absolute; left: 40px; top: 40px; width: 420px; height: 260px;
+  background: rgb(27, 43, 36);
+}
+.panel {
+  position: absolute; left: 40px; width: 220px; height: 110px;
+  border: 1px solid rgba(180, 240, 200, .18); border-radius: 14px;
+  background: linear-gradient(160deg, rgba(20, 42, 36, .98), rgba(11, 26, 23, .98));
+}
+.panel.faint { top: 30px; box-shadow: 0 26px 70px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .07); }
+.panel.strong { top: 140px; left: 160px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .30); }
