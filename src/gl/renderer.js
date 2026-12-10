@@ -1595,13 +1595,14 @@ export function createRectRenderer(gl, width, height) {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     const parent = groups.length ? groups[groups.length - 1].absolute : 1;
-    groups.push({ absolute, alpha: parent > 0 ? absolute / parent : absolute, target });
+    // 记下入组时所在的缓冲：合成必须落回进来时那一层，不能固定回主缓冲。
+    groups.push({ absolute, alpha: parent > 0 ? absolute / parent : absolute, target, baseTarget: drawTarget });
     drawTarget = target;
   };
   const popGroup = () => {
     const group = groups.pop();
     if (!group) return;
-    drawTarget = groups.length ? groups[groups.length - 1].target : mainTarget;
+    drawTarget = group.baseTarget || mainTarget;
     compositeGroup(group.target.texture, group.alpha);
   };
   const syncGroups = (ancestor) => {
@@ -2324,9 +2325,16 @@ export function objectBox(style, content, natural) {
 }
 
 // CSS 顺序：左上、右上、右下、左下；百分比按 border box 的宽/高解析。
+// 圆角解析每帧、每个元素都要做一次（盒子 + 阴影 + 裁剪链），字符串解析占了不少 CPU。
+// 样式对象跨帧复用（scene 的 item.style），所以按「样式对象 + 尺寸」缓存。
+const radiusCache = new WeakMap();
 function radiusOf(style, rect) {
   const w = rect[2];
   const h = rect[3];
+  const sizeKey = Math.round(w * 100) + "x" + Math.round(h * 100);
+  let sizes = radiusCache.get(style);
+  const hit = sizes && sizes.get(sizeKey);
+  if (hit) return hit;
   const names = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
   const radii = names.map((name) => {
     const raw = String(style[name] ?? style.borderRadius ?? "0px").trim().split(/\s+/)[0];
@@ -2344,5 +2352,11 @@ function radiusOf(style, rect) {
   let scale = 1;
   for (const sum of sumsX) if (sum > 0) scale = Math.min(scale, w / sum);
   for (const sum of sumsY) if (sum > 0) scale = Math.min(scale, h / sum);
-  return radii.map(([rx, ry]) => [rx * scale, ry * scale]);
+  const result = radii.map(([rx, ry]) => [rx * scale, ry * scale]);
+  if (!sizes || sizes.size > 64) {
+    sizes = new Map();
+    radiusCache.set(style, sizes);
+  }
+  sizes.set(sizeKey, result);
+  return result;
 }

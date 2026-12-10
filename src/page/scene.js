@@ -247,7 +247,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
     // 直接复用上一帧的 items/textPlan，省掉整棵树的样式解析与文字规划。
-    if (!cachedItems || atlasOverflow || treeHasDirty(root)) {
+    // treeDirty 由调用方（boot 的帧循环）传进来，避免每帧多走一遍整棵树。
+    const treeDirty = options.treeDirty === undefined ? treeHasDirty(root) : options.treeDirty === true;
+    if (!cachedItems || atlasOverflow || treeDirty) {
       items = [];
       textPlan = [];
       collect(root, [], false, false, "#000", 1, IDENTITY);
@@ -333,7 +335,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     // 不会进 items，留着标记就又是死循环。
     // 整帧画在离屏 FBO 里，最后一次性贴到屏幕。
     renderer.present();
-    clearDirtyTree(root);
+    // 树没脏时不需要走整棵树清标记（每帧少一次全树遍历）。
+    if (treeDirty) clearDirtyTree(root);
     return { drawn, items: items.length, texts: textPlan.length, cells: atlas.size, overflow: atlas.overflow, dynamic };
   }
 

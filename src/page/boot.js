@@ -188,10 +188,13 @@ export async function startTypora(options = {}) {
     // Web Animations 用绝对时间推进，必须在 dirty 判断之前：tick 只标 paint，
     // 不标 layout；同一帧里据此重新收集清单并出图，避免慢一帧。
     compat.tickAnimations(now);
-    const dirty = forcePaint || compat.isDirty(root);
+    // isDirty 是整棵树的一次遍历：每帧只算一次，结果给背景图扫描、重排与绘制复用。
+    const treeDirty = compat.isDirty(root);
+    const dirty = forcePaint || treeDirty;
     if (dirty) {
       // [背景图] 独立接入点：增量注册运行时新增/变化的 backgroundImage（入槽图标、park-slot）。
-      backgroundImages.scan(root);
+      // 只在树真的脏时扫：canvas 每帧在动的帧不该再走一遍全树。
+      if (treeDirty) backgroundImages.scan(root);
       // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
       // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次
       // 整棵树的 JSON 往返 + wasm 排版，那是白花的钱。
@@ -201,7 +204,12 @@ export async function startTypora(options = {}) {
         layouts += 1;
       }
       const paintFlags = globalThis.__typoraPaintFlags || {};
-      lastFrame = scene.paint(root, { background, skipText: paintFlags.skipText === true, skipBoxes: paintFlags.skipBoxes === true });
+      lastFrame = scene.paint(root, {
+        background,
+        skipText: paintFlags.skipText === true,
+        skipBoxes: paintFlags.skipBoxes === true,
+        treeDirty
+      });
       paints += 1;
       // 画布内容由外部动画驱动：下一帧继续画，但**不**重排。
       forcePaint = lastFrame.dynamic === true;
