@@ -338,7 +338,13 @@ export function createCanvasNode(platform, attrs = {}) {
     }
     if (!context) {
       try {
-        context = canvas.getContext('2d', contextOptions) ?? null;
+        // 小画布（图标/牌面）之后常被 getImageData 读回；默认加速画布会触发
+        // GPU→CPU 同步（实测 96×96 要 6ms），willReadFrequently 让它走 CPU 后备。
+        const small = state.width <= 256 && state.height <= 256;
+        context = canvas.getContext('2d', {
+          ...(small ? { willReadFrequently: true } : {}),
+          ...(contextOptions || {})
+        }) ?? null;
       } catch {
         context = null;
       }
