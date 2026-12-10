@@ -292,6 +292,7 @@ export async function startTypora(options = {}) {
       }
       const paintStart = performance.now();
       const paintFlags = globalThis.__typoraPaintFlags || {};
+      renderer.gpuBegin();
       lastFrame = scene.paint(root, {
         background,
         skipText: paintFlags.skipText === true,
@@ -301,9 +302,11 @@ export async function startTypora(options = {}) {
         layoutDirty,
         layoutScopes: lastLayoutScopes
       });
+      renderer.gpuEnd();
       // 诊断字段：tools/frame-budget 与性能排查用，不影响绘制。
       lastFrame.layoutMs = layoutStart ? +(paintStart - layoutStart).toFixed(2) : 0;
       lastFrame.paintMs = +(performance.now() - paintStart).toFixed(2);
+      lastFrame.gpuMs = +renderer.gpuMs.toFixed(2);
       lastFrame.frameMs = +(performance.now() - frameStart).toFixed(2);
       lastFrame.tickMs = +(afterTick - frameStart).toFixed(2);
       lastFrame.dirtyMs = +(afterDirty - afterTick).toFixed(2);

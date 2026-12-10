@@ -841,6 +841,38 @@ export function createRectRenderer(gl, width, height) {
     else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   };
 
+  // 可选 GPU 计时（WebGL2 EXT_disjoint_timer_query_webgl2）。只做诊断，
+  // 没有扩展时零开销；lastFrame.gpuMs 用于区分 CPU 还是 GPU 先撞墙。
+  const gpuTimer = typeof gl.getQueryParameter === "function"
+    ? gl.getExtension("EXT_disjoint_timer_query_webgl2")
+    : null;
+  let activeGpuQuery = null;
+  let lastGpuMs = 0;
+  const pendingGpuQueries = [];
+  const pollGpuQueries = () => {
+    if (!gpuTimer) return;
+    const disjoint = gl.getParameter(gpuTimer.GPU_DISJOINT_EXT);
+    for (let index = pendingGpuQueries.length - 1; index >= 0; index -= 1) {
+      const query = pendingGpuQueries[index];
+      if (!gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)) continue;
+      if (!disjoint) lastGpuMs = gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6;
+      gl.deleteQuery(query);
+      pendingGpuQueries.splice(index, 1);
+    }
+  };
+  const gpuBegin = () => {
+    if (!gpuTimer || activeGpuQuery || pendingGpuQueries.length > 3) return;
+    activeGpuQuery = gl.createQuery();
+    gl.beginQuery(gpuTimer.TIME_ELAPSED_EXT, activeGpuQuery);
+  };
+  const gpuEnd = () => {
+    if (!gpuTimer || !activeGpuQuery) return;
+    gl.endQuery(gpuTimer.TIME_ELAPSED_EXT);
+    pendingGpuQueries.push(activeGpuQuery);
+    activeGpuQuery = null;
+    pollGpuQueries();
+  };
+
   const shader = program(gl, VERTEX, FRAGMENT);
   const buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -2311,6 +2343,9 @@ export function createRectRenderer(gl, width, height) {
     endLayer,
     drawLayer,
     captureLayer,
+    gpuBegin,
+    gpuEnd,
+    get gpuMs() { return lastGpuMs; },
     deleteTexture(texture) { if (texture) gl.deleteTexture(texture); },
     updateTexture,
     setBackgroundImages,
