@@ -1,7 +1,7 @@
 # typora
 
 低多边形游戏厅的 v2 布局与渲染引擎：**Rust 布局内核（wasm） + WebGL2 单一渲染后端**。
-独立仓库，判定语料、DOM 兼容层、构建期编译都在本仓库内（`conformance/` 与 `compat/`），不依赖 v1 仓库。
+独立仓库，判定语料、DOM 兼容层、构建期编译、微信小游戏适配都在本仓库内（`conformance/`、`compat/`、`src/page/`），不依赖旧仓库。
 
 ## 定位
 
@@ -10,11 +10,12 @@
 | 层 | v1（历史） | typora（本仓库） |
 | --- | --- | --- |
 | 布局 | `src/layout/js.js`（JS） | `layout-kernel/`（Rust → `wasm32-unknown-unknown`） |
-| 绘制 | `src/ui/painter.js`（canvas2d） | `src/gl/renderer.js`（WebGL2，批处理 + 图集 + SDF 圆角） |
-| 文字 | canvas2d `fillText` | 字形图集（按文字自身颜色光栅化）+ 可选 `-webkit-text-stroke` |
+| 绘制 | `src/ui/painter.js`（canvas2d） | `src/gl/renderer.js`（WebGL2；WebGL1 自动降级） |
+| 文字 | canvas2d `fillText` | 字形图集 + 平台文字度量 + 内核断行 |
 | 入口 | `src/boot.js`（`mode: gl2 / exact`） | `src/page/boot.js`（整页可见面就是 GL 画布） |
+| 小游戏 | 无 | `src/page/wx-entry.js` + `compat/src/platform/wx.js` + `tools/build-wx.mjs` |
 
-**不重写**：DOM shim、级联与选择器、事件、构建期 HTML/CSS 编译、平台文字度量。这些收在本仓库 `compat/src`，随 typora 一起维护。
+**不重写**：DOM shim、级联与选择器、事件、构建期 HTML/CSS 编译、平台文字度量。这些在 `compat/src`，随 typora 一起维护。
 
 ## 运行时数据流
 
@@ -23,19 +24,65 @@ compiled.json ──┐
                 ├─→ 兼容层（树 + 级联 + 事件）
 game.iife.js ───┘            │
                              ▼
-             buildRequest（样式 + 文本度量 + inline 序列）
+              layoutPlan（fixed 子树 / 整页）
+                             │
+              buildRequest（样式 + 文本度量 + inline 序列）
                              │
                              ▼
               layout-kernel.wasm（盒模型 / 块流 / flex / grid / IFC）
                              │
                              ▼
-                scene.paint → WebGL2（离屏 RGBA8 + DEPTH_STENCIL）
+              applyBoxes（只写回变化的子树）
+                             │
+                             ▼
+              scene.paint（静态段纹理 + 动态项 + GPU 计时）
+                             │
+                             ▼
+                    WebGL2（离屏目标 + present）
 ```
 
 **视口**：取实时 `window.innerWidth / innerHeight`（`compiled.viewport` 只作无 window 的兜底），
-窗口尺寸变化时更新视口 → 改画布尺寸 → 重建 renderer / scene → 强制重排重绘。
-早期版本优先用构建时烘焙的 `compiled.viewport` 且没有 resize 处理，导致内嵌在总站里时
-页面永远按 800×997 排（右侧整片黑、3D 画布错位），已修并有门守着（见下）。
+窗口尺寸变化时更新视口 → 改画布尺寸 → 重建 renderer / scene → 强制整页重排重绘。
+
+## 渲染与性能要点
+
+- **增量布局**：布局源按最近的 fixed 祖先分组，只排 `.hud` / `.progress-wrap` / 新浮层等子树；
+  同一帧多次几何读取只排一次（`layoutVersion` + `clearLayoutSources`）。
+- **增量收集**：已存在的 fixed 子树原地刷新 item（几何/样式/文字计划），只有新可见节点才替换块。
+- **同宽文本跳过重排**：`textContent` 的新旧文本宽度、字体自然行高一致且单行时只标 paint；
+  宽度不同自动回退 Rust 重排。
+- **段内固定分组**：分段图层按 fixed 子树切段，HUD 更新只重建 HUD 小纹理。
+- **无变化不标脏**：`classList` 状态未变、`textContent` 内容相同、CSS 未引用的 `data-*` 都不再失效样式/布局。
+- **小画布**：≤256px 的 2D 画布默认 `willReadFrequently`，图标 `toDataURL` 用自带 stored-deflate PNG 并缓存。
+- **画布上传**：compat 记录 2D/WebGL 绘制版本，内容未变时跳过整张 `texImage2D`。
+- **内核**：借用 style/inline、`text_of` 返回 `&str`、隐藏子树剪枝、去掉整棵请求 clone。
+- **首屏**：compat/runtime 各一个 esbuild bundle；wasm `instantiateStreaming`；preload 凭证匹配。
+
+当前实测（1000×900，Chrome headless/SwiftShader）：
+
+| 指标 | 读数 |
+| --- | --- |
+| 真实鼠标连点（6 次，含两轮消除） | p50/p90/p99 **20/20/20ms**，max 21ms（原版 20/20/20，max 21） |
+| 点牌首次 / 点牌首帧 | **5.1ms / 5.3ms** |
+| 空闲 CPU frame / GPU UI pass | **0.7–0.9ms / 2.4–2.8ms** |
+| UI draw call / segments | **6 / 6** |
+| 首屏热启动 / 冷启动 | **381–389ms / 约 1.05s** |
+| 压力门（800 卡、DPR2、CPU 4× 降频） | p99 **20.5ms**（原版 20.5） |
+
+> GPU 计时走 WebGL2 `EXT_disjoint_timer_query_webgl2`，无扩展时零开销；
+> `lastFrame.gpuMs` 和 `frame-budget` 一起判断 CPU/GPU 谁先撞墙。
+> 测量入口、优化清单和下一步空间见 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)。
+
+## 微信小游戏
+
+- 入口 `src/page/wx-entry.js`，由 `tools/build-wx.mjs` 打成 IIFE `game.js`（运行时 + 兼容层一个包）。
+- `compat/src/platform/wx.js` 提供画布、触摸、存储、网络、图片、音频、系统信息、包内文件读取；
+  `src/page/wx-globals.js` 装浏览器形状的 `document/window/fetch/WebAssembly/rAF`。
+- 资源默认打进包（`compiled.json` / `game.iife.js` / `layout_kernel.wasm` / `assets/`）；
+  超过主包限制时用 `--remote <cdn>`。
+- WebGL2 优先，WebGL1 兜底；`?gl=1` 可强制 WebGL1 做兼容验证。
+- 冒烟门：`node tools/wx-smoke.mjs <game>`（浏览器 mock wx 跑真实小游戏包）。
+- 已知缺口：当前按逻辑像素建画布（DPR1），高 DPR 屏会被系统放大，画面偏软；高 DPR 路径是后续工作。
 
 ## 判定与门
 
@@ -43,29 +90,32 @@ game.iife.js ───┘            │
 
 ```powershell
 $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
+npm ci
 
-# 判定集：97 例机制用例，语料在本仓库 conformance/
-npm ci                                                       # 自带依赖（esbuild/playwright/pngjs/pixelmatch）
-node tools/reference.mjs --all                               # 原版 Chrome 生成参考图（verify-output/，本地产物）
-node tools/runtime-layout.mjs --all --emit-dir out/runtime   # 运行时请求回路（真字体、真度量）
-node tools/conformance-typora.mjs                            # 结论（paint + 盒 + 墨迹重量比）
+# 判定集 + 运行时回路
+node tools/conformance-typora.mjs                            # 116/116
+node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 115/116（已知 grid-row-span 2px）
 
-# 页面级像素对比（必须至少跑两个尺寸）
-node tools/page-diff.mjs --game sheep-sheep
+# 视觉门
+node tools/pixel-probes.mjs                                  # 63/63 定点像素
+node tools/page-diff.mjs --game sheep-sheep                  # 800×997
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 
-# 帧预算：空闲不得重排，点击延迟要对得上原版
-node tools/frame-budget.mjs
+# 性能/自适应/动画
+node tools/frame-budget.mjs                                  # 空闲不重排、点击延迟
+node tools/viewport-adapt.mjs                                # 多尺寸 + 真实 resize
+node tools/hover-check.mjs                                   # 真实鼠标 hover
+node tools/fly-animation.mjs                                 # 飞牌 no-preference + reduce 两模式
+node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
+node tools/layer-check.mjs                                   # 图层 vs 直接绘制逐像素
 
-# 视口自适应：多尺寸 + 真实 resize，--break 可复现旧行为的失败
-node tools/viewport-adapt.mjs
-
-# 页面路径悬浮门：真实鼠标悬停，位移 / 背景 / 阴影都要和 Chrome 一致
-# （判定集测不到：它没有鼠标，transform 矩阵还取自 Chrome 的计算样式）
-node tools/hover-check.mjs
+# 小游戏
+node tools/wx-smoke.mjs sheep-sheep
+node tools/wx-smoke.mjs brick-breaker
+node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test
+npm test                                                     # 55/55
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
@@ -73,40 +123,44 @@ npm test
 
 ## 当前成绩
 
-三款游戏已接入（游戏仓库 `lowpoly.json` 里 `"typora": true`）：
+已接入三款（游戏仓库 `lowpoly.json` 里 `"typora": true`）：
 
-| 游戏 | 1440×900 | 800×997 | 主要残差 |
+| 游戏 | 800×997 | 1440×900 | 说明 |
 | --- | --- | --- | --- |
-| 羊了个羊 | **0.36%** | 0.50% | 亚像素：`br` 之后那行低 1px、`.dot` 偏 0.28px |
-| 打砖块 | 1.51% | 1.65% | `.title-slash` 的 `skewX` 已随页面路径的 transform 一起画出来 |
-| 水果忍者 | **11.86%** | 13.38% | `.eyebrow` 内容宽等；其动画画布自身噪声 1.94% |
+| 羊了个羊 | **0.38%** | **0.30%** | 飞牌、卡槽、HUD、拖尾 |
+| 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
+| 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **97/97**、运行时表 **96/97**（差 `grid-row-span` 已知 2px）、
-帧预算 PASS（空闲重排 0/s、空闲帧中位 ~7.9ms、点击中位 ~18.7ms，原版约 17ms）、
-视口自适应 PASS（3 个尺寸 + resize）、
-页面路径悬浮门 PASS（位移 + 背景 + 阴影，与 Chrome 逐像素对拍）。
+门的状态：判定集 **116/116**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、
+`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
 
 ## 目录
 
 ```text
 layout-kernel/        Rust 布局内核（src/ + dist/layout_kernel.wasm）
-compat/src/           DOM shim / 级联 / 事件 / 编译产物读取（构建期编译器在 compat/tools/）
-conformance/          97 例判定语料（cases.json / cases/ / pending/）
-src/page/boot.js      页面运行时：视口、GL 画布、帧循环、resize
-src/gl/               WebGL2 渲染器（矩形/圆角/阴影/渐变/裁剪/变换/图集）
+compat/src/           DOM shim / 级联 / 事件 / 平台适配（browser、wx）
+compat/tools/         构建期编译器
+conformance/          116 例判定语料（cases.json / cases/ / pending/）
+docs/                 LAYOUT-KERNEL / RENDER-GAPS / PERFORMANCE
+src/page/boot.js      页面运行时：视口、GL 画布、帧循环、resize、布局调度
+src/page/wx-entry.js  微信小游戏入口
+src/page/wx-globals.js 小游戏浏览器形状全局 shim
+src/gl/               WebGL2 渲染器（矩形/圆角/阴影/渐变/裁剪/变换/图集/GPU 计时）
+src/layout/           buildRequest / applyBoxes / 局部布局与收集
 src/text/             文字度量与字形图集
-src/layout/           buildRequest / applyBoxes（请求与结果的桥）
-tools/                golden / reference / page-diff / frame-budget / viewport-adapt / conformance-typora / runtime-layout
-golden/               由原版 Chrome 生成的黄金样本（任何实现都不能自己产出期望值）
-verify-output/        本地对拍产物：reference.png / 判定集结论（gitignore）
-test/                 单测（含 compat/test 的级联回归）
+tools/                golden / reference / page-diff / frame-budget / viewport-adapt /
+                      conformance-typora / runtime-layout / pixel-probes / hover-check /
+                      fly-animation / stress-check / layer-check / build-wx / wx-smoke
+golden/               原版 Chrome 生成的黄金样本
+verify-output/        本地对拍产物（gitignore）
+test/                 单测（含 compat/test 的级联/动画/脏布局回归）
 ```
 
 ## 已知缺口
 
-- 亚像素级行盒差异（见上表「主要残差」），以及 `.title-slash` 这类**变换 + 阴影**的绘制
-- 网格跨行项的行高分配按 §8.5 做了均摊，但个别页面的行内盒上下沿拆分仍与 Chrome 差 0.3–1px
-- `line-height: normal` 与字体的上下沿拆分在 12px 等小字号下仍有 1px 级差异
-- 还有 6 款游戏未接入（3D 场景需要 WebGL 宿主之外的处理）
-
-判定集与「哪些机制还没实现、因此暂不入册」的清单见 `conformance/pending/README.md`。
+- `runtime-layout` 的 `grid-row-span` 已知 2px 残差。
+- 水果忍者页面对拍在 3–4% 基线漂移内（其动画画布自身噪声约 2%）。
+- 120Hz 真机矩阵、高 DPR（浏览器/微信）、GPU 合成上限尚未系统验证。
+- 持久 Rust 布局树/二进制协议尚未落地；宽度真的变化的文本仍走一次子树重排。
+- 画布上传目前只做到「未重绘就跳过」，还没有按脏子矩形 `texSubImage2D`。
+- 复杂文字 shaping、`float` 以外的部分 CSS 机制以判定集为准，未覆盖的不承诺。

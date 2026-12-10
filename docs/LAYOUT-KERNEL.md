@@ -1,5 +1,11 @@
 # 布局内核（Rust）
 
+> **当前状态（2026-12-11）**：内核已接浏览器/微信小游戏，判定集 **116/116**、运行时表 **115/116**（仅 `grid-row-span` 2px）、像素探针 63/63。内核与运行时之间仍是 JSON 请求/响应；HUD 18 节点一次布局约 build 2.1ms + kernel 1.5ms，是后续持久布局树的主要目标。
+>
+> 性能相关的内核改动：`Engine` 借用请求树（不再整棵 `request.nodes.clone()`），`style_of`/`inline_of` 借出，`style::text_of` 返回 `&str`，去掉每节点每属性的 String 分配；`display:none` 子树在 `buildRequest`/绘制收集/命中测试/背景图扫描里提前剪掉。以上改动不改变布局口径，判定集保持 116/116。
+>
+> 历史章节里的 62/62 是当时的迁移阶段读数；以本节和 `typora/README.md` 为准。
+
 `layout-kernel/` 是 T3 的布局内核：Rust 写、原生二进制、stdin/stdout 走 JSON。
 浏览器里的 WASM 打包留到 T4 接线，现在先把「算得对不对」这条回路跑通。
 
