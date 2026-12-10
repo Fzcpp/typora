@@ -342,6 +342,30 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
           for (const kid of node.children || []) walk(kid);
         };
         walk(scope);
+        // 子树已存在：原地更新 item 的几何/样式/文字，不重建整块。
+        // 只有出现「新的可见节点」（飞牌浮层）才走下面的替换路径。
+        let missingVisible = 0;
+        const existing = [];
+        for (const node of nodes) {
+          const item = itemByNode.get(node);
+          if (item) { existing.push(item); continue; }
+          const geometry = boxOf(node);
+          const style = styleOfNode(node);
+          if (geometry && geometry[2] > 0 && geometry[3] > 0
+            && String(style.display || "block") !== "none"
+            && String(style.visibility || "visible") !== "hidden") missingVisible += 1;
+        }
+        if (!missingVisible && existing.length) {
+          for (const item of existing) {
+            item.geometry = boxOf(item.node) || item.geometry;
+            item.content = item.node.contentLayout
+              ? [item.node.contentLayout.x, item.node.contentLayout.y, item.node.contentLayout.w, item.node.contentLayout.h]
+              : item.geometry;
+            refreshItem(item);
+            removed.add(item);
+          }
+          continue;
+        }
         let start = -1;
         let end = -1;
         for (let index = 0; index < items.length; index += 1) {
