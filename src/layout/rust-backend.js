@@ -144,6 +144,29 @@ function relativeFontPx(raw, parentPx) {
  * UINode 树 → 内核请求。路径规则与黄金一致：body/div[1]/span[1]。
  * 文本节点不单独成盒：拼进父节点的 text，并按顺序写进 inline 序列。
  */
+// 计算样式对象是缓存的（`node._computed`，只有失效时才换新对象），
+// 所以「计算样式 → 内核样式表」可以按对象身份缓存：一帧里同一个节点会被
+// measure / advances / 自身度量读 3–4 次，没有缓存时每次都要遍历整份样式。
+const COMPACT_STYLE_CACHE = new WeakMap();
+
+function compactStyle(source, viewport, parentFontPx) {
+  const width = Number(viewport.width) || 0;
+  const height = Number(viewport.height) || 0;
+  const cached = COMPACT_STYLE_CACHE.get(source);
+  if (cached && cached.width === width && cached.height === height && cached.parentFontPx === parentFontPx) {
+    return cached.value;
+  }
+  const base = styleFor(source);
+  // 继承来的字号必须显式写下来（见下面 buildRequest 的原注释）。
+  if (base.fontSize == null || base.fontSize === '') base.fontSize = parentFontPx + 'px';
+  const fontPx = relativeFontPx(base.fontSize, parentFontPx);
+  const usable = fontPx != null && Number.isFinite(fontPx) && fontPx > 0 ? fontPx : null;
+  if (usable != null) base.fontSize = usable + 'px';
+  const value = resolveViewportUnits(base, viewport);
+  COMPACT_STYLE_CACHE.set(source, { width, height, parentFontPx, value });
+  return value;
+}
+
 export function buildRequest(root, viewport, options = {}) {
   const measure = options.measure || (() => null);
   // 生产路径上节点的 `style` 是 boot 期的基线包，真正的计算值（继承、运行时 class 变化）
@@ -154,23 +177,16 @@ export function buildRequest(root, viewport, options = {}) {
   const nodes = [];
 
   const walk = (node, path, parentFontPx = 16) => {
-    const base = styleFor(styleOf(node) || {});
     // 继承来的字号必须**显式写下来**：样式里没有 fontSize 时，measure.js 的 fontOf 会退回
     // 16px，而内核按继承到的父级字号排版——同一个元素两套字号。
     // 打砖块的标题就是例子：h1 是 clamp(74px,12vw,136px)（解析成 96px），里面的 span
     // 没有自己的 fontSize，度量按 16px 算（「打砖」宽 32 而非 192、行盒 21 而非 81），
     // 整块标题塌成 0×0，页面上直接消失。
-    if (base.fontSize == null || base.fontSize === '') base.fontSize = parentFontPx + 'px';
     // 相对字号先折算成 px（见 relativeFontPx）：度量与内核必须看到同一个数。
-    const fontPx = relativeFontPx(base.fontSize, parentFontPx);
-    const usableFontPx = fontPx != null && Number.isFinite(fontPx) && fontPx > 0 ? fontPx : null;
-    if (usableFontPx != null) base.fontSize = usableFontPx + 'px';
-    const style = resolveViewportUnits(base, viewport);
-    // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
+    const style = compactStyle(styleOf(node) || {}, viewport, parentFontPx);
     const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
-    const ownFontPx = usableFontPx != null
-      ? usableFontPx
-      : (Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx);
+    // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
+    const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
     const entry = {
       path,
       parent: parentPathOf(path),
@@ -182,6 +198,13 @@ export function buildRequest(root, viewport, options = {}) {
     const intrinsic = node.intrinsicSize;
     if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
       entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
+    }
+    // display:none 的整棵子树不参与排版：Chrome 里它们的盒子全是 0，
+    // 渲染与命中测试也会跳过。整棵子树的文本度量/样式序列化是纯浪费——
+    // 羊了个羊在玩局时有 130 个隐藏节点，占请求量近一半。
+    if (String(style.display || '').trim().toLowerCase() === 'none') {
+      nodes.push(entry);
+      return;
     }
     const inline = [];
     const texts = [];
@@ -263,6 +286,15 @@ export function buildRequest(root, viewport, options = {}) {
 
 /** 把内核结果写回树：node.layout 是绘制端与几何 getter 认的形状。 */
 export function applyBoxes(root, response) {
+  // 被剪掉的隐藏子树不在结果里：先统一归零，避免它们沿用上一次可见时的盒子。
+  const reset = (node) => {
+    if (!node) return;
+    if (node.layout) node.layout = { x: 0, y: 0, w: 0, h: 0 };
+    if (node.contentLayout) node.contentLayout = { x: 0, y: 0, w: 0, h: 0 };
+    if (node.lines) node.lines = [];
+    for (const child of node.children || []) reset(child);
+  };
+  reset(root);
   const byPath = new Map();
   const walk = (node, path) => {
     byPath.set(path, node);

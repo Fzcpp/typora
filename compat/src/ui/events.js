@@ -57,6 +57,12 @@ function containsPoint(node, x, y) {
 /** Find the topmost visible node at a viewport point. */
 export function hitTest(root, x, y) {
   if (!root.painted || !containsPoint(root, x, y)) return null;
+  // display:none / visibility:hidden 的整棵子树不可命中（菜单、教程、结算页在玩局
+  // 时都是隐藏的）。不剪枝会对 130 多个隐藏节点逐个算视觉盒，一次点击多花几十毫秒。
+  const style = tree.layoutStyleOf(root);
+  const display = String(style.display || '').trim().toLowerCase();
+  const visibility = String(style.visibility || '').trim().toLowerCase();
+  if (display === 'none' || visibility === 'hidden') return null;
   for (let index = root._children.length - 1; index >= 0; index--) {
     const hit = hitTest(root._children[index], x, y);
     if (hit) return hit;

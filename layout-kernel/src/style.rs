@@ -2,13 +2,12 @@
 
 use serde_json::Value;
 
-pub fn text_of(style: &Value, key: &str) -> String {
+pub fn text_of<'a>(style: &'a Value, key: &str) -> &'a str {
     style
         .get(key)
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
-        .to_string()
 }
 
 /// 绝对长度。auto / none / normal / 空 都是 None（调用方自己决定含义）。
@@ -194,7 +193,7 @@ pub fn resolved_px(style: &Value, key: &str, basis: f32, font: f32) -> f32 {
     resolved(&text_of(style, key), basis, font).unwrap_or(0.0)
 }
 
-pub fn keyword(style: &Value, key: &str, fallback: &str) -> String {
+pub fn keyword<'a>(style: &'a Value, key: &str, fallback: &'a str) -> &'a str {
     let value = text_of(style, key);
-    if value.is_empty() { fallback.to_string() } else { value }
+    if value.is_empty() { fallback } else { value }
 }

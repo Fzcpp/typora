@@ -57,8 +57,8 @@ fn clamp_to(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
     out
 }
 
-struct Engine {
-    nodes: Vec<Node>,
+struct Engine<'a> {
+    nodes: &'a [Node],
     children: HashMap<Option<String>, Vec<usize>>,
     /// path → 节点下标：inline 序列用 path 指回子盒。
     path_index: HashMap<String, usize>,
@@ -296,16 +296,22 @@ fn push_unit(
     items.push(unit);
 }
 
-impl Engine {
-    fn style_of(&self, index: usize) -> Value {
-        self.nodes[index].style.clone()
+impl<'a> Engine<'a> {
+    /// 借出计算样式：布局一遍要读几十次，克隆 serde_json 的 BTreeMap 会成为热点。
+    fn style_of(&self, index: usize) -> &'a Value {
+        &self.nodes[index].style
+    }
+
+    /// 借出行内序列：advances 是逐字符的 f32 向量，克隆它比布局本身还贵。
+    fn inline_of(&self, index: usize) -> &'a [InlineEntry] {
+        self.nodes[index].inline.as_deref().unwrap_or(&[])
     }
 
     fn kids_of(&self, index: usize) -> Vec<usize> {
         self.children.get(&Some(self.nodes[index].path.clone())).cloned().unwrap_or_default()
     }
 
-    fn display_of(&self, index: usize) -> String {
+    fn display_of(&self, index: usize) -> &str {
         style::keyword(&self.nodes[index].style, "display", "block")
     }
 
@@ -313,12 +319,12 @@ impl Engine {
         self.display_of(index) == "none"
     }
 
-    fn position_of(&self, index: usize) -> String {
+    fn position_of(&self, index: usize) -> &str {
         style::keyword(&self.nodes[index].style, "position", "static")
     }
 
     fn is_out_of_flow(&self, index: usize) -> bool {
-        matches!(self.position_of(index).as_str(), "absolute" | "fixed")
+        matches!(self.position_of(index), "absolute" | "fixed")
     }
 
     fn is_flex_container(&self, index: usize) -> bool {
@@ -344,8 +350,8 @@ impl Engine {
     }
 
     fn font_size_of(&self, index: usize, fallback: f32) -> f32 {
-        let style_value = self.nodes[index].style.clone();
-        let size = style::resolved_px(&style_value, "fontSize", 16.0, fallback);
+        let style_value = self.style_of(index);
+        let size = style::resolved_px(style_value, "fontSize", 16.0, fallback);
         if size > 0.0 { size } else { fallback }
     }
 
@@ -372,9 +378,9 @@ impl Engine {
         let overflow = style::keyword(&style_value, "overflow", "visible");
         let float_value = style::keyword(&style_value, "float", "none");
         let position = self.position_of(index);
-        !matches!(overflow.as_str(), "visible")
+        !matches!(overflow, "visible")
             || float_value != "none"
-            || matches!(position.as_str(), "absolute" | "fixed")
+            || matches!(position, "absolute" | "fixed")
             || display.contains("inline-block")
             || display.contains("inline-flex")
             || display.contains("inline-grid")
@@ -754,17 +760,17 @@ impl Engine {
             let mut single = 0.0f32;
             let mut total = 0.0f32;
             let mut count = 0usize;
-            for entry in self.nodes[index].inline.clone().unwrap_or_default() {
+            for entry in self.inline_of(index) {
                 let outer = match entry {
                     InlineEntry::Text { width, trim_width, .. } => {
-                        let trimmed = trim_width.unwrap_or(width);
+                        let trimmed = trim_width.unwrap_or(*width);
                         if trimmed <= 0.01 {
                             continue;
                         }
                         trimmed
                     }
                     InlineEntry::Element { path } => {
-                        let kid = match self.path_index.get(&path).copied() {
+                        let kid = match self.path_index.get(path).copied() {
                             Some(value) => value,
                             None => continue,
                         };
@@ -865,20 +871,20 @@ impl Engine {
         // - 都没文本：底外边距边。
         let ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
             let mut item_base = outer_h;
-            let entries = self.nodes[kid].inline.clone().unwrap_or_default();
+            let entries = self.inline_of(kid);
             for entry in entries {
                 match entry {
                     InlineEntry::Text { ascent: text_ascent, trim_width, width, strut_ascent, .. } => {
-                        if trim_width.unwrap_or(width) <= 0.01 {
+                        if trim_width.unwrap_or(*width) <= 0.01 {
                             continue;
                         }
                         // 只用行盒上沿（CJK 回退字体）算基线；交叉尺寸仍走 normalLineHeight。
-                        let base_ascent = if strut_ascent > 0.0 { strut_ascent } else { text_ascent };
+                        let base_ascent = if *strut_ascent > 0.0 { *strut_ascent } else { *text_ascent };
                         item_base = kid_border.top + kid_padding.top + base_ascent;
                         break;
                     }
                     InlineEntry::Element { path } => {
-                        let node = match self.path_index.get(&path).copied() {
+                        let node = match self.path_index.get(path).copied() {
                             Some(value) => value,
                             None => continue,
                         };
@@ -942,7 +948,7 @@ impl Engine {
             descent: (outer_h - ascent).max(0.0),
             margin_left: kid_margin.left,
             margin_right: kid_margin.right,
-            valign: style::keyword(&kid_style, "verticalAlign", "baseline"),
+            valign: style::keyword(&kid_style, "verticalAlign", "baseline").to_string(),
             line_metrics,
             run: None,
             start: 0,
@@ -1067,7 +1073,7 @@ impl Engine {
         let nowrap = white_space.contains("nowrap") || white_space == "pre";
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
         let rtl = style::keyword(&style_value, "direction", "ltr") == "rtl";
-        let align = match style::keyword(&style_value, "textAlign", "start").as_str() {
+        let align = match style::keyword(&style_value, "textAlign", "start") {
             "start" => if rtl { "right".to_string() } else { "left".to_string() },
             "end" => if rtl { "left".to_string() } else { "right".to_string() },
             other => other.to_string(),
@@ -1075,45 +1081,45 @@ impl Engine {
         let indent = style::resolved(&style::text_of(&style_value, "textIndent"), cw, font_size).unwrap_or(0.0);
 
         let mut items: Vec<InlineItem> = Vec::new();
-        let entries = self.nodes[index].inline.clone().unwrap_or_default();
+        let entries = self.inline_of(index);
         let mut run = 0usize;
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
                     InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only } => {
-                        let offset = text_offset.unwrap_or(0);
-                        if advance_only {
+                        let offset = (*text_offset).unwrap_or(0);
+                        if *advance_only {
                             // 生成内容占位：只推进游标，不发行盒（伪元素盒由判定口径侧直接量）。
-                            let mut item = self.inline_text_item(width, ascent, descent, strut, natural_line_height.or(normal_line_height), strut_ascent);
-                            if line_ascent > 0.0 {
-                                item.ascent = line_ascent;
-                                item.descent = strut - line_ascent;
+                            let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural_line_height.or(*normal_line_height), *strut_ascent);
+                            if *line_ascent > 0.0 {
+                                item.ascent = *line_ascent;
+                                item.descent = strut - *line_ascent;
                             }
                             item.run = None;
                             items.push(item);
                             continue;
                         }
-                        let units = advances.filter(|list| !list.is_empty());
+                        let units = advances.as_ref().filter(|list| !list.is_empty());
                         // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
-                        let blank_text = text.as_ref().map(|value| value.trim().is_empty()).unwrap_or(false);
+                        let blank_text = text.as_deref().map(|value| value.trim().is_empty()).unwrap_or(false);
                         // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
-                        let natural = natural_line_height.or(normal_line_height);
-                        match (text, units) {
+                        let natural = natural_line_height.or(*normal_line_height);
+                        match (text.as_deref(), units) {
                             (Some(value), Some(list)) if !value.is_empty() => {
-                                self.push_text_units(&mut items, run, &value, &list, offset, ascent, descent, natural, strut, strut_ascent, preserve, line_ascent, line_box_height);
+                                self.push_text_units(&mut items, run, value, list, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height);
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
-                                let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
-                                if line_ascent > 0.0 {
-                                    item.ascent = line_ascent;
-                                    item.descent = strut - line_ascent;
+                                let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural, *strut_ascent);
+                                if *line_ascent > 0.0 {
+                                    item.ascent = *line_ascent;
+                                    item.descent = strut - *line_ascent;
                                 }
                                 // 纯空白段（span 之间的换行缩进）：平台给的 ascent/descent 是 0/0，
                                 // 走半行距公式会得到 (strut/2, strut/2)，再和 strut 自身的上沿 68
                                 // 取 max，行盒就涨成 68+40.32=108.32（该是 80.64）。
                                 // 空白段对行盒的贡献就是容器 strut 本身。
-                                item.is_space = (trim_width == Some(0.0) || blank_text) && width > 0.0;
+                                item.is_space = (*trim_width == Some(0.0) || blank_text) && *width > 0.0;
                                 item.space = item.is_space;
                                 if item.is_space {
                                     // 用**容器**的 strut 上沿：空白段自己的 strutAscent 常缺（没有墨迹），
@@ -1135,7 +1141,7 @@ impl Engine {
                         if text_only {
                             continue;
                         }
-                        let kid = match self.path_index.get(&path) {
+                        let kid = match self.path_index.get(path) {
                             Some(value) => *value,
                             None => continue,
                         };
@@ -1867,7 +1873,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
     }
 
     fn is_table_container(&self, index: usize) -> bool {
-        matches!(self.display_of(index).as_str(), "table" | "inline-table")
+        matches!(self.display_of(index), "table" | "inline-table")
     }
 
     /// 单元格的 max-content 宽：内容宽度 + 内边距 + 边框。
@@ -1992,7 +1998,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                     // 没有文本的格（内容是一个块）基线就是它的底边，于是贴底。
                     let align = style::keyword(&style_value, "verticalAlign", "baseline");
                     let has_text = !self.nodes[cell.node].text.trim().is_empty();
-                    let offset = match align.as_str() {
+                    let offset = match align {
                         "middle" => (inner_h - used) / 2.0,
                         "bottom" => inner_h - used,
                         "baseline" => if has_text { 0.0 } else { inner_h - used },
@@ -2212,14 +2218,14 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let wrap = wrap_value == "wrap" || wrap_value == "wrap-reverse";
         // Chrome 会把 flex-end 序列化成 flow-end（对齐关键字走的是 box-alignment 词表），统一归一化。
         let mut justify = style::keyword(&style_value, "justifyContent", "normal");
-        if justify == "normal" || justify == "flow-start" { justify = "flex-start".to_string(); }
-        if justify == "flow-end" { justify = "flex-end".to_string(); }
+        if justify == "normal" || justify == "flow-start" { justify = "flex-start"; }
+        if justify == "flow-end" { justify = "flex-end"; }
         // align-items: normal 才算 stretch；flex-start 的计算值是 flow-start，
         // 它**不是** stretch（写成 stretch 会让 column 容器的子项全部填满宽度）。
         let mut align_items = style::keyword(&style_value, "alignItems", "normal");
-        if align_items.is_empty() || align_items == "normal" { align_items = "stretch".to_string(); }
-        if align_items == "flow-start" { align_items = "flex-start".to_string(); }
-        if align_items == "flow-end" { align_items = "flex-end".to_string(); }
+        if align_items.is_empty() || align_items == "normal" { align_items = "stretch"; }
+        if align_items == "flow-start" { align_items = "flex-start"; }
+        if align_items == "flow-end" { align_items = "flex-end"; }
         let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
         let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
         let gap_main = if row_axis { column_gap } else { row_gap };
@@ -2259,31 +2265,31 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         }
         let mut run_index = 0usize;
         let mut raw: Vec<Raw> = Vec::new();
-        let entries = self.nodes[index].inline.clone().unwrap_or_default();
+        let entries = self.inline_of(index);
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
                     InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, .. } => {
-                        let text_w = trim_width.unwrap_or(width);
+                        let text_w = trim_width.unwrap_or(*width);
                         // 匿名 item 的行盒高按**容器**的 line-height（文本就是容器的内容）：
                         // 拿字身自然高会让 line-height:1 的 26px 字算出 31 的行盒、基线整体下沉。
                         let line_box = self.line_height_of(index, font_size);
                         let _ = normal_line_height;
-                        let offset = text_offset.unwrap_or(0);
-                        let count = text.as_ref().map(|value| value.chars().count())
+                        let offset = (*text_offset).unwrap_or(0);
+                        let count = text.as_deref().map(|value| value.chars().count())
                             .or_else(|| advances.as_ref().map(|list| list.len()))
                             .unwrap_or(0);
                         // 基线在匿名 item 的行盒里要算上半行距：
                         // 行盒高 = line-box，字身自然高 = natural，半行距 = (line-box − natural) / 2。
-                        let natural = natural_line_height.unwrap_or(ascent + descent);
+                        let natural = natural_line_height.unwrap_or(*ascent + *descent);
                         let half = (line_box - natural) / 2.0;
                         // 实测基线偏移优先（平台按实际 line-height 量的上沿）。
-                        let base = if line_ascent > 0.0 { line_ascent } else { half + if strut_ascent > 0.0 { strut_ascent } else { ascent } };
+                        let base = if *line_ascent > 0.0 { *line_ascent } else { half + if *strut_ascent > 0.0 { *strut_ascent } else { *ascent } };
                         // 匿名 flex item 的首尾空白被裁掉（width 用的是 trimWidth），行盒的字符
                         // 区间也要一起裁，否则回填出来的行文本带着前后换行与空格。
                         let mut trimmed_start = 0usize;
                         let mut trimmed_end = count;
-                        if let Some(value) = text.as_ref() {
+                        if let Some(value) = text.as_deref() {
                             let chars: Vec<char> = value.chars().collect();
                             while trimmed_start < chars.len() && chars[trimmed_start].is_whitespace() { trimmed_start += 1; }
                             while trimmed_end > trimmed_start && chars[trimmed_end - 1].is_whitespace() { trimmed_end -= 1; }
@@ -2292,7 +2298,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         run_index += 1;
                     }
                     InlineEntry::Element { path } => {
-                        let kid = match self.path_index.get(&path) {
+                        let kid = match self.path_index.get(path) {
                             Some(value) => *value,
                             None => continue,
                         };
@@ -2336,7 +2342,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         cross_lead: 0.0,
                         cross_trail: 0.0,
                         cross_css: entry.cross,
-                        align: align_items.clone(),
+                        align: align_items.to_string(),
                         chrome_main: 0.0,
                         chrome_cross: 0.0,
                         span: entry.span,
@@ -2379,8 +2385,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 }
             }
             let mut align = style::keyword(&kid_style, "alignSelf", "auto");
-            if align == "flow-end" { align = "flex-end".to_string(); }
-            if align == "flow-start" { align = "flex-start".to_string(); }
+            if align == "flow-end" { align = "flex-end"; }
+            if align == "flow-start" { align = "flex-start"; }
             if align == "auto" || align == "normal" { align = align_items.clone(); }
             let box_sizing = style::keyword(&kid_style, "boxSizing", "content-box");
             let chrome_main = if row_axis {
@@ -2407,7 +2413,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 cross_lead: if row_axis { kid_margin.top } else { kid_margin.left },
                 cross_trail: if row_axis { kid_margin.bottom } else { kid_margin.right },
                 cross_css,
-                align,
+                align: align.to_string(),
                 chrome_main,
                 chrome_cross,
                 margin_auto_lead: if row_axis { auto_left } else { auto_top },
@@ -2569,7 +2575,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 rest
             };
             let (mut start, mut between) = (0.0f32, 0.0f32);
-            match justify.as_str() {
+            match justify {
                 "flex-end" | "end" | "right" => start = rest,
                 "center" => start = rest / 2.0,
                 "space-between" => {
@@ -2755,7 +2761,7 @@ pub fn run(request: &Request) -> Response {
         .map(|(index, node)| (node.path.clone(), index))
         .collect();
     let mut engine = Engine {
-        nodes: request.nodes.clone(),
+        nodes: &request.nodes,
         children,
         path_index,
         out: (0..request.nodes.len()).map(|_| None).collect(),

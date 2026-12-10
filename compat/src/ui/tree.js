@@ -697,7 +697,11 @@ function matchCompound(node, compound) {
   return true;
 }
 
+const COMPLEX_SELECTOR_CACHE = new Map();
+
 function tokenizeComplex(selector) {
+  const cached = COMPLEX_SELECTOR_CACHE.get(selector);
+  if (cached) return cached;
   const parts = [];
   let buffer = '';
   let depth = 0;
@@ -724,6 +728,7 @@ function tokenizeComplex(selector) {
     buffer += char;
   }
   if (buffer) push();
+  if (COMPLEX_SELECTOR_CACHE.size < 2000) COMPLEX_SELECTOR_CACHE.set(selector, parts);
   return parts;
 }
 
@@ -765,6 +770,8 @@ function matchFrom(node, parts, index) {
   return false;
 }
 
+const MATCH_SELECTOR_CACHE = new Map();
+
 /** Does a node match a selector (compound, combinators and comma lists)? */
 export function matches(node, selector) {
   if (!node || node.nodeType === 3) return false;
@@ -773,9 +780,15 @@ export function matches(node, selector) {
   // A pseudo-element selector never names an element; matching it applied
   // `*::-webkit-scrollbar` styles to every node.
   if (text.includes('::')) return false;
-  for (const part of splitSelectorList(text)) {
-    const parts = tokenizeComplex(part);
-    if (parts.length && matchFrom(node, parts, parts.length - 1)) return true;
+  let list = MATCH_SELECTOR_CACHE.get(text);
+  if (!list) {
+    list = splitSelectorList(text)
+      .map((part) => tokenizeComplex(part))
+      .filter((parts) => parts.length);
+    if (MATCH_SELECTOR_CACHE.size < 2000) MATCH_SELECTOR_CACHE.set(text, list);
+  }
+  for (const parts of list) {
+    if (matchFrom(node, parts, parts.length - 1)) return true;
   }
   return false;
 }
@@ -1025,6 +1038,99 @@ export function layoutStyleOf(node) {
   }
   return style;
 }
+
+/** 真正的布局源（不是 markDirtyAggregate 打到祖先上的聚合标记）。 */
+function hasLayoutSource(node) {
+  if (!node) return false;
+  if (node.dirty && node.dirty.layout && node._paintSource) return true;
+  for (const child of node._children || []) {
+    if (hasLayoutSource(child)) return true;
+  }
+  return false;
+}
+
+/** 最近一个脱离文档流的定位祖先（absolute / fixed / sticky）：它的盒子不受兄弟内容变化影响。 */
+function positionedAncestorOf(node) {
+  for (let cursor = node; cursor; cursor = cursor.parentElement) {
+    const position = String(layoutStyleOf(cursor).position || '').trim().toLowerCase();
+    if (position === 'fixed' || position === 'absolute' || position === 'sticky') return cursor;
+  }
+  return null;
+}
+
+/** 最近一个 position: fixed 的祖先（含自身）。 */
+function fixedAncestorOf(node) {
+  for (let cursor = node; cursor; cursor = cursor.parentElement) {
+    const position = String(layoutStyleOf(cursor).position || '').trim().toLowerCase();
+    if (position === 'fixed') return cursor;
+  }
+  return null;
+}
+
+/**
+ * 只重排脏的 fixed 子树。
+ *
+ * 布局源全在 fixed 盒里时（HUD 数字、卡槽、工具计数），整页重排是白费的：
+ * fixed 子树与文档流脱钩，单独排它不会影响兄弟，也不会被兄弟影响。返回
+ * `{ full: true }` 表示有源不在 fixed 子树里（或祖先也有源），必须整树重排。
+ */
+export function layoutPlan(root) {
+  const subtrees = [];
+  let full = false;
+  const visit = (node) => {
+    if (full) return;
+    if (node.dirty && node.dirty.layout && node._paintSource) {
+      const box = fixedAncestorOf(node);
+      if (!box || box === root) { full = true; return; }
+      // fixed 子树的祖先上有布局源（body 字号、根变量）时，子树自身的位置/继承也会变。
+      for (let cursor = box.parentElement; cursor; cursor = cursor.parentElement) {
+        if (String(cursor.tagName || '').toLowerCase() === 'html') break;
+        if (cursor.dirty && cursor.dirty.layout && cursor._paintSource) { full = true; return; }
+      }
+      if (!subtrees.includes(box)) subtrees.push(box);
+      return;
+    }
+    for (const child of node._children || []) visit(child);
+  };
+  visit(root);
+  if (full || !subtrees.length) return { full: true, subtrees: [] };
+  return { full: false, subtrees };
+}
+
+/**
+ * 几何读取能否跳过同步排版。
+ *
+ * fixed / absolute 子树与文档流脱钩：只要布局源不在该子树内部、也不在它的
+ * 祖先链上（例如 body 字号变化），这次变更就改不到它的盒子。真实浏览器靠
+ * 脏子树做到这一点；这里用「最近定位祖先」做保守近似，命中时省掉一次整树
+ * 重排（羊了个羊点牌时 HUD 改数字、随后读画布/卡槽矩形，曾经为此多付 2×60ms）。
+ */
+function canSkipLayoutFlush(node) {
+  if (!node) return false;
+  const root = node.getRootNode ? node.getRootNode() : null;
+  if (root && root.dirty && !root.dirty.layout) return true;
+  const box = positionedAncestorOf(node);
+  if (!box) return false;
+  // 祖先上的布局源（body/html 的字体、变量变化）会影响 fixed 子树的继承样式。
+  // <html> 在布局根（body）之外，它的脏标记不会在帧末被清理：变量变更时由
+  // markDirtySource 把 body 标脏，这里只检查到 body 为止。
+  for (let cursor = box.parentElement; cursor; cursor = cursor.parentElement) {
+    if (String(cursor.tagName || '').toLowerCase() === 'html') break;
+    if (cursor.dirty && cursor.dirty.layout && cursor._paintSource) return false;
+  }
+  return !hasLayoutSource(box);
+}
+
+/** 同步排版已经跑过：只清源节点上的 layout 标记，保留祖先聚合标记给下一帧。 */
+export function clearLayoutSources(node) {
+  if (!node) return;
+  if (node._paintSource && node.dirty) node.dirty.layout = false;
+  for (const child of node._children || []) clearLayoutSources(child);
+}
+
+/** 布局脏版本：每次有节点显式标 layout 时递增。 */
+let LAYOUT_VERSION = 0;
+export function layoutVersion() { return LAYOUT_VERSION; }
 
 export function setActiveElementHook(hook) { activeElementHook = hook; }
 
@@ -1746,7 +1852,7 @@ export class UINode {
   }
 
   getBoundingClientRect() {
-    flushLayout();
+    if (!canSkipLayoutFlush(this)) flushLayout();
     const transformed = transformedRect(this);
     if (transformed) return transformed;
     const { x, y, w, h } = this.layout;
@@ -1776,7 +1882,13 @@ export class UINode {
     this.dirty[kind] = true;
     this.dirty.paint = true;
     // 只有显式 layout 变更才需要重排；style 变更由 invalidateStyle 判定几何是否真的变了。
-    if (kind === 'layout') this.dirty.layout = true;
+    if (kind === 'layout') { this.dirty.layout = true; LAYOUT_VERSION += 1; }
+    // <html> 在布局根（body）之外：它的样式/变量变更必须把 body 标脏，
+    // 否则帧循环只清 body 的脏标记，主题/全局变量改了却不重画、也不重排。
+    if (String(this.tagName || '').toLowerCase() === 'html') {
+      const body = (this._children || []).find((child) => child.nodeType === 1 && !child._pseudo);
+      if (body) body.markDirty(kind === 'layout' ? 'layout' : 'paint');
+    }
     // The cascade is cached per node. A class or attribute change has to drop it,
     // otherwise `paint` keeps using the style from before the change: a clicked
     // button toggled its class and the canvas showed the old frame forever.

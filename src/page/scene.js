@@ -210,9 +210,14 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
 
     const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, parentItem = null) => {
       if (!isElement(node)) return;
+      let style = styleOfNode(node);
+      // display:none 的整棵子树都不画：子元素的 display 也救不回来。
+      // 羊了个羊玩局时菜单/教程/结算有 130 个隐藏节点，跳过它们能省掉一次
+      // 新增元素触发的全量收集中约三分之一的样式与几何工作。
+      if (String(style.display || "block").trim() === "none") return;
+      // styleOfNode 的结果是跨帧缓存的（cssStyleOf 的 WeakMap），不能原地写继承色。
+      if (!style.color) style = { ...style, color: inheritedColor };
       const geometry = boxOf(node);
-      const style = styleOfNode(node);
-      if (!style.color) style.color = inheritedColor;
       const childColor = style.color;
       if (!geometry) return;
       // 变换沿祖先合成：子元素的坐标系已经落在父元素的变换里。
@@ -318,6 +323,78 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       clearRuns();
     };
 
+    /**
+     * 局部重收：只重建给定 fixed 子树里的 item。
+     *
+     * 点牌时 HUD 数字/工具计数会重排，但布局只排了 .hud / .play-ui 两个 fixed
+     * 子树；全量重收会把这 56 个可见节点连同隐藏页一起再算一遍（约 17ms）。
+     * 这里把子树对应的 item 块替换掉，其余 item（菜单、按钮）原样复用。
+     */
+    const recollectScopes = (scopes) => {
+      const removed = new Set();
+      for (const scope of scopes) {
+        if (!scope || scope === root) { fullCollect(); return; }
+        const nodes = new Set();
+        const walk = (node) => {
+          if (!isElement(node)) return;
+          nodes.add(node);
+          for (const kid of node.children || []) walk(kid);
+        };
+        walk(scope);
+        let start = -1;
+        let end = -1;
+        for (let index = 0; index < items.length; index += 1) {
+          if (!nodes.has(items[index].node)) continue;
+          if (start < 0) start = index;
+          end = index + 1;
+        }
+        if (start < 0) {
+          // 新浮层（飞牌/飘字）：直接追加在末尾，与它在 body 里的位置一致。
+          start = items.length;
+          end = items.length;
+        } else {
+          let count = 0;
+          for (let index = start; index < end; index += 1) if (nodes.has(items[index].node)) count += 1;
+          if (count !== end - start) { fullCollect(); return; }
+          for (let index = start; index < end; index += 1) {
+            const item = items[index];
+            removed.add(item);
+            if (itemByNode.get(item.node) === item) itemByNode.delete(item.node);
+            itemParent.delete(item);
+            const text = textByItem.get(item);
+            if (text) {
+              textByItem.delete(item);
+              const at = textPlan.indexOf(text);
+              if (at >= 0) textPlan.splice(at, 1);
+            }
+          }
+          items.splice(start, end - start);
+        }
+        const outerItems = items;
+        const outerPlan = textPlan;
+        items = [];
+        textPlan = [];
+        const style = styleOfNode(scope);
+        collect(scope, [], false, true, style.color || "#000", 1, IDENTITY, null);
+        const added = items;
+        const addedPlan = textPlan;
+        items = outerItems;
+        textPlan = outerPlan;
+        for (const entry of addedPlan) textPlan.push(entry);
+        if (added.length) items.splice(start, 0, ...added);
+      }
+      // 只丢掉包含被替换 item 的静态段，其他段继续复用。
+      if (removed.size) {
+        for (const [head, entry] of [...runCache.entries()]) {
+          if (!entry.items || !entry.items.some((item) => removed.has(item))) continue;
+          dropRun(entry);
+          runCache.delete(head);
+        }
+      }
+      cachedItems = items;
+      cachedTextPlan = textPlan;
+    };
+
     /** 被裁掉的节点是否因为变换而进了视口（含 96px 余量）。 */
     const movedIntoViewport = (node) => {
       const geometry = boxOf(node);
@@ -377,8 +454,15 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       item._glyphs = undefined;
     };
 
-    if (!cachedItems || atlasOverflow || layoutDirty) {
+    const paintStart = performance.now();
+    let collectDone = 0;
+    if (!cachedItems || atlasOverflow) {
       fullCollect();
+    } else if (layoutDirty) {
+      // 只排了 fixed 子树时只重收这些子树；整树排版/首次收集才全量。
+      const scopes = Array.isArray(options.layoutScopes) ? options.layoutScopes : null;
+      if (scopes && scopes.length) recollectScopes(scopes);
+      else fullCollect();
     } else if (treeDirty) {
       // 用「变化来源」而不是脏标记：markDirty 会把标记传给祖先，按祖先判断会把整棵子树重画。
       const sources = [];
@@ -393,16 +477,41 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const live = new Set();
       for (const node of sources) {
         if (needsCollect) break;
-        // 结构变化（新增节点/改 display/position）会带 layout 标记，必须全量重收。
-        if (node.dirty && node.dirty.layout) { needsCollect = true; break; }
         const item = itemByNode.get(node);
-        // 没有 item = 被视口裁掉了。大多数改动看不见，直接忽略（否则每帧全量重收）；
-        // 但变换类动画可能把它移进视口，那种情况必须重收，否则元素会凭空消失。
+        // 没有 item = 新节点（或被视口裁掉）。
         if (!item) {
+          const style = styleOfNode(node);
+          const position = String(style.position || "").trim();
+          const parent = node.parentElement;
+          const siblings = parent ? (parent._children || parent.children || []) : [];
+          let lastElement = null;
+          for (let index = siblings.length - 1; index >= 0; index -= 1) {
+            if (isElement(siblings[index])) { lastElement = siblings[index]; break; }
+          }
+          // 追加在 body 末尾的 fixed/absolute 浮层（飞牌、飘字、彩带）：它不参与
+          // 文档流，单独收集它就够了。全量重收会把整页 56 个可见节点重算一遍，
+          // 正是点牌后第一帧 30ms 的来源。
+          if (parent === root && lastElement === node && (position === "fixed" || position === "absolute")) {
+            let existing = false;
+            const pending = [node];
+            while (pending.length) {
+              const current = pending.pop();
+              if (itemByNode.has(current)) { existing = true; break; }
+              for (const kid of current.children || []) pending.push(kid);
+            }
+            if (!existing) {
+              const before = items.length;
+              collect(node, [], false, true, style.color || "#000", 1, IDENTITY, null);
+              for (let index = before; index < items.length; index += 1) live.add(items[index]);
+              continue;
+            }
+          }
+          // 变换类动画可能把裁掉的元素移进视口，那种情况必须重收。
           if (movedIntoViewport(node)) { needsCollect = true; break; }
           continue;
         }
-        // 结构可能被改变（display/position/visibility）→ 必须全量重收。
+        // 结构变化（新增节点/改 display/position）会带 layout 标记，必须全量重收。
+        if (node.dirty && node.dirty.layout) { needsCollect = true; break; }
         const style = styleOfNode(node);
         const hidden = String(style.display || "block") === "none" || String(style.visibility || "visible") === "hidden";
         const positioned = isPositioned(style);
@@ -426,6 +535,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         liveItemsThisFrame = live;
       }
     }
+    collectDone = performance.now();
 
     // 文字图集一次上传：所有行共享同一张纹理。
     // 只有真的光栅化了新字形才重传：2048² RGBA 是 16MB，每次重绘都传一遍，
@@ -524,7 +634,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       renderer.endLayer();
       if (!texture) return null;
       runBytes += bytes;
-      return { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes };
+      return { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes, items: segmentItems };
     };
 
     // 绘制顺序：**按树序逐个元素画完**（背景 → 边框 → 文字），定位盒留到最后。
@@ -617,7 +727,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       drawn, items: items.length, texts: textPlan.length, cells: atlas.size,
       overflow: atlas.overflow, dynamic, layer: layerUsed,
       drawCalls, runBuilds, runHits, liveCount: live ? live.size : 0,
-      segCount: segments.length, atlas: atlas.usage
+      segCount: segments.length, atlas: atlas.usage,
+      collectMs: +(collectDone - paintStart).toFixed(2),
+      drawMs: +(performance.now() - collectDone).toFixed(2)
     };
   }
 

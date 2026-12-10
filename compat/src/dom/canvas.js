@@ -67,7 +67,133 @@ function patchGlContext(gl) {
   return gl;
 }
 
-function wrapContext(context) {
+// 这些 2D 调用不改画布像素；其余调用都会让 toDataURL 的缓存失效。
+const NON_PAINTING_CONTEXT_METHODS = new Set([
+  'measureText', 'getImageData', 'getLineDash', 'getTransform', 'isPointInPath', 'isPointInStroke',
+  'createLinearGradient', 'createRadialGradient', 'createConicGradient', 'createPattern',
+  'save', 'restore', 'translate', 'rotate', 'scale', 'transform', 'setTransform', 'resetTransform',
+  'beginPath', 'moveTo', 'lineTo', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'ellipse',
+  'rect', 'roundRect', 'closePath', 'clip', 'setLineDash'
+]);
+
+/* ------------------------------------------------------------------ */
+/* 小画布的快速 PNG 编码                                                */
+/* ------------------------------------------------------------------ */
+
+// Skia 的 PNG 编码在复杂小图上很贵（96×96 实测 20ms，WebP 只要 2ms），
+// 而这类图（牌面图标）每次进卡槽都要一次同步编码，直接卡掉一帧。
+// 这里用 zlib 的 stored 块自己封 PNG：体积大一点，但 37KB 的未压缩数据
+// 对 96×96 图标完全可接受，编码 ~1ms。
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index++) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit++) {
+      value = value & 1 ? 0xEDB88320 ^ (value >>> 1) : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes, start, end) {
+  let crc = 0xFFFFFFFF;
+  for (let index = start; index < end; index++) {
+    crc = CRC_TABLE[(crc ^ bytes[index]) & 0xFF] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function adler32(bytes) {
+  let a = 1;
+  let b = 0;
+  for (let index = 0; index < bytes.length; index++) {
+    a += bytes[index];
+    if (a >= 65521) a -= 65521;
+    b += a;
+    if (b >= 65521) b -= 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function be32(value) {
+  return [(value >>> 24) & 0xFF, (value >>> 16) & 0xFF, (value >>> 8) & 0xFF, value & 0xFF];
+}
+
+function fastPngDataUrl(width, height, rgba) {
+  const stride = width * 4;
+  const rawLength = height * (stride + 1);
+  const raw = new Uint8Array(rawLength);
+  for (let y = 0; y < height; y++) {
+    const row = y * (stride + 1);
+    raw[row] = 0; // filter: None
+    raw.set(rgba.subarray(y * stride, (y + 1) * stride), row + 1);
+  }
+  // zlib header + 若干 stored deflate 块 + adler32
+  const blocks = Math.max(1, Math.ceil(rawLength / 65535));
+  const zlibLength = 2 + blocks * 5 + rawLength + 4;
+  const zlib = new Uint8Array(zlibLength);
+  let cursor = 0;
+  zlib[cursor++] = 0x78;
+  zlib[cursor++] = 0x01;
+  for (let block = 0; block < blocks; block++) {
+    const offset = block * 65535;
+    const length = Math.min(65535, rawLength - offset);
+    zlib[cursor++] = block === blocks - 1 ? 1 : 0;
+    zlib[cursor++] = length & 0xFF;
+    zlib[cursor++] = (length >>> 8) & 0xFF;
+    zlib[cursor++] = (~length) & 0xFF;
+    zlib[cursor++] = ((~length) >>> 8) & 0xFF;
+    zlib.set(raw.subarray(offset, offset + length), cursor);
+    cursor += length;
+  }
+  const adler = adler32(raw);
+  zlib[cursor++] = (adler >>> 24) & 0xFF;
+  zlib[cursor++] = (adler >>> 16) & 0xFF;
+  zlib[cursor++] = (adler >>> 8) & 0xFF;
+  zlib[cursor++] = adler & 0xFF;
+
+  const chunks = [];
+  const signature = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+  const writeChunk = (type, data) => {
+    const typeBytes = [type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3)];
+    const length = data.length;
+    const out = new Uint8Array(12 + length);
+    out.set(be32(length), 0);
+    out.set(typeBytes, 4);
+    out.set(data, 8);
+    const crcInput = new Uint8Array(4 + length);
+    crcInput.set(typeBytes, 0);
+    crcInput.set(data, 4);
+    out.set(be32(crc32(crcInput, 0, crcInput.length)), 8 + length);
+    chunks.push(out);
+  };
+  const ihdr = new Uint8Array(13);
+  ihdr.set(be32(width), 0);
+  ihdr.set(be32(height), 4);
+  ihdr[8] = 8;  // bit depth
+  ihdr[9] = 6;  // RGBA
+  ihdr[10] = 0; // deflate
+  ihdr[11] = 0; // adaptive filtering
+  ihdr[12] = 0; // no interlace
+  writeChunk('IHDR', ihdr);
+  writeChunk('IDAT', zlib);
+  writeChunk('IEND', new Uint8Array(0));
+
+  let total = signature.length;
+  for (const chunk of chunks) total += chunk.length;
+  const png = new Uint8Array(total);
+  png.set(signature, 0);
+  let at = signature.length;
+  for (const chunk of chunks) { png.set(chunk, at); at += chunk.length; }
+  let binary = '';
+  for (let index = 0; index < png.length; index += 0x8000) {
+    binary += String.fromCharCode.apply(null, png.subarray(index, index + 0x8000));
+  }
+  return 'data:image/png;base64,' + btoa(binary);
+}
+
+function wrapContext(context, onMutate) {
   const existing = WRAPPED_CONTEXTS.get(context);
   if (existing) return existing;
   const bound = new Map();
@@ -76,15 +202,17 @@ function wrapContext(context) {
       const value = target[prop];
       if (typeof value !== 'function') return value;
       if (!bound.has(prop)) {
+        const paint = typeof onMutate === 'function' && !NON_PAINTING_CONTEXT_METHODS.has(prop);
         if (SOURCE_FIRST.has(prop)) {
-          bound.set(prop, (...args) => target[prop](unwrapSource(args[0]), ...args.slice(1)));
+          bound.set(prop, (...args) => { if (paint) onMutate(); return target[prop](unwrapSource(args[0]), ...args.slice(1)); });
         } else if (SOURCE_LAST.has(prop)) {
           bound.set(prop, (...args) => {
+            if (paint) onMutate();
             if (args.length) args[args.length - 1] = unwrapSource(args[args.length - 1]);
             return target[prop](...args);
           });
         } else {
-          bound.set(prop, value.bind(target));
+          bound.set(prop, (...args) => { if (paint) onMutate(); return target[prop](...args); });
         }
       }
       return bound.get(prop);
@@ -121,9 +249,14 @@ export function createCanvasNode(platform, attrs = {}) {
   let canvasRef = null;
   let context = null;
   let attempted = false;
+  // toDataURL 的 PNG 编码不便宜（96×96 约数毫秒），而棋牌/三消类游戏的图标
+  // 往往按类型缓存画布、每次都重新编码。缓存到下一次真正画像素为止。
+  let dataUrlCache = null;
+  const invalidateDataUrl = () => { dataUrlCache = null; };
 
   const applySize = () => {
     if (!canvasRef) return;
+    invalidateDataUrl();
     const width = Math.max(1, Math.round(state.width));
     const height = Math.max(1, Math.round(state.height));
     try {
@@ -209,15 +342,32 @@ export function createCanvasNode(platform, attrs = {}) {
       } catch {
         context = null;
       }
-      if (context) context = wrapContext(context);
+      if (context) context = wrapContext(context, invalidateDataUrl);
     }
     return context;
   };
 
   node.toDataURL = (type = 'image/png', quality) => {
+    const key = String(type) + '|' + (quality == null ? '' : String(quality));
+    if (dataUrlCache && dataUrlCache.key === key) return dataUrlCache.url;
     const canvas = ensureCanvas();
     if (!canvas || typeof canvas.toDataURL !== 'function') return '';
-    try { return canvas.toDataURL(type, quality); } catch { return ''; }
+    let url = '';
+    if (String(type) === 'image/png' && context && typeof btoa === 'function' && state.width <= 256 && state.height <= 256) {
+      try {
+        const width = Math.max(1, Math.round(state.width));
+        const height = Math.max(1, Math.round(state.height));
+        const pixels = context.getImageData(0, 0, width, height);
+        url = fastPngDataUrl(width, height, pixels.data);
+      } catch {
+        url = '';
+      }
+    }
+    if (!url) {
+      try { url = canvas.toDataURL(type, quality); } catch { url = ''; }
+    }
+    if (url) dataUrlCache = { key, url };
+    return url;
   };
   node.toTempFilePath = (options) => (platform && typeof platform.toTempFilePath === 'function'
     ? platform.toTempFilePath(ensureCanvas(), options)

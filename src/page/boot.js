@@ -36,6 +36,9 @@ async function loadCompat(base, bundle) {
       setLayoutHost: m.setLayoutHost,
       isDirty: m.isDirty,
       layoutStyleOf: m.layoutStyleOf,
+      clearLayoutSources: m.clearLayoutSources,
+      layoutVersion: m.layoutVersion,
+      layoutPlan: m.layoutPlan,
       createInput: m.createInput,
       transformMatrix: m.transformMatrix,
       transformOrigin: m.transformOrigin,
@@ -62,6 +65,9 @@ async function loadCompat(base, bundle) {
     setLayoutHost: hostModule.setLayoutHost,
     isDirty: dirtyModule.isDirty,
     layoutStyleOf: treeModule.layoutStyleOf,
+    clearLayoutSources: treeModule.clearLayoutSources,
+    layoutVersion: treeModule.layoutVersion,
+    layoutPlan: treeModule.layoutPlan,
     createInput: eventModule.createInput,
     transformMatrix: transformModule.transformMatrix,
     transformOrigin: transformModule.transformOrigin,
@@ -173,11 +179,33 @@ export async function startTypora(options = {}) {
   compat.setDefaultBackend("rust", {});
 
   // 游戏代码会用 clientWidth / getBoundingClientRect：几何读取必须先排版。
-  compat.setLayoutHost(() => {
-    if (!root.dirty || !root.dirty.layout) return false;
-    compat.layout(root, viewport);
+  // 同一帧里多次读几何只排一次；layoutVersion 记录「这次排版覆盖了哪些变更」，
+  // 帧循环据此直接跳过已经排过的树，不再重复付一次整树重排。
+  // 布局源全在 fixed 子树里时只排那几个子树（HUD / 卡槽），不排整页。
+  let syncedLayoutVersion = -1;
+  let lastLayoutScopes = null;
+  const runPendingLayout = (force) => {
+    if (!force && (!root.dirty || !root.dirty.layout)) return false;
+    const version = compat.layoutVersion();
+    if (!force && version === syncedLayoutVersion) return false;
+    if (force) {
+      compat.layout(root, viewport);
+      lastLayoutScopes = null;
+    } else {
+      const plan = compat.layoutPlan(root);
+      if (plan.full) {
+        compat.layout(root, viewport);
+        lastLayoutScopes = null;
+      } else {
+        for (const scope of plan.subtrees) compat.layout(scope, viewport);
+        lastLayoutScopes = plan.subtrees;
+      }
+    }
+    compat.clearLayoutSources(root);
+    syncedLayoutVersion = version;
     return true;
-  });
+  };
+  compat.setLayoutHost(() => runPendingLayout(false));
 
   // 4) 绘制换成 GL2。
   let renderer = createRectRenderer(gl, viewport.width, viewport.height);
@@ -215,25 +243,33 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(root);
 
   const frame = (now) => {
+    const frameStart = performance.now();
     // Web Animations 用绝对时间推进，必须在 dirty 判断之前：tick 只标 paint，
     // 不标 layout；同一帧里据此重新收集清单并出图，避免慢一帧。
     compat.tickAnimations(now);
+    const afterTick = performance.now();
     // isDirty 是整棵树的一次遍历：每帧只算一次，结果给背景图扫描、重排与绘制复用。
     const treeDirty = compat.isDirty(root);
+    const afterDirty = performance.now();
+    let afterScan = afterDirty;
     const dirty = forcePaint || treeDirty;
     if (dirty) {
       // [背景图] 独立接入点：增量注册运行时新增/变化的 backgroundImage（入槽图标、park-slot）。
       // 只在树真的脏时扫：canvas 每帧在动的帧不该再走一遍全树。
-      if (treeDirty) backgroundImages.scan(root);
+      if (treeDirty) backgroundImages.scanDirty(root);
+      afterScan = performance.now();
       // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
       // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次
       // 整棵树的 JSON 往返 + wasm 排版，那是白花的钱。
       const layoutDirty = forceLayout || Boolean(root.dirty && root.dirty.layout);
+      let layoutStart = 0;
       if (layoutDirty) {
-        compat.layout(root, viewport);
+        layoutStart = performance.now();
+        runPendingLayout(forceLayout);
         forceLayout = false;
         layouts += 1;
       }
+      const paintStart = performance.now();
       const paintFlags = globalThis.__typoraPaintFlags || {};
       lastFrame = scene.paint(root, {
         background,
@@ -241,8 +277,17 @@ export async function startTypora(options = {}) {
         skipBoxes: paintFlags.skipBoxes === true,
         redrawUi: forceUi,
         treeDirty,
-        layoutDirty
+        layoutDirty,
+        layoutScopes: lastLayoutScopes
       });
+      // 诊断字段：tools/frame-budget 与性能排查用，不影响绘制。
+      lastFrame.layoutMs = layoutStart ? +(paintStart - layoutStart).toFixed(2) : 0;
+      lastFrame.paintMs = +(performance.now() - paintStart).toFixed(2);
+      lastFrame.frameMs = +(performance.now() - frameStart).toFixed(2);
+      lastFrame.tickMs = +(afterTick - frameStart).toFixed(2);
+      lastFrame.dirtyMs = +(afterDirty - afterTick).toFixed(2);
+      lastFrame.scanMs = +(afterScan - afterDirty).toFixed(2);
+      lastLayoutScopes = null;
       forceUi = false;
       paints += 1;
       // 画布内容由外部动画驱动：下一帧继续画，但**不**重排。

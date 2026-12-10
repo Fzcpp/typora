@@ -68,11 +68,17 @@ function textOf(key, value) {
   return String(value);
 }
 
+const STYLE_CACHE = new WeakMap();
+
 /**
  * @param {object} style 兼容层的计算样式
  * @returns {object} 渲染器可直接读的样式
  */
 export function cssStyleOf(style = {}) {
+  // 一次布局里同一个节点的样式会被 measure / advances / 字体度量读 3–4 次；
+  // 计算样式对象本身是缓存的，按对象身份复用转换结果。
+  const cached = STYLE_CACHE.get(style);
+  if (cached) return cached;
   const out = {};
   // 背景缺省必须是 transparent：渲染器拿不到 backgroundColor 时会按黑色兜底，
   // 于是每个盒都被刷成一块黑（试过整页变黑的版本）。
@@ -177,6 +183,7 @@ export function cssStyleOf(style = {}) {
   for (const key of Object.keys(out)) {
     if (typeof out[key] === "string") out[key] = resolveCurrentColor(out[key], style);
   }
+  STYLE_CACHE.set(style, out);
   return out;
 }
 

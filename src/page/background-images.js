@@ -93,6 +93,32 @@ export function createBackgroundImageRegistry({ renderer, readStyle = () => ({})
       return scheduled;
     },
     /**
+     * 帧内增量扫描：只看本帧的脏节点，不重读整棵树的样式。
+     * 背景图只会在样式变化时变；一个新出现的 URL 必然带着 _paintSource。
+     */
+    scanDirty(root, styleReader = readStyle) {
+      let scheduled = 0;
+      // body 自己是源 = 根变量/根字号变化（html 的脏会转发到 body）：
+      // 后代的 backgroundImage 可能由 var() 计算出来，必须整树重扫一次。
+      if (root._paintSource === true) {
+        for (const url of collectUrls(root, styleReader)) if (register(url)) scheduled += 1;
+        return scheduled;
+      }
+      const walk = (node) => {
+        if (!node || node.nodeType === 3) return;
+        if (node._paintSource === true) {
+          for (const url of urlsOfBackground(styleReader(node))) {
+            if (register(url)) scheduled += 1;
+          }
+        }
+        const kids = node._children || node.children;
+        if (!Array.isArray(kids)) return;
+        for (const kid of kids) walk(kid);
+      };
+      walk(root);
+      return scheduled;
+    },
+    /**
      * resize 换了 renderer：整表回填。createRectRenderer 用的是同一个 gl 上下文，
      * 之前 createTexture 出来的纹理对象仍有效，所以只回填 map，不重复解码/上传。
      */
