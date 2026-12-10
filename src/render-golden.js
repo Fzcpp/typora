@@ -3,14 +3,24 @@
  * 不跑布局：坐标直接来自 golden/<case>.json。
  */
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
+import { createGLContext, wantsGL1 } from "./gl/context.js";
 import { parseColor, parseColorAlpha } from "./background.js";
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf } from "./text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, setGoldenDoc } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
 
 const response = await fetch(new URL("./golden.json", document.baseURI));
 if (!response.ok) throw new Error("[typora] 读取 golden.json 失败: HTTP " + response.status);
 const golden = await response.json();
+// 字形层要的是**黄金真值表**（Chrome 的逐字符 advance/真基线），不是运行时表。
+// 以前它自己在模块顶层 fetch 这份文件；顶层 await 无法打小游戏包，改由这里注入。
+try {
+  const caseId = /\/out\/render\/([^/]+)\//.exec(String(document.baseURI || ""))?.[1];
+  if (caseId) {
+    const truth = await fetch(new URL("../../../golden/" + caseId + ".json", document.baseURI));
+    if (truth.ok) setGoldenDoc(await truth.json());
+  }
+} catch { /* 没有真值表就退回 canvas 口径 */ }
 const viewport = golden.viewport || { width: 800, height: 600 };
 
 const canvas = document.createElement("canvas");
@@ -21,16 +31,9 @@ canvas.style.height = viewport.height + "px";
 canvas.style.display = "block";
 document.body.appendChild(canvas);
 
-const gl = canvas.getContext("webgl2", {
-  alpha: false,
-  // 旋转/变换过的内容要靠 MSAA 才有边缘覆盖（canvas-in-frame 整块 rotate(-4deg)，
-  // 关掉抗锯齿就是硬台阶）。形状的圆角另有 SDF 覆盖率，两者不冲突。
-  antialias: true,
-  depth: false,
-  stencil: true,
-  preserveDrawingBuffer: true
-});
-if (!gl) throw new Error("[typora] WebGL2 不可用");
+// WebGL2 优先，WebGL1 兜底（`?gl=1` 可强制，用来验证小游戏路径）。
+const { gl } = createGLContext(canvas, { forceGL1: wantsGL1() });
+if (!gl) throw new Error("[typora] WebGL 不可用");
 
 const renderer = createRectRenderer(gl, viewport.width, viewport.height);
 

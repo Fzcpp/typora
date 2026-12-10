@@ -13,11 +13,14 @@ import { setActiveKeyframes } from './ui/animation.js';
  */
 
 /** src/dom/canvas.js（C 提供）存在时优先使用；不存在时退回下面的最小 canvas 节点。 */
+// 静态 import（以前是模块顶层 `await import(...)`）：顶层 await 会让整个运行时
+// 打不成微信小游戏要求的 IIFE/CommonJS 包。canvas.js 在本仓库里始终存在。
+import * as domCanvasModule from './dom/canvas.js';
+
 let domCanvasFactory = null;
 let domCanvasSource = 'polyfill';
 try {
-  const module = await import('./dom/canvas.js');
-  const factory = module.createCanvasNode || module.default;
+  const factory = domCanvasModule.createCanvasNode || domCanvasModule.default;
   if (typeof factory === 'function') {
     domCanvasFactory = factory;
     domCanvasSource = 'dom/canvas.js';

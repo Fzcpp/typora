@@ -617,7 +617,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       drawn, items: items.length, texts: textPlan.length, cells: atlas.size,
       overflow: atlas.overflow, dynamic, layer: layerUsed,
       drawCalls, runBuilds, runHits, liveCount: live ? live.size : 0,
-      segCount: segments.length, runBuilds, runHits, liveCount: live ? live.size : 0, atlas: atlas.usage
+      segCount: segments.length, atlas: atlas.usage
     };
   }
 

@@ -223,6 +223,28 @@ const BOX_FRAGMENT = [
   "}",
 ].join("\n");
 
+// WebGL1 版本：GLSL ES 1.00 要求循环上界是常量，把 u_radius 换成固定 ±BOX_MAX
+// 加条件守卫；JS 侧在 GL1 下把半径钳到 BOX_MAX，核略窄但语义不变。
+const BOX_TAP_MAX = 16;
+const BOX_FRAGMENT_GL1 = [
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform vec2 u_step;",
+  "uniform int u_radius;",
+  "varying vec2 v_uv;",
+  "void main() {",
+  "  vec4 sum = vec4(0.0);",
+  "  float count = 0.0;",
+  `  for (int i = -${BOX_TAP_MAX}; i <= ${BOX_TAP_MAX}; i++) {`,
+  "    if (i >= -u_radius && i <= u_radius) {",
+  "      sum += texture2D(u_tex, v_uv + u_step * float(i));",
+  "      count += 1.0;",
+  "    }",
+  "  }",
+  "  gl_FragColor = sum / max(count, 1.0);",
+  "}"
+].join("\n");
+
 const BACKDROP_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
@@ -306,25 +328,29 @@ const GRADIENT_FRAGMENT = [
   "  float d = (length(t) - 1.0) * min(r.x, r.y);",
   "  return clamp(0.5 - d, 0.0, 1.0);",
   "}",
+  // 局部变量不要叫 outColor：GLSL1 降级时那个名字会被映射成 gl_FragColor。
   "vec4 mixPremul(vec4 a, vec4 b, float f) {",
-  "  vec4 outColor;",
-  "  outColor.a = mix(a.a, b.a, f);",
-  "  outColor.rgb = mix(a.rgb * a.a, b.rgb * b.a, f) / max(outColor.a, 0.0001);",
-  "  return outColor;",
+  "  vec4 premul;",
+  "  premul.a = mix(a.a, b.a, f);",
+  "  premul.rgb = mix(a.rgb * a.a, b.rgb * b.a, f) / max(premul.a, 0.0001);",
+  "  return premul;",
   "}",
   "vec4 sampleStops(float t) {",
   "  vec4 c0 = u_stops[0];",
   "  float p0 = u_pos[0];",
   "  if (t <= p0) return c0;",
+  // 循环体用 if 守卫而不是 break：GLSL ES 1.00 的循环禁止 break，
+  // 写成常量上界 + 条件块两种 GLSL 都能编译。
   "  for (int i = 1; i < 8; i++) {",
-  "    if (i >= u_count) break;",
-  "    float p1 = u_pos[i];",
-  "    if (t <= p1) {",
-  "      float f = (p1 > p0) ? (t - p0) / (p1 - p0) : 0.0;",
-  "      return mixPremul(c0, u_stops[i], f);",
+  "    if (i < u_count) {",
+  "      float p1 = u_pos[i];",
+  "      if (t <= p1) {",
+  "        float f = (p1 > p0) ? (t - p0) / (p1 - p0) : 0.0;",
+  "        return mixPremul(c0, u_stops[i], f);",
+  "      }",
+  "      c0 = u_stops[i];",
+  "      p0 = p1;",
   "    }",
-  "    c0 = u_stops[i];",
-  "    p0 = p1;",
   "  }",
   "  return c0;",
   "}",
@@ -472,10 +498,38 @@ function compiledShader(gl, type, source) {
   return shader;
 }
 
-function program(gl, vertexSource, fragmentSource) {
+/**
+ * GLSL ES 3.00 → 1.00 转换。
+ *
+ * 微信小游戏主流只有 WebGL1（GLSL ES 1.00），而浏览器走 WebGL2。两套 shader 分支
+ * 会长期漂移，所以源码只维护一份 3.00 写法，编译前统一降级：
+ *   in/out → attribute/varying、outColor → gl_FragColor、texture → texture2D。
+ * WebGL2 也接受 1.00 shader，所以两个上下文走同一份转换结果。
+ */
+function toGLSL1(source, stage) {
+  let text = String(source).replace(/^#version 300 es\s*\n?/, "");
+  if (stage === "vertex") {
+    text = text.replace(/\bin\s+vec/g, "attribute vec").replace(/\bout\s+vec/g, "varying vec");
+  } else {
+    text = text.replace(/\bin\s+vec/g, "varying vec");
+    text = text.replace(/\bout\s+vec4\s+outColor\s*;\s*\n?/g, "");
+    text = text.replace(/\boutColor\b/g, "gl_FragColor");
+  }
+  // `texture(` 只在采样调用里出现；`u_texture` 这类标识符有词边界保护。
+  text = text.replace(/\btexture\s*\(/g, "texture2D(");
+  return text;
+}
+
+function program(gl, vertexSource, fragmentSource, fragmentSourceGL1 = null) {
+  // WebGL2 保留 3.00 源（动态循环更省），WebGL1 用降级源。
+  const isGL2Context = typeof gl.blitFramebuffer === "function" && typeof gl.renderbufferStorageMultisample === "function";
+  const vertex = isGL2Context ? vertexSource : toGLSL1(vertexSource, "vertex");
+  const fragment = isGL2Context
+    ? fragmentSource
+    : (fragmentSourceGL1 || toGLSL1(fragmentSource, "fragment"));
   const result = gl.createProgram();
-  gl.attachShader(result, compiledShader(gl, gl.VERTEX_SHADER, vertexSource));
-  gl.attachShader(result, compiledShader(gl, gl.FRAGMENT_SHADER, fragmentSource));
+  gl.attachShader(result, compiledShader(gl, gl.VERTEX_SHADER, vertex));
+  gl.attachShader(result, compiledShader(gl, gl.FRAGMENT_SHADER, fragment));
   gl.linkProgram(result);
   if (!gl.getProgramParameter(result, gl.LINK_STATUS)) {
     throw new Error("[typora] program 链接失败: " + gl.getProgramInfoLog(result));
@@ -839,7 +893,7 @@ export function createRectRenderer(gl, width, height) {
 
   /* ---------------- backdrop-filter: blur ---------------- */
   const backdropProgram = program(gl, BACKDROP_VERTEX, BACKDROP_FRAGMENT);
-  const boxProgram = program(gl, BACKDROP_VERTEX, BOX_FRAGMENT);
+  const boxProgram = program(gl, BACKDROP_VERTEX, BOX_FRAGMENT, BOX_FRAGMENT_GL1);
   const boxPos = gl.getAttribLocation(boxProgram, "a_pos");
   const boxTexLoc = gl.getUniformLocation(boxProgram, "u_tex");
   const boxStepLoc = gl.getUniformLocation(boxProgram, "u_step");
@@ -905,7 +959,7 @@ export function createRectRenderer(gl, width, height) {
     gl.bindTexture(gl.TEXTURE_2D, source);
     gl.uniform1i(boxTexLoc, 0);
     gl.uniform2f(boxStepLoc, stepX / targetW, stepY / targetH);
-    gl.uniform1i(boxRadiusLoc, radius);
+    gl.uniform1i(boxRadiusLoc, isGL2 ? radius : Math.min(radius, BOX_TAP_MAX));
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(boxPos);
     gl.vertexAttribPointer(boxPos, 2, gl.FLOAT, false, 0, 0);
@@ -1174,9 +1228,16 @@ export function createRectRenderer(gl, width, height) {
   // 被二值判决成台阶——默认帧缓冲的 antialias 救不到它（最后一次全屏四边形
   // 每个像素 100% 覆盖，resolve 拿不到图元边缘覆盖率）。
   // 颜色与 stencil 都必须是多重采样附件（同一 FBO 的附件 sample 数必须一致）。
-  const msaaSamples = Math.min(4, gl.getParameter(gl.SAMPLES) || 1, gl.getParameter(gl.MAX_SAMPLES) || 1);
+  // WebGL1（微信小游戏）没有多重采样渲染缓冲，也没有 blitFramebuffer：
+  // 直接画进单采样 sceneTarget，present 用全屏四边形贴回。圆角/虚线的解析覆盖率
+  // 仍然有效，只是旋转直边少了 MSAA 的 1px 过渡。
+  const isGL2 = typeof gl.blitFramebuffer === "function"
+    && typeof gl.renderbufferStorageMultisample === "function";
+  const msaaSamples = isGL2
+    ? Math.min(4, gl.getParameter(gl.SAMPLES) || 1, gl.getParameter(gl.MAX_SAMPLES) || 1)
+    : 1;
   const makeMsaaTarget = () => {
-    if (msaaSamples <= 1) return sceneTarget;
+    if (!isGL2 || msaaSamples <= 1) return sceneTarget;
     const framebuffer = gl.createFramebuffer();
     const color = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, color);
@@ -2216,6 +2277,12 @@ export function createRectRenderer(gl, width, height) {
       // 判定出图用 alpha:false 的画布，默认帧缓冲格式与 RGBA8 渲染缓冲不兼容，
       // blit 会 INVALID_OPERATION（整幅黑）；那条路径保留「解析到纹理 + 贴四边形」。
       const directBlit = mainTarget !== sceneTarget && gl.getContextAttributes()?.alpha !== false;
+      // 合成四边形要画到**默认帧缓冲**。GL2 里 resolveScene() 会把绑定切到 null，
+      // GL1 没有 resolve 这一步，不显式绑定就会把四边形画回 sceneTarget（屏幕全黑）。
+      if (!directBlit) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, width, height);
+      }
       if (!directBlit) {
         // 单采样纹理不能 blit 到多重采样默认帧缓冲，仍贴全屏四边形。
         if (mainTarget !== sceneTarget) resolveScene();

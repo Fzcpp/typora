@@ -12,6 +12,7 @@
 import { createRustBackend } from "../layout/rust-backend.js";
 import { createTextMeasure } from "../text/measure.js";
 import { createRectRenderer } from "../gl/renderer.js";
+import { createGLContext, wantsGL1 } from "../gl/context.js";
 import { createScenePainter } from "./scene.js";
 import { cssStyleOf } from "./css.js";
 import { resolveViewportUnits } from "../layout/rust-backend.js";
@@ -71,9 +72,11 @@ async function loadCompat(base, bundle) {
 export async function startTypora(options = {}) {
   const {
     compatBase, compatBundle = null, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js",
-    installGlobals = true
+    installGlobals = true,
+    platform: providedPlatform = null,
+    compat: providedCompat = null
   } = options;
-  if (!compatBase) throw new Error("[typora] 缺少 compatBase");
+  if (!providedCompat && !compatBase) throw new Error("[typora] 缺少 compatBase");
   if (!wasmUrl) throw new Error("[typora] 缺少 wasmUrl");
 
   // 前缀是相对**页面**写的（../src、../compat/src），而动态 import 会按
@@ -90,7 +93,7 @@ export async function startTypora(options = {}) {
     .then((bytes) => WebAssembly.instantiate(bytes, {}))
     .then((result) => result.instance);
   const scriptPromise = fetch(scriptUrl).then((response) => response.text());
-  const compat = await loadCompat(compatUrl, compatBundle);
+  const compat = providedCompat || await loadCompat(compatUrl, compatBundle);
   const compiled = await compiledPromise;
   // 视口必须是**实时窗口尺寸**：它同时喂布局（vw/vh、居中）、画布大小与绘制。
   // 以前优先取 compiled.viewport——那是构建时烘焙的 800×997，于是所有访客都按那个尺寸排，
@@ -109,15 +112,12 @@ export async function startTypora(options = {}) {
   canvas.style.height = canvas.height + "px";
   canvas.style.display = "block";
   document.body.appendChild(canvas);
-  const gl = canvas.getContext("webgl2", {
-    // alpha:false 保持不变：整帧画在离屏 FBO（RGBA8）里，backdrop 的整帧快照从那个
-    // FBO 走 copyTexSubImage2D（GPU 侧拷贝），不需要默认帧缓冲带 alpha 通道。
-    alpha: false, antialias: true, depth: false, stencil: true, premultipliedAlpha: false, preserveDrawingBuffer: true
-  });
-  if (!gl) throw new Error("[typora] WebGL2 不可用");
+  // WebGL2 优先；微信小游戏等只有 WebGL1 的环境自动降级（MSAA/blit 由渲染器按能力关闭）。
+  const { gl } = createGLContext(canvas, { forceGL1: wantsGL1() });
+  if (!gl) throw new Error("[typora] WebGL 不可用");
 
   // 2) 平台 + 兼容层启动：DOM shim、级联、canvas 节点。
-  const platform = compat.createBrowserPlatform({ win: window, doc: document });
+  const platform = providedPlatform || compat.createBrowserPlatform({ win: window, doc: document });
   const booted = compat.boot({ platform, compiled, installGlobals });
   const root = booted.root;
 

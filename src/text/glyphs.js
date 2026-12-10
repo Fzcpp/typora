@@ -32,29 +32,28 @@ const BUCKETS = 4;
  */
 let goldenLines = null;
 let goldenAdvances = null;
-if (typeof document !== "undefined") {
-  const renderCase = /\/out\/render\/([^/]+)\/(?:index\.html)?$/.exec(String(document.baseURI || ""));
-  if (renderCase) {
-    try {
-      const response = await fetch(new URL("../../../golden/" + renderCase[1] + ".json", document.baseURI));
-      if (response.ok) {
-        const doc = await response.json();
-        goldenLines = [];
-        goldenAdvances = new Map();
-        for (const node of doc.nodes || []) {
-          for (const line of node.lines || []) {
-            if (line && typeof line.text === "string" && Number.isFinite(Number(line.baseline))) {
-              goldenLines.push({ text: line.text, baseline: Number(line.baseline) });
-            }
-          }
-          for (const item of node.inline || []) {
-            if (item.type === "text" && item.text && Array.isArray(item.advances)) {
-              goldenAdvances.set(item.text, item.advances);
-            }
-          }
-        }
+
+/**
+ * 注入判定出图的真值表（Chrome 的逐字符 advance 与真实基线）。
+ *
+ * 以前这里是模块顶层 `await fetch(...)`——顶层 await 让运行时打不成小游戏要求的
+ * IIFE/CommonJS 包。改成由出图页（它本来就 fetch 过 golden.json）显式注入。
+ */
+export function setGoldenDoc(doc) {
+  if (!doc) return;
+  goldenLines = [];
+  goldenAdvances = new Map();
+  for (const node of doc.nodes || []) {
+    for (const line of node.lines || []) {
+      if (line && typeof line.text === "string" && Number.isFinite(Number(line.baseline))) {
+        goldenLines.push({ text: line.text, baseline: Number(line.baseline) });
       }
-    } catch { /* 没有真值表就退回 canvas 口径，不让出图失败 */ }
+    }
+    for (const item of node.inline || []) {
+      if (item.type === "text" && item.text && Array.isArray(item.advances)) {
+        goldenAdvances.set(item.text, item.advances);
+      }
+    }
   }
 }
 

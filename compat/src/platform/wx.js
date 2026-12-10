@@ -1,0 +1,196 @@
+import { assertPlatform, normalizeTouch } from './interface.js';
+
+/**
+ * WeChat mini-game platform (WebGL2).
+ *
+ * 与浏览器实现的差别只有「宿主能力」：画布、rAF、存储、网络、图片、音频都走 `wx.*`。
+ * 布局/绘制/事件层完全共享——这正是平台契约存在的意义。
+ *
+ * 设计约定：
+ *   - `createCanvas()` 第一次调用返回**上屏画布**（wx 的语义），之后是离屏画布。
+ *   - 网络统一走 `request()`，返回 `{ statusCode, data }`；二进制用 arraybuffer。
+ *   - 小游戏没有 DOM 探针，`fontLineHeight()` 返回 null，度量退回 canvas。
+ */
+export function createWxPlatform(options = {}) {
+  const wx = options.wx || globalThis.wx;
+  if (!wx) throw new Error('[platform:wx] requires wx');
+
+  const listeners = {
+    touchstart: new Set(),
+    touchmove: new Set(),
+    touchend: new Set(),
+    keydown: new Set(),
+    show: new Set(),
+    hide: new Set()
+  };
+  const emit = (type, payload) => { for (const fn of listeners[type] || []) fn(payload); };
+
+  let systemInfo = null;
+  const info = () => {
+    if (!systemInfo) {
+      systemInfo = typeof wx.getSystemInfoSync === 'function'
+        ? wx.getSystemInfoSync()
+        : { windowWidth: 375, windowHeight: 667, screenWidth: 375, screenHeight: 667, pixelRatio: 2, platform: 'devtools' };
+    }
+    return systemInfo;
+  };
+
+  let screenCanvas = null;
+  const platform = {
+    name: 'wx',
+    strict: true,
+
+    createCanvas(width = 1, height = 1) {
+      const canvas = wx.createCanvas();
+      canvas.width = Math.max(1, width | 0);
+      canvas.height = Math.max(1, height | 0);
+      if (!screenCanvas) screenCanvas = canvas;
+      return canvas;
+    },
+
+    /** 小游戏没有 DOM，行盒高度由 canvas 度量兜底。 */
+    fontLineHeight() { return null; },
+
+    getSystemInfoSync() {
+      const sys = info();
+      return {
+        screenWidth: sys.screenWidth,
+        screenHeight: sys.screenHeight,
+        windowWidth: sys.windowWidth,
+        windowHeight: sys.windowHeight,
+        pixelRatio: Number(sys.pixelRatio) || 1,
+        // 小游戏基本是触摸设备；鼠标模拟只在开发者工具里出现。
+        pointerCoarse: true,
+        platform: sys.platform || 'wx',
+        benchmarkLevel: Number(sys.benchmarkLevel) || 0
+      };
+    },
+
+    onTouchStart(cb) { listeners.touchstart.add(cb); },
+    onTouchMove(cb) { listeners.touchmove.add(cb); },
+    onTouchEnd(cb) { listeners.touchend.add(cb); },
+    onKeyDown(cb) { listeners.keydown.add(cb); },
+    onShow(cb) { listeners.show.add(cb); },
+    onHide(cb) { listeners.hide.add(cb); },
+
+    setStorageSync(key, value) {
+      try { wx.setStorageSync(String(key), value); } catch { /* 存储满/隐私模式 */ }
+    },
+    getStorageSync(key) {
+      try {
+        const value = wx.getStorageSync(String(key));
+        return value === undefined || value === null ? '' : value;
+      } catch { return ''; }
+    },
+    removeStorageSync(key) {
+      try { wx.removeStorageSync(String(key)); } catch { /* 忽略 */ }
+    },
+
+    async request(url, requestOptions = {}) {
+      const binary = requestOptions.binary === true;
+      const local = await readPackagedFile(wx, url, binary);
+      if (local !== undefined) return { statusCode: 200, data: local };
+      return await new Promise((resolve, reject) => {
+        wx.request({
+          url: String(url),
+          method: requestOptions.method || 'GET',
+          data: requestOptions.body,
+          header: requestOptions.headers || {},
+          responseType: binary ? 'arraybuffer' : 'text',
+          success: (response) => resolve({ statusCode: response.statusCode, data: response.data }),
+          fail: (error) => reject(new Error('[platform:wx] request 失败: ' + (error && error.errMsg ? error.errMsg : JSON.stringify(error))))
+        });
+      });
+    },
+
+    createAudio(src) {
+      const audio = wx.createInnerAudioContext();
+      audio.src = String(src || '');
+      return {
+        play() { audio.play(); },
+        stop() { try { audio.stop(); } catch { /* 未就绪 */ } },
+        setVolume(value) { audio.volume = Math.max(0, Math.min(1, Number(value) || 0)); },
+        destroy() { try { audio.destroy(); } catch { /* 已销毁 */ } }
+      };
+    },
+
+    postMessage() { return false; },
+    isEmbedded() { return false; },
+
+    getLaunchQuery() {
+      try {
+        const launch = typeof wx.getLaunchOptionsSync === 'function' ? wx.getLaunchOptionsSync() : null;
+        return (launch && launch.query) || {};
+      } catch { return {}; }
+    },
+
+    toTempFilePath(canvas, options = {}) {
+      return new Promise((resolve) => {
+        if (typeof wx.canvasToTempFilePath !== 'function') { resolve(''); return; }
+        wx.canvasToTempFilePath({
+          canvas,
+          fileType: options.type === 'image/jpeg' ? 'jpg' : 'png',
+          success: (result) => resolve(result.tempFilePath),
+          fail: () => resolve('')
+        });
+      });
+    },
+
+    /** 小游戏侧目前不暴露 WebGL 扩展信息，渲染器会对 null 做兜底。 */
+    getGPU() { return null; },
+
+    now() { return Date.now(); },
+
+    loadImage(src) {
+      return new Promise((resolve) => {
+        const image = wx.createImage();
+        image.onload = () => resolve({
+          image,
+          width: image.width || image.naturalWidth || 0,
+          height: image.height || image.naturalHeight || 0
+        });
+        image.onerror = () => resolve(null);
+        image.src = String(src == null ? '' : src);
+      });
+    },
+
+    raf(cb) {
+      if (typeof requestAnimationFrame === 'function') return requestAnimationFrame(cb);
+      return setTimeout(() => cb(Date.now()), 16);
+    },
+    caf(id) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+      else clearTimeout(id);
+    }
+  };
+
+  if (typeof wx.onTouchStart === 'function') wx.onTouchStart((event) => emit('touchstart', normalizeTouch(event)));
+  if (typeof wx.onTouchMove === 'function') wx.onTouchMove((event) => emit('touchmove', normalizeTouch(event)));
+  if (typeof wx.onTouchEnd === 'function') wx.onTouchEnd((event) => emit('touchend', normalizeTouch(event)));
+  if (typeof wx.onTouchCancel === 'function') wx.onTouchCancel((event) => emit('touchend', normalizeTouch(event)));
+  if (typeof wx.onShow === 'function') wx.onShow((event) => emit('show', event || { timeStamp: Date.now() }));
+  if (typeof wx.onHide === 'function') wx.onHide(() => emit('hide', { timeStamp: Date.now() }));
+
+  return assertPlatform(platform);
+}
+
+/**
+ * 小游戏包里读取本地文件（compiled.json / game.iife.js / *.wasm 会打进包）。
+ * 读取失败返回 undefined，让调用方退回网络请求。
+ */
+async function readPackagedFile(wx, url, binary) {
+  const text = String(url || '');
+  if (!/^(\.\/|\/)?[^:]+$/.test(text) || /^https?:/i.test(text)) return undefined;
+  const fs = typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
+  if (!fs) return undefined;
+  const candidates = [text.replace(/^\.\//, ''), text.replace(/^\/+/, '')];
+  for (const file of candidates) {
+    try {
+      const data = fs.readFileSync(file, binary ? undefined : 'utf8');
+      return data;
+    } catch { /* 换下一个候选路径 */ }
+  }
+  return undefined;
+}
+
+export default createWxPlatform;

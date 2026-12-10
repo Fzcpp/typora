@@ -89,6 +89,10 @@ const goldenViewport = (() => {
   try { return JSON.parse(readFileSync(goldenFile, "utf8")).viewport || null; } catch { return null; }
 })();
 const page = await browser.newPage({ viewport: goldenViewport || { width: 800, height: 600 }, deviceScaleFactor: 1 });
+// TYPORA_GL1=1：强制走 WebGL1 后端（微信小游戏路径），用来跑同一套判定集。
+if (process.env.TYPORA_GL1 === "1") {
+  await page.addInitScript(() => { globalThis.__typoraForceWebGL1 = true; });
+}
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });
