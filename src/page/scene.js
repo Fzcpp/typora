@@ -209,7 +209,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       return compose(parentWorld, aboutOrigin([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f], [origin.x, origin.y], geometry));
     };
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, parentItem = null) => {
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, parentItem = null, fixedGroup = null) => {
       if (!isElement(node)) return;
       let style = styleOfNode(node);
       // display:none 的整棵子树都不画：子元素的 display 也救不回来。
@@ -259,6 +259,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const contentBox = node.contentLayout
         ? [node.contentLayout.x, node.contentLayout.y, node.contentLayout.w, node.contentLayout.h]
         : geometry;
+      const ownFixed = String(style.position || "").trim().toLowerCase() === "fixed";
+      const group = ownFixed ? node : fixedGroup;
       if (visible) {
         const item = {
           node, geometry, content: contentBox, style, clipChain: clips,
@@ -266,7 +268,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
           // 只传**祖先**累积透明度；本元素自己的 opacity 由 renderer.draw 乘，避免重复。
           ancestorOpacity: inheritedOpacity,
           inlineLevel: ownInline || insideInline,
-          positioned: insidePositioned || isPositioned(style)
+          positioned: insidePositioned || isPositioned(style),
+          // 同一个 fixed 子树放进同一段静态纹理：HUD 文本变化只重建 HUD 段，
+          // 不会连带把整屏的进度条/工具栏/卡槽一起重画。
+          fixedGroup: group
         };
         items.push(item);
         itemByNode.set(node, item);
@@ -299,9 +304,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const kids = (node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world, parentItem);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world, parentItem, group);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world, parentItem);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world, parentItem, group);
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
@@ -703,7 +708,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         if (run) { segments.push(run); run = null; }
         segments.push({ liveItem: item });
       } else {
-        if (!run) run = { items: [] };
+        if (run && run.group !== item.fixedGroup) { segments.push(run); run = null; }
+        if (!run) run = { items: [], group: item.fixedGroup };
         run.items.push(item);
       }
     }
