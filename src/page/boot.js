@@ -18,9 +18,29 @@ import { resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
 import { createBackgroundImageRegistry } from "./background-images.js";
 
-/** 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。 */
-async function loadCompat(base) {
+/**
+ * 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。
+ * 给了 bundle 就只 import 一个文件（首屏少 8 个请求），否则回退到逐模块 import。
+ */
+async function loadCompat(base, bundle) {
   const at = base.replace(/\/+$/, "");
+  if (bundle) {
+    const m = await import(new URL(bundle, document.baseURI).href);
+    return {
+      boot: m.boot,
+      createBrowserPlatform: m.createBrowserPlatform,
+      registerBackend: m.registerBackend,
+      setDefaultBackend: m.setDefaultBackend,
+      layout: m.layout,
+      setLayoutHost: m.setLayoutHost,
+      isDirty: m.isDirty,
+      layoutStyleOf: m.layoutStyleOf,
+      createInput: m.createInput,
+      transformMatrix: m.transformMatrix,
+      transformOrigin: m.transformOrigin,
+      tickAnimations: m.tickAnimations,
+    };
+  }
   const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule, transformModule, animationModule] = await Promise.all([
     import(at + "/boot.js"),
     import(at + "/platform/browser.js"),
@@ -44,13 +64,13 @@ async function loadCompat(base) {
     createInput: eventModule.createInput,
     transformMatrix: transformModule.transformMatrix,
     transformOrigin: transformModule.transformOrigin,
-    tickAnimations: animationModule.tickAnimations
+    tickAnimations: animationModule.tickAnimations,
   };
 }
 
 export async function startTypora(options = {}) {
   const {
-    compatBase, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js",
+    compatBase, compatBundle = null, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js",
     installGlobals = true
   } = options;
   if (!compatBase) throw new Error("[typora] 缺少 compatBase");
@@ -70,7 +90,7 @@ export async function startTypora(options = {}) {
     .then((bytes) => WebAssembly.instantiate(bytes, {}))
     .then((result) => result.instance);
   const scriptPromise = fetch(scriptUrl).then((response) => response.text());
-  const compat = await loadCompat(compatUrl);
+  const compat = await loadCompat(compatUrl, compatBundle);
   const compiled = await compiledPromise;
   // 视口必须是**实时窗口尺寸**：它同时喂布局（vw/vh、居中）、画布大小与绘制。
   // 以前优先取 compiled.viewport——那是构建时烘焙的 800×997，于是所有访客都按那个尺寸排，
