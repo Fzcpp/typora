@@ -6,6 +6,7 @@ import {
   cancelAnimationsFor,
   interpolateTransform,
   resolveEasing,
+  setReducedMotion,
   tickAnimations
 } from '../src/ui/animation.js';
 
@@ -20,9 +21,38 @@ function makeNode(base = {}) {
 }
 
 afterEach(() => {
+  setReducedMotion(false);
   for (const node of createdNodes) cancelAnimationsFor(node);
   createdNodes.length = 0;
   cancelAllAnimations();
+});
+
+test('reduced-motion 不禁用 Element.animate（飞牌弧线仍要可见）', () => {
+  setReducedMotion(true);
+  const node = makeNode();
+  const anim = node.animate([
+    { transform: 'translate(0px, 0px) scale(1) rotate(0deg)', opacity: 1 },
+    { transform: 'translate(50px, -15px) scale(1.08) rotate(10deg)', opacity: 1, offset: 0.52 },
+    { transform: 'translate(100px, -30px) scale(0.64) rotate(0deg)', opacity: 0.95 }
+  ], { duration: 340, easing: 'cubic-bezier(.3,.72,.26,1)', fill: 'forwards' });
+
+  tick(1000);
+  tick(1170);
+  assert.equal(anim.playState, 'running', 'WAAPI 不应被压缩成即时动画');
+  assert.ok(node._animatedStyle && node._animatedStyle.transform.includes('translate('));
+  tick(1400);
+  assert.equal(anim.playState, 'finished');
+});
+
+test('reduced-motion 仍会压缩 CSS animation / transition', () => {
+  setReducedMotion(true);
+  const node = makeNode();
+  // createAnimation 的 CSS 标记在 tree.js 里设置；这里模拟同样的内部标记。
+  const anim = node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200 });
+  anim._cssAnimation = true;
+  tick(2000);
+  assert.equal(anim.playState, 'finished');
+  assert.equal(node._animatedStyle, undefined);
 });
 
 test('飞牌数组关键帧：逐函数插值 + onfinish + fill:forwards', async () => {

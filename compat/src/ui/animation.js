@@ -842,7 +842,13 @@ export class Animation {
   get currentTime() { return this._time; }
   get startTime() { return this._startTime; }
   /** Reduced motion, or a <=1ms animation, is over in a single tick. */
-  get _instant() { return REDUCED_MOTION || (this.duration > 0 && this.duration <= 1); }
+  /**
+   * Reduced motion, or a <=1ms animation, is over in a single tick.
+   * 只对 CSS animation / transition 生效：原版浏览器不会因为系统「减少动态效果」
+   * 禁用 `Element.animate()`；羊了个羊的飞牌弧线就是 WAAPI，之前被一并压成
+   * 0.01ms，牌直接出现在卡槽里（reduced-motion 用户看不到飞行）。
+   */
+  get _instant() { return (REDUCED_MOTION && (this._cssAnimation || this._transition)) || (this.duration > 0 && this.duration <= 1); }
 
   /**
    * CSS animation events are separate from Web Animations' `onfinish`:

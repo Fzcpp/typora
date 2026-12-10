@@ -17,6 +17,7 @@
     "render:all": "node tools/render-all.mjs",
     "check:page": "node tools/page-diff.mjs",
     "check:frame": "node tools/frame-budget.mjs",
+    "check:fly": "node tools/fly-animation.mjs",
     "check:viewport": "node tools/viewport-adapt.mjs",
     "build:game": "node tools/build-game.mjs"
   },
