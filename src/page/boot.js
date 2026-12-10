@@ -61,8 +61,17 @@ export async function startTypora(options = {}) {
   // 统一先按 document.baseURI 解成绝对 URL。
   const compatUrl = new URL(String(compatBase).replace(/\/+$/, "") + "/", document.baseURI).href;
   const wasmHref = new URL(wasmUrl, document.baseURI).href;
+  // 三份资源互不依赖：一开始就并行下载（wasm 连编译也并行），不要串在兼容层 import 后面。
+  // 以前 compiled.json 与 wasm 都要等 compat 的 9 个模块 import 完才开始请求，
+  // 游戏 bundle 更要等到最后一步才 fetch，首屏白等两个 RTT 以上。
+  const compiledPromise = fetch(compiledUrl).then((response) => response.json());
+  const wasmInstancePromise = fetch(wasmHref)
+    .then((response) => response.arrayBuffer())
+    .then((bytes) => WebAssembly.instantiate(bytes, {}))
+    .then((result) => result.instance);
+  const scriptPromise = fetch(scriptUrl).then((response) => response.text());
   const compat = await loadCompat(compatUrl);
-  const compiled = await (await fetch(compiledUrl)).json();
+  const compiled = await compiledPromise;
   // 视口必须是**实时窗口尺寸**：它同时喂布局（vw/vh、居中）、画布大小与绘制。
   // 以前优先取 compiled.viewport——那是构建时烘焙的 800×997，于是所有访客都按那个尺寸排，
   // 窗口比它宽时右边整片黑、3D 画布也不跟着缩放。compiled.viewport 只留作无 window 的兜底。
@@ -92,9 +101,8 @@ export async function startTypora(options = {}) {
   const booted = compat.boot({ platform, compiled, installGlobals });
   const root = booted.root;
 
-  // 3) 布局换成 Rust 内核。
-  const bytes = await (await fetch(wasmHref)).arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
+  const instance = await wasmInstancePromise;
   const api = instance.exports;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -167,6 +175,8 @@ export async function startTypora(options = {}) {
 
   let forceLayout = true;
   let forcePaint = true;
+  // UI 图层重画标记：背景图解码完成、refresh、resize 会改 UI 像素但树不一定脏。
+  let forceUi = true;
   // 计数器给 tools/frame-budget.mjs：这条门要能区分「重排」与「重绘」，
   // 否则看不到「每帧全量重排」这种病（曾经空闲帧 43ms、一次点击触发 7 帧）。
   let layouts = 0;
@@ -178,7 +188,7 @@ export async function startTypora(options = {}) {
   const backgroundImages = createBackgroundImageRegistry({
     renderer,
     readStyle: styleOfNode,
-    onTextureReady: () => { forcePaint = true; }
+    onTextureReady: () => { forcePaint = true; forceUi = true; }
   });
   // 首屏各扫一遍：编译树（HTML 内联 url）与活树（级联结果，含 CSS 规则里的 url），URL 去重。
   backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
@@ -208,8 +218,10 @@ export async function startTypora(options = {}) {
         background,
         skipText: paintFlags.skipText === true,
         skipBoxes: paintFlags.skipBoxes === true,
+        redrawUi: forceUi,
         treeDirty
       });
+      forceUi = false;
       paints += 1;
       // 画布内容由外部动画驱动：下一帧继续画，但**不**重排。
       forcePaint = lastFrame.dynamic === true;
@@ -253,7 +265,7 @@ export async function startTypora(options = {}) {
     mode: "gl2-page",
     canvas, gl, get renderer() { return renderer; }, root, dom: booted.dom, platform, input,
     viewport, compiled, backgroundImages,
-    refresh() { forceLayout = true; forcePaint = true; },
+    refresh() { forceLayout = true; forcePaint = true; forceUi = true; },
     resize: applyResize,
     get lastFrame() { return lastFrame; },
     get stats() { return { layouts, paints }; }
@@ -263,7 +275,7 @@ export async function startTypora(options = {}) {
   const scope = { ...booted.dom.globals, window: booted.dom.window, document: booted.dom.document };
   const names = Object.keys(scope).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const source = await (await fetch(scriptUrl)).text();
+  const source = await scriptPromise;
   const run = new AsyncFunction(...names, source);
   try {
     await run(...names.map((name) => scope[name]));
