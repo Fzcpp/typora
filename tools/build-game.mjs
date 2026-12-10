@@ -153,9 +153,9 @@ writeFileSync(path.join(outDir, "index.html"), [
     "<link rel=\"modulepreload\" href=\"../src/gl/renderer.js\">",
     "<link rel=\"modulepreload\" href=\"../src/page/scene.js\">"
   ]),
-  "<link rel=\"preload\" href=\"./compiled.json\" as=\"fetch\">",
-  "<link rel=\"preload\" href=\"../layout_kernel.wasm\" as=\"fetch\">",
-  "<link rel=\"preload\" href=\"./game.iife.js\" as=\"fetch\">",
+  "<link rel=\"preload\" href=\"./compiled.json\" as=\"fetch\" crossorigin=\"anonymous\">",
+  "<link rel=\"preload\" href=\"../layout_kernel.wasm\" as=\"fetch\" crossorigin=\"anonymous\">",
+  "<link rel=\"preload\" href=\"./game.iife.js\" as=\"fetch\" crossorigin=\"anonymous\">",
   "</head>",
   "<body>",
   "<script type=\"module\" src=\"./typora-boot.js\"></script>",

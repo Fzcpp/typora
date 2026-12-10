@@ -296,27 +296,34 @@ export function defaultDisplay(tag) {
 export class ClassList {
   constructor(node) { this.node = node; }
   add(...names) {
-    const layout = names.some((name) => name && LAYOUT_CLASSES.has(String(name)));
-    for (const name of names) {
-      if (name) this.node._classes.add(String(name));
-    }
+    const next = names.map((name) => String(name || '')).filter((name) => name && !this.node._classes.has(name));
+    if (!next.length) return;
+    const layout = next.some((name) => LAYOUT_CLASSES.has(name));
+    for (const name of next) this.node._classes.add(name);
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
   }
   remove(...names) {
-    const layout = names.some((name) => name && LAYOUT_CLASSES.has(String(name)));
-    for (const name of names) this.node._classes.delete(String(name));
+    const next = names.map((name) => String(name || '')).filter((name) => name && this.node._classes.has(name));
+    if (!next.length) return;
+    const layout = next.some((name) => LAYOUT_CLASSES.has(name));
+    for (const name of next) this.node._classes.delete(name);
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
   }
   contains(name) { return this.node._classes.has(String(name)); }
   toggle(name, force) {
-    const on = force === undefined ? !this.contains(name) : !!force;
-    if (on) this.add(name); else this.remove(name);
+    const value = String(name);
+    const on = force === undefined ? !this.contains(value) : !!force;
+    // 与浏览器一致：状态没变就不写 DOM，也不触发样式失效。
+    // 羊了个羊的 renderTray 每次都会对 7 个槽位 toggle('matched', …)，旧实现
+    // 每点一次牌都把 7 个槽位的 computed style 全部作废，扫描/重收多花 6–7ms。
+    if (on === this.contains(value)) return on;
+    if (on) this.add(value); else this.remove(value);
     return on;
   }
   replace(oldName, newName) {
-    if (!this.contains(oldName)) return false;
+    if (!this.contains(oldName) || this.contains(newName)) return false;
     this.remove(oldName);
     this.add(newName);
     return true;
@@ -411,6 +418,11 @@ export class Style {
           : null;
         const from = spec ? layoutStyleOf(target.node)[key] : undefined;
         target._values[key] = value;
+        // 运行时背景图扫描只需要知道「这个节点内联写过 url(...)」；把判断放在
+        // setter 里，扫描时就不必为 185 个节点逐个走 style Proxy（首帧冷路径 ~6ms）。
+        if (key === 'backgroundImage' || key === 'background') {
+          target.node._inlineBackground = String(value == null ? '' : value).includes('url(');
+        }
         // 运行时写入就是真内联：boot 期由规则派生出来的同一个键，从此按内联算。
         target.node._bootRuleKeys?.delete(key);
         target.node.markDirty(LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
@@ -1892,7 +1904,7 @@ export class UINode {
     // The cascade is cached per node. A class or attribute change has to drop it,
     // otherwise `paint` keeps using the style from before the change: a clicked
     // button toggled its class and the canvas showed the old frame forever.
-    if (kind === 'style') this.invalidateComputed();
+    if (kind === 'style') { this._styleSource = true; this.invalidateComputed(); }
     this._paintSource = true;
   }
 
@@ -1907,6 +1919,7 @@ export class UINode {
   clearDirty() {
     this.dirty.layout = false;
     this.dirty.paint = false;
+    this._styleSource = false;
   }
 
   toJSON() {

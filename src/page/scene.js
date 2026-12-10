@@ -80,6 +80,7 @@ function clearDirtyTree(node) {
     dirty.paint = false;
   }
   node._paintSource = false;
+  node._styleSource = false;
   const kids = node._children || node.children;
   if (!kids) return;
   for (const kid of kids) clearDirtyTree(kid);

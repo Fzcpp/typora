@@ -107,8 +107,20 @@ export function createBackgroundImageRegistry({ renderer, readStyle = () => ({})
       const walk = (node) => {
         if (!node || node.nodeType === 3) return;
         if (node._paintSource === true) {
-          for (const url of urlsOfBackground(styleReader(node))) {
-            if (register(url)) scheduled += 1;
+          // 运行时背景图几乎都是内联写进去的（卡槽/暂存区图标）；_inlineBackground
+          // 由 Style setter 维护，避免为每个节点读一次 style Proxy。
+          if (node._inlineBackground === true) {
+            const inline = node.style ? node.style.backgroundImage : "";
+            if (typeof inline === "string" && inline.includes("url(")) {
+              for (const url of urlsOfBackground({ backgroundImage: inline })) {
+                if (register(url)) scheduled += 1;
+              }
+            }
+          }
+          if (node._styleSource === true) {
+            for (const url of urlsOfBackground(styleReader(node))) {
+              if (register(url)) scheduled += 1;
+            }
           }
         }
         const kids = node._children || node.children;
