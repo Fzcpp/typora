@@ -107,6 +107,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   // 静态 UI 的绘制清单跨帧复用：只有树里出现脏标记时才重新收集样式/文字/变换。
   let cachedItems = null;
   let cachedTextPlan = null;
+  // 静态 UI 图层（见 paint 里的 cut 逻辑）。
+  let uiLayerTexture = null;
+  let uiLayerAtlasVersion = -1;
 
   const textureForImage = (src) => {
     if (!src) return null;
@@ -255,6 +258,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       collect(root, [], false, false, "#000", 1, IDENTITY);
       cachedItems = items;
       cachedTextPlan = textPlan;
+      uiLayerTexture = null;
     }
 
     // 文字图集一次上传：所有行共享同一张纹理。
@@ -272,10 +276,11 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     // 外部驱动的画布（three.js 的 #stage）：它的内容每帧都在变，但我们收不到 DOM 改动，
     // 所以不能靠脏标记判断——由这里告诉帧循环「下一帧还要画，但不用重排」。
     // 少了这条，首页的 3D 场景会被冻在第一帧（页面级像素差 0.50% → 65%）。
-    const dynamic = items.some((item) => {
+    const isCanvasNode = (item) => {
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
       return tag === "canvas" && !!(item.node.attrs && item.node.attrs.canvasRef);
-    });
+    };
+    const dynamic = items.some(isCanvasNode);
 
     const glyphsFor = (item) => {
       if (skipText) return null;
@@ -317,14 +322,41 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     // 曾经照搬 render-golden 的两阶段（先所有块背景、再所有文字），在黄金用例上没问题，
     // 但真实页面里「前一个兄弟的文字」会画到「后一个兄弟的背景」之上——羊了个羊的标题
     // 幽灵一样透到关卡卡上面。Chrome 是按树序逐个元素绘制的。
-    for (const item of items) {
-      if (item.positioned) continue;
-      drawItem(item);
+    const order = [];
+    for (let index = 0; index < items.length; index += 1) if (!items[index].positioned) order.push(index);
+    for (let index = 0; index < items.length; index += 1) if (items[index].positioned) order.push(index);
+
+    // 静态 UI 图层：以绘制序列里**最后一个动态项**为界（canvas 每帧在变；
+    // backdrop-filter 要采样当前画面），它之后的项与帧内容无关，只需画一次。
+    const hasBackdrop = (item) => {
+      const raw = item.style.backdropFilter || item.style.WebkitBackdropFilter;
+      return Boolean(raw && /blur\(/i.test(raw));
+    };
+    const isCanvasItem = (item) => {
+      const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
+      return tag === "canvas" && !!(item.node.attrs && item.node.attrs.canvasRef);
+    };
+    let cut = -1;
+    for (let at = 0; at < order.length; at += 1) {
+      if (isCanvasItem(items[order[at]]) || hasBackdrop(items[order[at]])) cut = at;
     }
-    // 定位盒压在普通流之上（z-index 升序由 collect 保证）。
-    for (const item of items) {
-      if (!item.positioned) continue;
-      drawItem(item);
+    const layerable = !skipText && !skipBoxes && options.uiLayer !== false
+      && globalThis.__typoraNoLayer !== true
+      && cut >= 0 && cut < order.length - 1;
+    if (!layerable) uiLayerTexture = null;
+
+    if (layerable) {
+      if (!uiLayerTexture || options.redrawUi === true || uiLayerAtlasVersion !== atlas.version) {
+        renderer.beginLayer();
+        for (let at = cut + 1; at < order.length; at += 1) drawItem(items[order[at]]);
+        uiLayerTexture = renderer.endLayer();
+        uiLayerAtlasVersion = atlas.version;
+      }
+      for (let at = 0; at <= cut; at += 1) drawItem(items[order[at]]);
+      renderer.drawLayer(uiLayerTexture);
+      drawn = items.length;
+    } else {
+      for (const index of order) drawItem(items[index]);
     }
     // 画完清脏。
     //
@@ -337,7 +369,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     renderer.present();
     // 树没脏时不需要走整棵树清标记（每帧少一次全树遍历）。
     if (treeDirty) clearDirtyTree(root);
-    return { drawn, items: items.length, texts: textPlan.length, cells: atlas.size, overflow: atlas.overflow, dynamic };
+    return {
+      drawn, items: items.length, texts: textPlan.length, cells: atlas.size,
+      overflow: atlas.overflow, dynamic, layer: layerable, atlas: atlas.usage
+    };
   }
 
   return { paint };

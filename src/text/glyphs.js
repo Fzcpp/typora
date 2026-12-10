@@ -15,7 +15,11 @@
 
 import { parseColorAlpha } from "../background.js";
 
-const DEFAULT_PAGE = 2048;
+// 图集默认 1024²：实测羊了个羊关卡内只用掉 217/2048 行、最宽 1398px，
+// 2048² 的 RGBA 白白占 16MB（JS 画布 + 显存各一份）。装不下时 reset() 会自动翻倍，
+// 所以小页面省内存、大页面仍安全。
+const DEFAULT_PAGE = 1024;
+const MAX_PAGE = 2048;
 const PAD = 2;
 const BUCKETS = 4;
 
@@ -232,14 +236,18 @@ export function textFillOf(style = {}) {
 }
 
 export function createGlyphAtlas(options = {}) {
-  const page = Math.max(256, options.page || DEFAULT_PAGE);
+  let page = Math.max(256, options.page || DEFAULT_PAGE);
   const canvas = document.createElement("canvas");
   canvas.width = page;
   canvas.height = page;
   const ctx = canvas.getContext("2d", { alpha: true });
-  ctx.textAlign = "left";
-  ctx.textBaseline = "alphabetic";
-  ctx.fillStyle = "#ffffff";
+  const resetContext = () => {
+    // 改 canvas 尺寸会重置 2D 上下文状态（字体/对齐/颜色都要重新设）。
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = "#ffffff";
+  };
+  resetContext();
 
   const cells = new Map();
   const metricCache = new Map();
@@ -466,6 +474,14 @@ export function createGlyphAtlas(options = {}) {
 
   /** 清空图集重来：颜色进缓存键后 cell 数会成倍增长，溢出后要有一次重新光栅化的机会。 */
   const reset = () => {
+    // 上次真的溢出过、且还有增长空间：先把画布翻倍，否则清空后下一帧还会溢出，
+    // 变成每帧重新光栅化（图集越大越贵）。
+    if (overflow > 0 && page < MAX_PAGE) {
+      page = Math.min(MAX_PAGE, page * 2);
+      canvas.width = page;
+      canvas.height = page;
+      resetContext();
+    }
     cells.clear();
     ctx.clearRect(0, 0, page, page);
     penX = 0;
@@ -477,7 +493,7 @@ export function createGlyphAtlas(options = {}) {
 
   return {
     canvas,
-    page,
+    get page() { return page; },
     metrics,
     prepare,
     lineQuads,
@@ -489,6 +505,10 @@ export function createGlyphAtlas(options = {}) {
     },
     get overflow() { return overflow; },
     get size() { return cells.size; },
+    /** 已用区域（像素）：用来判断 2048² 是否过大、能否缩到 1024²。 */
+    get usage() {
+      return { page, usedHeight: penY + rowHeight, penX, rowHeight };
+    },
     get version() { return version; }
   };
 }

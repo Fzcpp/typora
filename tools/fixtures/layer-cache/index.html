@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>typora · layer-cache</title>
+<style>
+/* 静态 UI 图层缓存的 A/B 夹具。所有内容都是确定的：没有随机数、没有动画、没有时间相关值。
+   页面结构刻意让 <canvas> 成为 body 的第一个元素：它就是绘制序列里的「最后一个动态项」，
+   计划中的 cut 落在它后面（cut = 0），于是它之后的全部 UI 都属于可缓存图层。
+
+   覆盖的语义（对应 scene.js 里按绘制序列收集 item 的风险点）：
+   - 半透明背景 + 圆角 + 1px 边框（.card）
+   - box-shadow 的 blur（.shadow-blur）与 spread（.shadow-spread）各一个
+   - overflow:hidden + 圆角容器内放超宽内容（.clipper / .clipper-band）
+   - 祖先 opacity:.42，内部同时有文字和小色块（.dim / .dim-text / .chip）测组透明度
+   - position:absolute 的定位盒（#badge、#hint）：绘制序列的第二趟
+   - 两段不同字号/颜色的文字（#title、#subtitle）
+   刻意不使用 backdrop-filter：第一版先把它排除在外。 */
+body {
+  margin: 0;
+  padding: 0;
+  background: #0a0e14;
+  color: #e6edf3;
+  font-family: sans-serif;
+  font-size: 16px;
+}
+#stage {
+  display: block;
+  width: 600px;
+  height: 400px;
+}
+/* 左上角说明文字：截图时一眼确认页面加载成功。它自身也是定位盒。 */
+#hint {
+  position: absolute;
+  left: 12px;
+  top: 10px;
+  padding: 5px 9px;
+  background: rgba(4, 8, 15, .72);
+  border: 1px solid rgba(217, 255, 160, .35);
+  border-radius: 6px;
+  color: #d9ffa0;
+  font-size: 13px;
+}
+#title {
+  margin: 18px 16px 6px 16px;
+  color: #d9ffa0;
+  font-size: 26px;
+  font-weight: 700;
+}
+#subtitle {
+  margin: 0 16px 14px 16px;
+  color: #8fb3d9;
+  font-size: 13px;
+}
+/* 纯色/半透明背景 + 圆角 + 1px 边框。content-box：560 + 2*18 = 596 宽。 */
+.card {
+  margin: 0 16px 14px 16px;
+  width: 560px;
+  height: 44px;
+  padding: 14px 18px;
+  background: rgba(255, 255, 255, .08);
+  border: 1px solid rgba(190, 240, 200, .35);
+  border-radius: 14px;
+  color: #e6edf3;
+  font-size: 14px;
+}
+/* 阴影两件套：一个靠 blur，一个靠 spread。 */
+.shadow-blur {
+  margin: 0 16px 16px 16px;
+  width: 240px;
+  height: 50px;
+  background: #15261b;
+  border-radius: 12px;
+  box-shadow: 0 10px 26px rgba(120, 200, 80, .45);
+}
+.shadow-spread {
+  margin: 0 16px 16px 16px;
+  width: 240px;
+  height: 44px;
+  background: #2a1a12;
+  border-radius: 12px;
+  box-shadow: 0 3px 0 6px rgba(255, 159, 67, .42);
+}
+/* 圆角裁剪：子元素 360 宽，父容器只有 230 宽，文字也从 96px 处越过右边界。 */
+.clipper {
+  margin: 0 16px 16px 16px;
+  width: 230px;
+  height: 84px;
+  overflow: hidden;
+  border-radius: 18px;
+  background: #1a2433;
+}
+.clipper-band {
+  width: 360px;
+  height: 64px;
+  padding: 20px 0 0 96px;
+  background: linear-gradient(90deg, #ff6b6b, #ffd93d);
+  color: #1b1208;
+  font-size: 15px;
+  font-weight: 700;
+}
+/* 组透明度：祖先 .42，文字和色块都是子树里的独立 item。 */
+.dim {
+  margin: 0 16px 16px 16px;
+  width: 320px;
+  padding: 10px 14px;
+  background: rgba(120, 160, 255, .18);
+  border: 1px solid rgba(140, 180, 255, .25);
+  border-radius: 10px;
+  opacity: .42;
+}
+.dim-text {
+  color: #ffffff;
+  font-size: 15px;
+}
+.chip {
+  margin-top: 6px;
+  width: 40px;
+  height: 16px;
+  border-radius: 4px;
+  background: #ffcc66;
+}
+/* 定位盒：压在 canvas 右下角之上，测「两趟绘制顺序」里定位项必须仍然在上层。 */
+#badge {
+  position: absolute;
+  left: 500px;
+  top: 330px;
+  width: 150px;
+  height: 46px;
+  padding: 12px 14px;
+  background: #7b61ff;
+  border-radius: 12px;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, .35);
+}
+</style>
+</head>
+<body>
+<canvas id="stage" width="600" height="400"></canvas>
+<div id="hint">静态 UI 层 A/B 夹具 · 600×400 画布 + 9 个 UI 块</div>
+<div id="title">静态 UI 图层缓存</div>
+<div id="subtitle">四色象限 · 组透明度 42% · 圆角裁剪 · 阴影 blur / spread</div>
+<div class="card"><div class="card-label">半透明背景 · 圆角 14px · 1px 边框</div></div>
+<div class="shadow-blur"></div>
+<div class="shadow-spread"></div>
+<div class="clipper"><div class="clipper-band">超出边界的内容 · CLIPPED</div></div>
+<div class="dim"><div class="dim-text">组透明度 42% · 内部文字</div><div class="chip"></div></div>
+<div id="badge">定位盒 ABOVE</div>
+<script>
+// 只在初始化时画一次：模拟「内容固定但每帧被当纹理上传」的游戏画布。
+// 构建适配版时 tools/layer-check.mjs 会把这段内联脚本抽成 fixture.js，内容原样不动。
+const stage = document.getElementById('stage');
+const ctx = stage.getContext('2d');
+const W = stage.width;
+const H = stage.height;
+
+// 1) 四色象限。
+ctx.fillStyle = '#e74c3c';
+ctx.fillRect(0, 0, W / 2, H / 2);
+ctx.fillStyle = '#2ecc71';
+ctx.fillRect(W / 2, 0, W / 2, H / 2);
+ctx.fillStyle = '#3498db';
+ctx.fillRect(0, H / 2, W / 2, H / 2);
+ctx.fillStyle = '#f1c40f';
+ctx.fillRect(W / 2, H / 2, W / 2, H / 2);
+
+// 2) 对角条：固定起点与步长，不依赖时间。
+ctx.strokeStyle = 'rgba(255, 255, 255, .16)';
+ctx.lineWidth = 12;
+for (let x = -H; x < W; x += 54) {
+  ctx.beginPath();
+  ctx.moveTo(x, H);
+  ctx.lineTo(x + H, 0);
+  ctx.stroke();
+}
+
+// 3) 中心方块：深底 + 亮边框 + 内芯，跨过象限交界。
+ctx.fillStyle = '#0b1220';
+ctx.fillRect(200, 100, 200, 200);
+ctx.strokeStyle = '#d9ffa0';
+ctx.lineWidth = 4;
+ctx.strokeRect(200, 100, 200, 200);
+ctx.fillStyle = '#7b61ff';
+ctx.fillRect(264, 164, 72, 72);
+</script>
+</body>
+</html>

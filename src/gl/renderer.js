@@ -760,6 +760,15 @@ function boxRadiiFor(sigma) {
   return radii.map((value) => Math.max(1, Math.round(value)));
 }
 export function createRectRenderer(gl, width, height) {
+  // 图层模式下颜色按预乘累积、alpha 必须用独立因子 (ONE, 1-srcA)。很多绘制分支
+  // 会中途重设 blendFunc（阴影、组合成、裁剪），所以统一走这个 setter，否则
+  // 图层的 alpha 会被再乘一次 srcA（.72 变成 .52，贴回后整片偏亮）。
+  let layerMode = false;
+  const applyBlend = () => {
+    if (layerMode) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  };
+
   const shader = program(gl, VERTEX, FRAGMENT);
   const buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -779,7 +788,7 @@ export function createRectRenderer(gl, width, height) {
   const hasRadiusLoc = gl.getUniformLocation(shader, "u_hasRadius");
   gl.useProgram(shader);
   gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  applyBlend();
 
   const polyShader = program(gl, POLY_VERTEX, POLY_FRAGMENT);
   const polyColor = gl.getUniformLocation(polyShader, "u_color");
@@ -826,10 +835,10 @@ export function createRectRenderer(gl, width, height) {
   const backdropBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
-  const makeScreenTarget = () => {
+  const makeScreenTarget = (targetW = width, targetH = height) => {
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, targetW, targetH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -837,8 +846,12 @@ export function createRectRenderer(gl, width, height) {
     return texture;
   };
   const snapTexture = makeScreenTarget();
-  const backdropA = makeScreenTarget();
-  const backdropB = makeScreenTarget();
+  // backdrop 模糊在半分辨率上做：6 趟全屏模糊的填充率直接降到 1/4，
+  // 低端 GPU 上这是每帧最大的一笔开销；合成时再 LINEAR 放大回目标矩形。
+  const blurW = Math.max(1, Math.ceil(width / 2));
+  const blurH = Math.max(1, Math.ceil(height / 2));
+  const backdropA = makeScreenTarget(blurW, blurH);
+  const backdropB = makeScreenTarget(blurW, blurH);
   const backdropFbo = gl.createFramebuffer();
   let snapshotPixels = null;
 
@@ -860,20 +873,20 @@ export function createRectRenderer(gl, width, height) {
     gl.disableVertexAttribArray(backdropPos);
     bindDrawTarget();
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    applyBlend();
   };
 
   // 一趟盒式（1D）。半径单位是像素。
-  const boxPass = (source, target, stepX, stepY, radius) => {
+  const boxPass = (source, target, stepX, stepY, radius, targetW = width, targetH = height) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, targetW, targetH);
     gl.disable(gl.BLEND);
     gl.useProgram(boxProgram);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, source);
     gl.uniform1i(boxTexLoc, 0);
-    gl.uniform2f(boxStepLoc, stepX / width, stepY / height);
+    gl.uniform2f(boxStepLoc, stepX / targetW, stepY / targetH);
     gl.uniform1i(boxRadiusLoc, radius);
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(boxPos);
@@ -882,7 +895,7 @@ export function createRectRenderer(gl, width, height) {
     gl.disableVertexAttribArray(boxPos);
     bindDrawTarget();
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    applyBlend();
   };
 
   /**
@@ -908,20 +921,30 @@ export function createRectRenderer(gl, width, height) {
     gl.bindTexture(gl.TEXTURE_2D, snapTexture);
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
-    // 三次盒式（可分离）：每档盒式沿 x / y 各一趟，三档共 6 趟，最终结果落在 backdropB。
+    // 先 1:1 降采样到半分辨率（radius=0 就是单点 LINEAR 采样），
+    // 再三档可分离盒式、每档 x/y 各一趟（共 6 趟）——全部在半分辨率上做。
     let source = snapTexture;
     let target = backdropA;
-    for (const boxRadius of boxRadiiFor(sigma)) {
-      boxPass(source, target, 1, 0, boxRadius);
+    boxPass(source, target, 0, 0, 0, blurW, blurH);
+    source = target;
+    target = backdropB;
+    for (const boxRadius of boxRadiiFor(sigma / 2)) {
+      const radius = Math.max(1, boxRadius);
+      boxPass(source, target, 1, 0, radius, blurW, blurH);
       source = target;
       target = target === backdropA ? backdropB : backdropA;
-      boxPass(source, target, 0, 1, boxRadius);
+      boxPass(source, target, 0, 1, radius, blurW, blurH);
       source = target;
       target = target === backdropA ? backdropB : backdropA;
     }
-    // 快照的行序是「上=底部」，合成时把 v 翻过来。
+    // 合成：blitShadow 按屏幕矩形贴、内部翻转 v（快照行序是上下颠倒的），
+    // 且不做 fillTexture 的纹素钳位——那条路径对负的 v 跨度会把采样夹成一条线。
+    // 上面最后一趟 boxPass 把 backdropFbo 留在绑定状态，这里必须先切回绘制目标。
+    bindDrawTarget();
+    gl.enable(gl.BLEND);
+    applyBlend();
     setClip(style ? [{ rect, style }] : null);
-    fillTexture(rect, source, [0, 1, 1, -1], { natural: [width, height] });
+    blitShadow(rect, source, 1);
     setClip(null);
     return true;
   };
@@ -974,6 +997,9 @@ export function createRectRenderer(gl, width, height) {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    // 字形图集会按需从 1024 翻倍到 2048：纹素尺寸变了，采样钳位必须跟着更新，
+    // 否则 fillTexture 还按旧尺寸换算纹素坐标，字形会整体错位。
+    textureSizes.set(texture, { pixels: [image.width || 1, image.height || 1] });
   };
 
   // natural：源图的逻辑尺寸；clampRect：允许采样的源区间 [x0, y0, x1, y1]（边界，非中心）。
@@ -1584,7 +1610,7 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform1i(groupTexLoc, 0);
     gl.uniform1f(groupAlphaLoc, alpha);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    applyBlend();
     if (region) gl.disable(gl.SCISSOR_TEST);
   };
   const pushGroup = (absolute) => {
@@ -1640,7 +1666,7 @@ export function createRectRenderer(gl, width, height) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    applyBlend();
     gl.useProgram(compositeProgram);
     gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
     gl.enableVertexAttribArray(compositePos);
@@ -1824,8 +1850,54 @@ export function createRectRenderer(gl, width, height) {
     }
     bindDrawTarget();
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    applyBlend();
     blitShadow(entry.region, entry.texture, currentOpacity);
+  };
+
+  // ---- 静态 UI 图层 ----------------------------------------------------------------
+  // 只有 <canvas>（3D 场景）在动时，canvas 之后的 UI 每帧仍要重画几十个盒子。
+  // 把它们画进一张离屏纹理、之后每帧只贴一次，弱机（CPU 降频）才有 50fps 余量。
+  // 组缓冲用「颜色预乘、alpha 独立累积」的混合，贴回时用预乘 over，数学上与直接绘制等价。
+  let layerTarget = null;
+  let layerBaseTarget = null;
+  const beginLayer = () => {
+    if (!layerTarget) layerTarget = makeGroupTarget();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    layerBaseTarget = drawTarget;
+    drawTarget = layerTarget;
+    lastClips = null;
+    lastClipTarget = null;
+    gl.enable(gl.BLEND);
+    layerMode = true;
+    applyBlend();
+  };
+  const endLayer = () => {
+    layerMode = false;
+    drawTarget = layerBaseTarget || mainTarget;
+    bindDrawTarget();
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.SCISSOR_TEST);
+    lastClips = null;
+    lastClipTarget = null;
+    gl.enable(gl.BLEND);
+    applyBlend();
+    return layerTarget ? layerTarget.texture : null;
+  };
+  const drawLayer = (texture) => {
+    if (!texture) return;
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.SCISSOR_TEST);
+    bindDrawTarget();
+    gl.enable(gl.BLEND);
+    // 图层是预乘色：源因子 ONE，不能再乘一次 alpha。
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    blitShadow([0, 0, width, height], texture, 1);
+    applyBlend();
   };
 
   // 圆角裁剪：stencil 里逐层 INCR，绘制时只放行 stencil == 层数 的像素。
@@ -2052,7 +2124,7 @@ export function createRectRenderer(gl, width, height) {
       gl.clearColor(color[0], color[1], color[2], 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      applyBlend();
     },
     fill,
     border,
@@ -2093,10 +2165,13 @@ export function createRectRenderer(gl, width, height) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, width, height);
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      applyBlend();
     },
     setClip,
     backdropBlur,
+    beginLayer,
+    endLayer,
+    drawLayer,
     updateTexture,
     setBackgroundImages,
     createTexture,
