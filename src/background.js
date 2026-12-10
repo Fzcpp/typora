@@ -19,9 +19,24 @@ function quantizeAlpha(alpha) {
  * inherited colour can pass it in. The GL pipeline normally sees the token
  * already substituted by src/page/css.js; this is the last-resort conversion.
  */
+// 颜色字符串跨帧重复（同一个样式对象每帧都画）：解析结果按「颜色 + 继承色」缓存。
+// 400 张卡片 × 每帧多次取色时，parseColor/parseColorAlpha 曾是 profile 里的前十项。
+const colorCache = new Map();
+const COLOR_CACHE_MAX = 1024;
+
 export function parseColorAlpha(input, currentColor = "") {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0, 0];
+  const cacheKey = text + "\u0000" + String(currentColor || "");
+  const cached = colorCache.get(cacheKey);
+  if (cached && cached.length === 4) return cached;
+  const value = parseColorAlphaUncached(text, currentColor);
+  if (colorCache.size >= COLOR_CACHE_MAX) colorCache.clear();
+  colorCache.set(cacheKey, value);
+  return value;
+}
+
+function parseColorAlphaUncached(text, currentColor) {
   if (text === "currentcolor") {
     const inherited = String(currentColor || "").trim();
     return inherited && inherited.toLowerCase() !== "currentcolor"
@@ -49,6 +64,16 @@ export function parseColorAlpha(input, currentColor = "") {
 export function parseColor(input, currentColor = "") {
   const text = String(input || "").trim().toLowerCase();
   if (!text) return [0, 0, 0];
+  const cacheKey = text + "\u0000" + String(currentColor || "");
+  const cached = colorCache.get(cacheKey);
+  if (cached && cached.length === 3) return cached;
+  const value = parseColorUncached(text, currentColor);
+  if (colorCache.size >= COLOR_CACHE_MAX) colorCache.clear();
+  colorCache.set(cacheKey, value);
+  return value;
+}
+
+function parseColorUncached(text, currentColor) {
   if (text === "currentcolor") {
     const inherited = String(currentColor || "").trim();
     return inherited && inherited.toLowerCase() !== "currentcolor"

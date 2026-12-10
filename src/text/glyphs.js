@@ -362,11 +362,19 @@ export function createGlyphAtlas(options = {}) {
     return cell;
   };
 
+  // 同一串文字每帧都会被 prepare（换色/动画帧尤甚）。命中过就整串跳过：
+  // cell 已按「字体+字距+颜色+描边+字符+桶」缓存，重复遍历是纯浪费。
+  const prepared = new Set();
   const prepare = (font, letterSpacing, text, fill, stroke) => {
+    const key = font + "|" + (letterSpacing || "") + "|" + fill + "|"
+      + (stroke ? "s" + stroke.width + "|" + stroke.color : "") + "|" + text;
+    if (prepared.has(key)) return;
     for (const ch of Array.from(String(text))) {
       if (!ch.trim()) continue;
       for (let bucket = 0; bucket < BUCKETS; bucket += 1) cellFor(font, letterSpacing, ch, bucket, fill, stroke);
     }
+    if (prepared.size > 20000) prepared.clear();
+    prepared.add(key);
   };
 
   /**
@@ -483,6 +491,7 @@ export function createGlyphAtlas(options = {}) {
       resetContext();
     }
     cells.clear();
+    prepared.clear();
     ctx.clearRect(0, 0, page, page);
     penX = 0;
     penY = 0;

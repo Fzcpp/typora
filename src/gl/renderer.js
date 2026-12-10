@@ -1231,13 +1231,14 @@ export function createRectRenderer(gl, width, height) {
   let currentOpacity = 1;
   // 擦除阴影内沿时压低边缘的部分覆盖；其余绘制恒为 1。
   let coveragePow = 1;
+  // 每个图元都要填一次矩阵：复用同一块 Float32Array，避免每帧上千次分配（GC 曾占 4%）。
+  const matrixScratch = new Float32Array(9);
   const applyMatrix = (matrixLoc, originLoc) => {
     const m = currentTransform.matrix;
-    gl.uniformMatrix3fv(matrixLoc, false, new Float32Array([
-      m[0], m[1], 0,
-      m[2], m[3], 0,
-      m[4], m[5], 1
-    ]));
+    matrixScratch[0] = m[0]; matrixScratch[1] = m[1]; matrixScratch[2] = 0;
+    matrixScratch[3] = m[2]; matrixScratch[4] = m[3]; matrixScratch[5] = 0;
+    matrixScratch[6] = m[4]; matrixScratch[7] = m[5]; matrixScratch[8] = 1;
+    gl.uniformMatrix3fv(matrixLoc, false, matrixScratch);
     gl.uniform2f(originLoc, currentTransform.origin[0], currentTransform.origin[1]);
   };
 
