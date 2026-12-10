@@ -5,8 +5,8 @@
     "width": 800,
     "height": 600
   },
-  "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T04:02:02.001Z",
+  "chrome": "159.0.8154.58",
+  "capturedAt": "2026-12-10T06:40:08.002Z",
   "nodes": [
     {
       "path": "body",
@@ -31,10 +31,10 @@
       "inline": [
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         },
         {
           "type": "element",
@@ -42,17 +42,17 @@
         },
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -102,6 +102,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -194,10 +196,10 @@
       "inline": [
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         },
         {
           "type": "element",
@@ -205,10 +207,10 @@
         },
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         },
         {
           "type": "element",
@@ -216,17 +218,17 @@
         },
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -276,6 +278,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -370,10 +374,10 @@
       "inline": [
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         },
         {
           "type": "element",
@@ -381,10 +385,10 @@
         },
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         },
         {
           "type": "element",
@@ -392,10 +396,10 @@
         },
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         },
         {
           "type": "element",
@@ -403,17 +407,17 @@
         },
         {
           "type": "text",
-          "width": 6.6,
+          "width": 6,
           "trimWidth": 0,
-          "ascent": 11,
-          "descent": 3
+          "ascent": 10,
+          "descent": 2
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -463,6 +467,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -561,10 +567,10 @@
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -614,6 +620,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -709,10 +717,10 @@
       "lines": [],
       "inline": [],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -767,6 +775,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -865,10 +875,10 @@
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -918,6 +928,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -1013,10 +1025,10 @@
       "lines": [],
       "inline": [],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -1071,6 +1083,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -1169,10 +1183,10 @@
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -1222,6 +1236,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -1317,10 +1333,10 @@
       "lines": [],
       "inline": [],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -1375,6 +1391,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -1479,10 +1497,10 @@
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 12,
         "lineBoxHeight": 16.8
       },
@@ -1532,6 +1550,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -1624,55 +1644,55 @@
       "text": "1",
       "textRects": [
         [
-          54.84,
-          111,
-          14.3,
-          31
+          55.23,
+          114,
+          13.52,
+          26
         ]
       ],
       "lines": [
         {
           "text": "1",
-          "x": 54.84,
-          "width": 14.3,
-          "baseline": 135,
+          "x": 55.23,
+          "width": 13.52,
+          "baseline": 136,
           "starts": [
             0
           ]
         }
       ],
       "textMetrics": {
-        "width": 14.29,
-        "ascent": 24,
-        "descent": 7,
-        "xHeight": 13,
+        "width": 13.51,
+        "ascent": 22,
+        "descent": 4,
+        "xHeight": 12,
         "strutAscent": 24,
-        "normalLineHeight": 31
+        "normalLineHeight": 30
       },
       "inline": [
         {
           "type": "text",
-          "width": 14.3,
-          "trimWidth": 14.3,
-          "ascent": 24,
-          "descent": 7,
+          "width": 13.52,
+          "trimWidth": 13.52,
+          "ascent": 22,
+          "descent": 4,
           "strutAscent": 24,
-          "naturalLineHeight": 31,
-          "lineAscent": 21,
+          "naturalLineHeight": 30,
+          "lineAscent": 22,
           "lineBoxHeight": 26,
           "text": "1",
           "textOffset": 0,
           "advances": [
-            14.3
+            13.52
           ]
         }
       ],
       "fontMetrics": {
-        "ascent": 24,
-        "descent": 7,
+        "ascent": 22,
+        "descent": 4,
         "strutAscent": 24,
-        "normalLineHeight": 31,
-        "lineAscent": 21,
+        "normalLineHeight": 30,
+        "lineAscent": 22,
         "lineBoxHeight": 26
       },
       "painted": true,
@@ -1721,6 +1741,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(11, 15, 20)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -1813,55 +1835,55 @@
       "text": "2",
       "textRects": [
         [
-          158.84,
-          111,
-          14.3,
-          31
+          159.23,
+          114,
+          13.52,
+          26
         ]
       ],
       "lines": [
         {
           "text": "2",
-          "x": 158.84,
-          "width": 14.3,
-          "baseline": 135,
+          "x": 159.23,
+          "width": 13.52,
+          "baseline": 136,
           "starts": [
             0
           ]
         }
       ],
       "textMetrics": {
-        "width": 14.29,
-        "ascent": 24,
-        "descent": 7,
-        "xHeight": 13,
+        "width": 13.51,
+        "ascent": 22,
+        "descent": 4,
+        "xHeight": 12,
         "strutAscent": 24,
-        "normalLineHeight": 31
+        "normalLineHeight": 30
       },
       "inline": [
         {
           "type": "text",
-          "width": 14.3,
-          "trimWidth": 14.3,
-          "ascent": 24,
-          "descent": 7,
+          "width": 13.52,
+          "trimWidth": 13.52,
+          "ascent": 22,
+          "descent": 4,
           "strutAscent": 24,
-          "naturalLineHeight": 31,
-          "lineAscent": 21,
+          "naturalLineHeight": 30,
+          "lineAscent": 22,
           "lineBoxHeight": 26,
           "text": "2",
           "textOffset": 0,
           "advances": [
-            14.3
+            13.52
           ]
         }
       ],
       "fontMetrics": {
-        "ascent": 24,
-        "descent": 7,
+        "ascent": 22,
+        "descent": 4,
         "strutAscent": 24,
-        "normalLineHeight": 31,
-        "lineAscent": 21,
+        "normalLineHeight": 30,
+        "lineAscent": 22,
         "lineBoxHeight": 26
       },
       "painted": true,
@@ -1910,6 +1932,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(11, 15, 20)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -2002,55 +2026,55 @@
       "text": "3",
       "textRects": [
         [
-          262.84,
-          111,
-          14.3,
-          31
+          263.23,
+          114,
+          13.52,
+          26
         ]
       ],
       "lines": [
         {
           "text": "3",
-          "x": 262.84,
-          "width": 14.3,
-          "baseline": 135,
+          "x": 263.23,
+          "width": 13.52,
+          "baseline": 136,
           "starts": [
             0
           ]
         }
       ],
       "textMetrics": {
-        "width": 14.29,
-        "ascent": 24,
-        "descent": 7,
-        "xHeight": 13,
+        "width": 13.51,
+        "ascent": 22,
+        "descent": 4,
+        "xHeight": 12,
         "strutAscent": 24,
-        "normalLineHeight": 31
+        "normalLineHeight": 30
       },
       "inline": [
         {
           "type": "text",
-          "width": 14.3,
-          "trimWidth": 14.3,
-          "ascent": 24,
-          "descent": 7,
+          "width": 13.52,
+          "trimWidth": 13.52,
+          "ascent": 22,
+          "descent": 4,
           "strutAscent": 24,
-          "naturalLineHeight": 31,
-          "lineAscent": 21,
+          "naturalLineHeight": 30,
+          "lineAscent": 22,
           "lineBoxHeight": 26,
           "text": "3",
           "textOffset": 0,
           "advances": [
-            14.3
+            13.52
           ]
         }
       ],
       "fontMetrics": {
-        "ascent": 24,
-        "descent": 7,
+        "ascent": 22,
+        "descent": 4,
         "strutAscent": 24,
-        "normalLineHeight": 31,
-        "lineAscent": 21,
+        "normalLineHeight": 30,
+        "lineAscent": 22,
         "lineBoxHeight": 26
       },
       "painted": true,
@@ -2099,6 +2123,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(11, 15, 20)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",

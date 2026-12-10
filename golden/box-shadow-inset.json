@@ -5,8 +5,8 @@
     "width": 800,
     "height": 600
   },
-  "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T04:01:47.509Z",
+  "chrome": "159.0.8154.58",
+  "capturedAt": "2026-12-10T06:39:40.347Z",
   "nodes": [
     {
       "path": "body",
@@ -113,6 +113,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(0, 0, 0)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -259,6 +261,8 @@
         "borderTopRightRadius": "10px",
         "borderBottomRightRadius": "10px",
         "borderBottomLeftRadius": "10px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(0, 0, 0)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -405,6 +409,8 @@
         "borderTopRightRadius": "50%",
         "borderBottomRightRadius": "50%",
         "borderBottomLeftRadius": "50%",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(0, 0, 0)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",

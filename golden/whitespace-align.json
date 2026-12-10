@@ -5,8 +5,8 @@
     "width": 800,
     "height": 600
   },
-  "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-08T04:02:27.626Z",
+  "chrome": "159.0.8154.58",
+  "capturedAt": "2026-12-10T06:40:47.249Z",
   "nodes": [
     {
       "path": "body",
@@ -135,6 +135,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -349,6 +351,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -565,6 +569,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -657,33 +663,33 @@
       "textRects": [
         [
           28,
-          102,
+          103,
           36,
-          14
+          12
         ],
         [
           64,
-          102,
+          103,
           0,
-          14
+          12
         ],
         [
           28,
-          120,
-          85.2,
-          14
+          121,
+          84,
+          12
         ],
         [
-          113.2,
-          120,
+          112,
+          121,
           0,
-          14
+          12
         ],
         [
           28,
-          138,
-          86.39,
-          14
+          139,
+          84,
+          12
         ]
       ],
       "lines": [
@@ -700,8 +706,8 @@
         },
         {
           "text": "缩进两个空格",
-          "x": 41.19,
-          "width": 72.02,
+          "x": 40,
+          "width": 72,
           "baseline": 131,
           "starts": [
             0,
@@ -714,7 +720,7 @@
         },
         {
           "text": "再缩进四个",
-          "x": 54.39,
+          "x": 52,
           "width": 60,
           "baseline": 149,
           "starts": [
@@ -727,20 +733,20 @@
         }
       ],
       "textMetrics": {
-        "width": 220.78,
-        "ascent": 11,
-        "descent": 3,
-        "xHeight": 6,
-        "strutAscent": 13,
-        "normalLineHeight": 16
+        "width": 216,
+        "ascent": 10,
+        "descent": 2,
+        "xHeight": 5,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "inline": [
         {
           "type": "text",
-          "width": 220.78,
-          "trimWidth": 220.78,
-          "ascent": 11,
-          "descent": 3,
+          "width": 216,
+          "trimWidth": 216,
+          "ascent": 10,
+          "descent": 2,
           "strutAscent": 0,
           "naturalLineHeight": null,
           "lineAscent": 0,
@@ -751,20 +757,20 @@
             12,
             12,
             12,
-            6.6,
-            6.6,
-            6.6,
+            6,
+            6,
+            6,
             12,
             12,
             12,
             12,
             12,
             12,
-            6.6,
-            6.6,
-            6.6,
-            6.6,
-            6.6,
+            6,
+            6,
+            6,
+            6,
+            6,
             12,
             12,
             12,
@@ -774,10 +780,10 @@
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 13,
         "lineBoxHeight": 18
       },
@@ -827,6 +833,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",
@@ -919,36 +927,36 @@
       "textRects": [
         [
           28,
-          186,
-          91.8,
-          14
+          187,
+          90,
+          12
         ],
         [
-          119.8,
-          186,
+          118,
+          187,
           0,
-          14
+          12
         ],
         [
           28,
-          204,
+          205,
           72,
-          14
+          12
         ]
       ],
       "lines": [
         {
           "text": "保留   连续空格",
           "x": 28,
-          "width": 91.8,
+          "width": 90,
           "baseline": 197,
           "starts": [
             0,
             12,
-            43.78,
-            55.78,
-            67.78,
-            79.78
+            42,
+            54,
+            66,
+            78
           ]
         },
         {
@@ -967,20 +975,20 @@
         }
       ],
       "textMetrics": {
-        "width": 170.39,
-        "ascent": 11,
-        "descent": 3,
-        "xHeight": 6,
-        "strutAscent": 13,
-        "normalLineHeight": 16
+        "width": 168,
+        "ascent": 10,
+        "descent": 2,
+        "xHeight": 5,
+        "strutAscent": 11,
+        "normalLineHeight": 14
       },
       "inline": [
         {
           "type": "text",
-          "width": 170.39,
-          "trimWidth": 170.39,
-          "ascent": 11,
-          "descent": 3,
+          "width": 168,
+          "trimWidth": 168,
+          "ascent": 10,
+          "descent": 2,
           "strutAscent": 0,
           "naturalLineHeight": null,
           "lineAscent": 0,
@@ -990,14 +998,14 @@
           "advances": [
             12,
             12,
-            6.6,
-            6.6,
-            6.6,
+            6,
+            6,
+            6,
             12,
             12,
             12,
             12,
-            6.6,
+            6,
             12,
             12,
             12,
@@ -1008,10 +1016,10 @@
         }
       ],
       "fontMetrics": {
-        "ascent": 11,
-        "descent": 3,
-        "strutAscent": 13,
-        "normalLineHeight": 16,
+        "ascent": 10,
+        "descent": 2,
+        "strutAscent": 11,
+        "normalLineHeight": 14,
         "lineAscent": 13,
         "lineBoxHeight": 18
       },
@@ -1061,6 +1069,8 @@
         "borderTopRightRadius": "0px",
         "borderBottomRightRadius": "0px",
         "borderBottomLeftRadius": "0px",
+        "webkitTextStrokeWidth": "0px",
+        "webkitTextStrokeColor": "rgb(230, 237, 243)",
         "backgroundClip": "border-box",
         "backgroundOrigin": "padding-box",
         "backgroundSize": "auto",

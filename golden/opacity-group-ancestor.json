@@ -5,8 +5,8 @@
     "width": 800,
     "height": 600
   },
-  "chrome": "158.0.8127.108",
-  "capturedAt": "2026-12-09T16:49:00.175Z",
+  "chrome": "159.0.8154.58",
+  "capturedAt": "2026-12-10T06:40:19.355Z",
   "nodes": [
     {
       "path": "body",
@@ -902,83 +902,83 @@
       "rect": [
         76,
         119.8,
-        38.31,
+        40.78,
         24
       ],
       "content": [
         76,
         119.796875,
-        38.3125,
+        40.78125,
         24
       ],
       "text": "★ 3",
       "textRects": [
         [
           76,
-          119.8,
-          38.31,
-          23
+          121.8,
+          40.78,
+          20
         ]
       ],
       "lines": [
         {
           "text": "★ 3",
           "x": 76,
-          "width": 38.31,
-          "baseline": 137.8,
+          "width": 40.78,
+          "baseline": 138.8,
           "starts": [
             0,
-            27.31
+            30.39
           ]
         }
       ],
       "textMetrics": {
-        "width": 38.31,
-        "ascent": 18,
-        "descent": 5,
-        "xHeight": 10,
-        "strutAscent": 21,
-        "normalLineHeight": 26
+        "width": 40.78,
+        "ascent": 17,
+        "descent": 3,
+        "xHeight": 9,
+        "strutAscent": 18,
+        "normalLineHeight": 23
       },
       "inline": [
         {
           "type": "text",
-          "width": 38.31,
-          "trimWidth": 38.31,
-          "ascent": 18,
-          "descent": 5,
-          "strutAscent": 21,
-          "naturalLineHeight": 26,
-          "lineAscent": 18,
+          "width": 40.78,
+          "trimWidth": 40.78,
+          "ascent": 17,
+          "descent": 3,
+          "strutAscent": 18,
+          "naturalLineHeight": 23,
+          "lineAscent": 19,
           "lineBoxHeight": 24,
           "text": "★ 3",
           "textOffset": 0,
           "advances": [
-            16.31,
-            11,
-            11
+            20.39,
+            10,
+            10.39
           ]
         }
       ],
       "fontMetrics": {
-        "ascent": 18,
-        "descent": 5,
-        "strutAscent": 21,
-        "normalLineHeight": 26,
-        "lineAscent": 18,
+        "ascent": 17,
+        "descent": 3,
+        "strutAscent": 18,
+        "normalLineHeight": 23,
+        "lineAscent": 19,
         "lineBoxHeight": 24
       },
       "painted": true,
       "layout": [
         76,
         119.796875,
-        38.3125,
+        40.78125,
         24
       ],
       "contentLayout": [
         76,
         119.796875,
-        38.3125,
+        40.78125,
         24
       ],
       "style": {
@@ -1031,7 +1031,7 @@
         "backgroundImage": "none",
         "borderRadius": "0px",
         "transform": "none",
-        "transformOrigin": "19.1562px 12px",
+        "transformOrigin": "20.3906px 12px",
         "flexDirection": "row",
         "flexWrap": "nowrap",
         "justifyContent": "normal",
