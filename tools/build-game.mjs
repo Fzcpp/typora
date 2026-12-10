@@ -88,7 +88,7 @@ try {
     'export { registerBackend, setDefaultBackend, layout } from ' + JSON.stringify(path.join(compatDir, "src", "layout", "index.js").replace(/\\/g, "/")) + ';',
     'export { setLayoutHost } from ' + JSON.stringify(path.join(compatDir, "src", "ui", "layout-host.js").replace(/\\/g, "/")) + ';',
     'export { isDirty } from ' + JSON.stringify(path.join(compatDir, "src", "ui", "painter.js").replace(/\\/g, "/")) + ';',
-    'export { layoutStyleOf, clearLayoutSources, layoutVersion, layoutPlan } from ' + JSON.stringify(path.join(compatDir, "src", "ui", "tree.js").replace(/\\/g, "/")) + ';',
+    'export { layoutStyleOf, clearLayoutSources, layoutVersion, layoutPlan, setTextWidthHook } from ' + JSON.stringify(path.join(compatDir, "src", "ui", "tree.js").replace(/\\/g, "/")) + ';',
     'export { createInput } from ' + JSON.stringify(path.join(compatDir, "src", "ui", "events.js").replace(/\\/g, "/")) + ';',
     'export { transformMatrix, transformOrigin } from ' + JSON.stringify(path.join(compatDir, "src", "css", "transform.js").replace(/\\/g, "/")) + ';',
     'export { tickAnimations } from ' + JSON.stringify(path.join(compatDir, "src", "ui", "animation.js").replace(/\\/g, "/")) + ';',

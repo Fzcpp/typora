@@ -892,6 +892,9 @@ function variablesFor(node, parentComputed, matched, inline) {
  */
 let LAYOUT_CLASSES = new Set();
 let ATTRIBUTE_NAMES = new Set();
+/** 运行时文本度量钩子：同宽文本可跳过重排（由 boot 注入 measure）。 */
+let textWidthHook = null;
+export function setTextWidthHook(fn) { textWidthHook = typeof fn === 'function' ? fn : null; }
 function rebuildLayoutClasses() {
   const set = new Set();
   const attributes = new Set();
@@ -1512,6 +1515,31 @@ export class UINode {
     } else if (this._children.length === 1) {
       const only = this._children[0];
       if (only.nodeType === 3 && !only._pseudo && only._text === text) return;
+      // 单行文本且新旧宽度/字体自然行高一致：父盒尺寸不变，不必重排。
+      // 羊了个羊的 HUD 数字（36→35、1→2）与 “0 / 7”→“1 / 7” 都走这条，
+      // 能把点牌时 .hud 的 Rust 布局/测量整段省掉。
+      if (only.nodeType === 3 && !only._pseudo && textWidthHook) {
+        const lines = Array.isArray(this.lines) ? this.lines : [];
+        const style = layoutStyleOf(this);
+        const whiteSpace = String(style.whiteSpace || "normal").toLowerCase();
+        if (lines.length === 1 && !/[\r\n]/.test(text) && !/[\r\n]/.test(only._text)
+          && !whiteSpace.includes("pre")) {
+          try {
+            const before = textWidthHook(this, only._text);
+            const after = textWidthHook(this, text);
+            if (before && after
+              && Number.isFinite(before.width) && Number.isFinite(after.width)
+              && Math.abs(before.width - after.width) < 0.01
+              && Math.abs((before.normalLineHeight || 0) - (after.normalLineHeight || 0)) < 0.01) {
+              only._text = text;
+              this.lines = [{ ...lines[0], text, end: text.length }];
+              this.markDirty("paint");
+              this.invalidateComputed();
+              return;
+            }
+          } catch { /* 度量不可用时走正常重排 */ }
+        }
+      }
     }
     for (const child of this._children) child.parentElement = null;
     this._children.length = 0;

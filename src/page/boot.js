@@ -36,6 +36,7 @@ async function loadCompat(base, bundle) {
       setLayoutHost: m.setLayoutHost,
       isDirty: m.isDirty,
       layoutStyleOf: m.layoutStyleOf,
+      setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
       layoutVersion: m.layoutVersion,
       layoutPlan: m.layoutPlan,
@@ -65,6 +66,7 @@ async function loadCompat(base, bundle) {
     setLayoutHost: hostModule.setLayoutHost,
     isDirty: dirtyModule.isDirty,
     layoutStyleOf: treeModule.layoutStyleOf,
+    setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
     layoutVersion: treeModule.layoutVersion,
     layoutPlan: treeModule.layoutPlan,
@@ -143,6 +145,8 @@ export async function startTypora(options = {}) {
   };
   const measure = createTextMeasure();
   const styleOfNode = (node) => compat.layoutStyleOf(node) || node.style || {};
+  // 同宽文本（HUD 数字/计数）跳过重排：用布局同源的文字度量判断新旧宽度。
+  compat.setTextWidthHook((node, text) => measure.measure(cssStyleOf(styleOfNode(node)), text, node));
 
   // 绘制专用：先解视口单位（`clamp(38px,6vw,62px)` → 48px），再把 em/%/rem 字号按祖先
   // 折算成 px。两者不做的话 canvas 拿到的是非法字体串（`.8em`），键帽里的数字画不出来。
