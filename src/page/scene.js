@@ -151,14 +151,19 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   const bitmapForCanvas = (node) => {
     const canvas = node.attrs && node.attrs.canvasRef;
     if (!canvas || !canvas.width || !canvas.height) return null;
-    let texture = canvasTextures.get(canvas);
-    if (!texture) {
-      texture = renderer.createTexture(canvas);
-      canvasTextures.set(canvas, texture);
-    } else {
-      renderer.updateTexture(texture, canvas);
+    const version = typeof canvas.__drawVersion === "function" ? canvas.__drawVersion() : null;
+    const entry = canvasTextures.get(canvas);
+    if (!entry) {
+      const texture = renderer.createTexture(canvas);
+      canvasTextures.set(canvas, { texture, version });
+      return { texture, natural: [canvas.width, canvas.height] };
     }
-    return { texture, natural: [canvas.width, canvas.height] };
+    // 2D/WebGL 包装层会记录绘制次数：暂停/静止时内容没变，跳过整张重传。
+    if (version == null || entry.version !== version) {
+      renderer.updateTexture(entry.texture, canvas);
+      entry.version = version;
+    }
+    return { texture: entry.texture, natural: [canvas.width, canvas.height] };
   };
 
   const bitmapForImage = (node, style) => {

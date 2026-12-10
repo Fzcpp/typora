@@ -184,10 +184,12 @@ export async function startTypora(options = {}) {
   // 布局源全在 fixed 子树里时只排那几个子树（HUD / 卡槽），不排整页。
   let syncedLayoutVersion = -1;
   let lastLayoutScopes = null;
+  let lastSyncLayout = null;
   const runPendingLayout = (force) => {
     if (!force && (!root.dirty || !root.dirty.layout)) return false;
     const version = compat.layoutVersion();
     if (!force && version === syncedLayoutVersion) return false;
+    const started = performance.now();
     if (force) {
       compat.layout(root, viewport);
       lastLayoutScopes = null;
@@ -201,6 +203,7 @@ export async function startTypora(options = {}) {
         lastLayoutScopes = plan.subtrees;
       }
     }
+    lastSyncLayout = { ms: +(performance.now() - started).toFixed(2), scopes: lastLayoutScopes ? lastLayoutScopes.length : 0 };
     compat.clearLayoutSources(root);
     syncedLayoutVersion = version;
     return true;
@@ -287,6 +290,9 @@ export async function startTypora(options = {}) {
       lastFrame.tickMs = +(afterTick - frameStart).toFixed(2);
       lastFrame.dirtyMs = +(afterDirty - afterTick).toFixed(2);
       lastFrame.scanMs = +(afterScan - afterDirty).toFixed(2);
+      lastFrame.syncLayoutMs = lastSyncLayout ? lastSyncLayout.ms : 0;
+      lastFrame.syncScopes = lastSyncLayout ? lastSyncLayout.scopes : 0;
+      lastSyncLayout = null;
       lastLayoutScopes = null;
       forceUi = false;
       paints += 1;

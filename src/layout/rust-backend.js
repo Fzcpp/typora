@@ -341,10 +341,21 @@ export function createRustBackend(options = {}) {
       if (!kernel || typeof kernel.layout !== 'function') {
         throw new Error('[typora] rust backend 需要 kernel.layout(request)');
       }
+      const started = performance.now();
       const request = buildRequest(root, viewport, options);
+      const built = performance.now();
       const response = kernel.layout(request);
+      const laid = performance.now();
       if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
       applyBoxes(root, response);
+      if (globalThis.__typoraLayoutTrace) {
+        globalThis.__typoraLayoutTrace.push({
+          buildMs: +(built - started).toFixed(2),
+          kernelMs: +(laid - built).toFixed(2),
+          applyMs: +(performance.now() - laid).toFixed(2),
+          nodes: request.nodes.length
+        });
+      }
       return true;
     },
     dispose() {

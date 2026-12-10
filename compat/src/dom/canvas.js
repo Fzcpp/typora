@@ -249,10 +249,11 @@ export function createCanvasNode(platform, attrs = {}) {
   let canvasRef = null;
   let context = null;
   let attempted = false;
+  let drawVersion = 0;
   // toDataURL 的 PNG 编码不便宜（96×96 约数毫秒），而棋牌/三消类游戏的图标
   // 往往按类型缓存画布、每次都重新编码。缓存到下一次真正画像素为止。
   let dataUrlCache = null;
-  const invalidateDataUrl = () => { dataUrlCache = null; };
+  const invalidateDataUrl = () => { dataUrlCache = null; drawVersion += 1; };
 
   const applySize = () => {
     if (!canvasRef) return;
@@ -333,6 +334,16 @@ export function createCanvasNode(platform, attrs = {}) {
         gl = null;
       }
       if (gl) gl = patchGlContext(gl);
+      // 记录真正的绘制次数：内容没变的画布不必每帧重新 texImage2D。
+      if (gl) {
+        for (const name of ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clear']) {
+          const original = gl[name];
+          if (typeof original !== 'function') continue;
+          try {
+            gl[name] = (...args) => { drawVersion += 1; return original.apply(gl, args); };
+          } catch { /* read-only method */ }
+        }
+      }
       glContexts.set(key, gl);
       return gl;
     }
@@ -353,8 +364,8 @@ export function createCanvasNode(platform, attrs = {}) {
     return context;
   };
 
-  node.toDataURL = (type = 'image/png', quality) => {
-    const key = String(type) + '|' + (quality == null ? '' : String(quality));
+  node.__drawVersion = () => drawVersion;
+  node.toDataURL = (type = 'image/png', quality) => {    const key = String(type) + '|' + (quality == null ? '' : String(quality));
     if (dataUrlCache && dataUrlCache.key === key) return dataUrlCache.url;
     const canvas = ensureCanvas();
     if (!canvas || typeof canvas.toDataURL !== 'function') return '';
