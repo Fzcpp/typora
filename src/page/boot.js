@@ -208,7 +208,8 @@ export async function startTypora(options = {}) {
       // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
       // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次
       // 整棵树的 JSON 往返 + wasm 排版，那是白花的钱。
-      if (forceLayout || (root.dirty && root.dirty.layout)) {
+      const layoutDirty = forceLayout || Boolean(root.dirty && root.dirty.layout);
+      if (layoutDirty) {
         compat.layout(root, viewport);
         forceLayout = false;
         layouts += 1;
@@ -219,7 +220,8 @@ export async function startTypora(options = {}) {
         skipText: paintFlags.skipText === true,
         skipBoxes: paintFlags.skipBoxes === true,
         redrawUi: forceUi,
-        treeDirty
+        treeDirty,
+        layoutDirty
       });
       forceUi = false;
       paints += 1;

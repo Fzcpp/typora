@@ -79,6 +79,7 @@ function clearDirtyTree(node) {
     dirty.layout = false;
     dirty.paint = false;
   }
+  node._paintSource = false;
   const kids = node._children || node.children;
   if (!kids) return;
   for (const kid of kids) clearDirtyTree(kid);
@@ -108,8 +109,30 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   let cachedItems = null;
   let cachedTextPlan = null;
   // 静态 UI 图层（见 paint 里的 cut 逻辑）。
-  let uiLayerTexture = null;
-  let uiLayerAtlasVersion = -1;
+
+  // 增量刷新索引：节点 → item、item → 父 item、item → 文字计划。
+  let itemByNode = new Map();
+  let itemParent = new Map();
+  let textByItem = new Map();
+  // 分段图层缓存：键是段首 item（跨帧稳定），值是裁剪到包围盒的纹理。
+  const runCache = new Map();
+  let runAtlasVersion = -1;
+  let runBytes = 0;
+  // 段纹理按包围盒裁剪，一个跨十几行的网格段也可能到几 MB。预算给足，
+  // 但真正决定上限的是「总包围盒面积」——见 buildRun 里的面积闸。
+  const RUN_BUDGET = 256 * 1024 * 1024;
+  const clearRuns = () => {
+    for (const entry of runCache.values()) {
+      if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
+    }
+    runCache.clear();
+    runBytes = 0;
+  };
+  const dropRun = (entry) => {
+    if (!entry) return;
+    if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
+    runBytes = Math.max(0, runBytes - (entry.bytes || 0));
+  };
 
   const textureForImage = (src) => {
     if (!src) return null;
@@ -185,7 +208,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       return compose(parentWorld, aboutOrigin([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f], [origin.x, origin.y], geometry));
     };
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY) => {
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, parentItem = null) => {
       if (!isElement(node)) return;
       const geometry = boxOf(node);
       const style = styleOfNode(node);
@@ -199,10 +222,30 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       // 但里面的文字与徽标仍是全亮——锁定卡的文字因此差 119/255。
       const ownOpacity = opacityOf(style);
       const groupOpacity = inheritedOpacity * ownOpacity;
+      // 视口裁剪：长列表/长网格会把大量元素排在屏幕外（400 张卡能排到 y=11731），
+      // 逐帧解析+绘制它们纯属浪费。留 96px 余量给阴影/模糊/字形出挑。
+      // 兼容层不支持页面滚动，所以「布局坐标在视口外」等于「看不见」。
+      const CULL_MARGIN = 96;
+      const onScreen = (() => {
+        const [gx, gy, gw, gh] = geometry;
+        const m = world;
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+          const px = gx + u * gw;
+          const py = gy + v * gh;
+          const qx = m[0] * px + m[2] * py + m[4];
+          const qy = m[1] * px + m[3] * py + m[5];
+          minX = Math.min(minX, qx); minY = Math.min(minY, qy);
+          maxX = Math.max(maxX, qx); maxY = Math.max(maxY, qy);
+        }
+        return maxX >= -CULL_MARGIN && minX <= viewport.width + CULL_MARGIN
+          && maxY >= -CULL_MARGIN && minY <= viewport.height + CULL_MARGIN;
+      })();
       const visible = String(style.display || "block") !== "none"
         && String(style.visibility || "visible") !== "hidden"
         && groupOpacity > 0
-        && geometry[2] > 0 && geometry[3] > 0;
+        && geometry[2] > 0 && geometry[3] > 0
+        && onScreen;
       const ownInline = String(style.display || "").includes("inline");
       const ownClip = /^(hidden|clip|auto|scroll)$/.test(String(style.overflow || "visible"))
         ? { rect: geometry, style, world } : null;
@@ -220,6 +263,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
           positioned: insidePositioned || isPositioned(style)
         };
         items.push(item);
+        itemByNode.set(node, item);
+        itemParent.set(item, parentItem);
         const lines = Array.isArray(node.lines) ? node.lines : null;
         if (lines && lines.length) {
           const own = ownTextOf(node);
@@ -237,28 +282,149 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
             planned.push({ ...line, text });
             atlas.prepare(font, spacing, text, fill, stroke);
           }
-          if (planned.length) textPlan.push({ item, font, spacing, fill, stroke, lines: planned });
+          if (planned.length) {
+            const entry = { item, font, spacing, fill, stroke, lines: planned };
+            textPlan.push(entry);
+            textByItem.set(item, entry);
+          }
+          parentItem = item;
         }
       }
       const kids = (node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world, parentItem);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world, parentItem);
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
     // 直接复用上一帧的 items/textPlan，省掉整棵树的样式解析与文字规划。
     // treeDirty 由调用方（boot 的帧循环）传进来，避免每帧多走一遍整棵树。
     const treeDirty = options.treeDirty === undefined ? treeHasDirty(root) : options.treeDirty === true;
-    if (!cachedItems || atlasOverflow || treeDirty) {
+    const layoutDirty = options.layoutDirty === true;
+    // 本帧需要每帧重画的项（动画/hover/换图的子树）。其余项走图层缓存。
+    let liveItemsThisFrame = null;
+
+    const fullCollect = () => {
       items = [];
       textPlan = [];
+      itemByNode = new Map();
+      itemParent = new Map();
+      textByItem = new Map();
       collect(root, [], false, false, "#000", 1, IDENTITY);
       cachedItems = items;
       cachedTextPlan = textPlan;
-      uiLayerTexture = null;
+      clearRuns();
+    };
+
+    /** 被裁掉的节点是否因为变换而进了视口（含 96px 余量）。 */
+    const movedIntoViewport = (node) => {
+      const geometry = boxOf(node);
+      if (!geometry) return false;
+      let parent = node.parentElement;
+      let parentWorld = IDENTITY;
+      while (parent) {
+        const parentItem = itemByNode.get(parent);
+        if (parentItem) { parentWorld = parentItem.transform.matrix; break; }
+        parent = parent.parentElement;
+      }
+      const world = worldOf(styleOfNode(node), geometry, parentWorld);
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        const px = geometry[0] + u * geometry[2];
+        const py = geometry[1] + v * geometry[3];
+        const qx = world[0] * px + world[2] * py + world[4];
+        const qy = world[1] * px + world[3] * py + world[5];
+        minX = Math.min(minX, qx); minY = Math.min(minY, qy);
+        maxX = Math.max(maxX, qx); maxY = Math.max(maxY, qy);
+      }
+      return maxX >= -96 && minX <= viewport.width + 96 && maxY >= -96 && minY <= viewport.height + 96;
+    };
+
+    // 只重算一个 item 的样式/世界矩阵/文字计划。祖先的矩阵不变，直接用缓存。
+    const refreshItem = (item) => {
+      const node = item.node;
+      const style = styleOfNode(node);
+      item.style = style;
+      const parent = itemParent.get(item);
+      const parentWorld = parent ? parent.transform.matrix : IDENTITY;
+      item.transform = { matrix: worldOf(style, item.geometry, parentWorld), origin: [0, 0] };
+      item.ancestorOpacity = parent ? parent.ancestorOpacity * opacityOf(parent.style) : 1;
+      const entry = textByItem.get(item);
+      if (!entry) return;
+      const font = fontOf(style);
+      const spacing = letterSpacingOf(style);
+      const fill = textFillOf(style);
+      const stroke = textStrokeOf(style);
+      const own = ownTextOf(node);
+      const key = font + "|" + spacing + "|" + fill + "|" + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own;
+      if (entry.key === key) return; // 文字没变，字形计划直接复用
+      const planned = [];
+      for (const line of node.lines || []) {
+        const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
+        const text = applyTextTransform(raw, style.textTransform);
+        if (!text) continue;
+        planned.push({ ...line, text });
+        atlas.prepare(font, spacing, text, fill, stroke);
+      }
+      entry.key = key;
+      entry.font = font;
+      entry.spacing = spacing;
+      entry.fill = fill;
+      entry.stroke = stroke;
+      entry.lines = planned;
+      item._glyphs = undefined;
+    };
+
+    if (!cachedItems || atlasOverflow || layoutDirty) {
+      fullCollect();
+    } else if (treeDirty) {
+      // 用「变化来源」而不是脏标记：markDirty 会把标记传给祖先，按祖先判断会把整棵子树重画。
+      const sources = [];
+      const stack = [root];
+      while (stack.length) {
+        const node = stack.pop();
+        if (!isElement(node)) continue;
+        if (node._paintSource) sources.push(node);
+        for (const kid of node.children || []) stack.push(kid);
+      }
+      let needsCollect = sources.length === 0;
+      const live = new Set();
+      for (const node of sources) {
+        if (needsCollect) break;
+        // 结构变化（新增节点/改 display/position）会带 layout 标记，必须全量重收。
+        if (node.dirty && node.dirty.layout) { needsCollect = true; break; }
+        const item = itemByNode.get(node);
+        // 没有 item = 被视口裁掉了。大多数改动看不见，直接忽略（否则每帧全量重收）；
+        // 但变换类动画可能把它移进视口，那种情况必须重收，否则元素会凭空消失。
+        if (!item) {
+          if (movedIntoViewport(node)) { needsCollect = true; break; }
+          continue;
+        }
+        // 结构可能被改变（display/position/visibility）→ 必须全量重收。
+        const style = styleOfNode(node);
+        const hidden = String(style.display || "block") === "none" || String(style.visibility || "visible") === "hidden";
+        const positioned = isPositioned(style);
+        if (hidden) { needsCollect = true; break; }
+        if (!item.positioned && positioned) { needsCollect = true; break; }
+        live.add(item);
+        const walk = [node];
+        while (walk.length) {
+          const cur = walk.pop();
+          for (const kid of cur.children || []) {
+            const kidItem = itemByNode.get(kid);
+            if (kidItem) live.add(kidItem);
+            walk.push(kid);
+          }
+        }
+      }
+      if (needsCollect) {
+        fullCollect();
+      } else {
+        for (const item of live) refreshItem(item);
+        liveItemsThisFrame = live;
+      }
     }
 
     // 文字图集一次上传：所有行共享同一张纹理。
@@ -298,7 +464,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
 
     renderer.clear(parseColorAlpha?.(options.background || "#000") || [0, 0, 0, 1]);
     let drawn = 0;
+    let drawCalls = 0;
     const drawItem = (item) => {
+      drawCalls += 1;
       const glyphs = glyphsFor(item);
       // backdrop-filter：先把背后的画面模糊贴回来，再画自己的背景（CSS 的合成语义）。
       const backdrop = item.style.backdropFilter || item.style.WebkitBackdropFilter;
@@ -315,6 +483,48 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
       const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
+    };
+
+    /**
+     * 把一个静态段渲染成纹理：包围盒按「变换后四角 + 阴影/文字外扩」取，
+     * 只存这一块（整屏 RGBA 在 1440×900 下是 5MB，11 段就 57MB）。
+     */
+    const buildRun = (segmentItems) => {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      let margin = 8;
+      for (const item of segmentItems) {
+        const g = item.geometry;
+        const m = item.transform ? item.transform.matrix : IDENTITY;
+        for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+          const px = g[0] + u * g[2];
+          const py = g[1] + v * g[3];
+          const qx = m[0] * px + m[2] * py + m[4];
+          const qy = m[1] * px + m[3] * py + m[5];
+          x0 = Math.min(x0, qx); y0 = Math.min(y0, qy);
+          x1 = Math.max(x1, qx); y1 = Math.max(y1, qy);
+        }
+        const shadow = String(item.style.boxShadow || "");
+        const numbers = shadow.match(/-?\d+(?:\.\d+)?/g);
+        if (numbers) for (const raw of numbers) margin = Math.max(margin, Math.abs(Number(raw)) + 8);
+      }
+      const bx = Math.max(0, Math.floor(x0 - margin));
+      const by = Math.max(0, Math.floor(y0 - margin));
+      const bw = Math.min(viewport.width, Math.ceil(x1 + margin)) - bx;
+      const bh = Math.min(viewport.height, Math.ceil(y1 + margin)) - by;
+      // 整段都在视口外（长页面的后半段）：不建纹理，交给调用方跳过。
+      if (!(bw > 0 && bh > 0)) return null;
+      const bytes = bw * bh * 4;
+      if (runBytes + bytes > RUN_BUDGET) {
+        // 超预算就先清空重来（段数真正稳定的页面很少触发）。
+        clearRuns();
+      }
+      renderer.beginLayer(0);
+      for (const item of segmentItems) drawItem(item);
+      const texture = renderer.captureLayer([bx, by, bw, bh]);
+      renderer.endLayer();
+      if (!texture) return null;
+      runBytes += bytes;
+      return { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes };
     };
 
     // 绘制顺序：**按树序逐个元素画完**（背景 → 边框 → 文字），定位盒留到最后。
@@ -336,27 +546,61 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
       return tag === "canvas" && !!(item.node.attrs && item.node.attrs.canvasRef);
     };
-    let cut = -1;
-    for (let at = 0; at < order.length; at += 1) {
-      if (isCanvasItem(items[order[at]]) || hasBackdrop(items[order[at]])) cut = at;
+    // 分段：动态项（canvas / backdrop / 动画子树）把绘制序列切成若干静态段。
+    // 每个静态段渲染一次到离屏纹理（按包围盒裁剪），之后每帧只贴一次；
+    // 动画帧只重画动态子树，静态部分完全不碰。
+    const live = liveItemsThisFrame;
+    const layerAllowed = !skipText && !skipBoxes && options.uiLayer !== false
+      && globalThis.__typoraNoLayer !== true;
+    if (!layerAllowed) clearRuns();
+    if (runAtlasVersion !== atlas.version) {
+      // 段纹理存的是像素，图集变化不影响它；这里只记录版本，不做失效。
+      runAtlasVersion = atlas.version;
     }
-    const layerable = !skipText && !skipBoxes && options.uiLayer !== false
-      && globalThis.__typoraNoLayer !== true
-      && cut >= 0 && cut < order.length - 1;
-    if (!layerable) uiLayerTexture = null;
+    if (options.redrawUi === true) clearRuns();
 
-    if (layerable) {
-      if (!uiLayerTexture || options.redrawUi === true || uiLayerAtlasVersion !== atlas.version) {
-        renderer.beginLayer();
-        for (let at = cut + 1; at < order.length; at += 1) drawItem(items[order[at]]);
-        uiLayerTexture = renderer.endLayer();
-        uiLayerAtlasVersion = atlas.version;
+    const segments = [];
+    let run = null;
+    for (let at = 0; at < order.length; at += 1) {
+      const item = items[order[at]];
+      const isLive = (live && live.has(item)) || isCanvasItem(item) || hasBackdrop(item);
+      if (isLive) {
+        if (run) { segments.push(run); run = null; }
+        segments.push({ liveItem: item });
+      } else {
+        if (!run) run = { items: [] };
+        run.items.push(item);
       }
-      for (let at = 0; at <= cut; at += 1) drawItem(items[order[at]]);
-      renderer.drawLayer(uiLayerTexture);
-      drawn = items.length;
-    } else {
-      for (const index of order) drawItem(items[index]);
+    }
+    if (run) segments.push(run);
+
+    let layerUsed = false;
+    let runBuilds = 0;
+    let runHits = 0;
+
+    for (const segment of segments) {
+      if (segment.liveItem) { drawItem(segment.liveItem); continue; }
+      if (!layerAllowed || segment.items.length < 4) {
+        for (const item of segment.items) drawItem(item);
+        continue;
+      }
+      const head = segment.items[0];
+      let entry = runCache.get(head);
+      if (!entry || entry.count !== segment.items.length) {
+        if (entry) { dropRun(entry); runCache.delete(head); }
+        entry = buildRun(segment.items);
+        if (!entry) {
+          for (const item of segment.items) drawItem(item);
+          continue;
+        }
+        runCache.set(head, entry);
+        runBuilds += 1;
+      } else {
+        runHits += 1;
+      }
+      renderer.drawLayer(entry.texture, entry.region);
+      layerUsed = true;
+      drawn += segment.items.length;
     }
     // 画完清脏。
     //
@@ -371,7 +615,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     if (treeDirty) clearDirtyTree(root);
     return {
       drawn, items: items.length, texts: textPlan.length, cells: atlas.size,
-      overflow: atlas.overflow, dynamic, layer: layerable, atlas: atlas.usage
+      overflow: atlas.overflow, dynamic, layer: layerUsed,
+      drawCalls, runBuilds, runHits, liveCount: live ? live.size : 0,
+      segCount: segments.length, runBuilds, runHits, liveCount: live ? live.size : 0, atlas: atlas.usage
     };
   }
 

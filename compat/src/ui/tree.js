@@ -1334,7 +1334,9 @@ export class UINode {
   get offsetWidth() { flushLayout(); return Math.round(this.layout.w); }
   get offsetHeight() { flushLayout(); return Math.round(this.layout.h); }
   get scrollTop() { return this.data.scrollTop || 0; }
-  set scrollTop(value) { this.data.scrollTop = Number(value) || 0; this.markDirty('paint'); }
+  // 滚动会改变「哪些元素在视口里」：绘制端按视口裁剪，必须重收一次清单，
+  // 否则滚出去的旧内容不会消失、滚进来的新内容不会出现。
+  set scrollTop(value) { this.data.scrollTop = Number(value) || 0; this.markDirty('layout'); }
   get scrollLeft() { return 0; }
   set scrollLeft(_value) {}
 
@@ -1764,6 +1766,13 @@ export class UINode {
   }
 
   markDirty(kind = 'paint') {
+    this.markDirtySource(kind);
+    // 祖先只要聚合标记（决定「这一帧要不要画」），它们不是变化来源。
+    if (this.parentElement) this.parentElement.markDirtyAggregate(kind);
+  }
+
+  /** 真正发生变化的节点：绘制端据此做增量刷新（只重算这些子树）。 */
+  markDirtySource(kind = 'paint') {
     this.dirty[kind] = true;
     this.dirty.paint = true;
     // 只有显式 layout 变更才需要重排；style 变更由 invalidateStyle 判定几何是否真的变了。
@@ -1772,7 +1781,15 @@ export class UINode {
     // otherwise `paint` keeps using the style from before the change: a clicked
     // button toggled its class and the canvas showed the old frame forever.
     if (kind === 'style') this.invalidateComputed();
-    if (this.parentElement) this.parentElement.markDirty(kind);
+    this._paintSource = true;
+  }
+
+  markDirtyAggregate(kind = 'paint') {
+    this.dirty[kind] = true;
+    this.dirty.paint = true;
+    if (kind === 'layout') this.dirty.layout = true;
+    if (kind === 'style') this.invalidateComputed();
+    if (this.parentElement) this.parentElement.markDirtyAggregate(kind);
   }
 
   clearDirty() {

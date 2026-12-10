@@ -1859,10 +1859,11 @@ export function createRectRenderer(gl, width, height) {
   // 只有 <canvas>（3D 场景）在动时，canvas 之后的 UI 每帧仍要重画几十个盒子。
   // 把它们画进一张离屏纹理、之后每帧只贴一次，弱机（CPU 降频）才有 50fps 余量。
   // 组缓冲用「颜色预乘、alpha 独立累积」的混合，贴回时用预乘 over，数学上与直接绘制等价。
+  const layerPools = [];
   let layerTarget = null;
   let layerBaseTarget = null;
-  const beginLayer = () => {
-    if (!layerTarget) layerTarget = makeGroupTarget();
+  const beginLayer = (slot = 0) => {
+    layerTarget = layerPools[slot] || (layerPools[slot] = makeGroupTarget());
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.disable(gl.SCISSOR_TEST);
@@ -1889,7 +1890,35 @@ export function createRectRenderer(gl, width, height) {
     applyBlend();
     return layerTarget ? layerTarget.texture : null;
   };
-  const drawLayer = (texture) => {
+  // 把当前图层里的一个屏幕矩形拷成独立小纹理：段与段之间只差几十像素，
+  // 存整屏 RGBA 太浪费（1440×900 一张 5MB，11 段就 57MB）。
+  const captureLayer = (region, reuse) => {
+    if (!layerTarget) return null;
+    const [x, y, w, h] = region;
+    if (!(w > 0 && h > 0)) return null;
+    let texture = reuse || null;
+    if (!texture || texture.__w !== w || texture.__h !== h) {
+      if (texture) gl.deleteTexture(texture);
+      texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      // 1:1 挪纹理：NEAREST 才不会引入一次额外滤波。
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      texture.__w = w;
+      texture.__h = h;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
+    // copyTexSubImage2D 用左下原点：屏幕 y 对应 GL 行 (height - y - h)。
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x, height - y - h, w, h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
+    return texture;
+  };
+
+  const drawLayer = (texture, region) => {
     if (!texture) return;
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
@@ -1897,7 +1926,7 @@ export function createRectRenderer(gl, width, height) {
     gl.enable(gl.BLEND);
     // 图层是预乘色：源因子 ONE，不能再乘一次 alpha。
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    blitShadow([0, 0, width, height], texture, 1);
+    blitShadow(region || [0, 0, width, height], texture, 1);
     applyBlend();
   };
 
@@ -2173,6 +2202,8 @@ export function createRectRenderer(gl, width, height) {
     beginLayer,
     endLayer,
     drawLayer,
+    captureLayer,
+    deleteTexture(texture) { if (texture) gl.deleteTexture(texture); },
     updateTexture,
     setBackgroundImages,
     createTexture,
