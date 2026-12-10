@@ -891,14 +891,26 @@ function variablesFor(node, parentComputed, matched, inline) {
  * 这条表在 boot 装规则时算一次，切类时只查 Set，不再解析整份计算样式。
  */
 let LAYOUT_CLASSES = new Set();
+let ATTRIBUTE_NAMES = new Set();
 function rebuildLayoutClasses() {
   const set = new Set();
+  const attributes = new Set();
   for (const rule of ACTIVE_RULES) {
     const style = rule.style || {};
     if (!Object.keys(style).some((key) => LAYOUT_PROPS.has(key))) continue;
     for (const match of String(rule.selector || '').matchAll(/\.([A-Za-z0-9_-]+)/g)) set.add(match[1]);
   }
+  for (const rule of ACTIVE_RULES) {
+    for (const match of String(rule.selector || '').matchAll(/\[([^\]]+)\]/g)) {
+      const name = match[1].trim().split(/[~^$*|=\s]/)[0];
+      if (name) attributes.add(name);
+    }
+    for (const match of JSON.stringify(rule.style || {}).matchAll(/attr\(\s*([\w-]+)/g)) attributes.add(match[1]);
+  }
+  // 这些属性参与伪类 / 命中测试 / 表单状态，不能因为选择器没写 [attr] 就跳过。
+  for (const name of ['disabled', 'checked', 'hidden', 'selected', 'readonly', 'required', 'aria-disabled', 'aria-checked', 'role']) attributes.add(name);
   LAYOUT_CLASSES = set;
+  ATTRIBUTE_NAMES = attributes;
 }
 export function setActiveRules(rules) {
   ACTIVE_RULES = Array.isArray(rules) ? rules : [];
@@ -1492,6 +1504,15 @@ export class UINode {
   }
   set textContent(value) {
     const text = String(value ?? '');
+    // 值和当前内容完全一样时，浏览器不会产生可见变化；不重建文本节点，
+    // 也不标脏。羊了个羊的 updateHud 每次点牌都会把 4 个未变的工具计数、
+    // 卡槽 “0 / 7” 重新写一遍，旧实现每次都会把 .play-ui 标成 layout。
+    if (this.nodeType === 3) {
+      if (this._text === text) return;
+    } else if (this._children.length === 1) {
+      const only = this._children[0];
+      if (only.nodeType === 3 && !only._pseudo && only._text === text) return;
+    }
     for (const child of this._children) child.parentElement = null;
     this._children.length = 0;
     if (this.nodeType === 3) {
@@ -1558,7 +1579,11 @@ export class UINode {
     if (child.parentElement) child.parentElement.removeChild(child);
     child.parentElement = this;
     this._children.push(child);
-    this.markDirty('layout');
+    // 新增子节点只把父级标成聚合脏（决定这一帧要不要重排），真正的布局源是新节点。
+    // 之前直接对父级 markDirty('layout') 会把 body 当成源：追加一个 fixed 浮层
+    // （飞牌）也会被 layoutPlan 判成「必须整页重排」。
+    this.markDirtyAggregate('layout');
+    child.markDirtySource('layout');
     this.invalidateComputed();
     return child;
   }
@@ -1570,7 +1595,8 @@ export class UINode {
     if (child.parentElement) child.parentElement.removeChild(child);
     child.parentElement = this;
     this._children.splice(index, 0, child);
-    this.markDirty('layout');
+    this.markDirtyAggregate('layout');
+    child.markDirtySource('layout');
     this.invalidateComputed();
     return child;
   }
@@ -1580,7 +1606,7 @@ export class UINode {
     if (index >= 0) {
       this._children.splice(index, 1);
       child.parentElement = null;
-      this.markDirty('layout');
+      this.markDirtyAggregate('layout');
       this.invalidateComputed();
     }
     return child;
@@ -1724,6 +1750,9 @@ export class UINode {
       // value is an empty string, and games toggle it through setAttribute too.
       if (key === 'hidden') this.hidden = true;
     }
+    // 游戏常用 data-* 存 JS 状态（羊了个羊的槽位 state/tile），CSS 完全没引用它；
+    // 这类属性变化不影响样式/几何，不能每帧把 .play-ui 标成 layout。
+    if (key.startsWith('data-') && !ATTRIBUTE_NAMES.has(key)) return;
     // 属性选择器 / attr() 可能改变几何，沿用保守口径：样式失效且重排一次。
     this.markDirty('style');
     this.markDirty('layout');
@@ -1742,6 +1771,7 @@ export class UINode {
       delete this.attrs[name];
       if (name === 'hidden') this.hidden = false;
     }
+    if (String(name).startsWith('data-') && !ATTRIBUTE_NAMES.has(String(name))) return;
     this.markDirty('paint');
     this.invalidateComputed();
   }
@@ -1911,7 +1941,7 @@ export class UINode {
   markDirtyAggregate(kind = 'paint') {
     this.dirty[kind] = true;
     this.dirty.paint = true;
-    if (kind === 'layout') this.dirty.layout = true;
+    if (kind === 'layout') { this.dirty.layout = true; LAYOUT_VERSION += 1; }
     if (kind === 'style') this.invalidateComputed();
     if (this.parentElement) this.parentElement.markDirtyAggregate(kind);
   }
