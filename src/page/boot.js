@@ -96,10 +96,24 @@ export async function startTypora(options = {}) {
   // 以前 compiled.json 与 wasm 都要等 compat 的 9 个模块 import 完才开始请求，
   // 游戏 bundle 更要等到最后一步才 fetch，首屏白等两个 RTT 以上。
   const compiledPromise = fetch(compiledUrl).then((response) => response.json());
-  const wasmInstancePromise = fetch(wasmHref)
-    .then((response) => response.arrayBuffer())
-    .then((bytes) => WebAssembly.instantiate(bytes, {}))
-    .then((result) => result.instance);
+  // 能用 streaming 就用：wasm 在下载的同时编译，和网络重叠；小游戏/老环境
+  // 没有 instantiateStreaming（或 fetch shim 不是标准 Response）时退回
+  // arrayBuffer + instantiate。
+  const loadWasm = () => {
+    // 微信小游戏的 fetch 是 shim，不保证是标准 Response（streaming 会先消耗
+    // body 再失败），有 wx 全局时直接走 arrayBuffer。
+    if (typeof WebAssembly.instantiateStreaming !== "function" || typeof wx !== "undefined") {
+      return fetch(wasmHref)
+        .then((response) => response.arrayBuffer())
+        .then((bytes) => WebAssembly.instantiate(bytes, {}));
+    }
+    return WebAssembly.instantiateStreaming(fetch(wasmHref), {}).catch(() => (
+      fetch(wasmHref)
+        .then((response) => response.arrayBuffer())
+        .then((bytes) => WebAssembly.instantiate(bytes, {}))
+    ));
+  };
+  const wasmInstancePromise = loadWasm().then((result) => result.instance);
   const scriptPromise = fetch(scriptUrl).then((response) => response.text());
   const compat = providedCompat || await loadCompat(compatUrl, compatBundle);
   const compiled = await compiledPromise;
