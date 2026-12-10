@@ -351,6 +351,36 @@ const GRADIENT_FRAGMENT = [
   "}"
 ].join("\n");
 
+// 阴影缓存贴回：屏幕空间 1:1 拷贝一块已模糊好的阴影区域。
+// FBO 纹理行 0 在 GL 底部，而这里按屏幕 y 向下的矩形贴，所以 v 要翻转。
+// 不走 fillTexture：那条路径会按 crop 做纹素钳位，负的 v 跨度会被夹成一条线。
+const SHADOW_BLIT_VERTEX = [
+  "#version 300 es",
+  "in vec2 a_pos;",
+  "uniform vec4 u_rect;",
+  "uniform vec2 u_canvas;",
+  "out vec2 v_uv;",
+  "void main() {",
+  "  v_uv = a_pos;",
+  "  vec2 p = mix(u_rect.xy, u_rect.zw, a_pos);",
+  "  gl_Position = vec4(p.x / u_canvas.x * 2.0 - 1.0, 1.0 - p.y / u_canvas.y * 2.0, 0.0, 1.0);",
+  "}"
+].join("\n");
+
+const SHADOW_BLIT_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform float u_opacity;",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec4 sampled = texture(u_tex, vec2(v_uv.x, 1.0 - v_uv.y));",
+  "  if (sampled.a <= 0.0) discard;",
+  "  outColor = vec4(sampled.rgb, sampled.a * u_opacity);",
+  "}"
+].join("\n");
+
 const POLY_VERTEX = [
   "#version 300 es",
   "in vec2 a_pos;",
@@ -787,6 +817,11 @@ export function createRectRenderer(gl, width, height) {
   const boxTexLoc = gl.getUniformLocation(boxProgram, "u_tex");
   const boxStepLoc = gl.getUniformLocation(boxProgram, "u_step");
   const boxRadiusLoc = gl.getUniformLocation(boxProgram, "u_radius");
+  // uniform 位置查询是同步的驱动调用：每趟模糊都查一次，41 个阴影 × 6 趟就是几百次，
+  // 全部提前缓存（backdrop 与 box 两个程序共用 u_tex / u_step）。
+  const backdropTexLoc = gl.getUniformLocation(backdropProgram, "u_tex");
+  const backdropStepLoc = gl.getUniformLocation(backdropProgram, "u_step");
+  const backdropSigmaLoc = gl.getUniformLocation(backdropProgram, "u_sigma");
   const backdropPos = gl.getAttribLocation(backdropProgram, "a_pos");
   const backdropBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
@@ -815,9 +850,9 @@ export function createRectRenderer(gl, width, height) {
     gl.useProgram(backdropProgram);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, source);
-    gl.uniform1i(gl.getUniformLocation(backdropProgram, "u_tex"), 0);
-    gl.uniform2f(gl.getUniformLocation(backdropProgram, "u_step"), stepX / width, stepY / height);
-    gl.uniform1f(gl.getUniformLocation(backdropProgram, "u_sigma"), Math.max(0.5, sigma));
+    gl.uniform1i(backdropTexLoc, 0);
+    gl.uniform2f(backdropStepLoc, stepX / width, stepY / height);
+    gl.uniform1f(backdropSigmaLoc, Math.max(0.5, sigma));
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(backdropPos);
     gl.vertexAttribPointer(backdropPos, 2, gl.FLOAT, false, 0, 0);
@@ -1452,14 +1487,15 @@ export function createRectRenderer(gl, width, height) {
     gl.useProgram(shaderProgram);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, source);
-    gl.uniform1i(gl.getUniformLocation(shaderProgram, "u_tex"), 0);
-    gl.uniform2f(
-      gl.getUniformLocation(shaderProgram, "u_step"),
-      axis === "x" ? 1 / width : 0,
-      axis === "y" ? 1 / height : 0
-    );
-    if (pass.box) gl.uniform1i(boxRadiusLoc, pass.reach);
-    else gl.uniform1f(gl.getUniformLocation(shaderProgram, "u_sigma"), sigma);
+    if (pass.box) {
+      gl.uniform1i(boxTexLoc, 0);
+      gl.uniform2f(boxStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
+      gl.uniform1i(boxRadiusLoc, pass.reach);
+    } else {
+      gl.uniform1i(backdropTexLoc, 0);
+      gl.uniform2f(backdropStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
+      gl.uniform1f(backdropSigmaLoc, sigma);
+    }
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
@@ -1676,10 +1712,47 @@ export function createRectRenderer(gl, width, height) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
+  // 模糊支撑集（每侧外扩多少像素）：blurShadow 的各趟 reach 之和。
+  const shadowReach = (sigma) => {
+    if (sigma < 2) return Math.max(1, Math.ceil(sigma * 3));
+    return boxRadiiFor(sigma).reduce((sum, radius) => sum + radius, 0);
+  };
+
+  // ---- 阴影缓存 --------------------------------------------------------------------
+  // 关卡内 41 个元素带 box-shadow。旧路径每个阴影都要 clear + fill + 6 趟模糊 + 擦除 +
+  // 合成，一帧几百次 FBO 绑定/绘制，实测把 20ms 的预算顶到 40ms（掉到 25fps）。
+  // 阴影只由「盒子几何 + 圆角 + 颜色/模糊/spread/偏移 + 变换」决定，与帧内容无关，
+  // 所以渲染一次后把支撑集裁出来缓存；命中时只贴一张小纹理。
+  const shadowBlitProgram = program(gl, SHADOW_BLIT_VERTEX, SHADOW_BLIT_FRAGMENT);
+  const shadowBlitRect = gl.getUniformLocation(shadowBlitProgram, "u_rect");
+  const shadowBlitCanvas = gl.getUniformLocation(shadowBlitProgram, "u_canvas");
+  const shadowBlitTex = gl.getUniformLocation(shadowBlitProgram, "u_tex");
+  const shadowBlitOpacity = gl.getUniformLocation(shadowBlitProgram, "u_opacity");
+  const shadowBlitPos = gl.getAttribLocation(shadowBlitProgram, "a_pos");
+  const shadowCache = new Map();
+  const SHADOW_CACHE_MAX = 512;
+
+  const blitShadow = (region, texture, opacity) => {
+    const savedTransform = currentTransform;
+    // 缓存纹理是**屏幕空间**的：贴回时不能再乘元素变换。
+    currentTransform = IDENTITY_TRANSFORM;
+    gl.useProgram(shadowBlitProgram);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(shadowBlitPos);
+    gl.vertexAttribPointer(shadowBlitPos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform4f(shadowBlitRect, region[0], region[1], region[0] + region[2], region[1] + region[3]);
+    gl.uniform2f(shadowBlitCanvas, width, height);
+    gl.uniform1f(shadowBlitOpacity, opacity);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(shadowBlitTex, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    currentTransform = savedTransform;
+  };
+
   const drawShadow = (rect, radii, shadow) => {
     if (shadow.inset) return;
     const tint = parseColorAlpha(shadow.color);
-    tint[3] *= currentOpacity;
     if (tint[3] <= 0) return;
     const spread = shadow.spread;
     const srect = [
@@ -1689,34 +1762,69 @@ export function createRectRenderer(gl, width, height) {
       Math.max(0, rect[3] + spread * 2)
     ];
     const sradii = radii.map((radius) => [Math.max(0, radius[0] + spread), Math.max(0, radius[1] + spread)]);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
-    gl.viewport(0, 0, width, height);
-    gl.disable(gl.BLEND);
-    gl.clearColor(tint[0], tint[1], tint[2], 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    fill(srect, [tint[0], tint[1], tint[2]], sradii, tint[3]);
-    if (shadow.blur > 0) blurShadow(srect, shadow.blur / 2);
-    // CSS 背景与边框：外阴影只画在**边框盒之外**，在内侧被边框盒裁掉。
-    // 不裁的话，半透明背景会把暗阴影透上来（羊了个羊的面板背景是 92% 不透明渐变，
-    // 面板内部实测被压暗 (5,6,4)）；而且 pixelmatch 的阈值看不见这种均匀小偏移，
-    // 判定集里 paint 一直是 0.00%，只能靠逐点数值比对抓到。
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
-    gl.viewport(0, 0, width, height);
-    gl.enable(gl.BLEND);
-    // 按边框盒的覆盖率擦除，而不是二值清零：ZERO/ZERO 会把着色器算出的半像素
-    // 覆盖整颗丢掉，外阴影的无模糊 spread 内沿就成了硬台阶（#28）。
-    // dst *= (1 - srcAlpha) 保留部分覆盖，与 Chrome 的抗锯齿裁剪一致。
-    gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
-    const savedEraseOpacity = currentOpacity;
-    currentOpacity = 1; // 擦除只看几何覆盖率，不跟随元素自身的 alpha
-    coveragePow = 4;
-    fill(rect, [0, 0, 0], radii, 1);
-    coveragePow = 1;
-    currentOpacity = savedEraseOpacity;
+    const m = currentTransform.matrix;
+    const o = currentTransform.origin;
+    const key = rect.join(",") + "|" + radii.join(";") + "|" + shadow.color + "|" + shadow.blur
+      + "|" + spread + "|" + shadow.ox + "|" + shadow.oy + "|" + m.join(",") + "|" + o.join(",");
+    let entry = shadowCache.get(key);
+    if (!entry) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+      gl.viewport(0, 0, width, height);
+      gl.disable(gl.BLEND);
+      gl.clearColor(tint[0], tint[1], tint[2], 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      fill(srect, [tint[0], tint[1], tint[2]], sradii, tint[3]);
+      if (shadow.blur > 0) blurShadow(srect, shadow.blur / 2);
+      // CSS 背景与边框：外阴影只画在**边框盒之外**，在内侧被边框盒裁掉。
+      // 不裁的话，半透明背景会把暗阴影透上来（羊了个羊的面板背景是 92% 不透明渐变，
+      // 面板内部实测被压暗 (5,6,4)）。
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+      gl.viewport(0, 0, width, height);
+      gl.enable(gl.BLEND);
+      // 按边框盒的覆盖率擦除，而不是二值清零：ZERO/ZERO 会把着色器算出的半像素
+      // 覆盖整颗丢掉，外阴影的无模糊 spread 内沿就成了硬台阶（#28）。
+      gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+      const savedEraseOpacity = currentOpacity;
+      currentOpacity = 1; // 擦除只看几何覆盖率，不跟随元素自身的 alpha
+      coveragePow = 4;
+      fill(rect, [0, 0, 0], radii, 1);
+      coveragePow = 1;
+      currentOpacity = savedEraseOpacity;
+      // blurShadow 留下的 scissor 只覆盖模糊的支撑集，擦除做完要关掉。
+      if (shadow.blur > 0) gl.disable(gl.SCISSOR_TEST);
+
+      // 把支撑集裁进一张小纹理：阴影只可能落在「spread 盒 + 模糊支撑」里。
+      const reach = shadow.blur > 0 ? shadowReach(shadow.blur / 2) : 0;
+      const bounds = screenBounds(srect);
+      const x0 = Math.max(0, Math.floor(bounds[0] - reach - 1));
+      const y0 = Math.max(0, Math.floor(bounds[1] - reach - 1));
+      const x1 = Math.min(width, Math.ceil(bounds[2] + reach + 1));
+      const y1 = Math.min(height, Math.ceil(bounds[3] + reach + 1));
+      const rw = Math.max(1, x1 - x0);
+      const rh = Math.max(1, y1 - y0);
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, rw, rh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      // copyTexSubImage2D 用 GL 的左下原点：屏幕 y0..y1 对应 GL 行 (height-y1)..(height-y0)。
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x0, height - y1, rw, rh);
+      entry = { texture, region: [x0, y0, rw, rh] };
+      if (shadowCache.size >= SHADOW_CACHE_MAX) {
+        const oldest = shadowCache.keys().next().value;
+        const stale = shadowCache.get(oldest);
+        if (stale) gl.deleteTexture(stale.texture);
+        shadowCache.delete(oldest);
+      }
+      shadowCache.set(key, entry);
+    }
     bindDrawTarget();
-    composite(targetA.texture);
-    // blurShadow 留下的 scissor 只覆盖模糊的支撑集，擦除与合成做完后要关掉。
-    if (shadow.blur > 0) gl.disable(gl.SCISSOR_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    blitShadow(entry.region, entry.texture, currentOpacity);
   };
 
   // 圆角裁剪：stencil 里逐层 INCR，绘制时只放行 stencil == 层数 的像素。
