@@ -50,13 +50,25 @@ function inBox(box, x, y) {
 function containsPoint(node, x, y) {
   // 视觉盒是主判据；布局盒作为兜底。悬停 transform 会把元素从光标下移开，
   // 若只认视觉盒，`.mover:hover` 刚生效就会立刻丢 hover（光标停在旧位置）。
-  // 取并集既保住飞行/位移元素的视觉命中，又不会让 hover 自激抖动。
-  return inBox(visualBoxOf(node), x, y) || inBox(node.layout, x, y);
+  // 兜底用「扣掉祖先滚动偏移的布局盒」：既不丢 transform 元素的 hover，
+  // 也不会让已经滚走的行在旧位置仍然能点到。
+  if (inBox(visualBoxOf(node), x, y)) return true;
+  const layout = node.layout;
+  if (!layout) return false;
+  const scroll = typeof tree.ancestorScrollOf === 'function'
+    ? tree.ancestorScrollOf(node)
+    : { x: 0, y: 0 };
+  return inBox({ x: layout.x - scroll.x, y: layout.y - scroll.y, w: layout.w, h: layout.h }, x, y);
 }
 
 /** Find the topmost visible node at a viewport point. */
 export function hitTest(root, x, y) {
-  if (!root.painted || !containsPoint(root, x, y)) return null;
+  if (!root.painted) return null;
+  // body/html 的高度由内容决定，绝对定位的子树可以完全落在 0 高度之外；
+  // 浏览器里它们照样能收到指针事件。文档根不参与命中裁剪，子节点仍逐层判断。
+  const doc = root.ownerDocument;
+  const documentRoot = !root.parentElement || (doc && (doc.body === root || doc.documentElement === root));
+  if (!documentRoot && !containsPoint(root, x, y)) return null;
   // display:none / visibility:hidden 的整棵子树不可命中（菜单、教程、结算页在玩局
   // 时都是隐藏的）。不剪枝会对 130 多个隐藏节点逐个算视觉盒，一次点击多花几十毫秒。
   const style = tree.layoutStyleOf(root);
@@ -212,6 +224,33 @@ export function createInput(platform, getRoot, getCanvas) {
     pressed = null;
     startPoint = null;
   });
+
+  // 滚轮：先找最近的滚动容器；没有滚动容器时把 wheel 派发给命中节点，
+  // 3D 浏览/缩放类游戏自己处理。浏览器默认滚动由 platform 的 passive:false 拦住。
+  if (typeof platform.onWheel === 'function') {
+    platform.onWheel((event) => {
+      const canvas = getCanvas();
+      const rect = canvas?.getBoundingClientRect?.();
+      const x = Number(event.clientX || 0) - (rect?.left || 0);
+      const y = Number(event.clientY || 0) - (rect?.top || 0);
+      const hit = hitTest(getRoot(), x, y);
+      if (!hit) return;
+      let scroller = null;
+      for (let current = hit; current; current = current.parentElement) {
+        if (tree.isScrollContainer(tree.layoutStyleOf(current))) { scroller = current; break; }
+      }
+      if (scroller) {
+        scroller.scrollTop = scroller.scrollTop + (Number(event.deltaY) || 0);
+        scroller.scrollLeft = scroller.scrollLeft + (Number(event.deltaX) || 0);
+        return;
+      }
+      hit.dispatchEvent({
+        type: 'wheel', clientX: x, clientY: y,
+        deltaX: Number(event.deltaX) || 0, deltaY: Number(event.deltaY) || 0,
+        deltaMode: Number(event.deltaMode) || 0, bubbles: true
+      });
+    });
+  }
 
   return {
     hitTest: (x, y) => nearestInteractive(hitTest(getRoot(), x, y)),

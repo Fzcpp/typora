@@ -7,6 +7,7 @@
  */
 import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf } from "../text/glyphs.js";
 import { parseColorAlpha } from "../background.js";
+import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
@@ -30,6 +31,26 @@ const aboutOrigin = (matrix, origin, layout) => {
 };
 const isElement = (node) => node && (node.nodeType === undefined || node.nodeType === 1);
 const isText = (node) => node && node.nodeType === 3;
+
+/** overflow: auto/scroll/overlay 的盒子是滚动容器；hidden 只裁剪，不可滚。 */
+const scrollableStyle = (style) => {
+  const y = String((style && (style.overflowY || style.overflow)) || "visible").trim().toLowerCase();
+  const x = String((style && (style.overflowX || style.overflow)) || "visible").trim().toLowerCase();
+  return ["auto", "scroll", "overlay"].includes(y) || ["auto", "scroll", "overlay"].includes(x);
+};
+
+const scrollOffsetOf = (node) => ({
+  x: Number(node && node.data ? node.data.scrollLeft || 0 : 0) || 0,
+  y: Number(node && node.data ? node.data.scrollTop || 0 : 0) || 0
+});
+
+/** 内容坐标 → 滚动容器视口坐标：把整棵子树反向平移。 */
+const scrollWorld = (world, node, style) => {
+  if (!scrollableStyle(style)) return world;
+  const offset = scrollOffsetOf(node);
+  if (!offset.x && !offset.y) return world;
+  return compose(world, [1, 0, 0, 1, -offset.x, -offset.y]);
+};
 
 // 绘制要用**级联**的计算样式，不是 boot 期的基线包：运行时创建的节点（关卡卡、徽标）
 // 基线包是空的，用它会画不出背景与边框。
@@ -245,7 +266,11 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const childColor = style.color;
       if (!geometry) return;
       // 变换沿祖先合成：子元素的坐标系已经落在父元素的变换里。
-      const world = worldOf(style, geometry, parentWorld);
+      let world = worldOf(style, geometry, parentWorld);
+      const sticky = stickyTranslationOf(node);
+      if (sticky.x || sticky.y) {
+        world = compose(world, [1, 0, 0, 1, sticky.x, sticky.y]);
+      }
       // opacity 是**整组**属性：祖先的 .42 要一路乘到子树（Chrome 先把子树画进离屏缓冲再整体压暗）。
       // 只在元素自己的盒上乘时，卡的背景看起来一样（单层 alpha 相乘等价），
       // 但里面的文字与徽标仍是全亮——锁定卡的文字因此差 119/255。
@@ -339,9 +364,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const kids = (node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world, group);
+      const scrollParent = scrollWorld(world, node, style);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, scrollParent, group);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world, group);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group);
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
@@ -500,6 +526,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         opacity *= opacityOf(style);
         const geometry = boxOf(parent);
         if (geometry) world = worldOf(style, geometry, world);
+        world = scrollWorld(world, parent, style);
+        const sticky = stickyTranslationOf(parent);
+        if (sticky.x || sticky.y) world = compose(world, [1, 0, 0, 1, sticky.x, sticky.y]);
       }
       return { world, opacity };
     };
@@ -510,7 +539,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const style = styleOfNode(node);
       item.style = style;
       const ancestry = ancestryOf(node);
-      item.transform = { matrix: worldOf(style, item.geometry, ancestry.world), origin: [0, 0] };
+      let matrix = worldOf(style, item.geometry, ancestry.world);
+      const sticky = stickyTranslationOf(node);
+      if (sticky.x || sticky.y) matrix = compose(matrix, [1, 0, 0, 1, sticky.x, sticky.y]);
+      item.transform = { matrix, origin: [0, 0] };
       item.ancestorOpacity = ancestry.opacity * opacityOf(style);
       const entry = textByItem.get(item);
       if (!entry) return;

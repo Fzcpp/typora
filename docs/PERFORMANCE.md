@@ -89,6 +89,6 @@
 ## 5. 纪律
 
 - 任何优化先有基线读数，再有 A/B；不要把「看起来更快」当结论。
-- 判定集 126/126、像素探针 63/63、图层 0、page-diff 两尺寸、`check:fly`、`wx-smoke` 是硬门。
+- 判定集 126/126、像素探针 63/63、图层 0、page-diff 两尺寸、`check:fly`、`check:screens`、`check:scroll`、`wx-smoke` 是硬门。
 - 改 `layout-kernel/` 必须重建 wasm 并一起提交。
 - 不要把 `out/`、`verify-output/`、`node_modules/`、`layout-kernel/target/` 提交。

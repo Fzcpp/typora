@@ -88,12 +88,24 @@ export function visualRectOf(node) {
       viewportWidth,
       viewportHeight
     });
-    if (!local) continue;
-    const origin = transformOrigin(style, layout.w, layout.h);
-    matrix = multiplyMatrix(
-      matrix,
-      anchorMatrix(local, layout.x || 0, layout.y || 0, origin.x, origin.y)
-    );
+    if (local) {
+      const origin = transformOrigin(style, layout.w, layout.h);
+      matrix = multiplyMatrix(
+        matrix,
+        anchorMatrix(local, layout.x || 0, layout.y || 0, origin.x, origin.y)
+      );
+    }
+    if (current !== node && isScrollContainer(style)) {
+      const scrollLeft = Number(current.data && current.data.scrollLeft) || 0;
+      const scrollTop = Number(current.data && current.data.scrollTop) || 0;
+      if (scrollLeft || scrollTop) {
+        matrix = multiplyMatrix(matrix, { a: 1, b: 0, c: 0, d: 1, e: -scrollLeft, f: -scrollTop });
+      }
+    }
+    const sticky = stickyTranslationOf(current);
+    if (sticky.x || sticky.y) {
+      matrix = multiplyMatrix(matrix, { a: 1, b: 0, c: 0, d: 1, e: sticky.x, f: sticky.y });
+    }
   }
   if (matrix === IDENTITY_MATRIX) {
     return {
@@ -1080,6 +1092,107 @@ function positionedAncestorOf(node) {
   return null;
 }
 
+/** 是否是滚动容器：overflow 的 auto / scroll / overlay。 */
+export function isScrollContainer(style) {
+  const y = String((style && (style.overflowY || style.overflow)) || 'visible').trim().toLowerCase();
+  const x = String((style && (style.overflowX || style.overflow)) || 'visible').trim().toLowerCase();
+  return ['auto', 'scroll', 'overlay'].includes(y) || ['auto', 'scroll', 'overlay'].includes(x);
+}
+
+/** 祖先滚动偏移之和（不含自身）：把静态 layout 坐标换算到当前视口坐标。 */
+export function ancestorScrollOf(node) {
+  let x = 0;
+  let y = 0;
+  for (let parent = node && node.parentElement; parent; parent = parent.parentElement) {
+    if (!isScrollContainer(layoutStyleOf(parent))) continue;
+    x += Number(parent.data && parent.data.scrollLeft) || 0;
+    y += Number(parent.data && parent.data.scrollTop) || 0;
+  }
+  return { x, y };
+}
+
+/** 子树的布局内容范围（不把滚动偏移算进去）。 */
+function contentExtent(node) {
+  let right = node.layout.x + node.layout.w;
+  let bottom = node.layout.y + node.layout.h;
+  const walk = (current) => {
+    for (const child of current._children || []) {
+      if (!child || child.nodeType !== 1) continue;
+      const style = layoutStyleOf(child);
+      if (String(style.display || '').trim() === 'none') continue;
+      right = Math.max(right, child.layout.x + child.layout.w);
+      bottom = Math.max(bottom, child.layout.y + child.layout.h);
+      walk(child);
+    }
+  };
+  walk(node);
+  return { right, bottom };
+}
+
+const lengthPx = (value, reference, fontSize) => {
+  if (value == null || value === '' || value === 'auto') return null;
+  const text = String(value).trim();
+  const number = Number.parseFloat(text);
+  if (!Number.isFinite(number)) return null;
+  if (text.endsWith('%')) return (reference * number) / 100;
+  if (text.endsWith('em')) return number * (fontSize || 16);
+  return number;
+};
+
+/**
+ * position: sticky 的视口位移。静态布局不动，滚动到边界时把盒子平移，
+ * 并夹在最近滚动容器的视口和父级包含块之间。没有滚动祖先时返回 0。
+ */
+export function stickyTranslationOf(node) {
+  if (!node) return { x: 0, y: 0 };
+  const style = layoutStyleOf(node);
+  if (String(style.position || '').trim().toLowerCase() !== 'sticky') return { x: 0, y: 0 };
+  let scroller = null;
+  for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+    if (isScrollContainer(layoutStyleOf(parent))) { scroller = parent; break; }
+  }
+  if (!scroller) return { x: 0, y: 0 };
+  const scrollTop = Number(scroller.data && scroller.data.scrollTop) || 0;
+  const scrollLeft = Number(scroller.data && scroller.data.scrollLeft) || 0;
+  const scrollHeight = Math.max(0, scroller.layout.h);
+  const scrollWidth = Math.max(0, scroller.layout.w);
+  const scrollerStyle = layoutStyleOf(scroller);
+  const frame = scroller._frame;
+  const borderTop = frame ? Number(frame.borderTop) || 0 : (Number.parseFloat(String(scrollerStyle.borderTopWidth || 0)) || 0);
+  const borderLeft = frame ? Number(frame.borderLeft) || 0 : (Number.parseFloat(String(scrollerStyle.borderLeftWidth || 0)) || 0);
+  const fontSize = Number.parseFloat(String(style.fontSize || 16)) || 16;
+  const top = lengthPx(style.top, scrollHeight, fontSize);
+  const bottom = lengthPx(style.bottom, scrollHeight, fontSize);
+  const left = lengthPx(style.left, scrollWidth, fontSize);
+  const right = lengthPx(style.right, scrollWidth, fontSize);
+  let dx = 0;
+  let dy = 0;
+  const staticTop = node.layout.y - scrollTop;
+  const staticLeft = node.layout.x - scrollLeft;
+  const viewTop = scroller.layout.y + borderTop;
+  const viewLeft = scroller.layout.x + borderLeft;
+  if (top != null && staticTop < viewTop + top) dy = viewTop + top - staticTop;
+  else if (bottom != null && staticTop + node.layout.h > viewTop + scrollHeight - bottom) {
+    dy = viewTop + scrollHeight - bottom - (staticTop + node.layout.h);
+  }
+  if (left != null && staticLeft < viewLeft + left) dx = viewLeft + left - staticLeft;
+  else if (right != null && staticLeft + node.layout.w > viewLeft + scrollWidth - right) {
+    dx = viewLeft + scrollWidth - right - (staticLeft + node.layout.w);
+  }
+  // 包含块约束：不能因为粘住而离开父块。
+  const parent = node.parentElement;
+  if (parent) {
+    const minY = parent.layout.y - node.layout.y;
+    const maxY = parent.layout.y + parent.layout.h - node.layout.y - node.layout.h;
+    dy = Math.min(Math.max(dy, minY), Math.max(minY, maxY));
+    const minX = parent.layout.x - node.layout.x;
+    const maxX = parent.layout.x + parent.layout.w - node.layout.x - node.layout.w;
+    dx = Math.min(Math.max(dx, minX), Math.max(minX, maxX));
+  }
+  return { x: dx, y: dy };
+}
+
+
 /** 最近一个 position: fixed 的祖先（含自身）。 */
 function fixedAncestorOf(node) {
   for (let cursor = node; cursor; cursor = cursor.parentElement) {
@@ -1426,6 +1539,8 @@ export class UINode {
     this.markDirty('layout');
   }
   get ownerDocument() {
+    // 文档对象挂在 body 上；从子节点往上走时要保留沿途第一个非空引用。
+    if (this._ownerDocument) return this._ownerDocument;
     let node = this;
     while (node.parentElement) node = node.parentElement;
     return node._ownerDocument || null;
@@ -1497,9 +1612,68 @@ export class UINode {
   get scrollTop() { return this.data.scrollTop || 0; }
   // 滚动会改变「哪些元素在视口里」：绘制端按视口裁剪，必须重收一次清单，
   // 否则滚出去的旧内容不会消失、滚进来的新内容不会出现。
-  set scrollTop(value) { this.data.scrollTop = Number(value) || 0; this.markDirty('layout'); }
-  get scrollLeft() { return 0; }
-  set scrollLeft(_value) {}
+  // 先按内容范围钳住，`scrollTop = 9999` 不能把内容滚出天际。
+  set scrollTop(value) {
+    flushLayout();
+    const max = Math.max(0, this.scrollHeight - this.clientHeight);
+    const next = Math.max(0, Math.min(max, Number(value) || 0));
+    if (next === this.scrollTop) return;
+    this.data.scrollTop = next;
+    this.markDirty('layout');
+    this.dispatchEvent({ type: 'scroll', bubbles: false });
+  }
+  get scrollLeft() { return this.data.scrollLeft || 0; }
+  set scrollLeft(value) {
+    flushLayout();
+    const max = Math.max(0, this.scrollWidth - this.clientWidth);
+    const next = Math.max(0, Math.min(max, Number(value) || 0));
+    if (next === this.scrollLeft) return;
+    this.data.scrollLeft = next;
+    this.markDirty('layout');
+    this.dispatchEvent({ type: 'scroll', bubbles: false });
+  }
+  get scrollWidth() {
+    flushLayout();
+    return Math.max(this.clientWidth, contentExtent(this).right - this.layout.x - this.clientLeft);
+  }
+  get scrollHeight() {
+    flushLayout();
+    return Math.max(this.clientHeight, contentExtent(this).bottom - this.layout.y - this.clientTop);
+  }
+  scrollTo(options, y) {
+    if (options && typeof options === 'object') {
+      if (options.left != null) this.scrollLeft = options.left;
+      if (options.top != null) this.scrollTop = options.top;
+    } else {
+      this.scrollLeft = options;
+      if (y != null) this.scrollTop = y;
+    }
+  }
+  scrollBy(options, y) {
+    if (options && typeof options === 'object') {
+      if (options.left != null) this.scrollLeft = this.scrollLeft + Number(options.left);
+      if (options.top != null) this.scrollTop = this.scrollTop + Number(options.top);
+    } else {
+      this.scrollLeft = this.scrollLeft + Number(options || 0);
+      if (y != null) this.scrollTop = this.scrollTop + Number(y);
+    }
+  }
+  scrollIntoView() {
+    for (let parent = this.parentElement; parent; parent = parent.parentElement) {
+      const style = layoutStyleOf(parent);
+      if (!isScrollContainer(style)) continue;
+      const top = this.layout.y - parent.layout.y - parent.clientTop;
+      const left = this.layout.x - parent.layout.x - parent.clientLeft;
+      if (top < parent.scrollTop) parent.scrollTop = top;
+      else if (top + this.layout.h > parent.scrollTop + parent.clientHeight) {
+        parent.scrollTop = top + this.layout.h - parent.clientHeight;
+      }
+      if (left < parent.scrollLeft) parent.scrollLeft = left;
+      else if (left + this.layout.w > parent.scrollLeft + parent.clientWidth) {
+        parent.scrollLeft = left + this.layout.w - parent.clientWidth;
+      }
+    }
+  }
 
   get dataset() {
     const node = this;

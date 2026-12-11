@@ -25,6 +25,7 @@ export function createBrowserPlatform(options = {}) {
     touchmove: new Set(),
     touchend: new Set(),
     keydown: new Set(),
+    wheel: new Set(),
     show: new Set(),
     hide: new Set()
   };
@@ -100,6 +101,7 @@ export function createBrowserPlatform(options = {}) {
     onTouchMove(cb) { listeners.touchmove.add(cb); },
     onTouchEnd(cb) { listeners.touchend.add(cb); },
     onKeyDown(cb) { listeners.keydown.add(cb); },
+    onWheel(cb) { listeners.wheel.add(cb); },
     onShow(cb) { listeners.show.add(cb); },
     onHide(cb) { listeners.hide.add(cb); },
 
@@ -193,6 +195,10 @@ export function createBrowserPlatform(options = {}) {
   win.addEventListener('pointerup', start);
   win.addEventListener('pointercancel', start);
   win.addEventListener('keydown', (event) => emit('keydown', event));
+  win.addEventListener('wheel', (event) => {
+    emit('wheel', event);
+    event.preventDefault();
+  }, { passive: false });
   doc.addEventListener('visibilitychange', () => {
     emit(doc.hidden ? 'hide' : 'show', { timeStamp: Date.now() });
   });

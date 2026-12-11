@@ -1,0 +1,7 @@
+body{margin:0;background:#0b0f14;font:14px/20px sans-serif;color:#f2f7ef}
+.scroller{position:absolute;left:40px;top:40px;width:300px;height:200px;overflow:auto;background:#162820;border:2px solid #a6e15c}
+.sticky{position:sticky;top:0;height:32px;line-height:32px;padding:0 10px;background:#a6e15c;color:#10200f;font-weight:700;z-index:2}
+.content{padding-top:4px}
+.row{height:24px;line-height:24px;padding-left:10px}
+.r0{background:#1d3028}
+.r1{background:#26333f}
