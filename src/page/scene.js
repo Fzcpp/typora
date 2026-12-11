@@ -5,7 +5,7 @@
  * 行内层与文字 → 定位盒。render-golden 那条路吃的是黄金节点数组，这里吃的是运行时
  * 的 UINode 树，所以坐标/裁剪/文字都从活树现取。
  */
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf } from "../text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, variantOf } from "../text/glyphs.js";
 import { parseColorAlpha } from "../background.js";
 import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
@@ -248,7 +248,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const lines = (node.lines || [])
         .map((line) => `${line.start}:${line.end}:${line.text == null ? "" : line.text}`)
         .join("|");
-      return font + "|" + spacing + "|" + fill + "|"
+      return font + "|" + spacing + "|" + variantOf(style).key + "|" + fill + "|"
         + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own + "|"
         + String(style.textShadow || "none") + "|" + lines;
     };
@@ -343,6 +343,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
           const stroke = textStrokeOf(style);
           const shadow = textShadowOf(style);
           const shadowStroke = null;
+          const variant = variantOf(style);
           const planned = [];
           for (const line of lines) {
             // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
@@ -351,11 +352,11 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
             const text = applyTextTransform(raw, style.textTransform);
             if (!text) continue;
             planned.push({ ...line, text });
-            atlas.prepare(font, spacing, text, fill, stroke);
-            if (shadow) atlas.prepare(font, spacing, text, shadow.fill, shadowStroke);
+            atlas.prepare(font, spacing, text, fill, stroke, variant);
+            if (shadow) atlas.prepare(font, spacing, text, shadow.fill, shadowStroke, variant);
           }
           if (planned.length) {
-            const entry = { item, font, spacing, fill, stroke, shadow, shadowStroke, lines: planned, key: textKeyOf(style, node) };
+            const entry = { item, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines: planned, key: textKeyOf(style, node) };
             textPlan.push(entry);
             textByItem.set(item, entry);
           }
@@ -552,6 +553,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const stroke = textStrokeOf(style);
       const shadow = textShadowOf(style);
       const shadowStroke = null;
+      const variant = variantOf(style);
       const own = ownTextOf(node);
       const key = textKeyOf(style, node);
       if (entry.key === key) return; // 文字、样式与行盒都没变，字形计划直接复用
@@ -561,12 +563,13 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         const text = applyTextTransform(raw, style.textTransform);
         if (!text) continue;
         planned.push({ ...line, text });
-        atlas.prepare(font, spacing, text, fill, stroke);
-        if (shadow) atlas.prepare(font, spacing, text, shadow.fill, shadowStroke);
+        atlas.prepare(font, spacing, text, fill, stroke, variant);
+        if (shadow) atlas.prepare(font, spacing, text, shadow.fill, shadowStroke, variant);
       }
       entry.key = key;
       entry.font = font;
       entry.spacing = spacing;
+      entry.variant = variant;
       entry.fill = fill;
       entry.stroke = stroke;
       entry.shadow = shadow;
@@ -688,10 +691,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const shadows = [];
       const style = item.style || {};
       for (const line of entry.lines) {
-        const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke);
+        const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant);
         for (const quad of run.quads) quads.push(quad);
         if (entry.shadow) {
-          const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke);
+          const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke, entry.variant);
           for (const quad of shadowRun.quads) {
             shadows.push({
               ...quad,

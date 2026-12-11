@@ -19,12 +19,72 @@ const transformText = (text, mode) => {
   if (mode === "capitalize") return value.replace(/(^|\s)(\p{L})/gu, (all, lead, ch) => lead + ch.toUpperCase());
   return value;
 };
-const CANVAS = () => {
+const createMeasureCanvas = () => {
   const canvas = document.createElement("canvas");
   canvas.width = 1;
   canvas.height = 1;
-  return canvas.getContext("2d");
+  // 没有挂进文档的 canvas 不吃元素上的 font-variant-numeric / font-feature-settings
+  // （实测：脱离画布量「111」恒为比例数字宽）。挂到 <html> 上并藏起来，量宽才与布局同源；
+  // 挂 body 会被「从真 DOM 建树」的判定链路（runtime-layout）当成一个 canvas 元素排进版式。
+  try {
+    const anchor = (typeof document !== "undefined" && (document.documentElement || document.body)) || null;
+    if (anchor) {
+      canvas.style.cssText = "position:absolute;left:-9999px;top:0;width:0;height:0;visibility:hidden";
+      anchor.appendChild(canvas);
+    }
+  } catch { /* 无 DOM 环境退回脱离画布：variant 不生效，但度量不崩 */ }
+  return { canvas, ctx: canvas.getContext("2d") };
 };
+
+/**
+ * font-variant-numeric / font-feature-settings / font-kerning 三条长属性归一成一个小对象。
+ * Chrome 的 canvas 没有 fontVariantNumeric setter，但 **canvas 元素**的 CSS 会在
+ * 重新设置 ctx.font 时被吃进去（实测 Arial 40px：「111」60.8 → tabular 66.74，
+ * "tnum" 1 同理，slashed-zero / oldstyle 墨迹也变）。所以三条属性统一从这里分发：
+ * numeric/features 走元素样式（量宽前重设 ctx.font），kerning 走 ctx.fontKerning。
+ */
+export const NORMAL_VARIANT = Object.freeze({ numeric: "", features: "", kerning: "", key: "" });
+
+export function variantOf(style = {}) {
+  const source = style || {};
+  const numericRaw = source.fontVariantNumeric;
+  const featuresRaw = source.fontFeatureSettings;
+  const kerningRaw = source.fontKerning;
+  const numeric = numericRaw && numericRaw !== "normal" ? String(numericRaw) : "";
+  const features = featuresRaw && featuresRaw !== "normal" ? String(featuresRaw) : "";
+  const kerning = kerningRaw && kerningRaw !== "auto" ? String(kerningRaw) : "";
+  if (!numeric && !features && !kerning) return NORMAL_VARIANT;
+  return { numeric, features, kerning, key: [numeric, features, kerning].filter(Boolean).join("|") };
+}
+
+export const variantKeyOf = (style = {}) => variantOf(style).key;
+
+/** 把 variant 应用到一个画布的 2D 上下文。调用方必须随后（重新）设置 ctx.font 才会生效。 */
+export function applyVariantToCanvas(canvas, ctx, variant) {
+  const v = variant || NORMAL_VARIANT;
+  if (canvas && canvas.style) {
+    try {
+      if ("fontVariantNumeric" in canvas.style) canvas.style.fontVariantNumeric = v.numeric;
+      if ("fontFeatureSettings" in canvas.style) canvas.style.fontFeatureSettings = v.features;
+    } catch { /* shim 画布的 style 可能是普通对象属性袋，写了也无妨 */ }
+  }
+  applyVariantToContext(ctx, v);
+}
+
+/**
+ * ctx 侧属性必须在 ctx.font 之后设：font 简写会把 font-kerning 等长属性重置回 auto，
+ * 先设后被冲掉（实测 kern-none 对 AV 无效）。元素样式则相反，要在设 font 之前写。
+ */
+export function applyVariantToContext(ctx, variant) {
+  const v = variant || NORMAL_VARIANT;
+  if (!ctx) return;
+  if ("fontKerning" in ctx) {
+    try { ctx.fontKerning = v.kerning || "auto"; } catch { /* 老引擎没有该枚举值 */ }
+  }
+  if ("fontVariantNumeric" in ctx) {
+    try { ctx.fontVariantNumeric = v.numeric || "normal"; } catch { /* 同上 */ }
+  }
+}
 
 export function fontOf(style = {}) {
   const family = style.fontFamily ? String(style.fontFamily) : "sans-serif";
@@ -38,12 +98,20 @@ export function fontOf(style = {}) {
  * @param {{ sample?: string }} [options] 探针文本（默认带一个 CJK 字）
  */
 export function createTextMeasure(options = {}) {
-  const ctx = CANVAS();
+  const { canvas: measureCanvas, ctx } = createMeasureCanvas();
   const cache = new Map();
   const probes = new Map();
+  let lastVariantKey = null;
 
-  const apply = (font, letterSpacing) => {
-    if (ctx.font !== font) ctx.font = font;
+  const apply = (font, letterSpacing, variant = NORMAL_VARIANT) => {
+    // variant 变了必须重设 ctx.font：元素样式只在设 font 那一刻被吃进去，
+    // 同一串 font 直设也会重新应用（实测），但跳过直设就等于没设。
+    if (ctx.font !== font || lastVariantKey !== variant.key) {
+      applyVariantToCanvas(measureCanvas, ctx, variant);
+      ctx.font = font;
+      applyVariantToContext(ctx, variant);
+      lastVariantKey = variant.key;
+    }
     if ("letterSpacing" in ctx) ctx.letterSpacing = letterSpacing || "0px";
   };
 
@@ -59,7 +127,7 @@ export function createTextMeasure(options = {}) {
     if (!id) { id = (nextHostId += 1); hostIds.set(host, id); }
     return "@" + id;
   };
-  const METRIC_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing"];
+  const METRIC_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontKerning"];
   const probeHost = (font, host) => {
     let inherited = !!(host && host.parentElement && typeof getComputedStyle === "function");
     let container = inherited ? host.parentElement : document.body;
@@ -86,9 +154,9 @@ export function createTextMeasure(options = {}) {
   };
   // DOM 探针：返回 { strutAscent, natural }，用给定文本量布局真正用的行盒。
   // 无 DOM 宿主（小游戏运行时不带 document）没有探针：返回 0，调用方退回 canvas 度量。
-  const probe = (font, text, host) => {
+  const probe = (font, text, host, variant = NORMAL_VARIANT) => {
     if (typeof document === "undefined" || !document.body) return { strutAscent: 0, natural: 0 };
-    const key = "p|" + font + "|" + hostKey(host) + "|" + text;
+    const key = "p|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
     const wrapper = probeHost(font, host);
@@ -110,9 +178,9 @@ export function createTextMeasure(options = {}) {
   };
 
   // 按**实际 line-height** 量行盒：半行距由平台分，内核直用这两个数。
-  const probeLine = (font, lineHeight, text, host) => {
+  const probeLine = (font, lineHeight, text, host, variant = NORMAL_VARIANT) => {
     if (typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
-    const key = "line|" + font + "|" + hostKey(host) + "|" + lineHeight + "|" + text;
+    const key = "line|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + lineHeight + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
     const wrapper = probeHost(font, host);
@@ -137,29 +205,30 @@ export function createTextMeasure(options = {}) {
     const host = node && node.host ? node.host : null;
     const font = fontOf(style || {});
     const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
+    const variant = variantOf(style || {});
     const value = text == null ? "" : String(text);
-    const key = font + "|" + spacing + "|" + hostKey(host) + "|" + value;
+    const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value;
     const cached = cache.get(key);
     if (cached) return cached;
     // text-transform 改的是真正排版的文本（uppercase 更宽）：量与步进都用变换后的字符。
     const layoutText = transformText(value, style && style.textTransform);
-    apply(font, spacing);
+    apply(font, spacing, variant);
     const m = ctx.measureText(layoutText || (options.sample || "中Hg"));
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     const xHeight = Number(ctx.measureText("x").actualBoundingBoxAscent) || 0;
     const sample = value.trim() ? value : (options.sample || "中Hg");
-    const layoutProbe = probe(font, sample, host);
+    const layoutProbe = probe(font, sample, host, variant);
     // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
-    const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample, host);
+    const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample, host, variant);
     // 没有探针（无 DOM）时退回 canvas 的字体盒：上下沿与自然行高都由它给。
     const trimmed = value.trim();
     // 宽度也按**布局**量（有元素上下文时）：canvas 只吃显式字体串，与布局不同源
     // （默认族段落整行 177.67 对 185.11；inline-flex-trim 的行宽差 0.74px）。
-    const run = value ? layoutRun(font, spacing, host, layoutText) : null;
+    const run = value ? layoutRun(font, spacing, host, layoutText, variant) : null;
     const layoutWidth = run ? run.width : 0;
     const trimRun = trimmed && trimmed !== value
-      ? layoutRun(font, spacing, host, transformText(trimmed, style && style.textTransform))
+      ? layoutRun(font, spacing, host, transformText(trimmed, style && style.textTransform), variant)
       : null;
     const trimWidth = trimRun ? trimRun.width : (layoutWidth > 0 ? layoutWidth : m.width);
     const result = {
@@ -172,7 +241,7 @@ export function createTextMeasure(options = {}) {
       trimWidth,
       // 折叠空格的宽度也按布局量：16px Times 里 canvas 给 4.0、布局给 4.73，
       // 差的那 0.73px 会一路累积成整行偏移（inline-flex-trim 的第二行）。
-      spaceWidth: (layoutRun(font, spacing, host, " ") || { width: ctx.measureText(" ").width }).width,
+      spaceWidth: (layoutRun(font, spacing, host, " ", variant) || { width: ctx.measureText(" ").width }).width,
       lineAscent: lineProbe.ascent,
       lineBoxHeight: lineProbe.box
     };
@@ -184,9 +253,9 @@ export function createTextMeasure(options = {}) {
    * 按布局量一段文字：宽度 + 逐字符步进（同一宿主、同一字体上下文）。
    * 没有元素上下文（或容器放不进可布局块）时返回 null，调用方退回 canvas。
    */
-  const layoutRun = (font, spacing, host, text) => {
+  const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT) => {
     const value = text == null ? "" : String(text);
-    const key = "run|" + font + "|" + spacing + "|" + hostKey(host) + "|" + value;
+    const key = "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value;
     const cached = cache.get(key);
     if (cached) return cached;
     if (typeof document === "undefined" || !document.body || typeof document.createRange !== "function"
@@ -231,20 +300,21 @@ export function createTextMeasure(options = {}) {
     const host = node && node.host ? node.host : null;
     const font = fontOf(style || {});
     const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
+    const variant = variantOf(style || {});
     const value = text == null ? "" : String(text);
-    const key = "adv|" + font + "|" + spacing + "|" + hostKey(host) + "|" + value;
+    const key = "adv|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value;
     const cached = cache.get(key);
     if (cached) return cached;
     // 有真实元素时按**布局**量（与 measure 的宽度共用同一个 layoutRun）。
     // text-transform 改的是真正排版的文本：advances 必须量变换后的字符
     // （text-mechanics 的 .upper 漏了这一步，整行宽 164.83 而非 202.22，字形被压到 0.815 倍）。
     const drawn = transformText(value, style && style.textTransform);
-    const run = layoutRun(font, spacing, host, drawn);
+    const run = layoutRun(font, spacing, host, drawn, variant);
     if (run) {
       cache.set(key, run.advances);
       return run.advances;
     }
-    apply(font, spacing);
+    apply(font, spacing, variant);
     const out = [];
     let previous = 0;
     let consumed = 0;

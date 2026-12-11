@@ -145,7 +145,7 @@ const LAYOUT_PROPS = new Set([
 /** Properties that inherit in CSS and matter to the painter/text layer. */
 export const INHERITED_PROPS = new Set([
   'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
-  'fontVariantNumeric', 'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign',
+  'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign',
   'textBaseline', 'textTransform', 'textShadow', 'textStroke', 'whiteSpace',
   'visibility', 'direction', 'cursor', 'pointerEvents', 'listStyleType'
   // (listStyleType inherits: `ul { list-style-type: disc }` reaches every li.)
@@ -170,6 +170,9 @@ export const INITIAL_STYLE = {
   fontSize: 16,
   fontWeight: 400,
   fontStyle: 'normal',
+  fontVariantNumeric: 'normal',
+  fontFeatureSettings: 'normal',
+  fontKerning: 'auto',
   lineHeight: 'normal',
   letterSpacing: 0,
   textAlign: 'start',

@@ -14,6 +14,9 @@
  */
 
 import { parseColorAlpha } from "../background.js";
+import { variantOf, applyVariantToCanvas, applyVariantToContext, NORMAL_VARIANT } from "./measure.js";
+
+export { variantOf, variantKeyOf } from "./measure.js";
 
 // 图集默认 1024²：实测羊了个羊关卡内只用掉 217/2048 行、最宽 1398px，
 // 2048² 的 RGBA 白白占 16MB（JS 画布 + 显存各一份）。装不下时 reset() 会自动翻倍，
@@ -49,9 +52,12 @@ export function setGoldenDoc(doc) {
         goldenLines.push({ text: line.text, baseline: Number(line.baseline) });
       }
     }
+    // 同一串文本在不同 variant 下步进不同（Arial「111」：比例 13.48px/位、tabular 15.56px/位）：
+    // 真值表只按文本存会互相覆盖（后写的赢），必须带 variant 键。
+    const variantKey = variantOf(node.style || {}).key;
     for (const item of node.inline || []) {
       if (item.type === "text" && item.text && Array.isArray(item.advances)) {
-        goldenAdvances.set(item.text, item.advances);
+        goldenAdvances.set(item.text + "\0" + variantKey, item.advances);
       }
     }
   }
@@ -70,18 +76,23 @@ const TRUE_HALF_KEYS = new Set([
 
 /** 逐字符 advance：真值表 → 真实 DOM 节点 → null（退回 canvas 步进）。 */
 const domAdvanceCache = new Map();
-const domAdvances = (font, letterSpacing, text) => {
-  const key = font + "|" + (letterSpacing || "") + "|" + text;
+const domAdvances = (font, letterSpacing, text, variant = NORMAL_VARIANT) => {
+  const key = font + "|" + (letterSpacing || "") + "|" + (variant ? variant.key : "") + "|" + text;
   if (domAdvanceCache.has(key)) return domAdvanceCache.get(key);
   let value = null;
   if (goldenAdvances) {
-    const exact = goldenAdvances.get(text);
+    const wantKey = variant ? variant.key : "";
+    const exact = goldenAdvances.get(text + "\0" + wantKey);
     if (exact && exact.length === Array.from(text).length) value = exact;
     if (!value) {
       for (const [source, steps] of goldenAdvances) {
-        const at = String(source).indexOf(text);
+        const cut = String(source).lastIndexOf("\0");
+        const sourceText = cut >= 0 ? String(source).slice(0, cut) : String(source);
+        const sourceVariant = cut >= 0 ? String(source).slice(cut + 1) : "";
+        if (sourceVariant !== wantKey) continue;
+        const at = sourceText.indexOf(text);
         if (at < 0) continue;
-        const offset = Array.from(String(source).slice(0, at)).length;
+        const offset = Array.from(sourceText.slice(0, at)).length;
         if (offset + Array.from(text).length <= steps.length) {
           value = steps.slice(offset, offset + Array.from(text).length);
           break;
@@ -96,6 +107,13 @@ const domAdvances = (font, letterSpacing, text) => {
         const cs = getComputedStyle(element);
         const own = fontOf({ fontFamily: cs.fontFamily, fontSize: cs.fontSize, fontWeight: cs.fontWeight, fontStyle: cs.fontStyle });
         if (own !== font) continue;
+        // 同字同串、不同 variant 的元素步进不同（如 Arial 的 tabular 数字）：variant 对不上跳过。
+        const csVariant = variantOf({
+          fontVariantNumeric: cs.fontVariantNumeric,
+          fontFeatureSettings: cs.fontFeatureSettings,
+          fontKerning: cs.fontKerning
+        });
+        if (csVariant.key !== (variant ? variant.key : "")) continue;
       }
       const node = element.firstChild;
       if (!node) continue;
@@ -294,6 +312,16 @@ export function createGlyphAtlas(options = {}) {
   const canvas = document.createElement("canvas");
   canvas.width = page;
   canvas.height = page;
+  // 图集画布必须挂进文档：脱离文档的 canvas 不吃元素上的 font-variant-numeric /
+  // font-feature-settings（实测「111」恒为比例宽），挂上并藏起来后 tabular 等字形才真。
+  // 挂 <html> 而不是 body：从真 DOM 建树的判定链路只走 body 子树，不会把画布排进版式。
+  try {
+    const anchor = (typeof document !== "undefined" && (document.documentElement || document.body)) || null;
+    if (anchor) {
+      canvas.style.cssText = "position:absolute;left:-9999px;top:0;width:0;height:0;visibility:hidden";
+      anchor.appendChild(canvas);
+    }
+  } catch { /* 无 DOM（小游戏 shim）：退回脱离画布，variant 不生效但光栅不崩 */ }
   const ctx = canvas.getContext("2d", { alpha: true });
   const resetContext = () => {
     // 改 canvas 尺寸会重置 2D 上下文状态（字体/对齐/颜色都要重新设）。
@@ -314,16 +342,25 @@ export function createGlyphAtlas(options = {}) {
   let rowHeight = 0;
   let overflow = 0;
 
-  const useFont = (font, letterSpacing) => {
-    if (ctx.font !== font) ctx.font = font;
+  let lastVariantKey = null;
+  const useFont = (font, letterSpacing, variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
+    // variant 变了要重设 ctx.font（元素样式只在设 font 时生效；同串直设实测也会重新应用）。
+    if (ctx.font !== font || lastVariantKey !== v.key) {
+      applyVariantToCanvas(canvas, ctx, v);
+      ctx.font = font;
+      applyVariantToContext(ctx, v);
+      lastVariantKey = v.key;
+    }
     if ("letterSpacing" in ctx) ctx.letterSpacing = letterSpacing || "0px";
   };
 
-  const metrics = (font, letterSpacing) => {
-    const key = font + "|" + (letterSpacing || "");
+  const metrics = (font, letterSpacing, variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
+    const key = font + "|" + (letterSpacing || "") + "|" + v.key;
     const cached = metricCache.get(key);
     if (cached) return cached;
-    useFont(font, letterSpacing);
+    useFont(font, letterSpacing, v);
     const m = ctx.measureText("Hg中");
     const fontAscent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const fontDescent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
@@ -339,11 +376,12 @@ export function createGlyphAtlas(options = {}) {
   };
 
   // 前缀测宽：advance_i = W(前 i+1 个字符) - W(前 i 个字符)，这样字距调整也一起进来。
-  const cumulative = (font, letterSpacing, text) => {
-    const key = font + "|" + (letterSpacing || "") + "|" + text;
+  const cumulative = (font, letterSpacing, text, variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
+    const key = font + "|" + (letterSpacing || "") + "|" + v.key + "|" + text;
     const cached = widthCache.get(key);
     if (cached) return cached;
-    useFont(font, letterSpacing);
+    useFont(font, letterSpacing, v);
     const chars = Array.from(text);
     const widths = [0];
     let prefix = "";
@@ -357,18 +395,19 @@ export function createGlyphAtlas(options = {}) {
     return widths;
   };
 
-  const cellFor = (font, letterSpacing, ch, bucket, fillRaw, strokeRaw) => {
+  const cellFor = (font, letterSpacing, ch, bucket, fillRaw, strokeRaw, variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
     const fill = fillOf(fillRaw);
     const stroke = strokeRaw ? { width: Number(strokeRaw.width), color: fillOf(strokeRaw.color) } : null;
     // 描边以字形轮廓为中线向外扩 width/2：cell 要留出这一圈，否则会被裁掉半条边。
     const grow = stroke && stroke.width > 0 ? Math.ceil(stroke.width / 2) : 0;
-    const key = font + "|" + (letterSpacing || "") + "|" + fill + "|"
+    const key = font + "|" + (letterSpacing || "") + "|" + v.key + "|" + fill + "|"
       + (stroke ? "s" + stroke.width + "|" + stroke.color : "") + "|" + ch + "|" + bucket;
     const cached = cells.get(key);
     if (cached) return cached;
     if (overflow) return null;
-    useFont(font, letterSpacing);
-    const { ascent, descent } = metrics(font, letterSpacing);
+    useFont(font, letterSpacing, v);
+    const { ascent, descent } = metrics(font, letterSpacing, v);
     const m = ctx.measureText(ch);
     const advance = m.width;
     const ink = (m.actualBoundingBoxRight || 0) + (m.actualBoundingBoxLeft || 0);
@@ -419,13 +458,14 @@ export function createGlyphAtlas(options = {}) {
   // 同一串文字每帧都会被 prepare（换色/动画帧尤甚）。命中过就整串跳过：
   // cell 已按「字体+字距+颜色+描边+字符+桶」缓存，重复遍历是纯浪费。
   const prepared = new Set();
-  const prepare = (font, letterSpacing, text, fill, stroke) => {
-    const key = font + "|" + (letterSpacing || "") + "|" + fill + "|"
+  const prepare = (font, letterSpacing, text, fill, stroke, variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
+    const key = font + "|" + (letterSpacing || "") + "|" + v.key + "|" + fill + "|"
       + (stroke ? "s" + stroke.width + "|" + stroke.color : "") + "|" + text;
     if (prepared.has(key)) return;
     for (const ch of Array.from(String(text))) {
       if (!ch.trim()) continue;
-      for (let bucket = 0; bucket < BUCKETS; bucket += 1) cellFor(font, letterSpacing, ch, bucket, fill, stroke);
+      for (let bucket = 0; bucket < BUCKETS; bucket += 1) cellFor(font, letterSpacing, ch, bucket, fill, stroke, v);
     }
     if (prepared.size > 20000) prepared.clear();
     prepared.add(key);
@@ -439,8 +479,9 @@ export function createGlyphAtlas(options = {}) {
    * 可能不同源（#93），只缩放步进会让字形小一号。
    * 后一种情况下用 Chrome 的整行宽度做残差重分配，行尾不会越走越偏。
    */
-  const lineQuads = (font, letterSpacing, line, fill, stroke) => {
-    const widths = cumulative(font, letterSpacing, line.text);
+  const lineQuads = (font, letterSpacing, line, fill, stroke, variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
+    const widths = cumulative(font, letterSpacing, line.text, v);
     const chars = Array.from(line.text);
     const measured = widths[widths.length - 1] || 0;
     const target = Number(line.width);
@@ -459,7 +500,7 @@ export function createGlyphAtlas(options = {}) {
       if (candidate.every((step) => Number.isFinite(step) && step >= 0)) steps = candidate;
     }
     if (!steps) {
-      const dom = domAdvances(font, letterSpacing, line.text);
+      const dom = domAdvances(font, letterSpacing, line.text, v);
       if (dom && dom.length === chars.length && dom.every((step) => Number.isFinite(step) && step >= 0)) steps = dom.slice();
     }
     if (steps) {
@@ -469,6 +510,33 @@ export function createGlyphAtlas(options = {}) {
       else if (target > 0) {
         const fit = target / sum;
         steps = steps.map((step) => step * fit);
+      }
+    }
+    // 字形缩放：字体不同源时（#93、inline-flex-trim）逐字符比是对的，必须全量用；
+    // 整行总宽却已吻合（±1%）时，逐字偏差只能来自 kerning 分布（canvas 与 DOM 的
+    // 字距表不同），把字拉宽只会失真（AVAT To 的 o 被拉 7%，内部连通块 86px）——
+    // 位置由 steps 本身承载，字形只钳到 ±3%。
+    const scales = new Array(chars.length).fill(1);
+    if (steps) {
+      let rawSum = 0;
+      let stepSum = 0;
+      const ratios = new Array(chars.length).fill(1);
+      for (let i = 0; i < chars.length; i += 1) {
+        if (!chars[i].trim()) continue;
+        const raw = widths[i + 1] - widths[i];
+        if (raw > 0) {
+          ratios[i] = steps[i] / raw;
+          rawSum += raw;
+          stepSum += steps[i];
+        }
+      }
+      const totalScale = rawSum > 0 ? stepSum / rawSum : 1;
+      const kernLike = Math.abs(totalScale - 1) <= 0.01;
+      for (let i = 0; i < chars.length; i += 1) {
+        let s = ratios[i];
+        if (kernLike) s = Math.min(1.03, Math.max(0.97, s));
+        s = Math.min(1.4, Math.max(0.7, s));
+        scales[i] = Math.abs(s - 1) < 0.01 ? 1 : s;
       }
     }
 
@@ -498,14 +566,10 @@ export function createGlyphAtlas(options = {}) {
           originX = floor;
           bucket = Math.min(BUCKETS - 1, Math.max(0, Math.round((pen - floor) * BUCKETS)));
         }
-        const cell = cellFor(font, letterSpacing, ch, bucket, fill, stroke);
+        const cell = cellFor(font, letterSpacing, ch, bucket, fill, stroke, v);
         if (cell) {
-          // 逐字符缩放 cell：锚在字形原点/基线上，字放大后不会整块平移。
-          // DOM 与 canvas 对同一个字体族的数字大小不同源（#93），只缩放步进
-          // 会让字形小一号；汉字两边 advance 都是 10px，比例≈1，不会被误放大。
-          let glyphScale = steps && rawStep > 0 ? steps[index] / rawStep : 1;
-          glyphScale = Math.min(1.4, Math.max(0.7, glyphScale));
-          if (Math.abs(glyphScale - 1) < 0.01) glyphScale = 1;
+          // 按 scales[index] 缩放 cell（算法见上方）：锚在字形原点/基线上，字放大后不会整块平移。
+          const glyphScale = scales[index];
           const anchorX = PAD + cell.grow;
           const anchorY = PAD + cell.grow + cell.ascent;
           quads.push({
@@ -522,10 +586,11 @@ export function createGlyphAtlas(options = {}) {
    * 溢出截断：返回能放进 maxWidth 的最长前缀 + 省略号。
    * 断行是布局内核的事（T3），这里只处理「nowrap + ellipsis」与 line-clamp 这一种截断。
    */
-  const fit = (font, letterSpacing, text, maxWidth, tail = "…") => {
+  const fit = (font, letterSpacing, text, maxWidth, tail = "…", variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
     const chars = Array.from(text);
-    const widths = cumulative(font, letterSpacing, text);
-    const tailWidth = tail ? (cumulative(font, letterSpacing, tail)[1] || 0) : 0;
+    const widths = cumulative(font, letterSpacing, text, v);
+    const tailWidth = tail ? (cumulative(font, letterSpacing, tail, v)[1] || 0) : 0;
     let keep = 0;
     for (let index = 1; index <= chars.length; index += 1) {
       if (widths[index] + tailWidth > maxWidth) break;
@@ -546,6 +611,7 @@ export function createGlyphAtlas(options = {}) {
     }
     cells.clear();
     prepared.clear();
+    lastVariantKey = null;
     ctx.clearRect(0, 0, page, page);
     penX = 0;
     penY = 0;
@@ -562,8 +628,8 @@ export function createGlyphAtlas(options = {}) {
     lineQuads,
     fit,
     reset,
-    measure: (font, letterSpacing, text) => {
-      const widths = cumulative(font, letterSpacing, text);
+    measure: (font, letterSpacing, text, variant = NORMAL_VARIANT) => {
+      const widths = cumulative(font, letterSpacing, text, variant || NORMAL_VARIANT);
       return widths[widths.length - 1];
     },
     get overflow() { return overflow; },

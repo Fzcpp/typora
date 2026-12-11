@@ -84,6 +84,7 @@ function collect() {
     "textTransform", "letterSpacing", "wordSpacing", "textIndent", "wordBreak", "overflowWrap",
     "textOverflow", "textDecorationLine", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset",
     "textShadow",
+    "fontVariantNumeric", "fontFeatureSettings", "fontKerning",
     "webkitLineClamp", "webkitBoxOrient",
     // 布局内核（T3）要的：尺寸、定位偏移、间距、行内对齐。
     "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
@@ -177,7 +178,7 @@ function collect() {
   // 显式写 "Times New Roman" 时字体盒 107、基线 72，整整差 6px。
   // 所以宿主挂在元素父级下，只覆盖元素自己相对父级改过的字体长属性。
   // 字距/词距也属于「这段文字怎么排」：少了它们，text-mechanics 的 .06em 字距每字差 0.84px。
-  const FONT_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing"];
+  const FONT_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontKerning"];
   const metricHost = (el, cs) => {
     let container = (el && el.parentElement) || document.body;
     let inherited = true;
@@ -263,11 +264,32 @@ function collect() {
   };
   // 每行可画的文字：从首个可见字符起算（前导空格不进 x），并给出基线。
   // 基线 = 行片段顶 + 字体 ascent；片段矩形和 canvas 度量来自同一个 Chrome。
-  const measureCtx = document.createElement("canvas").getContext("2d");
+  const measureCanvas = document.createElement("canvas");
+  // 画布必须挂进文档才吃元素上的 font-variant-numeric / font-feature-settings（实测脱离画布恒为比例宽）。
+  // 挂 <html>：本工具从 body 起走真 DOM 建树，挂 body 会被当成一个 canvas 元素量进黄金里。
+  measureCanvas.style.cssText = "position:absolute;left:-9999px;top:0;width:0;height:0;visibility:hidden";
+  (document.documentElement || document.body).appendChild(measureCanvas);
+  const measureCtx = measureCanvas.getContext("2d");
+  let lastMeasureVariant = "";
+  let measureKerning = "auto";
+  const applyMeasureVariant = (cs) => {
+    const numeric = cs.fontVariantNumeric && cs.fontVariantNumeric !== "normal" ? cs.fontVariantNumeric : "";
+    const features = cs.fontFeatureSettings && cs.fontFeatureSettings !== "normal" ? cs.fontFeatureSettings : "";
+    const kerning = cs.fontKerning && cs.fontKerning !== "auto" ? cs.fontKerning : "auto";
+    const key = numeric + "|" + features + "|" + kerning;
+    if (key === lastMeasureVariant) return;
+    lastMeasureVariant = key;
+    measureKerning = kerning;
+    measureCanvas.style.fontVariantNumeric = numeric;
+    measureCanvas.style.fontFeatureSettings = features;
+    // fontKerning 不能在这里设：紧接着的 ctx.font 简写会把它重置回 auto，量宽点在设完 font 后再设。
+  };
   const ascentOf = (cs) => {
     const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
       + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
+    applyMeasureVariant(cs);
     measureCtx.font = font;
+    if ("fontKerning" in measureCtx) measureCtx.fontKerning = measureKerning;
     if ("letterSpacing" in measureCtx) {
       measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
     }
@@ -295,7 +317,9 @@ function collect() {
     if (!text.trim()) return null;
     const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
       + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
+    applyMeasureVariant(cs);
     measureCtx.font = font;
+    if ("fontKerning" in measureCtx) measureCtx.fontKerning = measureKerning;
     if ("letterSpacing" in measureCtx) {
       measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
     }
@@ -330,7 +354,9 @@ function collect() {
   const fontMetricsOf = (cs, sample, el) => {
     const font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
       + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + (cs.fontFamily || "sans-serif");
+    applyMeasureVariant(cs);
     measureCtx.font = font;
+    if ("fontKerning" in measureCtx) measureCtx.fontKerning = measureKerning;
     if ("letterSpacing" in measureCtx) {
       measureCtx.letterSpacing = cs.letterSpacing && cs.letterSpacing !== "normal" ? cs.letterSpacing : "0px";
     }

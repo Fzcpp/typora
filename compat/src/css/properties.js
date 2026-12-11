@@ -42,6 +42,7 @@ export const IMPLEMENTED = new Set([
   // text
   'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
   'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign', 'textBaseline', 'textTransform',
+  'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
   'textShadow', 'textIndent', 'textOverflow',
   'textDecoration', 'textDecorationLine', 'textDecorationColor', 'textDecorationStyle',
   'textDecorationThickness', 'textUnderlineOffset', 'WebkitTextStroke', 'textStroke',
@@ -67,8 +68,8 @@ export const IGNORED = new Set([
   'userSelect', 'WebkitUserSelect', 'touchAction', 'WebkitTapHighlightColor',
   'WebkitFontSmoothing', 'MozOsxFontSmoothing', 'appearance', 'WebkitAppearance',
   'colorScheme', 'accentColor', 'caretColor', 'willChange', 'backfaceVisibility',
-  'contain', 'containIntrinsicSize', 'contentVisibility', 'fontVariant', 'fontVariantNumeric',
-  'fontStretch', 'fontKerning', 'textRendering', 'imageRendering', 'overscrollBehavior',
+  'contain', 'containIntrinsicSize', 'contentVisibility', 'fontVariant',
+  'fontStretch', 'textRendering', 'imageRendering', 'overscrollBehavior',
   'overscrollBehaviorX', 'overscrollBehaviorY', 'scrollbarWidth', 'scrollbarColor',
   'scrollBehavior', 'WebkitOverflowScrolling', 'textSizeAdjust', 'WebkitTextSizeAdjust',
   'printColorAdjust', 'colorAdjust', 'userDrag', 'WebkitUserDrag', 'hyphens', 'tabSize',

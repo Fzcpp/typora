@@ -56,6 +56,7 @@ game.iife.js ───┘            │
 - **透明度组**：元素 opacity 作为子树组一次乘 alpha，组内背景/文字/子元素先离屏合成，避免逐元素叠加变亮。
 - **网格/行内**：`grid-column/grid-row: span N`、`repeat(auto-fill/auto-fit, minmax())`、`grid-auto-rows/columns`、`grid-template-areas`/`grid-area`、`grid-auto-flow: column / row dense`、`justify-self`/`align-self` 都已进入内核；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 authored CSS，不依赖 Chrome 展开后的 computedStyle；块容器里裸 inline 元素的 `text-align` 也按父级对齐。
 - **滚动与 sticky**：`overflow: auto/scroll/overlay` 是可滚动容器，`scrollTop/scrollLeft` 按内容范围钳制并派发 `scroll`；`scrollTo/scrollBy/scrollIntoView` 可用；绘制按祖先滚动偏移平移子树，`position: sticky` 在滚动时按 `top/bottom/left/right` 平移并夹在父块内；鼠标滚轮命中滚动容器时直接滚动，没有滚动容器才把 `wheel` 派发给游戏。`tools/scroll-check.mjs` 用原版 Chrome 对拍滚动后的 sticky/内容位置和像素。
+- **字体 variant**：`font-variant-numeric`（tabular/oldstyle/lining/proportional/slashed-zero/ordinal/diagonal-fractions）、`font-feature-settings`、`font-kerning` 已贯通。度量侧 DOM 探针复制这三条长属性，量宽与布局同源；光栅侧 canvas 没有 `fontVariantNumeric` setter，靠「图集画布挂进 `<html>` + 元素样式 + 重设 `ctx.font`」让 Skia 真整形（脱离文档的画布恒为比例宽），`fontKerning` 在设完 `ctx.font` 后再设（简写会重置它）。判定真值表的逐字符步进按 variant 分键，同一串文本不同 variant 不互相覆盖；行内字形缩放区分「字体不同源」（逐字符全量）与「kerning 分布」（钳 ±3%，位置由步进承载）。`tools/font-variant-check.mjs` 用原版 Chrome 对拍 Arial tabular/kerning/liga 的宽度与像素。
 - **无变化不标脏**：`classList` 状态未变、`textContent` 内容相同、CSS 未引用的 `data-*` 都不再失效样式/布局。
 - **小画布**：≤256px 的 2D 画布默认 `willReadFrequently`，图标 `toDataURL` 用自带 stored-deflate PNG 并缓存。
 - **画布上传**：compat 记录 2D/WebGL 绘制版本，内容未变时跳过整张 `texImage2D`。
@@ -98,7 +99,7 @@ $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 npm ci
 
 # 判定集 + 运行时回路
-node tools/conformance-typora.mjs                            # 126/126
+node tools/conformance-typora.mjs                            # 127/127
 node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 124/126（grid-row-span 2px、dom-api 零尺寸盒）
 
 # 视觉门
@@ -113,6 +114,7 @@ node tools/hover-check.mjs                                   # 真实鼠标 hove
 node tools/fly-animation.mjs                                 # 飞牌两模式；卡槽几何对拍 + 落点误差 + 落点像素
 node tools/screen-cycle.mjs                                  # 菜单 → 玩法说明 → 返回；文字不丢
 node tools/scroll-check.mjs                                  # 滚动容器 + sticky；滚轮与位置对拍
+node tools/font-variant-check.mjs                            # tabular/kerning/liga 宽度与像素对拍
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/layer-check.mjs                                   # 图层 vs 直接绘制逐像素
 
@@ -122,7 +124,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 73/73
+npm test                                                     # 78/78
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
@@ -138,8 +140,8 @@ npm test                                                     # 73/73
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **126/126**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.44%/0.34%**、
-`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
+门的状态：判定集 **127/127**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.43%/0.34%**、
+`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
 
 ## 目录
 
@@ -157,8 +159,8 @@ src/layout/           buildRequest / applyBoxes / 局部布局与收集
 src/text/             文字度量与字形图集
 tools/                golden / reference / page-diff / frame-budget / viewport-adapt /
                       conformance-typora / runtime-layout / pixel-probes / hover-check /
-                      fly-animation / screen-cycle / scroll-check / stress-check /
-                      layer-check / build-wx / wx-smoke
+                      fly-animation / screen-cycle / scroll-check / font-variant-check /
+                      stress-check / layer-check / build-wx / wx-smoke
 golden/               原版 Chrome 生成的黄金样本
 verify-output/        本地对拍产物（gitignore）
 test/                 单测（含 compat/test 的级联/动画/脏布局回归）

@@ -1,0 +1,11 @@
+body{margin:0;background:#0b0f14;font:32px/40px Arial,sans-serif;color:#f2f7ef}
+.panel{position:absolute;left:40px;top:40px;width:640px;padding:16px;background:#162820;border:2px solid #a6e15c}
+.row{margin-bottom:12px;white-space:nowrap}
+.ib{display:inline-block;padding:2px 10px;margin-right:10px;background:#26333f}
+.tabular{font-variant-numeric:tabular-nums}
+.tabular-digits{font-variant-numeric:tabular-nums}
+.slashed{font-variant-numeric:slashed-zero}
+.kern-none{font-kerning:none}
+.liga-off{font-feature-settings:"liga" 0}
+.big{margin:0 0 12px;font-size:44px;line-height:54px;background:#1d3028;padding:4px 10px}
+.caps{margin:0;font-size:36px;line-height:44px;letter-spacing:1px}

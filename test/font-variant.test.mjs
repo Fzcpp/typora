@@ -1,0 +1,60 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { variantOf, variantKeyOf, NORMAL_VARIANT } from '../src/text/measure.js';
+import { styleFor } from '../src/layout/rust-backend.js';
+import { IMPLEMENTED, IGNORED } from '../compat/src/css/properties.js';
+import { INHERITED_PROPS, INITIAL_STYLE } from '../compat/src/ui/tree.js';
+
+test('variantOf：默认值归一为空', () => {
+  assert.equal(variantOf({}), NORMAL_VARIANT);
+  assert.equal(variantKeyOf({ fontVariantNumeric: 'normal', fontFeatureSettings: 'normal', fontKerning: 'auto' }), '');
+  assert.equal(variantKeyOf(null), '');
+  assert.equal(variantKeyOf(undefined), '');
+});
+
+test('variantOf：tabular-nums / feature settings / kerning none 各自成键且可区分', () => {
+  const tabular = variantOf({ fontVariantNumeric: 'tabular-nums' });
+  assert.equal(tabular.numeric, 'tabular-nums');
+  assert.equal(tabular.key, 'tabular-nums');
+
+  const features = variantOf({ fontFeatureSettings: '"tnum" 1, "liga" 0' });
+  assert.equal(features.features, '"tnum" 1, "liga" 0');
+  assert.equal(features.key, '"tnum" 1, "liga" 0');
+
+  const kern = variantOf({ fontKerning: 'none' });
+  assert.equal(kern.kerning, 'none');
+  assert.equal(kern.key, 'none');
+
+  const all = variantOf({ fontVariantNumeric: 'oldstyle-nums', fontKerning: 'normal' });
+  assert.equal(all.key, 'oldstyle-nums|normal');
+  assert.notEqual(all.key, tabular.key);
+  assert.notEqual(all.key, kern.key);
+});
+
+test('编译层把三条字体长属性归入 IMPLEMENTED', () => {
+  for (const key of ['fontVariantNumeric', 'fontFeatureSettings', 'fontKerning']) {
+    assert.ok(IMPLEMENTED.has(key), key + ' 应在 IMPLEMENTED');
+    assert.ok(!IGNORED.has(key), key + ' 不应在 IGNORED');
+  }
+});
+
+test('三条属性可继承且有初始值', () => {
+  for (const key of ['fontVariantNumeric', 'fontFeatureSettings', 'fontKerning']) {
+    assert.ok(INHERITED_PROPS.has(key), key + ' 应在 INHERITED_PROPS');
+    assert.ok(key in INITIAL_STYLE, key + ' 应在 INITIAL_STYLE');
+  }
+  assert.equal(INITIAL_STYLE.fontVariantNumeric, 'normal');
+  assert.equal(INITIAL_STYLE.fontKerning, 'auto');
+});
+
+test('内核请求样式表带上三条属性（度量在请求侧读它们）', () => {
+  const out = styleFor({
+    fontVariantNumeric: 'tabular-nums',
+    fontFeatureSettings: '"liga" 0',
+    fontKerning: 'none',
+    fontSize: 16
+  });
+  assert.equal(out.fontVariantNumeric, 'tabular-nums');
+  assert.equal(out.fontFeatureSettings, '"liga" 0');
+  assert.equal(out.fontKerning, 'none');
+});

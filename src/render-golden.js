@@ -5,7 +5,7 @@
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
 import { createGLContext, wantsGL1 } from "./gl/context.js";
 import { parseColor, parseColorAlpha } from "./background.js";
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc } from "./text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc, variantOf } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
 
@@ -93,12 +93,13 @@ const planLines = (node, style, font, spacing, lines) => {
   if (clamped) out.length = clamp;
   const last = out.length - 1;
   if (last < 0) return out;
-  const width = atlas.measure(font, spacing, out[last].text);
+  const variant = variantOf(style);
+  const width = atlas.measure(font, spacing, out[last].text, variant);
   const overflowed = nowrap && ellipsis && clipped && width > limit;
   if (!clamped && !overflowed) return out;
   // 截断后字符序列变了，逐字符偏移不能再用（省略号没有对应的 Chrome 位置）。
   // 截断后字符序列变了：逐字符偏移与整行宽度都不能再用（都对应未截断的整行）。
-  out[last] = { ...out[last], text: atlas.fit(font, spacing, out[last].text, limit, "…").text, starts: null, width: 0 };
+  out[last] = { ...out[last], text: atlas.fit(font, spacing, out[last].text, limit, "…", variant).text, starts: null, width: 0 };
   return out;
 };
 
@@ -114,10 +115,11 @@ for (const node of golden.nodes) {
   const stroke = textStrokeOf(style);
   const shadow = textShadowOf(style);
   const shadowStroke = null;
-  textPlan.push({ node, font, spacing, fill, stroke, shadow, shadowStroke, lines });
+  const variant = variantOf(style);
+  textPlan.push({ node, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines });
   for (const line of lines) {
-    atlas.prepare(font, spacing, line.text, fill, stroke);
-    if (shadow) atlas.prepare(font, spacing, line.text, shadow.fill, shadowStroke);
+    atlas.prepare(font, spacing, line.text, fill, stroke, variant);
+    if (shadow) atlas.prepare(font, spacing, line.text, shadow.fill, shadowStroke, variant);
   }
 }
 const textTexture = textPlan.length ? renderer.createTexture(atlas.canvas) : null;
@@ -126,10 +128,10 @@ for (const entry of textPlan) {
   const quads = [];
   const shadows = [];
   for (const line of entry.lines) {
-    const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke);
+    const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant);
     for (const quad of run.quads) quads.push(quad);
     if (entry.shadow) {
-      const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke);
+      const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke, entry.variant);
       for (const quad of shadowRun.quads) {
         shadows.push({ ...quad, rect: [quad.rect[0] + entry.shadow.x, quad.rect[1] + entry.shadow.y, quad.rect[2], quad.rect[3]] });
       }

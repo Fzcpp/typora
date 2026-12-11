@@ -44,6 +44,7 @@ export function styleFor(style = {}) {
     'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
     'top', 'right', 'bottom', 'left',
     'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing',
+    'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
     'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
     // 内核读、但原来没映射的四条：漏了它们运行时等于永远走默认值。
     'textIndent', 'direction', 'aspectRatio', 'webkitLineClamp',
