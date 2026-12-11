@@ -54,7 +54,7 @@ game.iife.js ───┘            │
 - **段内固定分组**：分段图层按 fixed 子树切段，HUD 更新只重建 HUD 小纹理。
 - **文字计划**：缓存键包含 `node.lines`（行起止/文本），隐藏再显示不会因早退丢字；GL 文字趟支持装饰线、`text-shadow`、`-webkit-text-stroke`。
 - **透明度组**：元素 opacity 作为子树组一次乘 alpha，组内背景/文字/子元素先离屏合成，避免逐元素叠加变亮。
-- **网格/行内**：`grid-column: span N` 的起点跨度、`repeat(auto-fill/auto-fit, minmax())` 的轨道数、`grid-auto-rows/columns` 的隐式轨道，以及块容器里裸 inline 元素的 `text-align` 都已进入内核；`test/grid-authored.test.mjs` 直接喂 authored CSS，不依赖 Chrome 展开后的 computedStyle。
+- **网格/行内**：`grid-column/grid-row: span N`、`repeat(auto-fill/auto-fit, minmax())`、`grid-auto-rows/columns`、`grid-template-areas`/`grid-area`、`grid-auto-flow: column / row dense`、`justify-self`/`align-self` 都已进入内核；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 authored CSS，不依赖 Chrome 展开后的 computedStyle；块容器里裸 inline 元素的 `text-align` 也按父级对齐。
 - **无变化不标脏**：`classList` 状态未变、`textContent` 内容相同、CSS 未引用的 `data-*` 都不再失效样式/布局。
 - **小画布**：≤256px 的 2D 画布默认 `willReadFrequently`，图标 `toDataURL` 用自带 stored-deflate PNG 并缓存。
 - **画布上传**：compat 记录 2D/WebGL 绘制版本，内容未变时跳过整张 `texImage2D`。
@@ -120,7 +120,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 64/64
+npm test                                                     # 68/68
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——

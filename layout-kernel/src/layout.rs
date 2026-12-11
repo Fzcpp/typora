@@ -249,6 +249,40 @@ fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> Vec<TrackSpe
     out
 }
 
+/// 解析 `grid-template-areas`：返回 名称 → (行起点, 列起点, 行跨, 列跨)，0 基。
+/// 形如 `"head head side" "body body side"`；`.` 是空位。
+fn parse_areas(text: &str) -> HashMap<String, (usize, usize, usize, usize)> {
+    let mut out: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+    let mut row = 0usize;
+    let mut quote: Option<char> = None;
+    let mut buffer = String::new();
+    for ch in text.chars() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+                let mut col = 0usize;
+                for name in buffer.split_whitespace() {
+                    if name != "." {
+                        let entry = out.entry(name.to_string()).or_insert((row, col, 1, 1));
+                        entry.0 = entry.0.min(row);
+                        entry.1 = entry.1.min(col);
+                        entry.2 = entry.2.max(row + 1 - entry.0);
+                        entry.3 = entry.3.max(col + 1 - entry.1);
+                    }
+                    col += 1;
+                }
+                row += 1;
+                buffer.clear();
+            } else {
+                buffer.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        }
+    }
+    out
+}
+
 /// 解析一行/一列的起止：`1`、`span 2`、`auto`。返回 (起点, 跨度)。
 fn parse_line(start: &str, end: &str) -> (Option<usize>, usize) {
     let span_of = |value: &str| -> usize {
@@ -1511,20 +1545,43 @@ impl<'a> Engine<'a> {
         let mut columns = parse_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size, column_gap);
         let mut rows = parse_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size, row_gap);
 
+        let areas = parse_areas(&style::text_of(&style_value, "gridTemplateAreas"));
         let mut cells: Vec<Cell> = Vec::new();
         for kid in self.kids_of(index) {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
             let kid_style = self.style_of(kid);
-            let (col_start, col_span) = parse_line(
-                &style::text_of(&kid_style, "gridColumnStart"),
-                &style::text_of(&kid_style, "gridColumnEnd"),
-            );
-            let (row_start, row_span) = parse_line(
-                &style::text_of(&kid_style, "gridRowStart"),
-                &style::text_of(&kid_style, "gridRowEnd"),
-            );
+            let area_name = style::text_of(&kid_style, "gridArea");
+            let row_start_raw = style::text_of(&kid_style, "gridRowStart");
+            let row_end_raw = style::text_of(&kid_style, "gridRowEnd");
+            let col_start_raw = style::text_of(&kid_style, "gridColumnStart");
+            let col_end_raw = style::text_of(&kid_style, "gridColumnEnd");
+            let named = if !area_name.is_empty() && area_name != "auto" && !area_name.contains('/')
+                && area_name.parse::<usize>().is_err() && !area_name.starts_with("span")
+            {
+                areas.get(area_name)
+            } else if !row_start_raw.is_empty() && row_start_raw != "auto"
+                && row_start_raw.parse::<usize>().is_err() && !row_start_raw.starts_with("span")
+            {
+                areas.get(row_start_raw)
+            } else {
+                None
+            };
+            if let Some((row, col, row_span, col_span)) = named {
+                cells.push(Cell {
+                    index: kid,
+                    col: *col,
+                    col_span: *col_span,
+                    row: *row,
+                    row_span: *row_span,
+                    explicit_col: true,
+                    explicit_row: true,
+                });
+                continue;
+            }
+            let (col_start, col_span) = parse_line(&col_start_raw, &col_end_raw);
+            let (row_start, row_span) = parse_line(&row_start_raw, &row_end_raw);
             cells.push(Cell {
                 index: kid,
                 col: col_start.map(|value| value.saturating_sub(1)).unwrap_or(0),
@@ -1612,6 +1669,61 @@ impl<'a> Engine<'a> {
             placed.push(slot);
         }
         // 自动填充：行优先，从左到右找第一个放得下的位置（只定列的项把游标移到那一列）。
+        let flow = style::text_of(&style_value, "gridAutoFlow").to_lowercase();
+        let column_flow = flow.split_whitespace().any(|part| part == "column");
+        let dense = flow.split_whitespace().any(|part| part == "dense");
+        if column_flow {
+            // 列优先：沿一列向下填，行数由显式行模板决定（没有模板时按 1 行），
+            // 一行满了再开下一列。Chrome 在无显式行时会把 5 项排成 5 列 1 行。
+            let row_limit = rows.len().max(1);
+            let mut cursor_col = 0usize;
+            let mut cursor_row = 0usize;
+            for slot in 0..cells.len() {
+                if placed.contains(&slot) { continue; }
+                let (col_span, row_span, explicit_col, cell_col) = {
+                    let cell = &cells[slot];
+                    (cell.col_span, cell.row_span, cell.explicit_col, cell.col)
+                };
+                let (mut row, mut col) = if explicit_col {
+                    (0, cell_col)
+                } else if dense {
+                    let mut found = (0usize, 0usize);
+                    'search: for candidate_col in 0.. {
+                        for candidate_row in 0..row_limit {
+                            if free(&occupied, candidate_row, candidate_col, row_span, col_span) {
+                                found = (candidate_row, candidate_col);
+                                break 'search;
+                            }
+                        }
+                    }
+                    found
+                } else {
+                    loop {
+                        if cursor_row + row_span > row_limit {
+                            cursor_col += 1;
+                            cursor_row = 0;
+                        }
+                        if free(&occupied, cursor_row, cursor_col, row_span, col_span) {
+                            break (cursor_row, cursor_col);
+                        }
+                        cursor_row += 1;
+                    }
+                };
+                if col_span > 1 && explicit_col && !dense {
+                    // 只定列的项仍从当前列向下找，游标按它的行推进。
+                    row = cursor_row;
+                    while !free(&occupied, row, col, row_span, col_span) { row += 1; }
+                }
+                cells[slot].row = row;
+                cells[slot].col = col;
+                column_count = column_count.max(col + col_span);
+                take(&mut occupied, row, col, row_span, col_span);
+                cursor_col = col;
+                cursor_row = row + row_span;
+                if cursor_row >= row_limit { cursor_col += 1; cursor_row = 0; }
+                placed.push(slot);
+            }
+        } else {
         let mut cursor_row = 0usize;
         let mut cursor_col = 0usize;
         for slot in 0..cells.len() {
@@ -1634,24 +1746,40 @@ impl<'a> Engine<'a> {
                 placed.push(slot);
                 continue;
             }
-            let mut row = cursor_row;
-            let mut col = cursor_col;
-            loop {
-                if col + col_span > column_count.max(1) {
-                    col = 0;
-                    row += 1;
-                    continue;
+            let (row, col) = if dense {
+                let mut found = (0usize, 0usize);
+                'search: for candidate_row in 0.. {
+                    for candidate_col in 0..column_count.max(1) {
+                        if candidate_col + col_span > column_count.max(1) { continue; }
+                        if free(&occupied, candidate_row, candidate_col, row_span, col_span) {
+                            found = (candidate_row, candidate_col);
+                            break 'search;
+                        }
+                    }
                 }
-                if free(&occupied, row, col, row_span, col_span) { break; }
-                col += 1;
-                if col > column_count.max(1) { col = 0; row += 1; }
-            }
+                found
+            } else {
+                let mut row = cursor_row;
+                let mut col = cursor_col;
+                loop {
+                    if col + col_span > column_count.max(1) {
+                        col = 0;
+                        row += 1;
+                        continue;
+                    }
+                    if free(&occupied, row, col, row_span, col_span) { break; }
+                    col += 1;
+                    if col > column_count.max(1) { col = 0; row += 1; }
+                }
+                (row, col)
+            };
             cells[slot].col = col;
             cells[slot].row = row;
             take(&mut occupied, row, col, row_span, col_span);
             cursor_row = row;
             cursor_col = col + col_span;
             placed.push(slot);
+        }
         }
         for cell in &cells {
             column_count = column_count.max(cell.col + cell.col_span);
@@ -1917,6 +2045,18 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
 
             let kid_font = self.font_size_of(cell.index, font_size);
             let kid_style = self.style_of(cell.index);
+            let self_justify = style::keyword(&kid_style, "justifySelf", "auto");
+            let self_align = style::keyword(&kid_style, "alignSelf", "auto");
+            let cell_justify = if self_justify.is_empty() || self_justify == "auto" || self_justify == "normal" {
+                justify
+            } else {
+                grid_align_keyword(self_justify)
+            };
+            let cell_align = if self_align.is_empty() || self_align == "auto" || self_align == "normal" {
+                align
+            } else {
+                grid_align_keyword(self_align)
+            };
             let kid_margin = edges(&kid_style, "margin", width, kid_font);
             let kid_padding = edges(&kid_style, "padding", width, kid_font);
             let kid_border = border_edges(&kid_style, width, kid_font);
@@ -1928,7 +2068,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let declared_h = style::resolved(&style::text_of(&kid_style, "height"), height, kid_font);
             let content_w = match declared_w {
                 Some(value) => if border_box { (value - chrome).max(0.0) } else { value.max(0.0) },
-                None if justify == "stretch" => (avail_w - chrome).max(0.0),
+                None if cell_justify == "stretch" => (avail_w - chrome).max(0.0),
                 None => self
                     .intrinsic_width(cell.index, avail_w, kid_font)
                     .min((avail_w - chrome).max(0.0))
@@ -1938,19 +2078,19 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 Some(value) => Some(if border_box { (value - chrome_v).max(0.0) } else { value.max(0.0) }),
                 // 第一趟不撑：撑了子项就永远只有行高那么高，回算自然高度时拿到的是
                 // 自己被压扁后的值（菜单卡 60px → 内容溢出格子外）。
-                None if final_pass && align == "stretch" => Some((height - kid_margin.vertical() - chrome_v).max(0.0)),
+                None if final_pass && cell_align == "stretch" => Some((height - kid_margin.vertical() - chrome_v).max(0.0)),
                 None => None,
             };
             let forced = Some((content_w, content_h));
             let laid = self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, avail_w, ch, kid_font, base, forced);
             let used_w = laid.rect[2] + kid_margin.horizontal();
             let used_h = laid.rect[3] + kid_margin.vertical();
-            let dx = match justify {
+            let dx = match cell_justify {
                 "center" => (width - used_w) / 2.0,
                 "end" => width - used_w,
                 _ => 0.0,
             };
-            let dy = match align {
+            let dy = match cell_align {
                 "center" => (height - used_h) / 2.0,
                 "end" => height - used_h,
                 _ => 0.0,

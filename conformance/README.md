@@ -1,5 +1,6 @@
 > **当前状态（2026-12-12）**：**126/126** 用例通过；新增用例从 `next = 131` 开始编号。像素探针 63/63、运行时表 124/126（已知 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒）。
 > 本轮把 5 个机制缺口里的 4 个补齐并转正：`grid-auto-fill`（span 起点的网格跨度）、`text-decorations`（GL 装饰线 + text-shadow + stroke）、`opacity-group-transform`（组透明度隔离）、`inline-text-align-element`（block 容器里的裸 inline 元素居中）。`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察，不登记。
+> 另外，判定集读的是 Chrome 展开后的 computedStyle，覆盖不到 authored 网格语法；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 `repeat(auto-fill/auto-fit)`、`grid-template-areas`、`grid-auto-flow`、`justify-self` 等 authored CSS。
 >
 
 # 机制判定集（conformance suite）

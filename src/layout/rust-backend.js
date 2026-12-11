@@ -47,10 +47,10 @@ export function styleFor(style = {}) {
     'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
     // 内核读、但原来没映射的四条：漏了它们运行时等于永远走默认值。
     'textIndent', 'direction', 'aspectRatio', 'webkitLineClamp',
-    'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignItems', 'alignSelf',
+    'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignItems', 'alignSelf', 'justifySelf',
     'flexGrow', 'flexShrink', 'flexBasis', 'order',
     'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd',
-    'gridAutoRows', 'gridAutoColumns',
+    'gridAutoRows', 'gridAutoColumns', 'gridTemplateAreas', 'gridArea', 'gridAutoFlow',
     // 匿名网格项要按 justify-items 摆（filter-drop-shadow 的 .chip 靠它水平居中）。
     'justifyItems',
     'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap'

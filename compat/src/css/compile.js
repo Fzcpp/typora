@@ -801,10 +801,16 @@ function applyDeclaration(style, key, value, ctx, warn) {
   }
   if (key === 'gridArea') {
     const parts = String(value == null ? '' : value).split('/').map((part) => part.trim());
-    if (parts[0] !== undefined && parts[0] !== '') style.gridRowStart = parts[0];
-    if (parts[1] !== undefined && parts[1] !== '') style.gridColumnStart = parts[1];
-    if (parts[2] !== undefined && parts[2] !== '') style.gridRowEnd = parts[2];
-    if (parts[3] !== undefined && parts[3] !== '') style.gridColumnEnd = parts[3];
+    // 简写省略值要按 CSS 规则复制：`grid-area: a` 是 4 条线都叫 a；
+    // `grid-area: a / b` 是 row-start a / column-start b / row-end a / column-end b。
+    const rowStart = parts[0] && parts[0] !== '' ? parts[0] : 'auto';
+    const colStart = parts[1] && parts[1] !== '' ? parts[1] : rowStart;
+    const rowEnd = parts[2] && parts[2] !== '' ? parts[2] : rowStart;
+    const colEnd = parts[3] && parts[3] !== '' ? parts[3] : colStart;
+    style.gridRowStart = rowStart;
+    style.gridColumnStart = colStart;
+    style.gridRowEnd = rowEnd;
+    style.gridColumnEnd = colEnd;
     return;
   }
   if (key === 'textStroke' || key === 'WebkitTextStroke') {

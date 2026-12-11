@@ -25,6 +25,7 @@ export const IMPLEMENTED = new Set([
   'gap', 'rowGap', 'columnGap', 'order', 'overflow', 'overflowX', 'overflowY', 'zIndex',
   // CSS Grid tracks and spans are parsed by both layout backends.
   'gridTemplateColumns', 'gridTemplateRows', 'gridColumn', 'gridRow', 'gridAutoRows', 'gridAutoColumns',
+  'gridTemplateAreas', 'gridArea', 'gridAutoFlow', 'placeContent', 'placeSelf',
   'gridColumnStart', 'gridColumnEnd', 'gridRowStart', 'gridRowEnd', 'placeItems',
   // boxes and paint
   'border', 'borderWidth', 'borderStyle', 'borderColor',
@@ -76,8 +77,7 @@ export const IGNORED = new Set([
 
 export const DEFERRED = new Set([
   // Grid and advanced layout that this round does not implement.
-  'gridTemplateAreas', 'gridArea',
-  'gridAutoFlow', 'placeContent', 'placeSelf',
+  // (grid-template-areas / grid-area / grid-auto-flow / place-* moved to IMPLEMENTED.)
   // Inline/text features the canvas painter does not model yet.
   'WebkitBoxOrient',
   'WebkitTextFillColor', 'textFillColor',
