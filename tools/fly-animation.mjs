@@ -18,6 +18,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const site = path.resolve(root, "..", "site");
 const requireFromTypora = createRequire(import.meta.url);
 const { chromium } = requireFromTypora("playwright");
+const { PNG } = requireFromTypora("pngjs");
 
 const argv = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -180,7 +181,27 @@ async function run(mode) {
     const s = __typora.dom.window.__sheep;
     return { tray: s.tray.length, left: s.board.tiles.filter((tile) => !tile.removed).length };
   });
+  // 落点不仅要几何正确，像素也要落在同一个卡槽里：填充后的牌是浅色图标，
+  // 空槽是暗色虚线框。刷新路径丢掉祖先 transform 时，牌会在别的槽位出现。
+  const shot = PNG.sync.read(await page.screenshot());
   await page.close();
+
+  const luminance = (rect) => {
+    let sum = 0;
+    let count = 0;
+    const x0 = Math.round(rect.x + 8);
+    const x1 = Math.round(rect.x + rect.w - 8);
+    const y0 = Math.round(rect.y + 8);
+    const y1 = Math.round(rect.y + rect.h - 8);
+    for (let y = y0; y < y1; y += 1) {
+      for (let x = x0; x < x1; x += 1) {
+        const i = (y * shot.width + x) * 4;
+        sum += 0.2126 * shot.data[i] + 0.7152 * shot.data[i + 1] + 0.0722 * shot.data[i + 2];
+        count += 1;
+      }
+    }
+    return count ? sum / count : 0;
+  };
 
   const ghosts = trace.samples.filter((sample) => sample.ghost);
   const transforms = new Set(ghosts.map((sample) => sample.transform).filter(Boolean));
@@ -200,6 +221,9 @@ async function run(mode) {
       ...geometry.slots.map((rect, index) => rectDelta(originalGeometry.slots[index], rect))
     );
   const lastGhost = ghosts[ghosts.length - 1] || null;
+  const slotLuminance = geometry.slots.map(luminance);
+  const filledLuminance = slotLuminance[0] || 0;
+  const emptyLuminance = slotLuminance.length > 1 ? Math.max(...slotLuminance.slice(1)) : 0;
   // landing：最后一帧采样通常在 ~320ms，尚未到 340ms 终点；6px 容差只吸收
   // 缓动尾段误差。真正的几何基准是 targetGeometry（原版 vs 适配版 ≤1px）。
   const checks = {
@@ -211,6 +235,7 @@ async function run(mode) {
     startsSoon: first != null && first <= 120,
     targetGeometry: geometryError <= 1,
     landing: landingError <= 6,
+    landedPixels: filledLuminance >= 120 && emptyLuminance <= 80,
     landed: final.tray === 1,
     noErrors: errors.length === 0
   };
@@ -222,6 +247,7 @@ async function run(mode) {
     + " · landingErr " + (Number.isFinite(landingError) ? landingError.toFixed(2) : "-") + "px"
     + (lastGhost && lastGhost.animT != null ? " @ " + lastGhost.animT + "ms" : ""));
   console.log("  tray    " + trace.tray + " → " + final.tray + " · left " + ready.left + " → " + final.left);
+  console.log("  pixels  slot#0 " + filledLuminance.toFixed(1) + " · empty max " + emptyLuminance.toFixed(1));
   if (errors.length) console.log("  errors  " + errors.slice(0, 3).join(" | "));
   console.log("  checks  " + Object.entries(checks).map(([key, value]) => key + "=" + (value ? "ok" : "FAIL")).join(" "));
   console.log(ok ? "[fly] PASS" : "[fly] FAIL");

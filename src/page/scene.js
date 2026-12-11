@@ -111,9 +111,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   let cachedTextPlan = null;
   // 静态 UI 图层（见 paint 里的 cut 逻辑）。
 
-  // 增量刷新索引：节点 → item、item → 父 item、item → 文字计划。
+  // 增量刷新索引：节点 → item、item → 文字计划。
   let itemByNode = new Map();
-  let itemParent = new Map();
   let textByItem = new Map();
   // 分段图层缓存：键是段首 item（跨帧稳定），值是裁剪到包围盒的纹理。
   const runCache = new Map();
@@ -214,7 +213,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       return compose(parentWorld, aboutOrigin([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f], [origin.x, origin.y], geometry));
     };
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, parentItem = null, fixedGroup = null) => {
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null) => {
       if (!isElement(node)) return;
       let style = styleOfNode(node);
       // display:none 的整棵子树都不画：子元素的 display 也救不回来。
@@ -280,7 +279,6 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         };
         items.push(item);
         itemByNode.set(node, item);
-        itemParent.set(item, parentItem);
         const lines = Array.isArray(node.lines) ? node.lines : null;
         if (lines && lines.length) {
           const own = ownTextOf(node);
@@ -303,15 +301,14 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
             textPlan.push(entry);
             textByItem.set(item, entry);
           }
-          parentItem = item;
         }
       }
       const kids = (node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world, parentItem, group);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, world, group);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world, parentItem, group);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, world, group);
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
@@ -326,7 +323,6 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       items = [];
       textPlan = [];
       itemByNode = new Map();
-      itemParent = new Map();
       textByItem = new Map();
       collect(root, [], false, false, "#000", 1, IDENTITY);
       cachedItems = items;
@@ -395,7 +391,6 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
             const item = items[index];
             removed.add(item);
             if (itemByNode.get(item.node) === item) itemByNode.delete(item.node);
-            itemParent.delete(item);
             const text = textByItem.get(item);
             if (text) {
               textByItem.delete(item);
@@ -410,7 +405,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         items = [];
         textPlan = [];
         const style = styleOfNode(scope);
-        collect(scope, [], false, true, style.color || "#000", 1, IDENTITY, null);
+        collect(scope, [], false, true, style.color || "#000", 1, IDENTITY);
         const added = items;
         const addedPlan = textPlan;
         items = outerItems;
@@ -454,15 +449,36 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       return maxX >= -96 && minX <= viewport.width + 96 && maxY >= -96 && minY <= viewport.height + 96;
     };
 
-    // 只重算一个 item 的样式/世界矩阵/文字计划。祖先的矩阵不变，直接用缓存。
+    /**
+     * 祖先的累计世界矩阵与透明度。
+     *
+     * 不能只看「父 item」：刷新路径里 item 的父链可能跳过没有 item 的祖先，
+     * 卡槽这类无文字元素会因此丢掉 .tray-panel 的 translateX(-50%)，填充后的
+     * 牌画到布局位置（整体右移半个面板）。这里沿真实 DOM 祖先链重算，与
+     * collect 的递归口径一致，也不依赖某个祖先是否被视口裁掉。
+     */
+    const ancestryOf = (node) => {
+      const chain = [];
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) chain.unshift(parent);
+      let world = IDENTITY;
+      let opacity = 1;
+      for (const parent of chain) {
+        const style = styleOfNode(parent);
+        opacity *= opacityOf(style);
+        const geometry = boxOf(parent);
+        if (geometry) world = worldOf(style, geometry, world);
+      }
+      return { world, opacity };
+    };
+
+    // 只重算一个 item 的样式/世界矩阵/文字计划。
     const refreshItem = (item) => {
       const node = item.node;
       const style = styleOfNode(node);
       item.style = style;
-      const parent = itemParent.get(item);
-      const parentWorld = parent ? parent.transform.matrix : IDENTITY;
-      item.transform = { matrix: worldOf(style, item.geometry, parentWorld), origin: [0, 0] };
-      item.ancestorOpacity = parent ? parent.ancestorOpacity * opacityOf(parent.style) : 1;
+      const ancestry = ancestryOf(node);
+      item.transform = { matrix: worldOf(style, item.geometry, ancestry.world), origin: [0, 0] };
+      item.ancestorOpacity = ancestry.opacity;
       const entry = textByItem.get(item);
       if (!entry) return;
       const font = fontOf(style);
@@ -536,7 +552,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
             }
             if (!existing) {
               const before = items.length;
-              collect(node, [], false, true, style.color || "#000", 1, IDENTITY, null);
+              collect(node, [], false, true, style.color || "#000", 1, IDENTITY);
               for (let index = before; index < items.length; index += 1) live.add(items[index]);
               continue;
             }

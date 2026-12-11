@@ -35,7 +35,7 @@
 - `__typoraLayoutTrace`（数组）：每次 Rust 布局的 `{ buildMs, kernelMs, applyMs, nodes }`。
 - 门：
   - `node tools/frame-budget.mjs`：空闲重排 0、点击延迟。
-  - `node tools/fly-animation.mjs`：飞牌帧数/transform/持续时间，no-preference + reduce；同时把卡槽矩形与原版 Chrome 对拍（≤1px）并检查落点误差（≤6px）。
+  - `node tools/fly-animation.mjs`：飞牌帧数/transform/持续时间，no-preference + reduce；同时把卡槽矩形与原版 Chrome 对拍（≤1px）、检查落点误差（≤6px）和落点像素（首槽亮、其余槽暗）。
   - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2`：压力/降频。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
@@ -61,6 +61,7 @@
 - 字形图集 1024² 自适应 2048；阴影缓存、backdrop 半分辨率。
 - 小画布 `willReadFrequently` + stored-deflate PNG + 缓存；图标编码 20ms → ~1ms。
 - 画布绘制版本：2D/WebGL 内容未变时跳过整张 `texImage2D`。
+- 增量刷新重算祖先世界矩阵：`refreshItem` 沿真实 DOM 祖先链累计 transform/opacity，不再依赖「最近有文字的父 item」；卡槽等无文字元素填充后不会丢掉面板的 `translateX(-50%)`。
 - GPU 计时：`EXT_disjoint_timer_query_webgl2`，无扩展零开销。
 
 ### 启动
