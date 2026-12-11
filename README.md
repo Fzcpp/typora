@@ -63,7 +63,7 @@ game.iife.js ───┘            │
 | 指标 | 读数 |
 | --- | --- |
 | 真实鼠标连点（6 次，含两轮消除） | p50/p90/p99 **20/20/20ms**，max 21ms（原版 20/20/20，max 21） |
-| 点牌首次 / 点牌首帧 | **11–13ms / 10–11ms**（稳定点牌 3.4–6.3ms） |
+| 点牌首次 / 点牌首帧 | **5–8ms（空闲；负载下 11–15ms）/ 10–11ms**（稳定点牌 3.4–6.3ms） |
 | 空闲 CPU frame / GPU UI pass | **1.2–1.6ms / 1.7–2.9ms** |
 | UI draw call / segments | **4 / 8** |
 | 首屏热启动 / 冷启动 | **381–389ms / 约 1.05s** |
@@ -116,7 +116,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 58/58
+npm test                                                     # 61/61
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
