@@ -1,0 +1,6 @@
+body{margin:0;padding:24px;background:#0b0f14;font:15px/22px sans-serif;color:#e6edf3}
+.wrap{color:#ffb03a}
+p{margin:0 0 8px}
+.b1,.b2,.b3{width:300px;padding:8px 10px;margin:8px 0;background:#162820;border:3px solid currentColor}
+.b2{box-shadow:0 0 0 5px currentColor}
+.b3{border-color:#e6edf3;color:#ffb03a}

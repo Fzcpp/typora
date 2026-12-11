@@ -1,0 +1,7 @@
+body{margin:0;padding:24px;background:#0b0f14;font:13px/18px sans-serif;color:#fff}
+.panel{position:absolute;left:50%;transform:translateX(-50%);width:420px;top:60px}
+.stage{position:relative;width:400px;height:120px;background:#162820;margin-bottom:12px;border:1px solid #a6e15c}
+.box{position:absolute;left:60px;top:24px;width:140px;height:72px;padding:8px;color:#fff}
+.r1{background:#e4572e;transform-origin:top right;transform:rotate(18deg)}
+.r2{background:#2d6cdf;transform-origin:20% 80%;transform:scale(1.2) rotate(-10deg)}
+.r3{background:#2fbf71;transform:translate(30px,10px) rotate(12deg) scale(.8)}

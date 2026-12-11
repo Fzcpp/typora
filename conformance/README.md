@@ -1,4 +1,5 @@
-> **当前状态（2026-12-11）**：116/116 用例通过；新增用例从 `next = 117` 开始编号。像素探针 63/63、运行时表 115/116（仅 `grid-row-span` 2px）。
+> **当前状态（2026-12-11）**：**122/122** 用例通过；新增用例从 `next = 126` 开始编号。像素探针 63/63、运行时表 120/122（已知 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒）。
+> 本轮新增 6 例（编号 117–120、122、125）：CSS 全局关键字、祖先 transform 下的背景图、`currentColor`、flex gap/basis、transform-origin、多层渐变。另有 5 项机制已确诊但未实现，放在 `pending/`：`grid-auto-fill`、`text-decorations`、`opacity-group-transform`、`inline-text-align-element`、`flex-column-text-ink`。
 >
 
 # 机制判定集（conformance suite）

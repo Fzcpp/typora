@@ -1,0 +1,5 @@
+body{margin:0;padding:24px;background:#0b0f14;font:14px/20px sans-serif;color:#e6edf3}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(90px,1fr));grid-auto-rows:56px;gap:8px}
+.cell{padding:10px;background:#1d3028;border:2px solid #a6e15c}
+.wide{grid-column:span 2;background:#2d3a52}
+.tall{grid-row:span 2;background:#3a2d52}

@@ -94,8 +94,8 @@ $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 npm ci
 
 # 判定集 + 运行时回路
-node tools/conformance-typora.mjs                            # 116/116
-node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 115/116（已知 grid-row-span 2px）
+node tools/conformance-typora.mjs                            # 122/122
+node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 120/122（grid-row-span 2px、dom-api 零尺寸盒）
 
 # 视觉门
 node tools/pixel-probes.mjs                                  # 63/63 定点像素
@@ -132,7 +132,7 @@ npm test                                                     # 61/61
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **116/116**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、
+门的状态：判定集 **122/122**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、
 `frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
 
 ## 目录

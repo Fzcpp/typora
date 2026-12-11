@@ -1,0 +1,7 @@
+body{margin:0;padding:24px;background:#0b0f14;font:14px/20px sans-serif;color:#fff}
+.panel{display:flex;gap:40px}
+.group{opacity:.38;transform:rotate(-4deg);width:260px;height:180px;background:#a6e15c;padding:20px}
+.card{background:#e4572e;width:180px;height:120px;padding:14px;transform:translate(20px,10px)}
+.inner{display:inline-block;opacity:.6;background:#2d6cdf;padding:8px 12px}
+.plain{width:260px;height:180px;background:#a6e15c;padding:20px;opacity:.38}
+.card2{background:#e4572e;width:180px;height:120px;padding:14px}

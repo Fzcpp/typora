@@ -1,0 +1,7 @@
+body{margin:0;padding:24px;background:#0b0f14;font:13px/20px sans-serif;color:#e6edf3}
+.row{display:flex;gap:12px;justify-content:space-between;background:#162820;padding:14px;margin-bottom:16px}
+.item{padding:10px 6px;text-align:center;border:2px solid #a6e15c;background:#1d3028}
+.a,.b,.c{flex:0 0 70px}
+.grow{flex:1 1 120px;min-width:60px;background:#2d3a52}
+.col{display:flex;flex-direction:column;gap:6px;width:200px}
+.col span{padding:4px 10px}

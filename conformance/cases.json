@@ -1,6 +1,6 @@
 {
   "_about": "机制判定集的编号表：一例一号，永不重排。加用例时在末尾追加并递增 next，runner 会拒绝没有编号的用例目录。",
-  "next": 117,
+  "next": 126,
   "cases": [
     {
       "number": 1,
@@ -611,6 +611,36 @@
       "number": 116,
       "id": "hit-transform-visual",
       "added": "2026-12-10"
+    },
+    {
+      "number": 117,
+      "id": "css-wide-keywords",
+      "added": "2026-12-11"
+    },
+    {
+      "number": 118,
+      "id": "background-image-transform",
+      "added": "2026-12-11"
+    },
+    {
+      "number": 119,
+      "id": "current-color-system",
+      "added": "2026-12-11"
+    },
+    {
+      "number": 120,
+      "id": "flex-gap-basis",
+      "added": "2026-12-11"
+    },
+    {
+      "number": 122,
+      "id": "transform-origin-keywords",
+      "added": "2026-12-11"
+    },
+    {
+      "number": 125,
+      "id": "background-gradient-layers",
+      "added": "2026-12-11"
     }
   ]
 }
