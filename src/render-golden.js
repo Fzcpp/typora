@@ -5,7 +5,7 @@
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
 import { createGLContext, wantsGL1 } from "./gl/context.js";
 import { parseColor, parseColorAlpha } from "./background.js";
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, setGoldenDoc } from "./text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
 
@@ -112,20 +112,32 @@ for (const node of golden.nodes) {
   const lines = planLines(node, style, font, spacing, transformed);
   const fill = textFillOf(style);
   const stroke = textStrokeOf(style);
-  textPlan.push({ node, font, spacing, fill, stroke, lines });
-  for (const line of lines) atlas.prepare(font, spacing, line.text, fill, stroke);
+  const shadow = textShadowOf(style);
+  const shadowStroke = null;
+  textPlan.push({ node, font, spacing, fill, stroke, shadow, shadowStroke, lines });
+  for (const line of lines) {
+    atlas.prepare(font, spacing, line.text, fill, stroke);
+    if (shadow) atlas.prepare(font, spacing, line.text, shadow.fill, shadowStroke);
+  }
 }
 const textTexture = textPlan.length ? renderer.createTexture(atlas.canvas) : null;
 const shape = [];
 for (const entry of textPlan) {
   const quads = [];
+  const shadows = [];
   for (const line of entry.lines) {
     const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke);
     for (const quad of run.quads) quads.push(quad);
+    if (entry.shadow) {
+      const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke);
+      for (const quad of shadowRun.quads) {
+        shadows.push({ ...quad, rect: [quad.rect[0] + entry.shadow.x, quad.rect[1] + entry.shadow.y, quad.rect[2], quad.rect[3]] });
+      }
+    }
     // 量出来的整行宽 vs Chrome 的整行宽：这是 shaping 的偏差，也是差距归因的第三级（行）。
     if (Number(line.width) > 0) shape.push({ path: entry.node.path, text: line.text, want: line.width, got: Math.round(run.measured * 100) / 100, scale: Math.round(run.scale * 1000) / 1000 });
   }
-  textQuads.set(entry.node.path, { texture: textTexture, quads });
+  textQuads.set(entry.node.path, { texture: textTexture, quads, shadows, decorations: textDecorationsOf(entry.node.style || {}, entry.lines) });
 }
 if (atlas.overflow) console.warn("[typora] 字形图集溢出 " + atlas.overflow + " 块");
 const body = golden.nodes.find((node) => node.path === "body");
@@ -208,13 +220,15 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
     if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) {
       items.push({
         geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips,
-        ancestorOpacity: parentOpacity,
+        ancestorOpacity: groupOpacity,
         // 行内层 = display 含 inline（inline / inline-block / inline-flex / inline-table）
         inlineLevel: ownInline || insideInline,
         // 定位盒（及它内部的一切）属于阶段 8，压在普通流与文字之上。
         positioned: insidePositioned || isPositioned(node),
         // background-clip:text 需要「背景 + 字形」在同一趟里合成，不拆。
-        atomic: String(style.backgroundClip || "").includes("text")
+        // opacity 组同理：判定出图分阶段绘制，若把组根的背景和文字拆到不同阶段，
+        // 祖先组会在阶段之间被合成掉，子元素再乘一次 alpha（#65 的 98,117,147）。
+        atomic: String(style.backgroundClip || "").includes("text") || groupOpacity < 1 - 1e-6
       });
     }
   }
@@ -232,7 +246,7 @@ for (const item of items) {
   if (item.positioned || item.inlineLevel || item.atomic) continue;
   paintBackdrop(item);
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true })) drawn += 1;
 }
 // 阶段 5：非定位的行内层背景/边框 + 所有非定位文字，按树序。
 for (const item of items) {
@@ -241,9 +255,9 @@ for (const item of items) {
   paintBackdrop(item);
   renderer.setClip(item.clipChain);
   if (item.inlineLevel || item.atomic) {
-    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity })) drawn += 1;
+    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true })) drawn += 1;
   } else if (item.glyphs) {
-    renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true, ancestorOpacity: item.ancestorOpacity });
+    renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true });
   }
 }
 // 阶段 8：定位盒（含它内部的普通流内容），背景 + 文字一起画，压在文字之上。
@@ -251,7 +265,7 @@ for (const item of items) {
   if (!item.positioned) continue;
   paintBackdrop(item);
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true })) drawn += 1;
 }
 
 // 整帧在离屏 FBO 里，截图前贴到屏幕。

@@ -5,7 +5,7 @@
  * 行内层与文字 → 定位盒。render-golden 那条路吃的是黄金节点数组，这里吃的是运行时
  * 的 UINode 树，所以坐标/裁剪/文字都从活树现取。
  */
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf } from "../text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf } from "../text/glyphs.js";
 import { parseColorAlpha } from "../background.js";
 import { cssStyleOf } from "./css.js";
 
@@ -228,7 +228,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         .map((line) => `${line.start}:${line.end}:${line.text == null ? "" : line.text}`)
         .join("|");
       return font + "|" + spacing + "|" + fill + "|"
-        + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own + "|" + lines;
+        + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own + "|"
+        + String(style.textShadow || "none") + "|" + lines;
     };
 
     const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null) => {
@@ -296,8 +297,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         const item = {
           node, geometry, content: contentBox, style, clipChain: clips,
           transform: { matrix: world, origin: [0, 0] },
-          // 只传**祖先**累积透明度；本元素自己的 opacity 由 renderer.draw 乘，避免重复。
-          ancestorOpacity: inheritedOpacity,
+          // 把**本元素自己的** opacity 也算进组：CSS opacity 作用于整个子树，
+          // 先画进离屏组再整体乘 alpha。只给子元素乘、元素自身另建 ownGroup
+          // 会让组内背景先合到主缓冲，子元素再按 alpha 叠上去（会变亮）。
+          ancestorOpacity: groupOpacity,
           inlineLevel: ownInline || insideInline,
           positioned: insidePositioned || isPositioned(style),
           // 同一个 fixed 子树放进同一段静态纹理：HUD 文本变化只重建 HUD 段，
@@ -313,6 +316,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
           const spacing = letterSpacingOf(style);
           const fill = textFillOf(style);
           const stroke = textStrokeOf(style);
+          const shadow = textShadowOf(style);
+          const shadowStroke = null;
           const planned = [];
           for (const line of lines) {
             // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
@@ -322,9 +327,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
             if (!text) continue;
             planned.push({ ...line, text });
             atlas.prepare(font, spacing, text, fill, stroke);
+            if (shadow) atlas.prepare(font, spacing, text, shadow.fill, shadowStroke);
           }
           if (planned.length) {
-            const entry = { item, font, spacing, fill, stroke, lines: planned, key: textKeyOf(style, node) };
+            const entry = { item, font, spacing, fill, stroke, shadow, shadowStroke, lines: planned, key: textKeyOf(style, node) };
             textPlan.push(entry);
             textByItem.set(item, entry);
           }
@@ -505,13 +511,15 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       item.style = style;
       const ancestry = ancestryOf(node);
       item.transform = { matrix: worldOf(style, item.geometry, ancestry.world), origin: [0, 0] };
-      item.ancestorOpacity = ancestry.opacity;
+      item.ancestorOpacity = ancestry.opacity * opacityOf(style);
       const entry = textByItem.get(item);
       if (!entry) return;
       const font = fontOf(style);
       const spacing = letterSpacingOf(style);
       const fill = textFillOf(style);
       const stroke = textStrokeOf(style);
+      const shadow = textShadowOf(style);
+      const shadowStroke = null;
       const own = ownTextOf(node);
       const key = textKeyOf(style, node);
       if (entry.key === key) return; // 文字、样式与行盒都没变，字形计划直接复用
@@ -522,12 +530,15 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         if (!text) continue;
         planned.push({ ...line, text });
         atlas.prepare(font, spacing, text, fill, stroke);
+        if (shadow) atlas.prepare(font, spacing, text, shadow.fill, shadowStroke);
       }
       entry.key = key;
       entry.font = font;
       entry.spacing = spacing;
       entry.fill = fill;
       entry.stroke = stroke;
+      entry.shadow = shadow;
+      entry.shadowStroke = shadowStroke;
       entry.lines = planned;
       item._glyphs = undefined;
     };
@@ -642,11 +653,23 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const entry = textPlan.find((row) => row.item === item);
       if (!entry) return null;
       const quads = [];
+      const shadows = [];
+      const style = item.style || {};
       for (const line of entry.lines) {
         const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke);
         for (const quad of run.quads) quads.push(quad);
+        if (entry.shadow) {
+          const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke);
+          for (const quad of shadowRun.quads) {
+            shadows.push({
+              ...quad,
+              rect: [quad.rect[0] + entry.shadow.x, quad.rect[1] + entry.shadow.y, quad.rect[2], quad.rect[3]]
+            });
+          }
+        }
       }
-      item._glyphs = { texture: textTexture, quads, clips: item.clipChain };
+      const decorations = textDecorationsOf(style, entry.lines);
+      item._glyphs = { texture: textTexture, quads, shadows, decorations, clips: item.clipChain };
       return item._glyphs;
     };
 
@@ -669,7 +692,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         ? bitmapForCanvas(item.node)
         : (tag === "img" ? bitmapForImage(item.node, item.style) : null);
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
-      const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity };
+      const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
     };
 

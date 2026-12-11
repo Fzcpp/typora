@@ -107,6 +107,15 @@ export function cssStyleOf(style = {}) {
     const text = shadowText(source);
     if (text) out.boxShadow = text;
   }
+  // text-shadow 的编译值也是结构对象；textOf 不接受对象，直接透传会把阴影整条丢掉。
+  if (style && style.textShadow && (out.textShadow == null || typeof out.textShadow === "object")) {
+    const raw = style.textShadow;
+    if (typeof raw === "string") out.textShadow = raw;
+    else if (raw && typeof raw === "object") {
+      const px = (value) => (Number.isFinite(Number(value)) ? Number(value) + "px" : "0px");
+      out.textShadow = px(raw.x) + " " + px(raw.y) + " " + px(raw.blur) + " " + String(raw.color || "rgba(0,0,0,0.35)");
+    }
+  }
   // 边框简写：编译器给的是 borderWidth / borderColor / borderStyle（一个值或四值对象），
   // 渲染器按四条边读。不展开就没有边框——关卡卡的卡片因此是空的。
   const SIDES = ["Top", "Right", "Bottom", "Left"];

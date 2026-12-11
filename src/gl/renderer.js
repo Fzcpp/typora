@@ -2364,7 +2364,7 @@ export function createRectRenderer(gl, width, height) {
       // 别人的绘制不能落进这个元素的组：组只在自己的文字趟 / 单趟结束时合回，
       // 或帧末由 present() 兜底。这样盒阶段与文字阶段共享同一个组，只乘一次 alpha。
       const baseTarget = drawTarget;
-      const own = clampOpacity(style.opacity);
+      const own = options.skipOwnOpacity ? 1 : clampOpacity(style.opacity);
       const ownKey = own < 1
         ? `${Math.round(rect[0] * 100)},${Math.round(rect[1] * 100)},${Math.round(rect[2] * 100)},${Math.round(rect[3] * 100)}|${own}`
         : null;
@@ -2516,9 +2516,21 @@ export function createRectRenderer(gl, width, height) {
           bindDrawTarget();
           paintTexture = textTarget.texture;
         }
+        if (Array.isArray(glyphs.shadows)) {
+          // 阴影先贴，字形再盖上去：与 CSS 的 text-shadow 叠放顺序一致。
+          // 图集 cell 已按阴影色光栅化，这里仍按世界矩阵贴同一张纹理。
+          for (const quad of glyphs.shadows) {
+            fillTexture(quad.rect, glyphs.texture, quad.uv, { tint: quad.color });
+          }
+        }
         for (const quad of glyphs.quads) {
           if (paintTexture) fillTextureClipped(quad.rect, glyphs.texture, quad.uv, paintTexture);
           else fillTexture(quad.rect, glyphs.texture, quad.uv, { tint: quad.color });
+        }
+        if (Array.isArray(glyphs.decorations)) {
+          for (const mark of glyphs.decorations) {
+            if (mark.alpha > 0) fill(mark.rect, mark.color, ZERO_RADII, mark.alpha);
+          }
         }
         painted = true;
       }

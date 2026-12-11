@@ -206,6 +206,10 @@ fn parse_line(start: &str, end: &str) -> (Option<usize>, usize) {
     };
     let start_value = start.trim();
     let end_value = end.trim();
+    // `grid-column: span 2` / `grid-row: span 2`：跨度写在**起点**这一侧，终点是 auto。
+    if start_value.starts_with("span") {
+        return (None, span_of(start_value));
+    }
     let start_index = start_value.parse::<usize>().ok();
     if let Some(index) = start_index {
         // `1 / 3` 是**起止线**（跨 2 行），不是 `span 2` 的写法。只认 span 会把跨行项
@@ -2156,13 +2160,28 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             if self.display_of(kid) == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
                 let top = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
                 let fit = self.intrinsic_width(kid, cw, kid_font);
-                let laid = self.layout_box(kid, cx, top, cw, ch, kid_font, base, Some((fit, None)));
+                // 块容器里混有块级兄弟时，行内元素会被包进匿名块盒；这一行同样受
+                // text-align 影响。旧实现一律贴 cx，居中容器里的裸 <span> 会跑到左边。
+                let rtl = style::keyword(&style_value, "direction", "ltr") == "rtl";
+                let align = match style::keyword(&style_value, "textAlign", "start") {
+                    "start" => if rtl { "right" } else { "left" },
+                    "end" => if rtl { "left" } else { "right" },
+                    other => other,
+                };
+                let line_width = fit + kid_margin.horizontal();
+                let aligned = match align {
+                    "center" => ((cw - line_width) / 2.0).max(0.0),
+                    "right" | "end" => (cw - line_width).max(0.0),
+                    _ => 0.0,
+                };
+                let x = cx + aligned + kid_margin.left;
+                let laid = self.layout_box(kid, x, top, cw, ch, kid_font, base, Some((fit, None)));
                 match self.nodes[kid].text_metrics.clone() {
                     Some(metrics) => {
                         let box_h = metrics.ascent + metrics.descent;
                         if let Some(entry) = self.out[kid].as_mut() {
-                            entry.rect = [cx, top, metrics.width, box_h];
-                            entry.content = [cx, top, metrics.width, box_h];
+                            entry.rect = [x, top, metrics.width, box_h];
+                            entry.content = [x, top, metrics.width, box_h];
                         }
                         // 裸行内元素撑起来的是**行盒**（它自己的 line-height 与父级 strut 取大），
                         // 对外报的才是字体盒。dom-runtime 尾部 13px/20px 的 span：

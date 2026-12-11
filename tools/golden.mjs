@@ -82,7 +82,8 @@ function collect() {
     "gridTemplateColumns", "gridTemplateRows", "gridAutoFlow", "gap",
     "textAlign", "whiteSpace", "direction", "verticalAlign", "float", "clear",
     "textTransform", "letterSpacing", "wordSpacing", "textIndent", "wordBreak", "overflowWrap",
-    "textOverflow", "textDecorationLine",
+    "textOverflow", "textDecorationLine", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset",
+    "textShadow",
     "webkitLineClamp", "webkitBoxOrient",
     // 布局内核（T3）要的：尺寸、定位偏移、间距、行内对齐。
     "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",

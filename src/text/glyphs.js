@@ -186,6 +186,61 @@ export function cssFillOf(value) {
   return "rgba(" + byte(r) + "," + byte(g) + "," + byte(b) + "," + (alpha >= 1 ? "1" : String(Math.round(alpha * 1000) / 1000)) + ")";
 }
 
+/**
+ * 解析 `text-shadow` 的第一层（GL 路径按字形轮廓偏移贴一遍）。
+ * 返回 { fill, x, y, blur }；没有阴影返回 null。
+ */
+export function textShadowOf(style) {
+  const raw = style && style.textShadow;
+  if (!raw || raw === "none") return null;
+  if (typeof raw === "object") {
+    const color = raw.color || "rgba(0,0,0,0.5)";
+    return { fill: cssFillOf(resolveShadowColor(color, style)), x: Number(raw.x) || 0, y: Number(raw.y) || 0, blur: Number(raw.blur) || 0 };
+  }
+  const text = String(raw).trim();
+  if (!text || text === "none") return null;
+  const colorMatch = /(#[\da-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)|transparent|currentColor)/i.exec(text);
+  const color = resolveShadowColor(colorMatch ? colorMatch[1] : "rgba(0,0,0,0.5)", style);
+  const rest = colorMatch ? text.replace(colorMatch[1], " ") : text;
+  const lengths = (rest.match(/-?(?:\d+\.?\d*|\.\d+)(?:px|em|rem)?/g) || []).map(parseFloat);
+  return { fill: cssFillOf(color), x: lengths[0] || 0, y: lengths[1] || 0, blur: lengths[2] || 0 };
+}
+
+function resolveShadowColor(value, style) {
+  if (String(value).trim().toLowerCase() === "currentcolor") {
+    return (style && style.color) || "#000";
+  }
+  return value;
+}
+
+/**
+ * 文字装饰线的矩形（布局坐标）。GL 路径只贴字形图集，装饰线要在贴完字后
+ * 用同样的世界矩阵补画；公式与 canvas 画笔的 paintDecorations() 保持一致。
+ */
+export function textDecorationsOf(style, lines) {
+  const decoration = String(style.textDecorationLine || style.textDecoration || "none").trim().toLowerCase();
+  if (!decoration || decoration === "none") return [];
+  const fontSize = Number.parseFloat(style.fontSize) || 16;
+  const thickness = Math.max(1, Number.parseFloat(style.textDecorationThickness) || Math.round(fontSize / 14));
+  const underlineOffset = Number.parseFloat(style.textUnderlineOffset) || Math.round(fontSize * 0.16);
+  const [r, g, b, a] = parseColorAlpha(style.textDecorationColor || style.color || "#000");
+  const out = [];
+  for (const line of lines) {
+    if (!(Number(line.width) > 0)) continue;
+    const baseline = Number(line.baseline) || 0;
+    const marks = {
+      underline: baseline + underlineOffset,
+      "line-through": baseline - fontSize * 0.32,
+      overline: baseline - fontSize * 0.82
+    };
+    for (const [kind, y] of Object.entries(marks)) {
+      if (!decoration.includes(kind)) continue;
+      out.push({ rect: [line.x, y, line.width, thickness], color: [r, g, b], alpha: a });
+    }
+  }
+  return out;
+}
+
 const fillCache = new Map();
 const fillOf = (value) => {
   const raw = value == null ? "" : String(value);
