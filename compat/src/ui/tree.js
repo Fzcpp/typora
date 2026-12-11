@@ -19,48 +19,48 @@ import {
   compiledKeyframesToFrames, getActiveKeyframes, splitCssList
 } from './animation.js';
 
-function transformedRect(node) {
-  const { x, y, w, h } = node.layout || {};
-  // Computed style, not the flat boot bag: em/rem/viewport units in a transform
-  // need the resolved font size and the canvas viewport, and a node created at
-  // runtime only has them through the cascade.
-  let top = node;
-  while (top.parentElement) top = top.parentElement;
-  const own = layoutStyleOf(node);
-  const root = layoutStyleOf(top);
-  const context = {
-    fontSize: parseFloat(own.fontSize) || 16,
-    rootFontSize: parseFloat(root.fontSize) || 16,
-    viewportWidth: Number(top.layout && top.layout.w) || 0,
-    viewportHeight: Number(top.layout && top.layout.h) || 0
+const IDENTITY_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+/** left ∘ right: apply `right` first, then `left`. */
+function multiplyMatrix(left, right) {
+  return {
+    a: left.a * right.a + left.c * right.b,
+    b: left.b * right.a + left.d * right.b,
+    c: left.a * right.c + left.c * right.d,
+    d: left.b * right.c + left.d * right.d,
+    e: left.a * right.e + left.c * right.f + left.e,
+    f: left.b * right.e + left.d * right.f + left.f
   };
-  const matrix = transformMatrix(own, w, h, context);
-  if (!matrix || !(w > 0) || !(h > 0)) return null;
-  const origin = transformOrigin(own, w, h);
-  const corners = [[0, 0], [w, 0], [w, h], [0, h]];
-  let x0 = Infinity;
-  let y0 = Infinity;
-  let x1 = -Infinity;
-  let y1 = -Infinity;
-  for (const [cx, cy] of corners) {
-    const px = cx - origin.x;
-    const py = cy - origin.y;
-    const tx = matrix.a * px + matrix.c * py + matrix.e + origin.x + x;
-    const ty = matrix.b * px + matrix.d * py + matrix.f + origin.y + y;
-    x0 = Math.min(x0, tx);
-    y0 = Math.min(y0, ty);
-    x1 = Math.max(x1, tx);
-    y1 = Math.max(y1, ty);
-  }
-  return { x: x0, y: y0, left: x0, top: y0, width: x1 - x0, height: y1 - y0, right: x1, bottom: y1 };
 }
 
 /**
- * Visual bounding box for hit testing: the layout box passed through every
- * transform from the root down to this node (ancestors accumulate). Layout
- * coordinates are already absolute, so each ancestor's transform is applied
- * around its own box origin in root -> node order. layoutStyleOf() includes the
- * animation overlay, so the rect follows the current animated frame.
+ * Move a transform into the absolute layout frame: translate(anchor) ·
+ * matrix · translate(-anchor). `matrix` is expressed in the element's local
+ * box; the anchor is the transform-origin in absolute layout coordinates.
+ */
+function anchorMatrix(matrix, x, y, originX, originY) {
+  const ax = x + originX;
+  const ay = y + originY;
+  return {
+    a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d,
+    e: matrix.e + ax - (matrix.a * ax + matrix.c * ay),
+    f: matrix.f + ay - (matrix.b * ax + matrix.d * ay)
+  };
+}
+
+/**
+ * Visual bounding box for hit testing and getBoundingClientRect: the layout
+ * box passed through every transform from the root down to this node.
+ *
+ * Layout coordinates are already absolute and pre-transform. A parent's
+ * transform applies to the whole subtree, so matrices compose root -> leaf
+ * (child first, then ancestors) and each node's transform-origin moves with
+ * the ancestor matrix. Applying transforms to the point while leaving the
+ * origin untransformed works for pure translations but puts a scaled/rotated
+ * child at the wrong place under a translated parent.
+ *
+ * layoutStyleOf() includes the animation overlay, so the rect follows the
+ * current animated frame.
  */
 export function visualRectOf(node) {
   if (!node) return null;
@@ -74,27 +74,28 @@ export function visualRectOf(node) {
   const chain = [];
   for (let current = node; current; current = current.parentElement) chain.unshift(current);
   const top = chain[0] || node;
-  const ownStyle = layoutStyleOf(node);
   const rootStyle = layoutStyleOf(top);
-  const context = {
-    fontSize: parseFloat(ownStyle.fontSize) || 16,
-    rootFontSize: parseFloat(rootStyle.fontSize) || 16,
-    viewportWidth: Number(top.layout && top.layout.w) || 0,
-    viewportHeight: Number(top.layout && top.layout.h) || 0
-  };
-  const transforms = [];
+  const rootFontSize = parseFloat(rootStyle.fontSize) || 16;
+  const viewportWidth = Number(top.layout && top.layout.w) || 0;
+  const viewportHeight = Number(top.layout && top.layout.h) || 0;
+  let matrix = IDENTITY_MATRIX;
   for (const current of chain) {
+    const layout = current.layout || {};
     const style = layoutStyleOf(current);
-    const matrix = transformMatrix(style, current.layout.w, current.layout.h, context);
-    if (!matrix) continue;
-    transforms.push({
-      matrix,
-      origin: transformOrigin(style, current.layout.w, current.layout.h),
-      x: current.layout.x,
-      y: current.layout.y
+    const local = transformMatrix(style, layout.w, layout.h, {
+      fontSize: parseFloat(style.fontSize) || 16,
+      rootFontSize,
+      viewportWidth,
+      viewportHeight
     });
+    if (!local) continue;
+    const origin = transformOrigin(style, layout.w, layout.h);
+    matrix = multiplyMatrix(
+      matrix,
+      anchorMatrix(local, layout.x || 0, layout.y || 0, origin.x, origin.y)
+    );
   }
-  if (!transforms.length) {
+  if (matrix === IDENTITY_MATRIX) {
     return {
       x: px0, y: py0, left: px0, top: py0,
       width: pw, height: ph, right: px0 + pw, bottom: py0 + ph
@@ -105,20 +106,14 @@ export function visualRectOf(node) {
   let x1 = -Infinity;
   let y1 = -Infinity;
   for (const [cx, cy] of [[0, 0], [pw, 0], [pw, ph], [0, ph]]) {
-    let tx = px0 + cx;
-    let ty = py0 + cy;
-    for (const step of transforms) {
-      const ox = (step.x || 0) + step.origin.x;
-      const oy = (step.y || 0) + step.origin.y;
-      const dx = tx - ox;
-      const dy = ty - oy;
-      tx = step.matrix.a * dx + step.matrix.c * dy + step.matrix.e + ox;
-      ty = step.matrix.b * dx + step.matrix.d * dy + step.matrix.f + oy;
-    }
-    x0 = Math.min(x0, tx);
-    y0 = Math.min(y0, ty);
-    x1 = Math.max(x1, tx);
-    y1 = Math.max(y1, ty);
+    const tx = px0 + cx;
+    const ty = py0 + cy;
+    const wx = matrix.a * tx + matrix.c * ty + matrix.e;
+    const wy = matrix.b * tx + matrix.d * ty + matrix.f;
+    x0 = Math.min(x0, wx);
+    y0 = Math.min(y0, wy);
+    x1 = Math.max(x1, wx);
+    y1 = Math.max(y1, wy);
   }
   return { x: x0, y: y0, left: x0, top: y0, width: x1 - x0, height: y1 - y0, right: x1, bottom: y1 };
 }
@@ -1923,10 +1918,11 @@ export class UINode {
 
   getBoundingClientRect() {
     if (!canSkipLayoutFlush(this)) flushLayout();
-    const transformed = transformedRect(this);
-    if (transformed) return transformed;
-    const { x, y, w, h } = this.layout;
-    return { x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h };
+    // Same accumulation as hit testing: layout x/y are pre-transform, so every
+    // ancestor transform has to be applied, not just this node's own. A tray
+    // centred with translateX(-50%) otherwise reported every slot half a panel
+    // to the right and the flying tile landed outside the panel.
+    return visualRectOf(this);
   }
 
   /** Invalidate cached computed styles for this subtree (cascade changed). */

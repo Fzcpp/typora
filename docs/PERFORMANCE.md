@@ -35,7 +35,7 @@
 - `__typoraLayoutTrace`（数组）：每次 Rust 布局的 `{ buildMs, kernelMs, applyMs, nodes }`。
 - 门：
   - `node tools/frame-budget.mjs`：空闲重排 0、点击延迟。
-  - `node tools/fly-animation.mjs`：飞牌帧数/transform/持续时间，no-preference + reduce。
+  - `node tools/fly-animation.mjs`：飞牌帧数/transform/持续时间，no-preference + reduce；同时把卡槽矩形与原版 Chrome 对拍（≤1px）并检查落点误差（≤6px）。
   - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2`：压力/降频。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。

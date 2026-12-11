@@ -5,7 +5,7 @@
   "type": "module",
   "description": "低多边形游戏厅的 v2 引擎：Rust 布局内核（wasm） + WebGL2 单一渲染后端，自带兼容层与判定集",
   "scripts": {
-    "test": "node --test test/color.test.mjs test/bottom-anchor.test.mjs compat/test/cascade-runtime.test.js compat/test/dirty-layout.test.js compat/test/animation.test.js compat/test/css-timeline.test.js compat/test/css-animation-compile.test.js compat/test/animation-multi-compile.test.js compat/test/animation-full.test.js compat/test/hit-test-visual.test.js",
+    "test": "node --test test/color.test.mjs test/bottom-anchor.test.mjs compat/test/cascade-runtime.test.js compat/test/dirty-layout.test.js compat/test/animation.test.js compat/test/css-timeline.test.js compat/test/css-animation-compile.test.js compat/test/animation-multi-compile.test.js compat/test/animation-full.test.js compat/test/hit-test-visual.test.js compat/test/bounding-rect-transform.test.js",
     "golden": "node tools/golden.mjs",
     "reference": "node tools/reference.mjs",
     "check:conformance": "node tools/conformance-typora.mjs",

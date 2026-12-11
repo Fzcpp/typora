@@ -105,7 +105,7 @@ node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 node tools/frame-budget.mjs                                  # 空闲不重排、点击延迟
 node tools/viewport-adapt.mjs                                # 多尺寸 + 真实 resize
 node tools/hover-check.mjs                                   # 真实鼠标 hover
-node tools/fly-animation.mjs                                 # 飞牌 no-preference + reduce 两模式
+node tools/fly-animation.mjs                                 # 飞牌 no-preference + reduce；卡槽几何对拍 + 落点误差
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/layer-check.mjs                                   # 图层 vs 直接绘制逐像素
 
@@ -115,7 +115,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 55/55
+npm test                                                     # 58/58
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
