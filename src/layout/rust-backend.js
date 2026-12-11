@@ -50,6 +50,7 @@ export function styleFor(style = {}) {
     'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignItems', 'alignSelf',
     'flexGrow', 'flexShrink', 'flexBasis', 'order',
     'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd',
+    'gridAutoRows', 'gridAutoColumns',
     // 匿名网格项要按 justify-items 摆（filter-drop-shadow 的 .chip 靠它水平居中）。
     'justifyItems',
     'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap'

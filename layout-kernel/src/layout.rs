@@ -119,6 +119,14 @@ enum TrackSpec {
     Auto,
 }
 
+fn clone_track(spec: &TrackSpec) -> TrackSpec {
+    match spec {
+        TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
+        TrackSpec::Fr(value) => TrackSpec::Fr(*value),
+        TrackSpec::Auto => TrackSpec::Auto,
+    }
+}
+
 /// grid 里的一格：哪个节点（ANON = 容器自己的匿名文本）、占第几行列、跨几格、是否显式指定。
 struct Cell {
     index: usize,
@@ -149,16 +157,63 @@ fn split_top(text: &str) -> Vec<String> {
     out
 }
 
-/// 轨道列表：支持 `Npx`、`Nfr`、`auto`、`minmax(a,b)`、`repeat(N, ...)`。
-fn parse_tracks(text: &str, available: f32, font: f32) -> Vec<TrackSpec> {
+/// 轨道的最小尺寸：`minmax(a,b)` 取 a，固定长度/百分比按可用宽，`auto`/`fr` 记 0。
+fn track_min(token: &str, available: f32) -> f32 {
+    let text = token.trim();
+    if let Some(inner) = text.strip_prefix("minmax(") {
+        let first = inner.trim_end_matches(')').splitn(2, ',').next().unwrap_or("0px");
+        return track_min(first, available);
+    }
+    if text == "auto" || text == "none" {
+        return 0.0;
+    }
+    if let Some(value) = text.strip_suffix('%') {
+        return available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0;
+    }
+    if let Some(value) = text.strip_suffix("px") {
+        return value.trim().parse::<f32>().unwrap_or(0.0);
+    }
+    if let Some(value) = text.strip_suffix("fr") {
+        let _ = value;
+        return 0.0;
+    }
+    style::length(text).unwrap_or(0.0)
+}
+
+/// 轨道列表：支持 `Npx`、`Nfr`、`auto`、`minmax(a,b)`、`repeat(N, ...)`，
+/// 以及 `repeat(auto-fill/auto-fit, minmax(...))` 的轨道数计算（需要 gap）。
+fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> Vec<TrackSpec> {
     let mut out: Vec<TrackSpec> = Vec::new();
     for token in split_top(text.trim()) {
         if let Some(inner) = token.strip_prefix("repeat(") {
             let inner = inner.trim_end_matches(')');
             let mut parts = inner.splitn(2, ',');
-            let count = parts.next().unwrap_or("1").trim().parse::<usize>().unwrap_or(1);
+            let head = parts.next().unwrap_or("1").trim();
             let rest = parts.next().unwrap_or("");
-            let single = parse_tracks(rest, available, font);
+            let single = parse_tracks(rest, available, font, gap);
+            if head == "auto-fill" || head == "auto-fit" {
+                // auto-fill 的轨道数：满足“所有轨道 + 轨道间 gap”不超过可用宽度。
+                // 例如 752 宽、gap 8、minmax(90px,1fr)：floor((752+8)/(90+8)) = 7。
+                let inner_tokens = split_top(rest.trim());
+                let inner_count = inner_tokens.len().max(1);
+                let min_total: f32 = inner_tokens.iter().map(|item| track_min(item, available)).sum();
+                let per_repeat = min_total + gap * inner_count as f32;
+                let count = if per_repeat > 0.01 {
+                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                } else {
+                    inner_count
+                };
+                let repeats = (count / inner_count).max(1);
+                for _ in 0..repeats {
+                    out.extend(single.iter().map(|spec| match spec {
+                        TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
+                        TrackSpec::Fr(value) => TrackSpec::Fr(*value),
+                        TrackSpec::Auto => TrackSpec::Auto,
+                    }));
+                }
+                continue;
+            }
+            let count = head.parse::<usize>().unwrap_or(1);
             for _ in 0..count.max(1) {
                 out.extend(single.iter().map(|spec| match spec {
                     TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
@@ -1453,8 +1508,8 @@ impl<'a> Engine<'a> {
         let font_size = self.font_size_of(index, font);
         let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
         let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
-        let mut columns = parse_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size);
-        let mut rows = parse_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size);
+        let mut columns = parse_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size, column_gap);
+        let mut rows = parse_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size, row_gap);
 
         let mut cells: Vec<Cell> = Vec::new();
         for kid in self.kids_of(index) {
@@ -1603,8 +1658,38 @@ impl<'a> Engine<'a> {
             row_count = row_count.max(cell.row + cell.row_span);
         }
 
-        while columns.len() < column_count { columns.push(TrackSpec::Auto); }
-        while rows.len() < row_count { rows.push(TrackSpec::Auto); }
+        // auto-fit：没有用到的尾部轨道会塌缩，剩余空间分给有内容的轨道。
+        // auto-fill 保留空轨道（本函数上面已按可用宽算好数量）。
+        if style::text_of(&style_value, "gridTemplateColumns").contains("auto-fit") {
+            let used_columns = cells.iter().map(|cell| cell.col + cell.col_span).max().unwrap_or(0);
+            if used_columns > 0 && used_columns < columns.len() {
+                columns.truncate(used_columns);
+                column_count = used_columns;
+            }
+        }
+
+        // 隐式轨道：模板不够长时优先用 grid-auto-rows / grid-auto-columns，
+        // 否则退回 auto。`repeat(auto-fill)` 已经展开成显式轨道，这里只补放置产生的额外行列。
+        let explicit_columns = columns.len();
+        let explicit_rows = rows.len();
+        let auto_columns = parse_tracks(&style::text_of(&style_value, "gridAutoColumns"), cw, font_size, column_gap);
+        let auto_rows = parse_tracks(&style::text_of(&style_value, "gridAutoRows"), ch, font_size, row_gap);
+        while columns.len() < column_count {
+            let index = columns.len() - explicit_columns;
+            columns.push(if auto_columns.is_empty() {
+                TrackSpec::Auto
+            } else {
+                clone_track(&auto_columns[index % auto_columns.len()])
+            });
+        }
+        while rows.len() < row_count {
+            let index = rows.len() - explicit_rows;
+            rows.push(if auto_rows.is_empty() {
+                TrackSpec::Auto
+            } else {
+                clone_track(&auto_rows[index % auto_rows.len()])
+            });
+        }
 
         // 列宽：auto 先按占用项的最大内容宽，fr 再分剩下的空间。
         // 模板可能比格子占用到的行列更长（例如只有文本子项、或显式模板行多于自动放置），

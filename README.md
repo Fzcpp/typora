@@ -54,7 +54,7 @@ game.iife.js ───┘            │
 - **段内固定分组**：分段图层按 fixed 子树切段，HUD 更新只重建 HUD 小纹理。
 - **文字计划**：缓存键包含 `node.lines`（行起止/文本），隐藏再显示不会因早退丢字；GL 文字趟支持装饰线、`text-shadow`、`-webkit-text-stroke`。
 - **透明度组**：元素 opacity 作为子树组一次乘 alpha，组内背景/文字/子元素先离屏合成，避免逐元素叠加变亮。
-- **网格/行内**：`grid-column: span N` 的起点跨度、块容器里裸 inline 元素的 `text-align` 都已进入内核。
+- **网格/行内**：`grid-column: span N` 的起点跨度、`repeat(auto-fill/auto-fit, minmax())` 的轨道数、`grid-auto-rows/columns` 的隐式轨道，以及块容器里裸 inline 元素的 `text-align` 都已进入内核；`test/grid-authored.test.mjs` 直接喂 authored CSS，不依赖 Chrome 展开后的 computedStyle。
 - **无变化不标脏**：`classList` 状态未变、`textContent` 内容相同、CSS 未引用的 `data-*` 都不再失效样式/布局。
 - **小画布**：≤256px 的 2D 画布默认 `willReadFrequently`，图标 `toDataURL` 用自带 stored-deflate PNG 并缓存。
 - **画布上传**：compat 记录 2D/WebGL 绘制版本，内容未变时跳过整张 `texImage2D`。
@@ -120,7 +120,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 61/61
+npm test                                                     # 64/64
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
@@ -136,7 +136,7 @@ npm test                                                     # 61/61
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **126/126**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、
+门的状态：判定集 **126/126**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.43%/0.33%**、
 `frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
 
 ## 目录
