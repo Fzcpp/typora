@@ -145,7 +145,7 @@ npm test                                                     # 61/61
 layout-kernel/        Rust 布局内核（src/ + dist/layout_kernel.wasm）
 compat/src/           DOM shim / 级联 / 事件 / 平台适配（browser、wx）
 compat/tools/         构建期编译器
-conformance/          116 例判定语料（cases.json / cases/ / pending/）
+conformance/          126 例判定语料（cases.json / cases/ / pending/）
 docs/                 LAYOUT-KERNEL / RENDER-GAPS / PERFORMANCE
 src/page/boot.js      页面运行时：视口、GL 画布、帧循环、resize、布局调度
 src/page/wx-entry.js  微信小游戏入口
