@@ -1253,6 +1253,32 @@ function syncCssAnimations(node, computed) {
  * Resolve the computed style of a node: inherited props -> cascaded rules
  * -> important rules -> inline style. The result is stored on node._computed.
  */
+/** CSS-wide values that must be resolved after the cascade. */
+const CSS_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
+
+function resolveCssWideKeywords(computed, parentComputed) {
+  for (const key of Object.keys(computed)) {
+    const raw = computed[key];
+    if (typeof raw !== 'string') continue;
+    const keyword = raw.trim().toLowerCase();
+    if (!CSS_WIDE_KEYWORDS.has(keyword)) continue;
+    // revert/revert-layer would roll back to the UA/user origin; the compat
+    // cascade has a single author layer, so treat them like unset.
+    const inherits = keyword === 'inherit'
+      || ((keyword === 'unset' || keyword === 'revert' || keyword === 'revert-layer') && INHERITED_PROPS.has(key));
+    if (inherits && parentComputed && parentComputed[key] != null) {
+      computed[key] = parentComputed[key];
+    } else if (key === 'display') {
+      // CSS initial display is inline; INITIAL_STYLE has no display entry.
+      computed.display = 'inline';
+    } else if (INITIAL_STYLE[key] != null) {
+      computed[key] = INITIAL_STYLE[key];
+    } else {
+      delete computed[key];
+    }
+  }
+}
+
 export function resolveComputedStyle(node, rules = [], variables = {}) {
   const computed = { ...INITIAL_STYLE };
   const parent = node.parentElement;
@@ -1302,6 +1328,13 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     for (const key of Object.keys(rule.style)) important.add(key);
   }
   for (const key of Object.keys(inline)) important.delete(key);
+
+  // CSS-wide keywords are computed values, not paint tokens. `button { color:
+  // inherit }` used to leave the literal string "inherit" in the cascade; the
+  // painter then handed it to canvas, which ignored it and kept whatever
+  // fillStyle the previous shape left behind (the selected level card went
+  // black after a menu rebuild). Resolve them after the full cascade.
+  resolveCssWideKeywords(computed, parentComputed);
 
   // `currentColor` is the inherited `color`, which is already final at this
   // point (inheritance + cascade + inline + important have all been applied).
