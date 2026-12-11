@@ -107,6 +107,7 @@ node tools/frame-budget.mjs                                  # 空闲不重排�
 node tools/viewport-adapt.mjs                                # 多尺寸 + 真实 resize
 node tools/hover-check.mjs                                   # 真实鼠标 hover
 node tools/fly-animation.mjs                                 # 飞牌两模式；卡槽几何对拍 + 落点误差 + 落点像素
+node tools/screen-cycle.mjs                                  # 菜单 → 玩法说明 → 返回；文字不丢
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/layer-check.mjs                                   # 图层 vs 直接绘制逐像素
 

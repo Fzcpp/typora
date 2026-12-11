@@ -213,6 +213,24 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       return compose(parentWorld, aboutOrigin([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f], [origin.x, origin.y], geometry));
     };
 
+    /**
+     * 文字计划缓存键必须包含布局产出的行信息。screen 隐藏时 Rust 内核不给
+     * 文本行（`lines=[]`），显示恢复后 `lines` 又回来；只按字体/原文算 key
+     * 会让局部刷新早退，字形计划一直停在空数组，文字从此不画。
+     */
+    const textKeyOf = (style, node) => {
+      const font = fontOf(style);
+      const spacing = letterSpacingOf(style);
+      const fill = textFillOf(style);
+      const stroke = textStrokeOf(style);
+      const own = ownTextOf(node);
+      const lines = (node.lines || [])
+        .map((line) => `${line.start}:${line.end}:${line.text == null ? "" : line.text}`)
+        .join("|");
+      return font + "|" + spacing + "|" + fill + "|"
+        + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own + "|" + lines;
+    };
+
     const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null) => {
       if (!isElement(node)) return;
       let style = styleOfNode(node);
@@ -306,7 +324,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
             atlas.prepare(font, spacing, text, fill, stroke);
           }
           if (planned.length) {
-            const entry = { item, font, spacing, fill, stroke, lines: planned };
+            const entry = { item, font, spacing, fill, stroke, lines: planned, key: textKeyOf(style, node) };
             textPlan.push(entry);
             textByItem.set(item, entry);
           }
@@ -495,8 +513,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const fill = textFillOf(style);
       const stroke = textStrokeOf(style);
       const own = ownTextOf(node);
-      const key = font + "|" + spacing + "|" + fill + "|" + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own;
-      if (entry.key === key) return; // 文字没变，字形计划直接复用
+      const key = textKeyOf(style, node);
+      if (entry.key === key) return; // 文字、样式与行盒都没变，字形计划直接复用
       const planned = [];
       for (const line of node.lines || []) {
         const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");

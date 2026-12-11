@@ -62,6 +62,7 @@
 - 小画布 `willReadFrequently` + stored-deflate PNG + 缓存；PNG 直接写进最终 buffer，省掉 IDAT 的 37KB CRC 拷贝和 chunk 二次复制，96×96 首张编码约 4.0 → 3.1ms。
 - 画布绘制版本：2D/WebGL 内容未变时跳过整张 `texImage2D`。
 - 增量刷新重算祖先世界矩阵：`refreshItem` 沿真实 DOM 祖先链累计 transform/opacity，不再依赖「最近有文字的父 item」；卡槽等无文字元素填充后不会丢掉面板的 `translateX(-50%)`。
+- 文字计划键纳入 `node.lines`：screen 隐藏期间内核不给文本行，返回显示后行恢复；键变化才会重建字形计划，避免「盒还在、文字全丢」。
 - GPU 计时：`EXT_disjoint_timer_query_webgl2`，无扩展零开销。
 
 ### 启动
