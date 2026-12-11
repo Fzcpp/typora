@@ -96,10 +96,12 @@ const CRC_TABLE = (() => {
   return table;
 })();
 
-function crc32(bytes, start, end) {
+function crc32Parts(parts) {
   let crc = 0xFFFFFFFF;
-  for (let index = start; index < end; index++) {
-    crc = CRC_TABLE[(crc ^ bytes[index]) & 0xFF] ^ (crc >>> 8);
+  for (const bytes of parts) {
+    for (let index = 0; index < bytes.length; index++) {
+      crc = CRC_TABLE[(crc ^ bytes[index]) & 0xFF] ^ (crc >>> 8);
+    }
   }
   return (crc ^ 0xFFFFFFFF) >>> 0;
 }
@@ -119,6 +121,8 @@ function adler32(bytes) {
 function be32(value) {
   return [(value >>> 24) & 0xFF, (value >>> 16) & 0xFF, (value >>> 8) & 0xFF, value & 0xFF];
 }
+
+const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
 
 function fastPngDataUrl(width, height, rgba) {
   const stride = width * 4;
@@ -153,21 +157,6 @@ function fastPngDataUrl(width, height, rgba) {
   zlib[cursor++] = (adler >>> 8) & 0xFF;
   zlib[cursor++] = adler & 0xFF;
 
-  const chunks = [];
-  const signature = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  const writeChunk = (type, data) => {
-    const typeBytes = [type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3)];
-    const length = data.length;
-    const out = new Uint8Array(12 + length);
-    out.set(be32(length), 0);
-    out.set(typeBytes, 4);
-    out.set(data, 8);
-    const crcInput = new Uint8Array(4 + length);
-    crcInput.set(typeBytes, 0);
-    crcInput.set(data, 4);
-    out.set(be32(crc32(crcInput, 0, crcInput.length)), 8 + length);
-    chunks.push(out);
-  };
   const ihdr = new Uint8Array(13);
   ihdr.set(be32(width), 0);
   ihdr.set(be32(height), 4);
@@ -176,16 +165,24 @@ function fastPngDataUrl(width, height, rgba) {
   ihdr[10] = 0; // deflate
   ihdr[11] = 0; // adaptive filtering
   ihdr[12] = 0; // no interlace
+  // 直接写进最终 PNG：旧实现先建 3 个 chunk、再整体复制，IDAT 还额外拷一份
+  // 37KB 的 CRC 输入。小图每张多分配 ~90KB，首张图标实测多花 1ms 左右。
+  const total = PNG_SIGNATURE.length + (12 + ihdr.length) + (12 + zlib.length) + 12;
+  const png = new Uint8Array(total);
+  png.set(PNG_SIGNATURE, 0);
+  let at = PNG_SIGNATURE.length;
+  const writeChunk = (type, data) => {
+    const typeBytes = [type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3)];
+    png.set(be32(data.length), at);
+    png.set(typeBytes, at + 4);
+    png.set(data, at + 8);
+    png.set(be32(crc32Parts([typeBytes, data])), at + 8 + data.length);
+    at += 12 + data.length;
+  };
   writeChunk('IHDR', ihdr);
   writeChunk('IDAT', zlib);
   writeChunk('IEND', new Uint8Array(0));
 
-  let total = signature.length;
-  for (const chunk of chunks) total += chunk.length;
-  const png = new Uint8Array(total);
-  png.set(signature, 0);
-  let at = signature.length;
-  for (const chunk of chunks) { png.set(chunk, at); at += chunk.length; }
   let binary = '';
   for (let index = 0; index < png.length; index += 0x8000) {
     binary += String.fromCharCode.apply(null, png.subarray(index, index + 0x8000));

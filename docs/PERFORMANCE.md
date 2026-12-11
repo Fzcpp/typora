@@ -9,12 +9,12 @@
 | 指标 | 读数 | 备注 |
 | --- | --- | --- |
 | 真实连点（6 次，含两轮消除） | p50/p90/p99 **20/20/20ms**，max 21ms | 原版 20/20/20，max 21ms |
-| 点牌首次 | **5.1ms** | 含图标、DOM、布局、3D pick |
-| 点牌首帧 | **5.3ms** | frame callback |
-| 点牌布局 | **1.1ms / 2 scopes** | `.progress-wrap` + `.fly-tile`，HUD 被同宽文本跳过 |
-| 空闲 CPU frame | **0.7–0.9ms** | 3D canvas 每帧更新 |
-| 空闲 GPU UI pass | **2.4–2.8ms** | WebGL2 timer query |
-| UI draw call / segments | **6 / 6** | 按 fixed 子树分段 |
+| 点牌首次 | **11–13ms** | 首张 96px 图标 PNG + 首点 3D 材质准备；稳定点牌 3.4–6.3ms |
+| 点牌首帧 | **10–11ms** | 首帧要补建卡槽段；后续帧 1–3ms |
+| 点牌布局 | **1.1–2.8ms / 2 scopes** | `.progress-wrap` + `.fly-tile`，HUD 被同宽文本跳过 |
+| 空闲 CPU frame | **1.2–1.6ms** | 3D canvas 每帧更新 |
+| 空闲 GPU UI pass | **1.7–2.9ms** | WebGL2 timer query（SwiftShader） |
+| UI draw call / segments | **4 / 8** | fixed 子树 + 大的绝对定位 transform 子树分段 |
 | 首屏热启动 | **381–389ms** | 本地静态服务 |
 | 首屏冷启动 | **约 1.05s** | 浏览器缓存空 |
 | 压力门（800 卡、DPR2、CPU 4× 降频） | p99 **20.5ms** | 原版 20.5ms |
@@ -55,11 +55,11 @@
 
 ### 绘制
 
-- 静态段纹理缓存；按 fixed 子树切段，HUD 更新只重建 HUD 小段。
+- 静态段纹理缓存；按 fixed 子树切段，HUD 更新只重建 HUD 小段；大的绝对定位 + transform 子树（卡槽面板）单独成段，首张牌不再连带重建整个 play-ui 的 30 个 item。
 - 动画/backdrop/canvas 作为动态项，只重画动态子树。
 - 视口裁剪（96px 余量），长列表只收集可见项。
 - 字形图集 1024² 自适应 2048；阴影缓存、backdrop 半分辨率。
-- 小画布 `willReadFrequently` + stored-deflate PNG + 缓存；图标编码 20ms → ~1ms。
+- 小画布 `willReadFrequently` + stored-deflate PNG + 缓存；PNG 直接写进最终 buffer，省掉 IDAT 的 37KB CRC 拷贝和 chunk 二次复制，96×96 首张编码约 4.0 → 3.1ms。
 - 画布绘制版本：2D/WebGL 内容未变时跳过整张 `texImage2D`。
 - 增量刷新重算祖先世界矩阵：`refreshItem` 沿真实 DOM 祖先链累计 transform/opacity，不再依赖「最近有文字的父 item」；卡槽等无文字元素填充后不会丢掉面板的 `translateX(-50%)`。
 - GPU 计时：`EXT_disjoint_timer_query_webgl2`，无扩展零开销。
@@ -69,6 +69,7 @@
 - runtime/compat 各一个 esbuild bundle；preload 加 `crossorigin` 避免重复下载。
 - wasm `instantiateStreaming`（wx fetch shim 走 arrayBuffer 兜底）。
 - 冷门 shader 惰性编译；同源码 shader 复用。
+- 首击预热：脚本启动 180ms 后用 96×96 画布走两遍 `toDataURL`、解码一次 data URL、上传一次纹理、跑一次 `.animate()`（解析数组关键帧 / offset / cubic-bezier / transform 插值）并读一次 `getBoundingClientRect()`，把 PNG/图像/WAAPI/几何的首次 JIT 与初始化从第一次点牌挪到菜单空闲期。
 
 ### 动画/兼容
 
@@ -77,11 +78,12 @@
 
 ## 4. 下一步空间
 
-1. **持久 Rust 布局树 + 二进制协议**：覆盖宽度真的变化的文本和复杂结构，目标 HUD build 2.1 + kernel 1.5 → <1ms。
-2. **画布脏子矩形上传**：当前只做“没画就不传”，下一步“画了只传变化区域”，主要改善 2D 游戏和低端机。
-3. **高 DPR / 微信画质**：当前 DPR1，高 DPI 屏会被系统放大；需要 DPR 缩放、动态分辨率与 120Hz 真机矩阵。
-4. **首屏 shader 并行**：只延迟 link 状态不够，`getUniformLocation` 仍同步阻塞；需要把 location 查询也延迟到首次使用。
-5. **内存预算**：run texture 256MB/阴影缓存 512 条按设备内存自适应。
+1. **首击剩余成本在游戏侧**：引擎侧 PNG/图像/WAAPI/几何已预热；首点仍有约 6–8ms 花在 three.js 首次 dim 材质/VAO 绑定和 96px 图标绘制上。要压到 5–6ms，需要游戏开局后预建 96px 图标、预渲染一次 dim 材质；这与「不改游戏源码」约束冲突，需单独批准。
+2. **持久 Rust 布局树 + 二进制协议**：覆盖宽度真的变化的文本和复杂结构，目标把每次布局的 build + kernel 压到 <1ms。
+3. **画布脏子矩形上传**：当前只做“没画就不传”，下一步“画了只传变化区域”，主要改善 2D 游戏和低端机。
+4. **高 DPR / 微信画质**：当前 DPR1，高 DPI 屏会被系统放大；需要 DPR 缩放、动态分辨率与 120Hz 真机矩阵。
+5. **首屏 shader 并行**：只延迟 link 状态不够，`getUniformLocation` 仍同步阻塞；需要把 location 查询也延迟到首次使用。
+6. **内存预算**：run texture 256MB/阴影缓存 512 条按设备内存自适应。
 
 ## 5. 纪律
 

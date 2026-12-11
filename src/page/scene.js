@@ -263,8 +263,17 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const contentBox = node.contentLayout
         ? [node.contentLayout.x, node.contentLayout.y, node.contentLayout.w, node.contentLayout.h]
         : geometry;
-      const ownFixed = String(style.position || "").trim().toLowerCase() === "fixed";
-      const group = ownFixed ? node : fixedGroup;
+      const position = String(style.position || "").trim().toLowerCase();
+      const ownFixed = position === "fixed";
+      // 绝对定位 + transform 的子树是一个独立合成单元：卡槽面板用
+      // translateX(-50%) 居中，每次点牌只改一个格子；和工具栏同段时，
+      // 首张牌要连带重建 30 个 item。只对有多层子树的“大块”切段：
+      // 单节点浮层（hover 位移的小方块）切段反而增加绘制/失效边界。
+      const childElements = (node.children || []).filter(isElement).length;
+      const ownComposite = position === "absolute"
+        && style.transform != null && String(style.transform).trim() !== "" && String(style.transform).trim() !== "none"
+        && childElements >= 2;
+      const group = ownFixed || ownComposite ? node : fixedGroup;
       if (visible) {
         const item = {
           node, geometry, content: contentBox, style, clipChain: clips,

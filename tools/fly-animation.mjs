@@ -152,7 +152,9 @@ async function run(mode) {
     const s = W.__sheep;
     const samples = [];
     const start = performance.now();
+    const pickStart = performance.now();
     s.pick(s.solution[0]);
+    const pickMs = performance.now() - pickStart;
     const tick = (now) => {
       const ghost = W.document.querySelector(".fly-tile");
       const rect = ghost && ghost.getBoundingClientRect ? ghost.getBoundingClientRect() : null;
@@ -168,6 +170,7 @@ async function run(mode) {
       if (now - start < 650) W.requestAnimationFrame(tick);
       else resolve({
         samples,
+        pickMs,
         tray: s.tray.length,
         left: s.board.tiles.filter((tile) => !tile.removed).length,
         paints: __typora.stats.paints
@@ -241,7 +244,7 @@ async function run(mode) {
   };
   const ok = Object.values(checks).every(Boolean);
   console.log("[fly] " + mode + " · " + game + " · " + width + "x" + height);
-  console.log("  ghost   " + ghosts.length + " frames · " + transforms.size + " transforms · " + (first == null ? "-" : first) + ".." + (last == null ? "-" : last) + "ms · paints=" + trace.paints);
+  console.log("  ghost   " + ghosts.length + " frames · " + transforms.size + " transforms · " + (first == null ? "-" : first) + ".." + (last == null ? "-" : last) + "ms · paints=" + trace.paints + " · firstPick=" + trace.pickMs.toFixed(1) + "ms");
   console.log("  target  slot#0 " + (slot ? slot.x.toFixed(1) + "," + slot.y.toFixed(1) + " " + slot.w.toFixed(1) + "x" + slot.h.toFixed(1) : "-")
     + " · refΔ " + (Number.isFinite(geometryError) ? geometryError.toFixed(2) : "-") + "px"
     + " · landingErr " + (Number.isFinite(landingError) ? landingError.toFixed(2) : "-") + "px"

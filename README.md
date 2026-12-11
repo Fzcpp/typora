@@ -63,14 +63,15 @@ game.iife.js ───┘            │
 | 指标 | 读数 |
 | --- | --- |
 | 真实鼠标连点（6 次，含两轮消除） | p50/p90/p99 **20/20/20ms**，max 21ms（原版 20/20/20，max 21） |
-| 点牌首次 / 点牌首帧 | **5.1ms / 5.3ms** |
-| 空闲 CPU frame / GPU UI pass | **0.7–0.9ms / 2.4–2.8ms** |
-| UI draw call / segments | **6 / 6** |
+| 点牌首次 / 点牌首帧 | **11–13ms / 10–11ms**（稳定点牌 3.4–6.3ms） |
+| 空闲 CPU frame / GPU UI pass | **1.2–1.6ms / 1.7–2.9ms** |
+| UI draw call / segments | **4 / 8** |
 | 首屏热启动 / 冷启动 | **381–389ms / 约 1.05s** |
 | 压力门（800 卡、DPR2、CPU 4× 降频） | p99 **20.5ms**（原版 20.5） |
 
 > GPU 计时走 WebGL2 `EXT_disjoint_timer_query_webgl2`，无扩展时零开销；
 > `lastFrame.gpuMs` 和 `frame-budget` 一起判断 CPU/GPU 谁先撞墙。
+> 首击已做引擎侧预热（PNG/图像/WAAPI/几何）；首点剩余 6–8ms 在 three.js 首次 dim 材质/VAO 绑定和 96px 图标绘制，属于游戏侧。
 > 测量入口、优化清单和下一步空间见 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)。
 
 ## 微信小游戏

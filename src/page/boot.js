@@ -377,6 +377,58 @@ export async function startTypora(options = {}) {
     globalThis.__typoraError = error;
     throw error;
   }
+  // 首击预热：小画布图标第一次 toDataURL 会同时付 getImageData、PNG 编码的
+  // JIT 与图像解码的初始化成本（羊了个羊首张牌实测 ~4ms，稳定后 <0.5ms）。
+  // 开局后找一个空闲时隙用同尺寸画布走一遍完整回路，把这段一次性成本
+  // 从“第一次点牌”挪到玩家还在看菜单的时候。失败不影响游戏。
+  setTimeout(() => {
+    try {
+      const doc = booted.dom.document;
+      const canvas = doc.createElement('canvas');
+      canvas.width = 96;
+      canvas.height = 96;
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#fffef9';
+      context.fillRect(0, 0, 96, 96);
+      const url = canvas.toDataURL('image/png');
+      canvas.toDataURL('image/png');
+      const globals = booted.dom.globals || {};
+      const ImageCtor = globals.Image || (booted.dom.window && booted.dom.window.Image);
+      if (ImageCtor && url) {
+        const image = new ImageCtor();
+        image.src = url;
+        if (typeof image.decode === 'function') {
+          const decoded = image.decode();
+          if (decoded && typeof decoded.catch === 'function') decoded.catch(() => {});
+        }
+      }
+      // 预热纹理上传：完整的“解码 → texImage2D”回合同样只在首张牌时走一次。
+      if (url && platform && typeof platform.loadImage === 'function' && renderer) {
+        Promise.resolve(platform.loadImage(url)).then((result) => {
+          if (!result || !result.image) return;
+          const texture = renderer.createTexture(result.image);
+          if (texture) renderer.deleteTexture(texture);
+        }).catch(() => {});
+      }
+      // 预热 WAAPI：首张牌第一次 Element.animate 要解析数组关键帧、offset、
+      // cubic-bezier 和 transform 插值。用同样的形状跑一次再取消。
+      const probe = doc.createElement('div');
+      probe.style.cssText = 'position:fixed;left:-1000px;top:-1000px;width:1px;height:1px';
+      (doc.body || app.root).appendChild(probe);
+      const animation = probe.animate([
+        { transform: 'translate(0px, 0px) scale(1) rotate(0deg)', opacity: 1 },
+        { transform: 'translate(10px, -10px) scale(1.1) rotate(10deg)', opacity: 1, offset: 0.5 },
+        { transform: 'translate(20px, 20px) scale(0.6) rotate(0deg)', opacity: 0.9 }
+      ], { duration: 340, easing: 'cubic-bezier(.3,.72,.26,1)', fill: 'forwards' });
+      if (animation) animation.cancel();
+      probe.remove();
+      if (app.root && typeof app.root.getBoundingClientRect === 'function') {
+        app.root.getBoundingClientRect();
+      }
+    } catch {
+      // 预热是纯优化：没有 2D 画布/图片/动画能力的宿主直接跳过。
+    }
+  }, 180);
   return app;
 }
 
