@@ -46,6 +46,10 @@ export const IMPLEMENTED = new Set([
   'textShadow', 'textIndent', 'textOverflow',
   'textDecoration', 'textDecorationLine', 'textDecorationColor', 'textDecorationStyle',
   'textDecorationThickness', 'textUnderlineOffset', 'WebkitTextStroke', 'textStroke',
+  // SVG presentation attributes: kept in compiled rules so inline <svg> can be
+  // serialized with its class fills intact (see src/page/svg-markup.js).
+  'fill', 'fillOpacity', 'fillRule', 'stroke', 'strokeWidth', 'strokeLinecap', 'strokeLinejoin',
+  'strokeDasharray', 'strokeDashoffset', 'strokeOpacity', 'clipRule',
   // getComputedStyle 只给长属性，简写在 Chrome 里读不到。
   'WebkitTextStrokeWidth', 'WebkitTextStrokeColor', 'whiteSpace', 'direction',
   // vertical-align decides where an atomic inline box sits in its line box.
@@ -84,9 +88,6 @@ export const DEFERRED = new Set([
   'WebkitTextFillColor', 'textFillColor',
   'listStylePosition', 'listStyleImage',
   'backgroundOrigin',
-  // Inline SVG presentation attributes.
-  'fill', 'fillOpacity', 'fillRule', 'stroke', 'strokeWidth', 'strokeLinecap', 'strokeLinejoin',
-  'strokeDasharray', 'strokeDashoffset', 'strokeOpacity', 'clipRule',
   // Tables, masks and multi-column layouts.
   'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide',
   'mask', 'WebkitMask', 'maskImage', 'WebkitMaskImage', 'maskSize', 'maskPosition', 'maskRepeat',

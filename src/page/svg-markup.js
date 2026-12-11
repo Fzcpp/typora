@@ -96,12 +96,17 @@ export function svgIntrinsicOf(attrs = {}) {
 }
 
 /**
- * 把一段 SVG markup 变成可独立解码的文档：换 currentColor、补 xmlns、
+ * 把一段 SVG markup 变成可独立解码的文档：注入页面样式、换 currentColor、补 xmlns、
  * width/height 改写成栅格像素（保 viewBox 由浏览器缩放）。
+ * styleText 里的 currentColor 一并替换，所以注入必须在换色之前。
  */
-export function prepareSvgMarkup(markup, { width, height, color } = {}) {
+export function prepareSvgMarkup(markup, { width, height, color, styleText } = {}) {
   let out = String(markup || "").trim();
   if (!out) return "";
+  if (styleText) {
+    const css = String(styleText).replace(/</g, "");
+    if (css) out = out.replace(/<svg\b[^>]*>/i, (whole) => whole + "<style>" + css + "</style>");
+  }
   const ink = color && !/^currentcolor$/i.test(String(color).trim()) ? String(color) : "#000";
   out = out.replace(/currentcolor/gi, ink);
   const w = Math.max(1, Math.round(Number(width) || 0) || 300);
@@ -160,7 +165,7 @@ const serializeNode = (node, styleOf, isRoot) => {
  * @param {object} node svg 元素（UINode 或带 attrs 的兼容层节点）
  * @param {object} rootStyle 元素计算样式（取 color 替换 currentColor）
  * @param {(node) => object} [styleOf] 子树节点的计算样式（运行时子树的表现属性）
- * @param {{width:number, height:number}} size 栅格像素
+ * @param {{width:number, height:number, styleText?:string}} size 栅格像素与要注入的页面样式
  */
 export function svgMarkupOf(node, rootStyle = {}, styleOf = null, size = {}) {
   if (!node) return "";
@@ -172,7 +177,38 @@ export function svgMarkupOf(node, rootStyle = {}, styleOf = null, size = {}) {
   } else {
     markup = serializeNode(node, styleOf, true);
   }
-  return prepareSvgMarkup(markup, { width: size.width, height: size.height, color });
+  return prepareSvgMarkup(markup, { width: size.width, height: size.height, color, styleText: size.styleText });
+}
+
+// 编译规则里值得注进独立 SVG 文档的表现属性（style 键 → CSS 属性名）。
+const PRESENTATION_CSS = {
+  fill: "fill", stroke: "stroke", strokeWidth: "stroke-width",
+  strokeOpacity: "stroke-opacity", fillOpacity: "fill-opacity",
+  strokeLinecap: "stroke-linecap", strokeLinejoin: "stroke-linejoin",
+  strokeDasharray: "stroke-dasharray", strokeDashoffset: "stroke-dashoffset",
+  fillRule: "fill-rule", clipRule: "clip-rule", opacity: "opacity"
+};
+
+/**
+ * 编译规则 → 注入独立 SVG 文档的 <style> 文本。
+ * 只收简单选择器（类/id/标签/标签+类，无组合器与伪类）；独立文档里没有页面祖先，
+ * 带组合器的规则在里面本来就不匹配。输出按规则顺序，浏览器按 specificity+顺序级联。
+ */
+export function svgStyleTextOf(rules = []) {
+  const parts = [];
+  for (const rule of rules || []) {
+    const selector = String((rule && rule.selector) || "").trim();
+    if (!selector || /[\s>+~:\[\],]/.test(selector)) continue;
+    const style = rule.style || {};
+    const decls = [];
+    for (const [key, css] of Object.entries(PRESENTATION_CSS)) {
+      const value = style[key];
+      if (value == null || value === "") continue;
+      decls.push(css + ":" + String(value).replace(/</g, ""));
+    }
+    if (decls.length) parts.push(selector + "{" + decls.join(";") + "}");
+  }
+  return parts.join("");
 }
 
 export default svgMarkupOf;

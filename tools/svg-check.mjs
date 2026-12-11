@@ -26,7 +26,7 @@ const pixelmatch = pixelmatchModule.default || pixelmatchModule;
 const CASE = "svg-icon";
 const VIEWPORT = { width: 800, height: 600 };
 const PAINT_MAX = 0.01;
-const IDS = ["i1", "i2", "i3", "i4", "i5"];
+const IDS = ["i1", "i2", "i3", "i4", "i5", "i6"];
 const fixtureDir = path.join(root, "tools", "fixtures", CASE);
 const buildDir = path.join(root, "out", "svg-check", "build");
 const pageDir = path.join(root, "out", CASE);
@@ -147,6 +147,22 @@ const checks = {
   mechanismCssOverride: mechanism.cssOverridesAttrs,
   pixels: percent <= PAINT_MAX * 100
 };
+// 语义色采样：像素总量对不上色也能蒙混过关（小三角形），必须点名验证三处颜色。
+// i2 中心 = currentColor（面板色 #ff9f43）；i5 三角内 = 类名 fill #3ec6ff（运行时注入）；
+// i6 三角内 = 静态类名 fill #ff5a6e（编译期原始串 + 注入的 <style>）。
+const sample = (png, x, y) => {
+  const at = ((y | 0) * png.width + (x | 0)) * 4;
+  return [png.data[at], png.data[at + 1], png.data[at + 2]];
+};
+const closeColor = (rgb, want, tolerance = 48) =>
+  Math.abs(rgb[0] - want[0]) <= tolerance && Math.abs(rgb[1] - want[1]) <= tolerance && Math.abs(rgb[2] - want[2]) <= tolerance;
+const boxOf = (id) => adapted.widths[id];
+const colorProbes = {
+  i2current: closeColor(sample(adapted.png, boxOf("i2").x + boxOf("i2").w / 2, boxOf("i2").y + boxOf("i2").h / 2), [0xff, 0x9f, 0x43]),
+  i5runtimeFill: closeColor(sample(adapted.png, boxOf("i5").x + boxOf("i5").w / 2, boxOf("i5").y + boxOf("i5").h * 0.47), [0x3e, 0xc6, 0xff]),
+  i6staticFill: closeColor(sample(adapted.png, boxOf("i6").x + boxOf("i6").w / 2, boxOf("i6").y + boxOf("i6").h * 0.62), [0xff, 0x5a, 0x6e])
+};
+Object.assign(checks, colorProbes);
 console.log("[svg] " + CASE + " · 逐项盒子对拍（原版 → typora）");
 for (const id of IDS) {
   const o = original.widths[id], a = adapted.widths[id];

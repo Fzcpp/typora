@@ -119,7 +119,7 @@ function treeHasDirty(node) {
   return false;
 }
 
-export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin }) {
+export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin, svgStyleText }) {
   if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
   }
@@ -203,7 +203,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   const bitmapForSvg = (node, style, geometry) => {
     const w = Math.max(1, Math.min(2048, Math.round((geometry[2] || 0) * 2) || 1));
     const h = Math.max(1, Math.min(2048, Math.round((geometry[3] || 0) * 2) || 1));
-    const markup = svgMarkupOf(node, style, styleOfNode, { width: w, height: h });
+    const markup = svgMarkupOf(node, style, styleOfNode, { width: w, height: h, styleText: svgStyleText });
     if (!markup) return null;
     const entry = textureForImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(markup));
     if (!entry || !entry.image.complete || !entry.image.naturalWidth) return null;

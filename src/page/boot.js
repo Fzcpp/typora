@@ -14,6 +14,7 @@ import { createTextMeasure } from "../text/measure.js";
 import { createRectRenderer } from "../gl/renderer.js";
 import { createGLContext, wantsGL1 } from "../gl/context.js";
 import { createScenePainter } from "./scene.js";
+import { svgStyleTextOf } from "./svg-markup.js";
 import { cssStyleOf } from "./css.js";
 import { resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
@@ -230,10 +231,13 @@ export async function startTypora(options = {}) {
 
   // 4) 绘制换成 GL2。
   let renderer = createRectRenderer(gl, viewport.width, viewport.height);
+  // 内联 SVG 的页面样式（类名 fill/stroke）：独立文档里没有页面 CSS，编译规则里
+  // 的表现属性要注成 <style> 带进去（见 svg-markup.js 的 svgStyleTextOf）。
+  const svgStyleText = svgStyleTextOf(compiled.rules || []);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
   let scene = createScenePainter({
-    renderer, viewport, styleOf: sceneStyleOf,
+    renderer, viewport, styleOf: sceneStyleOf, svgStyleText,
     transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
   });
   const bodyStyle = styleOfNode(root);
@@ -339,7 +343,7 @@ export async function startTypora(options = {}) {
     canvas.style.height = next.height + "px";
     renderer = createRectRenderer(gl, viewport.width, viewport.height);
     scene = createScenePainter({
-      renderer, viewport, styleOf: sceneStyleOf,
+      renderer, viewport, styleOf: sceneStyleOf, svgStyleText,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
     });
     // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。

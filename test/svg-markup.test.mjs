@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { prepareSvgMarkup, svgIntrinsicOf, svgMarkupOf } from '../src/page/svg-markup.js';
+import { prepareSvgMarkup, svgIntrinsicOf, svgMarkupOf, svgStyleTextOf } from '../src/page/svg-markup.js';
 import { buildRequest } from '../src/layout/rust-backend.js';
 
 test('prepareSvgMarkup：补 xmlns 并改写 width/height', () => {
@@ -82,6 +82,27 @@ test('svgMarkupOf：文本与属性值转义', () => {
   const svg = fakeNode('svg', {}, [text]);
   const out = svgMarkupOf(svg, { color: '#000' }, null, { width: 10, height: 10 });
   assert.match(out, /a&lt;b&gt;&amp;"c"/);
+});
+
+test('svgStyleTextOf：保留类名 fill/stroke，跳过组合选择器与无关属性', () => {
+  const rules = [
+    { selector: '.arrow', style: { fill: '#ff5a6e', color: 'red' } },
+    { selector: '.panel svg', style: { fill: '#00ff00' } },
+    { selector: 'path.hot', style: { stroke: '#123456', strokeWidth: 2 } },
+    { selector: '.plain', style: { marginTop: 4 } },
+    { selector: '.hover:hover', style: { fill: '#0000ff' } }
+  ];
+  assert.equal(svgStyleTextOf(rules), '.arrow{fill:#ff5a6e}path.hot{stroke:#123456;stroke-width:2}');
+  assert.equal(svgStyleTextOf([]), '');
+  assert.equal(svgStyleTextOf(), '');
+});
+
+test('prepareSvgMarkup：注入 style 且其中的 currentColor 一并替换', () => {
+  const out = prepareSvgMarkup('<svg viewBox="0 0 10 10"><path class="a"/></svg>', {
+    width: 10, height: 10, color: '#112233', styleText: '.a{fill:currentColor}'
+  });
+  assert.match(out, /<style>\.a\{fill:#112233\}<\/style>/);
+  assert.doesNotMatch(out, /currentcolor/i);
 });
 
 test('buildRequest：svg 子树被修剪且带固有尺寸', () => {
