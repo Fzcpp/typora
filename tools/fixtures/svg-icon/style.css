@@ -1,0 +1,7 @@
+body{margin:0;background:#0b0f14;font:14px sans-serif;color:#f2f7ef}
+.panel{position:absolute;left:40px;top:40px;padding:16px;background:#162820;color:#ff9f43;border:2px solid #a6e15c}
+.panel svg{vertical-align:middle;margin-right:12px}
+#i2{width:72px;height:72px}
+#i3{width:96px;height:96px}
+#host{display:inline-block;vertical-align:middle}
+.runtime-fill{fill:#3ec6ff}

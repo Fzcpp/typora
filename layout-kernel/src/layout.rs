@@ -891,6 +891,55 @@ impl<'a> Engine<'a> {
             }
             return single;
         }
+        // replaced 元素（canvas/img/svg/video）没有 CSS 宽时，max-content 就是固有宽：
+        // 漏了它，行内项会按 0 宽推进（svg 图标互相叠在同一起点上），
+        // 弹性项里量到的宽也会是 0。盒尺寸本身由 layout_box 的 replaced 分支定，不受影响。
+        if let Some([intrinsic_w, _]) = self.nodes[index].intrinsic {
+            return intrinsic_w.max(0.0);
+        }
+        // 行内格式化上下文的 max-content 是全部行内项之和（空白段取折叠后的单个空格宽）：
+        // 绝对定位/浮动的面板 width:auto 按它收缩，只取最宽子项会把一排图标挤成竖排。
+        if self.has_inline_content(index) {
+            let mut total = 0.0f32;
+            let entries = self.inline_of(index);
+            if !entries.is_empty() {
+                for entry in entries {
+                    match entry {
+                        InlineEntry::Text { width, .. } => total += *width,
+                        InlineEntry::Element { path } => {
+                            let kid = match self.path_index.get(path).copied() {
+                                Some(value) => value,
+                                None => continue,
+                            };
+                            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                                continue;
+                            }
+                            let kid_style = self.style_of(kid);
+                            let kid_font = self.font_size_of(kid, font_size);
+                            let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+                            total += self.intrinsic_width(kid, containing_width, kid_font)
+                                + kid_margin.horizontal()
+                                + self.intrinsic_chrome(kid, containing_width, kid_font);
+                        }
+                    }
+                }
+                return total;
+            }
+            for kid in self.kids_of(index) {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                let kid_style = self.style_of(kid);
+                let kid_font = self.font_size_of(kid, font_size);
+                let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+                total += self.intrinsic_width(kid, containing_width, kid_font)
+                    + kid_margin.horizontal()
+                    + self.intrinsic_chrome(kid, containing_width, kid_font);
+            }
+            if total > 0.0 {
+                return total;
+            }
+        }
         let mut widest = 0.0f32;
         if let Some(metrics) = &self.nodes[index].text_metrics {
             widest = widest.max(metrics.width);

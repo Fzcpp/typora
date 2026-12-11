@@ -9,6 +9,7 @@ import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFill
 import { parseColorAlpha } from "../background.js";
 import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
+import { svgMarkupOf } from "./svg-markup.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const compose = (a, b) => [
@@ -189,6 +190,22 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   const bitmapForImage = (node, style) => {
     const src = (node.attrs && node.attrs.src) || style.src;
     const entry = textureForImage(src);
+    if (!entry || !entry.image.complete || !entry.image.naturalWidth) return null;
+    if (!entry.texture) {
+      entry.texture = renderer.createTexture(entry.image);
+      entry.natural = [entry.image.naturalWidth, entry.image.naturalHeight];
+    }
+    return { texture: entry.texture, natural: entry.natural };
+  };
+
+  // 内联 SVG：序列化成独立文档当图片解码（图标/箭头类素材的常规形态）。
+  // 栅格按布局尺寸 ×2：小图标放大时不糊；解码是异步的，未就绪这帧先按透明盒跳过。
+  const bitmapForSvg = (node, style, geometry) => {
+    const w = Math.max(1, Math.min(2048, Math.round((geometry[2] || 0) * 2) || 1));
+    const h = Math.max(1, Math.min(2048, Math.round((geometry[3] || 0) * 2) || 1));
+    const markup = svgMarkupOf(node, style, styleOfNode, { width: w, height: h });
+    if (!markup) return null;
+    const entry = textureForImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(markup));
     if (!entry || !entry.image.complete || !entry.image.naturalWidth) return null;
     if (!entry.texture) {
       entry.texture = renderer.createTexture(entry.image);
@@ -725,7 +742,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
       const bitmap = tag === "canvas"
         ? bitmapForCanvas(item.node)
-        : (tag === "img" ? bitmapForImage(item.node, item.style) : null);
+        : (tag === "img" ? bitmapForImage(item.node, item.style)
+          : (tag === "svg" ? bitmapForSvg(item.node, item.style, item.geometry) : null));
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
       const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;

@@ -15,6 +15,7 @@
  */
 
 import { resolveLength } from '../../runtime/values.js';
+import { svgIntrinsicOf } from '../page/svg-markup.js';
 
 const TEXT_TAGS = new Set(['#text']);
 
@@ -205,6 +206,16 @@ export function buildRequest(root, viewport, options = {}) {
     // 渲染与命中测试也会跳过。整棵子树的文本度量/样式序列化是纯浪费——
     // 羊了个羊在玩局时有 130 个隐藏节点，占请求量近一半。
     if (String(style.display || '').trim().toLowerCase() === 'none') {
+      nodes.push(entry);
+      return;
+    }
+    // <svg> 是替换元素：内部图形不进 CSS 版式（Chrome 里 circle/path 也没有 CSS 盒），
+    // 整棵留给绘制端当一张图序列化。固有尺寸按 width/height 属性 → viewBox → 300×150。
+    if (entry.tag === 'svg') {
+      if (!entry.intrinsic) {
+        const size = svgIntrinsicOf(node.attrs || {});
+        entry.intrinsic = [size.width, size.height];
+      }
       nodes.push(entry);
       return;
     }
