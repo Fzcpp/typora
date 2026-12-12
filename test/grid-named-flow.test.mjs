@@ -91,3 +91,81 @@ test('justify-self / align-self 覆盖容器的 place-items', () => {
   assert.equal(boxes[0].x, 80, '列内靠右');
   assert.equal(boxes[0].y, 0, '行内靠上');
 });
+
+test('命名线：grid-column-start/end 按名字解析（含同线多名）', () => {
+  const boxes = layoutGrid([
+    { gridColumnStart: 'main-start', gridColumnEnd: 'side-end' },
+    { gridColumnStart: 'side-start' }
+  ], {
+    gridTemplateColumns: '[main-start] 100px [side-start] 100px [side-end] 100px',
+    gridTemplateRows: '50px'
+  }, 300, 50);
+  assert.deepEqual([boxes[0].x, boxes[0].w], [0, 200], 'main-start → side-end 跨两条轨道');
+  assert.deepEqual([boxes[1].x, boxes[1].w], [100, 100], 'side-start 是第二条线');
+});
+
+test('命名线：同名线按次序取（name 2 / name -1）', () => {
+  const boxes = layoutGrid([
+    { gridColumnStart: 'col 2', gridColumnEnd: 'col 3' },
+    { gridColumnStart: 'col -1' }
+  ], {
+    gridTemplateColumns: '[col] 100px [col] 100px [col] 100px',
+    gridTemplateRows: '50px'
+  }, 300, 50);
+  assert.deepEqual([boxes[0].x, boxes[0].w], [100, 100], '第二条到第三条 col 线');
+  assert.equal(boxes[1].x, 200, 'col -1 是最后一条 col 线');
+});
+
+test('命名线：span <name> 从起点向后找同名线', () => {
+  const boxes = layoutGrid([
+    { gridColumnStart: '1', gridColumnEnd: 'span c' }
+  ], {
+    gridTemplateColumns: '[a] 100px [b] 100px [c] 100px',
+    gridTemplateRows: '50px'
+  }, 300, 50);
+  assert.deepEqual([boxes[0].x, boxes[0].w], [0, 200], '从第 1 线 span 到 c 线为止');
+});
+
+test('命名线：行轴同样生效', () => {
+  const boxes = layoutGrid([
+    { height: 'auto', gridRowStart: 'mid', gridRowEnd: 'bottom' }
+  ], {
+    gridTemplateColumns: '100px',
+    gridTemplateRows: '[top] 40px [mid] 60px [bottom]'
+  }, 100, 100);
+  assert.equal(boxes[0].y, 40, 'mid 线在第一行之后');
+  assert.equal(boxes[0].h, 60, 'mid → bottom 跨第二行');
+});
+
+test('负数线号从末尾倒数（-1 是最后一条显式线）', () => {
+  const boxes = layoutGrid([
+    { gridColumnStart: '-3', gridColumnEnd: '-1' }
+  ], {
+    gridTemplateColumns: '100px 100px 100px',
+    gridTemplateRows: '50px'
+  }, 300, 50);
+  assert.deepEqual([boxes[0].x, boxes[0].w], [100, 200], '-3 到 -1 跨后两条轨道');
+});
+
+test('命名线：repeat 里的线名随重复展开', () => {
+  const boxes = layoutGrid([
+    { gridColumnStart: 'cell 3' }
+  ], {
+    gridTemplateColumns: 'repeat(3, [cell] 100px)',
+    gridTemplateRows: '50px'
+  }, 300, 50);
+  assert.equal(boxes[0].x, 200, '第三个重复单元前的 cell 线');
+});
+
+test('区域名生成隐式命名线（<name>-start / <name>-end 可直接引用）', () => {
+  const boxes = layoutGrid([
+    { gridColumnStart: 'head-start', gridColumnEnd: 'head-end', gridRowStart: '1', gridRowEnd: '2' },
+    { gridColumnStart: 'main', gridRowStart: '2' }
+  ], {
+    gridTemplateColumns: '100px 100px 100px',
+    gridTemplateRows: '40px 40px',
+    gridTemplateAreas: '"head head side" "main main side"'
+  }, 300, 80);
+  assert.deepEqual([boxes[0].x, boxes[0].w], [0, 200], 'head 的两条隐式边线');
+  assert.deepEqual([boxes[1].x, boxes[1].y], [0, 40], '区域名本身可作起点线名');
+});

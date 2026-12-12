@@ -54,7 +54,7 @@ game.iife.js ───┘            │
 - **段内固定分组**：分段图层按 fixed 子树切段，HUD 更新只重建 HUD 小纹理。
 - **文字计划**：缓存键包含 `node.lines`（行起止/文本），隐藏再显示不会因早退丢字；GL 文字趟支持装饰线、`text-shadow`、`-webkit-text-stroke`。
 - **透明度组**：元素 opacity 作为子树组一次乘 alpha，组内背景/文字/子元素先离屏合成，避免逐元素叠加变亮。
-- **网格/行内**：`grid-column/grid-row: span N`、`repeat(auto-fill/auto-fit, minmax())`、`grid-auto-rows/columns`、`grid-template-areas`/`grid-area`、`grid-auto-flow: column / row dense`、`justify-self`/`align-self` 都已进入内核；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 authored CSS，不依赖 Chrome 展开后的 computedStyle；块容器里裸 inline 元素的 `text-align` 也按父级对齐。
+- **网格/行内**：`grid-column/grid-row: span N`、`repeat(auto-fill/auto-fit, minmax())`、`grid-auto-rows/columns`、`grid-template-areas`/`grid-area`、`grid-auto-flow: column / row dense`、`justify-self`/`align-self`、命名线（`[name]` 轨道标记、`name` / `name 2` / `span name` 放置、负数线号、区域生成的隐式命名线）都已进入内核；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 authored CSS，不依赖 Chrome 展开后的 computedStyle；块容器里裸 inline 元素的 `text-align` 也按父级对齐。
 - **滚动与 sticky**：`overflow: auto/scroll/overlay` 是可滚动容器，`scrollTop/scrollLeft` 按内容范围钳制并派发 `scroll`；`scrollTo/scrollBy/scrollIntoView` 可用；绘制按祖先滚动偏移平移子树，`position: sticky` 在滚动时按 `top/bottom/left/right` 平移并夹在父块内；鼠标滚轮命中滚动容器时直接滚动，没有滚动容器才把 `wheel` 派发给游戏。`tools/scroll-check.mjs` 用原版 Chrome 对拍滚动后的 sticky/内容位置和像素。
 - **字体 variant**：`font-variant-numeric`（tabular/oldstyle/lining/proportional/slashed-zero/ordinal/diagonal-fractions）、`font-feature-settings`、`font-kerning` 已贯通。度量侧 DOM 探针复制这三条长属性，量宽与布局同源；光栅侧 canvas 没有 `fontVariantNumeric` setter，靠「图集画布挂进 `<html>` + 元素样式 + 重设 `ctx.font`」让 Skia 真整形（脱离文档的画布恒为比例宽），`fontKerning` 在设完 `ctx.font` 后再设（简写会重置它）。判定真值表的逐字符步进按 variant 分键，同一串文本不同 variant 不互相覆盖；行内字形缩放区分「字体不同源」（逐字符全量）与「kerning 分布」（钳 ±3%，位置由步进承载）。`tools/font-variant-check.mjs` 用原版 Chrome 对拍 Arial tabular/kerning/liga 的宽度与像素。
 - **内联 SVG**：`<svg>` 当替换元素处理——版式上只给内在尺寸（width/height 属性 → viewBox → 300×150），子树不进 CSS 排版；绘制端把子树序列化成独立 SVG 文档当图片解码（编译期走原始标记串并替换 `currentColor`，编译规则里的类名 fill/stroke 注成 `<style>` 带进去，运行时子树另注回计算出的表现属性，补 xmlns 并按绘制尺寸改写 width/height）。`tools/svg-check.mjs` 对拍五种形态的盒子与像素。修内核两处连带问题：替换元素无 CSS 宽时 max-content 取固有宽，行内容器的收缩宽按行内项求和（绝对定位图标排因此不再被挤成竖排）。
@@ -126,7 +126,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 89/89
+npm test                                                     # 96/96
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——

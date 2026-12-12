@@ -182,9 +182,13 @@ fn track_min(token: &str, available: f32) -> f32 {
 
 /// 轨道列表：支持 `Npx`、`Nfr`、`auto`、`minmax(a,b)`、`repeat(N, ...)`，
 /// 以及 `repeat(auto-fill/auto-fit, minmax(...))` 的轨道数计算（需要 gap）。
+/// 方括号命名线词条在这里直接跳过（命名轨道走 parse_named_tracks）。
 fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> Vec<TrackSpec> {
     let mut out: Vec<TrackSpec> = Vec::new();
-    for token in split_top(text.trim()) {
+    for token in split_track_tokens(text.trim()) {
+        if token.starts_with('[') {
+            continue;
+        }
         if let Some(inner) = token.strip_prefix("repeat(") {
             let inner = inner.trim_end_matches(')');
             let mut parts = inner.splitn(2, ',');
@@ -249,6 +253,104 @@ fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> Vec<TrackSpe
     out
 }
 
+/// 轨道分词：空白分隔，但 `(...)` 与 `[...]` 内部不切（`[main-start other]` 是一个词条）。
+fn split_track_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut buffer = String::new();
+    for ch in text.chars() {
+        match ch {
+            '(' | '[' => { depth += 1; buffer.push(ch); }
+            ')' | ']' => { depth -= 1; buffer.push(ch); }
+            c if c.is_whitespace() && depth == 0 => {
+                if !buffer.is_empty() { out.push(std::mem::take(&mut buffer)); }
+            }
+            _ => buffer.push(ch),
+        }
+    }
+    if !buffer.is_empty() { out.push(buffer); }
+    out
+}
+
+/// 单条轨道尺寸：`minmax(a,b)` 取上限（收缩留给 min-width），其余按后缀分发。
+fn parse_track_token(token: &str, available: f32) -> TrackSpec {
+    let token = if let Some(inner) = token.strip_prefix("minmax(") {
+        inner.trim_end_matches(')').splitn(2, ',').nth(1).unwrap_or("0px").trim().to_string()
+    } else {
+        token.to_string()
+    };
+    match token.as_str() {
+        "auto" | "none" => TrackSpec::Auto,
+        _ => {
+            if let Some(value) = token.strip_suffix("fr") {
+                TrackSpec::Fr(value.trim().parse::<f32>().unwrap_or(0.0))
+            } else if let Some(value) = token.strip_suffix('%') {
+                TrackSpec::Fixed(available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0)
+            } else if let Some(value) = token.strip_suffix("px") {
+                TrackSpec::Fixed(value.trim().parse::<f32>().unwrap_or(0.0))
+            } else {
+                TrackSpec::Fixed(style::length(&token).unwrap_or(0.0))
+            }
+        }
+    }
+}
+
+fn copy_track(spec: &TrackSpec) -> TrackSpec {
+    match spec {
+        TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
+        TrackSpec::Fr(value) => TrackSpec::Fr(*value),
+        TrackSpec::Auto => TrackSpec::Auto,
+    }
+}
+
+/// 带命名线的轨道列表解析：返回轨道与每条线（0 基，共轨道数+1 条）的名字表。
+/// `[a b] 100px [c]`：a、b 挂在 0 号线，c 挂在 1 号线。repeat 内部的命名线随复制展开。
+fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32) -> (Vec<TrackSpec>, Vec<Vec<String>>) {
+    let mut tracks: Vec<TrackSpec> = Vec::new();
+    let mut lines: Vec<Vec<String>> = vec![Vec::new()];
+    for token in split_track_tokens(text.trim()) {
+        if token.starts_with('[') && token.ends_with(']') {
+            let names = token[1..token.len() - 1].split_whitespace().map(|s| s.to_string());
+            lines.last_mut().unwrap().extend(names);
+            continue;
+        }
+        if let Some(inner) = token.strip_prefix("repeat(") {
+            let inner = inner.trim_end_matches(')');
+            let mut parts = inner.splitn(2, ',');
+            let head = parts.next().unwrap_or("1").trim();
+            let rest = parts.next().unwrap_or("");
+            let (inner_tracks, inner_lines) = parse_named_tracks(rest, available, font, gap);
+            let repeats = if head == "auto-fill" || head == "auto-fit" {
+                let inner_tokens = split_track_tokens(rest.trim());
+                let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1);
+                let min_total: f32 = inner_tokens.iter().filter(|t| !t.starts_with('[')).map(|item| track_min(item, available)).sum();
+                let per_repeat = min_total + gap * inner_count as f32;
+                let count = if per_repeat > 0.01 {
+                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                } else {
+                    inner_count
+                };
+                (count / inner_count).max(1)
+            } else {
+                head.parse::<usize>().unwrap_or(1).max(1)
+            };
+            for _ in 0..repeats {
+                for (i, spec) in inner_tracks.iter().enumerate() {
+                    lines.last_mut().unwrap().extend(inner_lines[i].iter().cloned());
+                    tracks.push(copy_track(spec));
+                    lines.push(Vec::new());
+                }
+                lines.last_mut().unwrap().extend(inner_lines[inner_tracks.len()].iter().cloned());
+            }
+            continue;
+        }
+        tracks.push(parse_track_token(&token, available));
+        lines.push(Vec::new());
+    }
+    let _ = font;
+    (tracks, lines)
+}
+
 /// 解析 `grid-template-areas`：返回 名称 → (行起点, 列起点, 行跨, 列跨)，0 基。
 /// 形如 `"head head side" "body body side"`；`.` 是空位。
 fn parse_areas(text: &str) -> HashMap<String, (usize, usize, usize, usize)> {
@@ -283,35 +385,136 @@ fn parse_areas(text: &str) -> HashMap<String, (usize, usize, usize, usize)> {
     out
 }
 
-/// 解析一行/一列的起止：`1`、`span 2`、`auto`。返回 (起点, 跨度)。
-fn parse_line(start: &str, end: &str) -> (Option<usize>, usize) {
-    let span_of = |value: &str| -> usize {
-        let text = value.trim();
-        if let Some(rest) = text.strip_prefix("span") {
-            rest.trim().parse::<usize>().unwrap_or(1).max(1)
+/// 放置词条的一侧：整数线号（可负）、span 计数、名字（第 n 条）、span 名字、auto。
+#[derive(Clone)]
+enum LineTok {
+    Auto,
+    Index(i64),
+    SpanCount(usize),
+    Name(String, i64),
+    SpanName(String, i64),
+}
+
+fn parse_line_token(token: &str) -> LineTok {
+    let parts: Vec<&str> = token.split_whitespace().filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [] | ["auto"] => LineTok::Auto,
+        ["span"] => LineTok::SpanCount(1),
+        ["span", value] => match value.parse::<i64>() {
+            Ok(n) => LineTok::SpanCount(n.max(1) as usize),
+            Err(_) => LineTok::SpanName(value.to_string(), 1),
+        },
+        ["span", name, nth] => LineTok::SpanName(name.to_string(), nth.parse::<i64>().unwrap_or(1)),
+        [value] => match value.parse::<i64>() {
+            Ok(n) => LineTok::Index(n),
+            Err(_) => LineTok::Name(value.to_string(), 1),
+        },
+        [name, nth] => LineTok::Name(name.to_string(), nth.parse::<i64>().unwrap_or(1)),
+        _ => LineTok::Auto,
+    }
+}
+
+/// 第 nth 条（nth>0 从头数、nth<0 从末尾倒数）带该名字的线，0 基。
+fn find_named(lines: &[Vec<String>], name: &str, nth: i64) -> Option<usize> {
+    if nth == 0 {
+        return None;
+    }
+    let hits: Vec<usize> = lines.iter().enumerate()
+        .filter(|(_, ns)| ns.iter().any(|n| n == name))
+        .map(|(i, _)| i)
+        .collect();
+    if nth > 0 {
+        hits.get((nth - 1) as usize).copied()
+    } else {
+        let at = hits.len() as i64 + nth;
+        if at >= 0 { hits.get(at as usize).copied() } else { None }
+    }
+}
+
+/// `span <name>` 的搜索：从指定线之后（nth>0）或之前（nth<0）找第 nth 条同名线。
+fn find_named_span(lines: &[Vec<String>], name: &str, nth: i64, from: usize) -> Option<usize> {
+    if nth == 0 {
+        return None;
+    }
+    if nth > 0 {
+        let mut seen = 0i64;
+        for (i, ns) in lines.iter().enumerate().skip(from + 1) {
+            if ns.iter().any(|n| n == name) {
+                seen += 1;
+                if seen == nth { return Some(i); }
+            }
+        }
+        None
+    } else {
+        let mut seen = 0i64;
+        for i in (0..from.min(lines.len())).rev() {
+            if lines[i].iter().any(|n| n == name) {
+                seen += 1;
+                if seen == -nth { return Some(i); }
+            }
+        }
+        None
+    }
+}
+
+/// 解析一根轴的起止词条：返回 (0 基起点, 跨度)。整数（含负数）、span 计数、
+/// 命名线（`name`、`name 2`、`span name`）都认；解析不出的名字按 auto 处理。
+fn resolve_grid_axis(start: &str, end: &str, lines: &[Vec<String>], explicit: usize) -> (Option<usize>, usize) {
+    let resolve_index = |n: i64| -> Option<usize> {
+        if n > 0 {
+            Some((n - 1) as usize)
+        } else if n < 0 {
+            // -1 是最后一条显式线（线数 = 轨道数 + 1）。
+            Some((explicit as i64 + 1 + n).max(0) as usize)
         } else {
-            1
+            None
         }
     };
-    let start_value = start.trim();
-    let end_value = end.trim();
-    // `grid-column: span 2` / `grid-row: span 2`：跨度写在**起点**这一侧，终点是 auto。
-    if start_value.starts_with("span") {
-        return (None, span_of(start_value));
+    let start_tok = parse_line_token(start);
+    let end_tok = parse_line_token(end);
+    let absolute = |tok: &LineTok| -> Option<usize> {
+        match tok {
+            LineTok::Index(n) => resolve_index(*n),
+            LineTok::Name(name, nth) => find_named(lines, name, *nth),
+            _ => None,
+        }
+    };
+    let start_abs = absolute(&start_tok);
+    match (&start_tok, &end_tok) {
+        // `grid-column: span 2`：跨度写在起点一侧，起点自动（沿用旧行为）。
+        (LineTok::SpanCount(n), _) => (None, *n),
+        (LineTok::SpanName(..), _) => (None, 1),
+        (_, LineTok::SpanCount(n)) => (start_abs, *n),
+        (LineTok::Index(_) | LineTok::Name(..), LineTok::SpanName(name, nth)) => {
+            match start_abs {
+                Some(i) => match find_named_span(lines, name, *nth, i) {
+                    Some(j) if j > i => (Some(i), j - i),
+                    _ => (Some(i), 1),
+                },
+                None => (None, 1),
+            }
+        }
+        (_, LineTok::Index(_) | LineTok::Name(..)) => match (start_abs, absolute(&end_tok)) {
+            (Some(i), Some(j)) => (Some(i), if j > i { j - i } else { 1 }),
+            (Some(i), None) => (Some(i), 1),
+            // 起点 auto、终点定线：旧行为是自动放置跨 1（不回推起点），保持一致。
+            _ => (None, 1),
+        },
+        _ => (start_abs, 1),
     }
-    let start_index = start_value.parse::<usize>().ok();
-    if let Some(index) = start_index {
-        // `1 / 3` 是**起止线**（跨 2 行），不是 `span 2` 的写法。只认 span 会把跨行项
-        // 当单行：水果忍者的模式卡里 glyph 是 `grid-row: 1 / 3`，退化成单行后卡片
-        // 多出一行，高 125.5 而非 80.3，把整块内容顶高 27px。
-        let span = match end_value.parse::<usize>() {
-            Ok(end_index) => end_index.saturating_sub(index).max(1),
-            Err(_) => span_of(end_value),
-        };
-        return (Some(index), span);
+}
+
+/// 区域名生成隐式命名线：`<name>-start` / `<name>` 落在起点线，`<name>-end` 落在终点线。
+fn add_area_names(lines: &mut Vec<Vec<String>>, areas: &HashMap<String, (usize, usize, usize, usize)>, is_row: bool) {
+    for (name, (row, col, row_span, col_span)) in areas {
+        let (start, span) = if is_row { (*row, *row_span) } else { (*col, *col_span) };
+        while lines.len() <= start + span {
+            lines.push(Vec::new());
+        }
+        lines[start].push(format!("{}-start", name));
+        lines[start].push(name.clone());
+        lines[start + span].push(format!("{}-end", name));
     }
-    // 只写 `grid-column: span 2` 时 end 是 span，起点仍然 auto。
-    (None, span_of(end_value))
 }
 
 /// 行内项：文本单元（index 为 None）或 inline 级子盒。
@@ -1591,10 +1794,14 @@ impl<'a> Engine<'a> {
         let font_size = self.font_size_of(index, font);
         let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
         let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
-        let mut columns = parse_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size, column_gap);
-        let mut rows = parse_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size, row_gap);
+        let (mut columns, mut col_lines) = parse_named_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size, column_gap);
+        let (mut rows, mut row_lines) = parse_named_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size, row_gap);
+        let explicit_cols = columns.len();
+        let explicit_rows = rows.len();
 
         let areas = parse_areas(&style::text_of(&style_value, "gridTemplateAreas"));
+        add_area_names(&mut col_lines, &areas, false);
+        add_area_names(&mut row_lines, &areas, true);
         let mut cells: Vec<Cell> = Vec::new();
         for kid in self.kids_of(index) {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
@@ -1629,13 +1836,13 @@ impl<'a> Engine<'a> {
                 });
                 continue;
             }
-            let (col_start, col_span) = parse_line(&col_start_raw, &col_end_raw);
-            let (row_start, row_span) = parse_line(&row_start_raw, &row_end_raw);
+            let (col_start, col_span) = resolve_grid_axis(&col_start_raw, &col_end_raw, &col_lines, explicit_cols);
+            let (row_start, row_span) = resolve_grid_axis(&row_start_raw, &row_end_raw, &row_lines, explicit_rows);
             cells.push(Cell {
                 index: kid,
-                col: col_start.map(|value| value.saturating_sub(1)).unwrap_or(0),
+                col: col_start.unwrap_or(0),
                 col_span,
-                row: row_start.map(|value| value.saturating_sub(1)).unwrap_or(0),
+                row: row_start.unwrap_or(0),
                 row_span,
                 explicit_col: col_start.is_some(),
                 explicit_row: row_start.is_some(),
