@@ -1,0 +1,6 @@
+body{margin:0;padding:24px;background:#0b0f14;font:28px/36px Arial,sans-serif;color:#e6edf3}
+.wrap{width:640px}
+p{margin:0 0 12px;background:#162820;padding:6px 10px}
+.d{background:linear-gradient(90deg,#a6e15c,#3ec6ff);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
+.s{background:#7fd4a8;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
+.plain{color:#7fd4a8}

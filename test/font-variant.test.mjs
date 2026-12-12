@@ -61,6 +61,15 @@ test('textFillOf：-webkit-text-fill-color 覆盖 color，但不压过 backgroun
   );
 });
 
+test('textFillOf：clip:text 遮罩色取背景（纯色直用、渐变取平均、图片回退白）', async () => {
+  const { clipPaintColor } = await import('../src/text/glyphs.js');
+  assert.equal(clipPaintColor({ backgroundColor: '#7fd4a8' }), '#7fd4a8');
+  assert.equal(clipPaintColor({ backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'linear-gradient(90deg, rgb(166, 225, 92), rgb(62, 198, 255))' }), 'rgb(114,211,174)');
+  assert.equal(clipPaintColor({ background: 'url(x.png)' }), '#ffffff', '图片背景无代表色');
+  assert.equal(clipPaintColor({}), '#ffffff');
+  assert.equal(clipPaintColor({ backgroundColor: 'rgba(0,0,0,0)' }), '#ffffff', '透明背景色不算');
+});
+
 test('编译层保留 -webkit-text-fill-color（IMPLEMENTED）', () => {
   assert.ok(IMPLEMENTED.has('WebkitTextFillColor'));
   assert.ok(IMPLEMENTED.has('webkitTextFillColor'));

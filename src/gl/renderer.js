@@ -280,7 +280,10 @@ const TEXTCLIP_FRAGMENT = [
   "out vec4 outColor;",
   "void main() {",
   "  vec2 uv = (v_pos + u_size * 0.5) / u_size;",
-  "  float mask = texture(u_tex, u_uv.xy + uv * u_uv.zw).a;",
+  // 图集 alpha 是 canvas 光栅的 gamma 膨胀值（实测 act ≈ 线性覆盖率^0.46，全程幂律一致）；
+  // Chrome 的 clip:text 走线性覆盖（不允许 LCD/gamma 文字）。不校正的话边缘像素系统性偏重，
+  // 墨重在纯色/渐变两种背景上都虚高约 15%。
+  "  float mask = pow(texture(u_tex, u_uv.xy + uv * u_uv.zw).a, 2.2);",
   "  vec4 paint = texture(u_paint, gl_FragCoord.xy / u_canvas);",
   "  float alpha = paint.a > 0.0001 ? paint.a : 0.0;",
   "  vec3 straight = alpha > 0.0 ? paint.rgb / alpha : vec3(0.0);",
@@ -1319,6 +1322,9 @@ export function createRectRenderer(gl, width, height) {
   };
 
   const fillTextureClipped = (rect, mask, uv, paint) => {
+    // 前面画背景 FBO / 合成可能把 blend 留在预乘模式（ONE），这里输出直通 alpha，
+    // 必须先按当前图层模式重置，否则边缘像素按全色叠加、墨重虚高约两成。
+    applyBlend();
     const tc = ensureTextClip();
     const { pos: tcPos, rect: tcRect, canvas: tcCanvas, matrix: tcMatrix, origin: tcOrigin } = tc;
     const { size: tcSize, uv: tcUv, opacity: tcOpacity, mask: tcMask, paint: tcPaint } = tc;

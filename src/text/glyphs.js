@@ -306,12 +306,45 @@ export function textStrokeOf(style = {}) {
  * 键名三种写法都认：级联产物 WebkitTextFillColor、golden 捕获的 webkitTextFillColor、无前缀别名。
  */
 export function textFillOf(style = {}) {
-  if (String(style.backgroundClip || "").includes("text")) return "#ffffff";
+  if (String(style.backgroundClip || "").includes("text")) return clipPaintColor(style);
   const fill = style.WebkitTextFillColor != null ? style.WebkitTextFillColor
     : style.webkitTextFillColor != null ? style.webkitTextFillColor
     : style.textFillColor;
   if (fill != null && String(fill).trim() !== "") return String(fill);
   return style.color || "#000";
+}
+
+/**
+ * clip:text 遮罩字形的光栅化颜色。
+ * Skia 的字形覆盖率随填充亮度分档（canvas 实测：同样文字纯白 alpha 总和比纯色高 ~4%，
+ * 边缘像素差更多）：用白色当遮罩会比 Chrome 用背景色画的实字系统性偏重（墨重 ×1.19 的主因）。
+ * 纯色背景取背景色；渐变取色标的平均色（按 alpha 加权）；图片背景没有可用的代表色，回退白色。
+ */
+export function clipPaintColor(style = {}) {
+  const bgColor = style.backgroundColor;
+  if (bgColor != null && String(bgColor).trim() !== "") {
+    const [, , , a] = parseColorAlpha(bgColor);
+    if (a > 0) return String(bgColor);
+  }
+  const rawOf = (value) => typeof value === "string" ? value
+    : value && typeof value.raw === "string" ? value.raw : "";
+  const raw = rawOf(style.background) || rawOf(style.backgroundImage);
+  if (raw && !/url\(/i.test(raw)) {
+    const stops = [...raw.matchAll(/#[\da-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)/g)].map((m) => m[0]);
+    if (stops.length) {
+      let r = 0, g = 0, b = 0, w = 0;
+      for (const stop of stops) {
+        const [sr, sg, sb, sa] = parseColorAlpha(stop);
+        const weight = Math.max(0, Math.min(1, sa));
+        r += sr * weight; g += sg * weight; b += sb * weight; w += weight;
+      }
+      if (w > 0) {
+        return "rgb(" + Math.round(r / w * 255) + "," + Math.round(g / w * 255) + "," + Math.round(b / w * 255) + ")";
+      }
+      if (stops.length === 1) return stops[0];
+    }
+  }
+  return "#ffffff";
 }
 
 export function createGlyphAtlas(options = {}) {
