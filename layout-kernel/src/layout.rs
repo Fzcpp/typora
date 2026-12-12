@@ -2791,9 +2791,13 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 match self.nodes[kid].text_metrics.clone() {
                     Some(metrics) => {
                         let box_h = metrics.ascent + metrics.descent;
+                        // 报盒顶要带半行距偏移：行盒顶在 top，字体盒顶 = top + (lineAscent − ascent)；
+                        // lh 小于自然高时偏移为负（whitespace-line-box 的 -8）。与 inline_fill 的
+                        // 行内元素报盒口径一致（此前这条分支漏了它，has-selector 的两个尾随 span 差 3px）。
+                        let leading = if metrics.line_ascent > 0.0 { metrics.line_ascent - metrics.ascent } else { 0.0 };
                         if let Some(entry) = self.out[kid].as_mut() {
-                            entry.rect = [x, top, metrics.width, box_h];
-                            entry.content = [x, top, metrics.width, box_h];
+                            entry.rect = [x, top + leading, metrics.width, box_h];
+                            entry.content = [x, top + leading, metrics.width, box_h];
                         }
                         // 裸行内元素撑起来的是**行盒**（它自己的 line-height 与父级 strut 取大），
                         // 对外报的才是字体盒。dom-runtime 尾部 13px/20px 的 span：

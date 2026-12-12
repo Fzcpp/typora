@@ -1,0 +1,7 @@
+body{margin:0;padding:24px;background:#0b0f14;font:20px/28px Arial,sans-serif}
+.card{background:#162820;padding:10px 14px;margin:0 0 12px;color:#8a94a6}
+.card:has(.badge){color:#ff5a6e;background:#26333f}
+.card:has(> .badge){border:2px solid #a6e15c}
+.sib:has(+ .marker){color:#3ec6ff}
+.badge{background:#a6e15c;color:#10200f;padding:2px 6px;margin-right:10px}
+.marker{color:#ffb03a}

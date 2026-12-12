@@ -649,6 +649,102 @@ function matchNth(args, position) {
   return delta % step === 0 && delta / step >= 0;
 }
 
+function nextElementSiblingOf(node) {
+  const parent = node.parentElement;
+  if (!parent) return null;
+  const siblings = parent.children;
+  const index = siblings.indexOf(node);
+  for (let cursor = index + 1; cursor < siblings.length; cursor++) {
+    if (siblings[cursor].nodeType === 1) return siblings[cursor];
+  }
+  return null;
+}
+
+function walkDescendants(node, visit) {
+  const stack = [...(node.children || [])];
+  while (stack.length) {
+    const current = stack.pop();
+    if (!current || current.nodeType !== 1) continue;
+    if (visit(current)) return true;
+    for (const kid of current.children || []) stack.push(kid);
+  }
+  return false;
+}
+
+/** 作用域内匹配：从 candidate 起按 parts 右→左走，祖先链不许越过 scope。 */
+function matchFromScoped(candidate, parts, index, scope) {
+  const part = parts[index];
+  if (!part || !matchCompound(candidate, parseCompound(part.text))) return false;
+  if (index === 0) return true;
+  const withinScope = (el) => {
+    for (let n = el; n; n = n.parentElement) if (n === scope) return true;
+    return false;
+  };
+  const relation = part.relation;
+  if (relation === '>') {
+    const parent = candidate.parentElement;
+    return parent && withinScope(parent) ? matchFromScoped(parent, parts, index - 1, scope) : false;
+  }
+  if (relation === '+') {
+    const previous = previousElementSibling(candidate);
+    return previous && withinScope(previous) ? matchFromScoped(previous, parts, index - 1, scope) : false;
+  }
+  if (relation === '~') {
+    let previous = previousElementSibling(candidate);
+    while (previous && withinScope(previous)) {
+      if (matchFromScoped(previous, parts, index - 1, scope)) return true;
+      previous = previousElementSibling(previous);
+    }
+    return false;
+  }
+  let ancestor = candidate.parentElement;
+  while (ancestor && withinScope(ancestor)) {
+    if (matchFromScoped(ancestor, parts, index - 1, scope)) return true;
+    ancestor = ancestor.parentElement;
+  }
+  return false;
+}
+
+/**
+ * :has() 相对选择器：前导组合子定锚点（子/邻/兄弟），缺省为后代；整条匹配链必须落在
+ * 锚点子树内，第一段化合物必须命中锚点本身（近似 :scope 语义，够覆盖常规写法）。
+ */
+function matchHas(node, args) {
+  for (const rawPart of splitSelectorList(args || '')) {
+    let text = String(rawPart || '').trim();
+    if (!text) continue;
+    let relation = ' ';
+    if (text.startsWith('>') || text.startsWith('+') || text.startsWith('~')) {
+      relation = text[0];
+      text = text.slice(1).trim();
+    }
+    if (!text) continue;
+    const parts = tokenizeComplex(text);
+    if (!parts.length) continue;
+    const anchored = (anchor) => {
+      if (!matchCompound(anchor, parseCompound(parts[0].text))) return false;
+      if (parts.length === 1) return true;
+      if (matchFromScoped(anchor, parts, parts.length - 1, node)) return true;
+      return walkDescendants(anchor, (d) => matchFromScoped(d, parts, parts.length - 1, node));
+    };
+    if (relation === ' ') {
+      if (walkDescendants(node, (d) => matchFromScoped(d, parts, parts.length - 1, node))) return true;
+    } else if (relation === '>') {
+      for (const child of node.children || []) if (anchored(child)) return true;
+    } else if (relation === '+') {
+      const sibling = nextElementSiblingOf(node);
+      if (sibling && anchored(sibling)) return true;
+    } else if (relation === '~') {
+      let sibling = nextElementSiblingOf(node);
+      while (sibling) {
+        if (anchored(sibling)) return true;
+        sibling = nextElementSiblingOf(sibling);
+      }
+    }
+  }
+  return false;
+}
+
 function matchPseudo(node, pseudo) {
   const name = pseudo.name;
   if (name === 'hover') return node._classes.has('hover');
@@ -674,6 +770,7 @@ function matchPseudo(node, pseudo) {
   if (name === 'is' || name === 'where' || name === 'matches') {
     return splitSelectorList(pseudo.args || '').some((part) => matches(node, part));
   }
+  if (name === 'has') return matchHas(node, pseudo.args || '');
   if (name === 'disabled') return !!(node.attrs && node.attrs.disabled);
   if (name === 'enabled') return !(node.attrs && node.attrs.disabled);
   // `setAttribute('checked', '')` is a *present* attribute: an empty string is
@@ -1787,6 +1884,7 @@ export class UINode {
       else delete this.attrs.hidden;
       this.markDirty('layout');
       this.invalidateComputed();
+      this.invalidateAncestorComputed();
     }
   }
 
@@ -1818,6 +1916,7 @@ export class UINode {
     this.markDirtyAggregate('layout');
     child.markDirtySource('layout');
     this.invalidateComputed();
+    this.invalidateAncestorComputed();
     return child;
   }
 
@@ -1831,6 +1930,7 @@ export class UINode {
     this.markDirtyAggregate('layout');
     child.markDirtySource('layout');
     this.invalidateComputed();
+    this.invalidateAncestorComputed();
     return child;
   }
 
@@ -1841,6 +1941,7 @@ export class UINode {
       child.parentElement = null;
       this.markDirtyAggregate('layout');
       this.invalidateComputed();
+      this.invalidateAncestorComputed();
     }
     return child;
   }
@@ -2007,6 +2108,7 @@ export class UINode {
     if (String(name).startsWith('data-') && !ATTRIBUTE_NAMES.has(String(name))) return;
     this.markDirty('paint');
     this.invalidateComputed();
+    this.invalidateAncestorComputed();
   }
   toggleAttribute(name, force) {
     const on = force === undefined ? !this.hasAttribute(name) : !!force;
@@ -2136,6 +2238,18 @@ export class UINode {
   }
 
   /** Invalidate cached computed styles for this subtree (cascade changed). */
+  /**
+   * 后代变化可能让祖先的匹配翻转（:has()、:empty 的祖先结果都取决于子树）：
+   * 计算样式缓存只向下失效不够，祖先必须逐级清。类名/属性 setter 走
+   * markDirty('style') 的聚合链已经向上清过，这条补结构变更的路径。
+   */
+  invalidateAncestorComputed() {
+    for (let ancestor = this.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      ancestor._computed = null;
+      ancestor._computedTouched = true;
+    }
+  }
+
   invalidateComputed() {
     if (this._computed == null && !this._computedTouched) return;
     this._computed = null;

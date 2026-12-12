@@ -58,6 +58,7 @@ game.iife.js ───┘            │
 - **滚动与 sticky**：`overflow: auto/scroll/overlay` 是可滚动容器，`scrollTop/scrollLeft` 按内容范围钳制并派发 `scroll`；`scrollTo/scrollBy/scrollIntoView` 可用；绘制按祖先滚动偏移平移子树，`position: sticky` 在滚动时按 `top/bottom/left/right` 平移并夹在父块内；鼠标滚轮命中滚动容器时直接滚动，没有滚动容器才把 `wheel` 派发给游戏。`tools/scroll-check.mjs` 用原版 Chrome 对拍滚动后的 sticky/内容位置和像素。
 - **字体 variant**：`font-variant-numeric`（tabular/oldstyle/lining/proportional/slashed-zero/ordinal/diagonal-fractions）、`font-feature-settings`、`font-kerning` 已贯通。度量侧 DOM 探针复制这三条长属性，量宽与布局同源；光栅侧 canvas 没有 `fontVariantNumeric` setter，靠「图集画布挂进 `<html>` + 元素样式 + 重设 `ctx.font`」让 Skia 真整形（脱离文档的画布恒为比例宽），`fontKerning` 在设完 `ctx.font` 后再设（简写会重置它）。判定真值表的逐字符步进按 variant 分键，同一串文本不同 variant 不互相覆盖；行内字形缩放区分「字体不同源」（逐字符全量）与「kerning 分布」（钳 ±3%，位置由步进承载）。`tools/font-variant-check.mjs` 用原版 Chrome 对拍 Arial tabular/kerning/liga 的宽度与像素，并点名采样 `-webkit-text-fill-color` 的填充色/透明描边语义。`background-clip:text` 的遮罩字形按背景色（纯色直用/渐变取平均）而非白色光栅，且着色器对 mask 做 gamma 校正（`pow(·, 2.2)`，canvas alpha 是膨胀值、Chrome clip 走线性覆盖），墨重从 ×1.19 降到 ×1.045。
 - **内联 SVG**：`<svg>` 当替换元素处理——版式上只给内在尺寸（width/height 属性 → viewBox → 300×150），子树不进 CSS 排版；绘制端把子树序列化成独立 SVG 文档当图片解码（编译期走原始标记串并替换 `currentColor`，编译规则里的类名 fill/stroke 注成 `<style>` 带进去，运行时子树另注回计算出的表现属性，补 xmlns 并按绘制尺寸改写 width/height）。`tools/svg-check.mjs` 对拍五种形态的盒子与像素。修内核两处连带问题：替换元素无 CSS 宽时 max-content 取固有宽，行内容器的收缩宽按行内项求和（绝对定位图标排因此不再被挤成竖排）。
+- **选择器**：`:has()` 相对选择器（后代/子/邻接/兄弟组合子）已实现，匹配链作用域限在锚点子树内；后代的类名/属性/结构变化会向上失效祖先的计算样式缓存（`invalidateAncestorComputed`），`:has` 规则在运行时翻转正确。
 - **CSS mask**：`mask-image` / `-webkit-mask-image`（linear/radial 渐变与 url 图）按 alpha 模式整子树合成：场景侧把遮罩光栅成纹理（渐变走 canvas、url 走图片缓存），渲染器组栈扩出 mask 级别，合成时按元素逆世界矩阵采样 tile。多层 mask 只取第一层，`mask-mode: luminance` 按 alpha 近似（已知简化）。判定出图路径暂不画 mask（浏览器门覆盖）。`tools/mask-check.mjs` 对拍渐变淡出/径向/url 三种形态并点名采样遮住处须回到面板底色。
 - **无变化不标脏**：`classList` 状态未变、`textContent` 内容相同、CSS 未引用的 `data-*` 都不再失效样式/布局。
 - **小画布**：≤256px 的 2D 画布默认 `willReadFrequently`，图标 `toDataURL` 用自带 stored-deflate PNG 并缓存。
@@ -101,8 +102,8 @@ $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 npm ci
 
 # 判定集 + 运行时回路
-node tools/conformance-typora.mjs                            # 129/129
-node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 129/129
+node tools/conformance-typora.mjs                            # 130/130
+node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 130/130
 
 # 视觉门
 node tools/pixel-probes.mjs                                  # 63/63 定点像素
@@ -128,7 +129,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 111/111
+npm test                                                     # 116/116
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
@@ -144,7 +145,7 @@ npm test                                                     # 111/111
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **129/129**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.44%/0.34%**、
+门的状态：判定集 **130/130**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.44%/0.34%**、
 `frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
 
 ## 目录
