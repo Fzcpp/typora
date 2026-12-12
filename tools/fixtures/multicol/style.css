@@ -1,0 +1,7 @@
+body{margin:0;background:#0b0f14;font:18px/26px Arial,sans-serif;color:#e6edf3}
+.mc-text{width:640px;margin:24px;padding:16px;background:#162820;border:2px solid #a6e15c;
+  columns:2;column-gap:24px}
+.mc-blocks{width:640px;margin:0 24px 24px;padding:16px;background:#162820;border:2px solid #a6e15c;
+  column-width:200px;column-gap:20px}
+.chip{height:30px;margin-bottom:10px;background:#26333f;border:1px solid #3ec6ff;color:#f2f7ef;padding:4px 8px}
+.chip.tall{height:52px}

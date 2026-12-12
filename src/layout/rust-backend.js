@@ -55,7 +55,8 @@ export function styleFor(style = {}) {
     'gridAutoRows', 'gridAutoColumns', 'gridTemplateAreas', 'gridArea', 'gridAutoFlow',
     // 匿名网格项要按 justify-items 摆（filter-drop-shadow 的 .chip 靠它水平居中）。
     'justifyItems',
-    'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap'
+    'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap',
+    'columnCount', 'columnWidth', 'columns', 'columnFill'
   ];
   const out = {};
   for (const key of KEYS) {

@@ -58,7 +58,7 @@ game.iife.js ───┘            │
 - **滚动与 sticky**：`overflow: auto/scroll/overlay` 是可滚动容器，`scrollTop/scrollLeft` 按内容范围钳制并派发 `scroll`；`scrollTo/scrollBy/scrollIntoView` 可用；绘制按祖先滚动偏移平移子树，`position: sticky` 在滚动时按 `top/bottom/left/right` 平移并夹在父块内；鼠标滚轮命中滚动容器时直接滚动，没有滚动容器才把 `wheel` 派发给游戏。`tools/scroll-check.mjs` 用原版 Chrome 对拍滚动后的 sticky/内容位置和像素。
 - **字体 variant**：`font-variant-numeric`（tabular/oldstyle/lining/proportional/slashed-zero/ordinal/diagonal-fractions）、`font-feature-settings`、`font-kerning` 已贯通。度量侧 DOM 探针复制这三条长属性，量宽与布局同源；光栅侧 canvas 没有 `fontVariantNumeric` setter，靠「图集画布挂进 `<html>` + 元素样式 + 重设 `ctx.font`」让 Skia 真整形（脱离文档的画布恒为比例宽），`fontKerning` 在设完 `ctx.font` 后再设（简写会重置它）。判定真值表的逐字符步进按 variant 分键，同一串文本不同 variant 不互相覆盖；行内字形缩放区分「字体不同源」（逐字符全量）与「kerning 分布」（钳 ±3%，位置由步进承载）。`tools/font-variant-check.mjs` 用原版 Chrome 对拍 Arial tabular/kerning/liga 的宽度与像素，并点名采样 `-webkit-text-fill-color` 的填充色/透明描边语义。`background-clip:text` 的遮罩字形按背景色（纯色直用/渐变取平均）而非白色光栅，且着色器对 mask 做 gamma 校正（`pow(·, 2.2)`，canvas alpha 是膨胀值、Chrome clip 走线性覆盖），墨重从 ×1.19 降到 ×1.045。
 - **内联 SVG**：`<svg>` 当替换元素处理——版式上只给内在尺寸（width/height 属性 → viewBox → 300×150），子树不进 CSS 排版；绘制端把子树序列化成独立 SVG 文档当图片解码（编译期走原始标记串并替换 `currentColor`，编译规则里的类名 fill/stroke 注成 `<style>` 带进去，运行时子树另注回计算出的表现属性，补 xmlns 并按绘制尺寸改写 width/height）。`tools/svg-check.mjs` 对拍五种形态的盒子与像素。修内核两处连带问题：替换元素无 CSS 宽时 max-content 取固有宽，行内容器的收缩宽按行内项求和（绝对定位图标排因此不再被挤成竖排）。
-- **选择器**：`:has()` 相对选择器（后代/子/邻接/兄弟组合子）已实现，匹配链作用域限在锚点子树内；后代的类名/属性/结构变化会向上失效祖先的计算样式缓存（`invalidateAncestorComputed`），`:has` 规则在运行时翻转正确。容器查询 `@container`（具名/匿名、size 与 inline-size、`container-type` 尺寸 containment）同样已通：编译保留条件元数据，级联按上一趟版式登记的容器尺寸页面，后端两趟收敛。
+- **选择器**：`:has()` 相对选择器（后代/子/邻接/兄弟组合子）已实现，匹配链作用域限在锚点子树内；后代的类名/属性/结构变化会向上失效祖先的计算样式缓存（`invalidateAncestorComputed`），`:has` 规则在运行时翻转正确。容器查询 `@container`（具名/匿名、size 与 inline-size、`container-type` 尺寸 containment）同样已通：编译保留条件元数据，级联按上一趟版式登记的容器尺寸页面，后端两趟收敛。多列布局（`columns`/`column-count`/`column-width`）由内核探针排版后按行/子盒平衡分发：列高取 max(总高/列数, 最小可行)，列断点处底 margin 截断，与 Chrome 一致；长 inline 元素跨列折行仍是已知限制。
 - **CSS mask**：`mask-image` / `-webkit-mask-image`（linear/radial 渐变含 repeating、url 图）整子树合成，支持多层 `mask-composite`（add/intersect/subtract，exclude 近似 add）、`mask-mode: luminance`、repeat 平铺、mask-size/position/origin。场景侧把各层遮罩合成一张纹理（渐变走 canvas、url 走图片缓存），渲染器组栈扩出 mask 级别，合成时按元素逆世界矩阵采样 tile。判定出图路径暂不画 mask（浏览器门覆盖）。`tools/mask-check.mjs` 对拍渐变淡出/径向/url/多层交集/luminance/条纹六种形态并点名采样遮住处须回到面板底色。静态段烘焙在捕获前会冲刷组栈（段尾组未关时内容不再被吞）。
 - **无变化不标脏**：`classList` 状态未变、`textContent` 内容相同、CSS 未引用的 `data-*` 都不再失效样式/布局。
 - **小画布**：≤256px 的 2D 画布默认 `willReadFrequently`，图标 `toDataURL` 用自带 stored-deflate PNG 并缓存。
@@ -102,8 +102,8 @@ $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 npm ci
 
 # 判定集 + 运行时回路
-node tools/conformance-typora.mjs                            # 131/131
-node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 131/131
+node tools/conformance-typora.mjs                            # 132/132
+node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 132/132
 
 # 视觉门
 node tools/pixel-probes.mjs                                  # 63/63 定点像素
@@ -121,6 +121,7 @@ node tools/font-variant-check.mjs                            # tabular/kerning/l
 node tools/svg-check.mjs                                   # 内联 SVG 五种形态对拍
 node tools/mask-check.mjs                                  # CSS mask 三种形态对拍
 node tools/container-check.mjs                             # @container 查询与运行期翻转对拍
+node tools/multicol-check.mjs                              # 多列布局双侧平衡分发对拍
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/layer-check.mjs                                   # 图层 vs 直接绘制逐像素
 
@@ -130,7 +131,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 120/120
+npm test                                                     # 124/124
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
@@ -146,8 +147,8 @@ npm test                                                     # 120/120
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **131/131**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.44%/0.34%**、
-`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
+门的状态：判定集 **132/132**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.44%/0.34%**、
+`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
 
 ## 目录
 

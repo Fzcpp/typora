@@ -47,6 +47,7 @@ export const IMPLEMENTED = new Set([
   'maskMode', 'WebkitMaskMode', 'maskOrigin', 'maskClip', 'WebkitMaskOrigin', 'WebkitMaskClip',
   'maskComposite', 'WebkitMaskComposite',
   'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
+  'columns', 'columnCount', 'columnWidth', 'columnRule', 'columnFill', 'columnSpan', 'columnGap',
   'containerName', 'containerType',
   'textShadow', 'textIndent', 'textOverflow',
   'textDecoration', 'textDecorationLine', 'textDecorationColor', 'textDecorationStyle',
@@ -95,7 +96,6 @@ export const DEFERRED = new Set([
   'backgroundOrigin',
   // Tables and multi-column layouts.
   'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide',
-  'columns', 'columnCount', 'columnWidth', 'columnRule', 'columnFill', 'columnSpan',
   'resize', 'zoom'
 ]);
 

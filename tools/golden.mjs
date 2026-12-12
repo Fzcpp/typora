@@ -90,6 +90,7 @@ function collect() {
     "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
     "top", "right", "bottom", "left", "aspectRatio", "order",
     "rowGap", "columnGap", "alignContent", "justifyItems",
+    "columnCount", "columnWidth", "columns", "columnFill",
     "gridColumnStart", "gridColumnEnd", "gridRowStart", "gridRowEnd",
     "objectFit", "objectPosition", "listStyleType"
   ];
@@ -427,32 +428,49 @@ function collect() {
       }
       if (!chars.length) continue;
       range.selectNodeContents(node);
-      // 省略号文本的 Range 会给出同一行的两个矩形（整段与可见段），按行顶去重，留宽的那个。
-      const byTop = new Map();
+      // 省略号文本的 Range 会给出同一行的两个矩形（整段与可见段）：同行且横向重叠的算一个，留宽的那个；
+      // 多列时同行两列的矩形横向不相交，各自成行（按行顶去重会把第二列吞掉、再把两列字符串成一段）。
+      const lineRects = [];
       for (const r of Array.from(range.getClientRects())) {
-        const key = Math.round(r.top * 2);
-        const prev = byTop.get(key);
-        if (!prev || r.width > prev.width) byTop.set(key, r);
+        const dup = lineRects.find((l) => Math.abs(l.top - r.top) < 1
+          && Math.min(l.right, r.right) - Math.max(l.left, r.left) > 0.5 * Math.min(l.width, r.width));
+        if (dup) {
+          if (r.width > dup.width) lineRects[lineRects.indexOf(dup)] = r;
+        } else {
+          lineRects.push(r);
+        }
       }
-      const lineRects = Array.from(byTop.values()).sort((l, r) => l.top - r.top);
+      lineRects.sort((l, r) => l.top - r.top || l.left - r.left);
+      const containsChar = (rect, c) => c.bottom > rect.top + 0.5 && c.top < rect.bottom - 0.5
+        && c.left >= rect.left - 0.5 && c.right <= rect.right + 0.5;
+      // 探针落在文本末尾所在行（多列时是最后一列的末行），锚点取包含最后一个字符的行矩形。
       const probeTop = probeBaseline(node);
-      const anchor = probeTop == null ? null : lineRects[lineRects.length - 1].top;
+      const lastChar = chars[chars.length - 1];
+      const anchorRect = lastChar ? lineRects.find((r) => containsChar(r, lastChar)) : null;
+      const anchor = probeTop == null || !anchorRect ? null : anchorRect.top;
+      const pending = [];
       for (const lineRect of lineRects) {
-        const inside = chars.filter((c) => c.bottom > lineRect.top + 0.5 && c.top < lineRect.bottom - 0.5);
+        const inside = chars.filter((c) => containsChar(lineRect, c));
         if (!inside.length) continue;
         const first = inside[0];
         const last = inside[inside.length - 1];
         const baseline = anchor == null ? lineRect.top + ascent : probeTop + (lineRect.top - anchor);
-        out.push({
-          text: value.slice(first.start, last.end),
-          x: Math.round(first.left * 100) / 100,
-          width: Math.round((last.right - first.left) * 100) / 100,
-          baseline: Math.round(baseline * 100) / 100,
-          // 每个可见字符相对行首的偏移：Chrome 的真实步进，T3 之前先用它落点，
-          // 免得平台 shaping 与 canvas 度量的差异一路上累积。
-          starts: inside.map((c) => Math.round((c.left - first.left) * 100) / 100)
+        pending.push({
+          order: first.start,
+          entry: {
+            text: value.slice(first.start, last.end),
+            x: Math.round(first.left * 100) / 100,
+            width: Math.round((last.right - first.left) * 100) / 100,
+            baseline: Math.round(baseline * 100) / 100,
+            // 每个可见字符相对行首的偏移：Chrome 的真实步进，T3 之前先用它落点，
+            // 免得平台 shaping 与 canvas 度量的差异一路上累积。
+            starts: inside.map((c) => Math.round((c.left - first.left) * 100) / 100)
+          }
         });
       }
+      // 阅读序 = 字符偏移序（多列时先排完第一列再第二列；单列时与按行顶排序一致）。
+      pending.sort((a, b) => a.order - b.order);
+      for (const p of pending) out.push(p.entry);
     }
     return out;
   };  // 量文字伪元素时先把真实伪元素藏掉，否则插入的 span 会被伪元素推到它后面。
