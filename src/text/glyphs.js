@@ -302,9 +302,16 @@ export function textStrokeOf(style = {}) {
  * 元素样式 → 图集填充色。
  * background-clip:text 的字形只当遮罩用（着色器取图集 alpha），文字色是 transparent，
  * 必须用不透明色光栅化，否则遮罩全空、渐变字整条消失。
+ * -webkit-text-fill-color 在 Chrome 里覆盖 color（透明时只剩描边）；
+ * 键名三种写法都认：级联产物 WebkitTextFillColor、golden 捕获的 webkitTextFillColor、无前缀别名。
  */
 export function textFillOf(style = {}) {
-  return String(style.backgroundClip || "").includes("text") ? "#ffffff" : (style.color || "#000");
+  if (String(style.backgroundClip || "").includes("text")) return "#ffffff";
+  const fill = style.WebkitTextFillColor != null ? style.WebkitTextFillColor
+    : style.webkitTextFillColor != null ? style.webkitTextFillColor
+    : style.textFillColor;
+  if (fill != null && String(fill).trim() !== "") return String(fill);
+  return style.color || "#000";
 }
 
 export function createGlyphAtlas(options = {}) {

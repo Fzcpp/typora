@@ -47,6 +47,26 @@ test('三条属性可继承且有初始值', () => {
   assert.equal(INITIAL_STYLE.fontKerning, 'auto');
 });
 
+test('textFillOf：-webkit-text-fill-color 覆盖 color，但不压过 background-clip:text', async () => {
+  const { textFillOf } = await import('../src/text/glyphs.js');
+  assert.equal(textFillOf({ color: '#3ec6ff', WebkitTextFillColor: '#ff5a6e' }), '#ff5a6e');
+  assert.equal(textFillOf({ color: '#3ec6ff', webkitTextFillColor: '#ff5a6e' }), '#ff5a6e');
+  assert.equal(textFillOf({ color: '#3ec6ff', textFillColor: '#ff5a6e' }), '#ff5a6e', '无前缀别名');
+  assert.equal(textFillOf({ color: '#3ec6ff' }), '#3ec6ff', '未设置时回退 color');
+  assert.equal(textFillOf({ color: '#3ec6ff', WebkitTextFillColor: 'transparent' }), 'transparent', '透明 fill 只剩描边');
+  assert.equal(
+    textFillOf({ color: 'transparent', WebkitTextFillColor: 'transparent', backgroundClip: 'text' }),
+    '#ffffff',
+    'clip:text 时字形只作遮罩，必须不透明'
+  );
+});
+
+test('编译层保留 -webkit-text-fill-color（IMPLEMENTED）', () => {
+  assert.ok(IMPLEMENTED.has('WebkitTextFillColor'));
+  assert.ok(IMPLEMENTED.has('webkitTextFillColor'));
+  assert.ok(!IGNORED.has('WebkitTextFillColor'));
+});
+
 test('内核请求样式表带上三条属性（度量在请求侧读它们）', () => {
   const out = styleFor({
     fontVariantNumeric: 'tabular-nums',

@@ -46,6 +46,7 @@ export const IMPLEMENTED = new Set([
   'textShadow', 'textIndent', 'textOverflow',
   'textDecoration', 'textDecorationLine', 'textDecorationColor', 'textDecorationStyle',
   'textDecorationThickness', 'textUnderlineOffset', 'WebkitTextStroke', 'textStroke',
+  'WebkitTextFillColor', 'webkitTextFillColor', 'textFillColor',
   // SVG presentation attributes: kept in compiled rules so inline <svg> can be
   // serialized with its class fills intact (see src/page/svg-markup.js).
   'fill', 'fillOpacity', 'fillRule', 'stroke', 'strokeWidth', 'strokeLinecap', 'strokeLinejoin',
@@ -85,7 +86,6 @@ export const DEFERRED = new Set([
   // (grid-template-areas / grid-area / grid-auto-flow / place-* moved to IMPLEMENTED.)
   // Inline/text features the canvas painter does not model yet.
   'WebkitBoxOrient',
-  'WebkitTextFillColor', 'textFillColor',
   'listStylePosition', 'listStyleImage',
   'backgroundOrigin',
   // Tables, masks and multi-column layouts.

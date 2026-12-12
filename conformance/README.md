@@ -1,7 +1,8 @@
-> **当前状态（2026-12-12）**：**127/127** 用例通过；新增用例从 `next = 132` 开始编号。像素探针 63/63、运行时表 125/127（已知 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒）。
+> **当前状态（2026-12-12）**：**128/128** 用例通过；新增用例从 `next = 133` 开始编号。像素探针 63/63、运行时表 126/128（已知 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒）。
 > 本轮把 5 个机制缺口里的 4 个补齐并转正：`grid-auto-fill`（span 起点的网格跨度）、`text-decorations`（GL 装饰线 + text-shadow + stroke）、`opacity-group-transform`（组透明度隔离）、`inline-text-align-element`（block 容器里的裸 inline 元素居中）。`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察，不登记。
 > 另外，判定集读的是 Chrome 展开后的 computedStyle，覆盖不到 authored 网格语法；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 `repeat(auto-fill/auto-fit)`、`grid-template-areas`、`grid-auto-flow`、`justify-self` 等 authored CSS。
 > 新增 #131 `font-variant-numeric`：tabular/oldstyle/slashed-zero 与 kerning 开关进判定集。canvas 没有 fontVariantNumeric setter，靠「画布元素挂进文档 + 元素样式 + 重设 ctx.font」让 Skia 真整形（脱离画布恒为比例宽）；判定真值表的逐字符步进按 variant 分键，同一串文本在不同 variant 下不再互相覆盖。
+> 新增 #132 `text-fill-color`：`-webkit-text-fill-color` 覆盖 `color`、透明 fill 只剩描边进判定集（`background-clip:text` 时该属性不压过遮罩白）。渐变字那行因既有 clip:text 墨重残差（×1.19）留在用例之外，单独追踪。
 >
 
 # 机制判定集（conformance suite）

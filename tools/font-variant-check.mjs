@@ -29,7 +29,7 @@ const pixelmatch = pixelmatchModule.default || pixelmatchModule;
 const CASE = "font-variant";
 const VIEWPORT = { width: 800, height: 600 };
 const PAINT_MAX = 0.01;
-const IDS = ["w-normal", "w-tabular", "w-tabular2", "w-kern", "w-kern-none", "w-liga", "w-liga-off", "w-slashed"];
+const IDS = ["w-normal", "w-tabular", "w-tabular2", "w-kern", "w-kern-none", "w-liga", "w-liga-off", "w-slashed", "w-fillred", "w-hollow"];
 const fixtureDir = path.join(root, "tools", "fixtures", CASE);
 const buildDir = path.join(root, "out", "font-variant-check", "build");
 const pageDir = path.join(root, "out", CASE);
@@ -150,6 +150,31 @@ const checks = {
   mechanismKern: mechanism.kernNoneWider,
   pixels: percent <= PAINT_MAX * 100
 };
+// -webkit-text-fill-color 语义探针（行带内计数）：fillred 行必须以 #ff5a6e 为主墨色；
+// hollow 行 fill 透明，只剩 #f2f7ef 描边——红色像素应近零、亮描边像素应成规模。
+// 两版都测：原版不成立说明夹具失效，适配版不成立说明机制没生效。
+const bandCount = (png, box, test) => {
+  let n = 0;
+  const x0 = Math.max(0, Math.floor(box.x)), x1 = Math.min(png.width, Math.ceil(box.x + box.w));
+  const y0 = Math.max(0, Math.floor(box.y)), y1 = Math.min(png.height, Math.ceil(box.y + box.h));
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const at = (y * png.width + x) * 4;
+    if (test(png.data[at], png.data[at + 1], png.data[at + 2])) n += 1;
+  }
+  return n;
+};
+const isRed = (r, g, b) => r > 200 && g < 140 && b < 170;
+const isBrightStroke = (r, g, b) => r > 200 && g > 200 && b > 200;
+const fillProbes = {};
+for (const [label, shot] of [["Original", original], ["Typora", adapted]]) {
+  const redInFillred = bandCount(shot.png, shot.widths["w-fillred"], isRed);
+  const redInHollow = bandCount(shot.png, shot.widths["w-hollow"], isRed);
+  const strokeInHollow = bandCount(shot.png, shot.widths["w-hollow"], isBrightStroke);
+  fillProbes[label.toLowerCase() + "FillRed"] = redInFillred > 150;
+  fillProbes[label.toLowerCase() + "HollowNoRed"] = redInHollow < 10;
+  fillProbes[label.toLowerCase() + "HollowStroke"] = strokeInHollow > 100;
+}
+Object.assign(checks, fillProbes);
 console.log("[font] " + CASE + " · 逐项宽度对拍（原版 → typora）");
 for (const id of IDS) {
   console.log("  " + id.padEnd(12) + original.widths[id].w.toFixed(1).padStart(7) + " → " + adapted.widths[id].w.toFixed(1).padStart(7) + "  " + (widthChecks[id] ? "ok" : "FAIL"));
