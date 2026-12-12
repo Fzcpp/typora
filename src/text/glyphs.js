@@ -174,7 +174,17 @@ export function applyTextTransform(text, transform) {
   if (kind === "uppercase") return text.toUpperCase();
   if (kind === "lowercase") return text.toLowerCase();
   if (kind === "capitalize") {
-    return text.replace(/(^|[\s\p{P}])(\p{L})/gu, (whole, lead, ch) => lead + ch.toUpperCase());
+    // 真机 JSVM 不支持 \p{...} 属性集正则（SyntaxError: Invalid property name），手写词首判定：
+    // 词界与原正则一致（开头或空白/标点之后），标点用 ASCII + 常见 CJK 标点集近似 \p{P}。
+    const PUNCT = /[\s!"#$%&'()*+,\-.\/:;<=>?@\[\\\]\^_`{|}~，。、；：？！…·「『』」【】（）《》〈〉“”‘’]/;
+    let out = "";
+    let wordStart = true;
+    for (const ch of text) {
+      const upper = ch.toUpperCase();
+      out += wordStart && upper !== ch.toLowerCase() ? upper : ch;
+      wordStart = PUNCT.test(ch);
+    }
+    return out;
   }
   return text;
 }

@@ -43,6 +43,17 @@ node tools/build-wx.mjs sheep-sheep `
 
 复制后逐文件与临时产物做 SHA256 比对。模板工程残留的 `js/`、`images/`、`audio/` 与新包无引用时可移出工程目录（先 grep 包内确认无 `images/`、`audio/`、`js/main` 引用），移出前备份到工程同级目录，不要直接删除。
 
+**分包模式（不走 CDN，每游戏一包，2026-12-13 已验证样板）**：
+
+```powershell
+# 正式分包：JS minify + wasm Brotli（--wasm-br 需基础库 ≥2.14.0）+ 共享 three
+node tools/build-wx.mjs sheep-sheep --subpackage --minify --wasm-br --shared-three `
+  --out ../site/typora/sheep-sheep `
+  --dist out/wx-subpackage/sheep-sheep
+```
+
+产物结构：主包只有根启动器 `game.js`（调 `wx.loadSubpackage`）、共享 `shared/typora.js` runtime 与共享 `layout_kernel.wasm`；每款游戏进入 `games/<id>/`（本游戏 `game.js`、`compiled.json`、`assets/`）。`game.json` 用 `subpackages:[{name,root}]` 声明。复制到目标工程时同步更新根启动器、`game.json`、共享 runtime/wasm 与对应 `games/<id>/`，并保留目标工程的 `project.config.json` / `project.private.config.json`；从单包切换时先把根目录旧 `compiled.json` / `assets/` 移到备份，避免掩盖分包路径错误或虚增主包。规则与预算见 4.16。
+
 ### 生成入口（静态内联）
 
 `build-wx.mjs` 不再把 `game.iife.js` 当文件打进包、运行时读取，而是构建时生成临时入口 `out/.wx-entry-gen.js`（构建后自动删除）：
@@ -184,6 +195,34 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 - **net 噪音**：`get_simulator_network` 的全量输出基本是宿主上报流量（SdkReport），排查游戏请求请用针对性 grep（如 `grep -n -i error`），无匹配返回空 ≠ 网络无异常、≠ 无日志系统。
 - **点击延迟的假象**：真机上点牌后约 500ms 才看到飞行动画、且像是在此之后瞬移进槽，实测动画时钟健康（创建→首 tick 1–3ms、按 340ms 正常播完）——延迟在图片侧：ghost 用 `iconDataUrl()` 产出的 data URL 经 `wx.createImage` 异步解码，解码完成前 `bitmapForImage` 返回 null、元素不可见，牌块本体却已被拾取隐藏。修复在 compat 层：canvas 的 `toDataURL` 把产出画布登记，wx 平台 `loadImage` 命中时直接用画布作纹理源跳过解码（同为 dataURL 的卡槽图标一并受益）。连点时个别牌「出现在屏幕中央」多为发牌动画途中（牌块从中心生成点落下）被点中、起始坐标即在中央，并非渲染错位。
 - **探针级联（2026-12-13 第二段根因）**：只修解码后点牌仍延迟约 500ms。第二轮分段数据显示命中 1–2ms、ghost 在整个分发末尾才创建，差额全在创建前：HUD 数字每次点击都变必然缓存未命中，而 `src/text/measure.js` 的 DOM 探针未命中时读矩形会触发整树同步排版（真机 55–65ms/次、约 175ms/个文本，三个数字 ≈525ms）。修复：wx 平台关闭 DOM 探针（`createTextMeasure({ domProbes: platform.name !== 'wx' })`），高度指标回零走 canvas 兜底、内核省略行盒字段；浏览器路径不变。通则：无真实 DOM 的宿主上探针读矩形 = 自我触发同步排版。完整复盘见 `WX-PERFORMANCE.md` 第 2 节。
+
+### 4.16 分包规范（不走 CDN，每游戏一包）
+
+- **决策**：不使用 CDN 或远程脚本；全部内容走微信原生分包。平台硬限制：主包 ≤ 4 MB、主包+全部分包总计 ≤ 30 MB，单普通分包无单独上限。100 合 1 在此约束下是内容预算问题，不是单纯压缩问题：全部游戏代码与资源合计必须 ≤ 30 MB，平均约 300 KB/款，任何一款大游戏都要在 CI 里做体积预算门。
+- **主包单例**：根启动器只负责按当前选择调 `wx.loadSubpackage`；`shared/typora.js`（typora runtime + compat，第一轮约 607 KB 未压缩）与 `layout_kernel.wasm`（约 520 KB）只放一份。分包入口用相对路径 `require("../../shared/typora.js")` 复用，模拟器已验证该跨包 require 可行。
+- **每游戏一包**：`games/<id>/game.js` 只含本游戏代码与启动参数，`compiled.json` 与 `assets/` 归本包。`wx-globals` 的 `packageRoot` 前缀让包内仍按网页相对路径请求 `assets/...` 时能找到分包内真实路径。
+- **已验证样板（2026-12-13，模拟器）**：羊了个羊共享分包版未压缩时主包约 1128 KB、单包约 1305 KB；菜单→教程→牌局→点牌入槽全流程通过、控制台无错误。
+- **正式压缩组合（已接入构建开关）**：`node tools/build-wx.mjs <game> --subpackage --minify --wasm-br --shared-three`。① JS 由 esbuild minify（共享 runtime 与每游戏入口同一开关）；② `compiled.json` 进包时做词典编码（键换字母短码 + 重复长字符串表）再 gzip 一层（216 KB → 66 KB → 10,392 B），网页产物仍是明文 JSON，`boot.js` 对 `.gz` URL 走内置 inflate 解压后经 `decodeCompiled` 还原（单包/分包均生效，wx-smoke 与模拟器已验证）；③ wasm 先去 `name` 自定义段（约 49 KB），再用 Brotli 11 生成 `layout_kernel.wasm.br`（532 KB → 135 KB），运行时走 `WXWebAssembly.instantiate("*.wasm.br")` 原生解压；④ `--shared-three` 从游戏源码（`src/main.*`）重打游戏 bundle，`three` 及子路径 import 经插件 stub 指向主包 `shared/three.js`（全线 three 锁定 0.160.0，addons 按源码扫描自动并入共享模块）。正式样板实测：主包原始约 1,169,575 B（启动器 + minify 后共享 runtime 321,728 B（含 inflate）+ 共享 three 708,665 B + wasm.br 137,820 B）、羊分包原始 71,179 B（游戏代码 minify 后 44,775 B + gzip 后 compiled 10,392 B + assets 16,012 B），模拟器菜单→牌局→点牌入槽全流程通过。gzip 只作低版本回退，不进默认管线；JS 不做运行时解压执行。微信包 esbuild 目标统一 `es2018`：开发者工具关闭「将 JS 编译成 ES5」后预览校验按 ES2018 检查语法，ES2020 的 `?.`/`??` 会报 `Unexpected token .`（实测），必须在打包时编译掉；正式设置定为 ES5 关、SWC 开（不勾「不使用 SWC 编译脚本文件」），预览总包实测从 1,446,567 B 降到 1,241,540 B。
+- **加固配置已生成、执行待密钥**：分包 dist 根目录自动生成 `code.fortify.config.json`（每游戏 `game.js` Level 3 + 水印、共享 runtime Level 3）。实际加固需开发者工具插件或官方 CLI，并要求 MP 平台公钥与本地 `id_rsa.conf` 私钥配置（绝不进包、不进仓库）；执行前后必须做启动/帧率 A/B，未完成前不要把“已加固”写进发布结论。
+- **发布加固**：正式包在分包生成后按游戏走微信官方深度保护（核心代码 Level 3、水印），本地开发与自动门禁不跑加固；加固前后必须做启动/帧率 A/B。JS 代码包不做运行时解压执行（JSVM 禁 `Function`/`eval`）；wasm `.wasm.br` 路径已实测（见上）。
+
+### 4.17 开发者工具本地设置（正式管线定版）
+
+截图式本地设置按以下定版（2026-12-13 实测）：
+
+| 设置 | 定版 | 依据 |
+| --- | --- | --- |
+| 调试基础库 | 保持验证过的 3.18.1，不点「推送」 | 分包需 ≥2.1.0、`.wasm.br` 需 ≥2.14.0、预下载需 ≥3.4.9，3.18.1 全满足且与全部验证一致 |
+| 启用游戏深度保护配置 | 关闭（发布加固时再开） | 开启会在编译/上传时触发官方加固（需插件 + MP 公钥 + `id_rsa.conf`），没配密钥会上传失败；配置本身已由构建生成在工程根目录 |
+| 将 JS 编译成 ES5 | **关闭** | 微信包已由 esbuild 以 `es2018` 目标编译掉 `?.`/`??`，运行时不需要 ES5 降级；开着只会膨胀包体并增加转译层风险。关闭后预览校验按 ES2018 检查（这正是统一 es2018 目标的原因） |
+| 不使用 SWC 编译脚本文件 | **不勾**（继续用 SWC） | SWC 是当前默认且全部验证基于它；勾上回退 Babel 老管线，编译更慢、无收益 |
+| 上传代码时自动压缩脚本文件 | 正式构建关闭 | 构建期已 `--minify`，上传侧再压一遍是重复处理；未 minify 的开发包可开着 |
+| 使用本地的插件 | 不勾 | 未自研插件 |
+| 不校验合法域名 / TLS 证书 | 开发勾选，提审前取消 | 调试便利项，正式版必须走合法域名配置 |
+| 预览时主包/分包上限调为 8M | 不勾 | 主包约 1.17 MB、分包约 74 KB，远低于 4 MB 上限；此项只放宽预览，不改变正式版限制 |
+| 数据预拉取 / 自定义处理命令 / Less @plugin / 静态资源服务器 | 全部不勾 | 本管线都不用 |
+
+改动任一开关后必须复跑模拟器全流程 + 真机预览再下结论（本节 ES5 关闭的实测：预览总包 1,446,567 B → 1,241,540 B，模拟器全流程通过）。
 
 ## 5. 真机模拟器冒烟清单（建议门）
 

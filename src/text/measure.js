@@ -16,7 +16,18 @@ const transformText = (text, mode) => {
   if (!mode || mode === "none") return value;
   if (mode === "uppercase") return value.toUpperCase();
   if (mode === "lowercase") return value.toLowerCase();
-  if (mode === "capitalize") return value.replace(/(^|\s)(\p{L})/gu, (all, lead, ch) => lead + ch.toUpperCase());
+  if (mode === "capitalize") {
+    // 真机 JSVM 不支持 \p{...} 属性集正则（SyntaxError: Invalid property name），手写词首判定：
+    // 词界与原正则一致（开头或空白之后），大小写字母用 toUpper/Lower 不等判定。
+    let out = "";
+    let wordStart = true;
+    for (const ch of value) {
+      const upper = ch.toUpperCase();
+      out += wordStart && upper !== ch.toLowerCase() ? upper : ch;
+      wordStart = /\s/.test(ch);
+    }
+    return out;
+  }
   return value;
 };
 const createMeasureCanvas = () => {

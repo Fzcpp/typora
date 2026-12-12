@@ -193,8 +193,8 @@ export function installWxGlobals(wx, options = {}) {
     // 二进制按干净扩展名判定（URL 可带 ?v= 缓存串）：.glb 等按文本读回会被 UTF-8
     // 解码毁掉字节（真机实测 GLB 加载失败后回退 wx.request 报 invalid url）。
     const cleanHref = href.split(/[?#]/)[0];
-    const binary = /\.(wasm|glb|png|jpe?g|gif|webp|mp3|wav|ogg|bin)$/i.test(cleanHref) || requestOptions.binary === true;
-    const local = readPackaged(wx, href, binary);
+    const binary = /\.(wasm|glb|png|jpe?g|gif|webp|mp3|wav|ogg|bin|gz)$/i.test(cleanHref) || requestOptions.binary === true;
+    const local = readPackaged(wx, href, binary, options.packageRoot);
     if (local !== undefined) {
       return makeResponse(200, local, binary);
     }
@@ -324,14 +324,17 @@ function makeResponse(status, data, binary) {
   };
 }
 
-function readPackaged(wx, url, binary) {
+function readPackaged(wx, url, binary, packageRoot = "") {
   if (/^https?:/i.test(url)) return undefined;
   const fs = typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
   if (!fs) return undefined;
   // 游戏资源 URL 常带 ?v= 缓存串（stage 按内容哈希生成），包内文件名不含查询串，
   // 真机 FS 按带查询串的名字读必失败并误回退到 wx.request 报 invalid url（实测）。
   const bare = String(url).split(/[?#]/)[0].replace(/^\.\//, '').replace(/^\/+/, '');
-  const candidates = [bare, "./" + bare];
+  const prefix = String(packageRoot || "").replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+  // 分包内游戏仍按网页相对路径请求 assets/...；包内真实路径带分包根目录。
+  // 已带根目录的 compiledUrl 先在前命中，重复前缀候选只是无害尝试。
+  const candidates = prefix ? [bare, "./" + bare, `${prefix}/${bare}`, `./${prefix}/${bare}`] : [bare, "./" + bare];
   for (const file of candidates) {
     try {
       return fs.readFileSync(file, binary ? undefined : 'utf8');
