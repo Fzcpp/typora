@@ -3,6 +3,6 @@ body{margin:0;background:#0b0f14;font:14px sans-serif;color:#f2f7ef}
 .panel svg{vertical-align:middle;margin-right:12px}
 #i2{width:72px;height:72px}
 #i3{width:96px;height:96px}
-#host{display:inline-block;vertical-align:middle}
+#host{display:inline}
 .runtime-fill{fill:#3ec6ff}
 .static-fill{fill:#ff5a6e}

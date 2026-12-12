@@ -1250,7 +1250,7 @@ impl<'a> Engine<'a> {
         // - inline-flex / inline-grid：取**第一个 item** 的基线（flex 规范如此）；
         // - 有文本的 inline-block：取它第一行的基线（含半行距）；
         // - 都没文本：底外边距边。
-        let ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
+        let mut ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
             let mut item_base = outer_h;
             let entries = self.inline_of(kid);
             for entry in entries {
@@ -1321,6 +1321,23 @@ impl<'a> Engine<'a> {
                 None => outer_h,
             }
         };
+        let mut line_metrics = line_metrics;
+        let mut valign = style::keyword(&kid_style, "verticalAlign", "baseline").to_string();
+        // 嵌套行内扁平化（单子情形）：display:inline 包装本身不建行盒（CSS 行内盒扁平化），
+        // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
+        // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
+        // 在这里按 span 自己的小行盒排会整体偏低一截。
+        if self.display_of(kid) == "inline" && self.nodes[kid].text.trim().is_empty() {
+            let kids: Vec<usize> = self.kids_of(kid).into_iter()
+                .filter(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k))
+                .collect();
+            if kids.len() == 1 && self.display_of(kids[0]).contains("inline") {
+                let inner = self.inline_element_item(kids[0], cw, ch, font_size, base);
+                ascent = kid_border.top + kid_padding.top + inner.ascent;
+                valign = inner.valign;
+                line_metrics = None;
+            }
+        }
         InlineItem {
             index: Some(kid),
             is_space: false,
@@ -1329,7 +1346,7 @@ impl<'a> Engine<'a> {
             descent: (outer_h - ascent).max(0.0),
             margin_left: kid_margin.left,
             margin_right: kid_margin.right,
-            valign: style::keyword(&kid_style, "verticalAlign", "baseline").to_string(),
+            valign,
             line_metrics,
             run: None,
             start: 0,
