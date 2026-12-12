@@ -484,6 +484,7 @@ const MASK_FRAGMENT = [
   "uniform vec4 u_rect;",
   "uniform vec2 u_canvas;",
   "uniform float u_repeat;",
+  "uniform float u_luminance;",
   "in vec2 v_uv;",
   "out vec4 outColor;",
   "void main() {",
@@ -493,7 +494,10 @@ const MASK_FRAGMENT = [
   "  float m = 1.0;",
   "  if (u_repeat > 0.5) { muv = fract(muv); }",
   "  else if (muv.x < 0.0 || muv.x > 1.0 || muv.y < 0.0 || muv.y > 1.0) { m = 0.0; }",
-  "  if (m > 0.0) m = texture(u_mask, muv).a;",
+  "  if (m > 0.0) {",
+  "    vec4 mk = texture(u_mask, muv);",
+  "    m = u_luminance > 0.5 ? mk.a * dot(mk.rgb, vec3(0.2126, 0.7152, 0.0722)) : mk.a;",
+  "  }",
   "  vec4 src = texture(u_tex, v_uv);",
   "  outColor = vec4(src.rgb * m, src.a * m);",
   "}"
@@ -1769,6 +1773,7 @@ export function createRectRenderer(gl, width, height) {
       rect: gl.getUniformLocation(programHandle, "u_rect"),
       canvas: gl.getUniformLocation(programHandle, "u_canvas"),
       repeat: gl.getUniformLocation(programHandle, "u_repeat"),
+      luminance: gl.getUniformLocation(programHandle, "u_luminance"),
       pos: gl.getAttribLocation(programHandle, "a_pos")
     };
     return maskProgram;
@@ -1852,6 +1857,7 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform4f(state.rect, rect[0], rect[1], Math.max(1e-4, rect[2]), Math.max(1e-4, rect[3]));
     gl.uniform2f(state.canvas, width, height);
     gl.uniform1f(state.repeat, mask.repeat ? 1 : 0);
+    gl.uniform1f(state.luminance, mask.luminance ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.activeTexture(gl.TEXTURE0);
     applyBlend();
@@ -2126,6 +2132,11 @@ export function createRectRenderer(gl, width, height) {
   // 存整屏 RGBA 太浪费（1440×900 一张 5MB，11 段就 57MB）。
   const captureLayer = (region, reuse) => {
     if (!layerTarget) return null;
+    // 捕获前先把组栈/ownGroup 冲刷进图层：段尾若还有开着的 opacity/mask 组，
+    // 内容还留在组 FBO 里，直接拷图层会把段尾元素吞掉（mask 最后一行整行消失）。
+    sealAllOwnGroups();
+    while (groups.length) popLevel();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
     const [x, y, w, h] = region;
     if (!(w > 0 && h > 0)) return null;
     let texture = reuse || null;

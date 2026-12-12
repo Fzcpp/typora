@@ -13,3 +13,13 @@ body{margin:0;background:#0b0f14;font:26px/34px Arial,sans-serif;color:#f2f7ef}
   -webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
 .dimwrap{margin-top:14px;padding:10px;background:#26333f}
 .opacitykid{opacity:.42;color:#3ec6ff;height:36px;line-height:36px}
+.multi{height:44px;line-height:44px;margin-top:14px;padding:0 12px;background:#ff5a6e;color:#ffffff;
+  -webkit-mask-image:linear-gradient(90deg,#000 55%,transparent),radial-gradient(circle at 30% 50%,#000 40%,transparent 75%);
+  mask-image:linear-gradient(90deg,#000 55%,transparent),radial-gradient(circle at 30% 50%,#000 40%,transparent 75%);
+  -webkit-mask-composite:source-in;mask-composite:intersect}
+.lum{height:44px;line-height:44px;margin-top:14px;padding:0 12px;background:#f2f7ef;color:#10200f;
+  -webkit-mask-image:linear-gradient(90deg,#fff,#000);mask-image:linear-gradient(90deg,#fff,#000);
+  -webkit-mask-mode:luminance;mask-mode:luminance}
+.rep{height:44px;line-height:44px;margin-top:14px;padding:0;background:#3ec6ff;color:#10200f;
+  -webkit-mask-image:repeating-linear-gradient(90deg,#000 0 12px,transparent 12px 24px);
+  mask-image:repeating-linear-gradient(90deg,#000 0 12px,transparent 12px 24px)}

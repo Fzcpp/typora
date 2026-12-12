@@ -26,7 +26,7 @@ const pixelmatch = pixelmatchModule.default || pixelmatchModule;
 const CASE = "mask-fade";
 const VIEWPORT = { width: 800, height: 600 };
 const PAINT_MAX = 0.01;
-const IDS = ["m-fade", "m-radial", "m-url", "m-dim", "m-opacity"];
+const IDS = ["m-fade", "m-radial", "m-url", "m-dim", "m-opacity", "m-multi", "m-lum", "m-rep"];
 const fixtureDir = path.join(root, "tools", "fixtures", CASE);
 const buildDir = path.join(root, "out", "mask-check", "build");
 const pageDir = path.join(root, "out", CASE);
@@ -153,13 +153,23 @@ const probesFor = (shot, prefix) => {
   const fade = box("m-fade");
   const radial = box("m-radial");
   const url = box("m-url");
+  const multi = box("m-multi");
+  const lum = box("m-lum");
+  const rep = box("m-rep");
   return {
     [prefix + "FadeLeftVisible"]: !closeColor(sample(shot.png, fade.x + 24, fade.y + fade.h / 2), PANEL, 30),
     [prefix + "FadeRightGone"]: closeColor(sample(shot.png, fade.x + fade.w - 14, fade.y + fade.h / 2), PANEL, 34),
     [prefix + "RadialCenterVisible"]: !closeColor(sample(shot.png, radial.x + radial.w / 2, radial.y + radial.h / 2), PANEL, 30),
     [prefix + "RadialCornerGone"]: closeColor(sample(shot.png, radial.x + 6, radial.y + 6), PANEL, 34),
     [prefix + "UrlLeftVisible"]: sample(shot.png, url.x + 24, url.y + url.h / 2)[0] > 180,
-    [prefix + "UrlRightGone"]: closeColor(sample(shot.png, url.x + 220, url.y + url.h / 2), PANEL, 34)
+    [prefix + "UrlRightGone"]: closeColor(sample(shot.png, url.x + 220, url.y + url.h / 2), PANEL, 34),
+    [prefix + "MultiOverlapVisible"]: !closeColor(sample(shot.png, multi.x + multi.w * 0.3, multi.y + multi.h / 2), PANEL, 30),
+    [prefix + "MultiRightGone"]: closeColor(sample(shot.png, multi.x + multi.w - 14, multi.y + multi.h / 2), PANEL, 34),
+    [prefix + "LumLeftVisible"]: !closeColor(sample(shot.png, lum.x + 24, lum.y + lum.h / 2), PANEL, 30),
+    [prefix + "LumRightGone"]: closeColor(sample(shot.png, lum.x + lum.w - 14, lum.y + lum.h / 2), PANEL, 34),
+    [prefix + "RepStripeOn"]: !closeColor(sample(shot.png, rep.x + 6, rep.y + 6), PANEL, 30),
+    [prefix + "RepStripeOff"]: closeColor(sample(shot.png, rep.x + 18, rep.y + 6), PANEL, 34),
+    [prefix + "RepStripeOn2"]: !closeColor(sample(shot.png, rep.x + 30, rep.y + 6), PANEL, 30)
   };
 };
 Object.assign(checks, probesFor(original, "original"), probesFor(adapted, "typora"));

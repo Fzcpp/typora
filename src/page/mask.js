@@ -1,11 +1,11 @@
 /**
  * CSS mask 解析与光栅化（场景绘制端用）。
  *
- * v1 支持：mask-image / -webkit-mask-image 的 linear-gradient、radial-gradient 与 url()，
- * alpha 模式（mask-mode 的默认匹配源：渐变/图片都按 alpha），mask-size（auto/px/%/cover/contain）、
- * mask-position（关键字与长度/百分比）、mask-repeat（repeat 与 no-repeat，其余按 repeat 近似）、
- * mask-origin（border-box 默认 / padding-box / content-box）。多层 mask 只取第一层。
- * repeating-* 渐变按普通渐变处理（已知简化）。
+ * 支持：mask-image / -webkit-mask-image 的 linear-gradient、radial-gradient（含 repeating）、
+ * url()，mask-size（auto/px/%/cover/contain）、mask-position（关键字与长度/百分比）、
+ * mask-repeat（repeat/no-repeat）、mask-origin（border-box 默认/padding-box/content-box）、
+ * mask-composite（add/intersect/subtract，exclude 近似为 add）、mask-mode（alpha/luminance）。
+ * 多层 mask 合成一张遮罩画布（各层共用第一层的 size/position/repeat 值）。
  */
 
 const splitTop = (text) => {
@@ -44,23 +44,64 @@ const unquote = (value) => {
   return text;
 };
 
-/** 取第一层 mask-image 并分类。 */
-export function maskImageOf(style = {}) {
+const splitLayers = (value) => {
+  const text = String(value || "").trim();
+  if (!text || text === "none") return [];
+  const out = [];
+  let depth = 0;
+  let buffer = "";
+  for (const ch of text) {
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    if (ch === "," && depth === 0) { out.push(buffer.trim()); buffer = ""; }
+    else buffer += ch;
+  }
+  if (buffer.trim()) out.push(buffer.trim());
+  return out.filter(Boolean);
+};
+
+const classifyLayer = (layer) => {
+  const text = String(layer || "").trim();
+  if (!text || text === "none") return null;
+  const url = /^url\(([\s\S]*)\)$/i.exec(text);
+  if (url) return { kind: "url", url: unquote(url[1]) };
+  if (/gradient\(/i.test(text)) return { kind: "gradient", css: text };
+  const grad = /(?:repeating-)?(?:linear|radial)-gradient\([\s\S]*\)/i.exec(text);
+  if (grad) return { kind: "gradient", css: grad[0] };
+  const urlAny = /url\(([^)]*)\)/i.exec(text);
+  if (urlAny) return { kind: "url", url: unquote(urlAny[1]) };
+  return null;
+};
+
+/** 全部 mask 层（逗号分隔），按声明顺序；简写里混着 position/size 的从每层里提取图像部分。 */
+export function maskLayersOf(style = {}) {
   const candidates = [style.maskImage, style.WebkitMaskImage, style.mask, style.WebkitMask];
   for (const candidate of candidates) {
     if (candidate == null || String(candidate).trim() === "") continue;
-    const layer = firstLayer(candidate);
-    if (!layer || layer === "none") continue;
-    const url = /^url\(([\s\S]*)\)$/i.exec(layer);
-    if (url) return { kind: "url", url: unquote(url[1]) };
-    if (/gradient\(/i.test(layer)) return { kind: "gradient", css: layer };
-    // 简写里可能混着 position/size/repeat：从 token 里找梯度或 url
-    const grad = /(?:repeating-)?(?:linear|radial)-gradient\([\s\S]*\)/i.exec(layer);
-    if (grad) return { kind: "gradient", css: grad[0] };
-    const urlAny = /url\(([^)]*)\)/i.exec(layer);
-    if (urlAny) return { kind: "url", url: unquote(urlAny[1]) };
+    const layers = splitLayers(candidate).map(classifyLayer).filter(Boolean);
+    if (layers.length) return layers;
   }
-  return null;
+  return [];
+}
+
+/** 取第一层 mask-image 并分类（兼容旧调用）。 */
+export function maskImageOf(style = {}) {
+  const layers = maskLayersOf(style);
+  return layers.length ? layers[0] : null;
+}
+
+/** mask-composite：add（默认）/ intersect / subtract；exclude 按 add 近似（纯 alpha 遮罩下少见）。 */
+export function maskCompositeOf(style = {}) {
+  const raw = String(style.maskComposite || style.WebkitMaskComposite || "").toLowerCase();
+  if (raw.includes("intersect") || raw.includes("source-in")) return "intersect";
+  if (raw.includes("subtract") || raw.includes("source-out")) return "subtract";
+  return "add";
+}
+
+/** mask-mode：luminance 或 alpha（默认按源匹配：渐变/图片皆 alpha）。 */
+export function maskModeOf(style = {}) {
+  const raw = String(style.maskMode || style.WebkitMaskMode || style.maskType || "").toLowerCase();
+  return raw.includes("luminance") ? "luminance" : "alpha";
 }
 
 const DIRECTIONS = { top: 0, right: 90, bottom: 180, left: 270 };
@@ -120,24 +161,30 @@ export function parseMaskGradient(css) {
   }
   for (let i = 1; i < parts.length; i++) stops.push(parts[i]);
   if (!stops.length) return null;
-  const parsed = stops.map((stop) => {
-    const tokens = splitTop(stop);
-    // 色标 = 颜色 + 可选位置；颜色可能是 rgb(...) 函数（含空格）。
+  const parsed = [];
+  for (const stop of stops) {
     const text = String(stop).trim();
     const colorMatch = /^#[0-9a-fA-F]{3,8}|^rgba?\([^)]*\)|^hsla?\([^)]*\)|^[a-zA-Z]+/.exec(text);
-    if (!colorMatch) return null;
+    if (!colorMatch) continue;
     const color = colorMatch[0];
     const rest = text.slice(color.length).trim();
-    const posToken = rest.split(/\s+/)[0];
-    let offset = null;
-    if (posToken && /^-?[\d.]+%$/.test(posToken)) offset = Number.parseFloat(posToken) / 100;
-    else if (posToken && /^-?[\d.]+(?:px|em)?$/.test(posToken)) offset = { px: Number.parseFloat(posToken) };
-    void tokens;
-    return { offset, color };
-  }).filter(Boolean);
+    const posTokens = rest.split(/\s+/).filter((t) => /^-?[\d.]+(?:%|px|em)?$/.test(t));
+    if (!posTokens.length) {
+      parsed.push({ offset: null, color });
+      continue;
+    }
+    // 双位置语法（color pos1 pos2）= 同色在 pos1~pos2 间纯色：展开成两个 stop。
+    for (const posToken of posTokens.slice(0, 2)) {
+      let offset = null;
+      if (/^-?[\d.]+%$/.test(posToken)) offset = Number.parseFloat(posToken) / 100;
+      else offset = { px: Number.parseFloat(posToken) };
+      parsed.push({ offset, color });
+    }
+  }
   if (!parsed.length) return null;
   return {
     type: match[1].toLowerCase().startsWith("radial") ? "radial" : "linear",
+    repeating: match[1].toLowerCase().startsWith("repeating"),
     angle,
     shape,
     center,
@@ -167,6 +214,25 @@ export function fillStopOffsets(stops, lineLength) {
   }
   for (let i = 1; i < out.length; i++) out[i].offset = Math.max(out[i].offset, out[i - 1].offset);
   return out;
+}
+
+/** repeating 渐变：把一个周期内的 stops 平铺到 [0,1]（周期 = 首尾色标距离）。 */
+export function expandRepeatingStops(stops) {
+  if (!stops.length) return stops;
+  const first = stops[0].offset;
+  const last = stops[stops.length - 1].offset;
+  const period = last - first;
+  if (!(period > 0)) return stops;
+  const out = [];
+  for (let base = first; base < 1; base += period) {
+    for (const stop of stops) {
+      const offset = stop.offset + (base - first);
+      if (offset > 1) break;
+      out.push({ offset, color: stop.color });
+    }
+    if (base + period >= 1) break;
+  }
+  return out.length ? out : stops;
 }
 
 const lengthOf = (token, base) => {
@@ -290,7 +356,9 @@ export function rasterizeMaskGradient(css, width, height) {
     const cx = w / 2;
     const cy = h / 2;
     const grad = ctx.createLinearGradient(cx - (dx * len) / 2, cy - (dy * len) / 2, cx + (dx * len) / 2, cy + (dy * len) / 2);
-    for (const stop of fillStopOffsets(parsed.stops, len)) grad.addColorStop(Math.min(1, Math.max(0, stop.offset)), stop.color);
+    let stops = fillStopOffsets(parsed.stops, len);
+    if (parsed.repeating) stops = expandRepeatingStops(stops);
+    for (const stop of stops) grad.addColorStop(Math.min(1, Math.max(0, stop.offset)), stop.color);
     ctx.fillStyle = grad;
   } else {
     let cf = [0.5, 0.5];
@@ -308,7 +376,9 @@ export function rasterizeMaskGradient(css, width, height) {
       ? null
       : ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.hypot(farX, farY));
     if (grad) {
-      for (const stop of fillStopOffsets(parsed.stops, Math.hypot(farX, farY))) {
+      let stops = fillStopOffsets(parsed.stops, Math.hypot(farX, farY));
+      if (parsed.repeating) stops = expandRepeatingStops(stops);
+      for (const stop of stops) {
         grad.addColorStop(Math.min(1, Math.max(0, stop.offset)), stop.color);
       }
       ctx.fillStyle = grad;
@@ -318,7 +388,9 @@ export function rasterizeMaskGradient(css, width, height) {
       ctx.translate(cx, cy);
       ctx.scale(1, farY / Math.max(1, farX));
       const egrad = ctx.createRadialGradient(0, 0, 0, 0, 0, farX);
-      for (const stop of fillStopOffsets(parsed.stops, farX)) {
+      let stops = fillStopOffsets(parsed.stops, farX);
+      if (parsed.repeating) stops = expandRepeatingStops(stops);
+      for (const stop of stops) {
         egrad.addColorStop(Math.min(1, Math.max(0, stop.offset)), stop.color);
       }
       ctx.fillStyle = egrad;
@@ -329,6 +401,43 @@ export function rasterizeMaskGradient(css, width, height) {
     }
   }
   ctx.fillRect(0, 0, w, h);
+  return canvas;
+}
+
+/**
+ * 把各层遮罩画布按 mask-composite 合成一张 origin 尺寸的画布。
+ * layerCanvases: [{canvas, x, y, repeat}]（repeat 时用 pattern 平铺整块）。
+ * add → lighter（alpha 并集近似）、intersect → destination-in、subtract → destination-out。
+ */
+export function compositeMaskCanvases(layerCanvases, composite, width, height) {
+  if (typeof document === "undefined" || !layerCanvases.length) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(width));
+  canvas.height = Math.max(1, Math.round(height));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const opFor = (index) => {
+    if (index === 0) return "source-over";
+    if (composite === "intersect") return "destination-in";
+    if (composite === "subtract") return "destination-out";
+    return "lighter";
+  };
+  layerCanvases.forEach((layer, index) => {
+    ctx.globalCompositeOperation = opFor(index);
+    if (layer.repeat && ctx.createPattern) {
+      const pattern = ctx.createPattern(layer.canvas, "repeat");
+      if (pattern) {
+        if (typeof pattern.setTransform === "function") {
+          try { pattern.setTransform(new DOMMatrix().translate(layer.x, layer.y)); } catch { /* 老引擎 */ }
+        }
+        ctx.fillStyle = pattern;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        return;
+      }
+    }
+    ctx.drawImage(layer.canvas, layer.x, layer.y);
+  });
+  ctx.globalCompositeOperation = "source-over";
   return canvas;
 }
 

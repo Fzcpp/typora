@@ -10,7 +10,7 @@ import { parseColorAlpha } from "../background.js";
 import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
 import { svgMarkupOf } from "./svg-markup.js";
-import { maskImageOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient } from "./mask.js";
+import { maskLayersOf, maskCompositeOf, maskModeOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient, compositeMaskCanvases } from "./mask.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const EMPTY_CHAIN = [];
@@ -201,7 +201,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   };
 
   // ---- CSS mask（场景侧）：解析 + 纹理 + 组链描述符 ----
-  // 渐变遮罩一次性光栅成画布纹理按 (css+tile 尺寸) 缓存；url 遮罩走图片缓存（异步解码）。
+  // 多层遮罩合成一张 origin 尺寸的画布（各层按 composite 叠）；url 层走图片缓存异步解码，
+  // 全部就绪前纹理保持空（渲染器按无遮罩透传，解码完成后自动生效）。
   const maskTextureCache = new Map();
   const invertWorld = (m) => {
     const det = m[0] * m[3] - m[1] * m[2];
@@ -215,57 +216,75 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     return new Float32Array([ia, ib, 0, ic, id, 0, ie, if_, 1]);
   };
   const maskDescriptorOf = (node, style, geometry, world) => {
-    const parsed = maskImageOf(style);
-    if (!parsed) return null;
+    const layers = maskLayersOf(style);
+    if (!layers.length) return null;
     const insets = maskOriginInsets(style);
     const origin = [
       geometry[0] + insets[0], geometry[1] + insets[1],
       Math.max(0, geometry[2] - insets[0] - insets[2]), Math.max(0, geometry[3] - insets[1] - insets[3])
     ];
     if (origin[2] <= 0 || origin[3] <= 0) return null;
-    let natural = null;
-    if (parsed.kind === "url") {
-      const entry = textureForImage(parsed.url);
-      if (entry && entry.image.complete && entry.image.naturalWidth) {
-        natural = [entry.image.naturalWidth, entry.image.naturalHeight];
-      }
-    }
-    const tile = resolveMaskTile(style, [origin[2], origin[3]], natural);
     const inv = invertWorld(world);
     if (!inv) return null;
     return {
       key: node,
-      kind: parsed.kind,
-      css: parsed.kind === "gradient" ? parsed.css : null,
-      url: parsed.kind === "url" ? parsed.url : null,
+      layers: layers.map((layer) => ({ ...layer, tile: null })),
+      composite: maskCompositeOf(style),
+      luminance: maskModeOf(style) === "luminance",
+      style,
+      originSize: [origin[2], origin[3]],
       texture: null,
       inv,
-      rect: [origin[0] + tile.x, origin[1] + tile.y, tile.w, tile.h],
-      repeat: tile.repeat
+      rect: origin,
+      repeat: false
     };
+  };
+  const layerTileOf = (descriptor, layer) => {
+    if (layer.tile) return layer.tile;
+    let natural = null;
+    if (layer.kind === "url") {
+      const entry = textureForImage(layer.url);
+      if (entry && entry.image.complete && entry.image.naturalWidth) {
+        natural = [entry.image.naturalWidth, entry.image.naturalHeight];
+      }
+    }
+    layer.tile = resolveMaskTile(descriptor.style, descriptor.originSize, natural);
+    return layer.tile;
   };
   const resolveMaskTexture = (descriptor) => {
     if (!descriptor || descriptor.texture) return descriptor ? descriptor.texture : null;
-    if (descriptor.kind === "gradient") {
-      const key = descriptor.css + "|" + Math.round(descriptor.rect[2]) + "x" + Math.round(descriptor.rect[3]);
-      let cached = maskTextureCache.get(key);
-      if (!cached) {
-        const canvas = rasterizeMaskGradient(descriptor.css, descriptor.rect[2], descriptor.rect[3]);
-        if (!canvas) return null;
-        cached = renderer.createTexture(canvas);
-        maskTextureCache.set(key, cached);
-      }
-      descriptor.texture = cached;
-    } else if (descriptor.kind === "url") {
-      const entry = textureForImage(descriptor.url);
-      if (entry && entry.image.complete && entry.image.naturalWidth) {
-        if (!entry.texture) {
-          entry.texture = renderer.createTexture(entry.image);
-          entry.natural = [entry.image.naturalWidth, entry.image.naturalHeight];
+    const layerCanvases = [];
+    for (const layer of descriptor.layers) {
+      const tile = layerTileOf(descriptor, layer);
+      if (layer.kind === "gradient") {
+        const key = "g|" + layer.css + "|" + tile.w + "x" + tile.h;
+        let canvas = maskTextureCache.get(key);
+        if (!canvas) {
+          canvas = rasterizeMaskGradient(layer.css, tile.w, tile.h);
+          if (!canvas) return null;
+          if (maskTextureCache.size > 128) maskTextureCache.clear();
+          maskTextureCache.set(key, canvas);
         }
-        descriptor.texture = entry.texture;
+        layerCanvases.push({ canvas, x: tile.x, y: tile.y, repeat: tile.repeat });
+      } else {
+        const entry = textureForImage(layer.url);
+        if (!entry || !entry.image.complete || !entry.image.naturalWidth) return null;
+        const key = "u|" + layer.url + "|" + tile.w + "x" + tile.h;
+        let canvas = maskTextureCache.get(key);
+        if (!canvas) {
+          canvas = document.createElement("canvas");
+          canvas.width = tile.w;
+          canvas.height = tile.h;
+          canvas.getContext("2d").drawImage(entry.image, 0, 0, tile.w, tile.h);
+          if (maskTextureCache.size > 128) maskTextureCache.clear();
+          maskTextureCache.set(key, canvas);
+        }
+        layerCanvases.push({ canvas, x: tile.x, y: tile.y, repeat: tile.repeat });
       }
     }
+    const combined = compositeMaskCanvases(layerCanvases, descriptor.composite, descriptor.originSize[0], descriptor.originSize[1]);
+    if (!combined) return null;
+    descriptor.texture = renderer.createTexture(combined);
     return descriptor.texture;
   };
   const resolveChainTextures = (chain) => {

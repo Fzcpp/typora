@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { maskImageOf, parseMaskGradient, fillStopOffsets, resolveMaskTile, maskOriginInsets } from '../src/page/mask.js';
+import { maskImageOf, maskLayersOf, maskCompositeOf, maskModeOf, parseMaskGradient, fillStopOffsets, expandRepeatingStops, resolveMaskTile, maskOriginInsets } from '../src/page/mask.js';
 import { IMPLEMENTED } from '../compat/src/css/properties.js';
 
 test('maskImageOf：长属性、简写与无前缀回退', () => {
@@ -60,6 +60,35 @@ test('maskOriginInsets：border-box 默认零内缩', () => {
   assert.deepEqual(maskOriginInsets(style), [0, 0, 0, 0]);
   assert.deepEqual(maskOriginInsets({ ...style, maskOrigin: 'padding-box' }), [2, 3, 0, 0]);
   assert.deepEqual(maskOriginInsets({ ...style, maskOrigin: 'content-box' }), [12, 8, 0, 0]);
+});
+
+test('maskLayersOf：多层拆分与 composite/mode 解析', () => {
+  const style = {
+    maskImage: 'linear-gradient(90deg,#000 55%,transparent), radial-gradient(circle,#000,transparent)',
+    maskComposite: 'intersect',
+    maskMode: 'luminance'
+  };
+  const layers = maskLayersOf(style);
+  assert.equal(layers.length, 2);
+  assert.equal(layers[0].kind, 'gradient');
+  assert.equal(layers[1].kind, 'gradient');
+  assert.equal(maskCompositeOf(style), 'intersect');
+  assert.equal(maskCompositeOf({ WebkitMaskComposite: 'source-in' }), 'intersect');
+  assert.equal(maskCompositeOf({}), 'add');
+  assert.equal(maskModeOf(style), 'luminance');
+  assert.equal(maskModeOf({}), 'alpha');
+});
+
+test('expandRepeatingStops：周期平铺到 [0,1]', () => {
+  const stops = expandRepeatingStops([
+    { offset: 0, color: '#000' },
+    { offset: 0.25, color: '#000' },
+    { offset: 0.25, color: 'transparent' },
+    { offset: 0.5, color: 'transparent' }
+  ]);
+  assert.deepEqual(stops.map((s) => s.offset), [0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1]);
+  const rep = parseMaskGradient('repeating-linear-gradient(90deg, #000 0 12px, transparent 12px 24px)');
+  assert.equal(rep.repeating, true);
 });
 
 test('编译层把 mask 家族归入 IMPLEMENTED', () => {
