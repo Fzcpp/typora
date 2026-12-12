@@ -157,6 +157,69 @@ test('命名线：repeat 里的线名随重复展开', () => {
   assert.equal(boxes[0].x, 200, '第三个重复单元前的 cell 线');
 });
 
+const layoutNested = (subStyle, subCells, outerStyle, width = 300, height = 120) => {
+  const cells = subCells.map((style) => node('div', { width: 'auto', height: '20px', ...style }));
+  const sub = node('div', { display: 'grid', ...subStyle }, cells);
+  const body = node('body', { width: width + 'px', height: height + 'px', margin: '0px' }, [
+    node('div', { display: 'grid', width: width + 'px', ...outerStyle }, [sub])
+  ]);
+  const response = kernel.layout(buildRequest(body, { width, height }));
+  applyBoxes(body, response);
+  return { sub: sub.layout, cells: cells.map((cell) => cell.layout) };
+};
+
+test('subgrid：列轴继承父轨道尺寸与位置', () => {
+  const { sub, cells } = layoutNested(
+    { gridColumnStart: '2', gridColumnEnd: '4', gridRowStart: '1', gridTemplateColumns: 'subgrid', gridTemplateRows: '40px' },
+    [{}, {}],
+    { gridTemplateColumns: '100px 100px 100px', gridTemplateRows: '40px 40px' }
+  );
+  assert.deepEqual([sub.x, sub.w], [100, 200], '子容器占父第二~三列');
+  assert.deepEqual([cells[0].x, cells[0].w], [100, 100]);
+  assert.deepEqual([cells[1].x, cells[1].w], [200, 100]);
+});
+
+test('subgrid：行轴继承父轨道', () => {
+  const { sub, cells } = layoutNested(
+    { gridRowStart: '2', gridRowEnd: '4', gridColumnStart: '1', gridTemplateRows: 'subgrid', gridTemplateColumns: '100px' },
+    [{ height: 'auto' }, { height: 'auto' }],
+    { gridTemplateColumns: '100px', gridTemplateRows: '40px 40px 40px' }
+  );
+  assert.deepEqual([sub.y, sub.h], [40, 80], '子容器占父第二~三行');
+  assert.deepEqual([cells[0].y, cells[0].h], [40, 40]);
+  assert.deepEqual([cells[1].y, cells[1].h], [80, 40]);
+});
+
+test('subgrid：命名线随切片继承（子项按父线名放置）', () => {
+  const { cells } = layoutNested(
+    { gridColumnStart: '2', gridColumnEnd: '4', gridRowStart: '1', gridTemplateColumns: 'subgrid', gridTemplateRows: '40px' },
+    [{ gridColumnStart: 'c' }],
+    { gridTemplateColumns: '[a] 100px [b] 100px [c] 100px', gridTemplateRows: '40px' }
+  );
+  assert.equal(cells[0].x, 200, 'c 线在子网格内是第二条轨道起点');
+});
+
+test('subgrid：双轴同时继承', () => {
+  const { cells } = layoutNested(
+    {
+      gridColumnStart: '2', gridColumnEnd: '4', gridRowStart: '2', gridRowEnd: '4',
+      gridTemplateColumns: 'subgrid', gridTemplateRows: 'subgrid'
+    },
+    [{ gridColumnStart: '2', gridRowStart: '2' }],
+    { gridTemplateColumns: '100px 100px 100px', gridTemplateRows: '40px 40px 40px' }
+  );
+  assert.deepEqual([cells[0].x, cells[0].y], [200, 80], '子网格第二行第二列 = 父第三行第三列起点');
+});
+
+test('subgrid：关键字后可附加线名', () => {
+  const { cells } = layoutNested(
+    { gridColumnStart: '2', gridColumnEnd: '4', gridRowStart: '1', gridTemplateColumns: 'subgrid [first]', gridTemplateRows: '40px' },
+    [{ gridColumnStart: 'first' }],
+    { gridTemplateColumns: '100px 100px 100px', gridTemplateRows: '40px' }
+  );
+  assert.equal(cells[0].x, 100, '附加名落在子网格首线');
+});
+
 test('区域名生成隐式命名线（<name>-start / <name>-end 可直接引用）', () => {
   const boxes = layoutGrid([
     { gridColumnStart: 'head-start', gridColumnEnd: 'head-end', gridRowStart: '1', gridRowEnd: '2' },

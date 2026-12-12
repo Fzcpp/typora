@@ -65,6 +65,18 @@ struct Engine<'a> {
     out: Vec<Option<Box0>>,
     /// 行内流排出来的文字行：`record` 的时候并进 Box0。
     lines_of: HashMap<usize, Vec<LineBox>>,
+    /// 祖先网格的已定尺寸轨道与命名线（栈）：subgrid 子容器从这里切片。
+    grid_parents: Vec<GridInfo>,
+    /// subgrid 子项的格子起源：节点下标 → (列线, 行线, 列跨, 行跨)，在父格定型时写入。
+    subgrid_origins: HashMap<usize, (usize, usize, usize, usize)>,
+}
+
+/// 一层父网格的可继承信息：定尺寸后的轨道尺寸与每条线的名字。
+struct GridInfo {
+    col_sizes: Vec<f32>,
+    row_sizes: Vec<f32>,
+    col_lines: Vec<Vec<String>>,
+    row_lines: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -502,6 +514,30 @@ fn resolve_grid_axis(start: &str, end: &str, lines: &[Vec<String>], explicit: us
         },
         _ => (start_abs, 1),
     }
+}
+
+/// 模板值是否是 subgrid（`subgrid` 后可跟命名线组，走宽松匹配：词边界）。
+fn template_is_subgrid(raw: &str) -> bool {
+    let text = raw.trim();
+    text == "subgrid"
+        || text.starts_with("subgrid ")
+        || text.starts_with("subgrid\t")
+        || text.starts_with("subgrid[")
+}
+
+/// `subgrid [a b] ...` 里关键字之后的名字：并入子网格第一条线。
+fn subgrid_extra_names(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = raw.trim();
+    if let Some(stripped) = rest.strip_prefix("subgrid") {
+        rest = stripped;
+    }
+    for token in split_track_tokens(rest) {
+        if token.starts_with('[') && token.ends_with(']') {
+            out.extend(token[1..token.len() - 1].split_whitespace().map(|s| s.to_string()));
+        }
+    }
+    out
 }
 
 /// 区域名生成隐式命名线：`<name>-start` / `<name>` 落在起点线，`<name>-end` 落在终点线。
@@ -1780,6 +1816,32 @@ impl<'a> Engine<'a> {
 
     /// grid：轨道（fixed / fr / auto）+ gap + 显式放置 + 行优先自动填充。
     /// 未做：`grid-auto-flow: column`、命名线、`subgrid`、自动行高按内容分配（按最大项近似）。
+    /// subgrid 切片：取父网格在子容器所跨线段上的已定轨道尺寸与命名线（改写成 Fixed 轨道）。
+    fn subgrid_slice(&self, index: usize, is_col: bool) -> Option<(Vec<TrackSpec>, Vec<Vec<String>>)> {
+        let parent = self.grid_parents.last()?;
+        let &(origin_col, origin_row, span_col, span_row) = self.subgrid_origins.get(&index)?;
+        let (sizes, all_lines, origin, span) = if is_col {
+            (&parent.col_sizes, &parent.col_lines, origin_col, span_col)
+        } else {
+            (&parent.row_sizes, &parent.row_lines, origin_row, span_row)
+        };
+        let end = (origin + span).min(sizes.len());
+        let start = origin.min(end);
+        let tracks: Vec<TrackSpec> = sizes[start..end].iter().map(|v| TrackSpec::Fixed(*v)).collect();
+        let line_end = (end + 1).min(all_lines.len());
+        let line_start = (start + 1).min(all_lines.len());
+        let mut lines: Vec<Vec<String>> = if line_start <= line_end && line_end > 0 {
+            all_lines[start.min(line_end.saturating_sub(1))..line_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        while lines.len() < tracks.len() + 1 {
+            lines.push(Vec::new());
+        }
+        lines.truncate(tracks.len() + 1);
+        Some((tracks, lines))
+    }
+
     fn grid_layout(
         &mut self,
         index: usize,
@@ -1794,8 +1856,32 @@ impl<'a> Engine<'a> {
         let font_size = self.font_size_of(index, font);
         let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
         let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
-        let (mut columns, mut col_lines) = parse_named_tracks(&style::text_of(&style_value, "gridTemplateColumns"), cw, font_size, column_gap);
-        let (mut rows, mut row_lines) = parse_named_tracks(&style::text_of(&style_value, "gridTemplateRows"), ch, font_size, row_gap);
+        let cols_raw = style::text_of(&style_value, "gridTemplateColumns");
+        let rows_raw = style::text_of(&style_value, "gridTemplateRows");
+        // subgrid：沿父网格的轨道与命名线切片（起源在父格定型时已登记在 subgrid_origins）；
+        // 没有父网格信息时退回普通模板解析（auto 轨道）。
+        let (mut columns, mut col_lines) = if template_is_subgrid(&cols_raw) {
+            match self.subgrid_slice(index, true) {
+                Some((tracks, mut lines)) => {
+                    lines.first_mut().map(|first| first.extend(subgrid_extra_names(&cols_raw)));
+                    (tracks, lines)
+                }
+                None => parse_named_tracks(&cols_raw, cw, font_size, column_gap),
+            }
+        } else {
+            parse_named_tracks(&cols_raw, cw, font_size, column_gap)
+        };
+        let (mut rows, mut row_lines) = if template_is_subgrid(&rows_raw) {
+            match self.subgrid_slice(index, false) {
+                Some((tracks, mut lines)) => {
+                    lines.first_mut().map(|first| first.extend(subgrid_extra_names(&rows_raw)));
+                    (tracks, lines)
+                }
+                None => parse_named_tracks(&rows_raw, ch, font_size, row_gap),
+            }
+        } else {
+            parse_named_tracks(&rows_raw, ch, font_size, row_gap)
+        };
         let explicit_cols = columns.len();
         let explicit_rows = rows.len();
 
@@ -2042,6 +2128,17 @@ impl<'a> Engine<'a> {
             row_count = row_count.max(cell.row + cell.row_span);
         }
 
+        // subgrid 子容器的格子起源：它切片时按 (列线, 行线, 列跨, 行跨) 取父轨道。
+        // 必须在定尺寸探针之前登记——探针会调 layout_box 进子容器。
+        for cell in &cells {
+            if cell.index == ANON { continue; }
+            let kid_style = self.style_of(cell.index);
+            if template_is_subgrid(&style::text_of(&kid_style, "gridTemplateColumns"))
+                || template_is_subgrid(&style::text_of(&kid_style, "gridTemplateRows")) {
+                self.subgrid_origins.insert(cell.index, (cell.col, cell.row, cell.col_span, cell.row_span));
+            }
+        }
+
         // auto-fit：没有用到的尾部轨道会塌缩，剩余空间分给有内容的轨道。
         // auto-fill 保留空轨道（本函数上面已按可用宽算好数量）。
         if style::text_of(&style_value, "gridTemplateColumns").contains("auto-fit") {
@@ -2102,6 +2199,16 @@ impl<'a> Engine<'a> {
                 if let TrackSpec::Fr(value) = spec { column_sizes[col] = leftover * value / fr_sum; }
             }
         }
+
+        // 把本层网格信息压栈，供 subgrid 子容器切片（列尺寸此刻已定；行尺寸先给固定值，
+        // 定尺寸结束后在 place_grid 前刷新为最终值）。
+        let grid_depth = self.grid_parents.len();
+        self.grid_parents.push(GridInfo {
+            col_sizes: column_sizes[..columns.len().min(column_sizes.len())].to_vec(),
+            row_sizes: rows.iter().map(|spec| match spec { TrackSpec::Fixed(v) => *v, _ => 0.0 }).collect(),
+            col_lines: col_lines.clone(),
+            row_lines: row_lines.clone(),
+        });
 
         // 行高：模板固定值 + 其余按内容（显式高度或量一次）。
         let mut row_sizes: Vec<f32> = vec![0.0; row_count.max(rows.len())];
@@ -2199,6 +2306,12 @@ impl<'a> Engine<'a> {
             }
         }
 
+        // 定尺寸已全量完成：把最终轨道尺寸刷回栈，供 place_grid 两趟探针里的 subgrid 子容器切片。
+        if let Some(info) = self.grid_parents.get_mut(grid_depth) {
+            info.col_sizes = column_sizes[..columns.len().min(column_sizes.len())].to_vec();
+            info.row_sizes = row_sizes[..rows.len().min(row_sizes.len())].to_vec();
+        }
+
         // 第一趟：按自然尺寸排，只为拿到真实内容高。        // 第一趟：按自然尺寸排，只为拿到真实内容高。
         self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx + offset_x, cy + offset_y, ch, font_size, base, index, false);
 
@@ -2229,6 +2342,7 @@ impl<'a> Engine<'a> {
         let _ = grew;
         self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx + offset_x, cy + offset_y, ch, font_size, base, index, true);
 
+        self.grid_parents.truncate(grid_depth);
 let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
         if ch > 0.0 { ch } else { total_rows.max(0.0) }
     }
@@ -3266,6 +3380,8 @@ pub fn run(request: &Request) -> Response {
         path_index,
         out: (0..request.nodes.len()).map(|_| None).collect(),
         lines_of: HashMap::new(),
+        grid_parents: Vec::new(),
+        subgrid_origins: HashMap::new(),
     };
     for index in 0..engine.nodes.len() {
         if engine.is_display_none(index) {
