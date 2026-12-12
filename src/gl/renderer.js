@@ -473,6 +473,32 @@ const GROUP_FRAGMENT = [
   "}"
 ].join("\n");
 
+// mask 组的整帧合成：组内容已是预乘色，再乘遮罩 alpha（alpha 模式）。
+// 采样坐标从屏幕 CSS 坐标经逆世界矩阵回到元素布局空间，再落到遮罩 tile 上。
+const MASK_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform sampler2D u_mask;",
+  "uniform mat3 u_inv;",
+  "uniform vec4 u_rect;",
+  "uniform vec2 u_canvas;",
+  "uniform float u_repeat;",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec2 css = vec2(v_uv.x * u_canvas.x, (1.0 - v_uv.y) * u_canvas.y);",
+  "  vec3 local = u_inv * vec3(css, 1.0);",
+  "  vec2 muv = (local.xy - u_rect.xy) / u_rect.zw;",
+  "  float m = 1.0;",
+  "  if (u_repeat > 0.5) { muv = fract(muv); }",
+  "  else if (muv.x < 0.0 || muv.x > 1.0 || muv.y < 0.0 || muv.y > 1.0) { m = 0.0; }",
+  "  if (m > 0.0) m = texture(u_mask, muv).a;",
+  "  vec4 src = texture(u_tex, v_uv);",
+  "  outColor = vec4(src.rgb * m, src.a * m);",
+  "}"
+].join("\n");
+
 function compile(gl, type, source) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
@@ -1731,6 +1757,34 @@ export function createRectRenderer(gl, width, height) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     gl.viewport(0, 0, width, height);
   };
+  let maskProgram = null;
+  const ensureMaskProgram = () => {
+    if (maskProgram) return maskProgram;
+    const programHandle = program(gl, FULLSCREEN_VERTEX, MASK_FRAGMENT);
+    maskProgram = {
+      program: programHandle,
+      tex: gl.getUniformLocation(programHandle, "u_tex"),
+      mask: gl.getUniformLocation(programHandle, "u_mask"),
+      inv: gl.getUniformLocation(programHandle, "u_inv"),
+      rect: gl.getUniformLocation(programHandle, "u_rect"),
+      canvas: gl.getUniformLocation(programHandle, "u_canvas"),
+      repeat: gl.getUniformLocation(programHandle, "u_repeat"),
+      pos: gl.getAttribLocation(programHandle, "a_pos")
+    };
+    return maskProgram;
+  };
+  let whiteFallback = null;
+  const whiteTexture = () => {
+    if (whiteFallback) return whiteFallback;
+    whiteFallback = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, whiteFallback);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return whiteFallback;
+  };
   const compositeGroup = (texture, alpha, region) => {
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
@@ -1754,33 +1808,71 @@ export function createRectRenderer(gl, width, height) {
     applyBlend();
     if (region) gl.disable(gl.SCISSOR_TEST);
   };
-  const pushGroup = (absolute) => {
+  // 统一组栈：opacity 级别与 mask 级别同栈，按场景侧给的链（节点身份）同步开合。
+  // opacity 级别的 alpha 按「绝对值 / 最近的 opacity 父级绝对值」算，mask 级别不参与该除法；
+  // 两者都是乘法合成，嵌套顺序由栈的先入后出天然保证。
+  const pushLevel = (entry) => {
     const depth = groups.length;
     const target = groupTargets[depth] || (groupTargets[depth] = makeGroupTarget());
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
     gl.viewport(0, 0, width, height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
-    const parent = groups.length ? groups[groups.length - 1].absolute : 1;
-    // 记下入组时所在的缓冲：合成必须落回进来时那一层，不能固定回主缓冲。
-    groups.push({ absolute, alpha: parent > 0 ? absolute / parent : absolute, target, baseTarget: drawTarget });
+    const level = { ...entry, target, baseTarget: drawTarget };
+    if (entry.kind === "opacity") {
+      let parent = 1;
+      for (let k = groups.length - 1; k >= 0; k--) {
+        if (groups[k].kind === "opacity") { parent = groups[k].value; break; }
+      }
+      level.alpha = parent > 0 ? entry.value / parent : entry.value;
+    }
+    groups.push(level);
     drawTarget = target;
   };
-  const popGroup = () => {
-    const group = groups.pop();
-    if (!group) return;
-    drawTarget = group.baseTarget || mainTarget;
-    compositeGroup(group.target.texture, group.alpha);
+  const compositeMask = (level) => {
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.SCISSOR_TEST);
+    bindDrawTarget();
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const state = ensureMaskProgram();
+    gl.useProgram(state.program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+    gl.enableVertexAttribArray(state.pos);
+    gl.vertexAttribPointer(state.pos, 2, gl.FLOAT, false, 0, 0);
+    const mask = level.mask || {};
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, level.target.texture);
+    gl.uniform1i(state.tex, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, mask.texture || whiteTexture());
+    gl.uniform1i(state.mask, 1);
+    gl.uniformMatrix3fv(state.inv, false, mask.inv || [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const rect = mask.rect || [0, 0, 1, 1];
+    gl.uniform4f(state.rect, rect[0], rect[1], Math.max(1e-4, rect[2]), Math.max(1e-4, rect[3]));
+    gl.uniform2f(state.canvas, width, height);
+    gl.uniform1f(state.repeat, mask.repeat ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.activeTexture(gl.TEXTURE0);
+    applyBlend();
   };
+  const popLevel = () => {
+    const level = groups.pop();
+    if (!level) return;
+    drawTarget = level.baseTarget || mainTarget;
+    if (level.kind === "mask") compositeMask(level);
+    else compositeGroup(level.target.texture, level.alpha);
+  };
+  const syncChain = (chain) => {
+    let i = 0;
+    while (i < groups.length && i < chain.length && groups[i].key === chain[i].key) i++;
+    while (groups.length > i) popLevel();
+    for (; i < chain.length; i++) pushLevel(chain[i]);
+  };
+  // 旧 ancestorOpacity 口径（判定出图路径）：单级别链按值同步，与原来的开合栈等价。
   const syncGroups = (ancestor) => {
     const want = clampOpacity(ancestor);
-    while (groups.length && groups[groups.length - 1].absolute > want + 1e-6) popGroup();
-    if (want >= 1) {
-      while (groups.length) popGroup();
-    } else if (!groups.length || Math.abs(groups[groups.length - 1].absolute - want) > 1e-6) {
-      while (groups.length) popGroup();
-      pushGroup(want);
-    }
+    syncChain(want < 1 ? [{ kind: "opacity", key: "op:" + want.toFixed(6), value: want }] : []);
   };
 
   // 元素自身的 opacity<1：背景/边框/文字必须先在同一个组里合成，再整组乘一次 alpha。
@@ -2305,7 +2397,7 @@ export function createRectRenderer(gl, width, height) {
     present() {
       // 帧末还没闭合的 opacity 组在这里一次性合回主缓冲。
       sealAllOwnGroups();
-      while (groups.length) popGroup();
+      while (groups.length) popLevel();
       // 主缓冲与默认帧缓冲采样数相同，直接 blit：省掉「解析到纹理 + 全屏四边形」这一遍
       // 整帧 pass（headless/hardware 实测每帧约 20ms）。backdrop 快照仍走 resolveScene()。
       gl.disable(gl.BLEND);
@@ -2366,7 +2458,9 @@ export function createRectRenderer(gl, width, height) {
       // ancestorOpacity 是**整组**：切到组 FBO 后组内图元不再乘 alpha，
       // 组的 alpha 在 compositeGroup 里一次性乘（自身 opacity 也一样，#65）。
       const ancestor = clampOpacity(options.ancestorOpacity === undefined ? 1 : options.ancestorOpacity);
-      syncGroups(ancestor);
+      // 场景路径给整条组链（opacity 级别 + mask 级别，按节点身份）；判定出图仍走旧 ancestorOpacity 口径。
+      if (options.groupChain !== undefined) syncChain(options.groupChain);
+      else syncGroups(ancestor);
       // 别人的绘制不能落进这个元素的组：组只在自己的文字趟 / 单趟结束时合回，
       // 或帧末由 present() 兜底。这样盒阶段与文字阶段共享同一个组，只乘一次 alpha。
       const baseTarget = drawTarget;

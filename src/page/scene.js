@@ -10,8 +10,10 @@ import { parseColorAlpha } from "../background.js";
 import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
 import { svgMarkupOf } from "./svg-markup.js";
+import { maskImageOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient } from "./mask.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
+const EMPTY_CHAIN = [];
 const compose = (a, b) => [
   a[0] * b[0] + a[2] * b[1],
   a[1] * b[0] + a[3] * b[1],
@@ -198,6 +200,82 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     return { texture: entry.texture, natural: entry.natural };
   };
 
+  // ---- CSS mask（场景侧）：解析 + 纹理 + 组链描述符 ----
+  // 渐变遮罩一次性光栅成画布纹理按 (css+tile 尺寸) 缓存；url 遮罩走图片缓存（异步解码）。
+  const maskTextureCache = new Map();
+  const invertWorld = (m) => {
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (!det || !Number.isFinite(det)) return null;
+    const ia = m[3] / det;
+    const ib = -m[2] / det;
+    const ic = -m[1] / det;
+    const id = m[0] / det;
+    const ie = -(ia * m[4] + ic * m[5]);
+    const if_ = -(ib * m[4] + id * m[5]);
+    return new Float32Array([ia, ib, 0, ic, id, 0, ie, if_, 1]);
+  };
+  const maskDescriptorOf = (node, style, geometry, world) => {
+    const parsed = maskImageOf(style);
+    if (!parsed) return null;
+    const insets = maskOriginInsets(style);
+    const origin = [
+      geometry[0] + insets[0], geometry[1] + insets[1],
+      Math.max(0, geometry[2] - insets[0] - insets[2]), Math.max(0, geometry[3] - insets[1] - insets[3])
+    ];
+    if (origin[2] <= 0 || origin[3] <= 0) return null;
+    let natural = null;
+    if (parsed.kind === "url") {
+      const entry = textureForImage(parsed.url);
+      if (entry && entry.image.complete && entry.image.naturalWidth) {
+        natural = [entry.image.naturalWidth, entry.image.naturalHeight];
+      }
+    }
+    const tile = resolveMaskTile(style, [origin[2], origin[3]], natural);
+    const inv = invertWorld(world);
+    if (!inv) return null;
+    return {
+      key: node,
+      kind: parsed.kind,
+      css: parsed.kind === "gradient" ? parsed.css : null,
+      url: parsed.kind === "url" ? parsed.url : null,
+      texture: null,
+      inv,
+      rect: [origin[0] + tile.x, origin[1] + tile.y, tile.w, tile.h],
+      repeat: tile.repeat
+    };
+  };
+  const resolveMaskTexture = (descriptor) => {
+    if (!descriptor || descriptor.texture) return descriptor ? descriptor.texture : null;
+    if (descriptor.kind === "gradient") {
+      const key = descriptor.css + "|" + Math.round(descriptor.rect[2]) + "x" + Math.round(descriptor.rect[3]);
+      let cached = maskTextureCache.get(key);
+      if (!cached) {
+        const canvas = rasterizeMaskGradient(descriptor.css, descriptor.rect[2], descriptor.rect[3]);
+        if (!canvas) return null;
+        cached = renderer.createTexture(canvas);
+        maskTextureCache.set(key, cached);
+      }
+      descriptor.texture = cached;
+    } else if (descriptor.kind === "url") {
+      const entry = textureForImage(descriptor.url);
+      if (entry && entry.image.complete && entry.image.naturalWidth) {
+        if (!entry.texture) {
+          entry.texture = renderer.createTexture(entry.image);
+          entry.natural = [entry.image.naturalWidth, entry.image.naturalHeight];
+        }
+        descriptor.texture = entry.texture;
+      }
+    }
+    return descriptor.texture;
+  };
+  const resolveChainTextures = (chain) => {
+    if (!chain) return chain;
+    for (const level of chain) {
+      if (level.kind === "mask") resolveMaskTexture(level.mask);
+    }
+    return chain;
+  };
+
   // 内联 SVG：序列化成独立文档当图片解码（图标/箭头类素材的常规形态）。
   // 栅格按布局尺寸 ×2：小图标放大时不糊；解码是异步的，未就绪这帧先按透明盒跳过。
   const bitmapForSvg = (node, style, geometry) => {
@@ -270,7 +348,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         + String(style.textShadow || "none") + "|" + lines;
     };
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null) => {
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN) => {
       if (!isElement(node)) return;
       let style = styleOfNode(node);
       // display:none 的整棵子树都不画：子元素的 display 也救不回来。
@@ -293,6 +371,12 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       // 但里面的文字与徽标仍是全亮——锁定卡的文字因此差 119/255。
       const ownOpacity = opacityOf(style);
       const groupOpacity = inheritedOpacity * ownOpacity;
+      // 组链（opacity 级别 + mask 级别，根→本节点）：绘制端按节点身份同步开合离屏组。
+      // opacity 级别只在自身 <1 时新增（值取累计绝对值），mask 级别在有 mask 时新增。
+      let chain = groupChain;
+      if (ownOpacity < 1) chain = [...chain, { kind: "opacity", key: node, value: groupOpacity }];
+      const maskDesc = maskDescriptorOf(node, style, geometry, world);
+      if (maskDesc) chain = [...chain, { kind: "mask", key: node, mask: maskDesc }];
       // 视口裁剪：长列表/长网格会把大量元素排在屏幕外（400 张卡能排到 y=11731），
       // 逐帧解析+绘制它们纯属浪费。留 96px 余量给阴影/模糊/字形出挑。
       // 兼容层不支持页面滚动，所以「布局坐标在视口外」等于「看不见」。
@@ -343,6 +427,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
           // 先画进离屏组再整体乘 alpha。只给子元素乘、元素自身另建 ownGroup
           // 会让组内背景先合到主缓冲，子元素再按 alpha 叠上去（会变亮）。
           ancestorOpacity: groupOpacity,
+          groupChain: chain,
           inlineLevel: ownInline || insideInline,
           positioned: insidePositioned || isPositioned(style),
           // 同一个 fixed 子树放进同一段静态纹理：HUD 文本变化只重建 HUD 段，
@@ -383,9 +468,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
       const scrollParent = scrollWorld(world, node, style);
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, scrollParent, group);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, scrollParent, group, chain);
       positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group);
+      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
@@ -535,20 +620,27 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
      * collect 的递归口径一致，也不依赖某个祖先是否被视口裁掉。
      */
     const ancestryOf = (node) => {
-      const chain = [];
-      for (let parent = node.parentElement; parent; parent = parent.parentElement) chain.unshift(parent);
+      const ancestors = [];
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) ancestors.unshift(parent);
       let world = IDENTITY;
       let opacity = 1;
-      for (const parent of chain) {
+      const groupChain = [];
+      for (const parent of ancestors) {
         const style = styleOfNode(parent);
-        opacity *= opacityOf(style);
+        const own = opacityOf(style);
+        opacity *= own;
         const geometry = boxOf(parent);
         if (geometry) world = worldOf(style, geometry, world);
         world = scrollWorld(world, parent, style);
         const sticky = stickyTranslationOf(parent);
         if (sticky.x || sticky.y) world = compose(world, [1, 0, 0, 1, sticky.x, sticky.y]);
+        if (own < 1) groupChain.push({ kind: "opacity", key: parent, value: opacity });
+        if (geometry) {
+          const maskDesc = maskDescriptorOf(parent, style, geometry, world);
+          if (maskDesc) groupChain.push({ kind: "mask", key: parent, mask: maskDesc });
+        }
       }
-      return { world, opacity };
+      return { world, opacity, groupChain };
     };
 
     // 只重算一个 item 的样式/世界矩阵/文字计划。
@@ -562,6 +654,15 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       if (sticky.x || sticky.y) matrix = compose(matrix, [1, 0, 0, 1, sticky.x, sticky.y]);
       item.transform = { matrix, origin: [0, 0] };
       item.ancestorOpacity = ancestry.opacity * opacityOf(style);
+      // 组链与 collect 同口径重算：祖先级别在 ancestryOf 里，本元素级别在这里补。
+      {
+        let chain = ancestry.groupChain;
+        const ownOpacity = opacityOf(style);
+        if (ownOpacity < 1) chain = [...chain, { kind: "opacity", key: node, value: item.ancestorOpacity }];
+        const maskDesc = maskDescriptorOf(node, style, item.geometry, matrix);
+        if (maskDesc) chain = [...chain, { kind: "mask", key: node, mask: maskDesc }];
+        item.groupChain = chain;
+      }
       const entry = textByItem.get(item);
       if (!entry) return;
       const font = fontOf(style);
@@ -745,7 +846,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         : (tag === "img" ? bitmapForImage(item.node, item.style)
           : (tag === "svg" ? bitmapForSvg(item.node, item.style, item.geometry) : null));
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
-      const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true };
+      const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain) };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
     };
 

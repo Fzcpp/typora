@@ -42,6 +42,9 @@ export const IMPLEMENTED = new Set([
   // text
   'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
   'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign', 'textBaseline', 'textTransform',
+  'mask', 'WebkitMask', 'maskImage', 'WebkitMaskImage', 'maskSize', 'WebkitMaskSize',
+  'maskPosition', 'WebkitMaskPosition', 'maskRepeat', 'WebkitMaskRepeat',
+  'maskMode', 'maskOrigin', 'maskClip', 'WebkitMaskOrigin', 'WebkitMaskClip',
   'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
   'textShadow', 'textIndent', 'textOverflow',
   'textDecoration', 'textDecorationLine', 'textDecorationColor', 'textDecorationStyle',
@@ -88,9 +91,8 @@ export const DEFERRED = new Set([
   'WebkitBoxOrient',
   'listStylePosition', 'listStyleImage',
   'backgroundOrigin',
-  // Tables, masks and multi-column layouts.
+  // Tables and multi-column layouts.
   'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide',
-  'mask', 'WebkitMask', 'maskImage', 'WebkitMaskImage', 'maskSize', 'maskPosition', 'maskRepeat',
   'columns', 'columnCount', 'columnWidth', 'columnRule', 'columnFill', 'columnSpan',
   'resize', 'zoom'
 ]);

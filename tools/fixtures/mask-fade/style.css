@@ -1,0 +1,15 @@
+body{margin:0;background:#0b0f14;font:26px/34px Arial,sans-serif;color:#f2f7ef}
+.panel{position:absolute;left:40px;top:40px;width:640px;padding:16px;background:#162820;border:2px solid #a6e15c}
+.fade{height:44px;line-height:44px;padding:0 12px;background:#2d6cdf;color:#ffffff;
+  -webkit-mask-image:linear-gradient(90deg,#000 0%,#000 55%,transparent 95%);
+  mask-image:linear-gradient(90deg,#000 0%,#000 55%,transparent 95%)}
+.radial{height:120px;margin-top:14px;background:linear-gradient(90deg,#a6e15c,#173a5e);
+  display:flex;align-items:center;justify-content:center;color:#ffffff;font-size:44px;
+  -webkit-mask-image:radial-gradient(circle at 50% 50%,#000 30%,transparent 72%);
+  mask-image:radial-gradient(circle at 50% 50%,#000 30%,transparent 72%)}
+.urlmask{height:44px;line-height:44px;margin-top:14px;padding:0 12px;background:#ff9f43;color:#10200f;
+  -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='44'%3E%3Crect width='120' height='44' fill='black'/%3E%3C/svg%3E");
+  mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='44'%3E%3Crect width='120' height='44' fill='black'/%3E%3C/svg%3E");
+  -webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
+.dimwrap{margin-top:14px;padding:10px;background:#26333f}
+.opacitykid{opacity:.42;color:#3ec6ff;height:36px;line-height:36px}
