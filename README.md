@@ -87,8 +87,8 @@ game.iife.js ───┘            │
 - 入口 `src/page/wx-entry.js`，由 `tools/build-wx.mjs` 打成 IIFE `game.js`（运行时 + 兼容层一个包）。
 - `compat/src/platform/wx.js` 提供画布、触摸、存储、网络、图片、音频、系统信息、包内文件读取；
   `src/page/wx-globals.js` 装浏览器形状的 `document/window/fetch/WebAssembly/rAF`。
-- 资源默认打进包（`compiled.json` / `game.iife.js` / `layout_kernel.wasm` / `assets/`）；
-  超过主包限制时用 `--remote <cdn>`。
+- 资源默认打进包（`compiled.json` / `layout_kernel.wasm` / `assets/`），游戏源码构建期静态内联进 `game.js`（真机 JSVM 禁 Function/eval、包内 .js 读不到），细节与踩坑见 [docs/WX-MINIGAME.md](docs/WX-MINIGAME.md)；
+  超过主包限制时用 `--remote <cdn>`（仅 compiled/资源，wasm 远程路径真机不可行）。
 - WebGL2 优先，WebGL1 兜底；`?gl=1` 可强制 WebGL1 做兼容验证。
 - 冒烟门：`node tools/wx-smoke.mjs <game>`（浏览器 mock wx 跑真实小游戏包）。
 - 已知缺口：当前按逻辑像素建画布（DPR1），高 DPR 屏会被系统放大，画面偏软；高 DPR 路径是后续工作。
