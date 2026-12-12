@@ -1743,16 +1743,53 @@ export function createRectRenderer(gl, width, height) {
     };
     return group;
   };
+  // 组目标与主目标同规格走多重采样（#128）：组里栅格化的斜边若是单采样，
+  // 全屏合成到主 MSAA 目标时每像素满覆盖，台阶被原样固化、救不回来。
+  // 结构与 makeMsaaTarget 一致（颜色 + 深度模板同采样数），另加 resolveFramebuffer
+  // 作 blit 落点；采样 .texture 前必须先 resolveGroupTarget。
   const makeGroupTarget = () => {
-    const target = makeTarget();
+    const resolved = makeTarget();
+    if (!isGL2 || msaaSamples <= 1) {
+      const stencil = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, resolved.framebuffer);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      return { texture: resolved.texture, framebuffer: resolved.framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: false };
+    }
+    const framebuffer = gl.createFramebuffer();
+    const color = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, color);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, width, height);
     const stencil = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, width, height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-    return target;
+    if (!ok) {
+      const single = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, single);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, resolved.framebuffer);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, single);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      return { texture: resolved.texture, framebuffer: resolved.framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: false };
+    }
+    return { texture: resolved.texture, framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: true };
+  };
+  const resolveGroupTarget = (target) => {
+    if (!target || !target.msaa) return;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.framebuffer);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.resolveFramebuffer);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   };
   const groupTargets = [];
   const groups = [];
@@ -1866,6 +1903,7 @@ export function createRectRenderer(gl, width, height) {
     const level = groups.pop();
     if (!level) return;
     drawTarget = level.baseTarget || mainTarget;
+    resolveGroupTarget(level.target);
     if (level.kind === "mask") compositeMask(level);
     else compositeGroup(level.target.texture, level.alpha);
   };
@@ -1892,6 +1930,7 @@ export function createRectRenderer(gl, width, height) {
   const sealOwnGroup = (group) => {
     if (!group) return;
     drawTarget = group.baseTarget;
+    resolveGroupTarget(group.target);
     compositeGroup(group.target.texture, group.baseAbsolute > 0 ? group.absolute / group.baseAbsolute : group.absolute, group.region);
     ownGroups.delete(group.key);
     const index = ownGroupOrder.indexOf(group);
@@ -2126,6 +2165,7 @@ export function createRectRenderer(gl, width, height) {
     lastClipTarget = null;
     gl.enable(gl.BLEND);
     applyBlend();
+    if (layerTarget) resolveGroupTarget(layerTarget);
     return layerTarget ? layerTarget.texture : null;
   };
   // 把当前图层里的一个屏幕矩形拷成独立小纹理：段与段之间只差几十像素，
@@ -2154,7 +2194,9 @@ export function createRectRenderer(gl, width, height) {
       texture.__h = h;
     }
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
+    // 多采样 FBO 不能直接 copyTexSubImage：先 resolve 到单采样落点再拷。
+    resolveGroupTarget(layerTarget);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.resolveFramebuffer || layerTarget.framebuffer);
     // copyTexSubImage2D 用左下原点：屏幕 y 对应 GL 行 (height - y - h)。
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x, height - y - h, w, h);
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
@@ -2469,6 +2511,10 @@ export function createRectRenderer(gl, width, height) {
       // ancestorOpacity 是**整组**：切到组 FBO 后组内图元不再乘 alpha，
       // 组的 alpha 在 compositeGroup 里一次性乘（自身 opacity 也一样，#65）。
       const ancestor = clampOpacity(options.ancestorOpacity === undefined ? 1 : options.ancestorOpacity);
+      // 切组前先记下目标：组切换会清新 FBO 的模板，裁剪链必须重放进去（#104）。
+      // 旧代码在 syncGroups 后捕获，切换已发生、比较恒等，重放永远不执行，
+      // 组内第一个元素的盒在空模板上被 EQUAL 测试全灭（菜单第二关缺框）。
+      const targetBeforeSync = drawTarget;
       // 场景路径给整条组链（opacity 级别 + mask 级别，按节点身份）；判定出图仍走旧 ancestorOpacity 口径。
       if (options.groupChain !== undefined) syncChain(options.groupChain);
       else syncGroups(ancestor);
@@ -2505,12 +2551,11 @@ export function createRectRenderer(gl, width, height) {
         ownGroups.set(ownKey, ownGroup);
         ownGroupOrder.push(ownGroup);
       }
-      const previousTarget = drawTarget;
       if (ownGroup) drawTarget = ownGroup.target;
       else drawTarget = baseTarget;
       bindDrawTarget();
       currentOpacity = 1;
-      if (drawTarget !== previousTarget && lastClips && lastClipTarget !== drawTarget) setClip(lastClips);
+      if (drawTarget !== targetBeforeSync && lastClips && lastClipTarget !== drawTarget) setClip(lastClips);
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow, style.color);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。

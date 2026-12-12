@@ -678,6 +678,11 @@
       "added": "2026-12-12"
     },
     {
+      "number": 134,
+      "id": "opacity-group-clip-first",
+      "added": "2026-12-12"
+    },
+    {
       "number": 135,
       "id": "has-selector",
       "added": "2026-12-12"

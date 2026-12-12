@@ -552,6 +552,96 @@ const CASES = [
       })(),
     ],
   },
+  {
+    id: "opacity-group-transform",
+    report: "#128 §3.1/§3.2",
+    probes: [
+      { type: "rgb", name: "最内蓝块中心 x=86,y=82", x: 86, y: 82, expect: [52, 47, 70], source: "#128 §3.1 组隔离合成（修复前数值式组栈误弹父组 82,57,74）" },
+      { type: "rgb", name: "橙卡中心 x=200,y=140", x: 200, y: 140, expect: [93, 42, 30], source: "#128 §3.1" },
+      {
+        type: "custom", name: "左半区与参考通道差>32 像素数", expect: 0, tol: 10,
+        source: "#128 §3.2：组目标单采样硬台阶修复前 202px（组目标 MSAA 后 0）",
+        measure: (ref, act) => {
+          const count = (p) => {
+            let n = 0;
+            for (let y = 0; y < 270; y += 1) for (let x = 0; x < 345; x += 1) {
+              if (maxChannel(rgbAt(p, x, y), rgbAt(ref, x, y)) > 32) n += 1;
+            }
+            return n;
+          };
+          return { got: count(act), refGot: count(ref), detail: "修复前基线 202" };
+        },
+      },
+      {
+        type: "custom", name: "左半区独立颜色数", expect: 13, tol: 5, skipRefCheck: true,
+        source: "#128 §3.2：修复前组缓冲单采样仅 4 色（硬台阶无过渡色），组目标 MSAA 后应有边缘过渡色",
+        measure: (ref, act) => {
+          const uniq = (p) => {
+            const set = new Set();
+            for (let y = 0; y < 270; y += 1) for (let x = 0; x < 345; x += 1) set.add(rgbAt(p, x, y).join(","));
+            return set.size;
+          };
+          return { got: uniq(act), refGot: uniq(ref), detail: "参考图 261 色为解析 AA、量级不同，只断言过渡色存在" };
+        },
+      },
+    ],
+  },
+  {
+    id: "text-fill-color",
+    report: "#132 §1/§3",
+    probes: [
+      {
+        type: "custom", name: "第二个 L 墨迹框高", expect: 20, tol: 0,
+        source: "#132 §1：第二个 L 修复前 12x19（kern 归因误缩放 0.933），与第一个 L 同为 20",
+        measure: (ref, act) => {
+          const boxOf = (png, index) => {
+            const ink = new Array(png.width).fill(false);
+            for (let x = 0; x < png.width; x += 1) {
+              for (let y = 30; y <= 61; y += 1) if (rgbAt(png, x, y)[0] > 120) { ink[x] = true; break; }
+            }
+            const segs = [];
+            let s = -1;
+            for (let x = 0; x <= png.width; x += 1) {
+              if (ink[x] && s < 0) s = x;
+              if (!ink[x] && s >= 0) { segs.push([s, x - 1]); s = -1; }
+            }
+            const seg = segs.filter(([a, b]) => b - a >= 1)[index] || [0, 0];
+            let top = 999, bottom = -1;
+            for (let x = seg[0]; x <= seg[1]; x += 1) for (let y = 30; y <= 61; y += 1) {
+              if (rgbAt(png, x, y)[0] > 120) { top = Math.min(top, y); bottom = Math.max(bottom, y); }
+            }
+            return { top, height: bottom - top + 1 };
+          };
+          return { got: boxOf(act, 3).height, refGot: boxOf(ref, 3).height, detail: "修复前基线 19（y=37 顶行整行缺失）" };
+        },
+      },
+      {
+        type: "custom", name: "第二个 L 墨迹框顶边", expect: 37, tol: 0,
+        source: "#132 §1：第二个 L 修复前顶边 y=38（锚基线等比缩），应与原版同在 y=37",
+        measure: (ref, act) => {
+          const topOf = (png) => {
+            const ink = new Array(png.width).fill(false);
+            for (let x = 0; x < png.width; x += 1) {
+              for (let y = 30; y <= 61; y += 1) if (rgbAt(png, x, y)[0] > 120) { ink[x] = true; break; }
+            }
+            const segs = [];
+            let s = -1;
+            for (let x = 0; x <= png.width; x += 1) {
+              if (ink[x] && s < 0) s = x;
+              if (!ink[x] && s >= 0) { segs.push([s, x - 1]); s = -1; }
+            }
+            const seg = segs.filter(([a, b]) => b - a >= 1)[3] || [0, 0];
+            let top = 999;
+            for (let x = seg[0]; x <= seg[1]; x += 1) for (let y = 30; y <= 61; y += 1) {
+              if (rgbAt(png, x, y)[0] > 120) top = Math.min(top, y);
+            }
+            return top;
+          };
+          return { got: topOf(act), refGot: topOf(ref), detail: "修复前基线 38" };
+        },
+      },
+    ],
+  },
 ];
 
 // ---------- 出图（缺失 / 过期才重跑） ----------

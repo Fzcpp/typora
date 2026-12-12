@@ -102,11 +102,11 @@ $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 npm ci
 
 # 判定集 + 运行时回路
-node tools/conformance-typora.mjs                            # 132/132
-node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 132/132
+node tools/conformance-typora.mjs                            # 133/133
+node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 133/133
 
 # 视觉门
-node tools/pixel-probes.mjs                                  # 63/63 定点像素
+node tools/pixel-probes.mjs                                  # 69/69 定点像素
 node tools/page-diff.mjs --game sheep-sheep                  # 800×997
 node tools/page-diff.mjs --game sheep-sheep --width 1440 --height 900
 
@@ -147,7 +147,7 @@ npm test                                                     # 124/124
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **132/132**、像素探针 **63/63**、图层门 **0 差异**、页面对拍羊了个羊 **0.44%/0.34%**、
+门的状态：判定集 **133/133**、像素探针 **69/69**、图层门 **0 差异**、页面对拍羊了个羊 **0.28%/0.24%**、
 `frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
 
 ## 目录

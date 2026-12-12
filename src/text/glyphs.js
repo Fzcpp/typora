@@ -556,27 +556,40 @@ export function createGlyphAtlas(options = {}) {
     // 整行总宽却已吻合（±1%）时，逐字偏差只能来自 kerning 分布（canvas 与 DOM 的
     // 字距表不同），把字拉宽只会失真（AVAT To 的 o 被拉 7%，内部连通块 86px）——
     // 位置由 steps 本身承载，字形只钳到 ±3%。
+    // 归因口径（#132）：DOM 步进含后继 kern、canvas 前缀差含前驱 kern，直接相除会把
+    // kern(i,i+1) 误记到字符 i 的缩放上（FILL 的第二个 L 被缩 6.7%、连高度一起矮）。
+    // 故 kernLike 判定还要看系统性：逐字比值中位数仍在 ±1% 内 = 没有字体级系统偏移，
+    // 偏差只是集中在个別 kern 配对上；且 kernLike 时高度不缩放（kern 是纯水平量）。
     const scales = new Array(chars.length).fill(1);
+    const scalesY = new Array(chars.length).fill(1);
     if (steps) {
       let rawSum = 0;
       let stepSum = 0;
       const ratios = new Array(chars.length).fill(1);
+      const fitRatios = [];
       for (let i = 0; i < chars.length; i += 1) {
-        if (!chars[i].trim()) continue;
         const raw = widths[i + 1] - widths[i];
         if (raw > 0) {
           ratios[i] = steps[i] / raw;
+          // totalScale 必须含空格：空格的 DOM 步进同样参与整行宽度，排除它会让
+          // 「L+空格」的一笔 kern 把整行偏差顶出 ±1% 阈值（#132 实测擦线 1.012%）。
           rawSum += raw;
           stepSum += steps[i];
+          if (chars[i].trim()) fitRatios.push(ratios[i]);
         }
       }
       const totalScale = rawSum > 0 ? stepSum / rawSum : 1;
-      const kernLike = Math.abs(totalScale - 1) <= 0.01;
+      const sorted = [...fitRatios].sort((a, b) => a - b);
+      const median = sorted.length
+        ? (sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2)
+        : 1;
+      const kernLike = Math.abs(totalScale - 1) <= 0.01 || Math.abs(median - 1) <= 0.01;
       for (let i = 0; i < chars.length; i += 1) {
         let s = ratios[i];
         if (kernLike) s = Math.min(1.03, Math.max(0.97, s));
         s = Math.min(1.4, Math.max(0.7, s));
         scales[i] = Math.abs(s - 1) < 0.01 ? 1 : s;
+        scalesY[i] = kernLike ? 1 : scales[i];
       }
     }
 
@@ -609,11 +622,13 @@ export function createGlyphAtlas(options = {}) {
         const cell = cellFor(font, letterSpacing, ch, bucket, fill, stroke, v);
         if (cell) {
           // 按 scales[index] 缩放 cell（算法见上方）：锚在字形原点/基线上，字放大后不会整块平移。
+          // kernLike 时高度方向保持 1：kern 是纯水平补偿，顺带缩高度会把 cap height 压矮（#132）。
           const glyphScale = scales[index];
+          const glyphScaleY = scalesY[index];
           const anchorX = PAD + cell.grow;
           const anchorY = PAD + cell.grow + cell.ascent;
           quads.push({
-            rect: [originX - anchorX * glyphScale, baselineY - anchorY * glyphScale, cell.w * glyphScale, cell.h * glyphScale],
+            rect: [originX - anchorX * glyphScale, baselineY - anchorY * glyphScaleY, cell.w * glyphScale, cell.h * glyphScaleY],
             uv: [cell.u0, cell.v0, cell.w / page, cell.h / page],
             color: WHITE_TINT
           });
