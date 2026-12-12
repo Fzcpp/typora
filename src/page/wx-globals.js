@@ -101,13 +101,99 @@ export function installWxGlobals(wx, options = {}) {
     }
   }
 
+  // 真机 JSVM 没有 TextEncoder/TextDecoder 全局（实测启动即 ReferenceError，
+  // 模拟器/浏览器都有所以测不出来）。补纯 JS UTF-8 编解码；浏览器已有原生时不覆盖。
+  const encodeCodePoint = (cp) => {
+    if (cp < 0x80) return [cp];
+    if (cp < 0x800) return [0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)];
+    if (cp < 0x10000) return [0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
+    return [0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
+  };
+  class TextEncoderShim {
+    encode(input = "") {
+      const str = String(input);
+      const bytes = [];
+      for (let i = 0; i < str.length; i++) {
+        let cp = str.codePointAt(i);
+        if (cp > 0xffff) i += 1;
+        if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+        for (const byte of encodeCodePoint(cp)) bytes.push(byte);
+      }
+      return new Uint8Array(bytes);
+    }
+    encodeInto(source, destination) {
+      const str = String(source);
+      let read = 0;
+      let written = 0;
+      while (read < str.length) {
+        let cp = str.codePointAt(read);
+        const units = cp > 0xffff ? 2 : 1;
+        if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+        const bytes = encodeCodePoint(cp);
+        if (written + bytes.length > destination.length) break;
+        destination.set(bytes, written);
+        written += bytes.length;
+        read += units;
+      }
+      return { read, written };
+    }
+  }
+  class TextDecoderShim {
+    constructor(label = "utf-8", options = {}) {
+      this.encoding = String(label || "utf-8").toLowerCase();
+      this.fatal = !!(options && options.fatal);
+      this.ignoreBOM = !!(options && options.ignoreBOM);
+    }
+    decode(input) {
+      if (!input) return "";
+      const bytes = input instanceof ArrayBuffer
+        ? new Uint8Array(input)
+        : ArrayBuffer.isView(input)
+          ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+          : new Uint8Array(input);
+      let out = "";
+      let i = 0;
+      if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
+      while (i < bytes.length) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) { out += String.fromCharCode(b0); i += 1; continue; }
+        let cp = 0;
+        let extra = 0;
+        let min = 0;
+        if (b0 >= 0xc2 && b0 <= 0xdf) { cp = b0 & 0x1f; extra = 1; min = 0x80; }
+        else if (b0 >= 0xe0 && b0 <= 0xef) { cp = b0 & 0x0f; extra = 2; min = 0x800; }
+        else if (b0 >= 0xf0 && b0 <= 0xf4) { cp = b0 & 0x07; extra = 3; min = 0x10000; }
+        else { out += "�"; i += 1; continue; }
+        let valid = i + extra < bytes.length;
+        if (valid) {
+          for (let j = 1; j <= extra; j += 1) {
+            const bx = bytes[i + j];
+            if ((bx & 0xc0) !== 0x80) { valid = false; break; }
+            cp = (cp << 6) | (bx & 0x3f);
+          }
+        }
+        if (!valid || cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          out += "�";
+          i += 1;
+          continue;
+        }
+        out += String.fromCodePoint(cp);
+        i += extra + 1;
+      }
+      return out;
+    }
+  }
+
   const fetchImpl = async (url, requestOptions = {}) => {
     // fetch 的入参可能是字符串、URL，也可能是 Request 对象（游戏自己传的）。
     // Request 的地址在 `.url` 上，不处理会变成 "[object Request]" 的 404。
     const href = typeof url === "string"
       ? url
       : String((url && (url.href || url.url)) || url);
-    const binary = /wasm$/i.test(href) || requestOptions.binary === true;
+    // 二进制按干净扩展名判定（URL 可带 ?v= 缓存串）：.glb 等按文本读回会被 UTF-8
+    // 解码毁掉字节（真机实测 GLB 加载失败后回退 wx.request 报 invalid url）。
+    const cleanHref = href.split(/[?#]/)[0];
+    const binary = /\.(wasm|glb|png|jpe?g|gif|webp|mp3|wav|ogg|bin)$/i.test(cleanHref) || requestOptions.binary === true;
     const local = readPackaged(wx, href, binary);
     if (local !== undefined) {
       return makeResponse(200, local, binary);
@@ -212,6 +298,10 @@ export function installWxGlobals(wx, options = {}) {
   if (typeof globalThis.Headers === 'undefined') globalThis.Headers = HeadersShim;
   if (typeof globalThis.Request === 'undefined') globalThis.Request = RequestShim;
   if (typeof globalThis.Response === 'undefined') globalThis.Response = ResponseShim;
+  win.TextEncoder = TextEncoderShim;
+  win.TextDecoder = TextDecoderShim;
+  if (typeof globalThis.TextEncoder === 'undefined') globalThis.TextEncoder = TextEncoderShim;
+  if (typeof globalThis.TextDecoder === 'undefined') globalThis.TextDecoder = TextDecoderShim;
   // 小游戏里 wasm 走 WXWebAssembly；新版基础库也可能直接提供 WebAssembly。
   if (typeof globalThis.WebAssembly === 'undefined' && typeof globalThis.WXWebAssembly !== 'undefined') {
     globalThis.WebAssembly = globalThis.WXWebAssembly;
@@ -238,7 +328,10 @@ function readPackaged(wx, url, binary) {
   if (/^https?:/i.test(url)) return undefined;
   const fs = typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
   if (!fs) return undefined;
-  const candidates = [String(url).replace(/^\.\//, ''), String(url).replace(/^\/+/, '')];
+  // 游戏资源 URL 常带 ?v= 缓存串（stage 按内容哈希生成），包内文件名不含查询串，
+  // 真机 FS 按带查询串的名字读必失败并误回退到 wx.request 报 invalid url（实测）。
+  const bare = String(url).split(/[?#]/)[0].replace(/^\.\//, '').replace(/^\/+/, '');
+  const candidates = [bare, "./" + bare];
   for (const file of candidates) {
     try {
       return fs.readFileSync(file, binary ? undefined : 'utf8');

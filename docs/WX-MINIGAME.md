@@ -1,7 +1,10 @@
-# 微信小游戏适配手册（2026-12-12）
+# 微信小游戏适配手册（2026-12-13）
 
-> **当前状态（2026-12-12）**：羊了个羊已通过 typora 适配层在真实微信开发者工具模拟器跑通
-> （菜单 → 教程 → 牌局 → 点牌入槽，控制台零错误），提交 `705f35a`。零游戏源码改动。
+> **当前状态（2026-12-13）**：羊了个羊已通过 typora 适配层在真实微信开发者工具模拟器跑通
+> （菜单 → 教程 → 牌局 → 点牌入槽，控制台零错误），已提交 `705f35a`（修复）与 `4425446`（本文档）。
+> 工作区另有未提交的真机性能修复（data URL 解码绕过、wx 关闭文本 DOM 探针、直绘共享上下文）；
+> 临时诊断已全部撤除。真机性能现状与下一步见 `WX-PERFORMANCE.md`。零游戏源码改动。
+> **直绘真机图标丢失已定位并修复：不可信的 null 索引缓冲不得回写 VAO。完整记录见 `WX-DIRECT-ICON-ISSUE.md`。**
 > 本文记录打包管线、浏览器 mock 与真实 wx 的关键差异、逐项踩坑根因和真机冒烟清单。
 > **改 wx 入口（`src/page/boot.js`、`wx-globals.js`、`compat/src/platform/wx.js`）、
 > `tools/build-wx.mjs` 或 compat 的 canvas/GL 补丁前先读一遍，改完按第 5 节清单验证。**
@@ -9,7 +12,7 @@
 ## 1. 结论与边界
 
 - 网页版 three.js 游戏（DOM+Canvas）→ typora 适配版（Rust 布局内核 + WebGL2）→ 微信小游戏包，游戏仓库源码一行不改；所有平台差异收敛在适配层与构建期生成代码里。
-- 已验证范围：**开发者工具模拟器**（NW + JSVM 子上下文，基础库 3.18.1）。真机 / iOS JSVM **尚未验证**，上线前仍需真机预览或云测一轮。
+- 已验证范围：**开发者工具模拟器**（NW + JSVM 子上下文，基础库 3.18.1）全流程通过；真机调试（Android，基础库 3.18.2）已实测暴露并修复 TextEncoder 缺失、GLB 查询串读取、WebGL1 路径误判、createRange 严格 DOM 与文字图集纹理源五类问题（见 4.9–4.12），并定位 DPR backing store 导致的每帧纹理上传瓶颈（见 4.13）。直绘共享上下文的深度缓存与 VAO 索引恢复根因均已修复，真机已确认渲染顺序、点击、飞行和牌面图案恢复，`directScreenCanvas:true` 保持启用（见 4.14）；当前画质基线仍为**真实 pixelRatio**（DPR1 降清方案已被否决，见 4.13）。点牌延迟两段根因已定位修复（见 4.15）；完整清理版真机游玩复验与 iOS JSVM **仍待设备侧确认**，上线前仍需真机预览或云测一轮。
 - 整包大小参考（羊了个羊）：`game.js` 约 1.8MB（运行时+兼容层+游戏源码内联）+ `compiled.json` 211KB + `layout_kernel.wasm` 520KB + `assets/` 16KB，远低于主包上限。
 
 ## 2. 打包管线
@@ -70,6 +73,7 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 | 画布 | `wx.createCanvas()` 每次新建真实 canvas | 首次调用上屏、后续离屏；宿主页面另有真 DOM（见下） |
 | `document` / `window` | 页面真对象，赋值/导航语义正常 | 模拟器 realm 里宿主对象赋值不生效：`document.baseURI` 为 `undefined`、`window.innerWidth` 为哨兵值 `1`；真机 JSVM 无 DOM，靠 `wx-globals` 装入 |
 | Fetch 能力 | `Request`/`Headers`/`Response` 原生 | JSVM 无这些全局，three 的 FileLoader 直接 `new Request` 报 ReferenceError |
+| 编解码 | `TextEncoder`/`TextDecoder` 原生 | JSVM 无这两个全局，真机启动即 `ReferenceError: TextEncoder is not defined`（见 4.9），需纯 JS shim |
 | WebGL 判定 | `WebGL2RenderingContext` 全局存在、构造名正确 | 全局可能缺失、wx 上下文构造名不保证 → three 误判 WebGL1（见第 4 节第 6 条） |
 | 时钟 | `performance.now` 与 rAF 时间戳同源 | rAF 时间戳正常推进（实测）；动画推进以 tick 传入的时间差为准，不要混用 `Date.now()` 当时间轴 |
 
@@ -96,7 +100,7 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 ### 4.4 `Function.prototype.apply was called on [object Object]`（字符串执行路线整体不可行）
 
 - 现象：错误在 `await run(...)` 处；探针显示取到的 AsyncFunction 名为 `t`（SWC 包装函数）、`new` 出来的是 Promise 对象；改用 `new Function(...spread)` 后 `run` 仍是对象（SWC 的 `_construct` 在 JSVM 里返回对象）；进而探针确认 `Function`/`eval`/函数构造器在 JSVM 全部 `not a function`。
-- 结论：真机上**不要**用位置构造器请求（需要动态代码执行）执行游戏脚本。修复即第 3 条的静态内联 `runGame(scope)`；参数作用域代码（生成入口的函数参数）会被 SWC 当普通代码转译，和其他小游戏代码一样可运行。网页版兜底保留 `new Function(names.join(","), source)`（拼参数串、不用 spread-new）。
+- 结论：真机上**不要**用动态代码执行生成代码来执行游戏脚本。修复即第 3 条的静态内联 `runGame(scope)`；参数作用域代码（生成入口的函数参数）会被 SWC 当普通代码转译，和其他小游戏代码一样可运行。网页版兜底保留 `new Function(names.join(","), source)`（拼参数串、不用 spread-new）。
 
 ### 4.5 `ReferenceError: Request is not defined`（three 加载 GLB 时）
 
@@ -120,12 +124,66 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 - 根因：屏幕画布由 `document.createElement('canvas')` 建，而模拟器 realm 里 `globalThis.document` 赋值不生效，画布建在隐藏宿主页上；截图看到的是 three 写到 wx 主画布的直绘帧，typora 的合成帧从未上屏。注意先排除的假嫌疑：静态段纹理（禁用 layer 后画面不变）、绘制顺序（菜单 positioned/z-index 均正确）、rAF 时间戳（正常推进）、opacity 动画（菜单根节点 opacity 是 fade 动画首帧的 0，属正常过渡，次帧即恢复，由动画 tick 驱动）。
 - 修复：有平台时屏幕画布走 `platform.createCanvas()`（首个 wx 画布即上屏），且不再 appendChild（wx 画布的上屏由宿主管理）；`canvas.style` 缺失时补空对象。真机 JSVM 没有 document 时原路径靠 wx-globals 装 doc、语义等价，平台路径同样成立。
 
-### 4.9 排查经验（工具与方法的坑）
+### 4.9 `ReferenceError: TextEncoder is not defined`（真机专属）
+
+- 现象：真机调试启动失败，`[typora-wx] 启动失败 ReferenceError: TextEncoder is not defined`（栈指向 boot 内核调用处）；模拟器与浏览器 mock 均正常，直接黑屏。
+- 根因：设备端 JSVM 未提供 `TextEncoder`/`TextDecoder` 全局，`boot.js` 内核 JSON 编解码 `new TextEncoder()` 时抛出，整个启动链中断。模拟器（NW）与浏览器都有原生实现，所以两道既有门都测不出来。
+- 修复：`src/page/wx-globals.js` 补纯 JS UTF-8 编解码 shim（`encode`/`encodeInto`/`decode`，坏字节转 U+FFFD、BOM 处理与原生一致，沙箱单测与原生字节级比对通过），原生存在时不覆盖。修复后模拟器截图与 mock 冒烟回归通过；完整真机复验以设备侧确认进入菜单为准。
+- 教训：**真机是独立的一层门**。凡 JSVM 可能缺失的 Web 标准全局（TextEncoder/Decoder、Request/Headers、Blob、URL.createObjectURL、structuredClone…），在 wx 启动路径上先假设缺失：要么在 `wx-globals` 预装 shim，要么代码里 `typeof` 守卫，并逐个用真机日志确认。
+
+### 4.10 真机 GLB 加载失败与 `e.data.slice is not a function`（连环）
+
+真机日志特征：`[DETECT ERROR] assets/models/generated/sheep.glb?v=<hash> request fail … invalid url`，随后每帧 `MiniProgramError: e.data.slice is not a function`（three 的 `ImageUtils.sRGBToLinear`）。两处同根于「three 以为自己在 WebGL1 环境里」：
+
+- **GLB 查询串**：stage 按内容哈希给资源 URL 拼 `?v=`。模拟器 FS 会容忍查询串，真机 FS 按带查询串的文件名读取必失败，fetch 回退 `wx.request(相对路径)` 报 invalid url。且 `.glb` 按文本（utf8）读回会被解码毁掉字节。
+  修复：两处包内读取（`wx-globals.js` 的 `readPackaged`、`compat/src/platform/wx.js` 的 `readPackagedFile`）先剥查询/哈希再组候选路径（裸名优先、再 `./` 前缀）；fetch 的二进制判定扩展到 `.glb/.png/.jpg/.mp3/.bin` 等扩展名（按干净路径判），GLB 走 ArrayBuffer。
+- **DataTexture 误判**：three 在 WebGL1 路径（无 EXT_sRGB 时）对每张纹理调 `ImageUtils.sRGBToLinear(image)`；其分流靠 `image instanceof HTMLCanvasElement`，不成立时看 `image.data`——compat 节点的 `data` 是 UINode 的状态对象（普通 `{}`），被误认成像素数据执行 `.slice()` 必炸（模拟器走 WebGL2 路径绕开了这里，真机 WebGL1 路径才暴露）。
+  修复：compat shim 别名表新增 `HTMLCanvasElement: UINode`（浏览器原生存在时不覆盖），生成入口的作用域参数表同步加该名——compat canvas 节点从此命中 canvas 分支；同时 `patchGlContext` 的 WebGL2 判定增加独有方法兜底（`createVertexArray`+`drawBuffers`+`createTransformFeedback`），VERSION 读不到时也能纠正误判。真机为 WebGL1 时靠前者走 canvas 分支，行为与模拟器一致。
+- 通则：凡 three 按 `instanceof`/duck-typing 分流的代码路径（canvas/ImageBitmap/DataTexture），都要假设在 wx realm 里原型链与全局构造器缺失，按「我们的节点伪装成什么」逐条核对，别等真机日志。
+
+### 4.11 `document.createRange is not mapped` 导致 Rust 后端不可用（真机）
+
+- 现象：`[compat] rust layout backend unavailable, using js: [strict-dom] document.createRange is not mapped by the adapter`——真机回退 JS 布局后端（还能跑，但慢一档且掩盖内核问题）。
+- 根因：设备端全局 `document` 是微信严格 DOM 适配层，`createRange` 存在但调用即抛错。文字量宽探针 `layoutRun`（`src/text/measure.js`）对调用无兜底，异常穿透到布局计算让 Rust 后端整段不可用；模拟器里是 NW 真 DOM，从不抛。
+- 修复：`layoutRun` 整体 try/catch，失败回退 canvas 量宽并把 null 结果入缓存（同时改缓存查询为 `cache.has`，null 也算命中、免重复抛错）。Rust 后端在真机恢复可用。
+- 同根的另一面（真机实测）：compat 文档被 `strictProxy` 包裹，未声明的属性访问直接抛 `[strict-dom] document.X is not mapped`——three 在 WebGL1 路径的 `resizeImage` 里用 `document.createElementNS(xhtml, 'canvas')` 建画布，经严格代理转发即炸（每帧 `MiniProgramError`）。修复：在 compat 文档对象上自有实现 `createElementNS`（忽略命名空间走 `createElement`）与 `createRange`（空矩形 Range，量宽探针据此走回退），不再转发宿主严格适配层。通则：compat 文档/窗口上凡游戏与库可能触达的 API 都要在对象上自有实现，strictProxy 未映射属性=必抛，不是返回 undefined。
+
+### 4.12 真机所有文字不渲染（图集纹理源是节点对象）
+
+- 现象：真机上盒子、场景都正常，唯独文字全消失（标题、按钮、HUD 数字均不可见）；模拟器与浏览器均正常。
+- 根因：文字图集画布在真机上是 **compat canvas 节点对象**（经 `document.createElement` 在 compat 文档下创建），而 `scene.js` 把它直接传给 `renderer.createTexture(atlas.canvas)` / `updateTexture`，最终以节点对象本身调用 `gl.texImage2D`。浏览器与模拟器里图集画布是真实 DOM canvas（建画布时的全局 document 未被 compat 替换），所以从未暴露；真机 GL 实现对非法源静默产出空纹理 → 字形贴图全透明。three 场景画布没这个问题，是因为那条路径取的是节点 `attrs.canvasRef` 的真画布（见 `bitmapForCanvas`），两条路径的解包不一致正是 bug 藏身处。
+- 修复：`src/gl/renderer.js` 在纹理入口统一解包（`attrs.canvasRef` / `__raw` / `_source`，与 compat 侧 `unwrapSource` 同一语义），覆盖图集与 SVG 光栅画布两处来源；真画布/图片/ImageData 原样通过，浏览器路径无行为变化（page-diff 不变）。
+
+### 4.13 每帧纹理上传吃掉整帧预算（DPR backing store）
+
+- 现象：真机上 UI 绘制每帧 11–17ms（模拟器 1–2ms），体感不流畅。细分诊断（`[typora-diag-perf]`，临时日志）显示 `collect≈0、layout≈0`，几乎全在 `tex=`（three 画布纹理上传）一项：约 15ms/帧；进入牌局第一帧另有一次约 319ms 毛刺（layout 109ms + 首次纹理/着色器编译集中爆发）。
+- 根因：游戏侧 `renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))`，设备 DPR=3 时实际以 2 倍 backing store 渲染（780×1688，约 5.3MB/帧），而 typora 每帧要把这张画布整张上传成纹理与 UI 合成——上传本身在设备驱动上同步拷贝+等待，单独吃掉约 15ms。模拟器 NW 里同一步几乎免费，所以测不出来。
+- 修复（当前态）：纹理合成路径曾把 wx 平台 `pixelRatio` 固定为 1 换取上传量回落（约 1.3MB/帧），但宿主放大后场景明显发糊、不可接受，已恢复真实 pixelRatio（`compat/src/platform/wx.js`、`src/page/wx-globals.js` 同步为设备值）。直绘共享上下文现已修复顺序与 VAO 索引恢复并默认开启，真实 DPR 下每帧约 15ms 的整图上传已从主路径删除（见 4.14）；**降分辨率不再作为优化手段**（画质红线）。
+- 未在 typora 层解决的剩余项：three 自身每帧渲染（阴影图 PCFSoft、绘制提交）在设备 GPU 上的成本不在 `lastFrame` 口径内（`gpu=` 是 UI 层计时扩展读数，设备上恒 0），其优化属于游戏侧渲染配置（阴影开关/分辨率、抗锯齿），不改游戏源码的约束下不在适配层动它。
+
+### 4.14 直绘合成（共用上屏画布，消除整屏纹理往返）
+
+机制（仅 wx 平台、仅首个铺满视口的 WebGL 画布节点）：boot 以带深度缓冲创建上屏上下文；compat 画布层在该节点首次取 WebGL 上下文时认领上屏画布本身（`directShared`标记）；boot 用 wrapped rAF 保证同帧内 three 先渲染、UI 后混合叠加（UI FBO 透明清屏 + 预乘混合 present 到默认帧缓冲）；非全屏或未认领时回退原纹理合成路径。
+
+实现中最关键的三处状态隔离（模拟器实测逐步踩出）：
+- **three 的 GL 状态缓存**以它帧末的状态为前提（纹理单元绑定、blend/depth 开关、VAO 等），UI 绘制会改动这些；wrapped 回调在 three 每次回调前恢复三个帧末快照（首次走默认状态重置），回调后存快照。快照字段的 `getParameter` 可能返回 null（吞掉时给兜底值，别用 `Array.from` 直接吃，SWC 转译后对 null 抛错）。
+- **VAO 绑定**：typora 渲染器持有独立 VAO，`gpuBegin()` 绑定自己的 VAO，three 的 VAO 由快照在下一帧恢复。`ELEMENT_ARRAY_BUFFER` 属于 VAO 自身状态，切回 three VAO 时随 VAO 恢复；设备把该项读成 null 时不得再执行 `bindBuffer(ELEMENT_ARRAY_BUFFER, null)`，否则会清空 three 的索引缓冲且其 JS 缓存不会重绑。
+- **残留验收状态**：three 帧末留 `CULL_FACE` 开启会把 UI 的 2D 三角形整批剔除（FBO 全透明、绘制计数却正常）；`renderer.clear()` 统一重置基线（colorMask 全开、关 scissor/depth/stencil/cull、depthMask 开）。另：直绘时根元素背景填充必须跳过（`transparentClear` 时 `skipBox` 根节点），否则不透明根背景会盖住已画好的 three 画面（纹理模式下它本来就被画布纹理盖着，无此问题）。
+
+验证：模拟器菜单/教程/牌局三态截图与控制台零错误；mock wx-smoke 三款与网页 page-diff 均无回归（网页路径不进直绘分支）。
+
+**真机复验回退与再启用（2026-12-12）**：首轮直绘在设备上图标纹理再次丢失、牌块渲染顺序混乱、点击卡顿（无 JS 红字错误），模拟器却全绿。复盘后补齐快照覆盖面：全部纹理单元（按 `MAX_COMBINED_TEXTURE_IMAGE_UNITS` 取值）、模板函数/掩码/操作、深度范围、多边形偏移、采样覆盖与清除值，并给默认状态重置补多边形偏移关闭；`pixelRatio` 恢复真实值后重新启用直绘。模拟器已按菜单→教程→牌局→拾取全流程复验通过（图标/HUD/入槽均正常）；真机图标/顺序/流畅感待设备侧最终确认，若再次回退则关闭开关回纹理合成并继续缩小状态面。后续复盘补记：快照初版还漏了 `CULL_FACE`/`FRONT_FACE`/`BLEND_COLOR`——three 帧末的剔除开启状态会被 typora 的基线重置关闭，反向又让 three 缓存误判，表现为背面剔除失效、绘制顺序与可见面异常；已纳入快照（模拟器复验牌面图标与拾取正常）。第二轮真机复验仍出现图标丢失/顺序混乱/点击迟滞，判定共用上下文隔离在设备实现上还有未覆盖面，默认关闭直绘（`platform.directScreenCanvas:false`）回退已验证纹理合成；重新启用前需完成渲染器自有 VAO 与更完整的状态隔离设计并逐项真机回归。**第三轮补记（2026-12-13）**：VAO 与快照字段（PixelBuffer/Renderbuffer/Sampler/CopyBuffer 绑定）已补齐，模拟器复验时发现此前忽略的错位：地面顶盖被画成土色（readPixels 证实帧缓冲即土色），uniform 上传探针显示 diffuse 顺序与值正确；六轮二分（恢复/快照/绘制/独立循环/重置/推迟创建/上下文属性）均未改变，根因未定，开关改回 `false`。教训：直绘模拟器验收必须逐像素核对场景（尤其地面/材质色块），截图“能看”不等于正确。详见 `WX-PERFORMANCE.md` 第 3.3 节。
+- **深度根因定位（2026-12-13）**：替换探针（grassDark→品红、soil→青）+ draw 时回读证明顶盖以正确 diffuse 绘制、随后被 soil 侧壁覆盖；深度探针显示 three 全部 draw 时 `DEPTH_TEST=false`。机制：three 的 `enable/disable` 按 JS 缓存去重，typora 首帧绘制把深度测试关闭后 three 永不重新 enable，快照又把关状态锁存。修复：`resetGlStateToDefaults` 与 three WebGLState 构造初值对齐（DEPTH_TEST 与 CULL_FACE 开、LEQUAL、BACK），模拟器逐像素确认顶盖恢复草绿、拾取/入槽正常，真机渲染顺序恢复。
+- **图标根因定位与最终修复（2026-12-13）**：真机随后仍只有透明图标缺失；纹理内容、上传、采样器、mapTransform、opacity、混合方程/因子、深度、program/FBO 均逐项排除。`iconTargets` 暴露 `elementBuf#0`：设备对 `ELEMENT_ARRAY_BUFFER_BINDING` 的对象查询返回 null，旧恢复逻辑又在 three 帧末的图标 VAO 上把 null 写回，真实清空索引缓冲；three `WebGLBindingStates` 缓存仍认为 index 已设置而跳过重绑，故 drawElements 静默落空。修复为 null 索引绑定不回写，利用 VAO 自身保存的元素缓冲恢复；真机已确认牌面图案出现。所有诊断与 texStorage/texSubImage 实验均已撤除，原生上传路径 + 最小 VAO 修复通过完整门禁，直绘保持开启。详见 `WX-DIRECT-ICON-ISSUE.md`。
+
+### 4.15 排查经验（工具与方法的坑）
 
 - **自动化探针 realm ≠ 游戏 realm**：`automation_evaluate` 执行环境里探到的全局（如 `WXWebAssembly` 为 undefined、`document.baseURI` 为空）与游戏 JSVM 子上下文不一致，不能据此下结论；它适合探 FS/wx API 这类宿主能力（本次就是靠它确认“包内 .js 读不到、json/wasm 可读”）。游戏内状态（`__typora`、`__sheep`）只能通过游戏自己的日志/截图观察。
 - **控制台会截断长日志**（数百字符级）：诊断日志要短、要分页或定点输出，全量 dump 只会看到第一段。
 - **阶段标记法**：在启动链路的关键点（compiled/gl/booted/kernel/script-loaded）打一次性日志，几轮即可把故障域从启动收窄到脚本执行；`simulator_refresh` 成功只表示“已触发刷新”，不等于编译/运行通过，必须以截图+控制台为准。
 - **net 噪音**：`get_simulator_network` 的全量输出基本是宿主上报流量（SdkReport），排查游戏请求请用针对性 grep（如 `grep -n -i error`），无匹配返回空 ≠ 网络无异常、≠ 无日志系统。
+- **点击延迟的假象**：真机上点牌后约 500ms 才看到飞行动画、且像是在此之后瞬移进槽，实测动画时钟健康（创建→首 tick 1–3ms、按 340ms 正常播完）——延迟在图片侧：ghost 用 `iconDataUrl()` 产出的 data URL 经 `wx.createImage` 异步解码，解码完成前 `bitmapForImage` 返回 null、元素不可见，牌块本体却已被拾取隐藏。修复在 compat 层：canvas 的 `toDataURL` 把产出画布登记，wx 平台 `loadImage` 命中时直接用画布作纹理源跳过解码（同为 dataURL 的卡槽图标一并受益）。连点时个别牌「出现在屏幕中央」多为发牌动画途中（牌块从中心生成点落下）被点中、起始坐标即在中央，并非渲染错位。
+- **探针级联（2026-12-13 第二段根因）**：只修解码后点牌仍延迟约 500ms。第二轮分段数据显示命中 1–2ms、ghost 在整个分发末尾才创建，差额全在创建前：HUD 数字每次点击都变必然缓存未命中，而 `src/text/measure.js` 的 DOM 探针未命中时读矩形会触发整树同步排版（真机 55–65ms/次、约 175ms/个文本，三个数字 ≈525ms）。修复：wx 平台关闭 DOM 探针（`createTextMeasure({ domProbes: platform.name !== 'wx' })`），高度指标回零走 canvas 兜底、内核省略行盒字段；浏览器路径不变。通则：无真实 DOM 的宿主上探针读矩形 = 自我触发同步排版。完整复盘见 `WX-PERFORMANCE.md` 第 2 节。
 
 ## 5. 真机模拟器冒烟清单（建议门）
 
@@ -136,13 +194,16 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 3. **首屏证据**：`simulator_screenshot`（`wait` 给足启动时间，wasm+three 冷启动约数秒）+ `get_simulator_console grep -n -i error`。判断：黑屏=启动失败；只有 3D 没有 UI=查视口/屏幕画布（第 4.7/4.8 条）；UI 与 3D 齐全且无 error=通过。
 4. **交互冒烟**：`automation_game_action tap` 用 `coordinateSpace: "image"` 并带与参照截图一致的 `imageWidth/Height`（截图返回的尺寸是优化后的像素尺寸，不是逻辑像素，别混用）。至少走一条主路径（如 开始 → 教程确认 → 点一张亮牌入槽并确认计数变化）再截图复核。
 5. **回归门**（改共享代码时）：`node tools/wx-smoke.mjs <game>` 三款、`npm test`、conformance + pixel-probes、页面差**两个尺寸**。注意：wx-smoke 的 pacing 断言对整机负载敏感（打砖块 p99 曾在模拟器开窗时测到 60ms 临界 FAIL、关窗后复跑 40.1ms PASS），失败先关模拟器/减负复跑再定性。
+6. **真机性能冒烟**：慢点一张牌看是否立即起飞；连点数张确认无“不飞”；飞行期间观察帧率。改直绘/上传/度量路径必须真机回归图标、渲染顺序与点击跟手，模拟器全绿不算通过。直绘索引缓冲根因与复验结论见 4.14 / `WX-DIRECT-ICON-ISSUE.md`。
 
 ## 6. 已知缺口
 
 | 项 | 状态 |
 | --- | --- |
 | 真机 / iOS JSVM | 未验证；模拟器通过不等于真机通过，上线前跑真机预览或云测 |
-| 高 DPR | 画布按逻辑像素建（DPR1），高 DPR 屏系统放大后偏软（README 既有缺口） |
+| 高 DPR | three 画布已恢复真实 `pixelRatio`（`min(dpr,2)` backing）；typora UI 层仍按逻辑视口尺寸建屏幕画布、宿主呈现时放大，UI 文字锐度待量化（README 既有缺口） |
+| 飞行帧率 | 直绘已消除每帧整图上传，真机实测飞行明显恢复流畅；最终清理版的持续帧率数字仍需自动化量具补齐，见 `WX-PERFORMANCE.md` 第 3 节 |
+| 诊断日志 | `[typora-diag-*]` / `__diagDirect*` 已全部撤除，源码 grep 为零；后续新增探针仍须用后撤除 |
 | 手机竖屏布局 | 390×844 下教程卡文字右端裁切、棋盘在取景中占比偏小；浏览器 typora 同尺寸页面差也达 31%（烘焙视口 800×997 的响应式问题，非 wx 特有），单独立项 |
 | `--remote` 远程模式 | 脚本已恒为静态内联；compiled/资源可走远程，但远程 wasm 无法用 WXWebAssembly 路径加载，真机远程模式不可行，现按打包进包为准 |
 | 作用域参数名单 | 手工维护（`build-wx.mjs` 的 `GAME_SCOPE_NAMES` ↔ compat shim aliases），新增 shim 全局时两处同步 |
@@ -158,3 +219,4 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 | `compat/src/platform/wx.js` | wx 平台实现：画布（首次上屏）、触摸、存储、网络、图片、音频、系统信息 |
 | `compat/src/dom/canvas.js` | canvas 节点与 GL 上下文补丁（纹理上传解包、绘制计数、WebGL2 判定补齐） |
 | `tools/wx-smoke.mjs` | 浏览器 mock 冒烟门（快速回归，不替代真机模拟器冒烟） |
+| `src/text/measure.js` | 文字量测（DOM 探针 + canvas 兜底）；宿主 `createRange` 不可用时回退 canvas 量宽，wx 平台经 `domProbes:false` 整关探针（见 4.15） |

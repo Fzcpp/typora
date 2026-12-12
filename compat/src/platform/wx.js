@@ -1,4 +1,5 @@
 import { assertPlatform, normalizeTouch } from './interface.js';
+import { getCanvasForDataUrl } from '../dom/canvas.js';
 
 /**
  * WeChat mini-game platform (WebGL2).
@@ -39,6 +40,12 @@ export function createWxPlatform(options = {}) {
   const platform = {
     name: 'wx',
     strict: true,
+    // 直绘合成：three 与 UI 共用上屏画布，省掉每帧整图纹理上传。共享上下文
+    // 隔离依赖渲染器自有 VAO、完整状态快照及 three 构造初值对齐；设备对象查询
+    // 返回的 null 不得回写 VAO 索引缓冲（见 docs/WX-DIRECT-ICON-ISSUE.md）。
+    directScreenCanvas: true,
+    __directClaimed: false,
+    getScreenCanvas() { return screenCanvas; },
 
     createCanvas(width = 1, height = 1) {
       const canvas = wx.createCanvas();
@@ -142,6 +149,16 @@ export function createWxPlatform(options = {}) {
     now() { return Date.now(); },
 
     loadImage(src) {
+      // 本包画布刚产出的 data URL 直接用画布作纹理源，跳过 wx.createImage 的
+      // 异步解码（真机上可达数百毫秒，飞牌在解码完成前不可见）。
+      const cachedCanvas = getCanvasForDataUrl(String(src == null ? '' : src));
+      if (cachedCanvas) {
+        return Promise.resolve({
+          image: cachedCanvas,
+          width: cachedCanvas.width || 0,
+          height: cachedCanvas.height || 0
+        });
+      }
       return new Promise((resolve) => {
         const image = wx.createImage();
         image.onload = () => resolve({
@@ -183,7 +200,9 @@ async function readPackagedFile(wx, url, binary) {
   if (!/^(\.\/|\/)?[^:]+$/.test(text) || /^https?:/i.test(text)) return undefined;
   const fs = typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
   if (!fs) return undefined;
-  const candidates = [text.replace(/^\.\//, ''), text.replace(/^\/+/, '')];
+  // 去掉 ?v= 等查询/哈希再读包内文件（真机 FS 按带查询串的名字读不到，见 wx-globals 同名逻辑）。
+  const bare = text.split(/[?#]/)[0].replace(/^\.\//, '').replace(/^\/+/, '');
+  const candidates = [bare, "./" + bare];
   for (const file of candidates) {
     try {
       const data = fs.readFileSync(file, binary ? undefined : 'utf8');

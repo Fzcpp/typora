@@ -98,6 +98,10 @@ export function fontOf(style = {}) {
  * @param {{ sample?: string }} [options] 探针文本（默认带一个 CJK 字）
  */
 export function createTextMeasure(options = {}) {
+  // domProbes=false（微信真机）：探针读矩形会触发整树同步排版且量不出更准的值，
+  // 一次新文本度量要付 2–3 次全量排版（真机实测 ~175ms/个）。关掉后高度类指标
+  // 回零，内核省略行盒字段、走 canvas 度量兜底。
+  const domProbes = options.domProbes !== false;
   const { canvas: measureCanvas, ctx } = createMeasureCanvas();
   const cache = new Map();
   const probes = new Map();
@@ -155,7 +159,7 @@ export function createTextMeasure(options = {}) {
   // DOM 探针：返回 { strutAscent, natural }，用给定文本量布局真正用的行盒。
   // 无 DOM 宿主（小游戏运行时不带 document）没有探针：返回 0，调用方退回 canvas 度量。
   const probe = (font, text, host, variant = NORMAL_VARIANT) => {
-    if (typeof document === "undefined" || !document.body) return { strutAscent: 0, natural: 0 };
+    if (!domProbes || typeof document === "undefined" || !document.body) return { strutAscent: 0, natural: 0 };
     const key = "p|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
@@ -179,7 +183,7 @@ export function createTextMeasure(options = {}) {
 
   // 按**实际 line-height** 量行盒：半行距由平台分，内核直用这两个数。
   const probeLine = (font, lineHeight, text, host, variant = NORMAL_VARIANT) => {
-    if (typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
+    if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
     const key = "line|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + lineHeight + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
@@ -205,7 +209,7 @@ export function createTextMeasure(options = {}) {
   // canvas 的 fontBoundingBox 在**显式字体串**下解析字面，与布局里继承来的泛型族可能不是
   // 同一张脸（grid-row-span：继承 serif 的 9px 元素矩形高 12，显式 "Times New Roman" 量出 10）。
   const probeFontBox = (font, text, host, variant = NORMAL_VARIANT, canvasAscent = 0, canvasDescent = 0) => {
-    if (typeof document === "undefined" || !document.body) return { ascent: 0, descent: 0 };
+    if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, descent: 0 };
     const key = "fontbox|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
@@ -296,40 +300,52 @@ export function createTextMeasure(options = {}) {
   const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT) => {
     const value = text == null ? "" : String(text);
     const key = "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value;
-    const cached = cache.get(key);
-    if (cached) return cached;
+    if (cache.has(key)) return cache.get(key);
+    if (!domProbes) return null;
     if (typeof document === "undefined" || !document.body || typeof document.createRange !== "function"
       || !host || /[\r\n]/.test(value)) {
       return null;
     }
-    const wrapper = probeHost(font, host);
-    wrapper.style.lineHeight = "normal";
-    wrapper.textContent = value;
-    const lefts = [];
-    let offset = 0;
-    for (const ch of Array.from(value)) {
-      const start = offset;
-      offset += ch.length;
-      const range = document.createRange();
-      range.setStart(wrapper.firstChild, start);
-      range.setEnd(wrapper.firstChild, offset);
-      const list = range.getClientRects();
-      lefts.push(list && list.length ? list[list.length - 1].left : null);
+    // 真机 JSVM 的宿主 document 是严格 DOM 适配层，createRange 存在但调用即抛
+    // （实测 "[strict-dom] document.createRange is not mapped"），会连带让 Rust
+    // 后端初始化失败回退 JS 后端。探针整体兜底：失败即回退 canvas 量宽并缓存 null，
+    // 不再重复抛错。
+    let wrapper = null;
+    try {
+      wrapper = probeHost(font, host);
+      wrapper.style.lineHeight = "normal";
+      wrapper.textContent = value;
+      const lefts = [];
+      let offset = 0;
+      for (const ch of Array.from(value)) {
+        const start = offset;
+        offset += ch.length;
+        const range = document.createRange();
+        range.setStart(wrapper.firstChild, start);
+        range.setEnd(wrapper.firstChild, offset);
+        const list = range.getClientRects();
+        lefts.push(list && list.length ? list[list.length - 1].left : null);
+      }
+      const width = wrapper.getBoundingClientRect().width;
+      wrapper.remove();
+      wrapper = null;
+      if (width <= 0) return null;
+      const first = lefts.find((left) => left != null);
+      const base = first == null ? 0 : first;
+      const measured = lefts.map((left, index) => {
+        if (left == null) return null;
+        const next = lefts[index + 1];
+        return next == null ? width - (left - base) : next - left;
+      });
+      if (!measured.every((step) => step != null)) return null;
+      const result = { width, advances: measured };
+      cache.set(key, result);
+      return result;
+    } catch {
+      try { if (wrapper) wrapper.remove(); } catch { /* 清理失败忽略 */ }
+      cache.set(key, null);
+      return null;
     }
-    const width = wrapper.getBoundingClientRect().width;
-    wrapper.remove();
-    if (width <= 0) return null;
-    const first = lefts.find((left) => left != null);
-    const base = first == null ? 0 : first;
-    const measured = lefts.map((left, index) => {
-      if (left == null) return null;
-      const next = lefts[index + 1];
-      return next == null ? width - (left - base) : next - left;
-    });
-    if (!measured.every((step) => step != null)) return null;
-    const result = { width, advances: measured };
-    cache.set(key, result);
-    return result;
   };
 
   /**

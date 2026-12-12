@@ -76,7 +76,7 @@ const GAME_SCOPE_NAMES = [
   "matchMedia", "getComputedStyle", "Image", "Audio", "AudioContext", "webkitAudioContext",
   "CustomEvent", "Event", "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent",
   "FocusEvent", "MessageEvent", "HTMLElement", "Element", "Node", "ResizeObserver",
-  "IntersectionObserver", "devicePixelRatio", "URLSearchParams"
+  "IntersectionObserver", "devicePixelRatio", "URLSearchParams", "HTMLCanvasElement"
 ];
 const genDir = path.join(root, "out");
 mkdirSync(genDir, { recursive: true });

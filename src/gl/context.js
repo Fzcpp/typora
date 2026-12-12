@@ -9,10 +9,13 @@ export function createGLContext(canvas, options = {}) {
   const attrs = {
     alpha: false,
     antialias: true,
-    depth: false,
+    // 直绘合成时同一上下文还要给 three 用，three 需要深度缓冲；默认仍为 false（省内存）。
+    depth: options.depth === true,
     stencil: true,
     premultipliedAlpha: false,
-    preserveDrawingBuffer: true
+    // 直绘时 three 与 typora 在同一任务内先后绘制并呈现，保留缓冲只会强制
+    // 每帧 resolve（真机实测 three 回调从约 3ms 涨到约 15ms）；关掉。
+    preserveDrawingBuffer: options.depth !== true
   };
   let gl = null;
   if (!forceGL1) {

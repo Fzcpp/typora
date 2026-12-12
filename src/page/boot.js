@@ -192,6 +192,9 @@ export async function startTypora(options = {}) {
   // document.createElement 建的画布在隐藏宿主页上，合成结果永远上不了屏（实测）；
   // 真机 JSVM 无 document 时 wx-globals 的 doc 虽可装上，但平台画布语义一致、更稳妥。
   const viaPlatform = !!(providedPlatform && typeof providedPlatform.createCanvas === "function");
+  // 直绘合成意图：平台支持直绘（wx）时，上下文须带深度缓冲（three 与 UI 共用同一
+  // 上下文，three 的深度测试依赖它）；是否真正认领在游戏画布创建时由 compat 画布层判定。
+  const directIntent = !!(providedPlatform && providedPlatform.directScreenCanvas === true);
   const canvas = viaPlatform
     ? providedPlatform.createCanvas(Math.max(1, Math.round(viewport.width)), Math.max(1, Math.round(viewport.height)))
     : document.createElement("canvas");
@@ -203,7 +206,7 @@ export async function startTypora(options = {}) {
   canvas.style.display = "block";
   if (!viaPlatform) document.body.appendChild(canvas);
   // WebGL2 优先；微信小游戏等只有 WebGL1 的环境自动降级（MSAA/blit 由渲染器按能力关闭）。
-  const { gl } = createGLContext(canvas, { forceGL1: wantsGL1() });
+  const { gl } = createGLContext(canvas, { forceGL1: wantsGL1(), depth: directIntent });
   if (!gl) throw new Error("[typora] WebGL 不可用");
 
   // 2) 平台 + 兼容层启动：DOM shim、级联、canvas 节点。
@@ -232,7 +235,7 @@ export async function startTypora(options = {}) {
       ? (delta) => callKernel("layout_delta_len", delta)
       : null
   };
-  const measure = createTextMeasure();
+  const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });
   const styleOfNode = (node) => compat.layoutStyleOf(node) || node.style || {};
   // 同宽文本（HUD 数字/计数）跳过重排：用布局同源的文字度量判断新旧宽度。
   compat.setTextWidthHook((node, text) => measure.measure(cssStyleOf(styleOfNode(node)), text, node));
@@ -305,7 +308,7 @@ export async function startTypora(options = {}) {
       compat.layout(root, viewport);
       lastLayoutScopes = null;
     } else {
-      const plan = compat.layoutPlan(root);
+      const plan = compat.layoutPlan(root, viewport);
       if (plan.full) {
         compat.layout(root, viewport);
         lastLayoutScopes = null;
@@ -322,7 +325,7 @@ export async function startTypora(options = {}) {
   compat.setLayoutHost(() => runPendingLayout(false));
 
   // 4) 绘制换成 GL2。
-  let renderer = createRectRenderer(gl, viewport.width, viewport.height);
+  let renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: false });
   // 内联 SVG 的页面样式（类名 fill/stroke）：独立文档里没有页面 CSS，编译规则里
   // 的表现属性要注成 <style> 带进去（见 svg-markup.js 的 svgStyleTextOf）。
   const svgStyleText = svgStyleTextOf(compiled.rules || []);
@@ -347,6 +350,8 @@ export async function startTypora(options = {}) {
   let layouts = 0;
   let paints = 0;
   let lastFrame = null;
+  // 直绘合成是否已认领启用（游戏脚本执行后按平台认领标记确认，见下方 step 5 后）。
+  let directActive = false;
 
   // 4.5) 背景图纹理接线：renderer.drawBackgrounds() 只按 url 查表，线上必须先把图解码好。
   // 解码完成只请求一次重绘（forcePaint），不强制重排，layouts 不会因纹理注册持续增长。
@@ -359,7 +364,7 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
   backgroundImages.scan(root);
 
-  const frame = (now) => {
+  const paintFrame = (now) => {
     const frameStart = performance.now();
     // Web Animations 用绝对时间推进，必须在 dirty 判断之前：tick 只标 paint，
     // 不标 layout；同一帧里据此重新收集清单并出图，避免慢一帧。
@@ -391,6 +396,7 @@ export async function startTypora(options = {}) {
       renderer.gpuBegin();
       lastFrame = scene.paint(root, {
         background,
+        transparentClear: directActive,
         skipText: paintFlags.skipText === true,
         skipBoxes: paintFlags.skipBoxes === true,
         redrawUi: forceUi,
@@ -416,7 +422,15 @@ export async function startTypora(options = {}) {
       // 画布内容由外部动画驱动：下一帧继续画，但**不**重排。
       forcePaint = lastFrame.dynamic === true;
     }
+  };
+  // 直绘模式下由游戏循环的 wrapped rAF 在 three 渲染之后驱动 paintFrame（见下方
+  // scope 包装），保证同帧内先游戏后 UI；独立循环仅作兜底：游戏未接入循环、或
+  // 未认领直绘（非全屏画布走纹理合成）时照常绘制。
+  let directGameLoopSeen = false;
+  const frame = (now) => {
     requestAnimationFrame(frame);
+    if (directIntent && directActive && directGameLoopSeen) return;
+    paintFrame(now);
   };
   requestAnimationFrame(frame);
 
@@ -433,7 +447,7 @@ export async function startTypora(options = {}) {
     canvas.height = next.height;
     canvas.style.width = next.width + "px";
     canvas.style.height = next.height + "px";
-    renderer = createRectRenderer(gl, viewport.width, viewport.height);
+    renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: directActive });
     scene = createScenePainter({
       renderer, viewport, styleOf: sceneStyleOf, svgStyleText,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
@@ -465,6 +479,242 @@ export async function startTypora(options = {}) {
   const scope = { ...booted.dom.globals, window: booted.dom.window, document: booted.dom.document };
   const names = Object.keys(scope).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
   const source = await scriptPromise;
+  // 直绘共用同一 GL 上下文时，three 的内部状态缓存（纹理单元绑定、blend/depth
+  // 开关等）以它上次渲染结束时的状态为前提；typora 绘制会改动这些状态且不会
+  // 恢复，下一帧 three 按缓存跳过重设就会采到错误资源（贴图消失的典型症状）。
+  // 故在每轮 three 回调前后做状态快照/恢复：回调前恢复 three 的世界，回调后
+  // 把 three 的收尾状态存下来，typora 随后自由改状态。
+  const GL_STATE_UNITS = Math.max(8, Math.min(16, gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS) || 8));
+  // getParameter 对某些项（如无绑定时的 VAO）返回 null；Array.from 在 SWC 转译后
+  // 对 null 会抛错（实测），手动拷贝并给兜底值。
+  const copyGlArray = (value, fallback) => {
+    if (!value) return fallback.slice();
+    const out = [];
+    for (let i = 0; i < value.length; i += 1) out.push(value[i]);
+    return out.length ? out : fallback.slice();
+  };
+  // 活跃纹理单元靠包装追踪，不依赖设备对 ACTIVE_TEXTURE 的查询。three 的
+  // 活跃单元缓存只在它自己调用 activeTexture 时更新，故回调结束时跟踪值恰等于
+  // 其缓存信念，恢复时按跟踪值拨回即可与缓存同步。
+  let trackedActiveTexture = gl.TEXTURE0;
+  if (directIntent) {
+    try {
+      const origActiveTexture = gl.activeTexture.bind(gl);
+      const wrapper = (slot) => { trackedActiveTexture = slot; return origActiveTexture(slot); };
+      let installed = false;
+      try { Object.defineProperty(gl, 'activeTexture', { value: wrapper, writable: true, configurable: true }); installed = gl.activeTexture === wrapper; } catch { /* 继续试赋值 */ }
+      if (!installed) { try { gl.activeTexture = wrapper; installed = gl.activeTexture === wrapper; } catch { /* 只读保持原样 */ } }
+      if (!installed) trackedActiveTexture = null;
+    } catch { trackedActiveTexture = null; }
+  }
+  const saveGlState = () => {
+    const s = { units: [], samplers: [], cubeUnits: [] };
+    s.activeTexture = trackedActiveTexture != null ? trackedActiveTexture : gl.getParameter(gl.ACTIVE_TEXTURE);
+    for (let i = 0; i < GL_STATE_UNITS; i += 1) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      s.units.push(gl.getParameter(gl.TEXTURE_BINDING_2D));
+      s.cubeUnits.push(typeof gl.TEXTURE_BINDING_CUBE_MAP === 'number' ? gl.getParameter(gl.TEXTURE_BINDING_CUBE_MAP) : null);
+      s.samplers.push(typeof gl.SAMPLER_BINDING === 'number' ? gl.getParameter(gl.SAMPLER_BINDING) : null);
+    }
+    gl.activeTexture(s.activeTexture);
+    s.framebuffer = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    s.readFramebuffer = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    s.drawFramebuffer = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+    s.program = gl.getParameter(gl.CURRENT_PROGRAM);
+    s.vao = typeof gl.bindVertexArray === 'function' ? gl.getParameter(gl.VERTEX_ARRAY_BINDING) : null;
+    s.arrayBuffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+    s.elementArrayBuffer = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+    s.pixelUnpackBuffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
+    s.pixelPackBuffer = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+    s.renderbuffer = gl.getParameter(gl.RENDERBUFFER_BINDING);
+    s.transformFeedbackBuffer = typeof gl.TRANSFORM_FEEDBACK_BUFFER_BINDING === 'number' ? gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING) : null;
+    s.uniformBuffer = typeof gl.UNIFORM_BUFFER_BINDING === 'number' ? gl.getParameter(gl.UNIFORM_BUFFER_BINDING) : null;
+    s.copyReadBuffer = typeof gl.COPY_READ_BUFFER_BINDING === 'number' ? gl.getParameter(gl.COPY_READ_BUFFER_BINDING) : null;
+    s.copyWriteBuffer = typeof gl.COPY_WRITE_BUFFER_BINDING === 'number' ? gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING) : null;
+    s.viewport = copyGlArray(gl.getParameter(gl.VIEWPORT), [0, 0, gl.drawingBufferWidth || viewport.width, gl.drawingBufferHeight || viewport.height]);
+    s.scissorBox = copyGlArray(gl.getParameter(gl.SCISSOR_BOX), s.viewport);
+    s.scissorTest = gl.isEnabled(gl.SCISSOR_TEST);
+    s.blend = gl.isEnabled(gl.BLEND);
+    s.blendSrcRgb = gl.getParameter(gl.BLEND_SRC_RGB);
+    s.blendDstRgb = gl.getParameter(gl.BLEND_DST_RGB);
+    s.blendSrcAlpha = gl.getParameter(gl.BLEND_SRC_ALPHA);
+    s.blendDstAlpha = gl.getParameter(gl.BLEND_DST_ALPHA);
+    s.blendEqRgb = gl.getParameter(gl.BLEND_EQUATION_RGB);
+    s.blendEqAlpha = gl.getParameter(gl.BLEND_EQUATION_ALPHA);
+    s.colorMask = copyGlArray(gl.getParameter(gl.COLOR_WRITEMASK), [true, true, true, true]);
+    s.depthTest = gl.isEnabled(gl.DEPTH_TEST);
+    s.depthFunc = gl.getParameter(gl.DEPTH_FUNC);
+    s.depthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
+    s.stencilTest = gl.isEnabled(gl.STENCIL_TEST);
+    s.stencilFuncFront = gl.getParameter(gl.STENCIL_FUNC);
+    s.stencilFuncBack = gl.getParameter(gl.STENCIL_BACK_FUNC);
+    s.stencilRefFront = gl.getParameter(gl.STENCIL_REF_VALUE);
+    s.stencilRefBack = gl.getParameter(gl.STENCIL_BACK_REF_VALUE);
+    s.stencilValueMaskFront = gl.getParameter(gl.STENCIL_VALUE_MASK);
+    s.stencilValueMaskBack = gl.getParameter(gl.STENCIL_BACK_VALUE_MASK);
+    s.stencilWriteMaskFront = gl.getParameter(gl.STENCIL_WRITEMASK);
+    s.stencilWriteMaskBack = gl.getParameter(gl.STENCIL_BACK_WRITEMASK);
+    s.stencilFailFront = gl.getParameter(gl.STENCIL_FAIL);
+    s.stencilFailBack = gl.getParameter(gl.STENCIL_BACK_FAIL);
+    s.stencilDepthFailFront = gl.getParameter(gl.STENCIL_PASS_DEPTH_FAIL);
+    s.stencilDepthFailBack = gl.getParameter(gl.STENCIL_BACK_PASS_DEPTH_FAIL);
+    s.stencilDepthPassFront = gl.getParameter(gl.STENCIL_PASS_DEPTH_PASS);
+    s.stencilDepthPassBack = gl.getParameter(gl.STENCIL_BACK_PASS_DEPTH_PASS);
+    s.cullFace = gl.isEnabled(gl.CULL_FACE);
+    s.frontFace = gl.getParameter(gl.FRONT_FACE);
+    s.blendColor = copyGlArray(gl.getParameter(gl.BLEND_COLOR), [0, 0, 0, 0]);
+    s.polygonOffset = gl.isEnabled(gl.POLYGON_OFFSET_FILL);
+    s.polygonFactor = gl.getParameter(gl.POLYGON_OFFSET_FACTOR);
+    s.polygonUnits = gl.getParameter(gl.POLYGON_OFFSET_UNITS);
+    s.sampleCoverage = gl.isEnabled(gl.SAMPLE_COVERAGE);
+    s.sampleCoverageValue = gl.getParameter(gl.SAMPLE_COVERAGE_VALUE);
+    s.sampleCoverageInvert = gl.getParameter(gl.SAMPLE_COVERAGE_INVERT);
+    s.sampleAlphaToCoverage = typeof gl.SAMPLE_ALPHA_TO_COVERAGE === 'number' ? gl.isEnabled(gl.SAMPLE_ALPHA_TO_COVERAGE) : null;
+    s.depthRange = copyGlArray(gl.getParameter(gl.DEPTH_RANGE), [0, 1]);
+    s.clearDepth = gl.getParameter(gl.DEPTH_CLEAR_VALUE);
+    s.clearStencil = gl.getParameter(gl.STENCIL_CLEAR_VALUE);
+    s.clearColor = copyGlArray(gl.getParameter(gl.CLEAR_COLOR), [0, 0, 0, 1]);
+    s.flipY = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
+    s.premultiply = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+    s.unpackAlign = gl.getParameter(gl.UNPACK_ALIGNMENT);
+    s.packAlign = gl.getParameter(gl.PACK_ALIGNMENT);
+    s.packFlipY = gl.getParameter(gl.PACK_FLIP_Y_WEBGL);
+    return s;
+  };
+  const restoreGlState = (s) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, s.framebuffer);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, s.readFramebuffer);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, s.drawFramebuffer);
+    gl.viewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+    gl.scissor(s.scissorBox[0], s.scissorBox[1], s.scissorBox[2], s.scissorBox[3]);
+    if (s.scissorTest) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
+    gl.useProgram(s.program);
+    if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(s.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, s.arrayBuffer);
+    // ELEMENT_ARRAY_BUFFER 属于当前 VAO。typora 使用自有 VAO，切回 three 的 VAO
+    // 时其元素缓冲会随 VAO 一并恢复，无需再显式绑定。真机对该项的 getParameter
+    // 会读回 null（图标 draw 时 elementBuf#0），若把 null 写回就会永久清掉 three
+    // 图标 VAO 的索引缓冲，而 BindingStates 缓存不会重绑，drawElements 静默落空。
+    if (s.elementArrayBuffer) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, s.elementArrayBuffer);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, s.pixelUnpackBuffer);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, s.pixelPackBuffer);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, s.renderbuffer);
+    if (typeof gl.TRANSFORM_FEEDBACK_BUFFER_BINDING === 'number') gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, s.transformFeedbackBuffer);
+    if (typeof gl.UNIFORM_BUFFER_BINDING === 'number') gl.bindBuffer(gl.UNIFORM_BUFFER, s.uniformBuffer);
+    if (typeof gl.COPY_READ_BUFFER_BINDING === 'number') gl.bindBuffer(gl.COPY_READ_BUFFER, s.copyReadBuffer);
+    if (typeof gl.COPY_WRITE_BUFFER_BINDING === 'number') gl.bindBuffer(gl.COPY_WRITE_BUFFER, s.copyWriteBuffer);
+    // 纹理绑定恢复：渲染器用高单元（texBase>0）时绝不碰低单元；低单元由
+    // three 自己维护，typora 从不触碰。设备 GL 层可能把绑定对象读成 null，
+    // 不可信的 null 不写回；高单元的 saved 为 null 时同样跳过。
+    const texBase = (renderer && renderer.texBase) || 0;
+    s.units.forEach((tex, i) => {
+      if (tex == null) return;
+      if (texBase > 0 && i < texBase) return;
+      gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex);
+    });
+    if (texBase === 0 && gl.TEXTURE_BINDING_CUBE_MAP !== undefined && s.cubeUnits) s.cubeUnits.forEach((tex, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_CUBE_MAP, tex); });
+    gl.activeTexture(s.activeTexture);
+    if (texBase === 0 && typeof gl.bindSampler === 'function' && s.samplers) s.samplers.forEach((sam, i) => { try { gl.bindSampler(i, sam); } catch { /* 驱动不支持时跳过 */ } });
+    if (s.blend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
+    gl.blendFuncSeparate(s.blendSrcRgb, s.blendDstRgb, s.blendSrcAlpha, s.blendDstAlpha);
+    gl.blendEquationSeparate(s.blendEqRgb, s.blendEqAlpha);
+    gl.colorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+    if (s.depthTest) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
+    gl.depthFunc(s.depthFunc);
+    gl.depthMask(s.depthMask);
+    if (s.stencilTest) gl.enable(gl.STENCIL_TEST); else gl.disable(gl.STENCIL_TEST);
+    gl.stencilFuncSeparate(gl.FRONT, s.stencilFuncFront, s.stencilRefFront, s.stencilValueMaskFront);
+    gl.stencilFuncSeparate(gl.BACK, s.stencilFuncBack, s.stencilRefBack, s.stencilValueMaskBack);
+    gl.stencilMaskSeparate(gl.FRONT, s.stencilWriteMaskFront);
+    gl.stencilMaskSeparate(gl.BACK, s.stencilWriteMaskBack);
+    gl.stencilOpSeparate(gl.FRONT, s.stencilFailFront, s.stencilDepthFailFront, s.stencilDepthPassFront);
+    gl.stencilOpSeparate(gl.BACK, s.stencilFailBack, s.stencilDepthFailBack, s.stencilDepthPassBack);
+    if (s.cullFace) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
+    gl.frontFace(s.frontFace);
+    gl.blendColor(s.blendColor[0], s.blendColor[1], s.blendColor[2], s.blendColor[3]);
+    if (s.polygonOffset) gl.enable(gl.POLYGON_OFFSET_FILL); else gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(s.polygonFactor, s.polygonUnits);
+    if (s.sampleCoverage) gl.enable(gl.SAMPLE_COVERAGE); else gl.disable(gl.SAMPLE_COVERAGE);
+    gl.sampleCoverage(s.sampleCoverageValue, s.sampleCoverageInvert);
+    if (s.sampleAlphaToCoverage !== null && typeof gl.SAMPLE_ALPHA_TO_COVERAGE === 'number') {
+      if (s.sampleAlphaToCoverage) gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE); else gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    }
+    gl.depthRange(s.depthRange[0], s.depthRange[1]);
+    gl.clearDepth(s.clearDepth);
+    gl.clearStencil(s.clearStencil);
+    gl.clearColor(s.clearColor[0], s.clearColor[1], s.clearColor[2], s.clearColor[3]);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, s.flipY);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, s.premultiply);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, s.unpackAlign);
+    gl.pixelStorei(gl.PACK_ALIGNMENT, s.packAlign);
+    gl.pixelStorei(gl.PACK_FLIP_Y_WEBGL, s.packFlipY);
+  };
+  const resetGlStateToDefaults = () => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.viewport(0, 0, gl.drawingBufferWidth || viewport.width, gl.drawingBufferHeight || viewport.height);
+    gl.disable(gl.BLEND);
+    // 深度测试/面剔除必须与 three WebGLState 构造器的缓存初值一致（开）：
+    // three 的 enable/disable 按 JS 缓存跳过重复调用，实际状态一旦与缓存相反
+    // 将永远同步不回来（实测：深度测试被 typora 首帧关闭后，直绘帧里 three
+    // 全部 draw 都在无深度测试下执行，侧壁覆盖顶盖）。其余能力项 three 首帧
+    // 都会经 setMaterial 自行同步，关初始值安全。
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.blendFunc(gl.ONE, gl.ZERO);
+    gl.colorMask(true, true, true, true);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CCW);
+    gl.clearColor(0, 0, 0, 1);
+    gl.useProgram(null);
+    if (typeof gl.bindVertexArray === 'function') gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.PACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
+  };
+  let savedGlState = null;
+  if (directIntent && typeof scope.requestAnimationFrame === 'function') {
+    // 直绘排序：游戏循环回调之后再画 UI（同帧内 three 先行、UI 混合叠加在上）。
+    // 认领在游戏脚本执行期间发生（three 建上下文时判定全屏），故包装须在脚本
+    // 执行前装好，是否真正驱动 paintFrame 由 directActive 在回调时决定。
+    const platformRaf = scope.requestAnimationFrame;
+    const wrappedRaf = (cb) => platformRaf((ts) => {
+      if (directActive) {
+        try {
+          if (savedGlState) restoreGlState(savedGlState);
+          else resetGlStateToDefaults();
+        } catch {
+          savedGlState = null;
+        }
+      }
+      const result = cb(ts);
+      directGameLoopSeen = true;
+      if (directActive) {
+        try { savedGlState = saveGlState(); } catch { savedGlState = null; }
+        paintFrame(ts);
+      }
+      return result;
+    });
+    scope.requestAnimationFrame = wrappedRaf;
+    if (scope.window) {
+      try { scope.window.requestAnimationFrame = wrappedRaf; } catch { /* 只读 window 保持原样 */ }
+    }
+  }
   try {
     if (runGame) {
       await runGame(scope);
@@ -480,6 +730,14 @@ export async function startTypora(options = {}) {
     // 堆栈打全：devtools 控制台对 Error 对象只显示前几帧，字符串才能看到脚本内行号。
     console.error("[typora-wx] 游戏脚本异常 (" + (error && error.name) + ")", error && error.stack ? String(error.stack) : String(error));
     throw error;
+  }
+  // 游戏脚本已执行：全屏游戏画布在建上下文时已认领直绘则开启直绘呈现
+  // （透明清屏 + 混合叠加 + 游戏循环后置驱动），未认领保持纹理合成原路径。
+  directActive = directIntent && platform.__directClaimed === true;
+  if (directActive) {
+    renderer.setDirectPresent(true);
+    console.log('[typora-wx] 直绘合成已启用（全屏游戏画布与 UI 共用上屏画布）');
+
   }
   // 首击预热：小画布图标第一次 toDataURL 会同时付 getImageData、PNG 编码的
   // JIT 与图像解码的初始化成本（羊了个羊首张牌实测 ~4ms，稳定后 <0.5ms）。

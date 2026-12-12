@@ -1372,19 +1372,46 @@ function fixedAncestorOf(node) {
 }
 
 /**
- * 只重排脏的 fixed 子树。
- *
- * 布局源全在 fixed 盒里时（HUD 数字、卡槽、工具计数），整页重排是白费的：
- * fixed 子树与文档流脱钩，单独排它不会影响兄弟，也不会被兄弟影响。返回
- * `{ full: true }` 表示有源不在 fixed 子树里（或祖先也有源），必须整树重排。
+ * 最近的脱流定位祖先（absolute / fixed，不含 sticky——sticky 仍在流内占位）。
+ * absolute 祖先单独排版时内核以视口为包含块，只有真实包含块（最近定位祖先）
+ * 不存在（即视口本身）或恰好是铺满视口的 fixed 盒时才等价；否则退回 fixed 祖先。
  */
-export function layoutPlan(root) {
+function scopedAncestorOf(node, root, viewport) {
+  let box = null;
+  let boxPos = '';
+  for (let cursor = node; cursor; cursor = cursor.parentElement) {
+    const pos = String(layoutStyleOf(cursor).position || '').trim().toLowerCase();
+    if (pos === 'fixed' || pos === 'absolute') { box = cursor; boxPos = pos; break; }
+    if (cursor === root) break;
+  }
+  if (!box) return null;
+  if (boxPos === 'fixed') return box;
+  let cb = null;
+  for (let cursor = box.parentElement; cursor; cursor = cursor.parentElement) {
+    const pos = String(layoutStyleOf(cursor).position || '').trim().toLowerCase();
+    if (pos === 'fixed' || pos === 'absolute' || pos === 'relative' || pos === 'sticky') { cb = cursor; break; }
+    if (cursor === root) break;
+  }
+  if (!cb) return box;
+  if (String(layoutStyleOf(cb).position || '').trim().toLowerCase() !== 'fixed') return fixedAncestorOf(node);
+  const cl = cb.layout;
+  if (viewport && cl && cl.x === 0 && cl.y === 0 && cl.w === viewport.width && cl.h === viewport.height) return box;
+  return fixedAncestorOf(node);
+}
+
+/**
+ * 只重排脏的脱流子树（fixed / 绝对定位盒）。
+ *
+ * 布局源全在脱流盒里时（HUD 数字、卡槽、工具计数、飞行图标），整页重排是白费的：
+ * 脱流子树不影响兄弟。返回 `{ full: true }` 表示有源不在脱流子树里（或祖先也有源），必须整树重排。
+ */
+export function layoutPlan(root, viewport) {
   const subtrees = [];
   let full = false;
   const visit = (node) => {
     if (full) return;
     if (node.dirty && node.dirty.layout && node._paintSource) {
-      const box = fixedAncestorOf(node);
+      const box = scopedAncestorOf(node, root, viewport);
       if (!box || box === root) { full = true; return; }
       // fixed 子树的祖先上有布局源（body 字号、根变量）时，子树自身的位置/继承也会变。
       for (let cursor = box.parentElement; cursor; cursor = cursor.parentElement) {

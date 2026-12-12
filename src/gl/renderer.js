@@ -864,7 +864,11 @@ function boxRadiiFor(sigma) {
   for (let index = 0; index < count; index += 1) radii.push(((index < mixed ? small : large) - 1) / 2);
   return radii.map((value) => Math.max(1, Math.round(value)));
 }
-export function createRectRenderer(gl, width, height) {
+export function createRectRenderer(gl, width, height, options = {}) {
+  // 直绘合成（directPresent）：屏幕画布的默认帧缓冲里已有游戏画面（three 直接
+  // 画在同上下文的上屏画布上），本帧 UI 画进离屏 FBO 后以预乘混合叠加呈现，
+  // 省掉整张游戏画布纹理上传。清屏须透明、present 走混合四边形而非整屏 blit。
+  let directPresent = !!(options && options.directPresent);
   // 图层模式下颜色按预乘累积、alpha 必须用独立因子 (ONE, 1-srcA)。很多绘制分支
   // 会中途重设 blendFunc（阴影、组合成、裁剪），所以统一走这个 setter，否则
   // 图层的 alpha 会被再乘一次 srcA（.72 变成 .52，贴回后整片偏亮）。
@@ -873,6 +877,13 @@ export function createRectRenderer(gl, width, height) {
     if (layerMode) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   };
+  // 纹理单元分配：typora 最多同时用 2 个单元。直绘共用上下文时避开 three
+  // 当前材质/阴影使用的低单元；设备 GL 层可能把绑定对象读成 null，快照恢复
+  // 不把这些不可信的 null 写回。单元总数不足时退回 0 基址走旧恢复路径。
+  const maxTexUnits = gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS) || 16;
+  // 基址取 8：部分设备 GL 层对高编号单元处理异常（钳制/回绕会把高单元绑定落到
+  // 低单元污染 three 的槽位）；8 号在本游戏 three 的单元用量（map+shadow 共 2 个）之上。
+  const TEX_BASE = maxTexUnits >= 10 ? 8 : 0;
 
   // 可选 GPU 计时（WebGL2 EXT_disjoint_timer_query_webgl2）。只做诊断，
   // 没有扩展时零开销；lastFrame.gpuMs 用于区分 CPU 还是 GPU 先撞墙。
@@ -893,7 +904,13 @@ export function createRectRenderer(gl, width, height) {
       pendingGpuQueries.splice(index, 1);
     }
   };
+  // 自有 VAO：全部顶点属性设置都落进这只 VAO，与游戏（three）的 VAO 互不干扰。
+  // 直绘共用上下文时这是第一道隔离：typora 再也不会改动 three 的 VAO 内容，
+  // 也不依赖快照把 VERTEX_ARRAY_BINDING 读准（部分驱动读数可疑）。
+  const vao = typeof gl.createVertexArray === 'function' && typeof gl.bindVertexArray === 'function' ? gl.createVertexArray() : null;
+  if (vao) gl.bindVertexArray(vao);
   const gpuBegin = () => {
+    if (vao) gl.bindVertexArray(vao);
     if (!gpuTimer || activeGpuQuery || pendingGpuQueries.length > 3) return;
     activeGpuQuery = gl.createQuery();
     gl.beginQuery(gpuTimer.TIME_ELAPSED_EXT, activeGpuQuery);
@@ -974,6 +991,7 @@ export function createRectRenderer(gl, width, height) {
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
   const makeScreenTarget = (targetW = width, targetH = height) => {
     const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, targetW, targetH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -998,9 +1016,9 @@ export function createRectRenderer(gl, width, height) {
     gl.viewport(0, 0, width, height);
     gl.disable(gl.BLEND);
     gl.useProgram(backdropProgram);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, source);
-    gl.uniform1i(backdropTexLoc, 0);
+    gl.uniform1i(backdropTexLoc, TEX_BASE);
     gl.uniform2f(backdropStepLoc, stepX / width, stepY / height);
     gl.uniform1f(backdropSigmaLoc, Math.max(0.5, sigma));
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
@@ -1020,9 +1038,9 @@ export function createRectRenderer(gl, width, height) {
     gl.viewport(0, 0, targetW, targetH);
     gl.disable(gl.BLEND);
     gl.useProgram(boxProgram);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, source);
-    gl.uniform1i(boxTexLoc, 0);
+    gl.uniform1i(boxTexLoc, TEX_BASE);
     gl.uniform2f(boxStepLoc, stepX / targetW, stepY / targetH);
     gl.uniform1i(boxRadiusLoc, isGL2 ? radius : Math.min(radius, BOX_TAP_MAX));
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
@@ -1055,6 +1073,7 @@ export function createRectRenderer(gl, width, height) {
     // 先解析当前帧，取完再切回主目标继续画。
     resolveScene();
     gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, snapTexture);
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
@@ -1102,6 +1121,18 @@ export function createRectRenderer(gl, width, height) {
   // 重新光栅化。fillTexture 的钳位/采样要按实际纹素算，crop 仍按逻辑尺寸传入。
   const textureSizes = new WeakMap();
   const SVG_RASTER_SCALE = 5;
+  // compat canvas 节点 / wx-globals 包装画布都不是真画布对象：texImage2D 只认
+  // 真画布/图片/ImageData，传节点对象在浏览器直接抛错、在部分真机 GL 实现上
+  // 静默得到空纹理（文字图集全消失、盒子与场景却正常）。与 compat 侧
+  // unwrapSource 同一套解包语义，在纹理入口统一做。
+  const unwrapTextureSource = (image) => {
+    if (!image || typeof image !== "object") return image;
+    const ref = image.attrs && image.attrs.canvasRef;
+    if (ref) return ref;
+    if (image.__raw) return image.__raw;
+    if (image._source) return image._source;
+    return image;
+  };
   const createTexture = (image) => {
     let source = image;
     // SVG 只按固有 40x40 解码，cover 放大 5 倍后 Chrome 是按目标尺寸重画矢量的；
@@ -1115,7 +1146,9 @@ export function createRectRenderer(gl, width, height) {
       context.drawImage(image, 0, 0, canvas.width, canvas.height);
       source = canvas;
     }
+    source = unwrapTextureSource(source);
     const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -1130,6 +1163,8 @@ export function createRectRenderer(gl, width, height) {
 
   // 每帧重传：游戏自己的 canvas（three 的 #stage）每帧都在变，只上传一次会冻在第一帧。
   const updateTexture = (texture, image) => {
+    image = unwrapTextureSource(image);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -1173,9 +1208,9 @@ export function createRectRenderer(gl, width, height) {
     const tint = (options && options.tint) || WHITE;
     gl.uniform4f(texTint, tint[0], tint[1], tint[2], tint.length > 3 ? tint[3] : 1);
     gl.uniform1f(texOpacity, currentOpacity);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform1i(texSampler, 0);
+    gl.uniform1i(texSampler, TEX_BASE);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
@@ -1246,6 +1281,7 @@ export function createRectRenderer(gl, width, height) {
 
   const makeTarget = () => {
     const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1285,6 +1321,7 @@ export function createRectRenderer(gl, width, height) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   gl.bindRenderbuffer(gl.RENDERBUFFER, null);
   // 帧末 1:1 贴回屏幕：NEAREST 才是逐像素拷贝，LINEAR 会给整幅加一档重采样模糊。
+  gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
   gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -1368,14 +1405,14 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform2f(tcSize, rect[2], rect[3]);
     gl.uniform4f(tcUv, uv[0], uv[1], uv[2], uv[3]);
     gl.uniform1f(tcOpacity, currentOpacity);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, mask);
-    gl.uniform1i(tcMask, 0);
-    gl.activeTexture(gl.TEXTURE1);
+    gl.uniform1i(tcMask, TEX_BASE);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE + 1);
     gl.bindTexture(gl.TEXTURE_2D, paint);
-    gl.uniform1i(tcPaint, 1);
+    gl.uniform1i(tcPaint, TEX_BASE + 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
   };
 
   // u_rect 现在是 CSS 坐标 [x0, y0, x1, y1]，矩阵与 viewport 换算都在顶点着色器里。
@@ -1679,14 +1716,14 @@ export function createRectRenderer(gl, width, height) {
     const shaderProgram = pass.box ? boxProgram : backdropProgram;
     const position = pass.box ? boxPos : backdropPos;
     gl.useProgram(shaderProgram);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, source);
     if (pass.box) {
-      gl.uniform1i(boxTexLoc, 0);
+      gl.uniform1i(boxTexLoc, TEX_BASE);
       gl.uniform2f(boxStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
       gl.uniform1i(boxRadiusLoc, pass.reach);
     } else {
-      gl.uniform1i(backdropTexLoc, 0);
+      gl.uniform1i(backdropTexLoc, TEX_BASE);
       gl.uniform2f(backdropStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
       gl.uniform1f(backdropSigmaLoc, sigma);
     }
@@ -1826,6 +1863,7 @@ export function createRectRenderer(gl, width, height) {
   const whiteTexture = () => {
     if (whiteFallback) return whiteFallback;
     whiteFallback = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, whiteFallback);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1849,9 +1887,9 @@ export function createRectRenderer(gl, width, height) {
     gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
     gl.enableVertexAttribArray(groupState.pos);
     gl.vertexAttribPointer(groupState.pos, 2, gl.FLOAT, false, 0, 0);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform1i(groupState.tex, 0);
+    gl.uniform1i(groupState.tex, TEX_BASE);
     gl.uniform1f(groupState.alpha, alpha);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     applyBlend();
@@ -1890,12 +1928,12 @@ export function createRectRenderer(gl, width, height) {
     gl.enableVertexAttribArray(state.pos);
     gl.vertexAttribPointer(state.pos, 2, gl.FLOAT, false, 0, 0);
     const mask = level.mask || {};
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, level.target.texture);
-    gl.uniform1i(state.tex, 0);
-    gl.activeTexture(gl.TEXTURE1);
+    gl.uniform1i(state.tex, TEX_BASE);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE + 1);
     gl.bindTexture(gl.TEXTURE_2D, mask.texture || whiteTexture());
-    gl.uniform1i(state.mask, 1);
+    gl.uniform1i(state.mask, TEX_BASE + 1);
     gl.uniformMatrix3fv(state.inv, false, mask.inv || [1, 0, 0, 0, 1, 0, 0, 0, 1]);
     const rect = mask.rect || [0, 0, 1, 1];
     gl.uniform4f(state.rect, rect[0], rect[1], Math.max(1e-4, rect[2]), Math.max(1e-4, rect[3]));
@@ -1903,7 +1941,7 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform1f(state.repeat, mask.repeat ? 1 : 0);
     gl.uniform1f(state.luminance, mask.luminance ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     applyBlend();
   };
   const popLevel = () => {
@@ -1956,9 +1994,9 @@ export function createRectRenderer(gl, width, height) {
     gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
     gl.enableVertexAttribArray(compositePos);
     gl.vertexAttribPointer(compositePos, 2, gl.FLOAT, false, 0, 0);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform1i(compositeTex, 0);
+    gl.uniform1i(compositeTex, TEX_BASE);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
@@ -2055,9 +2093,9 @@ export function createRectRenderer(gl, width, height) {
     gl.uniform4f(shadowBlitRect, region[0], region[1], region[0] + region[2], region[1] + region[3]);
     gl.uniform2f(shadowBlitCanvas, width, height);
     gl.uniform1f(shadowBlitOpacity, opacity);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform1i(shadowBlitTex, 0);
+    gl.uniform1i(shadowBlitTex, TEX_BASE);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     currentTransform = savedTransform;
   };
@@ -2115,6 +2153,7 @@ export function createRectRenderer(gl, width, height) {
       const rw = Math.max(1, x1 - x0);
       const rh = Math.max(1, y1 - y0);
       const texture = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, rw, rh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -2190,6 +2229,7 @@ export function createRectRenderer(gl, width, height) {
     if (!texture || texture.__w !== w || texture.__h !== h) {
       if (texture) gl.deleteTexture(texture);
       texture = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       // 1:1 挪纹理：NEAREST 才不会引入一次额外滤波。
@@ -2200,6 +2240,7 @@ export function createRectRenderer(gl, width, height) {
       texture.__w = w;
       texture.__h = h;
     }
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     // 多采样 FBO 不能直接 copyTexSubImage：先 resolve 到单采样落点再拷。
     resolveGroupTarget(layerTarget);
@@ -2443,7 +2484,16 @@ export function createRectRenderer(gl, width, height) {
       drawTarget = mainTarget;
       gl.bindFramebuffer(gl.FRAMEBUFFER, mainTarget.framebuffer);
       gl.viewport(0, 0, width, height);
-      gl.clearColor(color[0], color[1], color[2], 1);
+      // 基线状态重置：直绘共用上下文时 three 帧末可能留下 colorMask 关闭 /
+      // scissor 开启等状态，不重置会让整帧绘制被掩膜丢弃（FBO 全透明）。
+      gl.colorMask(true, true, true, true);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+      // three 帧末常留 CULL_FACE 开启：2D 矩形按其绕序会被整批剔除（直绘实测 FBO 全透明）。
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.STENCIL_TEST);
+      gl.clearColor(color[0], color[1], color[2], directPresent ? (color[3] ?? 1) : 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
       gl.enable(gl.BLEND);
       applyBlend();
@@ -2466,12 +2516,21 @@ export function createRectRenderer(gl, width, height) {
       gl.colorMask(true, true, true, true);
       // 判定出图用 alpha:false 的画布，默认帧缓冲格式与 RGBA8 渲染缓冲不兼容，
       // blit 会 INVALID_OPERATION（整幅黑）；那条路径保留「解析到纹理 + 贴四边形」。
-      const directBlit = mainTarget !== sceneTarget && gl.getContextAttributes()?.alpha !== false;
+      const directBlit = !directPresent && mainTarget !== sceneTarget && gl.getContextAttributes()?.alpha !== false;
       // 合成四边形要画到**默认帧缓冲**。GL2 里 resolveScene() 会把绑定切到 null，
       // GL1 没有 resolve 这一步，不显式绑定就会把四边形画回 sceneTarget（屏幕全黑）。
       if (!directBlit) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.viewport(0, 0, width, height);
+        if (directPresent) {
+          // 直绘合成：默认帧缓冲里已有游戏画面，UI 以预乘混合叠加；
+          // 视口须覆盖实际 backing store（three 按设备像素比设置画布尺寸，与逻辑宽高不同）。
+          gl.viewport(0, 0, gl.drawingBufferWidth || width, gl.drawingBufferHeight || height);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.disable(gl.DEPTH_TEST);
+        } else {
+          gl.viewport(0, 0, width, height);
+        }
       }
       if (!directBlit) {
         // 单采样纹理不能 blit 到多重采样默认帧缓冲，仍贴全屏四边形。
@@ -2480,9 +2539,9 @@ export function createRectRenderer(gl, width, height) {
         gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
         gl.enableVertexAttribArray(compositePos);
         gl.vertexAttribPointer(compositePos, 2, gl.FLOAT, false, 0, 0);
-        gl.activeTexture(gl.TEXTURE0);
+        gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
         gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
-        gl.uniform1i(compositeTex, 0);
+        gl.uniform1i(compositeTex, TEX_BASE);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         gl.disableVertexAttribArray(compositePos);
       } else {
@@ -2504,6 +2563,8 @@ export function createRectRenderer(gl, width, height) {
     gpuBegin,
     gpuEnd,
     get gpuMs() { return lastGpuMs; },
+    texBase: TEX_BASE,
+    setDirectPresent(value) { directPresent = !!value; },
     deleteTexture(texture) { if (texture) gl.deleteTexture(texture); },
     updateTexture,
     setBackgroundImages,

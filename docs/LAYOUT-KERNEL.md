@@ -1,8 +1,8 @@
 # 布局内核（Rust）
 
-> **当前状态（2026-12-11）**：内核已接浏览器/微信小游戏，判定集 **116/116**、运行时表 **115/116**（仅 `grid-row-span` 2px）、像素探针 63/63。内核与运行时之间仍是 JSON 请求/响应；HUD 18 节点一次布局约 build 2.1ms + kernel 1.5ms，是后续持久布局树的主要目标。
+> **当前状态（2026-12-13）**：内核已接浏览器/微信小游戏，判定集 **136/136**、像素探针 69/69。运行时走持久布局树 session 增量协议（JSON delta；整树变更帧 kernel 0.1–0.5ms、build 仍受全树 walk 限制，见 `PERFORMANCE.md`）；HUD 数字等文本变宽帧的主要成本在 JS 侧 build 与文本度量。
 >
-> 性能相关的内核改动：`Engine` 借用请求树（不再整棵 `request.nodes.clone()`），`style_of`/`inline_of` 借出，`style::text_of` 返回 `&str`，去掉每节点每属性的 String 分配；`display:none` 子树在 `buildRequest`/绘制收集/命中测试/背景图扫描里提前剪掉。以上改动不改变布局口径，判定集保持 116/116。
+> 性能相关的内核改动：`Engine` 借用请求树（不再整棵 `request.nodes.clone()`），`style_of`/`inline_of` 借出，`style::text_of` 返回 `&str`，去掉每节点每属性的 String 分配；`display:none` 子树在 `buildRequest`/绘制收集/命中测试/背景图扫描里提前剪掉。以上改动不改变布局口径，判定集保持 136/136。微信真机下文本 DOM 探针关闭（`domProbes:false`），`strutAscent/normalLineHeight` 回退 canvas 字体盒、`lineAscent/lineBoxHeight` 省略由内核兜底（见下「度量来源」节补充）；浏览器判定不受影响。
 >
 > 历史章节里的 62/62 是当时的迁移阶段读数；以本节和 `typora/README.md` 为准。
 
@@ -222,6 +222,8 @@
 
 `line-height: normal` 的行内盒高度也必须取这个自然行高（52），退回 `font*1.2`（48）会让半行距
 多算 2px —— 这正是 `line-height-normal` 最后一处 Δ2 的来源。现在该用例 **0.01px**。
+
+微信真机例外（2026-12-13）：wx 平台传 `domProbes:false` 后，探针三件套（`probe/probeLine/probeFontBox`）与 `layoutRun` 直接回零/回退，`strutAscent/normalLineHeight` 用 canvas 字体盒（ascent+descent），`lineAscent/lineBoxHeight` 回零并在请求中省略，内核按 ascent/descent 兜底。代价是 CJK 回退字体行盒高度近似，换来避免探针矩形读取触发整树同步排版（真机约 175ms/新文本，见 `WX-PERFORMANCE.md` 第 2 节）。浏览器与判定集仍走 DOM 探针，口径不变。
 
 轨迹：56 → **57/61**。剩余 4：`ui-controls` 1、`background-sizing` 2、`flex-wrap-rows` 2、
 `inline-flex-trim` 3（inline-flex 行在自动高度下的基线仍差 3px）。

@@ -645,6 +645,29 @@ export function installDomShim(platform, root, options = {}) {
       if (name === 'image') return new ShimImage();
       return new UINode(name);
     },
+    // three 用 createElementNS 建 canvas（xhtml 命名空间）：忽略命名空间走 createElement。
+    // 本对象被 strictProxy 包裹，未声明的属性访问直接抛错（真机实测 createElementNS），
+    // 必须在文档对象上自有实现，不能转发宿主。
+    createElementNS(_namespace, tagName) {
+      return this.createElement(tagName);
+    },
+    // 宿主未映射 createRange（真机严格适配层抛错）：返回空矩形 Range，量宽探针
+    // 据此走 canvas 回退（measure.js/glyphs.js 已有回退路径）。
+    createRange() {
+      return {
+        startOffset: 0,
+        endOffset: 0,
+        setStart() {},
+        setEnd() {},
+        setStartAfter() {},
+        setEndAfter() {},
+        collapse() {},
+        selectNode() {},
+        selectNodeContents() {},
+        getClientRects() { return []; },
+        getBoundingClientRect() { return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; }
+      };
+    },
     createTextNode(text) {
       const node = new UINode('#text');
       node.textContent = text;
@@ -886,6 +909,11 @@ export function installDomShim(platform, root, options = {}) {
       HTMLElement: UINode,
       Element: UINode,
       Node: UINode,
+      // three 按 instanceof HTMLCanvasElement/HTMLImageElement 分流 canvas 与
+      // DataTexture；wx JSVM 没有该全局时，compat canvas 节点会落到 DataTexture
+      // 分支读 .data.slice（节点 .data 是状态对象必炸）。映射到 UINode 后
+      // compat canvas 节点 instanceof 成立、走 canvas 分支。浏览器原生存在时不覆盖。
+      HTMLCanvasElement: UINode,
       ResizeObserver: ShimResizeObserver,
       IntersectionObserver: ShimIntersectionObserver,
       devicePixelRatio: live.pixelRatio

@@ -14,6 +14,28 @@ export const CANVAS_DEFAULT_HEIGHT = 150;
 
 const WRAPPED_CONTEXTS = new WeakMap();
 
+// toDataURL 产出的画布登记：游戏常用「画图标到 canvas → toDataURL → 设为 img.src」
+// 飞入动画，真机上 wx.createImage 解码 data URL 迟迟不可见（动画在播但图不显，
+// 体感为点击后延迟数百毫秒才动）。平台 loadImage 命中登记时直接用画布作纹理源。
+const dataUrlCanvases = new Map();
+export function getCanvasForDataUrl(url) {
+  return dataUrlCanvases.get(String(url)) || null;
+}
+
+/**
+ * 安装补丁方法：优先 defineProperty（实例自有属性遮蔽原型方法），再退回赋值，
+ * 装完回读验证。真机 GL 宿主对象的方法可能不可赋值（sloppy 模式静默失败），
+ * 只赋值会让补丁悄悄失效——three 上传 compat 节点纹理时拿到空纹理（牌面无图案）。
+ */
+function installPatchedMethod(gl, name, patched) {
+  try {
+    Object.defineProperty(gl, name, { value: patched, writable: true, configurable: true });
+  } catch { /* 继续试赋值 */ }
+  if (gl[name] === patched) return true;
+  try { gl[name] = patched; } catch { /* 只读方法保持原样 */ }
+  return gl[name] === patched;
+}
+
 /** CanvasNode / image shims must be unwrapped before native drawImage calls. */
 function unwrapSource(value) {
   if (value && typeof value === 'object') {
@@ -47,6 +69,12 @@ const SOURCE_LAST = new Set([
  * rejects (dFdx/dFdy "no matching overloaded function"). Own properties keep the
  * prototype chain, so the instanceof check still answers correctly.
  */
+// 判定 WebGL2 时实例 constructor 要挂这个固定命名的函数：three 比的是
+// `gl.constructor.name === "WebGL2RenderingContext"` 字符串。宿主全局构造器
+// （若存在）在 WAGame.js 打包后名字可能被混淆，挂它仍对不上。
+function WebGL2RenderingContextShim() {}
+Object.defineProperty(WebGL2RenderingContextShim, 'name', { value: 'WebGL2RenderingContext' });
+
 function patchGlContext(gl) {
   if (!gl || WRAPPED_CONTEXTS.has(gl)) return gl;
   // three 按 `typeof WebGL2RenderingContext !== "undefined" && gl.constructor.name === "WebGL2RenderingContext"`
@@ -58,7 +86,11 @@ function patchGlContext(gl) {
     const version = typeof gl.getParameter === 'function' && typeof gl.VERSION === 'number'
       ? String(gl.getParameter(gl.VERSION) || '')
       : '';
-    if (version.startsWith('WebGL 2')) {
+    // 某些真机 GL 实现的 VERSION 读不到/格式不同，再以 WebGL2 独有方法兜底判定。
+    const webgl2ByMethods = typeof gl.createVertexArray === 'function'
+      && typeof gl.drawBuffers === 'function'
+      && typeof gl.createTransformFeedback === 'function';
+    if (version.startsWith('WebGL 2') || webgl2ByMethods) {
       if (typeof globalThis.WebGL2RenderingContext === 'undefined') {
         try {
           globalThis.WebGL2RenderingContext = gl.constructor && gl.constructor.name === 'WebGL2RenderingContext'
@@ -70,7 +102,7 @@ function patchGlContext(gl) {
         try {
           Object.defineProperty(gl, 'constructor', {
             configurable: true,
-            value: globalThis.WebGL2RenderingContext || function WebGL2RenderingContext() {}
+            value: WebGL2RenderingContextShim
           });
         } catch { /* 只读 constructor 保持原样 */ }
       }
@@ -83,12 +115,9 @@ function patchGlContext(gl) {
       if (args.length) args[args.length - 1] = unwrapSource(args[args.length - 1]);
       return original.apply(gl, args);
     };
-    try {
-      gl[name] = patched;
-    } catch {
-      // A read-only method is still usable unpatched; uploads from our canvas
-      // nodes would fail, which the caller sees as a shader/texture error.
-    }
+    // A read-only method is still usable unpatched; uploads from our canvas
+    // nodes would fail, which the caller sees as a shader/texture error.
+    installPatchedMethod(gl, name, patched);
   }
   WRAPPED_CONTEXTS.set(gl, gl);
   return gl;
@@ -343,6 +372,27 @@ export function createCanvasNode(platform, attrs = {}) {
   const glContexts = new Map();
 
   node.getContext = (type = '2d', contextOptions) => {
+    // 直绘合成认领：平台支持且尚未认领时，首个 WebGL 画布节点若在布局中铺满
+    // 视口，改用上屏画布本身与 UI 共用上下文（省掉整张纹理上传，见平台
+    // directScreenCanvas 与 boot 的直绘呈现）。非全屏画布保持离屏+纹理合成。
+    if (type !== '2d' && type !== '2dcontext' && platform && platform.directScreenCanvas === true
+      && !platform.__directClaimed && typeof platform.getScreenCanvas === 'function') {
+      try {
+        const info = typeof platform.getSystemInfoSync === 'function' ? platform.getSystemInfoSync() : null;
+        const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+        if (info && rect && rect.x <= 1 && rect.y <= 1
+          && rect.width >= info.windowWidth - 1 && rect.height >= info.windowHeight - 1) {
+          const shared = platform.getScreenCanvas();
+          if (shared) {
+            platform.__directClaimed = true;
+            canvasRef = shared;
+            attempted = true;
+            node.attrs.canvasRef = shared;
+            node.attrs.directShared = true;
+          }
+        }
+      } catch { /* 认领失败保持离屏路径 */ }
+    }
     const canvas = ensureCanvas();
     if (!canvas || typeof canvas.getContext !== 'function') return null;
     if (type !== '2d' && type !== '2dcontext') {
@@ -353,7 +403,11 @@ export function createCanvasNode(platform, attrs = {}) {
         // The painting host composites the game canvas with drawImage, which
         // reads the drawing buffer *after* the browser presented it: without
         // preserveDrawingBuffer the UI layer would get an empty canvas.
-        gl = canvas.getContext(type, { preserveDrawingBuffer: true, ...(contextOptions || {}) }) ?? null;
+        // wx 平台的游戏画布是离屏画布、从不上屏合成，drawing buffer 不会被
+        // compositing 清除，不需要 preserveDrawingBuffer（移动端瓦片 GPU 上
+        // preserve 会强制每帧 resolve，是可观的帧成本）；浏览器里画布在页内
+        // 会被合成，仍需 preserve 才能读到内容。可用性由模拟器截图回归确认。
+        gl = canvas.getContext(type, { ...(platform && platform.name === 'wx' ? {} : { preserveDrawingBuffer: true }), ...(contextOptions || {}) }) ?? null;
       } catch {
         gl = null;
       }
@@ -363,9 +417,7 @@ export function createCanvasNode(platform, attrs = {}) {
         for (const name of ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clear']) {
           const original = gl[name];
           if (typeof original !== 'function') continue;
-          try {
-            gl[name] = (...args) => { drawVersion += 1; return original.apply(gl, args); };
-          } catch { /* read-only method */ }
+          installPatchedMethod(gl, name, (...args) => { drawVersion += 1; return original.apply(gl, args); });
         }
       }
       glContexts.set(key, gl);
@@ -389,7 +441,8 @@ export function createCanvasNode(platform, attrs = {}) {
   };
 
   node.__drawVersion = () => drawVersion;
-  node.toDataURL = (type = 'image/png', quality) => {    const key = String(type) + '|' + (quality == null ? '' : String(quality));
+  node.toDataURL = (type = 'image/png', quality) => {
+    const key = String(type) + '|' + (quality == null ? '' : String(quality));
     if (dataUrlCache && dataUrlCache.key === key) return dataUrlCache.url;
     const canvas = ensureCanvas();
     if (!canvas || typeof canvas.toDataURL !== 'function') return '';
@@ -407,7 +460,11 @@ export function createCanvasNode(platform, attrs = {}) {
     if (!url) {
       try { url = canvas.toDataURL(type, quality); } catch { url = ''; }
     }
-    if (url) dataUrlCache = { key, url };
+    if (url) {
+      dataUrlCache = { key, url };
+      if (dataUrlCanvases.size >= 64) dataUrlCanvases.clear();
+      dataUrlCanvases.set(url, node);
+    }
     return url;
   };
   node.toTempFilePath = (options) => (platform && typeof platform.toTempFilePath === 'function'

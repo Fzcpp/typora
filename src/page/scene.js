@@ -172,6 +172,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
 
   /** canvas 节点（three 的 #stage）：每帧把缓冲重传进纹理。 */
   const bitmapForCanvas = (node) => {
+    // 直绘合成：该画布与上屏画布是同一张，three 已直接画好，UI 层不再叠画纹理。
+    if (node.attrs && node.attrs.directShared) return null;
     const canvas = node.attrs && node.attrs.canvasRef;
     if (!canvas || !canvas.width || !canvas.height) return null;
     const version = typeof canvas.__drawVersion === "function" ? canvas.__drawVersion() : null;
@@ -845,7 +847,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       return item._glyphs;
     };
 
-    renderer.clear(parseColorAlpha?.(options.background || "#000") || [0, 0, 0, 1]);
+    const clearColor = parseColorAlpha?.(options.background || "#000") || [0, 0, 0, 1];
+    renderer.clear(options.transparentClear ? [clearColor[0], clearColor[1], clearColor[2], 0] : clearColor);
     let drawn = 0;
     let drawCalls = 0;
     const drawItem = (item) => {
@@ -865,7 +868,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         : (tag === "img" ? bitmapForImage(item.node, item.style)
           : (tag === "svg" ? bitmapForSvg(item.node, item.style, item.geometry) : null));
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
-      const extra = { skipBox: skipBoxes, skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain) };
+      // 直绘合成（transparentClear）时根元素盒子不参与：three 画面就是背景，
+      // 根背景色若以不透明填充进 UI FBO，会在混合合成时盖住整个场景。
+      const extra = { skipBox: skipBoxes || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain) };
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
     };
 
