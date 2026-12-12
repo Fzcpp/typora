@@ -21,7 +21,10 @@ export async function startWxGame(options = {}) {
     compat,
     wasmUrl: options.wasmUrl || "./layout_kernel.wasm",
     compiledUrl: options.compiledUrl || "./compiled.json",
-    scriptUrl: options.scriptUrl || "./game.iife.js"
+    scriptUrl: options.scriptUrl || "./game.iife.js",
+    // build-wx 生成的入口把游戏源码静态内联成 runGame(scope)：小游戏包内 .js
+    // 读不了文件、JSVM 又禁用 Function/eval，字符串执行不可行（真机实测）。
+    runGame: options.runGame || null
   });
 }
 

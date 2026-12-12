@@ -24,10 +24,23 @@ import { createBackgroundImageRegistry } from "./background-images.js";
  * 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。
  * 给了 bundle 就只 import 一个文件（首屏少 8 个请求），否则回退到逐模块 import。
  */
+/**
+ * 按 document.baseURI 把相对地址解成绝对地址；baseURI 不可用时原样返回。
+ * 微信小游戏运行时里 document.baseURI 是 undefined（实测），`new URL(相对, undefined)`
+ * 直接抛 Invalid URL；原样返回相对地址正好是小游戏 fetch 包内读取的期望形式。
+ */
+function resolveAgainstBase(url) {
+  try {
+    return new URL(url, document.baseURI).href;
+  } catch {
+    return url;
+  }
+}
+
 async function loadCompat(base, bundle) {
   const at = base.replace(/\/+$/, "");
   if (bundle) {
-    const m = await import(new URL(bundle, document.baseURI).href);
+    const m = await import(resolveAgainstBase(bundle));
     return {
       boot: m.boot,
       createBrowserPlatform: m.createBrowserPlatform,
@@ -45,7 +58,8 @@ async function loadCompat(base, bundle) {
       createInput: m.createInput,
       transformMatrix: m.transformMatrix,
       transformOrigin: m.transformOrigin,
-      tickAnimations: m.tickAnimations,
+      tickAnimations: m.tickAnimations,
+
     };
   }
   const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule, transformModule, animationModule] = await Promise.all([
@@ -76,13 +90,14 @@ async function loadCompat(base, bundle) {
     createInput: eventModule.createInput,
     transformMatrix: transformModule.transformMatrix,
     transformOrigin: transformModule.transformOrigin,
-    tickAnimations: animationModule.tickAnimations,
+    tickAnimations: animationModule.tickAnimations,
+
   };
 }
 
 export async function startTypora(options = {}) {
   const {
-    compatBase, compatBundle = null, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js",
+    compatBase, compatBundle = null, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js", runGame = null,
     installGlobals = true,
     platform: providedPlatform = null,
     compat: providedCompat = null
@@ -93,8 +108,10 @@ export async function startTypora(options = {}) {
   // 前缀是相对**页面**写的（../src、../compat/src），而动态 import 会按
   // 「导入方模块」的 URL 解析——那会多掉一层目录（/typora/src/compat/src）。
   // 统一先按 document.baseURI 解成绝对 URL。
-  const compatUrl = new URL(String(compatBase).replace(/\/+$/, "") + "/", document.baseURI).href;
-  const wasmHref = new URL(wasmUrl, document.baseURI).href;
+  // 兼容层已由调用方传入时 compatBase 为空，下面的 compatUrl 不会被用到，不要拿
+  // "undefined/" 去解析（小游戏里 baseURI 还不存在，会直接抛 Invalid URL）。
+  const compatUrl = providedCompat ? "" : resolveAgainstBase(String(compatBase).replace(/\/+$/, "") + "/");
+  const wasmHref = resolveAgainstBase(wasmUrl);
   // 三份资源互不依赖：一开始就并行下载（wasm 连编译也并行），不要串在兼容层 import 后面。
   // 以前 compiled.json 与 wasm 都要等 compat 的 9 个模块 import 完才开始请求，
   // 游戏 bundle 更要等到最后一步才 fetch，首屏白等两个 RTT 以上。
@@ -103,6 +120,16 @@ export async function startTypora(options = {}) {
   // 没有 instantiateStreaming（或 fetch shim 不是标准 Response）时退回
   // arrayBuffer + instantiate。
   const loadWasm = () => {
+    // 微信 WXWebAssembly.instantiate 只接受代码包内路径字符串，传字节会抛
+    // "only support file type .wasm"（真机/模拟器实测）。本地包路径走它；
+    // 远程 http 路径、以及浏览器 mock wx（无 WXWebAssembly）走下面的字节路径。
+    if (typeof WXWebAssembly !== "undefined" && WXWebAssembly && typeof WXWebAssembly.instantiate === "function" && !/^https?:/i.test(wasmHref)) {
+      const packagePath = String(wasmHref).replace(/^\.\//, "").replace(/^\/+/, "");
+      return Promise.resolve(WXWebAssembly.instantiate(packagePath, {})).then((result) => ({
+        instance: (result && result.instance) || result,
+        module: result && result.module
+      }));
+    }
     // 微信小游戏的 fetch 是 shim，不保证是标准 Response（streaming 会先消耗
     // body 再失败），有 wx 全局时直接走 arrayBuffer。
     if (typeof WebAssembly.instantiateStreaming !== "function" || typeof wx !== "undefined") {
@@ -117,26 +144,64 @@ export async function startTypora(options = {}) {
     ));
   };
   const wasmInstancePromise = loadWasm().then((result) => result.instance);
-  const scriptPromise = fetch(scriptUrl).then((response) => response.text());
+  // 小游戏包内 .js 文件无法用文件系统读取（实测 permission denied）、JSVM 也禁用
+  // Function/eval，字符串执行在真机不可行；wx 构建改由生成的静态入口把游戏源码
+  // 内联进 game.js 并经 runGame(scope) 执行（见 tools/build-wx.mjs），不再 fetch。
+  // 网页版仍按 scriptUrl 取源码、走下面的 Function 作用域执行。
+  const scriptPromise = runGame ? Promise.resolve("") : fetch(scriptUrl).then((response) => response.text());
   const compat = providedCompat || await loadCompat(compatUrl, compatBundle);
   const compiled = await compiledPromise;
   // 视口必须是**实时窗口尺寸**：它同时喂布局（vw/vh、居中）、画布大小与绘制。
   // 以前优先取 compiled.viewport——那是构建时烘焙的 800×997，于是所有访客都按那个尺寸排，
   // 窗口比它宽时右边整片黑、3D 画布也不跟着缩放。compiled.viewport 只留作无 window 的兜底。
-  const liveSize = () => ({
-    width: Math.max(1, Math.round(window.innerWidth || 0)) || (compiled.viewport ? compiled.viewport.width : 1),
-    height: Math.max(1, Math.round(window.innerHeight || 0)) || (compiled.viewport ? compiled.viewport.height : 1)
-  });
+  const liveSize = () => {
+    // 小游戏里 window.innerWidth 可能是宿主窗口的 0（wx-globals 的 win 赋值在该 realm
+    // 不生效，实测 viewport 曾塌成 1x1）——依次回退到平台系统信息（wx 的
+    // getSystemInfoSync）和构建时烘焙的 compiled.viewport，谁先拿到正数用谁。
+    let platformWidth = 0;
+    let platformHeight = 0;
+    try {
+      const info = providedPlatform && typeof providedPlatform.getSystemInfoSync === "function"
+        ? providedPlatform.getSystemInfoSync()
+        : null;
+      platformWidth = Math.round((info && info.windowWidth) || 0);
+      platformHeight = Math.round((info && info.windowHeight) || 0);
+    } catch { /* 平台信息不可用时继续回退 */ }
+    const pick = (winValue, platformValue, baked) => {
+      const fromWindow = Math.round(winValue || 0);
+      const bakedValue = Math.round(baked || 0);
+      // 有显式平台（小游戏）时以平台系统信息为准：该 realm 的 window.innerWidth
+      // 实测是哨兵值 1（宿主窗口），会把视口塌成 1x1。网页版无此问题，仍以 window 为准，
+      // 上面取舍靠 providedPlatform 区分。≤1 一律视为无效值。
+      const candidates = providedPlatform
+        ? [platformValue, fromWindow, bakedValue]
+        : [fromWindow, platformValue, bakedValue];
+      for (const value of candidates) if (value > 1) return value;
+      return 1;
+    };
+    return {
+      width: pick(window.innerWidth, platformWidth, compiled.viewport ? compiled.viewport.width : 0),
+      height: pick(window.innerHeight, platformHeight, compiled.viewport ? compiled.viewport.height : 0)
+    };
+  };
   const viewport = liveSize();
 
   // 1) 屏幕画布：整页可见面就是它。
-  const canvas = document.createElement("canvas");
+  // 有平台（小游戏）时走 platform.createCanvas 拿上屏画布：模拟器 realm 里宿主
+  // document 赋值不生效（window.innerWidth 曾是 1、document.baseURI 为空），用
+  // document.createElement 建的画布在隐藏宿主页上，合成结果永远上不了屏（实测）；
+  // 真机 JSVM 无 document 时 wx-globals 的 doc 虽可装上，但平台画布语义一致、更稳妥。
+  const viaPlatform = !!(providedPlatform && typeof providedPlatform.createCanvas === "function");
+  const canvas = viaPlatform
+    ? providedPlatform.createCanvas(Math.max(1, Math.round(viewport.width)), Math.max(1, Math.round(viewport.height)))
+    : document.createElement("canvas");
+  if (!canvas.style) canvas.style = { width: "", height: "", display: "" };
   canvas.width = Math.max(1, Math.round(viewport.width));
   canvas.height = Math.max(1, Math.round(viewport.height));
   canvas.style.width = canvas.width + "px";
   canvas.style.height = canvas.height + "px";
   canvas.style.display = "block";
-  document.body.appendChild(canvas);
+  if (!viaPlatform) document.body.appendChild(canvas);
   // WebGL2 优先；微信小游戏等只有 WebGL1 的环境自动降级（MSAA/blit 由渲染器按能力关闭）。
   const { gl } = createGLContext(canvas, { forceGL1: wantsGL1() });
   if (!gl) throw new Error("[typora] WebGL 不可用");
@@ -399,13 +464,21 @@ export async function startTypora(options = {}) {
 
   const scope = { ...booted.dom.globals, window: booted.dom.window, document: booted.dom.document };
   const names = Object.keys(scope).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const source = await scriptPromise;
-  const run = new AsyncFunction(...names, source);
   try {
-    await run(...names.map((name) => scope[name]));
+    if (runGame) {
+      await runGame(scope);
+    } else {
+      // 网页版兜底：普通 Function（不用 AsyncFunction，SWC 转译后取不到真 AsyncFunction；
+      // 构造不用 spread-new，转译 _construct 在小游戏 JSVM 返回对象）。游戏 bundle
+      // 是 IIFE、无顶层 await，同步构造等价。小游戏真机走上面的 runGame 静态入口。
+      const run = new Function(names.join(","), source);
+      await run(...names.map((name) => scope[name]));
+    }
   } catch (error) {
     globalThis.__typoraError = error;
+    // 堆栈打全：devtools 控制台对 Error 对象只显示前几帧，字符串才能看到脚本内行号。
+    console.error("[typora-wx] 游戏脚本异常 (" + (error && error.name) + ")", error && error.stack ? String(error.stack) : String(error));
     throw error;
   }
   // 首击预热：小画布图标第一次 toDataURL 会同时付 getImageData、PNG 编码的

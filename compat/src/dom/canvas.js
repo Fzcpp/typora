@@ -49,6 +49,33 @@ const SOURCE_LAST = new Set([
  */
 function patchGlContext(gl) {
   if (!gl || WRAPPED_CONTEXTS.has(gl)) return gl;
+  // three 按 `typeof WebGL2RenderingContext !== "undefined" && gl.constructor.name === "WebGL2RenderingContext"`
+  // 判定 WebGL2（新版 three 的 WebGLCapabilities）。小游戏 JSVM 没有 WebGL2RenderingContext
+  // 全局、模拟器里 wx 上下文构造名也不保证，实际是 WebGL2 时误判成 WebGL1，生成的
+  // ES1.00 着色器（含 GL_OES_standard_derivatives）会被 WebGL2 驱动拒绝。
+  // 这里在实际为 WebGL2 时补齐判定条件（版本号为准，不靠方法猜）。
+  try {
+    const version = typeof gl.getParameter === 'function' && typeof gl.VERSION === 'number'
+      ? String(gl.getParameter(gl.VERSION) || '')
+      : '';
+    if (version.startsWith('WebGL 2')) {
+      if (typeof globalThis.WebGL2RenderingContext === 'undefined') {
+        try {
+          globalThis.WebGL2RenderingContext = gl.constructor && gl.constructor.name === 'WebGL2RenderingContext'
+            ? gl.constructor
+            : function WebGL2RenderingContext() {};
+        } catch { /* 全局不可写时下面靠实例 constructor 兜底 */ }
+      }
+      if (!gl.constructor || gl.constructor.name !== 'WebGL2RenderingContext') {
+        try {
+          Object.defineProperty(gl, 'constructor', {
+            configurable: true,
+            value: globalThis.WebGL2RenderingContext || function WebGL2RenderingContext() {}
+          });
+        } catch { /* 只读 constructor 保持原样 */ }
+      }
+    }
+  } catch { /* 判定失败保持原上下文行为 */ }
   for (const name of SOURCE_LAST) {
     const original = gl[name];
     if (typeof original !== 'function') continue;
