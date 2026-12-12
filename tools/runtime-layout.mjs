@@ -168,6 +168,9 @@ for (const id of cases) {
         // 度量上下文：文字度量要在这个真实元素的字体上下文里量
         // （族「从默认值继承」与「显式写出」在 Chrome 里是两套字体解析）。
         node.host = element;
+        // 表格跨格：真实元素的 IDL 属性（golden 快照本身不参与排版，不必采集）。
+        if (element.colSpan > 1) node.colSpan = element.colSpan;
+        if (element.rowSpan > 1) node.rowSpan = element.rowSpan;
         // replaced 元素的固有尺寸由平台层给（生产里是 dom/canvas.js 维护 intrinsicSize）。
         const tag = node.tag;
         // 变换：矩阵与原点（生产里由兼容层的 css/transform.js 从 style 算，这里先取计算值）。

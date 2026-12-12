@@ -85,12 +85,16 @@ function collect() {
     "textOverflow", "textDecorationLine", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset",
     "textShadow",
     "fontVariantNumeric", "fontFeatureSettings", "fontKerning", "webkitTextFillColor", "containerType", "containerName",
+    "maskImage", "WebkitMaskImage", "mask", "WebkitMask", "maskSize", "WebkitMaskSize",
+    "maskPosition", "WebkitMaskPosition", "maskRepeat", "WebkitMaskRepeat",
+    "maskMode", "WebkitMaskMode", "maskComposite", "WebkitMaskComposite", "maskOrigin", "WebkitMaskOrigin",
     "webkitLineClamp", "webkitBoxOrient",
     // 布局内核（T3）要的：尺寸、定位偏移、间距、行内对齐。
     "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
     "top", "right", "bottom", "left", "aspectRatio", "order",
     "rowGap", "columnGap", "alignContent", "justifyItems",
     "columnCount", "columnWidth", "columns", "columnFill",
+    "borderCollapse", "borderSpacing", "tableLayout", "captionSide",
     "gridColumnStart", "gridColumnEnd", "gridRowStart", "gridRowEnd",
     "objectFit", "objectPosition", "listStyleType"
   ];

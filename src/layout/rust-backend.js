@@ -56,7 +56,8 @@ export function styleFor(style = {}) {
     // 匿名网格项要按 justify-items 摆（filter-drop-shadow 的 .chip 靠它水平居中）。
     'justifyItems',
     'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap',
-    'columnCount', 'columnWidth', 'columns', 'columnFill'
+    'columnCount', 'columnWidth', 'columns', 'columnFill',
+    'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide'
   ];
   const out = {};
   for (const key of KEYS) {
@@ -198,6 +199,13 @@ export function buildRequest(root, viewport, options = {}) {
       text: '',
       style
     };
+    // 表格跨格：内核 placement 网格需要 colspan/rowspan（属性或 IDL 反射）。
+    const spanOf = (value) => {
+      const n = Number.parseInt(String(value ?? ''), 10);
+      return Number.isFinite(n) && n > 1 ? n : 1;
+    };
+    entry.colSpan = spanOf(node.colSpan ?? node.attrs?.colspan ?? node.attrs?.colSpan);
+    entry.rowSpan = spanOf(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
     // replaced 元素（canvas 缓冲、img）的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸。
     const intrinsic = node.intrinsicSize;
     if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {

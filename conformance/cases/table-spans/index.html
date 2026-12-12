@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · table-spans</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<table class="spaced"><tr><td>A</td><td>BB</td></tr><tr><td>CCC</td><td>D</td></tr></table>
+<table class="collapsed"><tr><td>A</td><td>BB</td></tr><tr><td>CCC</td><td>D</td></tr></table>
+<table class="plain"><tr><td colspan="2">SPAN</td><td>C</td></tr><tr><td rowspan="2">R</td><td>D</td><td>E</td></tr><tr><td>F</td><td>G</td></tr></table>
+<table class="fixed"><tr><td class="w80">aaaaaaaaaaaaaaaaaaaa</td><td>B</td><td>C</td></tr></table>
+<table class="capb"><caption>CAPB</caption><tr><td>A</td><td>B</td></tr></table>
+<table class="capt"><caption>CAPT</caption><tr><td>A</td><td>B</td></tr></table>
+</body>
+</html>

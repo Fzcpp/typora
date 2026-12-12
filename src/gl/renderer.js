@@ -1446,10 +1446,17 @@ export function createRectRenderer(gl, width, height) {
 
   const border = (rect, style) => {
     const [x, y, w, h] = rect;
-    const top = Number.parseFloat(style.borderTopWidth) || 0;
-    const bottom = Number.parseFloat(style.borderBottomWidth) || 0;
-    const left = Number.parseFloat(style.borderLeftWidth) || 0;
-    const right = Number.parseFloat(style.borderRightWidth) || 0;
+    // border-collapse：边框居中于格线，每格只画自己那半（邻格画另一半），
+    // 全边画会让共享边双倍宽/双倍 alpha（table-spans 墨重超限）。borderCollapse 是继承属性。
+    const collapseHalf = String(style.borderCollapse || "") === "collapse";
+    const bw = (name) => {
+      const value = Number.parseFloat(style[name]) || 0;
+      return collapseHalf ? value / 2 : value;
+    };
+    const top = bw("borderTopWidth");
+    const bottom = bw("borderBottomWidth");
+    const left = bw("borderLeftWidth");
+    const right = bw("borderRightWidth");
     const radii = radiusOf(style, rect);
     const styles = [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle];
     const colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];

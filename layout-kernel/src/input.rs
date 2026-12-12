@@ -102,6 +102,15 @@ pub struct Node {
     /// CSS 没给尺寸时它就是内容盒尺寸，只给一个轴时按宽高比缩放另一个轴。
     #[serde(default)]
     pub intrinsic: Option<[f32; 2]>,
+    /// 表格跨格（HTML colspan/rowspan）：table_layout 的网格放置要用。
+    #[serde(default = "one_span", rename = "colSpan")]
+    pub col_span: usize,
+    #[serde(default = "one_span", rename = "rowSpan")]
+    pub row_span: usize,
+}
+
+fn one_span() -> usize {
+    1
 }
 
 /// 字体度量（与文本无关）：无文本容器的 strut 行盒要用它。

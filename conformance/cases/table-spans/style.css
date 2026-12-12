@@ -1,0 +1,9 @@
+body{margin:0;padding:24px;background:#0b0f14;font:14px/20px Arial,sans-serif;color:#e6edf3}
+table{border-collapse:separate;border-spacing:0px;margin:0 0 20px}
+td{padding:4px 6px;border:1px solid #888;background:#22303c}
+.spaced{border-spacing:6px 4px}
+.collapsed{border-collapse:collapse}
+.collapsed td{border:2px solid #88aa44}
+.fixed{table-layout:fixed;width:300px}
+.w80{width:80px}
+.capb caption{caption-side:bottom}

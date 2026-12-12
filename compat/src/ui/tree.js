@@ -147,7 +147,7 @@ export const INHERITED_PROPS = new Set([
   'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
   'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'WebkitTextFillColor', 'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign',
   'textBaseline', 'textTransform', 'textShadow', 'textStroke', 'whiteSpace',
-  'visibility', 'direction', 'cursor', 'pointerEvents', 'listStyleType'
+  'visibility', 'direction', 'cursor', 'pointerEvents', 'listStyleType', 'borderCollapse'
   // (listStyleType inherits: `ul { list-style-type: disc }` reaches every li.)
 ]);
 
@@ -195,7 +195,11 @@ export const INITIAL_STYLE = {
   mixBlendMode: 'normal',
   filter: 'none',
   clipPath: 'none',
-  transform: 'none'
+  transform: 'none',
+  borderCollapse: 'separate',
+  borderSpacing: '0px',
+  tableLayout: 'auto',
+  captionSide: 'top'
 };
 
 /**
@@ -289,15 +293,28 @@ export function uaStyleFor(tag, attrs = null) {
     style.boxSizing = 'border-box';
   }
   if (name === 'button') style.textAlign = 'center';
+  // Chromium html.css: `table { border-spacing: 2px }`（作者规则可覆盖）。
+  if (name === 'table') style.borderSpacing = '2px';
+  // Chromium html.css: `caption { text-align: -internal-center }`。
+  if (name === 'caption') style.textAlign = 'center';
   if (UA_BOLD.has(name)) style.fontWeight = 700;
   if (UA_MONOSPACE.has(name)) style.fontFamily = 'monospace';
   return style;
 }
 
+/** Table-internal UA display values; without them <table> laid out as stacked blocks. */
+const TABLE_DISPLAY = {
+  table: 'table',
+  thead: 'table-row-group', tbody: 'table-row-group', tfoot: 'table-row-group',
+  tr: 'table-row', td: 'table-cell', th: 'table-cell',
+  caption: 'table-caption', colgroup: 'table-column-group', col: 'table-column'
+};
+
 /** Default display value for a tag (canvas UI only needs block/inline/none). */
 export function defaultDisplay(tag) {
   const name = String(tag || 'div').toLowerCase();
   if (name === '#text') return 'inline';
+  if (TABLE_DISPLAY[name]) return TABLE_DISPLAY[name];
   if (INLINE_TAGS.has(name)) return 'inline';
   // The UA sheet makes replaced elements inline-block; the layout backends map
   // that to a block-level box that still sizes from its intrinsic dimensions.

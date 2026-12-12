@@ -72,7 +72,9 @@ export const IMPLEMENTED = new Set([
   // -webkit-line-clamp: the layout cuts the line boxes and the painter ellipsizes.
   'WebkitLineClamp', 'lineClamp',
   // List markers: the painter draws disc/circle/square/decimal at the content edge.
-  'listStyleType', 'listStyle'
+  'listStyleType', 'listStyle',
+  // tables: kernel（layout.rs table_layout）消费，UA 默认在 compat ui/tree.js。
+  'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide'
 ]);
 
 export const IGNORED = new Set([
@@ -94,8 +96,6 @@ export const DEFERRED = new Set([
   'WebkitBoxOrient',
   'listStylePosition', 'listStyleImage',
   'backgroundOrigin',
-  // Tables and multi-column layouts.
-  'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide',
   'resize', 'zoom'
 ]);
 

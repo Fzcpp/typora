@@ -8,6 +8,8 @@ import { parseColor, parseColorAlpha } from "./background.js";
 import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc, variantOf } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
+// mask 描述符口径与 scene.js 一致（helpers 定义一次），组链让判定路径开始覆盖 mask。
+import { maskLayersOf, maskCompositeOf, maskModeOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient, compositeMaskCanvases } from "./page/mask.js";
 
 const response = await fetch(new URL("./golden.json", document.baseURI));
 if (!response.ok) throw new Error("[typora] 读取 golden.json 失败: HTTP " + response.status);
@@ -68,6 +70,22 @@ for (const node of golden.nodes) {
   }
 }
 renderer.setBackgroundImages(bgImages);
+
+// mask 的 url 图层同样先解码（光栅化要 drawImage 同步取像素）。
+const maskImages = new Map();
+for (const node of golden.nodes) {
+  const st = node.style || {};
+  const raw = String(st.maskImage || st.WebkitMaskImage || st.mask || st.WebkitMask || "");
+  if (!raw.includes("url(")) continue;
+  for (const match of raw.matchAll(urlPattern)) {
+    const url = String(match[1] != null ? match[1] : (match[2] != null ? match[2] : match[3]) || "").trim();
+    if (maskImages.has(url)) continue;
+    const image = new Image();
+    image.src = url;
+    try { await image.decode(); } catch { continue; }
+    if (image.naturalWidth) maskImages.set(url, image);
+  }
+}
 
 // 文字：先按所有行把字形光栅化进图集、一次上传，再逐行算贴块。
 // 贴块坐标是页面坐标，画的时候叠在节点的 world matrix 里，所以变换/裁剪/opacity 都自动生效。
@@ -158,6 +176,85 @@ for (const node of golden.nodes) {
 const order = new Map(golden.nodes.map((node, index) => [node.path, index]));
 // backdrop-filter：判定出图也要走同一套模糊，否则 scene.js 里的 σ / 边沿改动一条都抓不到
 // （blur 的 σ 用 r/2 这个错活了很久，就是因为黄金路径根本没处理 backdrop-filter）。
+// mask 描述符/纹理解析镜像 scene.js 的 maskDescriptorOf/resolveMaskTexture
+// （同一批 mask.js helpers）；判定出图与生产路径从此共用组链口径。
+const invertWorld = (m) => {
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (!det || !Number.isFinite(det)) return null;
+  const ia = m[3] / det;
+  const ib = -m[2] / det;
+  const ic = -m[1] / det;
+  const id = m[0] / det;
+  const ie = -(ia * m[4] + ic * m[5]);
+  const if_ = -(ib * m[4] + id * m[5]);
+  return new Float32Array([ia, ib, 0, ic, id, 0, ie, if_, 1]);
+};
+const maskDescriptorOf = (style, geometry, world) => {
+  const layers = maskLayersOf(style);
+  if (!layers.length) return null;
+  const insets = maskOriginInsets(style);
+  const origin = [
+    geometry[0] + insets[0], geometry[1] + insets[1],
+    Math.max(0, geometry[2] - insets[0] - insets[2]), Math.max(0, geometry[3] - insets[1] - insets[3])
+  ];
+  if (origin[2] <= 0 || origin[3] <= 0) return null;
+  const inv = invertWorld(world);
+  if (!inv) return null;
+  return {
+    layers: layers.map((layer) => ({ ...layer, tile: null })),
+    composite: maskCompositeOf(style),
+    luminance: maskModeOf(style) === "luminance",
+    style,
+    originSize: [origin[2], origin[3]],
+    texture: null,
+    inv,
+    rect: origin,
+    repeat: false
+  };
+};
+const maskTextureCache = new Map();
+const resolveMaskTexture = (descriptor) => {
+  if (!descriptor || descriptor.texture) return descriptor ? descriptor.texture : null;
+  const layerCanvases = [];
+  for (const layer of descriptor.layers) {
+    let natural = null;
+    if (layer.kind === "url") {
+      const image = maskImages.get(layer.url);
+      if (image && image.naturalWidth) natural = [image.naturalWidth, image.naturalHeight];
+    }
+    const tile = layer.tile || (layer.tile = resolveMaskTile(descriptor.style, descriptor.originSize, natural));
+    if (layer.kind === "gradient") {
+      const key = "g|" + layer.css + "|" + tile.w + "x" + tile.h;
+      let canvas = maskTextureCache.get(key);
+      if (!canvas) {
+        canvas = rasterizeMaskGradient(layer.css, tile.w, tile.h);
+        if (!canvas) return null;
+        if (maskTextureCache.size > 128) maskTextureCache.clear();
+        maskTextureCache.set(key, canvas);
+      }
+      layerCanvases.push({ canvas, x: tile.x, y: tile.y, repeat: tile.repeat });
+    } else {
+      const image = maskImages.get(layer.url);
+      if (!image || !image.naturalWidth) return null;
+      const key = "u|" + layer.url + "|" + tile.w + "x" + tile.h;
+      let canvas = maskTextureCache.get(key);
+      if (!canvas) {
+        canvas = document.createElement("canvas");
+        canvas.width = tile.w;
+        canvas.height = tile.h;
+        canvas.getContext("2d").drawImage(image, 0, 0, tile.w, tile.h);
+        if (maskTextureCache.size > 128) maskTextureCache.clear();
+        maskTextureCache.set(key, canvas);
+      }
+      layerCanvases.push({ canvas, x: tile.x, y: tile.y, repeat: tile.repeat });
+    }
+  }
+  const combined = compositeMaskCanvases(layerCanvases, descriptor.composite, descriptor.originSize[0], descriptor.originSize[1]);
+  if (!combined) return null;
+  descriptor.texture = renderer.createTexture(combined);
+  return descriptor.texture;
+};
+
 const paintBackdrop = (item) => {
   const raw = item.style.backdropFilter || item.style.WebkitBackdropFilter;
   if (!raw || !/blur\(/i.test(String(raw))) return;
@@ -215,6 +312,9 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
   const geometry = node.layout || node.rect;
   const own = node.matrix ? aboutOrigin(node.matrix, node.origin, geometry) : IDENTITY;
   const world = compose(parentWorld, own);
+  // mask 级别压在 opacity 级别之上（与 scene collect 同序）。
+  const maskDesc = maskDescriptorOf(style, geometry, world);
+  const fullChain = maskDesc ? [...chain, { kind: "mask", key: node.path, mask: maskDesc }] : chain;
   renderer.setClip(clips);
   // 元素自己的 overflow 也裁自己的文字与图片（子节点继承同一份裁剪），但背景与边框不受影响。
   const overflow = String(style.overflow || "visible");
@@ -230,7 +330,7 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
       items.push({
         geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips,
         ancestorOpacity: groupOpacity,
-        groupChain: chain,
+        groupChain: fullChain,
         // 行内层 = display 含 inline（inline / inline-block / inline-flex / inline-table）
         inlineLevel: ownInline || insideInline,
         // 定位盒（及它内部的一切）属于阶段 8，压在普通流与文字之上。
@@ -238,19 +338,25 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
         // background-clip:text 需要「背景 + 字形」在同一趟里合成，不拆。
         // opacity 组同理：判定出图分阶段绘制，若把组根的背景和文字拆到不同阶段，
         // 祖先组会在阶段之间被合成掉，子元素再乘一次 alpha（#65 的 98,117,147）。
-        atomic: String(style.backgroundClip || "").includes("text") || groupOpacity < 1 - 1e-6
+        atomic: String(style.backgroundClip || "").includes("text") || groupOpacity < 1 - 1e-6 || fullChain.some((level) => level.kind === "mask")
       });
     }
   }
   const kids = children.get(node.path) || [];
   const flow = kids.filter((child) => !isPositioned(child));
   const positioned = kids.filter((child) => isPositioned(child));
-  for (const child of flow) paint(child, next, world, insideInline || ownInline, insidePositioned, groupOpacity, chain);
+  for (const child of flow) paint(child, next, world, insideInline || ownInline, insidePositioned, groupOpacity, fullChain);
   // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
   positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
-  for (const child of positioned) paint(child, next, world, insideInline, true, groupOpacity, chain);
+  for (const child of positioned) paint(child, next, world, insideInline, true, groupOpacity, fullChain);
 };
 paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
+// mask 纹理在开画前解析（渐变同步光栅、url 已预解码）。
+for (const item of items) {
+  for (const level of item.groupChain || []) {
+    if (level.kind === "mask") resolveMaskTexture(level.mask);
+  }
+}
 // 阶段 3/4：**非定位**块级后代的背景与边框（含图片、阴影），不含文字。
 for (const item of items) {
   if (item.positioned || item.inlineLevel || item.atomic) continue;
