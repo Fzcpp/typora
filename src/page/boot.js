@@ -37,6 +37,7 @@ async function loadCompat(base, bundle) {
       setLayoutHost: m.setLayoutHost,
       isDirty: m.isDirty,
       layoutStyleOf: m.layoutStyleOf,
+      setContainerSize: m.setContainerSize,
       setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
       layoutVersion: m.layoutVersion,
@@ -67,6 +68,7 @@ async function loadCompat(base, bundle) {
     setLayoutHost: hostModule.setLayoutHost,
     isDirty: dirtyModule.isDirty,
     layoutStyleOf: treeModule.layoutStyleOf,
+    setContainerSize: treeModule.setContainerSize,
     setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
     layoutVersion: treeModule.layoutVersion,
@@ -193,7 +195,25 @@ export async function startTypora(options = {}) {
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
     measure: (style, text, node) => measure.measure(cssStyleOf(style), text, node),
     advances: (style, text, node) => measure.advances(cssStyleOf(style), text, node),
-    styleOf: styleOfNode
+    styleOf: styleOfNode,
+    // 容器尺寸回授：登记本趟量到的容器尺寸，变了就失效全树计算样式（后端会重排一趟）。
+    afterLayout: (layoutRoot) => {
+      if (typeof compat.setContainerSize !== "function") return false;
+      let changed = false;
+      const walk = (node) => {
+        if (!node || node.nodeType !== 1) return;
+        const type = String(styleOfNode(node).containerType || "normal").trim().toLowerCase();
+        if ((type === "size" || type === "inline-size") && node.layout) {
+          if (compat.setContainerSize(node, node.layout.w, node.layout.h)) changed = true;
+        }
+        for (const kid of node.children || []) walk(kid);
+      };
+      walk(layoutRoot);
+      if (changed && layoutRoot && typeof layoutRoot.invalidateComputed === "function") {
+        layoutRoot.invalidateComputed();
+      }
+      return changed;
+    }
   }));
   compat.setDefaultBackend("rust", {});
 

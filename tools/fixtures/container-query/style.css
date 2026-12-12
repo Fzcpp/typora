@@ -1,0 +1,14 @@
+body{margin:0;background:#0b0f14;font:20px/28px Arial,sans-serif;color:#8a94a6}
+.cq{background:#162820;border:2px solid #a6e15c;padding:12px;margin:16px 24px;container-type:size}
+.cq.small{width:300px}
+.cq.big{width:500px}
+.cq.named{width:500px;container-name:sidebar}
+.cq.dyn{width:300px}
+.cq.dyn.wide{width:500px}
+.t{display:inline-block;padding:4px 10px}
+@container (min-width: 400px) {
+  .t{font-size:34px;line-height:42px;color:#ff5a6e}
+}
+@container sidebar (min-width: 400px) {
+  .t{background:#26333f}
+}

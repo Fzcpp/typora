@@ -47,6 +47,7 @@ export const IMPLEMENTED = new Set([
   'maskMode', 'WebkitMaskMode', 'maskOrigin', 'maskClip', 'WebkitMaskOrigin', 'WebkitMaskClip',
   'maskComposite', 'WebkitMaskComposite',
   'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
+  'containerName', 'containerType',
   'textShadow', 'textIndent', 'textOverflow',
   'textDecoration', 'textDecorationLine', 'textDecorationColor', 'textDecorationStyle',
   'textDecorationThickness', 'textUnderlineOffset', 'WebkitTextStroke', 'textStroke',

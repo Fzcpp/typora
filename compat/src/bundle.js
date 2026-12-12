@@ -8,7 +8,7 @@ export { createWxPlatform } from './platform/wx.js';
 export { registerBackend, setDefaultBackend, layout } from './layout/index.js';
 export { setLayoutHost } from './ui/layout-host.js';
 export { isDirty } from './ui/painter.js';
-export { layoutStyleOf, clearLayoutSources, layoutVersion, layoutPlan, setTextWidthHook } from './ui/tree.js';
+export { layoutStyleOf, clearLayoutSources, layoutVersion, layoutPlan, setTextWidthHook, setContainerSize } from './ui/tree.js';
 export { createInput } from './ui/events.js';
 export { createInput as createInputEvents } from './ui/events.js';
 export { transformMatrix, transformOrigin } from './css/transform.js';

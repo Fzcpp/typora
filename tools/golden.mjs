@@ -84,7 +84,7 @@ function collect() {
     "textTransform", "letterSpacing", "wordSpacing", "textIndent", "wordBreak", "overflowWrap",
     "textOverflow", "textDecorationLine", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset",
     "textShadow",
-    "fontVariantNumeric", "fontFeatureSettings", "fontKerning", "webkitTextFillColor",
+    "fontVariantNumeric", "fontFeatureSettings", "fontKerning", "webkitTextFillColor", "containerType", "containerName",
     "webkitLineClamp", "webkitBoxOrient",
     // 布局内核（T3）要的：尺寸、定位偏移、间距、行内对齐。
     "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",

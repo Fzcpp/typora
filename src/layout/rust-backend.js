@@ -45,7 +45,7 @@ export function styleFor(style = {}) {
     'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
     'top', 'right', 'bottom', 'left',
     'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing',
-    'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
+    'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'containerType', 'containerName',
     'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
     // 内核读、但原来没映射的四条：漏了它们运行时等于永远走默认值。
     'textIndent', 'direction', 'aspectRatio', 'webkitLineClamp',
@@ -376,12 +376,24 @@ export function createRustBackend(options = {}) {
         throw new Error('[typora] rust backend 需要 kernel.layout(request)');
       }
       const started = performance.now();
-      const request = buildRequest(root, viewport, options);
+      let request = buildRequest(root, viewport, options);
       const built = performance.now();
-      const response = kernel.layout(request);
-      const laid = performance.now();
+      let response = kernel.layout(request);
+      let laid = performance.now();
       if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
       applyBoxes(root, response);
+      // 容器查询两趟收敛：登记容器尺寸后若有变化（回调已失效计算样式），重建请求再排一趟。
+      // 容器自身尺寸通常不依赖内层样式，两趟足够；上限 3 趟防振荡。
+      if (typeof options.afterLayout === 'function') {
+        for (let pass = 0; pass < 2; pass++) {
+          if (!options.afterLayout(root)) break;
+          request = buildRequest(root, viewport, options);
+          response = kernel.layout(request);
+          laid = performance.now();
+          if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
+          applyBoxes(root, response);
+        }
+      }
       if (globalThis.__typoraLayoutTrace) {
         globalThis.__typoraLayoutTrace.push({
           buildMs: +(built - started).toFixed(2),

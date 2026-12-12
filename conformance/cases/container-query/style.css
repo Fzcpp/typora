@@ -1,0 +1,12 @@
+body{margin:0;padding:24px;background:#0b0f14;font:20px/28px Arial,sans-serif;color:#8a94a6}
+.cq{background:#162820;border:2px solid #a6e15c;padding:12px;margin:0 0 16px;container-type:size}
+.cq.small{width:300px}
+.cq.big{width:500px}
+.cq.named{width:500px;container-name:sidebar}
+.t{display:inline-block;padding:4px 10px}
+@container (min-width: 400px) {
+  .t{font-size:34px;line-height:42px;color:#ff5a6e}
+}
+@container sidebar (min-width: 400px) {
+  .t{background:#26333f}
+}

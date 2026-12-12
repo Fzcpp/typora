@@ -393,6 +393,7 @@ export function compileCSS(source, options = {}) {
     diagnostics.push({ selector, property, message, category });
   };
 
+  let containerContext = null;
   const handleBlock = (selectorText, body, media) => {
     const trimmed = selectorText.trim();
     if (!trimmed) return;
@@ -413,6 +414,19 @@ export function compileCSS(source, options = {}) {
       if (name === 'supports') {
         if (supportsMatches(trimmed.replace(/^@supports\s+/i, ''))) {
           walkBlocks(body, { block: handleBlock, statement: () => {} });
+        }
+        return;
+      }
+      if (name === 'container') {
+        // 容器尺寸运行时才知道：规则带着条件元数据进产物，运行时两趟排版收敛（见 tree.js）。
+        const cond = parseContainerPrelude(trimmed);
+        if (cond) {
+          const prev = containerContext;
+          containerContext = prev && (prev.name === cond.name || !prev.name || !cond.name)
+            ? { name: cond.name || prev.name, conditions: [...prev.conditions, ...cond.conditions] }
+            : cond;
+          walkBlocks(body, { block: handleBlock, statement: () => {} });
+          containerContext = prev;
         }
         return;
       }
@@ -528,6 +542,7 @@ export function compileCSS(source, options = {}) {
           content,
           counters: { increment: [...counters.increment], reset: [...counters.reset] },
           important: importantRule,
+          ...(containerContext ? { container: containerContext } : {}),
           ...(motion ? { motion } : {}),
           ...(Object.keys(ruleVars).length ? { vars: ruleVars } : {})
         };
@@ -543,6 +558,7 @@ export function compileCSS(source, options = {}) {
         order: entryOrder,
         style: sourceStyle,
         important: importantRule,
+        ...(containerContext ? { container: containerContext } : {}),
         // Motion is metadata, never a coerced geometry/paint value.
         ...(motion ? { motion } : {}),
         // Custom declarations stay on the rule so the runtime can scope them.
@@ -602,6 +618,34 @@ function parseKeyframes(body) {
     statement() {}
   });
   return frames;
+}
+
+/**
+ * @container 条件解析：`@container sidebar (min-width: 400px) and (max-width: 700px)`。
+ * 只支持 and 连接的 min/max/width/height 条件；not/or/逗号列表返回 null（整块跳过）。
+ */
+function parseContainerPrelude(prelude) {
+  let rest = String(prelude || "").trim().replace(/^@container\s+/i, "").trim();
+  let name = null;
+  if (!rest.startsWith("(")) {
+    const named = /^([a-zA-Z_][\w-]*)\s+/.exec(rest);
+    if (!named) return null;
+    name = named[1];
+    rest = rest.slice(named[0].length).trim();
+  }
+  if (!rest) return null;
+  if (/\bnot\b|\bor\b|,/.test(rest.replace(/\([^)]*\)/g, ""))) return null;
+  const conditions = [];
+  const re = /\(\s*([a-z-]+)\s*:\s*([^)]+)\)/g;
+  let match;
+  while ((match = re.exec(rest))) {
+    conditions.push({ feature: match[1].toLowerCase(), value: match[2].trim() });
+  }
+  if (!conditions.length) return null;
+  // and 之外的连接词出现即放弃（避免误读 or/not 的条件）。
+  const joiners = rest.replace(/\([^)]*\)/g, " ").trim().toLowerCase();
+  if (joiners.split(/\s+/).filter(Boolean).some((word) => word !== "and")) return null;
+  return { name, conditions };
 }
 
 function supportsMatches(condition) {

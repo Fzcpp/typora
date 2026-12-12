@@ -171,6 +171,8 @@ export const INITIAL_STYLE = {
   fontWeight: 400,
   fontStyle: 'normal',
   fontVariantNumeric: 'normal',
+  containerType: 'normal',
+  containerName: 'none',
   fontFeatureSettings: 'normal',
   fontKerning: 'auto',
   lineHeight: 'normal',
@@ -926,6 +928,56 @@ let activeElementHook = null;
 let ACTIVE_RULES = [];
 
 /**
+ * 容器查询的尺寸登记：节点 → 上一趟版式量到的边框盒尺寸。
+ * 级联在排版之前跑，容器尺寸只能来自上一趟结果；boot 的后端循环在尺寸变化时
+ * 失效全树计算样式并重排（见 rust-backend 的 afterLayout 回调），两趟内收敛。
+ */
+const CONTAINER_SIZES = new Map();
+
+export function setContainerSize(node, width, height) {
+  const prev = CONTAINER_SIZES.get(node);
+  const next = { width: Number(width) || 0, height: Number(height) || 0 };
+  CONTAINER_SIZES.set(node, next);
+  return !prev || Math.abs(prev.width - next.width) > 0.01 || Math.abs(prev.height - next.height) > 0.01;
+}
+
+function containerQueryLength(value) {
+  const text = String(value || "").trim();
+  if (text.endsWith("%")) return null;
+  const em = /^(-?[\d.]+)(em|rem)$/.exec(text);
+  if (em) return Number.parseFloat(em[1]) * 16;
+  const n = Number.parseFloat(text);
+  return Number.isFinite(n) ? n : null;
+}
+
+function containerRuleMatches(node, condition, rules, variables) {
+  for (let ancestor = node.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    const style = ancestor._computed || resolveComputedStyle(ancestor, rules, variables);
+    const type = String(style.containerType || "normal").trim().toLowerCase();
+    if (type !== "size" && type !== "inline-size") continue;
+    if (condition.name) {
+      const names = String(style.containerName || "").trim().split(/\s+/).filter(Boolean);
+      if (!names.includes(condition.name)) continue;
+    }
+    const size = CONTAINER_SIZES.get(ancestor);
+    if (!size) return false;
+    for (const cond of condition.conditions || []) {
+      const limit = containerQueryLength(cond.value);
+      if (limit == null) return false;
+      if (cond.feature === "min-width") { if (!(size.width >= limit)) return false; }
+      else if (cond.feature === "max-width") { if (!(size.width <= limit)) return false; }
+      else if (cond.feature === "width") { if (!(size.width === limit)) return false; }
+      else if (cond.feature === "min-height") { if (type !== "size" || !(size.height >= limit)) return false; }
+      else if (cond.feature === "max-height") { if (type !== "size" || !(size.height <= limit)) return false; }
+      else if (cond.feature === "height") { if (type !== "size" || !(size.height === limit)) return false; }
+      else return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * Does this element itself set `property` (inline or through a matching rule)?
  *
  * A relative computed value ('.08em') is only the element's own when it declares
@@ -1504,6 +1556,7 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   computed.display = defaultDisplay(node.tagName);
   const matched = [];
   for (const rule of rules) {
+    if (rule.container && !containerRuleMatches(node, rule.container, rules, variables)) continue;
     if (!matches(node, rule.selector)) continue;
     matched.push(cascadeOrder(rule));
   }

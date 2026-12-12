@@ -1,10 +1,11 @@
-> **当前状态（2026-12-12）**：**129/130** 用例通过（唯一红灯是按测试先行先登记的复现用例 #134，渲染器修复待实施）；新增用例从 `next = 135` 开始编号。像素探针 63/63、运行时表 130/130（已无已知残差；`grid-row-span` 的 2px 已随字体盒 DOM 探针修复）。
+> **当前状态（2026-12-12）**：**131/132** 用例通过（唯一红灯是按测试先行先登记的复现用例 #134，渲染器修复待实施）；新增用例从 `next = 137` 开始编号。像素探针 63/63、运行时表 130/130（已无已知残差；`grid-row-span` 的 2px 已随字体盒 DOM 探针修复）。
 > 本轮把 5 个机制缺口里的 4 个补齐并转正：`grid-auto-fill`（span 起点的网格跨度）、`text-decorations`（GL 装饰线 + text-shadow + stroke）、`opacity-group-transform`（组透明度隔离）、`inline-text-align-element`（block 容器里的裸 inline 元素居中）。`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察，不登记。
 > 另外，判定集读的是 Chrome 展开后的 computedStyle，覆盖不到 authored 网格语法；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 `repeat(auto-fill/auto-fit)`、`grid-template-areas`、`grid-auto-flow`、`justify-self` 等 authored CSS。
 > 新增 #131 `font-variant-numeric`：tabular/oldstyle/slashed-zero 与 kerning 开关进判定集。canvas 没有 fontVariantNumeric setter，靠「画布元素挂进文档 + 元素样式 + 重设 ctx.font」让 Skia 真整形（脱离画布恒为比例宽）；判定真值表的逐字符步进按 variant 分键，同一串文本在不同 variant 下不再互相覆盖。
 > 新增 #132 `text-fill-color`：`-webkit-text-fill-color` 覆盖 `color`、透明 fill 只剩描边进判定集（`background-clip:text` 时该属性不压过遮罩白）。
 > 新增 #133 `text-clip`：纯色与渐变 `background-clip:text` 进判定集。两个连带修复：遮罩字形不再用白色光栅而取背景色（纯色直用、渐变取色标平均），且 clip 着色器对 mask 做 `pow(·, 2.2)`——canvas 字形 alpha 是 gamma 膨胀值（实测 ≈ 线性覆盖率^0.46），Chrome clip:text 走线性覆盖；墨重从 ×1.19 降到 ×1.045。
 > 新增 #134 `opacity-group-clip-first`（测试先行，先红）：`overflow:hidden` 祖先 + 祖先透明度组切换次序——opacity 1 的卡直画，`.42` 组内首元素在新组 FBO 的空模板上被 `EQUAL` 测试全灭（背景/边框缺失、子文字正常），组内后续元素正常；判据 paint 5.21% / 连通块 55093px（`paint+blob+ink-mass`），盒与墨迹位移零差。根因与修复方向见 `docs/分析报告/#104 opacity-group-first-box-clip 菜单第二关背景边框缺失根因分析.md`；修复 `renderer.draw` 的裁剪链重放守卫后本例应转绿。
+> 新增 #135 `has-selector` 与 #136 `container-query`：后者同时覆盖 container-type 尺寸 containment（auto 高为 0）。
 >
 
 # 机制判定集（conformance suite）

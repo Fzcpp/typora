@@ -839,6 +839,12 @@ impl<'a> Engine<'a> {
         let min_w = shrink(style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size));
         let max_w = shrink(style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size));
         content_w = clamp_to(content_w, min_w, max_w);
+        // 容器尺寸 containment（container-type: size/inline-size）：auto 宽按 0 内容尺寸算
+        // （spec §尺寸 containment 不看内容）。显式 width / forced 不受影响。
+        let container_type = style::keyword(&style_value, "containerType", "normal");
+        if (container_type == "size" || container_type == "inline-size") && width_css.is_none() && forced.is_none() {
+            content_w = clamp_to(0.0, min_w, max_w);
+        }
         // min/max-height 同样是边框盒语义（CSS 2.1 §10.7）：border-box 时先减掉 padding+border。
         // 直接当内容盒夹会让 `min-height:84px; padding:16px 18px; border:1px` 的卡片高 118
         // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
@@ -1020,6 +1026,8 @@ impl<'a> Engine<'a> {
             content_h = match height_css {
                 Some(value) if box_sizing == "border-box" => (value - chrome_v).max(0.0),
                 Some(value) => value.max(0.0),
+                // size containment：auto 高的内容尺寸为 0（子盒照常排、溢出可见），min/max 随后仍夹。
+                None if container_type == "size" => 0.0,
                 None => used_h.max(text_h).max(0.0),
             };
             // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
@@ -1083,6 +1091,11 @@ impl<'a> Engine<'a> {
         let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
         if let Some(value) = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size) {
             return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
+        }
+        // 尺寸 containment：auto 宽的 max-content 就是 0（不看内容）。
+        let container_type = style::keyword(&style_value, "containerType", "normal");
+        if container_type == "size" || container_type == "inline-size" {
+            return 0.0;
         }
         // flex 容器的 max-content 按 inline 序列算：文本段用**裁掉首尾空白**的宽度
         // （匿名 flex item 就是裁过的，直接拿 text_metrics 会多算一截空白），
