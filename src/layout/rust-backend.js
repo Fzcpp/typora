@@ -154,6 +154,42 @@ function relativeFontPx(raw, parentPx) {
 // measure / advances / 自身度量读 3–4 次，没有缓存时每次都要遍历整份样式。
 const COMPACT_STYLE_CACHE = new WeakMap();
 
+/**
+ * 持久布局树（session）：按根对象存「已发送给内核的节点签名」。
+ * 签名取计算样式对象身份 + 直系子节点浅表（文本内容 + 元素标签序）+
+ * 父字号 + 视口 + 固有尺寸/跨格——与全量请求逐节点等价的判据全在这里，
+ * 命中即可跳过整条 entry 的构建（量宽/内联序列/序列化），内核侧存量不动。
+ */
+const SESSION_STATES = new WeakMap();
+let sessionTreeCounter = 0;
+const SKELETON_SIG = { skeleton: true };
+
+function sessionStateFor(root) {
+  let state = SESSION_STATES.get(root);
+  if (!state) {
+    state = { tree: "t" + (++sessionTreeCounter), cache: new Map(), sent: false };
+    SESSION_STATES.set(root, state);
+  }
+  return state;
+}
+
+function shallowSigOf(node) {
+  const parts = [];
+  for (const child of node.childNodes || node.children || []) {
+    if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+    if (child.nodeType === 3 || child.tag === '#text' || child.tagName === '#text') {
+      parts.push("T" + String(child.text ?? child.nodeValue ?? child.textContent ?? ""));
+      continue;
+    }
+    if (child.pseudo) {
+      parts.push("P" + child.pseudo);
+      continue;
+    }
+    parts.push("E" + String(child.tagName || child.tag || "").toLowerCase());
+  }
+  return parts.join("\x01");
+}
+
 function compactStyle(source, viewport, parentFontPx) {
   const width = Number(viewport.width) || 0;
   const height = Number(viewport.height) || 0;
@@ -181,14 +217,62 @@ export function buildRequest(root, viewport, options = {}) {
   const advances = options.advances || null;
   const nodes = [];
 
-  const walk = (node, path, parentFontPx = 16) => {
+  const delta = options.delta || null;
+  const emit = (entryToSend, sig) => {
+    if (delta) {
+      delta.visited.add(entryToSend.path);
+      delta.upserts.push(entryToSend);
+      delta.cache.set(entryToSend.path, sig);
+    } else {
+      nodes.push(entryToSend);
+    }
+  };
+  // 干净子树轻量枚举：只拼路径（同 walk 的计数规则），不碰样式/量宽。
+  const enumerateTouched = (node, path) => {
+    const counters = new Map();
+    for (const child of node.childNodes || node.children || []) {
+      if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+      const childTag = String(child.tagName || child.tag || '').toLowerCase();
+      if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
+      if (child.pseudo) {
+        delta.visited.add(path + '::' + child.pseudo);
+        continue;
+      }
+      const index = (counters.get(childTag) || 0) + 1;
+      counters.set(childTag, index);
+      const childPath = path + '/' + childTag + '[' + index + ']';
+      delta.visited.add(childPath);
+      enumerateTouched(child, childPath);
+    }
+  };
+  // entry 干净时仍要下探子节点（子孙可能单独变了）：按同序续走 walk 即可，无需建本节点 entry。
+  const descendLight = (node, path, parentFontPx) => {
+    const counters = new Map();
+    let order = 0;
+    for (const child of node.childNodes || node.children || []) {
+      if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+      const childTag = String(child.tagName || child.tag || '').toLowerCase();
+      if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
+      const childOrder = order++;
+      if (child.pseudo) {
+        walk(child, path + '::' + child.pseudo, parentFontPx, childOrder);
+        continue;
+      }
+      const index = (counters.get(childTag) || 0) + 1;
+      counters.set(childTag, index);
+      walk(child, path + '/' + childTag + '[' + index + ']', parentFontPx, childOrder);
+    }
+  };
+
+  const walk = (node, path, parentFontPx = 16, orderIndex = 0) => {
     // 继承来的字号必须**显式写下来**：样式里没有 fontSize 时，measure.js 的 fontOf 会退回
     // 16px，而内核按继承到的父级字号排版——同一个元素两套字号。
     // 打砖块的标题就是例子：h1 是 clamp(74px,12vw,136px)（解析成 96px），里面的 span
     // 没有自己的 fontSize，度量按 16px 算（「打砖」宽 32 而非 192、行盒 21 而非 81），
     // 整块标题塌成 0×0，页面上直接消失。
     // 相对字号先折算成 px（见 relativeFontPx）：度量与内核必须看到同一个数。
-    const style = compactStyle(styleOf(node) || {}, viewport, parentFontPx);
+    const rawStyle = styleOf(node) || {};
+    const style = compactStyle(rawStyle, viewport, parentFontPx);
     const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
     // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
     const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
@@ -206,10 +290,46 @@ export function buildRequest(root, viewport, options = {}) {
     };
     entry.colSpan = spanOf(node.colSpan ?? node.attrs?.colspan ?? node.attrs?.colSpan);
     entry.rowSpan = spanOf(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
+    entry.orderIndex = orderIndex;
     // replaced 元素（canvas 缓冲、img）的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸。
     const intrinsic = node.intrinsicSize;
     if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
       entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
+    }
+    // 增量剪枝：签名全等 = 全量请求里这条 entry 一字不差，跳过构建与发送，
+    // 只下探子孙（它们可能单独变了）。display:none 子树走骨架枚举。
+    let sig = null;
+    if (delta) {
+      delta.visited.add(path);
+      sig = {
+        rawStyle,
+        parentFontPx,
+        vw: viewport.width,
+        vh: viewport.height,
+        shallow: shallowSigOf(node),
+        intrinsicKey: entry.intrinsic ? entry.intrinsic[0] + "x" + entry.intrinsic[1] : "",
+        spanKey: entry.colSpan + "," + entry.rowSpan,
+        svgKey: entry.tag === 'svg'
+          ? JSON.stringify([node.attrs?.width || "", node.attrs?.height || "", node.attrs?.viewBox || ""])
+          : ""
+      };
+      const cached = delta.cache.get(path);
+      if (cached
+        && cached.rawStyle === sig.rawStyle
+        && cached.parentFontPx === sig.parentFontPx
+        && cached.vw === sig.vw
+        && cached.vh === sig.vh
+        && cached.shallow === sig.shallow
+        && cached.intrinsicKey === sig.intrinsicKey
+        && cached.spanKey === sig.spanKey
+        && cached.svgKey === sig.svgKey) {
+        if (String(style.display || '').trim().toLowerCase() === 'none') {
+          enumerateTouched(node, path);
+        } else if (entry.tag !== 'svg') {
+          descendLight(node, path, ownFontPx);
+        }
+        return;
+      }
     }
     // display:none 的整棵子树不参与排版：Chrome 里它们的盒子全是 0，
     // 渲染与命中测试也会跳过。整棵子树的文本度量/样式序列化是纯浪费——
@@ -217,22 +337,24 @@ export function buildRequest(root, viewport, options = {}) {
     // 但后代仍要发骨架条目（只有路径/tag/display:none）：内核对没排到的节点补零盒，
     // 缺了条目判定侧就把「没排到」误报成「缺节点」（dom-api 的零尺寸 span）。
     if (String(style.display || '').trim().toLowerCase() === 'none') {
-      nodes.push(entry);
+      emit(entry, sig || SKELETON_SIG);
       const skeleton = (parentNode, parentPath) => {
         const counters = new Map();
+        let order = 0;
         for (const child of parentNode.childNodes || parentNode.children || []) {
           if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
           const childTag = String(child.tagName || child.tag || '').toLowerCase();
           if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
+          const childOrder = order++;
           if (child.pseudo) {
             const pseudoPath = parentPath + '::' + child.pseudo;
-            nodes.push({ path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' } });
+            emit({ path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, SKELETON_SIG);
             continue;
           }
           const index = (counters.get(childTag) || 0) + 1;
           counters.set(childTag, index);
           const childPath = parentPath + '/' + childTag + '[' + index + ']';
-          nodes.push({ path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' } });
+          emit({ path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, SKELETON_SIG);
           skeleton(child, childPath);
         }
       };
@@ -246,13 +368,14 @@ export function buildRequest(root, viewport, options = {}) {
         const size = svgIntrinsicOf(node.attrs || {});
         entry.intrinsic = [size.width, size.height];
       }
-      nodes.push(entry);
+      emit(entry, sig || SKELETON_SIG);
       return;
     }
     const inline = [];
     const texts = [];
     const counters = new Map();
     const childPaths = new Map();
+    let elementOrder = 0;
     // 文本段在 node.text 里的起点：各文本节点按顺序拼，偏移也按顺序累加。
     let textOffset = 0;
     // childNodes 才有文本节点（兼容层的 `children` 只给元素）；DOM 与 UINode 都认。
@@ -291,14 +414,14 @@ export function buildRequest(root, viewport, options = {}) {
       // 伪元素不是 DOM 子节点：路径写成 parent::before，绘制端按 :: 拆父子。
       if (child.pseudo) {
         const pseudoPath = path + '::' + child.pseudo;
-        childPaths.set(child, pseudoPath);
+        childPaths.set(child, [pseudoPath, elementOrder++]);
         inline.push({ type: 'element', path: pseudoPath });
         continue;
       }
       const index = (counters.get(tag) || 0) + 1;
       counters.set(tag, index);
       const childPath = path + '/' + tag + '[' + index + ']';
-      childPaths.set(child, childPath);
+      childPaths.set(child, [childPath, elementOrder++]);
       inline.push({ type: 'element', path: childPath });
     }
     entry.text = texts.join('');
@@ -319,8 +442,8 @@ export function buildRequest(root, viewport, options = {}) {
         ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {})
       };
     }
-    nodes.push(entry);
-    for (const [child, childPath] of childPaths) walk(child, childPath, ownFontPx);
+    emit(entry, sig || SKELETON_SIG);
+    for (const [child, [childPath, childOrder]] of childPaths) walk(child, childPath, ownFontPx, childOrder);
   };
 
   walk(root, String(root.tagName || root.tag || 'body').toLowerCase(), 16);
@@ -384,6 +507,69 @@ export function createRustBackend(options = {}) {
       if (!kernel || typeof kernel.layout !== 'function') {
         throw new Error('[typora] rust backend 需要 kernel.layout(request)');
       }
+      // 持久 session：只发签名变化的节点，内核合并后整树重排（算法不变）。
+      // 任何不一致（内核报错/响应异常）都清掉 session 缓存并退回下方无状态全量路。
+      if (typeof kernel.layoutDelta === 'function') {
+        const state = sessionStateFor(root);
+        const startedAt = performance.now();
+        try {
+          const runPass = () => {
+            const delta = {
+              cache: state.cache,
+              upserts: [],
+              visited: new Set(),
+              oldKeys: new Set(state.cache.keys())
+            };
+            const req = buildRequest(root, viewport, { ...options, delta });
+            const removals = state.sent ? [...delta.oldKeys].filter((p) => !delta.visited.has(p)) : [];
+            const response = kernel.layoutDelta({
+              tree: state.tree,
+              viewport: req.viewport,
+              reset: !state.sent,
+              remove: removals,
+              upsert: delta.upserts
+            });
+            return { response, removals, visitedCount: delta.visited.size };
+          };
+          let pass = runPass();
+          const builtAt = performance.now();
+          if (!pass.response || pass.response.error) throw new Error((pass.response && pass.response.error) || 'delta 无响应');
+          applyBoxes(root, pass.response);
+          for (const p of pass.removals) state.cache.delete(p);
+          state.sent = true;
+          let laidAt = performance.now();
+          if (typeof options.afterLayout === 'function') {
+            for (let k = 0; k < 2; k++) {
+              if (!options.afterLayout(root)) break;
+              pass = runPass();
+              if (!pass.response || pass.response.error) throw new Error((pass.response && pass.response.error) || 'delta 无响应');
+              applyBoxes(root, pass.response);
+              for (const p of pass.removals) state.cache.delete(p);
+              laidAt = performance.now();
+            }
+          }
+          if (globalThis.__typoraLayoutTrace) {
+            globalThis.__typoraLayoutTrace.push({
+              buildMs: +(builtAt - startedAt).toFixed(2),
+              kernelMs: +(laidAt - builtAt).toFixed(2),
+              applyMs: +(performance.now() - laidAt).toFixed(2),
+              nodes: pass.visitedCount,
+              delta: true
+            });
+          }
+          return true;
+        } catch (error) {
+          state.sent = false;
+          state.cache.clear();
+          try {
+            kernel.layoutDelta({ tree: state.tree, viewport: { width: viewport.width, height: viewport.height }, reset: true, remove: [], upsert: [] });
+          } catch { /* 全量路会重新排一遍 */ }
+          if (globalThis.__typoraLayoutTrace) {
+            globalThis.__typoraLayoutTrace.push({ buildMs: 0, kernelMs: 0, applyMs: 0, nodes: 0, deltaError: String(error && error.message || error) });
+          }
+          // 落到下方无状态全量路自愈。
+        }
+      }
       const started = performance.now();
       let request = buildRequest(root, viewport, options);
       const built = performance.now();
@@ -414,6 +600,7 @@ export function createRustBackend(options = {}) {
       return true;
     },
     dispose() {
+      if (root) SESSION_STATES.delete(root);
       root = null;
     }
   };

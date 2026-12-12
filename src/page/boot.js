@@ -151,14 +151,21 @@ export async function startTypora(options = {}) {
   const api = instance.exports;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  const callKernel = (fnName, payload) => {
+    const input = encoder.encode(JSON.stringify(payload));
+    const pointer = api.alloc(input.length);
+    new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
+    const length = api[fnName](pointer, input.length);
+    return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
+  };
   const kernel = {
     layout(request) {
-      const input = encoder.encode(JSON.stringify(request));
-      const pointer = api.alloc(input.length);
-      new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-      const length = api.layout_len(pointer, input.length);
-      return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
-    }
+      return callKernel("layout_len", request);
+    },
+    // 持久 session 增量布局：老 wasm 没有该导出时后端自动退回无状态全量。
+    layoutDelta: typeof api.layout_delta_len === "function"
+      ? (delta) => callKernel("layout_delta_len", delta)
+      : null
   };
   const measure = createTextMeasure();
   const styleOfNode = (node) => compat.layoutStyleOf(node) || node.style || {};

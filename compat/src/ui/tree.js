@@ -1243,7 +1243,7 @@ export function layoutStyleOf(node) {
 }
 
 /** 真正的布局源（不是 markDirtyAggregate 打到祖先上的聚合标记）。 */
-function hasLayoutSource(node) {
+export function hasLayoutSource(node) {
   if (!node) return false;
   if (node.dirty && node.dirty.layout && node._paintSource) return true;
   for (const child of node._children || []) {

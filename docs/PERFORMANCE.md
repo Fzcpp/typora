@@ -33,6 +33,7 @@
   - `collectMs / drawMs`（scene 收集/绘制）
   - `items / texts / drawCalls / segCount / runBuilds / runHits / atlas`
 - `__typoraLayoutTrace`（数组）：每次 Rust 布局的 `{ buildMs, kernelMs, applyMs, nodes }`。
+- `node tools/bench-layout.mjs`：增量布局量具（初始帧 / 文本变宽 / 无变化读几何三段 trace 读数）。
 - 门：
   - `node tools/frame-budget.mjs`：空闲重排 0、点击延迟。
   - `node tools/fly-animation.mjs`：飞牌帧数/transform/持续时间，no-preference + reduce；同时把卡槽矩形与原版 Chrome 对拍（≤1px）、检查落点误差（≤6px）和落点像素（首槽亮、其余槽暗）。
@@ -49,6 +50,7 @@
 - 同步排版单次化（`layoutVersion` + `clearLayoutSources`）：同一帧重复 `getBoundingClientRect` 不重复整树重排。
 - 局部收集（`recollectScopes`）：已存在的 fixed 子树原地刷新 item（几何/样式/文字），只有新可见节点才替换块。
 - 同宽文本跳过重排：新旧文本宽度/自然行高一致且单行时只标 paint；宽度不同自动回退。
+- 持久 Rust 布局树（session 增量，JSON 协议）：内核按 tree 存节点，JS 只发签名变化的节点（计算样式对象身份 + 直系浅签名 + 父字号 + 视口 + 固有尺寸/跨格），内核合并后整树重排；scoped 增量帧 build+kernel ≈0.5ms（bench:layout 实测），整树变更帧 kernel 0.1–0.5ms、build 仍受全树 walk 限制。内核报错/响应异常自动清 session 退回无状态全量。
 - 新增节点只让子级成为布局源，父级只标聚合脏（追加 fixed 浮层不再触发整页重排）。
 - `textContent` 相同、`classList` 状态未变、CSS 未引用的 `data-*` 都不再标脏。
 - 内核：借用请求树、`style_of`/`inline_of` 借出、`text_of` 返回 `&str`，去掉整棵 clone 和逐属性 String 分配。
@@ -80,7 +82,7 @@
 ## 4. 下一步空间
 
 1. **首击剩余成本在游戏侧**：引擎侧 PNG/图像/WAAPI/几何已预热；首点仍有约 6–8ms 花在 three.js 首次 dim 材质/VAO 绑定和 96px 图标绘制上。要压到 5–6ms，需要游戏开局后预建 96px 图标、预渲染一次 dim 材质；这与「不改游戏源码」约束冲突，需单独批准。
-2. **持久 Rust 布局树 + 二进制协议**：覆盖宽度真的变化的文本和复杂结构，目标把每次布局的 build + kernel 压到 <1ms。
+2. **持久布局树二期**：session 增量已落地（JSON delta）；整树变更帧的 build 仍是全树 walk+签名（bench:layout 实测 7–12ms，kernel 已 0.1–0.5ms）。下一步二进制协议 + 节点级版本号剪枝（免 walk 未变子树），目标整树变更帧 build+kernel <1ms。
 3. **画布脏子矩形上传**：当前只做“没画就不传”，下一步“画了只传变化区域”，主要改善 2D 游戏和低端机。
 4. **高 DPR / 微信画质**：当前 DPR1，高 DPI 屏会被系统放大；需要 DPR 缩放、动态分辨率与 120Hz 真机矩阵。
 5. **首屏 shader 并行**：只延迟 link 状态不够，`getUniformLocation` 仍同步阻塞；需要把 location 查询也延迟到首次使用。

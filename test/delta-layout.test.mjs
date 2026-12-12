@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildRequest, applyBoxes, createRustBackend } from '../src/layout/rust-backend.js';
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const api = instance.exports;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+function call(fnName, payload) {
+  const input = encoder.encode(JSON.stringify(payload));
+  const pointer = api.alloc(input.length);
+  new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
+  const length = api[fnName](pointer, input.length);
+  return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
+}
+const sentPayloads = [];
+const kernel = {
+  layout: (req) => call('layout_len', req),
+  layoutDelta: (delta) => {
+    sentPayloads.push(delta);
+    return call('layout_delta_len', delta);
+  }
+};
+const measure = (style, text) => {
+  const value = text == null ? "" : String(text);
+  const width = Array.from(value).length * 10;
+  return {
+    width, ascent: 14, descent: 4, strutAscent: 14, normalLineHeight: 20, xHeight: 7,
+    trimWidth: value.trim() === value ? width : Array.from(value.trim()).length * 10,
+    spaceWidth: 5, lineAscent: 14, lineBoxHeight: 20
+  };
+};
+const advances = (style, text) => Array.from(String(text || "")).map(() => 10);
+
+const node = (tag, style, children = [], textNode = null) => ({
+  tagName: tag, tag, style, _children: children, children,
+  childNodes: textNode ? [textNode, ...children] : children, text: ''
+});
+const textOf = (text) => ({ tagName: '#text', tag: '#text', nodeType: 3, text, textContent: text, children: [], childNodes: [], style: {} });
+
+function buildTree() {
+  const numText = textOf('0');
+  const num = node('div', { fontSize: '14px', lineHeight: '20px' }, [], numText);
+  const labelText = textOf('SCORE');
+  const label = node('div', { fontSize: '14px', lineHeight: '20px' }, [], labelText);
+  const hud = node('div', { display: 'block', padding: '8px' }, [label, num]);
+  const body = node('body', { width: '800px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [hud]);
+  return { body, hud, label, num, numText, labelText };
+}
+
+function collectBoxes(root) {
+  const out = [];
+  const walk = (n) => {
+    if (n.layout) out.push([n.tag, n.layout.x, n.layout.y, n.layout.w, n.layout.h]);
+    for (const c of n.children || []) walk(c);
+  };
+  walk(root);
+  return out;
+}
+
+function freshLayout(root) {
+  const response = kernel.layout(buildRequest(root, { width: 800, height: 600 }, { measure, advances }));
+  applyBoxes(root, response);
+}
+
+test('持久 session：无变化时增量负载为空', () => {
+  const t = buildTree();
+  const backend = createRustBackend({ kernel, measure, advances });
+  backend.mount(t.body);
+  backend.compute({ width: 800, height: 600 });
+  const firstCount = sentPayloads[sentPayloads.length - 1].upsert.length;
+  assert.ok(firstCount > 0, '首帧应全量发送');
+  backend.compute({ width: 800, height: 600 });
+  const second = sentPayloads[sentPayloads.length - 1];
+  assert.equal(second.upsert.length, 0, '无变化不应重发任何节点');
+  assert.equal(second.remove.length, 0);
+});
+
+test('持久 session：文本变宽与样式变化后增量结果与全量一致', () => {
+  const t = buildTree();
+  const backend = createRustBackend({ kernel, measure, advances });
+  backend.mount(t.body);
+  backend.compute({ width: 800, height: 600 });
+
+  // 文本 0 → 100（宽度真的变），larger HUD 样式换新对象（模拟 class 切换后的级联新对象）。
+  // 替身节点没有兼容层的变更标记路径，按生产语义手动打布局源（textContent setter /
+// 级联失效在真实树上都会在变更节点上置 dirty.layout + _paintSource）。
+  t.numText.text = '100';
+  t.numText.textContent = '100';
+  t.num.style = { ...t.num.style, marginTop: '12px' };
+  t.num.dirty = { layout: true };
+  t.num._paintSource = true;
+  backend.compute({ width: 800, height: 600 });
+
+  const fresh = buildTree();
+  fresh.numText.text = '100';
+  fresh.numText.textContent = '100';
+  fresh.num.style = { ...fresh.num.style, marginTop: '12px' };
+  freshLayout(fresh.body);
+  assert.deepEqual(collectBoxes(t.body), collectBoxes(fresh.body));
+});
+
+test('持久 session：删节点与加节点后增量结果与全量一致', () => {
+  const t = buildTree();
+  const backend = createRustBackend({ kernel, measure, advances });
+  backend.mount(t.body);
+  backend.compute({ width: 800, height: 600 });
+
+  // 删掉 label，加一个新徽标（结构变更在真实树上会给父节点打布局源）。
+  t.hud.children = [t.num];
+  t.hud.childNodes = [t.num];
+  t.hud._children = t.hud.children;
+  const badgeText = textOf('NEW');
+  const badge = node('div', { fontSize: '14px', lineHeight: '20px' }, [], badgeText);
+  t.hud.children.push(badge);
+  t.hud.childNodes.push(badge);
+  t.hud._children = t.hud.children;
+  t.hud.dirty = { layout: true };
+  t.hud._paintSource = true;
+  backend.compute({ width: 800, height: 600 });
+
+  const fresh = buildTree();
+  fresh.hud.children = [fresh.num];
+  fresh.hud.childNodes = [fresh.num];
+  const freshBadge = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('NEW'));
+  fresh.hud.children.push(freshBadge);
+  fresh.hud.childNodes.push(freshBadge);
+  freshLayout(fresh.body);
+  assert.deepEqual(collectBoxes(t.body), collectBoxes(fresh.body));
+});
