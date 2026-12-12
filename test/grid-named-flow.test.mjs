@@ -220,6 +220,24 @@ test('subgrid：关键字后可附加线名', () => {
   assert.equal(cells[0].x, 100, '附加名落在子网格首线');
 });
 
+test('buildRequest：display:none 子树发骨架条目供内核补零盒', () => {
+  const inner = node('span', {}, []);
+  inner.childNodes = [];
+  const hidden = node('div', { display: 'none' }, [inner]);
+  hidden.childNodes = [inner];
+  const body = node('body', {}, [hidden]);
+  body.childNodes = [hidden];
+  const request = buildRequest(body, { width: 300, height: 80 }, { measure: () => null });
+  const byPath = new Map(request.nodes.map((n) => [n.path, n]));
+  assert.ok(byPath.has('body/div[1]'), '隐藏根在请求里');
+  assert.ok(byPath.has('body/div[1]/span[1]'), '隐藏子代也发骨架: ' + [...byPath.keys()].join(','));
+  assert.equal(byPath.get('body/div[1]/span[1]').style.display, 'none');
+  const response = kernel.layout(request);
+  const span = response.nodes.find((n) => n.path === 'body/div[1]/span[1]');
+  assert.ok(span, '内核响应包含隐藏子代盒');
+  assert.deepEqual(span.rect, [0, 0, 0, 0]);
+});
+
 test('区域名生成隐式命名线（<name>-start / <name>-end 可直接引用）', () => {
   const boxes = layoutGrid([
     { gridColumnStart: 'head-start', gridColumnEnd: 'head-end', gridRowStart: '1', gridRowEnd: '2' },

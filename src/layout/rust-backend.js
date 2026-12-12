@@ -205,8 +205,29 @@ export function buildRequest(root, viewport, options = {}) {
     // display:none 的整棵子树不参与排版：Chrome 里它们的盒子全是 0，
     // 渲染与命中测试也会跳过。整棵子树的文本度量/样式序列化是纯浪费——
     // 羊了个羊在玩局时有 130 个隐藏节点，占请求量近一半。
+    // 但后代仍要发骨架条目（只有路径/tag/display:none）：内核对没排到的节点补零盒，
+    // 缺了条目判定侧就把「没排到」误报成「缺节点」（dom-api 的零尺寸 span）。
     if (String(style.display || '').trim().toLowerCase() === 'none') {
       nodes.push(entry);
+      const skeleton = (parentNode, parentPath) => {
+        const counters = new Map();
+        for (const child of parentNode.childNodes || parentNode.children || []) {
+          if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+          const childTag = String(child.tagName || child.tag || '').toLowerCase();
+          if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
+          if (child.pseudo) {
+            const pseudoPath = parentPath + '::' + child.pseudo;
+            nodes.push({ path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' } });
+            continue;
+          }
+          const index = (counters.get(childTag) || 0) + 1;
+          counters.set(childTag, index);
+          const childPath = parentPath + '/' + childTag + '[' + index + ']';
+          nodes.push({ path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' } });
+          skeleton(child, childPath);
+        }
+      };
+      skeleton(node, path);
       return;
     }
     // <svg> 是替换元素：内部图形不进 CSS 版式（Chrome 里 circle/path 也没有 CSS 盒），
