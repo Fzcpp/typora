@@ -1,4 +1,4 @@
-> **当前状态（2026-12-12）**：**129/130** 用例通过（唯一红灯是按测试先行先登记的复现用例 #134，渲染器修复待实施）；新增用例从 `next = 135` 开始编号。像素探针 63/63、运行时表 127/129（已知 `grid-row-span` 2px、`dom-api` 零尺寸盒缺盒）。
+> **当前状态（2026-12-12）**：**129/130** 用例通过（唯一红灯是按测试先行先登记的复现用例 #134，渲染器修复待实施）；新增用例从 `next = 135` 开始编号。像素探针 63/63、运行时表 128/129（已知 `dom-api` 零尺寸盒缺盒；`grid-row-span` 的 2px 已随字体盒 DOM 探针修复）。
 > 本轮把 5 个机制缺口里的 4 个补齐并转正：`grid-auto-fill`（span 起点的网格跨度）、`text-decorations`（GL 装饰线 + text-shadow + stroke）、`opacity-group-transform`（组透明度隔离）、`inline-text-align-element`（block 容器里的裸 inline 元素居中）。`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察，不登记。
 > 另外，判定集读的是 Chrome 展开后的 computedStyle，覆盖不到 authored 网格语法；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 `repeat(auto-fill/auto-fit)`、`grid-template-areas`、`grid-auto-flow`、`justify-self` 等 authored CSS。
 > 新增 #131 `font-variant-numeric`：tabular/oldstyle/slashed-zero 与 kerning 开关进判定集。canvas 没有 fontVariantNumeric setter，靠「画布元素挂进文档 + 元素样式 + 重设 ctx.font」让 Skia 真整形（脱离画布恒为比例宽）；判定真值表的逐字符步进按 variant 分键，同一串文本在不同 variant 下不再互相覆盖。

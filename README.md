@@ -102,7 +102,7 @@ npm ci
 
 # 判定集 + 运行时回路
 node tools/conformance-typora.mjs                            # 129/129
-node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 124/126（grid-row-span 2px、dom-api 零尺寸盒）
+node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 128/129（dom-api 零尺寸盒）
 
 # 视觉门
 node tools/pixel-probes.mjs                                  # 63/63 定点像素
@@ -172,7 +172,7 @@ test/                 单测（含 compat/test 的级联/动画/脏布局回归�
 
 ## 已知缺口
 
-- `runtime-layout` 的 `grid-row-span` 已知 2px 残差。
+- `runtime-layout` 的 `dom-api` 零尺寸盒缺盒。
 - 水果忍者页面对拍在 3–4% 基线漂移内（其动画画布自身噪声约 2%）。
 - 120Hz 真机矩阵、高 DPR（浏览器/微信）、GPU 合成上限尚未系统验证。
 - 持久 Rust 布局树/二进制协议尚未落地；宽度真的变化的文本仍走一次子树重排。

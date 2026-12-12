@@ -197,6 +197,36 @@ export function createTextMeasure(options = {}) {
     probes.set(key, value);
     return value;
   };
+
+  // 字体盒（ascent/descent）DOM 探针：同探针里量一个 span 的元素矩形高（即该字体面下
+  // Chrome 版式用的字体盒总高），再按 canvas 的 ascent/descent 比例拆分。
+  // 只用 Range 高会把大字号的实际墨迹高当成字体盒（96px Bahnschrift 差 8px）；
+  // span 元素矩形则恒为字体盒（两个案例实测吻合两边）。
+  // canvas 的 fontBoundingBox 在**显式字体串**下解析字面，与布局里继承来的泛型族可能不是
+  // 同一张脸（grid-row-span：继承 serif 的 9px 元素矩形高 12，显式 "Times New Roman" 量出 10）。
+  const probeFontBox = (font, text, host, variant = NORMAL_VARIANT, canvasAscent = 0, canvasDescent = 0) => {
+    if (typeof document === "undefined" || !document.body) return { ascent: 0, descent: 0 };
+    const key = "fontbox|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
+    const cached = probes.get(key);
+    if (cached) return cached;
+    const wrapper = probeHost(font, host);
+    wrapper.style.lineHeight = "normal";
+    const span = document.createElement("span");
+    span.textContent = String(text).replace(/[\r\n]+/g, " ");
+    wrapper.appendChild(span);
+    const fontBoxH = span.getBoundingClientRect().height;
+    wrapper.remove();
+    const canvasSum = canvasAscent + canvasDescent;
+    if (!(fontBoxH > 0) || !(canvasSum > 0)) {
+      const empty = { ascent: 0, descent: 0 };
+      probes.set(key, empty);
+      return empty;
+    }
+    const ascent = (canvasAscent * fontBoxH) / canvasSum;
+    const value = { ascent, descent: Math.max(0, fontBoxH - ascent) };
+    probes.set(key, value);
+    return value;
+  };
   /**
    * 量一段文本（text 为空时只给字体度量）。
    * @returns {{width:number, ascent:number, descent:number, strutAscent:number, normalLineHeight:number, xHeight:number, trimWidth:number, spaceWidth:number}}
@@ -221,6 +251,16 @@ export function createTextMeasure(options = {}) {
     const layoutProbe = probe(font, sample, host, variant);
     // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
     const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample, host, variant);
+    // 字体盒优先用 DOM 探针（同源于布局的字面解析）；无宿主/无 DOM 时保留 canvas 度量。
+    let boxAscent = ascent;
+    let boxDescent = descent;
+    if (host) {
+      const fontBox = probeFontBox(font, sample, host, variant, ascent, descent);
+      if (fontBox.ascent > 0 && fontBox.ascent + fontBox.descent > 0) {
+        boxAscent = fontBox.ascent;
+        boxDescent = fontBox.descent;
+      }
+    }
     // 没有探针（无 DOM）时退回 canvas 的字体盒：上下沿与自然行高都由它给。
     const trimmed = value.trim();
     // 宽度也按**布局**量（有元素上下文时）：canvas 只吃显式字体串，与布局不同源
@@ -233,10 +273,10 @@ export function createTextMeasure(options = {}) {
     const trimWidth = trimRun ? trimRun.width : (layoutWidth > 0 ? layoutWidth : m.width);
     const result = {
       width: value ? (layoutWidth > 0 ? layoutWidth : m.width) : 0,
-      ascent,
-      descent,
-      strutAscent: layoutProbe.strutAscent > 0 ? layoutProbe.strutAscent : ascent,
-      normalLineHeight: layoutProbe.natural > 0 ? layoutProbe.natural : ascent + descent,
+      ascent: boxAscent,
+      descent: boxDescent,
+      strutAscent: layoutProbe.strutAscent > 0 ? layoutProbe.strutAscent : boxAscent,
+      normalLineHeight: layoutProbe.natural > 0 ? layoutProbe.natural : boxAscent + boxDescent,
       xHeight,
       trimWidth,
       // 折叠空格的宽度也按布局量：16px Times 里 canvas 给 4.0、布局给 4.73，
