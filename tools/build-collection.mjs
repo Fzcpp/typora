@@ -526,12 +526,16 @@ body { font-family: sans-serif; color: #23283a; }
   var tiles = document.querySelectorAll('.tile');
   for (var i = 0; i < tiles.length; i++) {
     (function (el) {
-      el.addEventListener('click', function () {
+      // 按下即发切换（pointerdown 在触摸按下瞬间触发，不等抬手 click），loading 立刻出现；
+      // 切换器对同目标/切换中的重复消息自动去重，pointerdown+click 不会进两次。
+      var launch = function () {
         var id = el.getAttribute('data-game');
         if (id && window.parent && typeof window.parent.postMessage === 'function') {
           window.parent.postMessage({ type: 'typora:launch-game', game: id }, '*');
         }
-      });
+      };
+      el.addEventListener('pointerdown', launch);
+      el.addEventListener('click', launch);
     })(tiles[i]);
   }
 })();

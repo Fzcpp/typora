@@ -642,6 +642,10 @@ export async function startTypora(options = {}) {
   // 视觉：深青底 + 品牌绿/青光晕 + 低多边形宝石徽标 + 进度条，LOWPOLY 大厅同套色板。
   const showBootLoading = (labelText, sticky) => {
     if (sticky) bootLoadingSticky = true;
+    // 立刻重绘：调用方（切换器/启动）期望 loading 在下一帧就出现，强制标脏 UI 与整帧，
+    // 不等业务自己的动态帧标记（静态大厅 boot 没有 dynamic 驱动，照样立刻画出）。
+    forcePaint = true;
+    forceUi = true;
     if (bootLoadingNode) {
       try {
         if (bootLoadingLabelEl && labelText) bootLoadingLabelEl.textContent = labelText;
@@ -756,6 +760,7 @@ export async function startTypora(options = {}) {
       const spinStart = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
       bootLoadingShownAt = spinStart;
       let lastPct = -1;
+      let glowTick = 0;
       const spinTick = () => {
         if (!bootLoadingNode) { bootLoadingTimer = null; return; }
         const now = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
@@ -763,8 +768,12 @@ export async function startTypora(options = {}) {
         try {
           badge.style.transform = 'translateY(' + (-7 * Math.sin(t / 320)).toFixed(2) + 'px)';
           halo.style.transform = 'scale(' + (1 + 0.12 * Math.sin(t / 420)).toFixed(3) + ')';
-          glowTop.style.transform = 'translate(' + (16 * Math.sin(t / 1500)).toFixed(1) + 'px,' + (12 * Math.cos(t / 1700)).toFixed(1) + 'px)';
-          glowBottom.style.transform = 'translate(' + (-14 * Math.sin(t / 1600)).toFixed(1) + 'px,' + (10 * Math.cos(t / 1400)).toFixed(1) + 'px)';
+          // 光晕漂移降频（每 5 帧一次）：动画流畅度主要靠徽章/进度条，省下每帧两次样式写入。
+          glowTick += 1;
+          if (glowTick % 5 === 0) {
+            glowTop.style.transform = 'translate(' + (16 * Math.sin(t / 1500)).toFixed(1) + 'px,' + (12 * Math.cos(t / 1700)).toFixed(1) + 'px)';
+            glowBottom.style.transform = 'translate(' + (-14 * Math.sin(t / 1600)).toFixed(1) + 'px,' + (10 * Math.cos(t / 1400)).toFixed(1) + 'px)';
+          }
           const pct = Math.min(100, Math.floor(t / 30));
           progressFill.style.transform = 'scaleX(' + (pct / 100).toFixed(3) + ')';
           if (pct !== lastPct) { percent.textContent = 'LOADING ' + pct + '%'; lastPct = pct; }
