@@ -376,6 +376,9 @@ export async function startTypora(options = {}) {
   // WebGL2 优先；微信小游戏等只有 WebGL1 的环境自动降级（MSAA/blit 由渲染器按能力关闭）。
   const { gl } = createGLContext(canvas, { forceGL1: wantsGL1(), depth: directIntent });
   if (!gl) throw new Error("[typora] WebGL 不可用");
+  try {
+    console.log('[typora-wx] gl halfFloat=' + !!gl.getExtension('EXT_color_buffer_float') + ' floatLinear=' + !!gl.getExtension('OES_texture_float_linear') + ' version=' + gl.getParameter(gl.VERSION));
+  } catch { /* 扩展探测失败不挡启动 */ }
 
   // 2) 平台 + 兼容层启动：DOM shim、级联、canvas 节点。
   const platform = providedPlatform || compat.createBrowserPlatform({ win: window, doc: document });

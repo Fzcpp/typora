@@ -208,7 +208,7 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 - **集合版（N 合 1）**：`tools/build-collection.mjs` 一次构建全部游戏：主包为 2D 大厅启动器（竖屏两列平铺、支持滚动），点选后经 storage 交接 + `wx.restartMiniProgram` 重启并加载对应分包（重启会清空已占用 2D 上下文的画布，避免与游戏 WebGL 上下文冲突；query 在部分环境重启后不可靠，故同时写 storage）。每款游戏按 4.16 规则单独分包；共享 three 模式从各游戏 `src/main.*` 重打（扫描 `three/addons/*` 并入共享模块），入口带顶层 await 的游戏要求内层函数为 async（metro-dash）。皇室战争因共享重打版在模拟器中标题页不显示，暂以站点 bundle 回退（`--site-bundle-games clash-royale`），其竖屏下 UI 位置/尺寸适配属该游戏自身宽屏 CSS 的适配债务。
 - **顶层 await 游戏的直绘激活时机**：认领可能发生在入口顶层 await 之后（先加载模型再建 renderer），单次检查会错过；`activateDirectIfClaimed` 每帧懒检查，认领到的同一帧切换直绘呈现。另直绘模式必须每帧重绘 UI（three 每帧清共用帧缓冲），跳过脏检查会闪烁——两项均为皇室实测闪烁的根因。
 - **多脚本入口打包**：compat `build-game` 按 HTML 中全部 `<script src>` 顺序生成临时入口依次 import 再打包（此前只打第一个脚本，盒子头的 `ui/*.js` + `demo/game-demo.js` 会丢掉 3D 代码只剩菜单文字）。
-- **模拟器 HalfFloat 限制（待真机确认）**：皇室战争（EffectComposer + PMREM）与盒子头（PMREM）在 NW 模拟器里只剩天空色/黑底、模型不可见，浏览器与纹理模式对照同样如此，疑似模拟器 SwiftShader 缺少 `EXT_color_buffer_float` 导致 HalfFloat 渲染目标不完整；真机 GPU 支持该扩展，需真机预览确认，不按模拟器现象改游戏代码。
+- **盒子头/皇室模型不可见（待真机确认）**：盒子头（自建 canvas + PMREM）与皇室战争（EffectComposer + PMREM）在 NW 模拟器里只剩天空色/黑底、模型不可见，浏览器对照正常，Direct 与纹理两种模式同样如此；boot 启动日志已证明模拟器支持 `EXT_color_buffer_float`，排除 HalfFloat 扩展缺失。模型 GLB 均为无扩展纯几何（无 meshopt/draco/贴图），与羊模型同格式且羊能正常显示。sculta（wrong-nebula/sculta）是离线 Rust 建模引擎，只负责生成这些 GLB，运行时不依赖它，不要集成进小程序包。待真机预览确认模型是否出现，再决定是否深挖 composer/PMREM 在 JSVM 转译后的状态问题。
 
 ### 4.17 开发者工具本地设置（正式管线定版）
 
