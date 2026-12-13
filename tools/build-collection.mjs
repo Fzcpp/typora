@@ -457,12 +457,45 @@ writeFileSync(path.join(distDir, "game.js"), `
     var opts = typeof wx !== "undefined" && wx.getLaunchOptionsSync ? wx.getLaunchOptionsSync() : null;
     query = (opts && opts.query) || {};
   } catch (e) { query = {}; }
+  function gameTitleOf(id) {
+    for (var i = 0; i < GAMES.length; i++) if (GAMES[i].id === id) return GAMES[i].title || id;
+    return id;
+  }
+  // 点选瞬间（旧进程）：大厅画布上画品牌加载页给即时反馈；重启后由原生 loading
+  // 兜住分包加载空窗，分包起来后共享 boot 的品牌加载节点接棒到首帧。
+  var lobbyCtx = null;
+  var lobbyW = 0;
+  var lobbyH = 0;
+  function drawLoadingPage(id) {
+    if (!lobbyCtx || !lobbyW || !lobbyH) return;
+    try {
+      var grad = lobbyCtx.createLinearGradient(0, 0, 0, lobbyH);
+      grad.addColorStop(0, "#16322c");
+      grad.addColorStop(1, "#0c1f1a");
+      lobbyCtx.fillStyle = grad;
+      lobbyCtx.fillRect(0, 0, lobbyW, lobbyH);
+      lobbyCtx.fillStyle = "#ffffff";
+      lobbyCtx.font = "bold 28px sans-serif";
+      lobbyCtx.textAlign = "center";
+      lobbyCtx.fillText(String(gameTitleOf(id)), lobbyW / 2, lobbyH * 0.42);
+      lobbyCtx.font = "15px sans-serif";
+      lobbyCtx.fillStyle = "rgba(255,255,255,.75)";
+      lobbyCtx.fillText("正在进入，请稍候…", lobbyW / 2, lobbyH * 0.42 + 34);
+      lobbyCtx.strokeStyle = "#7bc96f";
+      lobbyCtx.lineWidth = 5;
+      lobbyCtx.lineCap = "round";
+      lobbyCtx.beginPath();
+      lobbyCtx.arc(lobbyW / 2, lobbyH * 0.42 + 96, 22, -Math.PI * 0.4, Math.PI * 1.1);
+      lobbyCtx.stroke();
+    } catch (e) { /* 加载页绘制失败不挡重启 */ }
+  }
   function loadGame(id) {
     console.log("[typora] 加载分包 " + id);
+    try { if (wx.showLoading) wx.showLoading({ title: "进入" + gameTitleOf(id).replace(/\s*3D\s*$/, "").trim(), mask: true }); } catch (e) { /* 原生 loading 不可用时静默 */ }
     var task = wx.loadSubpackage({
       name: id,
       success: function () { console.log("[typora] 分包加载完成 " + id); },
-      fail: function (error) { console.error("[typora] 分包加载失败 " + id, error); showLobby(); }
+      fail: function (error) { console.error("[typora] 分包加载失败 " + id, error); try { if (wx.hideLoading) wx.hideLoading(); } catch (e) { /* 忽略 */ } showLobby(); }
     });
     if (task && task.onProgressUpdate) {
       task.onProgressUpdate(function (res) { if (res && res.progress >= 100) console.log("[typora] 分包下载完成 " + id); });
@@ -470,6 +503,7 @@ writeFileSync(path.join(distDir, "game.js"), `
   }
   function startGame(id) {
     console.log("[typora] 选择游戏 " + id);
+    drawLoadingPage(id);
     // query 在部分环境（模拟器重启）可能丢失，选中游戏同时写 storage 交接，启动时读后即清。
     try { wx.setStorageSync("__typora_game__", id); } catch (e) { /* 存储不可用时只靠 query */ }
     if (typeof wx !== "undefined" && wx.restartMiniProgram) {
@@ -491,6 +525,9 @@ writeFileSync(path.join(distDir, "game.js"), `
     canvas.height = Math.round(H * DPR);
     var ctx = canvas.getContext("2d");
     ctx.scale(DPR, DPR);
+    lobbyCtx = ctx;
+    lobbyW = W;
+    lobbyH = H;
     var COLORS = ["#7bc96f", "#4f9ccb", "#ef8b4a", "#a983e8", "#e35d5d", "#f3c94f", "#62b35e", "#4f8fd0", "#caa14e", "#8fcbe8"];
     var scrollY = 0;
     var tiles = [];

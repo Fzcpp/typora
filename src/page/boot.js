@@ -398,6 +398,19 @@ export async function startTypora(options = {}) {
   let layouts = 0;
   let paints = 0;
   let lastFrame = null;
+  // 微信端品牌加载页状态（wx-only，见下方安装处）：重启后、游戏首帧前的空窗期全黑，
+  // 用落在保留树里的加载节点顶住，由 paintFrame 在首帧后择机摘除。
+  let bootLoadingNode = null;
+  let bootLoadingTimer = null;
+  let bootLoadingFirstPaintAt = 0;
+  const removeBootLoading = () => {
+    if (bootLoadingTimer) { clearInterval(bootLoadingTimer); bootLoadingTimer = null; }
+    if (bootLoadingNode) {
+      try { bootLoadingNode.parentElement?.removeChild(bootLoadingNode); } catch { /* 已脱离树时忽略 */ }
+      bootLoadingNode = null;
+    }
+    try { globalThis.wx?.hideLoading?.(); } catch { /* 无 wx 时忽略 */ }
+  };
   // 直绘合成是否已认领启用（游戏脚本执行后按平台认领标记确认，见下方 step 5 后）。
   let directActive = false;
   // 认领可能发生在顶层 await 之后（如 clash 先加载模型再建 renderer），故每帧懒检查一次，
@@ -481,6 +494,11 @@ export async function startTypora(options = {}) {
       lastLayoutScopes = null;
       forceUi = false;
       paints += 1;
+      // 品牌加载页：首帧画出后留 450ms 展示窗口再摘（游戏自带加载页如皇战 #loading 会接棒显示）
+      if (bootLoadingNode && paints >= 2) {
+        if (!bootLoadingFirstPaintAt) bootLoadingFirstPaintAt = performance.now();
+        else if (performance.now() - bootLoadingFirstPaintAt > 450) removeBootLoading();
+      }
       // 画布内容由外部动画驱动：下一帧继续画，但**不**重排。
       forcePaint = lastFrame.dynamic === true;
     }
@@ -524,6 +542,62 @@ export async function startTypora(options = {}) {
     resizeQueued = true;
     requestAnimationFrame(applyResize);
   });
+
+  // 微信端品牌加载页：只在 wx 装（网页版启动快且不受影响）。节点落在保留树末尾，
+  // 由帧循环画出，spinner 用定时器转 transform（每次写入都会标记 paint 脏）。
+  if (providedPlatform) {
+    try {
+      const docEl = booted.dom.document;
+      const wrap = docEl.createElement('div');
+      const spinner = docEl.createElement('div');
+      const label = docEl.createElement('div');
+      const sub = docEl.createElement('div');
+      const gameTitle = String((compiled.html && compiled.html.title) || compiled.game || '游戏').replace(/\s*·\s*typora\s*$/i, '').trim();
+      label.textContent = '正在进入 ' + (gameTitle || '游戏');
+      sub.textContent = '首次进入稍慢，请稍候';
+      wrap.style.position = 'fixed';
+      wrap.style.left = '0';
+      wrap.style.right = '0';
+      wrap.style.top = '0';
+      wrap.style.bottom = '0';
+      wrap.style.zIndex = '9999';
+      wrap.style.display = 'flex';
+      wrap.style.flexDirection = 'column';
+      wrap.style.alignItems = 'center';
+      wrap.style.justifyContent = 'center';
+      wrap.style.gap = '16px';
+      wrap.style.backgroundColor = '#0c1f1a';
+      spinner.style.width = '46px';
+      spinner.style.height = '46px';
+      spinner.style.borderRadius = '50%';
+      spinner.style.borderStyle = 'solid';
+      spinner.style.borderWidth = '5px';
+      spinner.style.borderColor = 'rgba(255,255,255,.22)';
+      spinner.style.borderTopColor = '#7bc96f';
+      spinner.style.boxSizing = 'border-box';
+      label.style.color = '#ffffff';
+      label.style.fontSize = '19px';
+      label.style.fontWeight = '700';
+      label.style.letterSpacing = '2px';
+      label.style.textAlign = 'center';
+      sub.style.color = 'rgba(255,255,255,.6)';
+      sub.style.fontSize = '13px';
+      sub.style.textAlign = 'center';
+      wrap.appendChild(spinner);
+      wrap.appendChild(label);
+      wrap.appendChild(sub);
+      root.appendChild(wrap);
+      bootLoadingNode = wrap;
+      let deg = 0;
+      bootLoadingTimer = setInterval(() => {
+        deg = (deg + 24) % 360;
+        try { spinner.style.transform = 'rotate(' + deg + 'deg)'; } catch { /* 样式写入失败时静态展示 */ }
+      }, 50);
+      // 安全摘除：极端情况下 paintFrame 不再推进（静态游戏菜单）也要在 5s 后摘掉，
+      // 避免加载页永久盖住游戏画面。
+      setTimeout(removeBootLoading, 5000);
+    } catch { bootLoadingNode = null; }
+  }
 
   // 5) 跑游戏脚本：原版 bundle 在 shadow 掉 DOM 全局的函数作用域里执行。
   const app = {
@@ -866,8 +940,11 @@ export async function startTypora(options = {}) {
     globalThis.__typoraError = error;
     // 堆栈打全：devtools 控制台对 Error 对象只显示前几帧，字符串才能看到脚本内行号。
     console.error("[typora-wx] 游戏脚本异常 (" + (error && error.name) + ")", error && error.stack ? String(error.stack) : String(error));
+    removeBootLoading();
     throw error;
   }
+  // 游戏脚本已跑完入口：加载页兜底摘掉（正常路径下 paintFrame 已先摘）
+  removeBootLoading();
   // 首击预热：小画布图标第一次 toDataURL 会同时付 getImageData、PNG 编码的
   // JIT 与图像解码的初始化成本（羊了个羊首张牌实测 ~4ms，稳定后 <0.5ms）。
   // 开局后找一个空闲时隙用同尺寸画布走一遍完整回路，把这段一次性成本
