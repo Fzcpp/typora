@@ -321,6 +321,16 @@ page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本
 - 共享 three 下自建 renderer 必须显式传 canvas：three 模块顶层作用域的裸 `document` 是 realm 全局
   （wx-globals 文档，没有 `createElementNS`），不传 canvas 时 three 自建画布必崩；盒子头 demo 已改
   `new WebGLRenderer({ canvas: document.createElement('canvas'), ... })`（作用域内是 shim 文档）。
+- **backdrop-filter 是渲染效率头号坑（2026-12-13 水果忍者实测）**：合成层里 backdrop 项被强制每帧
+  直绘，且 `backdropBlur` 按**整帧**快照+多趟模糊计价（与元素大小无关）。水果忍者 HUD 三块常驻
+  `blur(12px)` → 对局 paint 130–170ms/帧（菜单 0.6ms），游戏自身 update+render 仅 0.7ms；
+  结束页全屏 `blur(5px)` 同样 ~260ms/帧。修法两层：①游戏侧凡底色已近不透明（≥.74）的常驻/全屏
+  元素直接删 backdrop-filter（水果忍者 HUD/toast/结束页三处已删，网页端视觉无差）；②平台侧
+  `backdropBlur` 同帧去重（快照每帧一次、同半径模糊链单条缓存复用，`present()` 换代失效）。
+  性能采样：wx 存储 `__typora_perf=1` 后 boot 每 120 帧打一行 `[typora-perf]`（游戏帧耗时 vs
+  typora 合成/paint/collect/draw 分项，含 backdropWho 归属），默认关、关时仅 drawItem 多几次
+  `performance.now()`。注意 build-collection 只吃 `site/typora/<id>` 网页产物，改游戏 CSS 后必须
+  先重跑 `compat/tools/build-game.mjs <id> --viewport 390x844` 再打集合包，否则改动不生效。
 
 ## 5. 真机模拟器冒烟清单（建议门）
 

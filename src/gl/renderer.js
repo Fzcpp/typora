@@ -1009,6 +1009,12 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const backdropB = makeScreenTarget(blurW, blurH);
   const backdropFbo = gl.createFramebuffer();
   let snapshotPixels = null;
+  // 同帧去重：整帧快照每帧只取一次；同半径模糊链的结果同帧复用（单条缓存：A/B 是各半径链
+  // 共用的乒乓目标，多条缓存会互相覆盖）。present() 递增代次，跨帧自动失效。
+  // 起因：水果忍者 HUD 三块同半径 backdrop-filter 每帧各做一遍整帧快照+7 趟模糊，实测 ~170ms/帧。
+  let backdropGen = 0;
+  let backdropSnapGen = -1;
+  let backdropCache = null; // { gen, key, source }
 
   const backdropPass = (source, target, stepX, stepY, sigma) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
@@ -1065,33 +1071,44 @@ export function createRectRenderer(gl, width, height, options = {}) {
     // 用 r/2 时实测模糊只有 Chrome 的一半：场景带高频能量 1.34 对 0.92，左边沿 4.48 对 1.98
     // （原版自己关掉 backdrop-filter 是 2.37 / 10.57，作为「完全没模糊」的基准）。
     const sigma = radius;
-    // 整帧快照：GPU 侧 copyTexSubImage2D。
-    // 以前走 readPixels + texSubImage2D，每次全帧回读 + 上传，实测 7.4ms/帧
-    // （首页的 .screen 覆盖全屏，backdrop-filter 每帧都要快照一次）——GPU 同步等待，
-    // 是页面「点一下要等半天」的头号开销。上下文改 alpha:true 后这条路径合法。
-    // 快照只能从单采样纹理取：多重采样 FBO 上 copyTexSubImage2D 是 INVALID_OPERATION。
-    // 先解析当前帧，取完再切回主目标继续画。
-    resolveScene();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
-    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
-    gl.bindTexture(gl.TEXTURE_2D, snapTexture);
-    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
-    // 先 1:1 降采样到半分辨率（radius=0 就是单点 LINEAR 采样），
-    // 再三档可分离盒式、每档 x/y 各一趟（共 6 趟）——全部在半分辨率上做。
-    let source = snapTexture;
-    let target = backdropA;
-    boxPass(source, target, 0, 0, 0, blurW, blurH);
-    source = target;
-    target = backdropB;
-    for (const boxRadius of boxRadiiFor(sigma / 2)) {
-      const radius = Math.max(1, boxRadius);
-      boxPass(source, target, 1, 0, radius, blurW, blurH);
-      source = target;
-      target = target === backdropA ? backdropB : backdropA;
-      boxPass(source, target, 0, 1, radius, blurW, blurH);
-      source = target;
-      target = target === backdropA ? backdropB : backdropA;
+    const cacheKey = Math.round(sigma * 2) / 2;
+    let source = null;
+    if (backdropCache && backdropCache.gen === backdropGen && backdropCache.key === cacheKey) {
+      source = backdropCache.source;
+    } else {
+      // 整帧快照：GPU 侧 copyTexSubImage2D（同帧只取一次，不同半径共用同一快照）。
+      // 以前走 readPixels + texSubImage2D，每次全帧回读 + 上传，实测 7.4ms/帧
+      // （首页的 .screen 覆盖全屏，backdrop-filter 每帧都要快照一次）——GPU 同步等待，
+      // 是页面「点一下要等半天」的头号开销。上下文改 alpha:true 后这条路径合法。
+      // 快照只能从单采样纹理取：多重采样 FBO 上 copyTexSubImage2D 是 INVALID_OPERATION。
+      // 先解析当前帧，取完再切回主目标继续画。
+      if (backdropSnapGen !== backdropGen) {
+        resolveScene();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+        gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+        gl.bindTexture(gl.TEXTURE_2D, snapTexture);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        backdropSnapGen = backdropGen;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
+      // 先 1:1 降采样到半分辨率（radius=0 就是单点 LINEAR 采样），
+      // 再三档可分离盒式、每档 x/y 各一趟（共 6 趟）——全部在半分辨率上做。
+      let chainSource = snapTexture;
+      let target = backdropA;
+      boxPass(chainSource, target, 0, 0, 0, blurW, blurH);
+      chainSource = target;
+      target = backdropB;
+      for (const boxRadius of boxRadiiFor(sigma / 2)) {
+        const boxR = Math.max(1, boxRadius);
+        boxPass(chainSource, target, 1, 0, boxR, blurW, blurH);
+        chainSource = target;
+        target = target === backdropA ? backdropB : backdropA;
+        boxPass(chainSource, target, 0, 1, boxR, blurW, blurH);
+        chainSource = target;
+        target = target === backdropA ? backdropB : backdropA;
+      }
+      source = chainSource;
+      backdropCache = { gen: backdropGen, key: cacheKey, source };
     }
     // 合成：blitShadow 按屏幕矩形贴、内部翻转 v（快照行序是上下颠倒的），
     // 且不做 fillTexture 的纹素钳位——那条路径对负的 v 跨度会把采样夹成一条线。
@@ -2505,6 +2522,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
      * 不透明度在这里不参与——FBO 里每像素 alpha 已是 1（clear 用不透明色）。
      */
     present() {
+      // backdrop 同帧缓存到此失效（下一帧的快照/模糊重新计算）
+      backdropGen += 1;
       // 帧末还没闭合的 opacity 组在这里一次性合回主缓冲。
       sealAllOwnGroups();
       while (groups.length) popLevel();

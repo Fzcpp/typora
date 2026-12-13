@@ -851,14 +851,26 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     renderer.clear(options.transparentClear ? [clearColor[0], clearColor[1], clearColor[2], 0] : clearColor);
     let drawn = 0;
     let drawCalls = 0;
+    // 诊断分项（boot 的 [typora-perf] 采样读取）：画布纹理更新 / backdrop 模糊 / 图层贴图 / present。
+    const diag = { canvasMs: 0, backdropMs: 0, layerMs: 0, presentMs: 0, backdropN: 0, drawItemMs: 0, glyphsMs: 0, rendererDrawMs: 0, buildRunMs: 0, backdropWho: [] };
     const drawItem = (item) => {
       drawCalls += 1;
+      const diagT0 = performance.now();
+      const glyphsT0 = performance.now();
       const glyphs = glyphsFor(item);
+      diag.glyphsMs += performance.now() - glyphsT0;
       // backdrop-filter：先把背后的画面模糊贴回来，再画自己的背景（CSS 的合成语义）。
       const backdrop = item.style.backdropFilter || item.style.WebkitBackdropFilter;
       if (backdrop && /blur\(/i.test(backdrop)) {
         const radius = Number.parseFloat(backdrop.replace(/^[^(]*\(/, ""));
-        if (Number.isFinite(radius) && radius > 0) renderer.backdropBlur(item.geometry, radius, item.style);
+        if (Number.isFinite(radius) && radius > 0) {
+          const bt0 = performance.now();
+          renderer.backdropBlur(item.geometry, radius, item.style);
+          diag.backdropMs += performance.now() - bt0;
+          diag.backdropN += 1;
+          const who = String(item.node.tagName || item.node.tag || "?") + "." + String(item.node.className || "").trim().replace(/\s+/g, ",");
+          if (diag.backdropWho.length < 6 && !diag.backdropWho.includes(who)) diag.backdropWho.push(who + "@" + Math.round(item.geometry[2]) + "x" + Math.round(item.geometry[3]));
+        }
       }
       renderer.setClip(item.clipChain);
       // UINode 的 tagName 是大写（"CANVAS"）：不忽略大小写，游戏自己的画面会被当成无纹理节点。
@@ -871,7 +883,11 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       // 直绘合成（transparentClear）时根元素盒子不参与：three 画面就是背景，
       // 根背景色若以不透明填充进 UI FBO，会在混合合成时盖住整个场景。
       const extra = { skipBox: skipBoxes || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain) };
+      const rdT0 = performance.now();
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
+      diag.rendererDrawMs += performance.now() - rdT0;
+      if (tag === "canvas") diag.canvasMs += performance.now() - diagT0;
+      diag.drawItemMs += performance.now() - diagT0;
     };
 
     /**
@@ -978,7 +994,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       let entry = runCache.get(head);
       if (!entry || entry.count !== segment.items.length) {
         if (entry) { dropRun(entry); runCache.delete(head); }
+        const brT0 = performance.now();
         entry = buildRun(segment.items);
+        diag.buildRunMs += performance.now() - brT0;
         if (!entry) {
           for (const item of segment.items) drawItem(item);
           continue;
@@ -988,7 +1006,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       } else {
         runHits += 1;
       }
+      const layerT0 = performance.now();
       renderer.drawLayer(entry.texture, entry.region);
+      diag.layerMs += performance.now() - layerT0;
       layerUsed = true;
       drawn += segment.items.length;
     }
@@ -1000,7 +1020,9 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     // 必须按整棵树清，不能只清 items 里的：隐藏节点（display:none）、零尺寸盒子
     // 不会进 items，留着标记就又是死循环。
     // 整帧画在离屏 FBO 里，最后一次性贴到屏幕。
+    const presentT0 = performance.now();
     renderer.present();
+    diag.presentMs += performance.now() - presentT0;
     // 树没脏时不需要走整棵树清标记（每帧少一次全树遍历）。
     if (treeDirty) clearDirtyTree(root);
     return {
@@ -1009,7 +1031,12 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       drawCalls, runBuilds, runHits, liveCount: live ? live.size : 0,
       segCount: segments.length, atlas: atlas.usage,
       collectMs: +(collectDone - paintStart).toFixed(2),
-      drawMs: +(performance.now() - collectDone).toFixed(2)
+      drawMs: +(performance.now() - collectDone).toFixed(2),
+      diagCanvasMs: +diag.canvasMs.toFixed(2), diagBackdropMs: +diag.backdropMs.toFixed(2),
+      diagBackdropN: diag.backdropN, diagLayerMs: +diag.layerMs.toFixed(2), diagPresentMs: +diag.presentMs.toFixed(2),
+      diagDrawItemMs: +diag.drawItemMs.toFixed(2), diagGlyphsMs: +diag.glyphsMs.toFixed(2),
+      diagRendererDrawMs: +diag.rendererDrawMs.toFixed(2), diagBuildRunMs: +diag.buildRunMs.toFixed(2), diagDrawCalls: drawCalls,
+      diagBackdropWho: diag.backdropWho.join(" ")
     };
   }
 

@@ -398,6 +398,11 @@ export async function startTypora(options = {}) {
   let layouts = 0;
   let paints = 0;
   let lastFrame = null;
+  // 性能采样（默认关；wx 存储 __typora_perf 置 1 后每 120 帧打一行 [typora-perf]）：
+  // 分开测游戏帧回调耗时（update+render）与 typora 合成帧耗时，定位低帧率归属。
+  let perfEnabled = false;
+  try { perfEnabled = !!(globalThis.wx && globalThis.wx.getStorageSync && globalThis.wx.getStorageSync('__typora_perf')); } catch { perfEnabled = false; }
+  const perfAcc = { frames: 0, frameMs: 0, maxFrameMs: 0, paintMs: 0, gpuMs: 0, layoutMs: 0, collectMs: 0, drawMs: 0, runBuilds: 0, liveMax: 0, canvasMs: 0, backdropMs: 0, backdropN: 0, backdropWho: "", layerMs: 0, presentMs: 0, drawItemMs: 0, glyphsMs: 0, rendererDrawMs: 0, buildRunMs: 0, drawCalls: 0, gameMs: 0, gameFrames: 0, gameMaxMs: 0 };
   // 微信端品牌加载页状态（wx-only，见下方安装处）：重启后、游戏首帧前的空窗期全黑，
   // 用落在保留树里的加载节点顶住，由 paintFrame 在首帧后择机摘除。
   let bootLoadingNode = null;
@@ -490,6 +495,47 @@ export async function startTypora(options = {}) {
       lastFrame.scanMs = +(afterScan - afterDirty).toFixed(2);
       lastFrame.syncLayoutMs = lastSyncLayout ? lastSyncLayout.ms : 0;
       lastFrame.syncScopes = lastSyncLayout ? lastSyncLayout.scopes : 0;
+      if (perfEnabled) {
+        perfAcc.frames += 1;
+        perfAcc.frameMs += lastFrame.frameMs;
+        if (lastFrame.frameMs > perfAcc.maxFrameMs) perfAcc.maxFrameMs = lastFrame.frameMs;
+        perfAcc.paintMs += lastFrame.paintMs;
+        perfAcc.gpuMs += lastFrame.gpuMs;
+        perfAcc.layoutMs += lastFrame.layoutMs;
+        perfAcc.collectMs += lastFrame.collectMs || 0;
+        perfAcc.drawMs += lastFrame.drawMs || 0;
+        perfAcc.runBuilds += lastFrame.runBuilds || 0;
+        if ((lastFrame.liveCount || 0) > perfAcc.liveMax) perfAcc.liveMax = lastFrame.liveCount || 0;
+        perfAcc.canvasMs += lastFrame.diagCanvasMs || 0;
+        perfAcc.backdropMs += lastFrame.diagBackdropMs || 0;
+        perfAcc.backdropN += lastFrame.diagBackdropN || 0;
+        perfAcc.layerMs += lastFrame.diagLayerMs || 0;
+        perfAcc.presentMs += lastFrame.diagPresentMs || 0;
+        perfAcc.drawItemMs += lastFrame.diagDrawItemMs || 0;
+        perfAcc.glyphsMs += lastFrame.diagGlyphsMs || 0;
+        perfAcc.rendererDrawMs += lastFrame.diagRendererDrawMs || 0;
+        perfAcc.buildRunMs += lastFrame.diagBuildRunMs || 0;
+        perfAcc.drawCalls += lastFrame.diagDrawCalls || 0;
+        if (lastFrame.diagBackdropWho) perfAcc.backdropWho = lastFrame.diagBackdropWho;
+        if (perfAcc.frames >= 120) {
+          const n = perfAcc.frames;
+          const g = perfAcc.gameFrames;
+          console.log('[typora-perf] t=' + Math.round(performance.now() / 1000) + 's'
+            + ' typoraAvg=' + (perfAcc.frameMs / n).toFixed(2) + 'ms typoraMax=' + perfAcc.maxFrameMs.toFixed(2) + 'ms'
+            + ' paintAvg=' + (perfAcc.paintMs / n).toFixed(2) + 'ms gpuAvg=' + (perfAcc.gpuMs / n).toFixed(2) + 'ms layoutAvg=' + (perfAcc.layoutMs / n).toFixed(2) + 'ms'
+            + ' collectAvg=' + (perfAcc.collectMs / n).toFixed(2) + 'ms drawAvg=' + (perfAcc.drawMs / n).toFixed(2) + 'ms runBuilds=' + perfAcc.runBuilds + ' liveMax=' + perfAcc.liveMax
+            + ' canvasAvg=' + (perfAcc.canvasMs / n).toFixed(2) + 'ms backdropAvg=' + (perfAcc.backdropMs / n).toFixed(2) + 'ms backdropN=' + perfAcc.backdropN + (perfAcc.backdropWho ? ' backdropWho=[' + perfAcc.backdropWho + ']' : '') + ' layerAvg=' + (perfAcc.layerMs / n).toFixed(2) + 'ms presentAvg=' + (perfAcc.presentMs / n).toFixed(2) + 'ms'
+            + ' drawItemAvg=' + (perfAcc.drawItemMs / n).toFixed(2) + 'ms glyphsAvg=' + (perfAcc.glyphsMs / n).toFixed(2) + 'ms rendererDrawAvg=' + (perfAcc.rendererDrawMs / n).toFixed(2) + 'ms buildRunAvg=' + (perfAcc.buildRunMs / n).toFixed(2) + 'ms drawCalls=' + perfAcc.drawCalls
+            + ' paints=' + paints + ' layouts=' + layouts
+            + (g ? ' gameAvg=' + (perfAcc.gameMs / g).toFixed(2) + 'ms gameMax=' + perfAcc.gameMaxMs.toFixed(2) + 'ms gameN=' + g : ' gameN=0'));
+          perfAcc.frames = 0; perfAcc.frameMs = 0; perfAcc.maxFrameMs = 0;
+          perfAcc.paintMs = 0; perfAcc.gpuMs = 0; perfAcc.layoutMs = 0;
+          perfAcc.collectMs = 0; perfAcc.drawMs = 0; perfAcc.runBuilds = 0; perfAcc.liveMax = 0;
+          perfAcc.canvasMs = 0; perfAcc.backdropMs = 0; perfAcc.backdropN = 0; perfAcc.backdropWho = ""; perfAcc.layerMs = 0; perfAcc.presentMs = 0;
+          perfAcc.drawItemMs = 0; perfAcc.glyphsMs = 0; perfAcc.rendererDrawMs = 0; perfAcc.buildRunMs = 0; perfAcc.drawCalls = 0;
+          perfAcc.gameMs = 0; perfAcc.gameFrames = 0; perfAcc.gameMaxMs = 0;
+        }
+      }
       lastSyncLayout = null;
       lastLayoutScopes = null;
       forceUi = false;
@@ -902,7 +948,14 @@ export async function startTypora(options = {}) {
           savedGlState = null;
         }
       }
+      const perfT0 = perfEnabled ? performance.now() : 0;
       const result = cb(ts);
+      if (perfEnabled) {
+        const cost = performance.now() - perfT0;
+        perfAcc.gameMs += cost;
+        perfAcc.gameFrames += 1;
+        if (cost > perfAcc.gameMaxMs) perfAcc.gameMaxMs = cost;
+      }
       directGameLoopSeen = true;
       activateDirectIfClaimed();
       if (directActive) {
