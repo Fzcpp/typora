@@ -12,9 +12,19 @@ import { getCanvasForDataUrl } from '../dom/canvas.js';
  *   - 网络统一走 `request()`，返回 `{ statusCode, data }`；二进制用 arraybuffer。
  *   - 小游戏没有 DOM 探针，`fontLineHeight()` 返回 null，度量退回 canvas。
  */
+// 进程内首张上屏画布（模块级：跨 createWxPlatform 实例存活，同进程多代 boot 复用）。
+let sharedScreenCanvas = null;
+
 export function createWxPlatform(options = {}) {
   const wx = options.wx || globalThis.wx;
   if (!wx) throw new Error('[platform:wx] requires wx');
+
+  // 同进程切换：每代 boot 一个 token，拆除时置 stopped——此后本平台的触摸分发、
+  // rAF、音频全部失效，旧游戏的回调即便被微信队列唤醒也只会空转，不会再画上屏。
+  const bootToken = options.bootToken || null;
+  const hooks = options.hooks || null;
+  const isStopped = () => !!(bootToken && bootToken.stopped);
+  const liveAudios = new Set();
 
   const listeners = {
     touchstart: new Set(),
@@ -24,7 +34,10 @@ export function createWxPlatform(options = {}) {
     show: new Set(),
     hide: new Set()
   };
-  const emit = (type, payload) => { for (const fn of listeners[type] || []) fn(payload); };
+  const emit = (type, payload) => {
+    if (isStopped()) return;
+    for (const fn of listeners[type] || []) fn(payload);
+  };
 
   let systemInfo = null;
   const info = () => {
@@ -45,10 +58,19 @@ export function createWxPlatform(options = {}) {
     // 返回的 null 不得回写 VAO 索引缓冲（见 docs/WX-DIRECT-ICON-ISSUE.md）。
     directScreenCanvas: true,
     __directClaimed: false,
-    getScreenCanvas() { return screenCanvas; },
+    getScreenCanvas() { return sharedScreenCanvas || screenCanvas; },
 
     createCanvas(width = 1, height = 1) {
-      const canvas = wx.createCanvas();
+      // wx.createCanvas() 只有第一次返回上屏画布，之后都是离屏画布。进程内首个
+      // 调用方是 boot 的上屏画布：记入模块级缓存供后续各代 boot 复用（不得再调
+      // wx.createCanvas() 拿新画布当上屏——那是离屏的，画了也看不见）。
+      let canvas;
+      if (!sharedScreenCanvas) {
+        sharedScreenCanvas = wx.createCanvas();
+        canvas = sharedScreenCanvas;
+      } else {
+        canvas = wx.createCanvas();
+      }
       canvas.width = Math.max(1, width | 0);
       canvas.height = Math.max(1, height | 0);
       if (!screenCanvas) screenCanvas = canvas;
@@ -113,17 +135,43 @@ export function createWxPlatform(options = {}) {
     createAudio(src) {
       const audio = wx.createInnerAudioContext();
       audio.src = String(src || '');
-      return {
-        play() { audio.play(); },
+      liveAudios.add(audio);
+      const handle = {
+        play() { if (!isStopped()) audio.play(); },
         stop() { try { audio.stop(); } catch { /* 未就绪 */ } },
         setVolume(value) { audio.volume = Math.max(0, Math.min(1, Number(value) || 0)); },
-        destroy() { try { audio.destroy(); } catch { /* 已销毁 */ } }
+        destroy() { liveAudios.delete(audio); try { audio.destroy(); } catch { /* 已销毁 */ } }
       };
+      return handle;
     },
 
-    // 集合大厅即父窗口：游戏的 lowpoly:exit 消息在此被接住，清选中态并重启回大厅。
+    /** boot 拆除时调用：停掉本代创建的全部音频上下文（旧代音效不得跨越切换存活）。 */
+    __deactivate() {
+      for (const audio of liveAudios) {
+        try { audio.stop(); } catch { /* 未就绪 */ }
+        try { audio.destroy(); } catch { /* 已销毁 */ }
+      }
+      liveAudios.clear();
+    },
+    __isStopped: isStopped,
+    /** 切换器单例 wx 监听的分发入口（registerWxListeners:false 时由入口统一注册后调用）。 */
+    __wxTouch(type, event) { emit(type, normalizeTouch(event)); },
+    __wxShow(event) { emit('show', event || { timeStamp: Date.now() }); },
+    __wxHide() { emit('hide', { timeStamp: Date.now() }); },
+
+    // 集合大厅即父窗口：游戏的 lowpoly:exit 消息在此被接住。集合构建注入 hooks 时走
+    // 同进程切换（入口切换器接管亮加载页/拆旧/boot 新）；无 hooks 的单游戏构建保持旧
+    // 重启语义（重启回大厅即重进本游戏，冒烟用）。
     postMessage(message) {
       console.log('[typora] platform postMessage ' + (message && message.type ? message.type : '(empty)'));
+      if (message && message.type === 'typora:launch-game' && hooks && typeof hooks.onLaunchGame === 'function') {
+        try { hooks.onLaunchGame(message.game); } catch (error) { console.error('[typora] launch-game 钩子失败', error); }
+        return true;
+      }
+      if (message && message.type === 'lowpoly:exit' && hooks && typeof hooks.onExitToLobby === 'function') {
+        try { hooks.onExitToLobby(); } catch (error) { console.error('[typora] exit 钩子失败', error); }
+        return true;
+      }
       if (message && message.type === 'lowpoly:exit') {
         console.log('[typora] 收到返回大厅消息，重启回大厅');
         try { wx.removeStorageSync('__typora_game__'); } catch { /* 存储不可用 */ }
@@ -196,14 +244,18 @@ export function createWxPlatform(options = {}) {
     },
 
     raf(cb) {
+      if (isStopped()) return 0;
       // 小游戏 realm 的 rAF 回调时间戳不可信（NW 模拟器实测传 undefined 或 0）：
       // 直接把 cb 透传会让按 rAF 参数算 dt 的游戏（皇战 frame(now)）得到 NaN/大负数，
       // 进而 menuTime 与相机位置被污染（NaN 或被 lerp 到 1e8 开外），只剩清屏色
       // 且无任何报错。恒用 performance.now() 注入：它与游戏侧 performance.now()
       // 是同一时钟（realm 全局），浏览器里两者也同源，替换无副作用。
-      const wrapped = () => cb(typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
-        ? performance.now()
-        : Date.now());
+      const wrapped = () => {
+        if (isStopped()) return;
+        cb(typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now());
+      };
       if (typeof requestAnimationFrame === 'function') return requestAnimationFrame(wrapped);
       return setTimeout(() => wrapped(), 16);
     },
@@ -213,12 +265,16 @@ export function createWxPlatform(options = {}) {
     }
   };
 
-  if (typeof wx.onTouchStart === 'function') wx.onTouchStart((event) => emit('touchstart', normalizeTouch(event)));
-  if (typeof wx.onTouchMove === 'function') wx.onTouchMove((event) => emit('touchmove', normalizeTouch(event)));
-  if (typeof wx.onTouchEnd === 'function') wx.onTouchEnd((event) => emit('touchend', normalizeTouch(event)));
-  if (typeof wx.onTouchCancel === 'function') wx.onTouchCancel((event) => emit('touchend', normalizeTouch(event)));
-  if (typeof wx.onShow === 'function') wx.onShow((event) => emit('show', event || { timeStamp: Date.now() }));
-  if (typeof wx.onHide === 'function') wx.onHide(() => emit('hide', { timeStamp: Date.now() }));
+  // 默认自注册 wx 监听（单游戏构建）；集合切换器传 registerWxListeners:false 并由入口
+  // 只注册一份、经 __wxTouch/__wxShow/__wxHide 分发到当前代平台，避免每代叠加监听。
+  if (options.registerWxListeners !== false) {
+    if (typeof wx.onTouchStart === 'function') wx.onTouchStart((event) => emit('touchstart', normalizeTouch(event)));
+    if (typeof wx.onTouchMove === 'function') wx.onTouchMove((event) => emit('touchmove', normalizeTouch(event)));
+    if (typeof wx.onTouchEnd === 'function') wx.onTouchEnd((event) => emit('touchend', normalizeTouch(event)));
+    if (typeof wx.onTouchCancel === 'function') wx.onTouchCancel((event) => emit('touchend', normalizeTouch(event)));
+    if (typeof wx.onShow === 'function') wx.onShow((event) => emit('show', event || { timeStamp: Date.now() }));
+    if (typeof wx.onHide === 'function') wx.onHide(() => emit('hide', { timeStamp: Date.now() }));
+  }
 
   return assertPlatform(platform);
 }

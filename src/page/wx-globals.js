@@ -13,18 +13,59 @@
  */
 import { inflateGzip } from "./inflate.js";
 
+// 原生定时器在首次安装时捕获一次：同进程多代 boot 时每代包装都直接套原生函数，
+// 不形成 A→B→C 的叠链（否则旧代 stopped 会连带杀死新代的定时器）。
+let capturedNativeTimers = null;
+function captureNativeTimers() {
+  if (capturedNativeTimers) return capturedNativeTimers;
+  const g = globalThis;
+  capturedNativeTimers = {
+    setTimeout: typeof g.setTimeout === 'function' ? g.setTimeout.bind(g) : (fn, ms, ...args) => setTimeout(fn, ms, ...args),
+    clearTimeout: typeof g.clearTimeout === 'function' ? g.clearTimeout.bind(g) : (id) => clearTimeout(id),
+    setInterval: typeof g.setInterval === 'function' ? g.setInterval.bind(g) : (fn, ms, ...args) => setInterval(fn, ms, ...args),
+    clearInterval: typeof g.clearInterval === 'function' ? g.clearInterval.bind(g) : (id) => clearInterval(id),
+    requestAnimationFrame: typeof g.requestAnimationFrame === 'function' ? g.requestAnimationFrame.bind(g) : null,
+    cancelAnimationFrame: typeof g.cancelAnimationFrame === 'function' ? g.cancelAnimationFrame.bind(g) : null
+  };
+  return capturedNativeTimers;
+}
+
 export function installWxGlobals(wx, options = {}) {
   if (!wx) throw new Error('[wx-globals] requires wx');
   const systemInfo = typeof wx.getSystemInfoSync === 'function'
     ? wx.getSystemInfoSync()
     : { windowWidth: 375, windowHeight: 667, pixelRatio: 2 };
 
-  const requestAnimationFrameImpl = typeof requestAnimationFrame === 'function'
-    ? requestAnimationFrame
-    : (cb) => setTimeout(() => cb(Date.now()), 16);
-  const cancelAnimationFrameImpl = typeof cancelAnimationFrame === 'function'
-    ? cancelAnimationFrame
-    : (id) => clearTimeout(id);
+  // 同进程切换的代次守卫：本代 boot 拆除（token.stopped）后，本代注册的定时器/rAF
+  // 回调一律不再执行（interval 首次发现已停就自清除，不留下空转句柄）。
+  // 游戏裸 || window.setTimeout 在作用域外只能经全局包装拦截，这是唯一咽喉点；
+  // NW 模拟器 realm 若拒绝全局赋值，守卫退化为 boot 侧 stopped 检查兜底（rAF 主循环必达）。
+  const bootToken = options.bootToken || null;
+  const isStopped = () => !!(bootToken && bootToken.stopped);
+  const rawTimers = captureNativeTimers();
+  const wrappedSetTimeout = (fn, ms, ...args) => {
+    if (isStopped()) return 0;
+    return rawTimers.setTimeout(() => { if (!isStopped()) fn(...args); }, ms);
+  };
+  const wrappedSetInterval = (fn, ms, ...args) => {
+    if (isStopped()) return 0;
+    let id = 0;
+    id = rawTimers.setInterval(() => {
+      if (isStopped()) { rawTimers.clearInterval(id); return; }
+      fn(...args);
+    }, ms);
+    return id;
+  };
+  const requestAnimationFrameImpl = (cb) => {
+    if (isStopped()) return 0;
+    const fire = (ts) => { if (!isStopped()) cb(ts); };
+    return rawTimers.requestAnimationFrame
+      ? rawTimers.requestAnimationFrame(fire)
+      : rawTimers.setTimeout(() => fire(Date.now()), 16);
+  };
+  const cancelAnimationFrameImpl = rawTimers.cancelAnimationFrame
+    ? (id) => rawTimers.cancelAnimationFrame(id)
+    : (id) => rawTimers.clearTimeout(id);
 
   const wrapCanvas = (raw) => ({
     __raw: raw,
@@ -580,7 +621,11 @@ export function installWxGlobals(wx, options = {}) {
     addEventListener: addListener,
     removeEventListener: (type, cb) => { listeners.get(type)?.delete(cb); },
     requestAnimationFrame: requestAnimationFrameImpl,
-    cancelAnimationFrame: cancelAnimationFrameImpl
+    cancelAnimationFrame: cancelAnimationFrameImpl,
+    setTimeout: wrappedSetTimeout,
+    clearTimeout: (id) => rawTimers.clearTimeout(id),
+    setInterval: wrappedSetInterval,
+    clearInterval: (id) => rawTimers.clearInterval(id)
   };
   win.parent = win;
   win.window = win;
@@ -619,6 +664,12 @@ export function installWxGlobals(wx, options = {}) {
   globalThis.performance = win.performance;
   globalThis.requestAnimationFrame = requestAnimationFrameImpl;
   globalThis.cancelAnimationFrame = cancelAnimationFrameImpl;
+  // 代次守卫的咽喉点：本代游戏裸定时器经此进入原生队列，拆除后回调不再执行。
+  // 赋值失败（个别 realm 全局只读）时静默退化，boot 侧 stopped 仍挡主循环。
+  try { globalThis.setTimeout = wrappedSetTimeout; } catch { /* 只读全局时退化 */ }
+  try { globalThis.clearTimeout = (id) => rawTimers.clearTimeout(id); } catch { /* 只读全局时退化 */ }
+  try { globalThis.setInterval = wrappedSetInterval; } catch { /* 只读全局时退化 */ }
+  try { globalThis.clearInterval = (id) => rawTimers.clearInterval(id); } catch { /* 只读全局时退化 */ }
   globalThis.Image = win.Image;
   globalThis.Audio = win.Audio;
   globalThis.localStorage = storage;

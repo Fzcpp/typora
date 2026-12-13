@@ -137,7 +137,9 @@ export async function startTypora(options = {}) {
     installGlobals = true,
     platform: providedPlatform = null,
     compat: providedCompat = null,
-    path2D = null
+    path2D = null,
+    bootToken = null,
+    hideBootLoading = false
   } = options;
   if (!providedCompat && !compatBase) throw new Error("[typora] 缺少 compatBase");
   if (!wasmUrl) throw new Error("[typora] 缺少 wasmUrl");
@@ -240,8 +242,13 @@ export async function startTypora(options = {}) {
   // 直绘合成意图：平台支持直绘（wx）时，上下文须带深度缓冲（three 与 UI 共用同一
   // 上下文，three 的深度测试依赖它）；是否真正认领在游戏画布创建时由 compat 画布层判定。
   const directIntent = !!(providedPlatform && providedPlatform.directScreenCanvas === true);
+  // 同进程多代 boot：上屏画布只能是进程内首张（wx.createCanvas 之后都是离屏），
+  // 平台已缓存时直接复用（随后统一设尺寸），没有才走 createCanvas 首次创建。
+  const reusableScreenCanvas = viaPlatform && typeof providedPlatform.getScreenCanvas === "function"
+    ? providedPlatform.getScreenCanvas()
+    : null;
   const canvas = viaPlatform
-    ? providedPlatform.createCanvas(Math.max(1, Math.round(viewport.width)), Math.max(1, Math.round(viewport.height)))
+    ? (reusableScreenCanvas || providedPlatform.createCanvas(Math.max(1, Math.round(viewport.width)), Math.max(1, Math.round(viewport.height))))
     : document.createElement("canvas");
   if (!canvas.style) canvas.style = { width: "", height: "", display: "" };
   canvas.width = Math.max(1, Math.round(viewport.width));
@@ -408,6 +415,10 @@ export async function startTypora(options = {}) {
   let bootLoadingNode = null;
   let bootLoadingTimer = null;
   let bootLoadingFirstPaintAt = 0;
+  // 同进程切换拆除标记：stop() 后帧循环/paintFrame/wrappedRaf 全部停摆；
+  // token 与平台、全局定时器包装共用同一对象（入口在创建平台/装全局时传入）。
+  let bootStopped = false;
+  const bootTokenObj = bootToken || { stopped: false };
   const removeBootLoading = () => {
     if (bootLoadingTimer) { clearInterval(bootLoadingTimer); bootLoadingTimer = null; }
     if (bootLoadingNode) {
@@ -440,6 +451,7 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(root);
 
   const paintFrame = (now) => {
+    if (bootStopped) return;
     // realm rAF 可能不带时间戳或传 0（见 wx 平台 raf 的注释）：消毒后再喂动画时钟，
     // 否则 tickAnimations 拿到 NaN/0 会把 WAAPI 时间轴污染。
     if (typeof now !== 'number' || !Number.isFinite(now) || now === 0) now = performance.now();
@@ -564,6 +576,7 @@ export async function startTypora(options = {}) {
   // 未认领直绘（非全屏画布走纹理合成）时照常绘制。
   let directGameLoopSeen = false;
   const frame = (now) => {
+    if (bootStopped) return;
     requestAnimationFrame(frame);
     if (directIntent && directActive && directGameLoopSeen) return;
     paintFrame(now);
@@ -574,6 +587,7 @@ export async function startTypora(options = {}) {
   // 少了它，页面只在首次加载的尺寸下正确（内嵌 iframe 拉伸、窗口拖拽、旋转都会错位）。
   let resizeQueued = false;
   const applyResize = () => {
+    if (bootStopped) return;
     resizeQueued = false;
     const next = liveSize();
     if (next.width === viewport.width && next.height === viewport.height) return;
@@ -663,7 +677,7 @@ export async function startTypora(options = {}) {
       setTimeout(removeBootLoading, 5000);
     } catch { bootLoadingNode = null; }
   };
-  if (providedPlatform) {
+  if (providedPlatform && !hideBootLoading) {
     showBootLoading();
     try { platform.__showExitLoading = () => showBootLoading('正在返回游戏厅'); } catch { /* 平台对象不可写时靠原生 loading */ }
   }
@@ -676,10 +690,31 @@ export async function startTypora(options = {}) {
     viewport, compiled, backgroundImages,
     refresh() { forceLayout = true; forcePaint = true; forceUi = true; },
     resize: applyResize,
+    // 同进程切换接口：stop() 拆除本代（幂等）；showBootLoading 供切换器在加载分包期间
+    // 继续由本代画面顶住（无重启空窗、不用系统加载页）。
+    stop: () => stopBoot(),
+    showBootLoading: (label) => { if (!bootStopped) showBootLoading(label); },
+    get stopped() { return bootStopped; },
     get lastFrame() { return lastFrame; },
     get stats() { return { layouts, paints }; }
   };
   globalThis.__typora = app;
+
+  // 同进程切换拆除（集合入口切换器调用，stopBoot 声明提升供上方 app 字面量引用）：
+  // 先停本代全部循环与回调入口（bootStopped + token），再毁音频、回收两处上下文的 GL
+  // 对象。画布保留最后一帧（切换时为加载页），直到下一代首帧覆盖，无系统空窗。
+  function stopBoot() {
+    if (bootStopped) return;
+    bootStopped = true;
+    bootTokenObj.stopped = true;
+    try { removeBootLoading(); } catch { /* 加载节点已摘 */ }
+    try { if (platform && typeof platform.__deactivate === 'function') platform.__deactivate(); } catch { /* 音频拆除失败不挡切换 */ }
+    try { if (compat && typeof compat.disposeCompatGlContexts === 'function') compat.disposeCompatGlContexts(); } catch { /* 离屏上下文回收失败不挡切换 */ }
+    let disposed = 0;
+    try { if (renderer && typeof renderer.dispose === 'function') disposed = renderer.dispose(); } catch (error) { console.warn('[typora] renderer dispose 失败', error); }
+    if (globalThis.__typora === app) { try { globalThis.__typora = null; } catch { /* 全局不可写 */ } }
+    console.log('[typora] boot 已拆除 disposedGl=' + disposed);
+  }
 
   const scope = { ...booted.dom.globals, window: booted.dom.window, document: booted.dom.document };
   // wx：把实时视口注入游戏作用域。静态入口形参含 innerWidth/innerHeight 后游戏读到
@@ -718,6 +753,26 @@ export async function startTypora(options = {}) {
     if (shimWindow && typeof shimWindow.dispatchEvent === 'function') {
       scope.dispatchEvent = (event) => shimWindow.dispatchEvent(event);
     }
+    // window.setTimeout/setInterval 同理在本代窗口上再包一层检查：shim 窗口的定时器
+    // 委托全局setTimeout，NW realm 全局包装可能不生效时这一层仍挡得住（同进程切换）。
+    try {
+      if (shimWindow && typeof shimWindow.setTimeout === 'function') {
+        const rawST = shimWindow.setTimeout;
+        shimWindow.setTimeout = (fn, ms, ...args) => (bootStopped ? 0 : rawST(() => { if (!bootStopped) fn(...args); }, ms));
+      }
+      if (shimWindow && typeof shimWindow.setInterval === 'function') {
+        const rawSI = shimWindow.setInterval;
+        const rawCI = typeof shimWindow.clearInterval === 'function' ? shimWindow.clearInterval.bind(shimWindow) : null;
+        shimWindow.setInterval = (fn, ms, ...args) => {
+          let id = 0;
+          id = rawSI(() => {
+            if (bootStopped) { if (rawCI) rawCI(id); return; }
+            fn(...args);
+          }, ms);
+          return id;
+        };
+      }
+    } catch { /* 窗口不可写时靠全局包装兜底 */ }
     // history：裸用 history.replaceState 在 wx 里是 ReferenceError（盒子头开局在
     // session 建好后写 URL 抛错，catch 吞掉但 in-game 类没加上，菜单盖住对局）。
     // 小游戏没有地址栏，给 no-op 形状即可；真机返回大厅走 restartMiniProgram 不靠它。
@@ -949,7 +1004,10 @@ export async function startTypora(options = {}) {
     // 认领在游戏脚本执行期间发生（three 建上下文时判定全屏），故包装须在脚本
     // 执行前装好，是否真正驱动 paintFrame 由 directActive 在回调时决定。
     const platformRaf = scope.requestAnimationFrame;
-    const wrappedRaf = (cb) => platformRaf((ts) => {
+    const wrappedRaf = (cb) => {
+      if (bootStopped) return 0;
+      return platformRaf((ts) => {
+      if (bootStopped) return;
       if (directActive) {
         try {
           if (savedGlState) restoreGlState(savedGlState);
@@ -974,7 +1032,8 @@ export async function startTypora(options = {}) {
         paintFrame(ts);
       }
       return result;
-    });
+      });
+    };
     scope.requestAnimationFrame = wrappedRaf;
     if (scope.window) {
       try { scope.window.requestAnimationFrame = wrappedRaf; } catch { /* 只读 window 保持原样 */ }

@@ -864,7 +864,85 @@ function boxRadiiFor(sigma) {
   for (let index = 0; index < count; index += 1) radii.push(((index < mixed ? small : large) - 1) / 2);
   return radii.map((value) => Math.max(1, Math.round(value)));
 }
+// ---- GL 对象记账（同进程切换回收用）----
+// 渲染器与直绘模式下的 three 共用同一上下文；切换游戏（boot stop）时必须把本代在该
+// 上下文上建的所有纹理/缓冲/程序/FBO 删掉，否则每切一次漏一轮显存。createRectRenderer
+// 初始化时给上下文的 create*/delete* 装透明记账包装（同一上下文只装一次，模块级注册表），
+// dispose 时按原始方法逐个删除并还原方法本身。装不上（只读宿主对象）时静默跳过该方法。
+const GL_OBJECT_PAIRS = [
+  ['createTexture', 'deleteTexture', 'texture'],
+  ['createBuffer', 'deleteBuffer', 'buffer'],
+  ['createProgram', 'deleteProgram', 'program'],
+  ['createShader', 'deleteShader', 'shader'],
+  ['createFramebuffer', 'deleteFramebuffer', 'framebuffer'],
+  ['createRenderbuffer', 'deleteRenderbuffer', 'renderbuffer'],
+  ['createVertexArray', 'deleteVertexArray', 'vertexArray'],
+  ['createQuery', 'deleteQuery', 'query']
+];
+const glObjectTrackers = new WeakMap();
+function installGlMethod(gl, name, patched) {
+  try { Object.defineProperty(gl, name, { value: patched, writable: true, configurable: true }); } catch { /* 继续试赋值 */ }
+  if (gl[name] === patched) return true;
+  try { gl[name] = patched; } catch { /* 只读方法保持原样 */ }
+  return gl[name] === patched;
+}
+function trackGlObjects(gl) {
+  if (!gl || glObjectTrackers.has(gl)) return glObjectTrackers.get(gl) || null;
+  const sets = {};
+  const originals = {};
+  let wrappedAny = false;
+  for (const [createName, deleteName, key] of GL_OBJECT_PAIRS) {
+    if (typeof gl[createName] !== 'function') continue;
+    const rawCreate = gl[createName];
+    const rawDelete = typeof gl[deleteName] === 'function' ? gl[deleteName] : null;
+    sets[key] = new Set();
+    originals[createName] = rawCreate;
+    if (rawDelete) originals[deleteName] = rawDelete;
+    const trackedCreate = function (...args) {
+      const obj = rawCreate.apply(gl, args);
+      if (obj) sets[key].add(obj);
+      return obj;
+    };
+    if (!installGlMethod(gl, createName, trackedCreate)) continue;
+    wrappedAny = true;
+    if (rawDelete) {
+      const trackedDelete = function (...args) {
+        if (args[0]) sets[key].delete(args[0]);
+        return rawDelete.apply(gl, args);
+      };
+      installGlMethod(gl, deleteName, trackedDelete);
+    }
+  }
+  const state = wrappedAny ? { sets, originals } : null;
+  if (state) glObjectTrackers.set(gl, state);
+  return state;
+}
+function disposeGlObjects(gl) {
+  const state = gl ? glObjectTrackers.get(gl) : null;
+  if (!state) return 0;
+  glObjectTrackers.delete(gl);
+  // shaderCache 以 gl 为键缓存已编译 shader 对象：对象已被删除，缓存必须同步清，
+  // 否则下一代 boot 会拿着已删句柄去 attachShader（链接报 No compiled shaders）。
+  shaderCache.delete(gl);
+  let disposed = 0;
+  for (const [createName, deleteName, key] of GL_OBJECT_PAIRS) {
+    const rawDelete = state.originals[deleteName];
+    const set = state.sets[key];
+    if (rawDelete && set) {
+      for (const obj of set) {
+        try { rawDelete.call(gl, obj); disposed += 1; } catch { /* 已由持有者释放 */ }
+      }
+    }
+    if (set) set.clear();
+  }
+  for (const name of Object.keys(state.originals)) {
+    installGlMethod(gl, name, state.originals[name]);
+  }
+  return disposed;
+}
+
 export function createRectRenderer(gl, width, height, options = {}) {
+  trackGlObjects(gl);
   // 直绘合成（directPresent）：屏幕画布的默认帧缓冲里已有游戏画面（three 直接
   // 画在同上下文的上屏画布上），本帧 UI 画进离屏 FBO 后以预乘混合叠加呈现，
   // 省掉整张游戏画布纹理上传。清屏须透明、present 走混合四边形而非整屏 blit。
@@ -2585,6 +2663,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     texBase: TEX_BASE,
     setDirectPresent(value) { directPresent = !!value; },
     deleteTexture(texture) { if (texture) gl.deleteTexture(texture); },
+    /** 同进程切换拆除：删掉本上下文记账的全部 GL 对象并还原方法，返回删除计数。 */
+    dispose() { return disposeGlObjects(gl); },
     updateTexture,
     setBackgroundImages,
     createTexture,

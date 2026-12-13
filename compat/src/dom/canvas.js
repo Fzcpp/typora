@@ -78,7 +78,7 @@ const SOURCE_LAST = new Set([
 function WebGL2RenderingContextShim() {}
 Object.defineProperty(WebGL2RenderingContextShim, 'name', { value: 'WebGL2RenderingContext' });
 
-function patchGlContext(gl) {
+function patchGlContext(gl, track = true) {
   if (!gl || WRAPPED_CONTEXTS.has(gl)) return gl;
   // three 按 `typeof WebGL2RenderingContext !== "undefined" && gl.constructor.name === "WebGL2RenderingContext"`
   // 判定 WebGL2（新版 three 的 WebGLCapabilities）。小游戏 JSVM 没有 WebGL2RenderingContext
@@ -123,7 +123,75 @@ function patchGlContext(gl) {
     installPatchedMethod(gl, name, patched);
   }
   WRAPPED_CONTEXTS.set(gl, gl);
+  if (track) trackCompatGl(gl);
   return gl;
+}
+
+// ---- 离屏 GL 上下文记账（同进程切换回收）----
+// 节点画布的 GL 上下文（three 非直绘时的离屏画布）与主上下文 separate 计价：patch 时
+// 给 create*/delete* 装记账包装，boot 拆除时统一删除并还原（直绘共享的主上下文不走
+// 这里，由页面渲染器记账，见 src/gl/renderer.js）。
+const COMPAT_GL_PAIRS = [
+  ['createTexture', 'deleteTexture', 'texture'],
+  ['createBuffer', 'deleteBuffer', 'buffer'],
+  ['createProgram', 'deleteProgram', 'program'],
+  ['createShader', 'deleteShader', 'shader'],
+  ['createFramebuffer', 'deleteFramebuffer', 'framebuffer'],
+  ['createRenderbuffer', 'deleteRenderbuffer', 'renderbuffer'],
+  ['createVertexArray', 'deleteVertexArray', 'vertexArray'],
+  ['createQuery', 'deleteQuery', 'query']
+];
+const compatGlTrackers = new Map();
+function trackCompatGl(gl) {
+  if (!gl || compatGlTrackers.has(gl)) return;
+  const sets = {};
+  const originals = {};
+  let wrappedAny = false;
+  for (const [createName, deleteName, key] of COMPAT_GL_PAIRS) {
+    if (typeof gl[createName] !== 'function') continue;
+    const rawCreate = gl[createName];
+    const rawDelete = typeof gl[deleteName] === 'function' ? gl[deleteName] : null;
+    sets[key] = new Set();
+    originals[createName] = rawCreate;
+    if (rawDelete) originals[deleteName] = rawDelete;
+    const trackedCreate = function (...args) {
+      const obj = rawCreate.apply(gl, args);
+      if (obj) sets[key].add(obj);
+      return obj;
+    };
+    if (!installPatchedMethod(gl, createName, trackedCreate)) continue;
+    wrappedAny = true;
+    if (rawDelete) {
+      const trackedDelete = function (...args) {
+        if (args[0]) sets[key].delete(args[0]);
+        return rawDelete.apply(gl, args);
+      };
+      installPatchedMethod(gl, deleteName, trackedDelete);
+    }
+  }
+  if (wrappedAny) compatGlTrackers.set(gl, { sets, originals });
+}
+
+/** 删掉全部 compat 离屏上下文记账的 GL 对象并还原方法，返回删除计数。 */
+export function disposeCompatGlContexts() {
+  let disposed = 0;
+  for (const [gl, state] of compatGlTrackers) {
+    for (const [, deleteName, key] of COMPAT_GL_PAIRS) {
+      const rawDelete = state.originals[deleteName];
+      const set = state.sets[key];
+      if (rawDelete && set) {
+        for (const obj of set) {
+          try { rawDelete.call(gl, obj); disposed += 1; } catch { /* 已释放 */ }
+        }
+      }
+      if (set) set.clear();
+    }
+    for (const name of Object.keys(state.originals)) {
+      installPatchedMethod(gl, name, state.originals[name]);
+    }
+  }
+  compatGlTrackers.clear();
+  return disposed;
 }
 
 // 这些 2D 调用不改画布像素；其余调用都会让 toDataURL 的缓存失效。
@@ -422,7 +490,8 @@ export function createCanvasNode(platform, attrs = {}) {
       } catch {
         gl = null;
       }
-      if (gl) gl = patchGlContext(gl);
+      // 直绘认领的共享主上下文由页面渲染器记账回收，这里跳过避免双重记账/双重还原。
+      if (gl) gl = patchGlContext(gl, !node.attrs.directShared);
       // 记录真正的绘制次数：内容没变的画布不必每帧重新 texImage2D。
       if (gl) {
         for (const name of ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clear']) {

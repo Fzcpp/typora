@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, copyFileSync, writeFileSync, rmSync, statSync } from "node:fs";
 import { brotliCompressSync, gzipSync, constants as zlibConstants } from "node:zlib";
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -370,7 +371,7 @@ async function buildGameBundleFromSource(g) {
   return text;
 }
 
-function gameBodyLines(sourceText, id) {
+function gameBodyLines(sourceText, id, paths) {
   return [
     // async：部分游戏入口带顶层 await（如 metro-dash），内联进普通函数会语法错误；
     // boot 以 await runGame(scope) 方式调用，async 内层函数天然兼容。
@@ -380,13 +381,22 @@ function gameBodyLines(sourceText, id) {
     "function __typoraRunGame(scope) {",
     "  return __typoraRunGameInner(" + GAME_SCOPE_NAMES.map((name) => "scope[" + JSON.stringify(name) + "]").join(", ") + ");",
     "}",
-    "startWxGame({",
-    "  wasmUrl: " + JSON.stringify("./" + wasmAssetName) + ",",
-    "  compiledUrl: " + JSON.stringify("./games/" + id + "/compiled.json.gz") + ",",
-    "  scriptUrl: " + JSON.stringify("./games/" + id + "/game.iife.js") + ",",
-    "  packageRoot: " + JSON.stringify("games/" + id) + ",",
-    "  runGame: __typoraRunGame",
-    "}).catch((error) => { console.error('[typora-wx] 启动失败', error); });"
+    // 可重入启动器：模块只导出函数，同进程切换时每次调用都真正重启本款游戏
+    // （require 缓存不会重跑顶层自动启动，所以不再在顶层自动 startWxGame）。
+    "module.exports = function (typoraOpts) {",
+    "  typoraOpts = typoraOpts || {};",
+    "  return startWxGame({",
+    "    wasmUrl: " + JSON.stringify("./" + wasmAssetName) + ",",
+    "    compiledUrl: " + JSON.stringify((paths && paths.compiledUrl) || ("./games/" + id + "/compiled.json.gz")) + ",",
+    "    scriptUrl: " + JSON.stringify((paths && paths.scriptUrl) || ("./games/" + id + "/game.iife.js")) + ",",
+    "    packageRoot: " + JSON.stringify((paths && paths.packageRoot) || ("games/" + id)) + ",",
+    "    runGame: __typoraRunGame,",
+    "    bootToken: typoraOpts.bootToken || null,",
+    "    platformHooks: typoraOpts.platformHooks || null,",
+    "    registerWxListeners: typoraOpts.registerWxListeners,",
+    "    hideBootLoading: typoraOpts.hideBootLoading === true",
+    "  });",
+    "};"
   ];
 }
 
@@ -447,221 +457,115 @@ writeFileSync(path.join(distDir, wasmAssetName), config.wasmBr
   ? brotliCompressSync(wasmBytes, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 } })
   : wasmBytes);
 
-// ---- 主包启动器 + 大厅（2D canvas，只在无 query 时占用；选游戏后 restart 到分包） ----
+// ---- 大厅页（GL/DOM）：同进程切换要求大厅不占用主画布的 2d 上下文，大厅本身即一个 typora boot 页 ----
+const LOBBY_COLORS = ["#7bc96f", "#4f9ccb", "#ef8b4a", "#a983e8", "#e35d5d", "#f3c94f", "#62b35e", "#4f8fd0", "#caa14e", "#8fcbe8"];
+const lobbyEsc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function buildLobby() {
+  const lobbySrcDir = path.join(distDir, ".lobby-src");
+  const lobbyWebDir = path.join(distDir, ".lobby-web");
+  mkdirSync(lobbySrcDir, { recursive: true });
+  const tiles = builtGames.map((g, i) => `    <button class="tile" data-game="${g.id}" style="background:${LOBBY_COLORS[i % LOBBY_COLORS.length]}"><span class="tile-name">${lobbyEsc(g.title)}</span></button>`).join("\n");
+  writeFileSync(path.join(lobbySrcDir, "index.html"), `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>游戏厅</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div class="lobby">
+  <div class="lobby-head">LOWPOLY 游戏厅</div>
+  <div class="lobby-sub">${builtGames.length} 款小游戏 · 点选进入</div>
+  <div class="tiles">
+${tiles}
+  </div>
+</div>
+<script src="./lobby.js"></script>
+</body>
+</html>
+`, "utf8");
+  writeFileSync(path.join(lobbySrcDir, "styles.css"), `* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: #0c1f1a; }
+body { font-family: sans-serif; color: #ffffff; }
+.lobby { padding: max(46px, env(safe-area-inset-top)) 18px 18px; }
+.lobby-head { font-size: 26px; font-weight: 700; letter-spacing: 2px; text-align: center; }
+.lobby-sub { margin-top: 8px; font-size: 13px; color: rgba(255,255,255,.65); text-align: center; }
+.tiles { margin-top: 22px; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.tile { height: 120px; border: 0; border-radius: 16px; padding: 14px 10px; overflow: hidden; }
+.tile-name { display: block; font-size: 15px; font-weight: 700; color: #14231b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+`, "utf8");
+  writeFileSync(path.join(lobbySrcDir, "lobby.js"), `(function () {
+  var tiles = document.querySelectorAll('.tile');
+  for (var i = 0; i < tiles.length; i++) {
+    (function (el) {
+      el.addEventListener('click', function () {
+        var id = el.getAttribute('data-game');
+        if (id && window.parent && typeof window.parent.postMessage === 'function') {
+          window.parent.postMessage({ type: 'typora:launch-game', game: id }, '*');
+        }
+      });
+    })(tiles[i]);
+  }
+})();
+`, "utf8");
+  execFileSync(process.execPath, [path.join(root, "compat", "tools", "build-game.mjs"), "lobby", "--src", lobbySrcDir, "--out", lobbyWebDir, "--viewport", "390x844"], { stdio: "inherit" });
+  mkdirSync(path.join(distDir, "lobby"), { recursive: true });
+  const lobbyCompiled = JSON.parse(readFileSync(path.join(lobbyWebDir, "compiled.json"), "utf8"));
+  writeFileSync(path.join(distDir, "lobby", "compiled.json.gz"), gzipSync(Buffer.from(JSON.stringify(encodeCompiled(lobbyCompiled)), "utf8"), { level: 9 }));
+  const lobbyBundleText = readFileSync(path.join(lobbyWebDir, "game.iife.js"), "utf8");
+  const lobbyWrapperText = [
+    "// 由 typora/tools/build-collection.mjs 生成（大厅入口），不要手改。",
+    "const { startWxGame } = require(\"../shared/typora.js\");",
+    ...gameBodyLines(lobbyBundleText, "lobby", { compiledUrl: "./lobby/compiled.json.gz", scriptUrl: "./lobby/game.iife.js", packageRoot: "lobby" }),
+    ""
+  ].join("\n");
+  let lobbyWrapperOut = lobbyWrapperText;
+  if (config.minify) {
+    try {
+      lobbyWrapperOut = transformSync(lobbyWrapperText, { minify: true, target: "es2018", legalComments: "none" }).code + "\n";
+    } catch (error) {
+      console.warn(`[collection] lobby: wrapper minify 失败，输出未压缩版本（${error && error.message ? error.message : error}）`);
+    }
+  }
+  writeFileSync(path.join(distDir, "lobby", "game.js"), lobbyWrapperOut, "utf8");
+  rmSync(lobbySrcDir, { recursive: true, force: true });
+  rmSync(lobbyWebDir, { recursive: true, force: true });
+}
+buildLobby();
+
+// ---- 主包启动器（同进程切换入口：大厅与各游戏依次 boot，无 restartMiniProgram）----
 const lobbyGames = builtGames.map((g) => ({ id: g.id, title: g.title }));
 writeFileSync(path.join(distDir, "game.js"), `
 (function () {
   var GAMES = ${JSON.stringify(lobbyGames)};
+  var STARTERS = {
+    lobby: function () { return require("./lobby/game.js"); }${builtGames.map((g) => `,\n    ${JSON.stringify(g.id)}: function () { return require("./games/${g.id}/game.js"); }`).join("")}
+  };
+  var initial = { kind: "lobby", id: null };
   var query = {};
   try {
     var opts = typeof wx !== "undefined" && wx.getLaunchOptionsSync ? wx.getLaunchOptionsSync() : null;
     query = (opts && opts.query) || {};
   } catch (e) { query = {}; }
-  function gameTitleOf(id) {
-    for (var i = 0; i < GAMES.length; i++) if (GAMES[i].id === id) return GAMES[i].title || id;
-    return id;
-  }
-  // 点选瞬间（旧进程）：大厅画布上画品牌加载页给即时反馈；重启后由原生 loading
-  // 兜住分包加载空窗，分包起来后共享 boot 的品牌加载节点接棒到首帧。
-  var lobbyCtx = null;
-  var lobbyW = 0;
-  var lobbyH = 0;
-  function drawLoadingPage(id) {
-    if (!lobbyCtx || !lobbyW || !lobbyH) return;
-    try {
-      var grad = lobbyCtx.createLinearGradient(0, 0, 0, lobbyH);
-      grad.addColorStop(0, "#16322c");
-      grad.addColorStop(1, "#0c1f1a");
-      lobbyCtx.fillStyle = grad;
-      lobbyCtx.fillRect(0, 0, lobbyW, lobbyH);
-      lobbyCtx.fillStyle = "#ffffff";
-      lobbyCtx.font = "bold 28px sans-serif";
-      lobbyCtx.textAlign = "center";
-      lobbyCtx.fillText(String(gameTitleOf(id)), lobbyW / 2, lobbyH * 0.42);
-      lobbyCtx.font = "15px sans-serif";
-      lobbyCtx.fillStyle = "rgba(255,255,255,.75)";
-      lobbyCtx.fillText("正在进入，请稍候…", lobbyW / 2, lobbyH * 0.42 + 34);
-      lobbyCtx.strokeStyle = "#7bc96f";
-      lobbyCtx.lineWidth = 5;
-      lobbyCtx.lineCap = "round";
-      lobbyCtx.beginPath();
-      lobbyCtx.arc(lobbyW / 2, lobbyH * 0.42 + 96, 22, -Math.PI * 0.4, Math.PI * 1.1);
-      lobbyCtx.stroke();
-    } catch (e) { /* 加载页绘制失败不挡重启 */ }
-  }
-  function loadGame(id) {
-    console.log("[typora] 加载分包 " + id);
-    var task = wx.loadSubpackage({
-      name: id,
-      success: function () { console.log("[typora] 分包加载完成 " + id); },
-      fail: function (error) { console.error("[typora] 分包加载失败 " + id, error); try { if (wx.hideLoading) wx.hideLoading(); } catch (e) { /* 忽略 */ } showLobby(); }
-    });
-    if (task && task.onProgressUpdate) {
-      task.onProgressUpdate(function (res) { if (res && res.progress >= 100) console.log("[typora] 分包下载完成 " + id); });
-    }
-  }
-  function startGame(id) {
-    console.log("[typora] 选择游戏 " + id);
-    drawLoadingPage(id);
-    // query 在部分环境（模拟器重启）可能丢失，选中游戏同时写 storage 交接，启动时读后即清。
-    try { wx.setStorageSync("__typora_game__", id); } catch (e) { /* 存储不可用时只靠 query */ }
-    if (typeof wx !== "undefined" && wx.restartMiniProgram) {
-      wx.restartMiniProgram({
-        query: { game: id },
-        fail: function () { loadGame(id); }
-      });
-    } else {
-      loadGame(id);
-    }
-  }
-  function showLobby() {
-    // 回大厅路径：收掉返回时亮起的原生 loading（游戏进程的 boot 摘除只在新进程里不执行）
-    try { if (typeof wx !== "undefined" && wx.hideLoading) wx.hideLoading(); } catch (e) { /* 无原生 loading 时忽略 */ }
-    var info = wx.getSystemInfoSync();
-    var W = info.windowWidth || 390;
-    var H = info.windowHeight || 844;
-    var DPR = info.pixelRatio || 1;
-    var canvas = wx.createCanvas();
-    canvas.width = Math.round(W * DPR);
-    canvas.height = Math.round(H * DPR);
-    var ctx = canvas.getContext("2d");
-    ctx.scale(DPR, DPR);
-    lobbyCtx = ctx;
-    lobbyW = W;
-    lobbyH = H;
-    var COLORS = ["#7bc96f", "#4f9ccb", "#ef8b4a", "#a983e8", "#e35d5d", "#f3c94f", "#62b35e", "#4f8fd0", "#caa14e", "#8fcbe8"];
-    var scrollY = 0;
-    var tiles = [];
-    function roundRect(x, y, w, h, r) {
-      ctx.beginPath();
-      ctx.moveTo(x + r, y);
-      ctx.arcTo(x + w, y, x + w, y + h, r);
-      ctx.arcTo(x + w, y + h, x, y + h, r);
-      ctx.arcTo(x, y + h, x, y, r);
-      ctx.arcTo(x, y, x + w, y, r);
-      ctx.closePath();
-    }
-    function layout() {
-      tiles = [];
-      var margin = 16;
-      var gap = 12;
-      var cols = 2;
-      var tileW = (W - margin * 2 - gap * (cols - 1)) / cols;
-      var tileH = 118;
-      var top = 96;
-      for (var i = 0; i < GAMES.length; i++) {
-        var col = i % cols;
-        var row = Math.floor(i / cols);
-        tiles.push({ id: GAMES[i].id, title: GAMES[i].title, x: margin + col * (tileW + gap), y: top + row * (tileH + gap), w: tileW, h: tileH, color: COLORS[i % COLORS.length] });
-      }
-      return top + Math.ceil(GAMES.length / cols) * (tileH + gap);
-    }
-    function draw() {
-      var contentH = layout();
-      var grad = ctx.createLinearGradient(0, 0, 0, H);
-      grad.addColorStop(0, "#16322c");
-      grad.addColorStop(1, "#0c1f1a");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, W, H);
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "bold 26px sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText("LOWPOLY 游戏厅", W / 2, 58);
-      ctx.font = "14px sans-serif";
-      ctx.fillStyle = "rgba(255,255,255,.75)";
-      ctx.fillText(GAMES.length + " 款小游戏 · 点选即玩", W / 2, 82);
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 92, W, H - 92);
-      ctx.clip();
-      ctx.translate(0, -scrollY);
-      for (var i = 0; i < tiles.length; i++) {
-        var t = tiles[i];
-        ctx.fillStyle = t.color;
-        roundRect(t.x, t.y, t.w, t.h, 14);
-        ctx.fill();
-        ctx.fillStyle = "rgba(0,0,0,.82)";
-        var label = String(t.title || t.id);
-        var fontSize = 17;
-        ctx.font = "bold " + fontSize + "px sans-serif";
-        while (fontSize > 11 && ctx.measureText(label).width > t.w - 16) {
-          fontSize -= 1;
-          ctx.font = "bold " + fontSize + "px sans-serif";
-        }
-        while (label.length > 1 && ctx.measureText(label).width > t.w - 16) label = label.slice(0, -1);
-        ctx.textAlign = "center";
-        ctx.fillText(label, t.x + t.w / 2, t.y + t.h / 2 + 6);
-      }
-      ctx.restore();
-      if (contentH > H - 92) {
-        var barH = Math.max(40, (H - 92) * (H - 92) / contentH);
-        var barY = 92 + (H - 92 - barH) * (scrollY / Math.max(1, contentH - (H - 92)));
-        ctx.fillStyle = "rgba(255,255,255,.35)";
-        roundRect(W - 10, barY, 4, barH, 2);
-        ctx.fill();
-      }
-    }
-    function hit(x, y) {
-      var yy = y + scrollY;
-      for (var i = 0; i < tiles.length; i++) {
-        var t = tiles[i];
-        if (x >= t.x && x <= t.x + t.w && yy >= t.y && yy <= t.y + t.h) return t.id;
-      }
-      return null;
-    }
-    var lastY = 0;
-    var startX = 0;
-    var startY = 0;
-    var moved = false;
-    wx.onTouchStart(function (res) {
-      var touch = res.touches && res.touches[0];
-      if (!touch) return;
-      startX = touch.clientX;
-      startY = touch.clientY;
-      lastY = touch.clientY;
-      moved = false;
-    });
-    wx.onTouchMove(function (res) {
-      var touch = res.touches && res.touches[0];
-      if (!touch) return;
-      var dy = touch.clientY - lastY;
-      if (Math.abs(dy) > 2) moved = true;
-      if (moved) {
-        var contentH = layout();
-        var maxScroll = Math.max(0, contentH - (H - 92));
-        scrollY = Math.min(maxScroll, Math.max(0, scrollY - dy));
-        lastY = touch.clientY;
-        draw();
-      }
-    });
-    wx.onTouchEnd(function (res) {
-      if (moved) return;
-      var touch = (res.changedTouches && res.changedTouches[0]) || (res.touches && res.touches[0]);
-      var tx = touch ? touch.clientX : startX;
-      var ty = touch ? touch.clientY : startY;
-      var id = hit(tx, ty);
-      console.log("[typora] lobby tap " + tx + "," + ty + " -> " + id);
-      if (id) startGame(id);
-    });
-    draw();
-  }
-  var requested = query.game || query.target;
+  var requested = query.game || query.target || "";
   if (!requested) {
+    // 旧构建经 storage 交接的选中态只在升级首启生效一次，读后即清（同进程切换后不再写）。
     try {
       requested = wx.getStorageSync("__typora_game__") || "";
       if (requested) wx.removeStorageSync("__typora_game__");
     } catch (e) { requested = ""; }
   }
-  console.log("[typora] launch game=" + (requested || "(lobby)"));
-  var known = false;
-  for (var i = 0; i < GAMES.length; i++) if (GAMES[i].id === requested) known = true;
-  if (typeof wx === "undefined" || typeof wx.loadSubpackage !== "function") {
-    console.error("[typora] 当前环境不支持 wx.loadSubpackage");
-  } else if (known) {
-    loadGame(requested);
-  } else {
-    showLobby();
+  for (var i = 0; i < GAMES.length; i++) {
+    if (GAMES[i].id === requested) initial = { kind: "game", id: requested };
   }
+  console.log("[typora] launch game=" + (initial.kind === "game" ? initial.id : "(lobby)"));
+  var collection = require("./shared/typora.js").startWxCollection({
+    games: GAMES,
+    initial: initial,
+    loadStarter: function (kind, id) { return kind === "lobby" ? STARTERS.lobby() : STARTERS[id](); }
+  });
+  if (typeof globalThis !== "undefined") globalThis.__typoraCollection = collection;
 })();
 `.trim() + "\n", "utf8");
 
@@ -683,12 +587,12 @@ writeFileSync(path.join(distDir, "code.fortify.config.json"), JSON.stringify({
   watermark: { name: "水印保护", files: builtGames.map((g) => `games/${g.id}/game.js`) },
   obfuscation: {
     name: "代码混淆",
-    tasks: [{ level: 3, files: [...builtGames.map((g) => `games/${g.id}/game.js`), "shared/typora.js"] }]
+    tasks: [{ level: 3, files: [...builtGames.map((g) => `games/${g.id}/game.js`), "shared/typora.js", "lobby/game.js"] }]
   }
 }, null, 2) + "\n", "utf8");
 
 // ---- 体积汇报 ----
-const mainBytes = statSync(path.join(distDir, "game.js")).size + statSync(sharedFile).size + (existsSync(sharedThreeFile) ? statSync(sharedThreeFile).size : 0) + statSync(path.join(distDir, wasmAssetName)).size;
+const mainBytes = statSync(path.join(distDir, "game.js")).size + statSync(sharedFile).size + (existsSync(sharedThreeFile) ? statSync(sharedThreeFile).size : 0) + statSync(path.join(distDir, wasmAssetName)).size + dirBytes(path.join(distDir, "lobby"));
 let totalBytes = mainBytes;
 console.log("[collection] → " + distDir);
 console.log("  main      " + kb(mainBytes) + " (launcher + shared runtime/three/wasm)");

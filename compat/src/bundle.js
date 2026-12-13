@@ -13,3 +13,4 @@ export { createInput } from './ui/events.js';
 export { createInput as createInputEvents } from './ui/events.js';
 export { transformMatrix, transformOrigin } from './css/transform.js';
 export { tickAnimations } from './ui/animation.js';
+export { disposeCompatGlContexts } from './dom/canvas.js';

@@ -14,8 +14,16 @@ import { startTypora } from "./boot.js";
 export async function startWxGame(options = {}) {
   const wx = options.wx || globalThis.wx;
   if (!wx) throw new Error("[wx-entry] 没有 wx 对象（不在小游戏环境？）");
-  const globals = installWxGlobals(wx, options);
-  const platform = createWxPlatform({ wx });
+  // 同进程切换的代次令牌：平台、全局定时器包装、boot 三方共用同一对象；
+  // boot.stop() 置 stopped 后本代一切回调失效。单游戏构建也会拿到自己的令牌（永不触发）。
+  const bootToken = options.bootToken || { stopped: false };
+  const globals = installWxGlobals(wx, { ...options, bootToken });
+  const platform = createWxPlatform({
+    wx,
+    bootToken,
+    hooks: options.platformHooks || null,
+    registerWxListeners: options.registerWxListeners
+  });
   return startTypora({
     platform,
     compat,
@@ -23,10 +31,113 @@ export async function startWxGame(options = {}) {
     wasmUrl: options.wasmUrl || "./layout_kernel.wasm",
     compiledUrl: options.compiledUrl || "./compiled.json",
     scriptUrl: options.scriptUrl || "./game.iife.js",
+    bootToken,
+    hideBootLoading: options.hideBootLoading === true,
     // build-wx 生成的入口把游戏源码静态内联成 runGame(scope)：小游戏包内 .js
     // 读不了文件、JSVM 又禁用 Function/eval，字符串执行不可行（真机实测）。
     runGame: options.runGame || null
   });
+}
+
+function loadSubpackageAsync(wx, id) {
+  return new Promise((resolve, reject) => {
+    if (typeof wx.loadSubpackage !== 'function') { resolve(); return; }
+    const task = wx.loadSubpackage({
+      name: id,
+      success: () => resolve(),
+      fail: (error) => reject(error)
+    });
+    if (task && typeof task.then === 'function') task.then(resolve, reject);
+  });
+}
+
+/**
+ * 集合切换器（同进程，无 restartMiniProgram）：大厅与各游戏依次经 typora boot 运行，
+ * 切换时先在本代画面上亮起品牌加载页并等待分包就绪，再拆旧 boot（停循环/停代次/
+ * 回收 GL）启动新代——全程无系统启动页空窗。wx 触摸/生命周期监听只在本入口注册一次，
+ * 分发到当前代平台（已拆除代的 __wxTouch 经 token 守卫直接no-op）。
+ */
+export function startWxCollection(options = {}) {
+  const wx = options.wx || globalThis.wx;
+  if (!wx) throw new Error("[wx-entry] 没有 wx 对象（不在小游戏环境？）");
+  const games = Array.isArray(options.games) ? options.games : [];
+  const titleOf = (id) => {
+    const hit = games.find((g) => g.id === id);
+    return (hit && hit.title) || id;
+  };
+  let current = null; // { app, kind, id, platform }
+  let switching = false;
+
+  const dispatchTouch = (type) => (event) => {
+    const p = current && current.platform;
+    if (p && typeof p.__wxTouch === 'function') p.__wxTouch(type, event);
+  };
+  if (typeof wx.onTouchStart === 'function') wx.onTouchStart(dispatchTouch('touchstart'));
+  if (typeof wx.onTouchMove === 'function') wx.onTouchMove(dispatchTouch('touchmove'));
+  if (typeof wx.onTouchEnd === 'function') wx.onTouchEnd(dispatchTouch('touchend'));
+  if (typeof wx.onTouchCancel === 'function') wx.onTouchCancel(dispatchTouch('touchend'));
+  if (typeof wx.onShow === 'function') wx.onShow((event) => { if (current && current.platform) current.platform.__wxShow?.(event); });
+  if (typeof wx.onHide === 'function') wx.onHide(() => { if (current && current.platform) current.platform.__wxHide?.(); });
+
+  const hooks = {
+    onExitToLobby: () => { switchTo('lobby'); },
+    onLaunchGame: (id) => { if (id) switchTo('game', String(id)); }
+  };
+
+  async function startBoot(kind, id) {
+    const bootToken = { stopped: false };
+    const starter = options.loadStarter(kind, id);
+    if (typeof starter !== 'function') throw new Error('[typora-collection] 缺少启动器 ' + kind + '/' + id);
+    const app = await starter({
+      bootToken,
+      platformHooks: hooks,
+      registerWxListeners: false,
+      hideBootLoading: kind === 'lobby'
+    });
+    return app;
+  }
+
+  async function switchTo(kind, id) {
+    if (switching) return;
+    if (current && current.kind === kind && (kind === 'lobby' || current.id === id)) return;
+    switching = true;
+    try {
+      const label = kind === 'game'
+        ? '正在进入 ' + String(titleOf(id)).replace(/\s*·\s*typora\s*$/i, '').trim()
+        : '正在返回游戏厅';
+      try { if (current && current.app && typeof current.app.showBootLoading === 'function') current.app.showBootLoading(label); } catch { /* 加载页不可用时静默 */ }
+      // 分包加载在拆旧 boot 之前完成：等待期间加载页一直由旧代画面顶住。
+      if (kind === 'game') await loadSubpackageAsync(wx, id);
+      const prev = current;
+      current = null;
+      try { if (prev && prev.app && typeof prev.app.stop === 'function') prev.app.stop(); }
+      catch (error) { console.error('[typora] 上一代拆除失败', error); }
+      const app = await startBoot(kind, id);
+      current = { app, kind, id: kind === 'game' ? id : null, platform: app && app.platform };
+      console.log('[typora] 已进入 ' + (kind === 'game' ? id : 'lobby'));
+    } catch (error) {
+      console.error('[typora] 切换失败', kind, id, error);
+      if (!current) {
+        try {
+          const app = await startBoot('lobby');
+          current = { app, kind: 'lobby', id: null, platform: app && app.platform };
+        } catch (fallbackError) {
+          console.error('[typora] 回退大厅也失败', fallbackError);
+        }
+      }
+    } finally {
+      switching = false;
+    }
+  }
+
+  const initial = options.initial && options.initial.kind === 'game' && options.initial.id
+    ? options.initial
+    : { kind: 'lobby' };
+  switchTo(initial.kind, initial.id);
+  return {
+    switchTo,
+    getCurrent: () => current
+  };
 }
 
 export default startWxGame;

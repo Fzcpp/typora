@@ -2298,6 +2298,15 @@ export class UINode {
     const evt = event && typeof event === 'object' ? event : { type: String(event) };
     if (!evt.type) return true;
     if (evt.target == null) defineEventField(evt, 'target', this);
+    // 合成事件（平台触摸转 pointer、focus 等）是没有 preventDefault/stopPropagation 的
+    // 纯对象，游戏处理器里一句 e.preventDefault() 就会 TypeError 中断其余派发——
+    // 在派发入口统一补齐浏览器契约方法（真实 Event 实例原型自带，不受影响）。
+    if (typeof evt.preventDefault !== 'function') {
+      evt.preventDefault = function () { defineEventField(evt, 'defaultPrevented', true); };
+    }
+    if (typeof evt.stopPropagation !== 'function') {
+      evt.stopPropagation = function () { evt.cancelBubble = true; evt.propagationStopped = true; };
+    }
     const bubbles = evt.bubbles !== false;
     let node = this;
     let stopped = false;

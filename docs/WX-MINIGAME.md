@@ -205,7 +205,7 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 - **正式压缩组合（已接入构建开关）**：`node tools/build-wx.mjs <game> --subpackage --minify --wasm-br --shared-three`。① JS 由 esbuild minify（共享 runtime 与每游戏入口同一开关）；② `compiled.json` 进包时做词典编码（键换字母短码 + 重复长字符串表）再 gzip 一层（216 KB → 66 KB → 10,392 B），网页产物仍是明文 JSON，`boot.js` 对 `.gz` URL 走内置 inflate 解压后经 `decodeCompiled` 还原（单包/分包均生效，wx-smoke 与模拟器已验证）；③ wasm 先去 `name` 自定义段（约 49 KB），再用 Brotli 11 生成 `layout_kernel.wasm.br`（532 KB → 135 KB），运行时走 `WXWebAssembly.instantiate("*.wasm.br")` 原生解压；④ `--shared-three` 从游戏源码（`src/main.*`）重打游戏 bundle，`three` 及子路径 import 经插件 stub 指向主包 `shared/three.js`（全线 three 锁定 0.160.0，addons 按源码扫描自动并入共享模块）。正式样板实测：主包原始约 1,169,575 B（启动器 + minify 后共享 runtime 321,728 B（含 inflate）+ 共享 three 708,665 B + wasm.br 137,820 B）、羊分包原始 71,179 B（游戏代码 minify 后 44,775 B + gzip 后 compiled 10,392 B + assets 16,012 B），模拟器菜单→牌局→点牌入槽全流程通过。gzip 只作低版本回退，不进默认管线；JS 不做运行时解压执行。微信包 esbuild 目标统一 `es2018`：开发者工具关闭「将 JS 编译成 ES5」后预览校验按 ES2018 检查语法，ES2020 的 `?.`/`??` 会报 `Unexpected token .`（实测），必须在打包时编译掉；正式设置定为 ES5 关、SWC 开（不勾「不使用 SWC 编译脚本文件」），预览总包实测从 1,446,567 B 降到 1,241,540 B。
 - **加固配置已生成、执行待密钥**：分包 dist 根目录自动生成 `code.fortify.config.json`（每游戏 `game.js` Level 3 + 水印、共享 runtime Level 3）。实际加固需开发者工具插件或官方 CLI，并要求 MP 平台公钥与本地 `id_rsa.conf` 私钥配置（绝不进包、不进仓库）；执行前后必须做启动/帧率 A/B，未完成前不要把“已加固”写进发布结论。
 - **发布加固**：正式包在分包生成后按游戏走微信官方深度保护（核心代码 Level 3、水印），本地开发与自动门禁不跑加固；加固前后必须做启动/帧率 A/B。JS 代码包不做运行时解压执行（JSVM 禁 `Function`/`eval`）；wasm `.wasm.br` 路径已实测（见上）。
-- **集合版（N 合 1）**：`tools/build-collection.mjs` 一次构建全部游戏：主包为 2D 大厅启动器（竖屏两列平铺、支持滚动），点选后经 storage 交接 + `wx.restartMiniProgram` 重启并加载对应分包（重启会清空已占用 2D 上下文的画布，避免与游戏 WebGL 上下文冲突；query 在部分环境重启后不可靠，故同时写 storage）。每款游戏按 4.16 规则单独分包；共享 three 模式从各游戏 `src/main.*` 重打（扫描 `three/addons/*` 并入共享模块），入口带顶层 await 的游戏要求内层函数为 async（metro-dash）。皇室战争一度因共享重打版标题页全黑而用 `--site-bundle-games clash-royale` 回退携带着一份重复 three；真根因是 4.18 的作用域视口缺失与 rAF 时间戳（与 three 共享无关），修复后已改回共享 three（分包 2431KB→1843KB，总包省约 603KB，模拟器标题/对战复验通过），该排除项不再需要。
+- **集合版（N 合 1）**：`tools/build-collection.mjs` 一次构建全部游戏：主包为切换器入口 + GL 大厅页（DOM 两列平铺，经 typora boot 渲染、点选经 postMessage 交切换器；不再用 2D canvas 大厅——它会占住主画布的上下文类型）。切换全程同进程：切换器先在本代画面亮品牌加载页并等待分包加载，再拆除旧 boot（停循环/停代次/回收 GL 对象）启动新代，无 `wx.restartMiniProgram`、无系统启动页空窗；冷启直达游戏靠启动 query（旧版 storage 交接仅升级迁移时读一次即清）。单游戏构建（build-wx）仍保持旧重启语义不变。每款游戏按 4.16 规则单独分包；共享 three 模式从各游戏 `src/main.*` 重打（扫描 `three/addons/*` 并入共享模块），入口带顶层 await 的游戏要求内层函数为 async（metro-dash）。皇室战争一度因共享重打版标题页全黑而用 `--site-bundle-games clash-royale` 回退携带着一份重复 three；真根因是 4.18 的作用域视口缺失与 rAF 时间戳（与 three 共享无关），修复后已改回共享 three（分包 2431KB→1843KB，总包省约 603KB，模拟器标题/对战复验通过），该排除项不再需要。
 - **顶层 await 游戏的直绘激活时机**：认领可能发生在入口顶层 await 之后（先加载模型再建 renderer），单次检查会错过；`activateDirectIfClaimed` 每帧懒检查，认领到的同一帧切换直绘呈现。另直绘模式必须每帧重绘 UI（three 每帧清共用帧缓冲），跳过脏检查会闪烁——两项均为皇室实测闪烁的根因。
 - **多脚本入口打包**：compat `build-game` 按 HTML 中全部 `<script src>` 顺序生成临时入口依次 import 再打包（此前只打第一个脚本，盒子头的 `ui/*.js` + `demo/game-demo.js` 会丢掉 3D 代码只剩菜单文字）。
 - **盒子头/皇室模型不可见（待真机确认）**：盒子头（自建 canvas + PMREM）与皇室战争（EffectComposer + PMREM）在 NW 模拟器里只剩天空色/黑底、模型不可见，浏览器对照正常，Direct 与纹理两种模式同样如此；boot 启动日志已证明模拟器支持 `EXT_color_buffer_float`，排除 HalfFloat 扩展缺失。模型 GLB 均为无扩展纯几何（无 meshopt/draco/贴图），与羊模型同格式且羊能正常显示。sculta（wrong-nebula/sculta）是离线 Rust 建模引擎，只负责生成这些 GLB，运行时不依赖它，不要集成进小程序包。待真机预览确认模型是否出现，再决定是否深挖 composer/PMREM 在 JSVM 转译后的状态问题。
@@ -305,13 +305,16 @@ page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本
   本表登记，否则按明文入包视为构建违规。
 - 验收：构建报告分包体积 + 模拟器冒烟覆盖 GLB 游戏（clash 标题竞技场、boxhead 角色舞台、
   sheep 棋盘、random-dice 骰子面）确认透明解压路径无误；`tools/wx-smoke.mjs` 对单包构建同样生效。
-- 游戏切换加载界面（自有两段接力）：大厅点选瞬间在旧进程画布上画品牌加载页 → 重启后由
-  系统启动页兜底分包加载空窗 → 共享 boot 在保留树里挂品牌加载节点（spinner+游戏名，
-  游戏首帧后 450ms 摘除、5s 安全摘除兜底）。**不调原生 `wx.showLoading`**（用户拍板：
-  只留自有加载页，中途多一个微信小转圈样式不统一；空窗期由系统页+自有页覆盖）。
-  注意启动器不能在新进程用 2D 画布画加载页：那会占住首个画布的上下文类型，boot 的 GL
-  画布就成了离屏画布（机制见 4.18 作用域/视口条）。返回大厅对称：boot 品牌页先亮、延迟
-  一帧再重启，回大厅后启动器 `hideLoading` 收尾。
+- 游戏切换加载界面（同进程切换，自有单页接管）：切换器在大厅点选/游戏退出时先让当前 boot
+  亮起品牌加载页（`app.showBootLoading`）并等待分包加载完成，再拆除旧 boot 后启动新一代
+  boot（新 boot 自带加载节点在首帧前接棒，游戏首帧后 450ms 摘除、5s 安全摘除兜底）——
+  全程我们的页面顶住，没有重启、没有系统启动页、也不调原生 `wx.showLoading`（用户拍板：
+  只留自有加载页）。拆除纪律：`boot.stop()` 置代次 token 并停帧循环/wrappedRaf/paintFrame，
+  平台随之停触摸分发与音频（wx 监听由切换器单例注册、按代分发），全局定时器/rAF 包装按同一
+  token 过滤回调，GL 对象（渲染器与 three 共用上下文统一记账、compat 离屏上下文另行记账）
+  在切换时统一删除并还原方法；`shaderCache` 等以 gl 为键的模块级缓存必须同步失效，否则
+  下一代链接失败。注意 `wx.createCanvas()` 只有第一次返回上屏画布：平台模块级缓存首张
+  上屏画布供各代 boot 复用，节点画布仍须拿离屏画布。
 - 实测收益（2026-12-13）：GLB 81 个共 2.13MB → gzip 约 0.57MB；集合总包 6.04MB → 3.81MB
   （另一半来自盒子头改走共享 three：其入口在 `src/demo/gameDemo.ts`、UI 为独立经典脚本，
   构建扫描已支持该入口并把 ui 脚本作前置 import 一起重打；分包 983KB → 427KB）。
