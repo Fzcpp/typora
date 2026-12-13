@@ -233,24 +233,10 @@ export async function startTypora(options = {}) {
     };
   };
   const viewport = liveSize();
-  // 物理分辨率超采样倍率：画布后备缓冲按真实 DPR 建（逻辑坐标不变，渲染器内部放大像素面），
-  // 否则 390 宽的缓冲在 ~1080 宽的真机屏上被拉糊（文字/图标发虚）。上限 3x 且总像素 ≤340 万。
-  const computeRenderScale = () => {
-    let dpr = 0;
-    try {
-      const info = providedPlatform && typeof providedPlatform.getSystemInfoSync === 'function' ? providedPlatform.getSystemInfoSync() : null;
-      dpr = Number(info && info.pixelRatio) || 0;
-    } catch { /* 平台信息不可用时继续回退 */ }
-    if (!(dpr > 0)) { try { dpr = Number(window.devicePixelRatio) || 1; } catch { dpr = 1; } }
-    let s = Math.min(3, Math.max(1, dpr));
-    try {
-      const cap = Number(globalThis.wx && wx.getStorageSync && wx.getStorageSync('__typora_dpr_cap')) || 0;
-      if (cap > 0) s = Math.min(s, cap);
-    } catch { /* 无存储时按真实 DPR */ }
-    while (s > 1 && viewport.width * s * (viewport.height * s) > 3400000) s *= 0.9;
-    return s;
-  };
-  let renderScale = computeRenderScale();
+  // 后备缓冲保持逻辑分辨率（倍率 1）：真机+模拟器实测 wx 按后备缓冲 1:1 呈现到
+  // 屏幕，放大后备缓冲会让整幅画面变大超出屏幕（物理分辨率超采样尝试已回退，见 docs）。
+  // 锐度靠字形图集 2x 栅格 + SVG 倍率栅格单独完成（不改变呈现尺寸）。
+  const renderScale = 1;
 
   // 1) 屏幕画布：整页可见面就是它。
   // 有平台（小游戏）时走 platform.createCanvas 拿上屏画布：模拟器 realm 里宿主
@@ -410,7 +396,7 @@ export async function startTypora(options = {}) {
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
   let scene = createScenePainter({
-    renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
+    renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: 2,
     transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
   });
   const bodyStyle = styleOfNode(root);
@@ -634,14 +620,13 @@ export async function startTypora(options = {}) {
     if (next.width === viewport.width && next.height === viewport.height) return;
     viewport.width = next.width;
     viewport.height = next.height;
-    renderScale = computeRenderScale();
     canvas.width = Math.max(1, Math.round(next.width * renderScale));
     canvas.height = Math.max(1, Math.round(next.height * renderScale));
     canvas.style.width = next.width + "px";
     canvas.style.height = next.height + "px";
     renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: directActive, scale: renderScale });
     scene = createScenePainter({
-      renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
+      renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: 2,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
     });
     // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。
