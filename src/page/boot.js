@@ -233,6 +233,24 @@ export async function startTypora(options = {}) {
     };
   };
   const viewport = liveSize();
+  // 物理分辨率超采样倍率：画布后备缓冲按真实 DPR 建（逻辑坐标不变，渲染器内部放大像素面），
+  // 否则 390 宽的缓冲在 ~1080 宽的真机屏上被拉糊（文字/图标发虚）。上限 3x 且总像素 ≤340 万。
+  const computeRenderScale = () => {
+    let dpr = 0;
+    try {
+      const info = providedPlatform && typeof providedPlatform.getSystemInfoSync === 'function' ? providedPlatform.getSystemInfoSync() : null;
+      dpr = Number(info && info.pixelRatio) || 0;
+    } catch { /* 平台信息不可用时继续回退 */ }
+    if (!(dpr > 0)) { try { dpr = Number(window.devicePixelRatio) || 1; } catch { dpr = 1; } }
+    let s = Math.min(3, Math.max(1, dpr));
+    try {
+      const cap = Number(globalThis.wx && wx.getStorageSync && wx.getStorageSync('__typora_dpr_cap')) || 0;
+      if (cap > 0) s = Math.min(s, cap);
+    } catch { /* 无存储时按真实 DPR */ }
+    while (s > 1 && viewport.width * s * (viewport.height * s) > 3400000) s *= 0.9;
+    return s;
+  };
+  let renderScale = computeRenderScale();
 
   // 1) 屏幕画布：整页可见面就是它。
   // 有平台（小游戏）时走 platform.createCanvas 拿上屏画布：模拟器 realm 里宿主
@@ -254,12 +272,12 @@ export async function startTypora(options = {}) {
   if (!canvas.style) canvas.style = { width: "", height: "", display: "" };
   // 同尺寸时不重设：给 canvas.width 赋值即使同值也会清空画布（规范行为），同进程
   // 切换时上一代最后一帧（加载页）要靠它顶住到本代首帧呈现为止。
-  const canvasW = Math.max(1, Math.round(viewport.width));
-  const canvasH = Math.max(1, Math.round(viewport.height));
+  const canvasW = Math.max(1, Math.round(viewport.width * renderScale));
+  const canvasH = Math.max(1, Math.round(viewport.height * renderScale));
   if (canvas.width !== canvasW) canvas.width = canvasW;
   if (canvas.height !== canvasH) canvas.height = canvasH;
-  canvas.style.width = canvas.width + "px";
-  canvas.style.height = canvas.height + "px";
+  canvas.style.width = viewport.width + "px";
+  canvas.style.height = viewport.height + "px";
   canvas.style.display = "block";
   if (!viaPlatform) document.body.appendChild(canvas);
   // WebGL2 优先；微信小游戏等只有 WebGL1 的环境自动降级（MSAA/blit 由渲染器按能力关闭）。
@@ -385,14 +403,14 @@ export async function startTypora(options = {}) {
   compat.setLayoutHost(() => runPendingLayout(false));
 
   // 4) 绘制换成 GL2。
-  let renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: false });
+  let renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: false, scale: renderScale });
   // 内联 SVG 的页面样式（类名 fill/stroke）：独立文档里没有页面 CSS，编译规则里
   // 的表现属性要注成 <style> 带进去（见 svg-markup.js 的 svgStyleTextOf）。
   const svgStyleText = svgStyleTextOf(compiled.rules || []);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
   let scene = createScenePainter({
-    renderer, viewport, styleOf: sceneStyleOf, svgStyleText,
+    renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
     transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
   });
   const bodyStyle = styleOfNode(root);
@@ -616,13 +634,14 @@ export async function startTypora(options = {}) {
     if (next.width === viewport.width && next.height === viewport.height) return;
     viewport.width = next.width;
     viewport.height = next.height;
-    canvas.width = next.width;
-    canvas.height = next.height;
+    renderScale = computeRenderScale();
+    canvas.width = Math.max(1, Math.round(next.width * renderScale));
+    canvas.height = Math.max(1, Math.round(next.height * renderScale));
     canvas.style.width = next.width + "px";
     canvas.style.height = next.height + "px";
-    renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: directActive });
+    renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: directActive, scale: renderScale });
     scene = createScenePainter({
-      renderer, viewport, styleOf: sceneStyleOf, svgStyleText,
+      renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
     });
     // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。

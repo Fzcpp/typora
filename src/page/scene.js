@@ -121,11 +121,12 @@ function treeHasDirty(node) {
   return false;
 }
 
-export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin, svgStyleText }) {
+export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin, svgStyleText, rasterScale }) {
+  const svgRasterScale = rasterScale ? Math.min(3, Math.max(1, Number(rasterScale) || 1)) : 2;
   if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
   }
-  const atlas = createGlyphAtlas();
+  const atlas = createGlyphAtlas({ rasterScale: Math.min(2, Math.max(1, Number(rasterScale) || 1)) });
   let textTexture = null;
   let textTextureVersion = -1;
   const imageCache = new Map();
@@ -305,8 +306,8 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   // 内联 SVG：序列化成独立文档当图片解码（图标/箭头类素材的常规形态）。
   // 栅格按布局尺寸 ×2：小图标放大时不糊；解码是异步的，未就绪这帧先按透明盒跳过。
   const bitmapForSvg = (node, style, geometry) => {
-    const w = Math.max(1, Math.min(2048, Math.round((geometry[2] || 0) * 2) || 1));
-    const h = Math.max(1, Math.min(2048, Math.round((geometry[3] || 0) * 2) || 1));
+    const w = Math.max(1, Math.min(2048, Math.round((geometry[2] || 0) * svgRasterScale) || 1));
+    const h = Math.max(1, Math.min(2048, Math.round((geometry[3] || 0) * svgRasterScale) || 1));
     const markup = svgMarkupOf(node, style, styleOfNode, { width: w, height: h, styleText: svgStyleText });
     if (!markup) return null;
     const entry = textureForImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(markup));

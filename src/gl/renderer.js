@@ -946,6 +946,11 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 直绘合成（directPresent）：屏幕画布的默认帧缓冲里已有游戏画面（three 直接
   // 画在同上下文的上屏画布上），本帧 UI 画进离屏 FBO 后以预乘混合叠加呈现，
   // 省掉整张游戏画布纹理上传。清屏须透明、present 走混合四边形而非整屏 blit。
+  // 物理分辨率超采样：着色器仍在逻辑坐标里算（u_canvas 传逻辑宽高），像素面（FBO/viewport/
+  // blit/scissor/拷贝）按 PS 放大——真机 DPR>1 时文字与图标不再被拉糊。PS=1 时与旧行为完全一致。
+  const PS = Math.min(3, Math.max(1, Number(options.scale) || 1));
+  const PW = Math.max(1, Math.round(width * PS));
+  const PH = Math.max(1, Math.round(height * PS));
   let directPresent = !!(options && options.directPresent);
   // 图层模式下颜色按预乘累积、alpha 必须用独立因子 (ONE, 1-srcA)。很多绘制分支
   // 会中途重设 blendFunc（阴影、组合成、裁剪），所以统一走这个 setter，否则
@@ -1071,7 +1076,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, targetW, targetH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, Math.round(targetW * PS), Math.round(targetH * PS), 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1097,7 +1102,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const backdropPass = (source, target, stepX, stepY, sigma) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, PW, PH);
     gl.disable(gl.BLEND);
     gl.useProgram(backdropProgram);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
@@ -1119,14 +1124,14 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const boxPass = (source, target, stepX, stepY, radius, targetW = width, targetH = height) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
-    gl.viewport(0, 0, targetW, targetH);
+    gl.viewport(0, 0, Math.round(targetW * PS), Math.round(targetH * PS));
     gl.disable(gl.BLEND);
     gl.useProgram(boxProgram);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, source);
     gl.uniform1i(boxTexLoc, TEX_BASE);
     gl.uniform2f(boxStepLoc, stepX / targetW, stepY / targetH);
-    gl.uniform1i(boxRadiusLoc, isGL2 ? radius : Math.min(radius, BOX_TAP_MAX));
+    gl.uniform1i(boxRadiusLoc, isGL2 ? Math.round(radius * PS) : Math.min(Math.round(radius * PS), BOX_TAP_MAX));
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(boxPos);
     gl.vertexAttribPointer(boxPos, 2, gl.FLOAT, false, 0, 0);
@@ -1165,7 +1170,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
         gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
         gl.bindTexture(gl.TEXTURE_2D, snapTexture);
-        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, PW, PH);
         backdropSnapGen = backdropGen;
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
@@ -1378,7 +1383,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, PW, PH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1407,7 +1412,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 圆角外的内容照画，表面上「没报错、像素差也不大」，但那是错的。
   const sceneStencil = gl.createRenderbuffer();
   gl.bindRenderbuffer(gl.RENDERBUFFER, sceneStencil);
-  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, PW, PH);
   gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
   gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, sceneStencil);
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
@@ -1438,10 +1443,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const framebuffer = gl.createFramebuffer();
     const color = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, color);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, width, height);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, PW, PH);
     const stencil = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, width, height);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, PW, PH);
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
@@ -1457,7 +1462,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     if (mainTarget === sceneTarget) return;
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, mainTarget.framebuffer);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, sceneTarget.framebuffer);
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.blitFramebuffer(0, 0, PW, PH, 0, 0, PW, PH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   };
 
@@ -1495,7 +1500,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.enableVertexAttribArray(tcPos);
     gl.vertexAttribPointer(tcPos, 2, gl.FLOAT, false, 0, 0);
     gl.uniform4f(tcRect, ...frame(rect));
-    gl.uniform2f(tcCanvas, width, height);
+    gl.uniform2f(tcCanvas, PW, PH);
     applyMatrix(tcMatrix, tcOrigin);
     gl.uniform2f(tcSize, rect[2], rect[3]);
     gl.uniform4f(tcUv, uv[0], uv[1], uv[2], uv[3]);
@@ -1683,7 +1688,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         const x1 = Math.min(width, Math.ceil(sx + sw));
         const y1 = Math.min(height, Math.ceil(sy + sh));
         if (x1 <= x0 || y1 <= y0) return;
-        gl.scissor(x0, height - y1, x1 - x0, y1 - y0);
+        gl.scissor(x0 * PS, PH - y1 * PS, (x1 - x0) * PS, (y1 - y0) * PS);
         insetFill(rect, tint, radii, { spread: 0, ox: 0, oy: 0, insets });
       };
       // 四个圆角区整块画：虚线在角上按周长只有 1~2 段，实画可避免断角。
@@ -1801,12 +1806,12 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const x1 = Math.min(width, Math.ceil(bounds[2] + marginX));
     const y1 = Math.min(height, Math.ceil(bounds[3] + marginY));
     gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(x0, height - y1, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+    gl.scissor(x0 * PS, PH - y1 * PS, Math.max(0, x1 - x0) * PS, Math.max(0, y1 - y0) * PS);
   };
 
   const shadowBlurPass = (source, destination, axis, pass, sigma) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, destination);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, PW, PH);
     gl.disable(gl.BLEND);
     const shaderProgram = pass.box ? boxProgram : backdropProgram;
     const position = pass.box ? boxPos : backdropPos;
@@ -1891,7 +1896,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     if (!isGL2 || msaaSamples <= 1) {
       const stencil = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, PW, PH);
       gl.bindFramebuffer(gl.FRAMEBUFFER, resolved.framebuffer);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1901,10 +1906,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const framebuffer = gl.createFramebuffer();
     const color = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, color);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, width, height);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, PW, PH);
     const stencil = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, width, height);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, PW, PH);
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
@@ -1914,7 +1919,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     if (!ok) {
       const single = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, single);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, width, height);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, PW, PH);
       gl.bindFramebuffer(gl.FRAMEBUFFER, resolved.framebuffer);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, single);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1927,7 +1932,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     if (!target || !target.msaa) return;
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.framebuffer);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.resolveFramebuffer);
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.blitFramebuffer(0, 0, PW, PH, 0, 0, PW, PH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   };
   const groupTargets = [];
@@ -1935,7 +1940,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   let drawTarget = mainTarget;
   const bindDrawTarget = () => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, PW, PH);
   };
   let maskProgram = null;
   const ensureMaskProgram = () => {
@@ -1972,7 +1977,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.disable(gl.SCISSOR_TEST);
     if (region) {
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(region[0], height - region[3], region[2] - region[0], region[3] - region[1]);
+      gl.scissor(region[0] * PS, PH - region[3] * PS, (region[2] - region[0]) * PS, (region[3] - region[1]) * PS);
     }
     bindDrawTarget();
     gl.enable(gl.BLEND);
@@ -1997,7 +2002,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const depth = groups.length;
     const target = groupTargets[depth] || (groupTargets[depth] = makeGroupTarget());
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, PW, PH);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     const level = { ...entry, target, baseTarget: drawTarget };
@@ -2082,7 +2087,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
 
   const composite = (texture) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, PW, PH);
     gl.enable(gl.BLEND);
     applyBlend();
     gl.useProgram(compositeProgram);
@@ -2185,7 +2190,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(shadowBlitPos);
     gl.vertexAttribPointer(shadowBlitPos, 2, gl.FLOAT, false, 0, 0);
-    gl.uniform4f(shadowBlitRect, region[0], region[1], region[0] + region[2], region[1] + region[3]);
+    gl.uniform4f(shadowBlitRect, region[0] * PS, region[1] * PS, (region[0] + region[2]) * PS, (region[1] + region[3]) * PS);
     gl.uniform2f(shadowBlitCanvas, width, height);
     gl.uniform1f(shadowBlitOpacity, opacity);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
@@ -2214,7 +2219,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     let entry = shadowCache.get(key);
     if (!entry) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
-      gl.viewport(0, 0, width, height);
+      gl.viewport(0, 0, PW, PH);
       gl.disable(gl.BLEND);
       gl.clearColor(tint[0], tint[1], tint[2], 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -2224,7 +2229,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       // 不裁的话，半透明背景会把暗阴影透上来（羊了个羊的面板背景是 92% 不透明渐变，
       // 面板内部实测被压暗 (5,6,4)）。
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
-      gl.viewport(0, 0, width, height);
+      gl.viewport(0, 0, PW, PH);
       gl.enable(gl.BLEND);
       // 按边框盒的覆盖率擦除，而不是二值清零：ZERO/ZERO 会把着色器算出的半像素
       // 覆盖整颗丢掉，外阴影的无模糊 spread 内沿就成了硬台阶（#28）。
@@ -2250,14 +2255,14 @@ export function createRectRenderer(gl, width, height, options = {}) {
       const texture = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, rw, rh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, rw * PS, rh * PS, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       // copyTexSubImage2D 用 GL 的左下原点：屏幕 y0..y1 对应 GL 行 (height-y1)..(height-y0)。
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
-      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x0, height - y1, rw, rh);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x0 * PS, PH - y1 * PS, rw * PS, rh * PS);
       entry = { texture, region: [x0, y0, rw, rh] };
       if (shadowCache.size >= SHADOW_CACHE_MAX) {
         const oldest = shadowCache.keys().next().value;
@@ -2283,7 +2288,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const beginLayer = (slot = 0) => {
     layerTarget = layerPools[slot] || (layerPools[slot] = makeGroupTarget());
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
-    gl.viewport(0, 0, width, height);
+    gl.viewport(0, 0, PW, PH);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.STENCIL_TEST);
     gl.clearColor(0, 0, 0, 0);
@@ -2321,19 +2326,19 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const [x, y, w, h] = region;
     if (!(w > 0 && h > 0)) return null;
     let texture = reuse || null;
-    if (!texture || texture.__w !== w || texture.__h !== h) {
+    if (!texture || texture.__w !== Math.round(w * PS) || texture.__h !== Math.round(h * PS)) {
       if (texture) gl.deleteTexture(texture);
       texture = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, Math.round(w * PS), Math.round(h * PS), 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       // 1:1 挪纹理：NEAREST 才不会引入一次额外滤波。
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      texture.__w = w;
-      texture.__h = h;
+      texture.__w = Math.round(w * PS);
+      texture.__h = Math.round(h * PS);
     }
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -2341,7 +2346,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     resolveGroupTarget(layerTarget);
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.resolveFramebuffer || layerTarget.framebuffer);
     // copyTexSubImage2D 用左下原点：屏幕 y 对应 GL 行 (height - y - h)。
-    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x, height - y - h, w, h);
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, Math.round(x * PS), Math.round(PH - (y + h) * PS), Math.round(w * PS), Math.round(h * PS));
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     return texture;
   };
@@ -2380,7 +2385,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const y0 = Math.max(0, Math.floor(minY));
     const x1 = Math.min(width, Math.ceil(maxX));
     const y1 = Math.min(height, Math.ceil(maxY));
-    gl.scissor(x0, height - y1, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+    gl.scissor(x0 * PS, PH - y1 * PS, Math.max(0, x1 - x0) * PS, Math.max(0, y1 - y0) * PS);
   };
 
   // 记住最近一次调用方设的裁剪链：draw() 里可能因为 opacity 组切换 FBO，
@@ -2578,7 +2583,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       ownGroupOrder.length = 0;
       drawTarget = mainTarget;
       gl.bindFramebuffer(gl.FRAMEBUFFER, mainTarget.framebuffer);
-      gl.viewport(0, 0, width, height);
+      gl.viewport(0, 0, PW, PH);
       // 基线状态重置：直绘共用上下文时 three 帧末可能留下 colorMask 关闭 /
       // scissor 开启等状态，不重置会让整帧绘制被掩膜丢弃（FBO 全透明）。
       gl.colorMask(true, true, true, true);
@@ -2626,7 +2631,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
           gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
           gl.disable(gl.DEPTH_TEST);
         } else {
-          gl.viewport(0, 0, width, height);
+          gl.viewport(0, 0, PW, PH);
         }
       }
       if (!directBlit) {
@@ -2644,10 +2649,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
       } else {
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, mainTarget.framebuffer);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-        gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        gl.blitFramebuffer(0, 0, PW, PH, 0, 0, PW, PH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, width, height);
+      gl.viewport(0, 0, PW, PH);
       gl.enable(gl.BLEND);
       applyBlend();
     },
@@ -2706,11 +2711,11 @@ export function createRectRenderer(gl, width, height, options = {}) {
           Math.min(width, Math.ceil(rect[0] + rect[2] + margin)), Math.min(height, Math.ceil(rect[1] + rect[3] + margin))
         ] : null;
         gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-        gl.viewport(0, 0, width, height);
+        gl.viewport(0, 0, PW, PH);
         gl.clearColor(0, 0, 0, 0);
         if (region) {
           gl.enable(gl.SCISSOR_TEST);
-          gl.scissor(region[0], height - region[3], region[2] - region[0], region[3] - region[1]);
+          gl.scissor(region[0] * PS, PH - region[3] * PS, (region[2] - region[0]) * PS, (region[3] - region[1]) * PS);
         }
         gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
         if (region) gl.disable(gl.SCISSOR_TEST);
@@ -2782,7 +2787,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
             inner[3]
           ];
           gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
-          gl.viewport(0, 0, width, height);
+          gl.viewport(0, 0, PW, PH);
           gl.disable(gl.BLEND);
           gl.clearColor(0, 0, 0, 0);
           gl.clear(gl.COLOR_BUFFER_BIT);
@@ -2828,7 +2833,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         if (clipText) {
           // 先把背景（颜色 + 渐变图层）画进离屏目标，再让字形按屏空间取色。
           gl.bindFramebuffer(gl.FRAMEBUFFER, textTarget.framebuffer);
-          gl.viewport(0, 0, width, height);
+          gl.viewport(0, 0, PW, PH);
           gl.clearColor(0, 0, 0, 0);
           gl.clear(gl.COLOR_BUFFER_BIT);
           const savedTint = currentOpacity;

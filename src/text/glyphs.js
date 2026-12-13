@@ -359,9 +359,13 @@ export function clipPaintColor(style = {}) {
 
 export function createGlyphAtlas(options = {}) {
   let page = Math.max(256, options.page || DEFAULT_PAGE);
+  // 栅格超采样：逻辑度量不变，画布后备按倍率放大并用 transform 缩放绘制坐标——
+  // 字形在图集里以 RAS 倍分辨率光栅化，UV 仍按逻辑页归一，渲染端放大到物理帧缓冲不再糊。
+  const RAS = Math.min(2, Math.max(1, Number(options.rasterScale) || 1));
+  const backingFor = (p) => Math.min(4096, Math.max(1, Math.round(p * RAS)));
   const canvas = document.createElement("canvas");
-  canvas.width = page;
-  canvas.height = page;
+  canvas.width = backingFor(page);
+  canvas.height = backingFor(page);
   // 图集画布必须挂进文档：脱离文档的 canvas 不吃元素上的 font-variant-numeric /
   // font-feature-settings（实测「111」恒为比例宽），挂上并藏起来后 tabular 等字形才真。
   // 挂 <html> 而不是 body：从真 DOM 建树的判定链路只走 body 子树，不会把画布排进版式。
@@ -378,6 +382,7 @@ export function createGlyphAtlas(options = {}) {
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#ffffff";
+    try { const s = backingFor(page) / page; ctx.setTransform(s, 0, 0, s, 0, 0); } catch { /* 无 transform 时按 1x 光栅 */ }
   };
   resetContext();
 
@@ -670,8 +675,8 @@ export function createGlyphAtlas(options = {}) {
     // 变成每帧重新光栅化（图集越大越贵）。
     if (overflow > 0 && page < MAX_PAGE) {
       page = Math.min(MAX_PAGE, page * 2);
-      canvas.width = page;
-      canvas.height = page;
+      canvas.width = backingFor(page);
+      canvas.height = backingFor(page);
       resetContext();
     }
     cells.clear();
