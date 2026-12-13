@@ -261,6 +261,28 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 composer 两路）、羊了个羊 wx-smoke 均正常；`npm test` 132/132、conformance 136/136、
 page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本节结论前先跑设备）。
 
+### 4.19 全量竖屏 UI 重排（2026-12-13）：改游戏源 + 按 390 重编管线
+
+集合定为**全部竖屏 390×844**，10 款游戏 UI 在各自游戏源码里重排（不是 typora 层覆盖），
+外加操作层改造（盒子头新增 `ui/touch-controls.js` 双摇杆触控层）。可复现的管线约定：
+
+- **改源位置**：每款游戏的入库源在仓库根目录（如 `ui/game.css`、`styles.css`、`game.html`），
+  `games/<id>/site/` 是被 gitignore 的部署副本（typora 构建读它）。改完入库源后把文件同步进
+  `site/` 对应位置再构建；只改 `site/` 副本不会入库、重跑游戏自身构建即被覆盖。
+- **网页版必须按竖屏视口重编**（媒体查询在编译期按冻结视口求值，默认烘焙 800×997 会把桌面规则
+  烧进产物）：`node tools/build-game.mjs <id> --out ../site/typora/<id> --viewport 390x844
+  --wasm ../layout_kernel.wasm --compat-prefix ../compat/src --runtime-prefix ../src`，
+  漏掉后三个参数时 boot 的 wasmUrl 会写成越出站点根的相对路径导致 404。
+- **竖屏 CSS 的可复用写法**：主容器显式锁宽（`width:100%`/`max-width`）、网格/flex 项加
+  `min-width:0`——内核在 flex 列里会按子项最大内容宽撑大单行交叉尺寸（实测 350px 容器量出
+  559/740px），显式宽度让修正走确定路径；flex 列里避免直接放 button 项量高（返回 0/NaN），
+  改块级堆叠。以上是内核既有行为的绕行，不是新契约。
+- **page-diff 改按竖屏比**：`node tools/page-diff.mjs --width 390 --height 844`。默认 800×997
+  与竖屏烘焙产物不可比（必然大面积假差异）；390 下的像素差主要来自背景 3D 演示动画相位，
+  以看图仲裁为准（羊菜单构图与原版一致，重的只是动画背景）。
+- 集合构建、同步微信工程、门禁（npm test / conformance / wx-smoke）照旧。
+  盒子头返回游戏厅走其既有 `lowpoly:exit` 接线，switch-lab 新增同款按钮。
+
 ## 5. 真机模拟器冒烟清单（建议门）
 
 工具链：微信开发者工具模拟器 + wechatide-skill（MCP 已连时优先用 MCP 工具；skill stub 的门禁/场景以其根入口为准，业务 scene 从 `skillPath` 读）。以下以 MCP 工具名记述。
