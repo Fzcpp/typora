@@ -127,12 +127,18 @@ export function createWxPlatform(options = {}) {
       if (message && message.type === 'lowpoly:exit') {
         console.log('[typora] 收到返回大厅消息，重启回大厅');
         try { wx.removeStorageSync('__typora_game__'); } catch { /* 存储不可用 */ }
+        // 返回大厅加载动画（与进入游戏对称）：先亮 boot 的品牌加载页 + 原生 loading
+        // 兜重启空窗，留一帧绘制时间再重启；回大厅后启动器 showLobby 会收掉原生提示。
+        try { if (typeof platform.__showExitLoading === 'function') platform.__showExitLoading(); } catch { /* 加载页不可用时靠原生 loading */ }
+        try { if (typeof wx.showLoading === 'function') wx.showLoading({ title: '返回大厅', mask: true }); } catch { /* 原生 loading 不可用时静默 */ }
         if (typeof wx.restartMiniProgram === 'function') {
-          wx.restartMiniProgram({
-            query: {},
-            success: () => console.log('[typora] 已重启回大厅'),
-            fail: (error) => console.error('[typora] 重启回大厅失败', error)
-          });
+          setTimeout(() => {
+            wx.restartMiniProgram({
+              query: {},
+              success: () => console.log('[typora] 已重启回大厅'),
+              fail: (error) => console.error('[typora] 重启回大厅失败', error)
+            });
+          }, 350);
           return true;
         }
       }

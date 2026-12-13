@@ -516,6 +516,8 @@ writeFileSync(path.join(distDir, "game.js"), `
     }
   }
   function showLobby() {
+    // 回大厅路径：收掉返回时亮起的原生 loading（游戏进程的 boot 摘除只在新进程里不执行）
+    try { if (typeof wx !== "undefined" && wx.hideLoading) wx.hideLoading(); } catch (e) { /* 无原生 loading 时忽略 */ }
     var info = wx.getSystemInfoSync();
     var W = info.windowWidth || 390;
     var H = info.windowHeight || 844;

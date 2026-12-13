@@ -545,7 +545,16 @@ export async function startTypora(options = {}) {
 
   // 微信端品牌加载页：只在 wx 装（网页版启动快且不受影响）。节点落在保留树末尾，
   // 由帧循环画出，spinner 用定时器转 transform（每次写入都会标记 paint 脏）。
-  if (providedPlatform) {
+  // 返回大厅时同一节点复用（wx 平台的 __showExitLoading 钩子），保持进入/返回的品牌一致性。
+  const showBootLoading = (labelText) => {
+    if (bootLoadingNode) {
+      try {
+        const labelEl = bootLoadingNode.children && bootLoadingNode.children[1];
+        if (labelEl && labelText) labelEl.textContent = labelText;
+      } catch { /* 标签更新失败保持原样 */ }
+      bootLoadingFirstPaintAt = 0;
+      return;
+    }
     try {
       const docEl = booted.dom.document;
       const wrap = docEl.createElement('div');
@@ -553,7 +562,7 @@ export async function startTypora(options = {}) {
       const label = docEl.createElement('div');
       const sub = docEl.createElement('div');
       const gameTitle = String((compiled.html && compiled.html.title) || compiled.game || '游戏').replace(/\s*·\s*typora\s*$/i, '').trim();
-      label.textContent = '正在进入 ' + (gameTitle || '游戏');
+      label.textContent = labelText || ('正在进入 ' + (gameTitle || '游戏'));
       sub.textContent = '首次进入稍慢，请稍候';
       wrap.style.position = 'fixed';
       wrap.style.left = '0';
@@ -597,6 +606,10 @@ export async function startTypora(options = {}) {
       // 避免加载页永久盖住游戏画面。
       setTimeout(removeBootLoading, 5000);
     } catch { bootLoadingNode = null; }
+  };
+  if (providedPlatform) {
+    showBootLoading();
+    try { platform.__showExitLoading = () => showBootLoading('正在返回游戏厅'); } catch { /* 平台对象不可写时靠原生 loading */ }
   }
 
   // 5) 跑游戏脚本：原版 bundle 在 shadow 掉 DOM 全局的函数作用域里执行。
