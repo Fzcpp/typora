@@ -121,7 +121,7 @@ function treeHasDirty(node) {
   return false;
 }
 
-export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin, svgStyleText, rasterScale }) {
+export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin, svgStyleText, rasterScale, onImageReady }) {
   const svgRasterScale = rasterScale ? Math.min(3, Math.max(1, Number(rasterScale) || 1)) : 2;
   if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
@@ -170,6 +170,11 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     const cached = imageCache.get(cacheKey);
     if (cached) return cached;
     const image = new Image();
+    // 加载完成必须触发重绘：静态段的第一帧可能在图片解码完成前就把空白烘焙进段缓存，
+    // 之后永远命中缓存不再重画（卡面图标空白的真因）。onload 里通知 boot 置 forceUi
+    // （下一帧 clearRuns 重建含图段），与背景图的 onTextureReady 同一条链。
+    const notifyReady = () => { try { if (typeof onImageReady === 'function') onImageReady(); } catch { /* 通知失败下一帧自然重绘 */ } };
+    try { image.onload = notifyReady; image.onerror = notifyReady; } catch { /* 无 onload 时靠后续帧自然命中 */ }
     image.src = cacheKey;
     const entry = { image, texture: null, natural: [0, 0] };
     imageCache.set(cacheKey, entry);

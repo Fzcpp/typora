@@ -411,7 +411,9 @@ export async function startTypora(options = {}) {
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
   let scene = createScenePainter({
     renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
-    transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
+    transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
+    // 图片解码完成通知：强制下一帧重绘并清段缓存（含图段在解码完成前烘焙的空白会被重建）。
+    onImageReady: () => { forcePaint = true; forceUi = true; }
   });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
@@ -642,7 +644,8 @@ export async function startTypora(options = {}) {
     renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: directActive, scale: renderScale });
     scene = createScenePainter({
       renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
-      transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin
+      transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
+      onImageReady: () => { forcePaint = true; forceUi = true; }
     });
     // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。
     backgroundImages.attachRenderer(renderer);
