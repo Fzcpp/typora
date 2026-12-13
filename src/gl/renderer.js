@@ -274,7 +274,8 @@ const TEXTCLIP_FRAGMENT = [
   "uniform sampler2D u_paint;",
   "uniform vec4 u_uv;",
   "uniform vec2 u_size;",
-  "uniform vec2 u_canvas;",
+  // 顶点阶段用 u_canvas（逻辑尺寸）映射位置；背景 FBO 是物理尺寸，这里单独用 u_paintSize 采样。
+  "uniform vec2 u_paintSize;",
   "uniform float u_opacity;",
   "in vec2 v_pos;",
   "out vec4 outColor;",
@@ -284,7 +285,7 @@ const TEXTCLIP_FRAGMENT = [
   // Chrome 的 clip:text 走线性覆盖（不允许 LCD/gamma 文字）。不校正的话边缘像素系统性偏重，
   // 墨重在纯色/渐变两种背景上都虚高约 15%。
   "  float mask = pow(texture(u_tex, u_uv.xy + uv * u_uv.zw).a, 2.2);",
-  "  vec4 paint = texture(u_paint, gl_FragCoord.xy / u_canvas);",
+  "  vec4 paint = texture(u_paint, gl_FragCoord.xy / u_paintSize);",
   "  float alpha = paint.a > 0.0001 ? paint.a : 0.0;",
   "  vec3 straight = alpha > 0.0 ? paint.rgb / alpha : vec3(0.0);",
   "  outColor = vec4(straight, alpha * mask * u_opacity);",
@@ -1479,6 +1480,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       size: gl.getUniformLocation(programHandle, "u_size"),
       uv: gl.getUniformLocation(programHandle, "u_uv"),
       canvas: gl.getUniformLocation(programHandle, "u_canvas"),
+      paintSize: gl.getUniformLocation(programHandle, "u_paintSize"),
       opacity: gl.getUniformLocation(programHandle, "u_opacity"),
       mask: gl.getUniformLocation(programHandle, "u_tex"),
       paint: gl.getUniformLocation(programHandle, "u_paint"),
@@ -1493,14 +1495,16 @@ export function createRectRenderer(gl, width, height, options = {}) {
     // 必须先按当前图层模式重置，否则边缘像素按全色叠加、墨重虚高约两成。
     applyBlend();
     const tc = ensureTextClip();
-    const { pos: tcPos, rect: tcRect, canvas: tcCanvas, matrix: tcMatrix, origin: tcOrigin } = tc;
+    const { pos: tcPos, rect: tcRect, canvas: tcCanvas, matrix: tcMatrix, origin: tcOrigin, paintSize: tcPaintSize } = tc;
     const { size: tcSize, uv: tcUv, opacity: tcOpacity, mask: tcMask, paint: tcPaint } = tc;
     gl.useProgram(tc.program);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.enableVertexAttribArray(tcPos);
     gl.vertexAttribPointer(tcPos, 2, gl.FLOAT, false, 0, 0);
     gl.uniform4f(tcRect, ...frame(rect));
-    gl.uniform2f(tcCanvas, PW, PH);
+    // u_canvas 走逻辑尺寸（顶点位置映射，与其他绘制一致）；背景 FBO 采样单独用物理尺寸。
+    gl.uniform2f(tcCanvas, width, height);
+    gl.uniform2f(tcPaintSize, PW, PH);
     applyMatrix(tcMatrix, tcOrigin);
     gl.uniform2f(tcSize, rect[2], rect[3]);
     gl.uniform4f(tcUv, uv[0], uv[1], uv[2], uv[3]);
@@ -2191,7 +2195,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.enableVertexAttribArray(shadowBlitPos);
     gl.vertexAttribPointer(shadowBlitPos, 2, gl.FLOAT, false, 0, 0);
     gl.uniform4f(shadowBlitRect, region[0] * PS, region[1] * PS, (region[0] + region[2]) * PS, (region[1] + region[3]) * PS);
-    gl.uniform2f(shadowBlitCanvas, width, height);
+    // u_rect 已按物理像素放大（region * PS），u_canvas 必须同步为物理尺寸，否则贴图被二次放大。
+    gl.uniform2f(shadowBlitCanvas, PW, PH);
     gl.uniform1f(shadowBlitOpacity, opacity);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
