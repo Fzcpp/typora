@@ -242,12 +242,12 @@ export async function startTypora(options = {}) {
       dpr = Number(info && info.pixelRatio) || 0;
     } catch { /* 平台信息不可用时继续回退 */ }
     if (!(dpr > 0)) { try { dpr = Number(window.devicePixelRatio) || 1; } catch { dpr = 1; } }
-    let s = Math.min(3, Math.max(1, dpr));
+    let s = Math.min(2, Math.max(1, dpr));
     try {
       const cap = Number(globalThis.wx && wx.getStorageSync && wx.getStorageSync('__typora_dpr_cap')) || 0;
       if (cap > 0) s = Math.min(s, cap);
     } catch { /* 无存储时按真实 DPR */ }
-    while (s > 1 && viewport.width * s * (viewport.height * s) > 3400000) s *= 0.9;
+    while (s > 1 && viewport.width * s * (viewport.height * s) > 2200000) s *= 0.9;
     return s;
   };
   let renderScale = computeRenderScale();

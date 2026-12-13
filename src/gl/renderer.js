@@ -1073,11 +1073,13 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const backdropBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
-  const makeScreenTarget = (targetW = width, targetH = height) => {
+  // 目标尺寸由调用方给物理像素（默认全屏 PW×PH）；backdrop 链单独用逻辑半分辨率：
+  // 模糊结果天生柔和，按物理分辨率做 7 趟全屏模糊是纯浪费（真机皇战帧率杀手）。
+  const makeScreenTarget = (targetW = PW, targetH = PH) => {
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, Math.round(targetW * PS), Math.round(targetH * PS), 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, targetW, targetH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1125,14 +1127,14 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const boxPass = (source, target, stepX, stepY, radius, targetW = width, targetH = height) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
-    gl.viewport(0, 0, Math.round(targetW * PS), Math.round(targetH * PS));
+    gl.viewport(0, 0, targetW, targetH);
     gl.disable(gl.BLEND);
     gl.useProgram(boxProgram);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, source);
     gl.uniform1i(boxTexLoc, TEX_BASE);
     gl.uniform2f(boxStepLoc, stepX / targetW, stepY / targetH);
-    gl.uniform1i(boxRadiusLoc, isGL2 ? Math.round(radius * PS) : Math.min(Math.round(radius * PS), BOX_TAP_MAX));
+    gl.uniform1i(boxRadiusLoc, isGL2 ? radius : Math.min(radius, BOX_TAP_MAX));
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(boxPos);
     gl.vertexAttribPointer(boxPos, 2, gl.FLOAT, false, 0, 0);
