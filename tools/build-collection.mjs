@@ -458,42 +458,69 @@ writeFileSync(path.join(distDir, wasmAssetName), config.wasmBr
   : wasmBytes);
 
 // ---- 大厅页（GL/DOM）：同进程切换要求大厅不占用主画布的 2d 上下文，大厅本身即一个 typora boot 页 ----
-const LOBBY_COLORS = ["#7bc96f", "#4f9ccb", "#ef8b4a", "#a983e8", "#e35d5d", "#f3c94f", "#62b35e", "#4f8fd0", "#caa14e", "#8fcbe8"];
+// 轻黏土风（休闲小游戏乐园）：奶白卡片 + 圆胖渐变图标 + 柔和双层投影，无品牌语言。
 const lobbyEsc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const LOBBY_GAME_ART = {
+  "boxhead": { name: "盒子头", genre: "射击生存", colors: ["#8b5cf6", "#6366f1"], icon: '<polygon points="24,6 40,15 24,24 8,15" fill="#ffffff"/><polygon points="8,15 24,24 24,42 8,33" fill="rgba(255,255,255,.72)"/><polygon points="40,15 40,33 24,42 24,24" fill="rgba(255,255,255,.5)"/>' },
+  "brick-breaker": { name: "打砖块", genre: "街机弹球", colors: ["#38bdf8", "#2563eb"], icon: '<rect x="8" y="10" width="9" height="8" rx="2" fill="#ffffff"/><rect x="20" y="10" width="9" height="8" rx="2" fill="rgba(255,255,255,.8)"/><rect x="32" y="10" width="9" height="8" rx="2" fill="rgba(255,255,255,.6)"/><circle cx="24" cy="30" r="4" fill="#ffffff"/><rect x="13" y="40" width="22" height="4" rx="2" fill="#ffffff"/>' },
+  "clash-royale": { name: "皇室战争", genre: "卡牌对战", colors: ["#f59e0b", "#f97316"], icon: '<polygon points="8,32 6,13 16,21 24,9 32,21 42,13 40,32" fill="#ffffff"/><rect x="9" y="35" width="30" height="5" rx="2" fill="rgba(255,255,255,.85)"/>' },
+  "crossy-road": { name: "天天过马路", genre: "街机闪避", colors: ["#34d399", "#059669"], icon: '<rect x="6" y="8" width="36" height="32" rx="6" fill="rgba(255,255,255,.25)"/><rect x="22" y="12" width="4" height="6" fill="#ffffff"/><rect x="22" y="22" width="4" height="6" fill="#ffffff"/><rect x="22" y="32" width="4" height="6" fill="#ffffff"/>' },
+  "flippy-knife": { name: "飞刀翻转", genre: "反应挑战", colors: ["#f472b6", "#db2777"], icon: '<polygon points="26,6 34,6 30,26 26,26" fill="#ffffff"/><rect x="24" y="28" width="8" height="12" rx="2" fill="rgba(255,255,255,.85)"/><circle cx="20" cy="38" r="3" fill="rgba(255,255,255,.6)"/>' },
+  "fruit-ninja": { name: "水果忍者", genre: "切水果", colors: ["#fb7185", "#e11d48"], icon: '<circle cx="24" cy="24" r="16" fill="#ffffff"/><circle cx="24" cy="24" r="11" fill="rgba(0,0,0,.14)"/><circle cx="20" cy="21" r="1.6" fill="rgba(0,0,0,.4)"/><circle cx="28" cy="22" r="1.6" fill="rgba(0,0,0,.4)"/><circle cx="23" cy="29" r="1.6" fill="rgba(0,0,0,.4)"/>' },
+  "metro-dash": { name: "地铁疾跑", genre: "跑酷", colors: ["#a78bfa", "#7c3aed"], icon: '<rect x="12" y="8" width="24" height="26" rx="7" fill="#ffffff"/><rect x="16" y="13" width="16" height="8" rx="2" fill="rgba(0,0,0,.18)"/><circle cx="18" cy="36" r="3" fill="#ffffff"/><circle cx="30" cy="36" r="3" fill="#ffffff"/><rect x="10" y="41" width="28" height="3" rx="1" fill="rgba(255,255,255,.7)"/>' },
+  "random-dice": { name: "随机骰子", genre: "塔防合成", colors: ["#22d3ee", "#0891b2"], icon: '<rect x="8" y="8" width="32" height="32" rx="8" fill="#ffffff"/><circle cx="16" cy="16" r="2.6" fill="rgba(0,0,0,.45)"/><circle cx="32" cy="16" r="2.6" fill="rgba(0,0,0,.45)"/><circle cx="24" cy="24" r="2.6" fill="rgba(0,0,0,.45)"/><circle cx="16" cy="32" r="2.6" fill="rgba(0,0,0,.45)"/><circle cx="32" cy="32" r="2.6" fill="rgba(0,0,0,.45)"/>' },
+  "sheep-sheep": { name: "羊了个羊", genre: "消除解谜", colors: ["#fbbf24", "#d97706"], icon: '<circle cx="15" cy="26" r="7" fill="#ffffff"/><circle cx="26" cy="20" r="8" fill="#ffffff"/><circle cx="35" cy="27" r="6" fill="#ffffff"/><rect x="12" y="26" width="26" height="10" rx="5" fill="#ffffff"/><circle cx="30" cy="23" r="1.8" fill="rgba(0,0,0,.4)"/>' },
+  "switch-lab": { name: "判定实验室", genre: "工具实验", colors: ["#94a3b8", "#475569"], icon: '<polygon points="20,10 28,10 28,20 38,38 10,38 20,20" fill="#ffffff"/><rect x="17" y="6" width="14" height="4" rx="2" fill="rgba(255,255,255,.85)"/><circle cx="24" cy="31" r="3" fill="rgba(0,0,0,.18)"/>' }
+};
+const lobbyArtOf = (g) => LOBBY_GAME_ART[g.id] || { name: g.title, genre: "小游戏", colors: ["#ec4899", "#8b5cf6"], icon: '<circle cx="24" cy="24" r="14" fill="#ffffff"/>' };
 function buildLobby() {
   const lobbySrcDir = path.join(distDir, ".lobby-src");
   const lobbyWebDir = path.join(distDir, ".lobby-web");
   mkdirSync(lobbySrcDir, { recursive: true });
-  const tiles = builtGames.map((g, i) => `    <button class="tile" data-game="${g.id}" style="background:${LOBBY_COLORS[i % LOBBY_COLORS.length]}"><span class="tile-name">${lobbyEsc(g.title)}</span></button>`).join("\n");
+  const tiles = builtGames.map((g) => {
+    const art = lobbyArtOf(g);
+    return `    <button class="tile" data-game="${g.id}" type="button"><span class="tile-icon" style="background:linear-gradient(135deg,${art.colors[0]},${art.colors[1]})"><svg class="tile-svg" viewBox="0 0 48 48">${art.icon}</svg></span><span class="tile-name">${lobbyEsc(art.name)}</span><span class="tile-genre">${lobbyEsc(art.genre)}</span></button>`;
+  }).join("\n");
   writeFileSync(path.join(lobbySrcDir, "index.html"), `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>游戏厅</title>
+<title>小游戏乐园</title>
 <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
 <div class="lobby">
-  <div class="lobby-head">LOWPOLY 游戏厅</div>
-  <div class="lobby-sub">${builtGames.length} 款小游戏 · 点选进入</div>
+  <div class="hero">
+    <div class="hero-badge"><svg viewBox="0 0 48 48" class="hero-svg"><rect x="7" y="14" width="34" height="22" rx="10" fill="#ffffff"/><rect x="13" y="21" width="10" height="3" rx="1" fill="rgba(0,0,0,.25)"/><rect x="16.5" y="17.5" width="3" height="10" rx="1" fill="rgba(0,0,0,.25)"/><circle cx="32" cy="21" r="2.4" fill="rgba(0,0,0,.25)"/><circle cx="36" cy="26" r="2.4" fill="rgba(0,0,0,.25)"/></svg></div>
+    <div class="hero-title">小游戏乐园</div>
+    <div class="hero-sub">${builtGames.length} 款小游戏 · 点选即玩</div>
+  </div>
   <div class="tiles">
 ${tiles}
   </div>
+  <div class="lobby-foot">随便挑一个，快乐马上开始</div>
 </div>
 <script src="./lobby.js"></script>
 </body>
 </html>
 `, "utf8");
   writeFileSync(path.join(lobbySrcDir, "styles.css"), `* { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: #0c1f1a; }
-body { font-family: sans-serif; color: #ffffff; }
-.lobby { padding: max(46px, env(safe-area-inset-top)) 18px 18px; }
-.lobby-head { font-size: 26px; font-weight: 700; letter-spacing: 2px; text-align: center; }
-.lobby-sub { margin-top: 8px; font-size: 13px; color: rgba(255,255,255,.65); text-align: center; }
-.tiles { margin-top: 22px; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-.tile { height: 120px; border: 0; border-radius: 16px; padding: 14px 10px; overflow: hidden; }
-.tile-name { display: block; font-size: 15px; font-weight: 700; color: #14231b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+html, body { margin: 0; padding: 0; background: linear-gradient(165deg,#fdf2f8 0%,#eef2ff 48%,#e9fbf3 100%); }
+body { font-family: sans-serif; color: #23283a; }
+.lobby { padding: max(30px, env(safe-area-inset-top)) 16px 16px; }
+.hero { text-align: center; margin-bottom: 16px; }
+.hero-badge { width: 56px; height: 56px; margin: 0 auto 10px; border-radius: 19px; display: flex; align-items: center; justify-content: center; background: linear-gradient(135deg,#ec4899,#f59e0b); box-shadow: 0 10px 22px rgba(236,72,153,.28), 0 3px 8px rgba(236,72,153,.16); }
+.hero-svg { width: 34px; height: 34px; }
+.hero-title { font-size: 26px; font-weight: 800; letter-spacing: 2px; }
+.hero-sub { margin-top: 6px; font-size: 11px; color: #8a8fa3; letter-spacing: 1px; }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.tile { display: block; text-align: left; border: 0; border-radius: 20px; padding: 12px 12px 10px; background: #ffffff; box-shadow: 0 8px 20px rgba(120,90,150,.10), 0 2px 6px rgba(120,90,150,.06); overflow: hidden; }
+.tile-icon { display: flex; align-items: center; justify-content: center; width: 42px; height: 42px; border-radius: 14px; margin-bottom: 8px; box-shadow: 0 4px 10px rgba(60,50,90,.14); }
+.tile-svg { width: 27px; height: 27px; }
+.tile-name { display: block; font-size: 14px; font-weight: 700; color: #23283a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile-genre { display: block; margin-top: 3px; font-size: 10px; color: #9aa1b5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lobby-foot { margin-top: 16px; text-align: center; font-size: 10px; color: #9aa1b5; letter-spacing: 1px; }
 `, "utf8");
   writeFileSync(path.join(lobbySrcDir, "lobby.js"), `(function () {
   var tiles = document.querySelectorAll('.tile');

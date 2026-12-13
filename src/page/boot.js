@@ -420,6 +420,8 @@ export async function startTypora(options = {}) {
   let bootLoadingLabelEl = null;
   let bootLoadingTimer = null;
   let bootLoadingFirstPaintAt = 0;
+  let bootLoadingShownAt = 0;
+  const LOADING_MIN_MS = 3000; // 用户要求：加载页不足 3 秒一律拉满 3 秒（真实加载更久则顺延到首帧）
   // sticky：切换器调用 showBootLoading 时置位——加载页要一直顶住到本 boot 被拆除，
   // 不执行 paintFrame 的 450ms 自动摘除（那是给本代启动加载页用的；否则分包加载
   // 稍慢就先露出上一代画面，再突兀切进新场景）。
@@ -585,7 +587,7 @@ export async function startTypora(options = {}) {
       // sticky（切换器持有期间）不自动摘——要顶到本 boot 被 stop 为止。
       if (bootLoadingNode && paints >= 2 && !bootLoadingSticky && !holdLoadingForDebug) {
         if (!bootLoadingFirstPaintAt) bootLoadingFirstPaintAt = performance.now();
-        else if (performance.now() - bootLoadingFirstPaintAt > 450) removeBootLoading();
+        else if (performance.now() - bootLoadingFirstPaintAt > 450 && performance.now() - bootLoadingShownAt >= LOADING_MIN_MS) removeBootLoading();
       }
       // 画布内容由外部动画驱动：下一帧继续画，但**不**重排。
       forcePaint = lastFrame.dynamic === true;
@@ -633,9 +635,11 @@ export async function startTypora(options = {}) {
     requestAnimationFrame(applyResize);
   });
 
+  // 微信端品牌加载页：只在 wx 装（网页版启动快且不受影响）。动画全部走 rAF 时间驱动
+  // （双环反向旋转 + 宝石呼吸 + 光晕漂移 + 进度条），最短展示 3 秒（LOADING_MIN_MS），
+  // 真实加载更久则顺延到首帧后 450ms。
   // 返回大厅时同一节点复用（wx 平台的 __showExitLoading 钩子），保持进入/返回的品牌一致性。
-  // 视觉：深绿底 + 品牌绿氛围光晕（顶部/底部两团柔光）、品牌小字+分隔线、带光晕的旋转环、
-  // 游戏名大字居中。整体克制不抢眼，和 LOWPOLY 大厅同一套色板（#0c1f1a / #7bc96f）。
+  // 视觉：深青底 + 品牌绿/青光晕 + 低多边形宝石徽标 + 进度条，LOWPOLY 大厅同套色板。
   const showBootLoading = (labelText, sticky) => {
     if (sticky) bootLoadingSticky = true;
     if (bootLoadingNode) {
@@ -650,85 +654,126 @@ export async function startTypora(options = {}) {
       const wrap = docEl.createElement('div');
       const glowTop = docEl.createElement('div');
       const glowBottom = docEl.createElement('div');
-      const header = docEl.createElement('div');
-      const spinner = docEl.createElement('svg');
-      // 圆环用内联 SVG 圆弧贴图而不是 border+transform：渲染器对旋转圆角边框在某些角度
-      // 会退回方块，圆弧贴图由 SVG 保证形状，旋转只转纹理，稳定不闪。
-      spinner.setAttribute('viewBox', '0 0 64 64');
-      const ringTrack = docEl.createElement('circle');
-      ringTrack.setAttribute('cx', '32'); ringTrack.setAttribute('cy', '32'); ringTrack.setAttribute('r', '27');
-      ringTrack.setAttribute('fill', 'none'); ringTrack.setAttribute('stroke', 'rgba(255,255,255,.20)'); ringTrack.setAttribute('stroke-width', '4');
-      const ringArc = docEl.createElement('circle');
-      ringArc.setAttribute('cx', '32'); ringArc.setAttribute('cy', '32'); ringArc.setAttribute('r', '27');
-      ringArc.setAttribute('fill', 'none'); ringArc.setAttribute('stroke', '#7bc96f'); ringArc.setAttribute('stroke-width', '4');
-      ringArc.setAttribute('stroke-linecap', 'round');
-      ringArc.setAttribute('stroke-dasharray', '60 110');
-      ringArc.setAttribute('transform', 'rotate(-90 32 32)');
-      spinner.appendChild(ringTrack);
-      spinner.appendChild(ringArc);
+      const stage = docEl.createElement('div');
+      const halo = docEl.createElement('div');
+      const badge = docEl.createElement('div');
+      const padSvg = docEl.createElement('svg');
+      const title = docEl.createElement('div');
       const label = docEl.createElement('div');
+      const progressWrap = docEl.createElement('div');
+      const progressFill = docEl.createElement('div');
+      const percent = docEl.createElement('div');
       const sub = docEl.createElement('div');
       const gameTitle = String((compiled.html && compiled.html.title) || compiled.game || '游戏').replace(/\s*·\s*typora\s*$/i, '').trim();
-      label.textContent = labelText || ('正在进入 ' + (gameTitle || '游戏'));
-      header.textContent = 'L O W P O L Y   ·   游 戏 厅';
-      sub.textContent = '首次进入稍慢，请稍候';
       const setBase = (node, style) => { for (const key of Object.keys(style)) node.style[key] = style[key]; };
+      const svgNode = (tag, attrs) => {
+        const el = docEl.createElement(tag);
+        for (const key of Object.keys(attrs)) el.setAttribute(key, attrs[key]);
+        return el;
+      };
+      // 浅色乐园风：粉橙渐变手柄徽章（上下漂浮 + 背后光晕呼吸），无品牌语言。
+      padSvg.setAttribute('viewBox', '0 0 48 48');
+      padSvg.appendChild(svgNode('rect', { x: 7, y: 14, width: 34, height: 22, rx: 10, fill: '#ffffff' }));
+      padSvg.appendChild(svgNode('rect', { x: 13, y: 21, width: 10, height: 3, rx: 1, fill: 'rgba(0,0,0,.25)' }));
+      padSvg.appendChild(svgNode('rect', { x: 16.5, y: 17.5, width: 3, height: 10, rx: 1, fill: 'rgba(0,0,0,.25)' }));
+      padSvg.appendChild(svgNode('circle', { cx: 32, cy: 21, r: 2.4, fill: 'rgba(0,0,0,.25)' }));
+      padSvg.appendChild(svgNode('circle', { cx: 36, cy: 26, r: 2.4, fill: 'rgba(0,0,0,.25)' }));
+
+      label.textContent = labelText || ('正在进入 ' + (gameTitle || '游戏'));
+      title.textContent = '小游戏乐园';
+      percent.textContent = 'LOADING 0%';
+      sub.textContent = '精彩马上开始';
+
       setBase(wrap, {
         position: 'fixed', left: '0', right: '0', top: '0', bottom: '0', zIndex: '9999',
         display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-        gap: '20px', overflow: 'hidden', backgroundColor: '#0c1f1a'
+        gap: '12px', overflow: 'hidden',
+        background: 'linear-gradient(165deg,#fdf2f8 0%,#eef2ff 48%,#e9fbf3 100%)'
       });
       setBase(glowTop, {
-        position: 'absolute', left: '-140px', top: '-170px', width: '520px', height: '520px',
+        position: 'absolute', left: '-140px', top: '-160px', width: '480px', height: '480px',
         borderRadius: '50%', pointerEvents: 'none',
-        background: 'radial-gradient(circle at 50% 50%, rgba(123,201,111,.24), rgba(123,201,111,.07) 52%, rgba(123,201,111,0) 74%)'
+        background: 'radial-gradient(circle at 50% 50%, rgba(236,72,153,.18), rgba(236,72,153,.05) 55%, rgba(236,72,153,0) 76%)'
       });
       setBase(glowBottom, {
-        position: 'absolute', right: '-180px', bottom: '-190px', width: '560px', height: '560px',
+        position: 'absolute', right: '-170px', bottom: '-180px', width: '520px', height: '520px',
         borderRadius: '50%', pointerEvents: 'none',
-        background: 'radial-gradient(circle at 50% 50%, rgba(79,156,203,.18), rgba(79,156,203,.05) 52%, rgba(79,156,203,0) 74%)'
+        background: 'radial-gradient(circle at 50% 50%, rgba(52,211,153,.20), rgba(52,211,153,.05) 55%, rgba(52,211,153,0) 76%)'
       });
-      setBase(header, {
-        color: 'rgba(123,201,111,.85)', fontSize: '11px', fontWeight: '600',
-        letterSpacing: '1px', textAlign: 'center', marginBottom: '10px'
+      setBase(stage, { position: 'relative', width: '130px', height: '130px', marginBottom: '6px' });
+      setBase(halo, {
+        position: 'absolute', left: '5px', top: '5px', width: '120px', height: '120px',
+        borderRadius: '60px', backgroundColor: 'rgba(236,72,153,.10)', pointerEvents: 'none'
       });
-      setBase(spinner, {
-        width: '54px', height: '54px', marginBottom: '10px'
-        // 不加 boxShadow：渲染器对无圆角的 SVG 元素把外阴影画成方盒，圆弧贴图本身已带光晕层次。
+      setBase(badge, {
+        position: 'absolute', left: '23px', top: '23px', width: '84px', height: '84px',
+        borderRadius: '26px', display: 'flex', alignItems: 'center', justifyContent: 'center',
+        background: 'linear-gradient(135deg,#ec4899,#f59e0b)',
+        boxShadow: '0 12px 26px rgba(236,72,153,.30), 0 4px 10px rgba(236,72,153,.16)'
+      });
+      setBase(padSvg, { width: '50px', height: '50px' });
+      setBase(title, {
+        color: '#23283a', fontSize: '24px', fontWeight: '800', letterSpacing: '3px',
+        textAlign: 'center'
       });
       setBase(label, {
-        color: '#ffffff', fontSize: '19px', fontWeight: '600',
-        letterSpacing: '1.5px', textAlign: 'center',
-        textShadow: '0 2px 14px rgba(0,0,0,.45)'
+        color: '#6b7186', fontSize: '15px', fontWeight: '500', letterSpacing: '1px',
+        textAlign: 'center', marginTop: '2px'
+      });
+      setBase(progressWrap, {
+        position: 'relative', width: '200px', height: '6px', borderRadius: '3px',
+        backgroundColor: '#eceaf4', overflow: 'hidden', marginTop: '16px'
+      });
+      setBase(progressFill, {
+        position: 'absolute', left: '0', top: '0', width: '200px', height: '6px', borderRadius: '3px',
+        background: 'linear-gradient(90deg,#ec4899,#f59e0b)', transformOrigin: '0% 50%'
+      });
+      setBase(percent, {
+        color: '#9aa1b5', fontSize: '11px', fontWeight: '500',
+        letterSpacing: '2px', textAlign: 'center', marginTop: '6px'
       });
       setBase(sub, {
-        color: 'rgba(255,255,255,.55)', fontSize: '12px',
-        letterSpacing: '1px', textAlign: 'center'
+        color: '#9aa1b5', fontSize: '11px', letterSpacing: '1px',
+        textAlign: 'center', marginTop: '12px'
       });
+      badge.appendChild(padSvg);
+      stage.appendChild(halo);
+      stage.appendChild(badge);
+      progressWrap.appendChild(progressFill);
       wrap.appendChild(glowTop);
       wrap.appendChild(glowBottom);
-      wrap.appendChild(header);
-      wrap.appendChild(spinner);
+      wrap.appendChild(stage);
+      wrap.appendChild(title);
       wrap.appendChild(label);
+      wrap.appendChild(progressWrap);
+      wrap.appendChild(percent);
       wrap.appendChild(sub);
       root.appendChild(wrap);
       bootLoadingNode = wrap;
       bootLoadingLabelEl = label;
       if (perfEnabled) console.log('[typora-loading] show sticky=' + (sticky === true) + ' label=' + String(labelText || gameTitle || ''));
-      // rAF 时间驱动（上限 60Hz）：角度按真实经过时间算（300°/s，1.2s 一圈），掉帧时角度
-      // 追得上而不是一顿一顿地跳；装载完成摘除时循环自然终止（见 removeBootLoading）。
+      // rAF 时间驱动：徽章上下漂浮 + 光晕呼吸 + 进度条/百分比（3s 窗口），只写 transform/文本。
       const spinStart = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
+      bootLoadingShownAt = spinStart;
+      let lastPct = -1;
       const spinTick = () => {
         if (!bootLoadingNode) { bootLoadingTimer = null; return; }
         const now = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
-        const deg = ((now - spinStart) * 0.3) % 360;
-        try { spinner.style.transform = 'rotate(' + deg.toFixed(1) + 'deg)'; } catch { /* 样式写入失败时静态展示 */ }
+        const t = now - spinStart;
+        try {
+          badge.style.transform = 'translateY(' + (-7 * Math.sin(t / 320)).toFixed(2) + 'px)';
+          halo.style.transform = 'scale(' + (1 + 0.12 * Math.sin(t / 420)).toFixed(3) + ')';
+          glowTop.style.transform = 'translate(' + (16 * Math.sin(t / 1500)).toFixed(1) + 'px,' + (12 * Math.cos(t / 1700)).toFixed(1) + 'px)';
+          glowBottom.style.transform = 'translate(' + (-14 * Math.sin(t / 1600)).toFixed(1) + 'px,' + (10 * Math.cos(t / 1400)).toFixed(1) + 'px)';
+          const pct = Math.min(100, Math.floor(t / 30));
+          progressFill.style.transform = 'scaleX(' + (pct / 100).toFixed(3) + ')';
+          if (pct !== lastPct) { percent.textContent = 'LOADING ' + pct + '%'; lastPct = pct; }
+        } catch { /* 样式写入失败时静态展示 */ }
         bootLoadingTimer = requestAnimationFrame(spinTick);
       };
       bootLoadingTimer = requestAnimationFrame(spinTick);
-      // 安全摘除：极端情况下 paintFrame 不再推进（静态游戏菜单）也要在 5s 后摘掉，
-      // 避免加载页永久盖住游戏画面。
-      setTimeout(() => { if (!bootLoadingSticky && !holdLoadingForDebug) removeBootLoading(); }, 5000);
+      // 安全摘除：极端情况下 paintFrame 不再推进（静态游戏菜单）的兜底（不短于 3s 的最短窗口）。
+      setTimeout(() => { if (!bootLoadingSticky && !holdLoadingForDebug) removeBootLoading(); }, 15000);
     } catch { bootLoadingNode = null; }
   };
   if (providedPlatform && !hideBootLoading) {
@@ -1136,7 +1181,10 @@ export async function startTypora(options = {}) {
   // 很快）时同步摘会让加载页存活不到一帧，看起来"第二次切换没有 loading"。统一给
   // 约 0.7s 的可见窗口再摘（paintFrame 的首帧+450ms 路径可能更早摘，二者都非 sticky 才执行；
   // 静态大厅 boot 之后不再 paint 时也靠这个定时器兜底摘除，不会永久盖住）。
-  if (!holdLoadingForDebug) setTimeout(() => { if (!bootLoadingSticky) removeBootLoading(); }, 700);
+  if (!holdLoadingForDebug) {
+    const elapsed = bootLoadingShownAt ? performance.now() - bootLoadingShownAt : LOADING_MIN_MS;
+    setTimeout(() => { if (!bootLoadingSticky) removeBootLoading(); }, Math.max(0, LOADING_MIN_MS - elapsed));
+  }
   // 首击预热：小画布图标第一次 toDataURL 会同时付 getImageData、PNG 编码的
   // JIT 与图像解码的初始化成本（羊了个羊首张牌实测 ~4ms，稳定后 <0.5ms）。
   // 开局后找一个空闲时隙用同尺寸画布走一遍完整回路，把这段一次性成本
