@@ -173,7 +173,9 @@ const GAME_SCOPE_NAMES = [
 const bundleFile = config.subpackage ? path.join(distDir, subRoot, "game.js") : path.join(distDir, "game.js");
 const sharedFile = path.join(distDir, "shared", "typora.js");
 const gameBodyLines = (sourceText) => [
-  "function __typoraRunGameInner(" + GAME_SCOPE_NAMES.join(", ") + ") {",
+  // async：部分游戏入口带顶层 await（如 metro-dash），内联进普通函数会语法错误；
+  // boot 以 await runGame(scope) 方式调用，async 内层函数天然兼容。
+  "async function __typoraRunGameInner(" + GAME_SCOPE_NAMES.join(", ") + ") {",
   sourceText != null ? sourceText : readFileSync(gameScriptPath, "utf8"),
   "}",
   "function __typoraRunGame(scope) {",
@@ -301,9 +303,10 @@ if (config.subpackage) {
       entryPoints: [entryFile],
       outfile: gameBundleTmp,
       bundle: true,
-      format: "cjs",
+      // esm 保留顶层 await（metro-dash）；内联进 async 函数后由 wrapper 的 es2018 transform 收尾
+      format: "esm",
       platform: "browser",
-      target: "es2018",
+      target: "esnext",
       minify: false,
       logLevel: "warning",
       legalComments: "none",

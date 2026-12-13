@@ -520,6 +520,15 @@ export async function startTypora(options = {}) {
   let lastFrame = null;
   // 直绘合成是否已认领启用（游戏脚本执行后按平台认领标记确认，见下方 step 5 后）。
   let directActive = false;
+  // 认领可能发生在顶层 await 之后（如 clash 先加载模型再建 renderer），故每帧懒检查一次，
+  // 认领到的同一帧就切到直绘呈现（全视口 present），避免纹理模式逻辑视口 blit 只占一角且闪烁。
+  const activateDirectIfClaimed = () => {
+    if (!directActive && directIntent && platform.__directClaimed === true) {
+      directActive = true;
+      renderer.setDirectPresent(true);
+      console.log('[typora-wx] 直绘合成已启用（全屏游戏画布与 UI 共用上屏画布）');
+    }
+  };
 
   // 4.5) 背景图纹理接线：renderer.drawBackgrounds() 只按 url 查表，线上必须先把图解码好。
   // 解码完成只请求一次重绘（forcePaint），不强制重排，layouts 不会因纹理注册持续增长。
@@ -533,6 +542,7 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(root);
 
   const paintFrame = (now) => {
+    activateDirectIfClaimed();
     const frameStart = performance.now();
     // Web Animations 用绝对时间推进，必须在 dirty 判断之前：tick 只标 paint，
     // 不标 layout；同一帧里据此重新收集清单并出图，避免慢一帧。
@@ -542,7 +552,8 @@ export async function startTypora(options = {}) {
     const treeDirty = compat.isDirty(root);
     const afterDirty = performance.now();
     let afterScan = afterDirty;
-    const dirty = forcePaint || treeDirty;
+    // 直绘模式下 three 每帧清共用帧缓冲，UI 必须每帧重新呈现（跳过脏检查会闪烁）。
+    const dirty = forcePaint || treeDirty || directActive;
     if (dirty) {
       // [背景图] 独立接入点：增量注册运行时新增/变化的 backgroundImage（入槽图标、park-slot）。
       // 只在树真的脏时扫：canvas 每帧在动的帧不该再走一遍全树。
@@ -872,6 +883,7 @@ export async function startTypora(options = {}) {
       }
       const result = cb(ts);
       directGameLoopSeen = true;
+      activateDirectIfClaimed();
       if (directActive) {
         try { savedGlState = saveGlState(); } catch { savedGlState = null; }
         paintFrame(ts);
@@ -883,29 +895,37 @@ export async function startTypora(options = {}) {
       try { scope.window.requestAnimationFrame = wrappedRaf; } catch { /* 只读 window 保持原样 */ }
     }
   }
+  let runPromise = null;
   try {
     if (runGame) {
-      await runGame(scope);
+      runPromise = runGame(scope);
     } else {
       // 网页版兜底：普通 Function（不用 AsyncFunction，SWC 转译后取不到真 AsyncFunction；
       // 构造不用 spread-new，转译 _construct 在小游戏 JSVM 返回对象）。游戏 bundle
       // 是 IIFE、无顶层 await，同步构造等价。小游戏真机走上面的 runGame 静态入口。
       const run = new Function(names.join(","), source);
-      await run(...names.map((name) => scope[name]));
+      runPromise = run(...names.map((name) => scope[name]));
     }
+  } catch (error) {
+    globalThis.__typoraError = error;
+    console.error("[typora-wx] 游戏脚本异常 (" + (error && error.name) + ")", error && error.stack ? String(error.stack) : String(error));
+    throw error;
+  }
+  // 全屏游戏画布在建上下文的同步阶段即已认领直绘（three 创建 renderer 时）；
+  // 入口若有顶层 await（如 clash 加载模型），必须在等待其完成前就开启直绘呈现，
+  // 否则等待期间 UI 以纹理模式逻辑视口 blit 到屏幕一角且帧间被 three 清空（闪烁）。
+  directActive = directIntent && platform.__directClaimed === true;
+  if (directActive) {
+    renderer.setDirectPresent(true);
+    console.log('[typora-wx] 直绘合成已启用（全屏游戏画布与 UI 共用上屏画布）');
+  }
+  try {
+    await runPromise;
   } catch (error) {
     globalThis.__typoraError = error;
     // 堆栈打全：devtools 控制台对 Error 对象只显示前几帧，字符串才能看到脚本内行号。
     console.error("[typora-wx] 游戏脚本异常 (" + (error && error.name) + ")", error && error.stack ? String(error.stack) : String(error));
     throw error;
-  }
-  // 游戏脚本已执行：全屏游戏画布在建上下文时已认领直绘则开启直绘呈现
-  // （透明清屏 + 混合叠加 + 游戏循环后置驱动），未认领保持纹理合成原路径。
-  directActive = directIntent && platform.__directClaimed === true;
-  if (directActive) {
-    renderer.setDirectPresent(true);
-    console.log('[typora-wx] 直绘合成已启用（全屏游戏画布与 UI 共用上屏画布）');
-
   }
   // 首击预热：小画布图标第一次 toDataURL 会同时付 getImageData、PNG 编码的
   // JIT 与图像解码的初始化成本（羊了个羊首张牌实测 ~4ms，稳定后 <0.5ms）。
