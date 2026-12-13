@@ -41,12 +41,16 @@ function parseArgs(argv) {
 }
 
 const config = parseArgs(process.argv.slice(2));
+// switch-lab 是适配层测试工程而非正式游戏，默认不进正式集合（--games 显式指定时仍可构建）。
+const COLLECTION_EXCLUDE = new Set(["switch-lab"]);
 const gamesRoot = path.join(root, "..", "games");
 const webRoot = path.join(root, "..", "site", "typora");
 const distDir = config.dist ? path.resolve(config.dist) : path.join(root, "out", "wx-collection");
-const gameIds = config.games
+const gameIds = (config.games
   ? config.games.split(",").map((s) => s.trim()).filter(Boolean)
-  : readdirSync(gamesRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  : readdirSync(gamesRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort())
+  // 显式 --games 指定时不排除（单测单个分包仍可），默认全量构建排除非正式游戏。
+  .filter((id) => !!config.games || !COLLECTION_EXCLUDE.has(id));
 if (!gameIds.length) { console.error("[collection] 没有游戏"); process.exit(2); }
 
 const banner = [
