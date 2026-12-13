@@ -134,6 +134,27 @@ export function startWxCollection(options = {}) {
     ? options.initial
     : { kind: 'lobby' };
   switchTo(initial.kind, initial.id);
+
+  // 空闲预载：大厅稳定 1.5s 后按小→大的顺序后台逐个下载分包，把"加载中"时间消灭在
+  // 点选之前。loadSubpackage 是幂等的（已缓存时秒回），切换器仍会 await 确认就绪。
+  // 间隔 1.2s 让开主线程，避免预载本身造成大厅/spinner 卡顿。
+  const pendingLoads = new Set();
+  const preloadIds = games.map((g) => g.id).filter((id) => !(initial.kind === 'game' && id === initial.id));
+  const doPreload = (index) => {
+    if (index >= preloadIds.length) return;
+    const id = preloadIds[index];
+    pendingLoads.add(id);
+    loadSubpackageAsync(wx, id).then(() => {
+      console.log('[typora] 预载分包完成 ' + id);
+    }).catch((error) => {
+      console.warn('[typora] 预载分包失败（点选时会重试）' + id, error && error.errMsg ? error.errMsg : error);
+    }).finally(() => {
+      pendingLoads.delete(id);
+      setTimeout(() => doPreload(index + 1), 1200);
+    });
+  };
+  setTimeout(() => doPreload(0), 1500);
+
   return {
     switchTo,
     getCurrent: () => current

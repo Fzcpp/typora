@@ -574,7 +574,12 @@ writeFileSync(path.join(distDir, "game.json"), JSON.stringify({
   deviceOrientation: "portrait",
   showStatusBar: false,
   networkTimeout: { request: 20000 },
-  subpackages: builtGames.map((g) => ({ name: g.id, root: `games/${g.id}/` }))
+  subpackages: builtGames.map((g) => ({ name: g.id, root: `games/${g.id}/` })),
+  // 分包预下载（官方 preloadRule 格式，key 小游戏为启动页 index）：进入即后台预载分包；
+  // 与入口空闲逐个 loadSubpackage 双保险（若该键小游戏不识别，入口的空闲预载仍生效）。
+  preloadRule: {
+    index: { network: "all", packages: builtGames.map((g) => g.id) }
+  }
 }, null, 2) + "\n", "utf8");
 writeFileSync(path.join(distDir, "project.config.json"), JSON.stringify({
   description: "typora 适配版 · collection",

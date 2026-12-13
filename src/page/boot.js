@@ -433,7 +433,10 @@ export async function startTypora(options = {}) {
   const bootTokenObj = bootToken || { stopped: false };
   const removeBootLoading = () => {
     bootLoadingSticky = false;
-    if (bootLoadingTimer) { clearInterval(bootLoadingTimer); bootLoadingTimer = null; }
+    if (bootLoadingTimer) {
+      try { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(bootLoadingTimer); else clearTimeout(bootLoadingTimer); } catch { /* 已取消 */ }
+      bootLoadingTimer = null;
+    }
     if (bootLoadingNode) {
       try { bootLoadingNode.parentElement?.removeChild(bootLoadingNode); } catch { /* 已脱离树时忽略 */ }
       bootLoadingNode = null;
@@ -627,8 +630,6 @@ export async function startTypora(options = {}) {
     requestAnimationFrame(applyResize);
   });
 
-  // 微信端品牌加载页：只在 wx 装（网页版启动快且不受影响）。节点落在保留树末尾，
-  // 由帧循环画出，spinner 用定时器转 transform（每次写入都会标记 paint 脏）。
   // 返回大厅时同一节点复用（wx 平台的 __showExitLoading 钩子），保持进入/返回的品牌一致性。
   // 视觉：深绿底 + 品牌绿氛围光晕（顶部/底部两团柔光）、品牌小字+分隔线、带光晕的旋转环、
   // 游戏名大字居中。整体克制不抢眼，和 LOWPOLY 大厅同一套色板（#0c1f1a / #7bc96f）。
@@ -710,11 +711,17 @@ export async function startTypora(options = {}) {
       wrap.appendChild(sub);
       root.appendChild(wrap);
       bootLoadingNode = wrap;
-      let deg = 0;
-      bootLoadingTimer = setInterval(() => {
-        deg = (deg + 24) % 360;
-        try { spinner.style.transform = 'rotate(' + deg + 'deg)'; } catch { /* 样式写入失败时静态展示 */ }
-      }, 50);
+      // rAF 时间驱动（上限 60Hz）：角度按真实经过时间算（300°/s，1.2s 一圈），掉帧时角度
+      // 追得上而不是一顿一顿地跳；装载完成摘除时循环自然终止（见 removeBootLoading）。
+      const spinStart = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
+      const spinTick = () => {
+        if (!bootLoadingNode) { bootLoadingTimer = null; return; }
+        const now = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
+        const deg = ((now - spinStart) * 0.3) % 360;
+        try { spinner.style.transform = 'rotate(' + deg.toFixed(1) + 'deg)'; } catch { /* 样式写入失败时静态展示 */ }
+        bootLoadingTimer = requestAnimationFrame(spinTick);
+      };
+      bootLoadingTimer = requestAnimationFrame(spinTick);
       // 安全摘除：极端情况下 paintFrame 不再推进（静态游戏菜单）也要在 5s 后摘掉，
       // 避免加载页永久盖住游戏画面。
       setTimeout(() => { if (!bootLoadingSticky && !holdLoadingForDebug) removeBootLoading(); }, 5000);
