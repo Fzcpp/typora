@@ -92,7 +92,9 @@ export function startWxCollection(options = {}) {
       bootToken,
       platformHooks: hooks,
       registerWxListeners: false,
-      hideBootLoading: kind === 'lobby'
+      // 大厅也要自己的加载页：退出回大厅时旧 boot 的 sticky 加载页拆除后由大厅 boot 的
+      // 加载页接棒，否则回大厅这段没有任何 loading（用户实测反馈）。
+      hideBootLoading: false
     });
     return app;
   }

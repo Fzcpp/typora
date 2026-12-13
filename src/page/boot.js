@@ -417,6 +417,7 @@ export async function startTypora(options = {}) {
   // 微信端品牌加载页状态（wx-only，见下方安装处）：重启后、游戏首帧前的空窗期全黑，
   // 用落在保留树里的加载节点顶住，由 paintFrame 在首帧后择机摘除。
   let bootLoadingNode = null;
+  let bootLoadingLabelEl = null;
   let bootLoadingTimer = null;
   let bootLoadingFirstPaintAt = 0;
   // sticky：切换器调用 showBootLoading 时置位——加载页要一直顶住到本 boot 被拆除，
@@ -433,6 +434,7 @@ export async function startTypora(options = {}) {
   const bootTokenObj = bootToken || { stopped: false };
   const removeBootLoading = () => {
     bootLoadingSticky = false;
+    if (perfEnabled) console.log('[typora-loading] remove');
     if (bootLoadingTimer) {
       try { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(bootLoadingTimer); else clearTimeout(bootLoadingTimer); } catch { /* 已取消 */ }
       bootLoadingTimer = null;
@@ -440,6 +442,7 @@ export async function startTypora(options = {}) {
     if (bootLoadingNode) {
       try { bootLoadingNode.parentElement?.removeChild(bootLoadingNode); } catch { /* 已脱离树时忽略 */ }
       bootLoadingNode = null;
+      bootLoadingLabelEl = null;
     }
     try { globalThis.wx?.hideLoading?.(); } catch { /* 无 wx 时忽略 */ }
   };
@@ -637,8 +640,7 @@ export async function startTypora(options = {}) {
     if (sticky) bootLoadingSticky = true;
     if (bootLoadingNode) {
       try {
-        const labelEl = bootLoadingNode.children && bootLoadingNode.children[1];
-        if (labelEl && labelText) labelEl.textContent = labelText;
+        if (bootLoadingLabelEl && labelText) bootLoadingLabelEl.textContent = labelText;
       } catch { /* 标签更新失败保持原样 */ }
       bootLoadingFirstPaintAt = 0;
       return;
@@ -711,6 +713,8 @@ export async function startTypora(options = {}) {
       wrap.appendChild(sub);
       root.appendChild(wrap);
       bootLoadingNode = wrap;
+      bootLoadingLabelEl = label;
+      if (perfEnabled) console.log('[typora-loading] show sticky=' + (sticky === true) + ' label=' + String(labelText || gameTitle || ''));
       // rAF 时间驱动（上限 60Hz）：角度按真实经过时间算（300°/s，1.2s 一圈），掉帧时角度
       // 追得上而不是一顿一顿地跳；装载完成摘除时循环自然终止（见 removeBootLoading）。
       const spinStart = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
@@ -728,7 +732,7 @@ export async function startTypora(options = {}) {
     } catch { bootLoadingNode = null; }
   };
   if (providedPlatform && !hideBootLoading) {
-    showBootLoading(undefined, perfEnabled);
+    showBootLoading();
     try { platform.__showExitLoading = () => showBootLoading('正在返回游戏厅', true); } catch { /* 平台对象不可写时靠原生 loading */ }
   }
   // 5) 跑游戏脚本：原版 bundle 在 shadow 掉 DOM 全局的函数作用域里执行。
@@ -1128,8 +1132,11 @@ export async function startTypora(options = {}) {
     removeBootLoading();
     throw error;
   }
-  // 游戏脚本已跑完入口：加载页兜底摘掉（正常路径下 paintFrame 已先摘）
-  if (!holdLoadingForDebug) removeBootLoading();
+  // 入口脚本跑完后**不要同步摘**加载页：第二次进入同一款游戏（模块已缓存、bundle 执行
+  // 很快）时同步摘会让加载页存活不到一帧，看起来"第二次切换没有 loading"。统一给
+  // 约 0.7s 的可见窗口再摘（paintFrame 的首帧+450ms 路径可能更早摘，二者都非 sticky 才执行；
+  // 静态大厅 boot 之后不再 paint 时也靠这个定时器兜底摘除，不会永久盖住）。
+  if (!holdLoadingForDebug) setTimeout(() => { if (!bootLoadingSticky) removeBootLoading(); }, 700);
   // 首击预热：小画布图标第一次 toDataURL 会同时付 getImageData、PNG 编码的
   // JIT 与图像解码的初始化成本（羊了个羊首张牌实测 ~4ms，稳定后 <0.5ms）。
   // 开局后找一个空闲时隙用同尺寸画布走一遍完整回路，把这段一次性成本
