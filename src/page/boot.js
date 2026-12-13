@@ -251,8 +251,12 @@ export async function startTypora(options = {}) {
     ? (reusableScreenCanvas || providedPlatform.createCanvas(Math.max(1, Math.round(viewport.width)), Math.max(1, Math.round(viewport.height))))
     : document.createElement("canvas");
   if (!canvas.style) canvas.style = { width: "", height: "", display: "" };
-  canvas.width = Math.max(1, Math.round(viewport.width));
-  canvas.height = Math.max(1, Math.round(viewport.height));
+  // 同尺寸时不重设：给 canvas.width 赋值即使同值也会清空画布（规范行为），同进程
+  // 切换时上一代最后一帧（加载页）要靠它顶住到本代首帧呈现为止。
+  const canvasW = Math.max(1, Math.round(viewport.width));
+  const canvasH = Math.max(1, Math.round(viewport.height));
+  if (canvas.width !== canvasW) canvas.width = canvasW;
+  if (canvas.height !== canvasH) canvas.height = canvasH;
   canvas.style.width = canvas.width + "px";
   canvas.style.height = canvas.height + "px";
   canvas.style.display = "block";
@@ -415,11 +419,16 @@ export async function startTypora(options = {}) {
   let bootLoadingNode = null;
   let bootLoadingTimer = null;
   let bootLoadingFirstPaintAt = 0;
+  // sticky：切换器调用 showBootLoading 时置位——加载页要一直顶住到本 boot 被拆除，
+  // 不执行 paintFrame 的 450ms 自动摘除（那是给本代启动加载页用的；否则分包加载
+  // 稍慢就先露出上一代画面，再突兀切进新场景）。
+  let bootLoadingSticky = false;
   // 同进程切换拆除标记：stop() 后帧循环/paintFrame/wrappedRaf 全部停摆；
   // token 与平台、全局定时器包装共用同一对象（入口在创建平台/装全局时传入）。
   let bootStopped = false;
   const bootTokenObj = bootToken || { stopped: false };
   const removeBootLoading = () => {
+    bootLoadingSticky = false;
     if (bootLoadingTimer) { clearInterval(bootLoadingTimer); bootLoadingTimer = null; }
     if (bootLoadingNode) {
       try { bootLoadingNode.parentElement?.removeChild(bootLoadingNode); } catch { /* 已脱离树时忽略 */ }
@@ -562,8 +571,9 @@ export async function startTypora(options = {}) {
       lastLayoutScopes = null;
       forceUi = false;
       paints += 1;
-      // 品牌加载页：首帧画出后留 450ms 展示窗口再摘（游戏自带加载页如皇战 #loading 会接棒显示）
-      if (bootLoadingNode && paints >= 2) {
+      // 品牌加载页：首帧画出后留 450ms 展示窗口再摘（游戏自带加载页如皇战 #loading 会接棒显示）；
+      // sticky（切换器持有期间）不自动摘——要顶到本 boot 被 stop 为止。
+      if (bootLoadingNode && paints >= 2 && !bootLoadingSticky) {
         if (!bootLoadingFirstPaintAt) bootLoadingFirstPaintAt = performance.now();
         else if (performance.now() - bootLoadingFirstPaintAt > 450) removeBootLoading();
       }
@@ -616,7 +626,8 @@ export async function startTypora(options = {}) {
   // 微信端品牌加载页：只在 wx 装（网页版启动快且不受影响）。节点落在保留树末尾，
   // 由帧循环画出，spinner 用定时器转 transform（每次写入都会标记 paint 脏）。
   // 返回大厅时同一节点复用（wx 平台的 __showExitLoading 钩子），保持进入/返回的品牌一致性。
-  const showBootLoading = (labelText) => {
+  const showBootLoading = (labelText, sticky) => {
+    if (sticky) bootLoadingSticky = true;
     if (bootLoadingNode) {
       try {
         const labelEl = bootLoadingNode.children && bootLoadingNode.children[1];
@@ -674,12 +685,12 @@ export async function startTypora(options = {}) {
       }, 50);
       // 安全摘除：极端情况下 paintFrame 不再推进（静态游戏菜单）也要在 5s 后摘掉，
       // 避免加载页永久盖住游戏画面。
-      setTimeout(removeBootLoading, 5000);
+      setTimeout(() => { if (!bootLoadingSticky) removeBootLoading(); }, 5000);
     } catch { bootLoadingNode = null; }
   };
   if (providedPlatform && !hideBootLoading) {
     showBootLoading();
-    try { platform.__showExitLoading = () => showBootLoading('正在返回游戏厅'); } catch { /* 平台对象不可写时靠原生 loading */ }
+    try { platform.__showExitLoading = () => showBootLoading('正在返回游戏厅', true); } catch { /* 平台对象不可写时靠原生 loading */ }
   }
 
   // 5) 跑游戏脚本：原版 bundle 在 shadow 掉 DOM 全局的函数作用域里执行。
@@ -693,7 +704,7 @@ export async function startTypora(options = {}) {
     // 同进程切换接口：stop() 拆除本代（幂等）；showBootLoading 供切换器在加载分包期间
     // 继续由本代画面顶住（无重启空窗、不用系统加载页）。
     stop: () => stopBoot(),
-    showBootLoading: (label) => { if (!bootStopped) showBootLoading(label); },
+    showBootLoading: (label) => { if (!bootStopped) showBootLoading(label, true); },
     get stopped() { return bootStopped; },
     get lastFrame() { return lastFrame; },
     get stats() { return { layouts, paints }; }
