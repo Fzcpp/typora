@@ -612,7 +612,67 @@ export function installWxGlobals(wx, options = {}) {
     AbortController: AbortControllerShim,
     AbortSignal: AbortSignalShim,
     Path2D: Path2DShim,
-    Image: function ImageShim() { return wx.createImage(); },
+    Image: function ImageShim() {
+      const img = wx.createImage();
+      // 分包内相对路径（assets/models/icons/x.png）：wx.createImage 按代码包相对路径
+      // 解析不带分包前缀时找不到文件（NW 与真机一致地空白）。包装 src setter：
+      // 相对路径先按 packageRoot 用文件系统读出字节转 data URL（绕开解析差异），
+      // 读不到/过大时退回带前缀路径。data:/网络/wxfile 路径原样透传。
+      try {
+        const pkgRoot = typeof options.packageRoot === 'string' ? options.packageRoot.replace(/\/+$/, '') : '';
+        if (pkgRoot) {
+          let proto = img;
+          let desc = null;
+          while (proto && !desc) { desc = Object.getOwnPropertyDescriptor(proto, 'src'); proto = Object.getPrototypeOf(proto); }
+          const origGet = desc && desc.get;
+          const origSet = desc && desc.set;
+          if (origSet) {
+            const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+            const toBase64 = (bytes) => {
+              let out = '';
+              for (let i = 0; i < bytes.length; i += 3) {
+                const a = bytes[i]; const b = i + 1 < bytes.length ? bytes[i + 1] : 0; const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+                out += B64[(a >> 2) & 63] + B64[(((a & 3) << 4) | (b >> 4)) & 63]
+                  + (i + 1 < bytes.length ? B64[(((b & 15) << 2) | (c >> 6)) & 63] : '=')
+                  + (i + 2 < bytes.length ? B64[c & 63] : '=');
+              }
+              return out;
+            };
+            const mimeOf = (p) => {
+              const lower = p.toLowerCase();
+              if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+              if (lower.endsWith('.webp')) return 'image/webp';
+              if (lower.endsWith('.gif')) return 'image/gif';
+              if (lower.endsWith('.svg')) return 'image/svg+xml';
+              return 'image/png';
+            };
+            let current = '';
+            Object.defineProperty(img, 'src', {
+              configurable: true, enumerable: true,
+              get() { return origGet ? origGet.call(img) : current; },
+              set(v) {
+                current = String(v || '');
+                let resolved = current;
+                if (current && !/^(https?:|data:|wxfile:)/i.test(current)) {
+                  const cand = pkgRoot + '/' + current.replace(/^\.\//, '');
+                  try {
+                    const raw = wx.getFileSystemManager().readFileSync(cand);
+                    const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+                    if (u8.byteLength > 0 && u8.byteLength < 524288) {
+                      resolved = 'data:' + mimeOf(current) + ';base64,' + toBase64(u8);
+                    } else {
+                      resolved = cand;
+                    }
+                  } catch { /* 保持原路径 */ }
+                }
+                origSet.call(img, resolved);
+              }
+            });
+          }
+        }
+      } catch { /* 包装失败保持原生 Image 行为 */ }
+      return img;
+    },
     Audio: function AudioShim(src) {
       const audio = wx.createInnerAudioContext();
       if (src) audio.src = String(src);
