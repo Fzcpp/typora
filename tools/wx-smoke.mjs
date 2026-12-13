@@ -62,11 +62,17 @@ window.wx = {
       readFileSync(file, encoding) {
         const xhr = new XMLHttpRequest();
         xhr.open('GET', './' + String(file).replace(/^\\.\\//, ''), false);
+        // 同步 XHR 不能设 responseType（Chrome 直接抛错）：二进制走
+        // x-user-defined 把每个字节映射成一个字符，读完再转回 Uint8Array。
         if (encoding) xhr.overrideMimeType('text/plain; charset=utf-8');
-        else xhr.responseType = 'arraybuffer';
+        else xhr.overrideMimeType('text/plain; charset=x-user-defined');
         xhr.send(null);
         if (xhr.status !== 200) throw new Error('missing ' + file);
-        return encoding ? xhr.responseText : xhr.response;
+        if (encoding) return xhr.responseText;
+        const text = xhr.responseText;
+        const bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xff;
+        return bytes.buffer;
       }
     };
   },

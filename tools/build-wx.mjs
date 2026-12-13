@@ -414,6 +414,8 @@ function copyDir(from, to) {
   }
 }
 copyDir(path.join(outDir, "assets"), path.join(distDir, subRoot || ".", "assets"));
+// 运行时数据目录（switch-lab 的 data/report.json 等）：与集合构建一致，存在才拷。
+if (existsSync(path.join(outDir, "data"))) copyDir(path.join(outDir, "data"), path.join(distDir, subRoot || ".", "data"));
 
 // ---- 2.6) 分包模式根启动器 ----
 // 主包只负责触发分包加载；分包根目录的 game.js 会在 loadSubpackage 成功时自动执行。

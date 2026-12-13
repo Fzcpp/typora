@@ -431,6 +431,9 @@ for (const g of games) {
   const encodedText = JSON.stringify(encodeCompiled(compiledObj));
   writeFileSync(path.join(subDir, "compiled.json.gz"), gzipSync(Buffer.from(encodedText, "utf8"), { level: 9 }));
   copyAssetsCompressed(path.join(g.webDir, "assets"), path.join(subDir, "assets"));
+  // 运行时数据目录（switch-lab 的 data/report.json + 判定截图）：只拷 assets 时
+  // 这些 fetch 路径在真机上全部 404。存在才拷，压缩规则与 assets 一致。
+  if (existsSync(path.join(g.webDir, "data"))) copyAssetsCompressed(path.join(g.webDir, "data"), path.join(subDir, "data"));
   g.built = true;
 }
 const builtGames = games.filter((g) => g.built);

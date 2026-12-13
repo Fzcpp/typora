@@ -160,6 +160,19 @@ export function cssStyleOf(style = {}) {
       out.backgroundColor = background.color;
     }
   }
+  // 字符串形态的 background（编译期保留 var() 原串、运行时替换完才成为具体值）：
+  // 纯色进 backgroundColor，含渐变/图片函数进 backgroundImage 交渲染器解析。
+  // 对象分支只覆盖编译期结构化简写，这条补运行时字符串路径（如 background: var(--blade)）。
+  if (style && typeof style.background === "string") {
+    const text = style.background.trim();
+    if (text && text !== "none") {
+      if (/gradient\(|url\(/i.test(text)) {
+        if (out.backgroundImage == null) out.backgroundImage = text;
+      } else if (out.backgroundColor == null || out.backgroundColor === "transparent") {
+        out.backgroundColor = text;
+      }
+    }
+  }
   // letter-spacing 的 em 必须换成 px：canvas 的 ctx.letterSpacing 只认长度单位，
   // 传 ".02em" 会被静默忽略——文本因此每个字符窄 0.34px（按钮宽 129 而非 131）。
   if (typeof out.letterSpacing === "string") {

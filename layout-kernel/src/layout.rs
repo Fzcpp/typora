@@ -3801,7 +3801,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 total += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
             }
             if line.len() > 1 { total += gap_main * (line.len() as f32 - 1.0); }
-            let free = limit - total;
+            // 主轴尺寸未定（容器 auto 高/宽、main_extent=0）时没有剩余空间可分：
+            // 拿无穷大当 limit 会把 flex:1 子项撑成 Inf 并污染出 NaN（弹窗 sheet 塌陷实测）。
+            let free = if main_extent > 0.0 { limit - total } else { 0.0 };
             let grow_sum: f32 = line.iter().map(|slot| items[*slot].grow).sum();
             let shrink_sum: f32 = line.iter().map(|slot| items[*slot].shrink * items[*slot].main).sum();
             if free > 0.01 && grow_sum > 0.0 {
@@ -3872,7 +3874,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 main_used += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
             }
             let gaps = if count > 1 { gap_main * (count as f32 - 1.0) } else { 0.0 };
-            let rest = (limit - main_used - gaps).max(0.0);
+            // 同上：主轴未定时没有剩余空间，justify 按 0 剩余排布（防 Inf/NaN 污染起点）。
+            let rest = if main_extent > 0.0 { (limit - main_used - gaps).max(0.0) } else { 0.0 };
             // CSS Flexbox §9.5：这一行的 auto 外边距先平分剩余空间，剩下的才交给 justify-content。
             // 打砖块/水果忍者的 .progress-note（margin-left:auto）就是这条。
             let mut auto_units = 0usize;

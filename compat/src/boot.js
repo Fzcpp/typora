@@ -226,8 +226,10 @@ export function boot(options = {}) {
   // from the same compile pass as the cascade.
   setActivePseudoRules(compiled.pseudoRules || []);
   // Custom properties declared more than once stay var() and are resolved per
-  // element; the :root values are their defaults.
-  setActiveVariables(compiled.dynamicVariables || {});
+  // element; the :root values are their defaults. Root variables must be in the
+  // defaults too: an element var like --fill: var(--accent) recurses into it,
+  // and without --accent in scope the substitution collapses to '' (transparent).
+  setActiveVariables({ ...(compiled.variables || {}), ...(compiled.dynamicVariables || {}) });
   // CSS @keyframes have no consumer unless the runtime receives them. The
   // animation module resolves animation-name against this map.
   setActiveKeyframes(compiled.keyframes || {});

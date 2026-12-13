@@ -659,6 +659,12 @@ export function installDomShim(platform, root, options = {}) {
     createElementNS(_namespace, tagName) {
       return this.createElement(tagName);
     },
+    // 全屏在小游戏/嵌入环境无对应物：恒报未全屏，toggle 走到 requestFullscreen
+    // 缺失分支自然跳过。缺此声明时严格代理读 document.fullscreenElement 直接抛错
+    // （盒子头设置页 is() 实测整页崩）。exitFullscreen 给个 resolved Promise 兜底。
+    fullscreenElement: null,
+    fullscreenEnabled: false,
+    exitFullscreen() { return Promise.resolve(); },
     // 宿主未映射 createRange（真机严格适配层抛错）：返回空矩形 Range，量宽探针
     // 据此走 canvas 回退（measure.js/glyphs.js 已有回退路径）。
     createRange() {

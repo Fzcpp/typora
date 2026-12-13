@@ -131,6 +131,9 @@ export function visualRectOf(node) {
 }
 
 const kebabToCamel = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+// 自定义属性名（--x）大小写敏感、不可驼峰化：原样保留。否则 setProperty('--blade')
+// 会被写成 '-Blade'，varsFor 的 startsWith('--') 永远找不到它（flippy 刀刃图标实测不显色）。
+const stylePropKey = (prop) => { const s = String(prop); return s.startsWith('--') ? s : kebabToCamel(s); };
 const camelToKebab = (key) => String(key).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
 
 const LAYOUT_PROPS = new Set([
@@ -437,7 +440,7 @@ export class Style {
       },
       set(target, prop, value) {
         if (typeof prop === 'symbol') { target[prop] = value; return true; }
-        const key = kebabToCamel(prop);
+        const key = stylePropKey(prop);
         if (globalThis.__styleTrace && (key === 'width' || key === 'height') && String(value) === '10') { globalThis.__styleTrace.push(target.node.tagName + '#' + (target.node.id || '') + '.' + key + '=' + value + ' :: ' + String(new Error().stack).split('\n').slice(1, 5).join(' | ')); }
         // A transition starts from the *computed* value before the change, not
         // from the old inline declaration. Only runtime writes (after the first
@@ -490,11 +493,11 @@ export class Style {
       if (key) this[key] = value;
     }
   }
-  getPropertyValue(name) { return this._values[kebabToCamel(name)]; }
+  getPropertyValue(name) { return this._values[stylePropKey(name)]; }
   getPropertyPriority() { return ''; }
-  setProperty(name, value) { this[kebabToCamel(name)] = value; }
+  setProperty(name, value) { this[stylePropKey(name)] = value; }
   removeProperty(name) {
-    const key = kebabToCamel(name);
+    const key = stylePropKey(name);
     const previous = this._values[key];
     delete this._values[key];
     this.node.markDirty('paint');
@@ -540,7 +543,7 @@ export function parseFragment(html) {
     if (parsed.style) {
       for (const decl of parsed.style.split(';')) {
         const [key, value] = decl.split(':');
-        if (key && value) node.style[kebabToCamel(key.trim())] = value.trim();
+        if (key && value) node.style[stylePropKey(key.trim())] = value.trim();
       }
     }
     if (parsed.src) node.attrs.src = parsed.src;
@@ -1673,7 +1676,7 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
 
 /** Read a computed value with the CSS initial value as fallback. */
 export function computedValue(node, name) {
-  const key = kebabToCamel(String(name));
+  const key = stylePropKey(String(name));
   const computed = node?._computed;
   if (computed && key in computed && computed[key] !== undefined) return computed[key];
   if (key in INITIAL_STYLE) return INITIAL_STYLE[key];

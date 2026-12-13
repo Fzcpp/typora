@@ -442,7 +442,12 @@ export function compileCSS(source, options = {}) {
     let importantRule = false;
     for (const declaration of declarations) {
       const key = declaration.key;
-      const value = resolveVars(declaration.value, variables, 0, dynamic);
+      const resolvedValue = resolveVars(declaration.value, variables, 0, dynamic);
+      // 整条值只剩 var() 引用且该名称样式表里从未声明（由 JS 运行时 setProperty 注入，
+      // 如 flippy 的 --blade）：编译期替换成空串会把声明整条丢掉，运行时元素变量永远
+      // 补不回来。保留原串到运行时替换；运行时仍无定义时替换为空串，语义与
+      // CSS invalid-at-computed-value 一致。
+      const value = resolvedValue || (declaration.value.includes('var(') ? declaration.value : resolvedValue);
       if (!value) continue;
       const kind = classify(key);
       if (kind === 'custom') {

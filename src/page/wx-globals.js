@@ -497,9 +497,16 @@ export function installWxGlobals(wx, options = {}) {
   const fetchImpl = async (url, requestOptions = {}) => {
     // fetch 的入参可能是字符串、URL，也可能是 Request 对象（游戏自己传的）。
     // Request 的地址在 `.url` 上，不处理会变成 "[object Request]" 的 404。
-    const href = typeof url === "string"
+    let href = typeof url === "string"
       ? url
       : String((url && (url.href || url.url)) || url);
+    // 原生 Request 构造器会把相对 URL absolutize 成同源绝对地址（Chrome mock 实测）：
+    // 同源绝对路径其实就是包内相对路径，剥掉 origin 后走包内读取（含 .gz 透明解压），
+    // 否则会被 http 判断挡在门外、回退到注定 404 的网络请求。真机无原生 Request 不受影响。
+    try {
+      const origin = typeof location !== "undefined" && location.origin ? location.origin : null;
+      if (origin && href.startsWith(origin + '/')) href = href.slice(origin.length + 1);
+    } catch { /* 无 location 的 realm 保持原样 */ }
     // 二进制按干净扩展名判定（URL 可带 ?v= 缓存串）：.glb 等按文本读回会被 UTF-8
     // 解码毁掉字节（真机实测 GLB 加载失败后回退 wx.request 报 invalid url）。
     const cleanHref = href.split(/[?#]/)[0];

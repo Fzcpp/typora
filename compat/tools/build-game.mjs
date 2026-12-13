@@ -455,7 +455,9 @@ export async function buildGame(config = {}) {
   const cssSource = cssParts.join('\n');
 
   const parsed = parseHTML(htmlSource);
-  const compiledCss = compileCSS(cssSource, { strict: false, viewport });
+  // 竖屏视口（≤480）按粗指针编译：pointer:coarse / hover:none 的触控规则在真机才成立，
+  // 编译期按桌面档求值会把触控板等规则整段烧掉（metro/crossy 实测显示不出来）。
+  const compiledCss = compileCSS(cssSource, { strict: false, viewport, pointerCoarse: viewport.width <= 480 });
   const rules = compiledCss.rules.map((rule, index) => ({
     selector: rule.selector,
     specificity: rule.specificity || specificityOf(rule.selector),
