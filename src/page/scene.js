@@ -138,7 +138,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   // 增量刷新索引：节点 → item、item → 文字计划。
   let itemByNode = new Map();
   let textByItem = new Map();
-  // 分段图层缓存：键是段首 item（跨帧稳定），值是裁剪到包围盒的纹理。
+  // 分段图层缓存：键是段首 item（跨帧稳定），值是裁剪到包围盒的纹理列表（变体）。
+  // 同一段会因活项切割在少数几种构成间来回切换（如得分动画期间 HUD 段被切短），
+  // 单变体缓存每次切换都要整段重建（全屏段实测 ~250ms/次）——按 item 序列存多变体后
+  // 每种构成只建一次。单头上限 8 个变体，超限淘汰最旧（总量另受 RUN_BUDGET 约束）。
   const runCache = new Map();
   let runAtlasVersion = -1;
   let runBytes = 0;
@@ -146,8 +149,10 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
   // 但真正决定上限的是「总包围盒面积」——见 buildRun 里的面积闸。
   const RUN_BUDGET = 256 * 1024 * 1024;
   const clearRuns = () => {
-    for (const entry of runCache.values()) {
-      if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
+    for (const variants of runCache.values()) {
+      for (const entry of variants) {
+        if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
+      }
     }
     runCache.clear();
     runBytes = 0;
@@ -598,10 +603,14 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       }
       // 只丢掉包含被替换 item 的静态段，其他段继续复用。
       if (removed.size) {
-        for (const [head, entry] of [...runCache.entries()]) {
-          if (!entry.items || !entry.items.some((item) => removed.has(item))) continue;
-          dropRun(entry);
-          runCache.delete(head);
+        for (const [head, variants] of [...runCache.entries()]) {
+          const kept = [];
+          for (const entry of variants) {
+            if (entry.items && entry.items.some((item) => removed.has(item))) dropRun(entry);
+            else kept.push(entry);
+          }
+          if (kept.length) runCache.set(head, kept);
+          else runCache.delete(head);
         }
       }
       cachedItems = items;
@@ -852,7 +861,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
     let drawn = 0;
     let drawCalls = 0;
     // 诊断分项（boot 的 [typora-perf] 采样读取）：画布纹理更新 / backdrop 模糊 / 图层贴图 / present。
-    const diag = { canvasMs: 0, backdropMs: 0, layerMs: 0, presentMs: 0, backdropN: 0, drawItemMs: 0, glyphsMs: 0, rendererDrawMs: 0, buildRunMs: 0, backdropWho: [] };
+    const diag = { canvasMs: 0, backdropMs: 0, layerMs: 0, presentMs: 0, backdropN: 0, drawItemMs: 0, glyphsMs: 0, rendererDrawMs: 0, buildRunMs: 0, backdropWho: [], buildWho: [] };
     const drawItem = (item) => {
       drawCalls += 1;
       const diagT0 = performance.now();
@@ -991,17 +1000,29 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
         continue;
       }
       const head = segment.items[0];
-      let entry = runCache.get(head);
-      if (!entry || entry.count !== segment.items.length) {
-        if (entry) { dropRun(entry); runCache.delete(head); }
+      const cachedVariants = runCache.get(head);
+      let entry = cachedVariants
+        ? cachedVariants.find((v) => v.items && v.items.length === segment.items.length
+          && v.items.every((it, index) => it === segment.items[index]))
+        : null;
+      if (!entry) {
         const brT0 = performance.now();
         entry = buildRun(segment.items);
         diag.buildRunMs += performance.now() - brT0;
+        if (diag.buildWho.length < 8) {
+          const h = segment.items[0];
+          const who = String(h.node.tagName || h.node.tag || "?") + "." + String(h.node.className || "").trim().replace(/\s+/g, ",")
+            + "@" + Math.round(h.geometry[2]) + "x" + Math.round(h.geometry[3]) + " n=" + segment.items.length;
+          if (!diag.buildWho.includes(who)) diag.buildWho.push(who);
+        }
         if (!entry) {
           for (const item of segment.items) drawItem(item);
           continue;
         }
-        runCache.set(head, entry);
+        const variants = runCache.get(head) || [];
+        variants.push(entry);
+        while (variants.length > 8) dropRun(variants.shift());
+        runCache.set(head, variants);
         runBuilds += 1;
       } else {
         runHits += 1;
@@ -1036,7 +1057,7 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
       diagBackdropN: diag.backdropN, diagLayerMs: +diag.layerMs.toFixed(2), diagPresentMs: +diag.presentMs.toFixed(2),
       diagDrawItemMs: +diag.drawItemMs.toFixed(2), diagGlyphsMs: +diag.glyphsMs.toFixed(2),
       diagRendererDrawMs: +diag.rendererDrawMs.toFixed(2), diagBuildRunMs: +diag.buildRunMs.toFixed(2), diagDrawCalls: drawCalls,
-      diagBackdropWho: diag.backdropWho.join(" ")
+      diagBackdropWho: diag.backdropWho.join(" "), diagBuildWho: diag.buildWho.join(" ")
     };
   }
 

@@ -331,6 +331,13 @@ page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本
   typora 合成/paint/collect/draw 分项，含 backdropWho 归属），默认关、关时仅 drawItem 多几次
   `performance.now()`。注意 build-collection 只吃 `site/typora/<id>` 网页产物，改游戏 CSS 后必须
   先重跑 `compat/tools/build-game.mjs <id> --viewport 390x844` 再打集合包，否则改动不生效。
+- **第一刀卡顿＝静态段变体首次构建（同日水果忍者续测）**：得分 bump、掉命 heart 动画、combo/toast
+  出现都会成为"活项"把静态段切成新构成；段缓存原先只存一个变体（头相同、项数不同即整段重建），
+  而水果忍者的 HUD 与全屏 vignette/grain 同段，每次切换都要全屏重光栅（模拟器 ~250ms/次，
+  第一刀最明显——之后构成重复命中才顺）。修法：段缓存改为多变体（同头按 item 序列存至多 8 个），
+  外加删掉水果忍者 `.grain` 全屏噪点层（opacity .045 几乎不可见却是整段构建的大头开销，
+  删除后单次构建降至 ~30ms 级、整场无 >40ms 尖峰）。`__typora_perf` 行内含 `[buildWho]` 标明
+  正在重建的段（头元素+尺寸+项数），`[typora-perf-spike]` 为单帧 ≥40ms 尖峰行（含是否段重建）。
 
 ## 5. 真机模拟器冒烟清单（建议门）
 
