@@ -133,9 +133,18 @@ function threeVersionOf(gameDir) {
 
 function scanGameSource(gameDir) {
   const srcDir = path.join(gameDir, "src");
-  const result = { entryFile: null, usesThree: false, addonSpecs: new Set() };
-  const candidates = ["main.ts", "main.tsx", "main.js", "main.jsx", "index.ts", "index.tsx", "index.js", "index.jsx"];
+  const result = { entryFile: null, usesThree: false, addonSpecs: new Set(), preludeScripts: [] };
+  const candidates = ["main.ts", "main.tsx", "main.js", "main.jsx", "index.ts", "index.tsx", "index.js", "index.jsx", path.join("demo", "gameDemo.ts")];
   for (const name of candidates) { const p = path.join(srcDir, name); if (existsSync(p)) { result.entryFile = p; break; } }
+  // boxhead 的入口是 src/demo/gameDemo.ts（非标准 main.*），UI 是独立经典脚本：
+  // ui/*.js 按 game.html 顺序先执行并挂 window.BH，demo 再取用。共享重打时必须把
+  // 它们作为前置 side-effect imports 一起打进同一个 bundle，否则菜单逻辑整块缺失。
+  if (result.entryFile && result.entryFile.endsWith(path.join("demo", "gameDemo.ts"))) {
+    for (const rel of ["ui/core.js", "ui/audio.js", "ui/menu.js", "ui/hud.js", "ui/touch-controls.js"]) {
+      const p = path.join(gameDir, rel);
+      if (existsSync(p)) result.preludeScripts.push(p);
+    }
+  }
   if (!existsSync(srcDir)) return result;
   const scanDir = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -327,8 +336,21 @@ async function buildGameBundleFromSource(g) {
     }
   };
   const tmp = path.join(genDir, ".wx-collection-game-bundle.js");
+  let entryPoint = g.scan.entryFile;
+  let generatedEntry = null;
+  if (g.scan.preludeScripts && g.scan.preludeScripts.length) {
+    generatedEntry = path.join(g.gameDir, ".wx-shared-entry.js");
+    const relOf = (p) => "./" + path.relative(g.gameDir, p).split(path.sep).join("/");
+    const lines = [
+      ...g.scan.preludeScripts.map((p) => `import ${JSON.stringify(relOf(p))};`),
+      `import ${JSON.stringify(relOf(g.scan.entryFile))};`
+    ];
+    writeFileSync(generatedEntry, lines.join("\n") + "\n", "utf8");
+    entryPoint = generatedEntry;
+  }
+  try {
   await build({
-    entryPoints: [g.scan.entryFile],
+    entryPoints: [entryPoint],
     outfile: tmp,
     bundle: true,
     // esm 保留顶层 await（metro-dash）；内联进 async 函数后由 wrapper 的 es2018 transform 收尾
@@ -340,6 +362,9 @@ async function buildGameBundleFromSource(g) {
     legalComments: "none",
     plugins: [plugin]
   });
+  } finally {
+    if (generatedEntry) { try { rmSync(generatedEntry); } catch { /* 临时入口残留不挡构建 */ } }
+  }
   const text = readFileSync(tmp, "utf8");
   try { rmSync(tmp); } catch { /* 临时文件残留不挡构建 */ }
   return text;

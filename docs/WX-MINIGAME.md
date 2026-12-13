@@ -305,10 +305,15 @@ page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本
   本表登记，否则按明文入包视为构建违规。
 - 验收：构建报告分包体积 + 模拟器冒烟覆盖 GLB 游戏（clash 标题竞技场、boxhead 角色舞台、
   sheep 棋盘、random-dice 骰子面）确认透明解压路径无误；`tools/wx-smoke.mjs` 对单包构建同样生效。
-- 实测收益（2026-12-13）：GLB 81 个共 2.13MB → gzip 约 0.57MB；集合总包 6.04MB → 4.38MB。
+- 实测收益（2026-12-13）：GLB 81 个共 2.13MB → gzip 约 0.57MB；集合总包 6.04MB → 3.81MB
+  （另一半来自盒子头改走共享 three：其入口在 `src/demo/gameDemo.ts`、UI 为独立经典脚本，
+  构建扫描已支持该入口并把 ui 脚本作前置 import 一起重打；分包 983KB → 427KB）。
   代价是加载期一次性 inflate（Node 实测最大单件 arena.glb 265KB 约 16ms，真机 JSVM 更慢但仍是加载阶段）；
   wx-smoke 的 pacing 断言对这种启动尖峰敏感（random-dice 变更前亦有 79.9ms 的临界 FAIL 记录，
   且不在适配三款门禁内）。
+- 共享 three 下自建 renderer 必须显式传 canvas：three 模块顶层作用域的裸 `document` 是 realm 全局
+  （wx-globals 文档，没有 `createElementNS`），不传 canvas 时 three 自建画布必崩；盒子头 demo 已改
+  `new WebGLRenderer({ canvas: document.createElement('canvas'), ... })`（作用域内是 shim 文档）。
 
 ## 5. 真机模拟器冒烟清单（建议门）
 
