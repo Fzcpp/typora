@@ -394,7 +394,8 @@ function gameBodyLines(sourceText, id, paths) {
     "    bootToken: typoraOpts.bootToken || null,",
     "    platformHooks: typoraOpts.platformHooks || null,",
     "    registerWxListeners: typoraOpts.registerWxListeners,",
-    "    hideBootLoading: typoraOpts.hideBootLoading === true",
+    "    hideBootLoading: typoraOpts.hideBootLoading === true,",
+    "    stickyBootLoading: typoraOpts.stickyBootLoading === true",
     "  });",
     "};"
   ];

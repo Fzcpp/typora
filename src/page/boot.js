@@ -139,7 +139,8 @@ export async function startTypora(options = {}) {
     compat: providedCompat = null,
     path2D = null,
     bootToken = null,
-    hideBootLoading = false
+    hideBootLoading = false,
+    stickyBootLoading = false
   } = options;
   if (!providedCompat && !compatBase) throw new Error("[typora] 缺少 compatBase");
   if (!wasmUrl) throw new Error("[typora] 缺少 wasmUrl");
@@ -786,7 +787,7 @@ export async function startTypora(options = {}) {
     } catch { bootLoadingNode = null; }
   };
   if (providedPlatform && !hideBootLoading) {
-    showBootLoading();
+    showBootLoading(undefined, stickyBootLoading === true);
     try { platform.__showExitLoading = () => showBootLoading('正在返回游戏厅', true); } catch { /* 平台对象不可写时靠原生 loading */ }
   }
   // 5) 跑游戏脚本：原版 bundle 在 shadow 掉 DOM 全局的函数作用域里执行。
@@ -801,6 +802,8 @@ export async function startTypora(options = {}) {
     // 继续由本代画面顶住（无重启空窗、不用系统加载页）。
     stop: () => stopBoot(),
     showBootLoading: (label) => { if (!bootStopped) showBootLoading(label, true); },
+    // 切换器在"新场景已就绪 + 最短展示窗口"满足后调用：loading 先出现、场景就绪才摘。
+    hideBootLoading: () => { bootLoadingSticky = false; removeBootLoading(); },
     get stopped() { return bootStopped; },
     get lastFrame() { return lastFrame; },
     get stats() { return { layouts, paints }; }

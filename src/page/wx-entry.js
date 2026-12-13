@@ -33,6 +33,7 @@ export async function startWxGame(options = {}) {
     scriptUrl: options.scriptUrl || "./game.iife.js",
     bootToken,
     hideBootLoading: options.hideBootLoading === true,
+    stickyBootLoading: options.stickyBootLoading === true,
     // build-wx 生成的入口把游戏源码静态内联成 runGame(scope)：小游戏包内 .js
     // 读不了文件、JSVM 又禁用 Function/eval，字符串执行不可行（真机实测）。
     runGame: options.runGame || null
@@ -94,7 +95,9 @@ export function startWxCollection(options = {}) {
       registerWxListeners: false,
       // 大厅也要自己的加载页：退出回大厅时旧 boot 的 sticky 加载页拆除后由大厅 boot 的
       // 加载页接棒，否则回大厅这段没有任何 loading（用户实测反馈）。
-      hideBootLoading: false
+      hideBootLoading: false,
+      // 摘除时机交给切换器：loading 先出现并全程盖住切换，新场景就绪后才摘（不各自计时）。
+      stickyBootLoading: true
     });
     return app;
   }
@@ -103,6 +106,7 @@ export function startWxCollection(options = {}) {
     if (switching) return;
     if (current && current.kind === kind && (kind === 'lobby' || current.id === id)) return;
     switching = true;
+    const switchStartedAt = Date.now();
     try {
       const label = kind === 'game'
         ? '正在进入 ' + String(titleOf(id)).replace(/\s*·\s*typora\s*$/i, '').trim()
@@ -117,6 +121,13 @@ export function startWxCollection(options = {}) {
       const app = await startBoot(kind, id);
       current = { app, kind, id: kind === 'game' ? id : null, platform: app && app.platform };
       console.log('[typora] 已进入 ' + (kind === 'game' ? id : 'lobby'));
+      // loading 先出现、场景就绪后才摘：从点选起算满 3s（LOADING_MIN）且新 boot 已就绪。
+      // 慢加载（>3s）时就绪即摘；快切换时补足到 3s 的品牌过渡。若期间又发起新切换，
+      // current.app 已换，旧定时器自动作废，不会误摘新场景的 loading。
+      const remaining = Math.max(0, 3000 - (Date.now() - switchStartedAt));
+      setTimeout(() => {
+        if (current && current.app === app && typeof app.hideBootLoading === 'function') app.hideBootLoading();
+      }, remaining + 80);
     } catch (error) {
       console.error('[typora] 切换失败', kind, id, error);
       if (!current) {
