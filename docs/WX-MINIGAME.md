@@ -228,6 +228,39 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 
 改动任一开关后必须复跑模拟器全流程 + 真机预览再下结论（本节 ES5 关闭的实测：预览总包 1,446,567 B → 1,241,540 B，模拟器全流程通过）。
 
+### 4.18 盒子头/皇室战争：菜单点不到、3D 全黑、开局崩溃（四个独立根因）
+
+2026-12-13 集合模拟器复验时连续暴露（浏览器网页版全部正常，因为浏览器全局齐全）：
+
+1. **Rust 内核 `rem` 解析序反了**（`layout-kernel/src/style.rs`）：`resolved_single` 先判 `em` 后缀，
+   `"25rem"` 被截成 `"25r"` 解析失败返回 0，于是 `min(25rem, 100%)` 恒为 0——盒子头菜单 NAV 宽 0、
+   按钮宽 0.22px（只剩左边框），物理点击永远落空，手动派发 click 却有效。改成 `rem` 先于 `em` 判；
+   重编 wasm 后 `tools/wasm-layout.mjs --all` 仍 133/136（3 例为既有偏差，基线同偏移）、conformance 136/136。
+   教训：后缀判定必须长后缀优先（`rem`>`em`、`vmin/vmax`>`vw/vh` 同理）。
+2. **游戏作用域缺 `innerWidth/innerHeight`**：静态入口形参表漏了这两项，游戏读到 realm 全局——
+   模拟器是哨兵值 1（设备 JSVM 则可能无定义），three 按 1×1 建画布/相机，整屏黑且无报错
+   （盒子头/皇战自建画布在模拟器全黑）。修法：形参表补两项 + boot 在 wx 时按实时视口注入作用域
+   （网页版不注入，浏览器全局本身准确）。启动日志同时打印排版视口与游戏内 inner 对照便于以后秒查。
+3. **JSVM 缺 `AbortController` / 裸 `addEventListener` / `history`**：盒子头开局三连崩——
+   `new AbortController()`（bindInput 的 signal）、宿主窗口对 shim AbortSignal 的品牌检查
+   （`Failed to convert value to 'AbortSignal'`）、`history.replaceState`（session 建好后抛错被 catch，
+   `in-game` 类没加上导致菜单盖住对局）。修法：wx-globals 预装 AbortController/AbortSignal shim；
+   compat 的 UINode 与 shim 窗口 `addEventListener` 支持 `{signal}`；boot 把裸
+   `addEventListener/removeEventListener/dispatchEvent` 注入 shim 窗口、`history` 注入 no-op 形状；
+   形参表（build-wx 与 build-collection 两处）同步补齐。
+4. **realm rAF 时间戳不可信**（皇战竞技场只剩清屏色）：按 `frame(now)` 算 dt 的游戏在模拟器里
+   拿到 undefined/0 → dt 变 NaN 或大负数 → 相机位置被 NaN 污染（采样实测 `camPos=NaN,NaN,NaN`、
+   `calls=1 tris=1`）或被 lerp 到 1e8 开外，全部几何剔除、只剩场景清屏色，且无任何报错
+   （HUD 计时走固定步长照常走，更像「渲染坏了」）。修法：wx 平台 `raf()` 恒用 `performance.now()`
+   注入时间戳（与游戏侧同一时钟）；boot 帧循环入口同步消毒 `now`（undefined/NaN/0 → performance.now()）。
+   盒子头用 THREE.Clock（内部读 performance.now()），所以一直不受影响——按 rAF 参数算 dt 的游戏
+   才是受害面。wx 节点 GL 上下文同时强制 `preserveDrawingBuffer:true`（压过 three 默认 false），
+   纹理合成在 NW 不再读到任务间被清的黑帧。
+
+复验（模拟器）：盒子头菜单布局/物理点击/快速开始对局、皇战标题竞技场/对战（低画质直渲与高画质
+composer 两路）、羊了个羊 wx-smoke 均正常；`npm test` 132/132、conformance 136/136、
+page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本节结论前先跑设备）。
+
 ## 5. 真机模拟器冒烟清单（建议门）
 
 工具链：微信开发者工具模拟器 + wechatide-skill（MCP 已连时优先用 MCP 工具；skill stub 的门禁/场景以其根入口为准，业务 scene 从 `skillPath` 读）。以下以 MCP 工具名记述。
@@ -246,10 +279,10 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 | 真机 / iOS JSVM | 未验证；模拟器通过不等于真机通过，上线前跑真机预览或云测 |
 | 高 DPR | three 画布已恢复真实 `pixelRatio`（`min(dpr,2)` backing）；typora UI 层仍按逻辑视口尺寸建屏幕画布、宿主呈现时放大，UI 文字锐度待量化（README 既有缺口） |
 | 飞行帧率 | 直绘已消除每帧整图上传，真机实测飞行明显恢复流畅；最终清理版的持续帧率数字仍需自动化量具补齐，见 `WX-PERFORMANCE.md` 第 3 节 |
-| 诊断日志 | `[typora-diag-*]` / `__diagDirect*` 已全部撤除，源码 grep 为零；后续新增探针仍须用后撤除 |
+| 诊断日志 | 临时探针（`[typora-diag]` 等）用后撤除；常驻低频日志仅 `[typora-wx] 启动视口=/包内读取未命中/fetch 失败`（每启动一行、未命中按 URL 去重） |
 | 手机竖屏布局 | 390×844 下教程卡文字右端裁切、棋盘在取景中占比偏小；浏览器 typora 同尺寸页面差也达 31%（烘焙视口 800×997 的响应式问题，非 wx 特有），单独立项 |
 | `--remote` 远程模式 | 脚本已恒为静态内联；compiled/资源可走远程，但远程 wasm 无法用 WXWebAssembly 路径加载，真机远程模式不可行，现按打包进包为准 |
-| 作用域参数名单 | 手工维护（`build-wx.mjs` 的 `GAME_SCOPE_NAMES` ↔ compat shim aliases），新增 shim 全局时两处同步 |
+| 作用域参数名单 | 手工维护三处：`build-wx.mjs` 与 `build-collection.mjs` 的 `GAME_SCOPE_NAMES`（必须一致）、compat shim aliases；wx 专属注入（innerWidth/AbortController/history 等）另在 boot 的 `providedPlatform` 分支，新增全局时同步检查三处 |
 
 ## 7. 文件地图
 

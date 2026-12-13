@@ -58,7 +58,15 @@ const GAME_SCOPE_NAMES = [
   "matchMedia", "getComputedStyle", "Image", "Audio", "AudioContext", "webkitAudioContext",
   "CustomEvent", "Event", "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent",
   "FocusEvent", "MessageEvent", "HTMLElement", "Element", "Node", "ResizeObserver",
-  "IntersectionObserver", "devicePixelRatio", "URLSearchParams", "HTMLCanvasElement"
+  "IntersectionObserver", "devicePixelRatio", "URLSearchParams", "HTMLCanvasElement",
+  // 与 build-wx.mjs 保持一致：boot 在 wx 时按实时视口注入 innerWidth/innerHeight。
+  "innerWidth", "innerHeight",
+  // 与 build-wx.mjs 保持一致：AbortController/AbortSignal shim（JSVM 无此全局）。
+  "AbortController", "AbortSignal",
+  // 与 build-wx.mjs 保持一致：裸 addEventListener 三件套注入 shim 窗口（支持 {signal}）。
+  "addEventListener", "removeEventListener", "dispatchEvent",
+  // 与 build-wx.mjs 保持一致：history no-op 形状（wx 无此全局）。
+  "history"
 ];
 const wasmAssetName = config.wasmBr ? "layout_kernel.wasm.br" : "layout_kernel.wasm";
 

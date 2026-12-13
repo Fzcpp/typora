@@ -433,9 +433,17 @@ export function installDomShim(platform, root, options = {}) {
   class FocusEvent extends ShimFocusEvent {}
   class MessageEvent extends ShimMessageEvent {}
 
-  const addListener = (store) => (type, handler) => {
+  const addListener = (store) => (type, handler, options) => {
+    if (!handler) return;
+    const signal = options && typeof options === 'object' ? options.signal : null;
+    if (signal && signal.aborted) return;
     if (!store.has(type)) store.set(type, new Set());
     store.get(type).add(handler);
+    if (signal && typeof signal.addEventListener === 'function') {
+      try {
+        signal.addEventListener('abort', () => { store.get(type)?.delete(handler); }, { once: true });
+      } catch { /* signal 不可监听时按普通注册处理 */ }
+    }
   };
   const removeListener = (store) => (type, handler) => { store.get(type)?.delete(handler); };
   const dispatchTo = (store, event) => {

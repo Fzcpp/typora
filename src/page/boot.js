@@ -545,6 +545,9 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(root);
 
   const paintFrame = (now) => {
+    // realm rAF 可能不带时间戳或传 0（见 wx 平台 raf 的注释）：消毒后再喂动画时钟，
+    // 否则 tickAnimations 拿到 NaN/0 会把 WAAPI 时间轴污染。
+    if (typeof now !== 'number' || !Number.isFinite(now) || now === 0) now = performance.now();
     activateDirectIfClaimed();
     const frameStart = performance.now();
     // Web Animations 用绝对时间推进，必须在 dirty 判断之前：tick 只标 paint，
@@ -659,6 +662,52 @@ export async function startTypora(options = {}) {
   globalThis.__typora = app;
 
   const scope = { ...booted.dom.globals, window: booted.dom.window, document: booted.dom.document };
+  // wx：把实时视口注入游戏作用域。静态入口形参含 innerWidth/innerHeight 后游戏读到
+  // 的是这里的值而不是 realm 全局——模拟器 realm 的全局 innerWidth 是哨兵值 1
+  // （实测启动视口 390x844 而游戏 inner=undefined→宿主哨兵），three 按它 setSize(1,1)
+  // 整屏黑、无报错（盒子头/皇室战争自建画布在模拟器全黑、真机同理不可靠）。
+  // 网页版不注入：浏览器全局本身是准确且随窗口变化的。
+  if (providedPlatform) {
+    scope.innerWidth = viewport.width;
+    scope.innerHeight = viewport.height;
+    try {
+      const info = typeof providedPlatform.getSystemInfoSync === "function" ? providedPlatform.getSystemInfoSync() : null;
+      const dpr = Number(info && info.pixelRatio);
+      if (dpr > 0) scope.devicePixelRatio = dpr;
+    } catch { /* 保留兼容层 globals 里的 DPR */ }
+    // AbortController/AbortSignal：wx-globals 已装到全局，但模拟器 realm 里全局
+    // 赋值不一定可达游戏函数作用域，静态入口形参里也带一份才稳妥（盒子头开局即用）。
+    if (typeof globalThis.AbortController === 'function') scope.AbortController = globalThis.AbortController;
+    if (typeof globalThis.AbortSignal === 'function') scope.AbortSignal = globalThis.AbortSignal;
+    // 裸 addEventListener/removeEventListener/dispatchEvent 同理注入 shim 窗口：
+    // 不注入时游戏落到 realm 全局——模拟器是 NW 宿主窗口（对 shim AbortSignal 做
+    // 品牌检查直接抛 Failed to convert value to 'AbortSignal'，盒子头 bindInput 实测），
+    // 真机 JSVM 则可能根本没有这个全局。shim 窗口的监听支持 {signal} 且与输入层同源。
+    const shimWindow = booted.dom.window;
+    if (shimWindow && typeof shimWindow.addEventListener === 'function') {
+      scope.addEventListener = (type, handler, options) => shimWindow.addEventListener(type, handler, options);
+    }
+    if (shimWindow && typeof shimWindow.removeEventListener === 'function') {
+      scope.removeEventListener = (type, handler) => shimWindow.removeEventListener(type, handler);
+    }
+    if (shimWindow && typeof shimWindow.dispatchEvent === 'function') {
+      scope.dispatchEvent = (event) => shimWindow.dispatchEvent(event);
+    }
+    // history：裸用 history.replaceState 在 wx 里是 ReferenceError（盒子头开局在
+    // session 建好后写 URL 抛错，catch 吞掉但 in-game 类没加上，菜单盖住对局）。
+    // 小游戏没有地址栏，给 no-op 形状即可；真机返回大厅走 restartMiniProgram 不靠它。
+    if (typeof scope.history === 'undefined') {
+      scope.history = {
+        state: null,
+        length: 1,
+        pushState() {},
+        replaceState() {},
+        back() {},
+        forward() {},
+        go() {}
+      };
+    }
+  }
   const names = Object.keys(scope).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
   const source = await scriptPromise;
   // 直绘共用同一 GL 上下文时，three 的内部状态缓存（纹理单元绑定、blend/depth
@@ -918,6 +967,13 @@ export async function startTypora(options = {}) {
   // 入口若有顶层 await（如 clash 加载模型），必须在等待其完成前就开启直绘呈现，
   // 否则等待期间 UI 以纹理模式逻辑视口 blit 到屏幕一角且帧间被 three 清空（闪烁）。
   directActive = directIntent && platform.__directClaimed === true;
+  // 启动诊断：排版视口与游戏代码里读到的 innerWidth 分开打——模拟器 realm 里后者
+  // 可能是哨兵值 1，three 按它建画布/相机就会整屏黑且无任何报错。
+  try {
+    console.log('[typora-wx] 启动视口=' + viewport.width + 'x' + viewport.height
+      + ' 游戏inner=' + (scope && scope.innerWidth) + 'x' + (scope && scope.innerHeight)
+      + ' 直绘=' + directActive);
+  } catch { /* 诊断日志不挡启动 */ }
   if (directActive) {
     renderer.setDirectPresent(true);
     console.log('[typora-wx] 直绘合成已启用（全屏游戏画布与 UI 共用上屏画布）');

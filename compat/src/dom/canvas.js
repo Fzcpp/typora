@@ -403,11 +403,11 @@ export function createCanvasNode(platform, attrs = {}) {
         // The painting host composites the game canvas with drawImage, which
         // reads the drawing buffer *after* the browser presented it: without
         // preserveDrawingBuffer the UI layer would get an empty canvas.
-        // wx 平台的游戏画布是离屏画布、从不上屏合成，drawing buffer 不会被
-        // compositing 清除，不需要 preserveDrawingBuffer（移动端瓦片 GPU 上
-        // preserve 会强制每帧 resolve，是可观的帧成本）；浏览器里画布在页内
-        // 会被合成，仍需 preserve 才能读到内容。可用性由模拟器截图回归确认。
-        gl = canvas.getContext(type, { ...(platform && platform.name === 'wx' ? {} : { preserveDrawingBuffer: true }), ...(contextOptions || {}) }) ?? null;
+        // wx 离屏节点画布同样被合成层以 texImage2D 读走；NW 模拟器对未保留的
+        // WebGL 画布在任务间清空，纹理合成读到黑帧（盒子头自建画布实测），
+        // 故 wx 节点 GL 上下文强制 preserveDrawingBuffer（压过 three 的默认 false）。
+        // 直绘认领走的是上屏画布已有上下文，不受此影响。
+        gl = canvas.getContext(type, { ...(contextOptions || {}), preserveDrawingBuffer: true }) ?? null;
       } catch {
         gl = null;
       }

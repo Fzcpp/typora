@@ -75,6 +75,60 @@ export function installWxGlobals(wx, options = {}) {
     values() { return this._map.values(); }
     [Symbol.iterator]() { return this._map.entries(); }
   }
+  // 盒子头 Game 类字段 `inputAbort = new AbortController()`：开局 bindInput 前构造，
+  // 模拟器与真机 JSVM 都没有该全局（浏览器有所以测不出来），缺了整局都进不去。
+  // 补最小 shim：signal 的 aborted/reason/onabort/addEventListener/throwIfAborted。
+  class AbortSignalShim {
+    constructor() {
+      this.aborted = false;
+      this.reason = undefined;
+      this.onabort = null;
+      this._listeners = new Set();
+    }
+    addEventListener(type, handler) {
+      if (type === 'abort' && typeof handler === 'function') this._listeners.add(handler);
+    }
+    removeEventListener(type, handler) {
+      if (type === 'abort') this._listeners.delete(handler);
+    }
+    dispatchEvent(event) {
+      if (event && event.type === 'abort') {
+        for (const handler of [...this._listeners]) handler(event);
+        if (typeof this.onabort === 'function') this.onabort(event);
+      }
+      return true;
+    }
+    throwIfAborted() {
+      if (!this.aborted) return;
+      throw this.reason !== undefined
+        ? this.reason
+        : Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    }
+    static abort(reason) {
+      const controller = new AbortControllerShim();
+      controller.abort(reason);
+      return controller.signal;
+    }
+    static timeout(ms) {
+      const controller = new AbortControllerShim();
+      setTimeout(() => controller.abort(Object.assign(new Error('The operation timed out'), { name: 'TimeoutError' })), Math.max(0, Number(ms) || 0));
+      return controller.signal;
+    }
+  }
+  class AbortControllerShim {
+    constructor() {
+      this.signal = new AbortSignalShim();
+    }
+    abort(reason) {
+      const signal = this.signal;
+      if (signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason !== undefined
+        ? reason
+        : Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+      signal.dispatchEvent({ type: 'abort', target: signal });
+    }
+  }
   class RequestShim {
     constructor(input, init = {}) {
       const fromObject = input && typeof input === 'object' ? input : null;
@@ -82,6 +136,7 @@ export function installWxGlobals(wx, options = {}) {
       this.method = String(init.method || (fromObject && fromObject.method) || 'GET').toUpperCase();
       this.headers = init.headers || (fromObject && fromObject.headers) || {};
       this.body = init.body != null ? init.body : (fromObject && fromObject.body) || null;
+      this.signal = init.signal || (fromObject && fromObject.signal) || null;
       this.credentials = init.credentials || (fromObject && fromObject.credentials) || 'same-origin';
     }
   }
@@ -184,6 +239,8 @@ export function installWxGlobals(wx, options = {}) {
     }
   }
 
+  const fetchMissLogged = new Set();
+
   const fetchImpl = async (url, requestOptions = {}) => {
     // fetch 的入参可能是字符串、URL，也可能是 Request 对象（游戏自己传的）。
     // Request 的地址在 `.url` 上，不处理会变成 "[object Request]" 的 404。
@@ -197,6 +254,12 @@ export function installWxGlobals(wx, options = {}) {
     const local = readPackaged(wx, href, binary, options.packageRoot);
     if (local !== undefined) {
       return makeResponse(200, local, binary);
+    }
+    // 包内未命中（相对路径）：多半是分包根前缀不对或文件没进包；去重打一次，
+    // 否则 GLTFLoader 之类只会静默 onError、现场只剩一屏黑分不清是加载还是渲染问题。
+    if (!/^https?:/i.test(href) && !fetchMissLogged.has(href)) {
+      fetchMissLogged.add(href);
+      console.warn('[typora-wx] 包内读取未命中，转网络请求: ' + href);
     }
     // fetch(Request 对象) 时入参在对象上，补齐方法/头/体；Headers 实例转普通对象。
     const fromRequest = url && typeof url === 'object' ? url : {};
@@ -217,7 +280,11 @@ export function installWxGlobals(wx, options = {}) {
         header: toPlainHeaders(requestOptions.headers || fromRequest.headers),
         responseType: binary ? 'arraybuffer' : 'text',
         success: (response) => resolve(response),
-        fail: (error) => reject(new Error('[wx-globals] fetch 失败: ' + (error && error.errMsg ? error.errMsg : JSON.stringify(error))))
+        fail: (error) => {
+          const msg = error && error.errMsg ? error.errMsg : JSON.stringify(error);
+          console.warn('[typora-wx] fetch 失败: ' + href + ' ' + msg);
+          reject(new Error('[wx-globals] fetch 失败: ' + msg));
+        }
       });
     });
     return makeResponse(data.statusCode, data.data, binary);
@@ -241,6 +308,8 @@ export function installWxGlobals(wx, options = {}) {
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     localStorage: storage,
     fetch: fetchImpl,
+    AbortController: AbortControllerShim,
+    AbortSignal: AbortSignalShim,
     Image: function ImageShim() { return wx.createImage(); },
     Audio: function AudioShim(src) {
       const audio = wx.createInnerAudioContext();
@@ -298,6 +367,8 @@ export function installWxGlobals(wx, options = {}) {
   if (typeof globalThis.Headers === 'undefined') globalThis.Headers = HeadersShim;
   if (typeof globalThis.Request === 'undefined') globalThis.Request = RequestShim;
   if (typeof globalThis.Response === 'undefined') globalThis.Response = ResponseShim;
+  if (typeof globalThis.AbortSignal === 'undefined') globalThis.AbortSignal = AbortSignalShim;
+  if (typeof globalThis.AbortController === 'undefined') globalThis.AbortController = AbortControllerShim;
   win.TextEncoder = TextEncoderShim;
   win.TextDecoder = TextDecoderShim;
   if (typeof globalThis.TextEncoder === 'undefined') globalThis.TextEncoder = TextEncoderShim;

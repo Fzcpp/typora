@@ -190,8 +190,16 @@ export function createWxPlatform(options = {}) {
     },
 
     raf(cb) {
-      if (typeof requestAnimationFrame === 'function') return requestAnimationFrame(cb);
-      return setTimeout(() => cb(Date.now()), 16);
+      // 小游戏 realm 的 rAF 回调时间戳不可信（NW 模拟器实测传 undefined 或 0）：
+      // 直接把 cb 透传会让按 rAF 参数算 dt 的游戏（皇战 frame(now)）得到 NaN/大负数，
+      // 进而 menuTime 与相机位置被污染（NaN 或被 lerp 到 1e8 开外），只剩清屏色
+      // 且无任何报错。恒用 performance.now() 注入：它与游戏侧 performance.now()
+      // 是同一时钟（realm 全局），浏览器里两者也同源，替换无副作用。
+      const wrapped = () => cb(typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now());
+      if (typeof requestAnimationFrame === 'function') return requestAnimationFrame(wrapped);
+      return setTimeout(() => wrapped(), 16);
     },
     caf(id) {
       if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);

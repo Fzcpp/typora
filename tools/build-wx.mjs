@@ -168,7 +168,18 @@ const GAME_SCOPE_NAMES = [
   "matchMedia", "getComputedStyle", "Image", "Audio", "AudioContext", "webkitAudioContext",
   "CustomEvent", "Event", "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent",
   "FocusEvent", "MessageEvent", "HTMLElement", "Element", "Node", "ResizeObserver",
-  "IntersectionObserver", "devicePixelRatio", "URLSearchParams", "HTMLCanvasElement"
+  "IntersectionObserver", "devicePixelRatio", "URLSearchParams", "HTMLCanvasElement",
+  // innerWidth/innerHeight：boot 在 wx 时按实时视口注入作用域；缺了它们游戏读到
+  // realm 全局（模拟器哨兵值 1），three 按 1x1 建画布会整屏黑且无报错。
+  "innerWidth", "innerHeight",
+  // AbortController/AbortSignal：JSVM 无此全局（盒子头开局构造即 ReferenceError），
+  // wx-globals 的 shim 同时经全局与本形参两条路径注入。
+  "AbortController", "AbortSignal",
+  // 裸 addEventListener 三件套：boot 注入 shim 窗口版本（支持 {signal}）；
+  // 不注入时落到 realm 全局，NW 宿主会对 shim AbortSignal 做品牌检查抛错。
+  "addEventListener", "removeEventListener", "dispatchEvent",
+  // history：wx 无此全局，boot 注入 no-op 形状（盒子头开局 replaceState 用）。
+  "history"
 ];
 const bundleFile = config.subpackage ? path.join(distDir, subRoot, "game.js") : path.join(distDir, "game.js");
 const sharedFile = path.join(distDir, "shared", "typora.js");

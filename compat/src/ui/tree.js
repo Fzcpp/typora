@@ -2260,9 +2260,19 @@ export class UINode {
 
   addEventListener(type, handler, options) {
     if (typeof handler !== 'function') return;
+    const signal = options && typeof options === 'object' ? options.signal : null;
+    // { signal }：已中止的信号不注册（DOM 语义）；中止时摘掉本次注册。
+    // 盒子头 bindInput 全走这条：不理它，Game 停止后旧监听会继续往已销毁的局里写。
+    if (signal && signal.aborted) return;
     if (!this._listeners.has(type)) this._listeners.set(type, new Set());
     const once = !!(options && typeof options === 'object' && options.once);
-    this._listeners.get(type).add({ handler, once });
+    const record = { handler, once };
+    this._listeners.get(type).add(record);
+    if (signal && typeof signal.addEventListener === 'function') {
+      try {
+        signal.addEventListener('abort', () => { this._listeners.get(type)?.delete(record); }, { once: true });
+      } catch { /* signal 不可监听时按普通注册处理 */ }
+    }
   }
   removeEventListener(type, handler) {
     const records = this._listeners.get(type);
