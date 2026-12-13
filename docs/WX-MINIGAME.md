@@ -255,7 +255,11 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
    注入时间戳（与游戏侧同一时钟）；boot 帧循环入口同步消毒 `now`（undefined/NaN/0 → performance.now()）。
    盒子头用 THREE.Clock（内部读 performance.now()），所以一直不受影响——按 rAF 参数算 dt 的游戏
    才是受害面。wx 节点 GL 上下文同时强制 `preserveDrawingBuffer:true`（压过 three 默认 false），
-   纹理合成在 NW 不再读到任务间被清的黑帧。
+   纹理合成在 NW 不再读到任务间被清的黑帧。同轮真机还实测 JSVM 无 `Path2D` 全局
+   （random-dice 画爱心图标时 ReferenceError 整局崩溃，水果忍者的刀光路径同受影响）：
+   wx-globals 预装记录-回放式 Path2D shim（SVG 路径串解析 + 椭圆弧转换），compat 的 2D
+   包装在 fill/stroke/clip 收到 shim 路径时回放绘制；原生存在时不覆盖、透传不变。
+   强制删除原生 Path2D 的 Chrome mock 已验回放路径无崩溃且 glyph 正常。
 
 复验（模拟器）：盒子头菜单布局/物理点击/快速开始对局、皇战标题竞技场/对战（低画质直渲与高画质
 composer 两路）、羊了个羊 wx-smoke 均正常；`npm test` 132/132、conformance 136/136、

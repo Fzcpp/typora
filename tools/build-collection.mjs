@@ -66,7 +66,9 @@ const GAME_SCOPE_NAMES = [
   // 与 build-wx.mjs 保持一致：裸 addEventListener 三件套注入 shim 窗口（支持 {signal}）。
   "addEventListener", "removeEventListener", "dispatchEvent",
   // 与 build-wx.mjs 保持一致：history no-op 形状（wx 无此全局）。
-  "history"
+  "history",
+  // 与 build-wx.mjs 保持一致：Path2D（原生或 wx-globals shim，JSVM 无此全局）。
+  "Path2D"
 ];
 const wasmAssetName = config.wasmBr ? "layout_kernel.wasm.br" : "layout_kernel.wasm";
 

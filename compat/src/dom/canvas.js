@@ -52,6 +52,9 @@ function unwrapSource(value) {
  * `ctx.drawImage(offscreenNode, ...)` keep working unchanged.
  */
 const SOURCE_FIRST = new Set(['drawImage', 'createPattern']);
+// 真机 JSVM 无 Path2D 全局，wx-globals 的 shim 只记录命令；fill/stroke/clip
+// 收到 shim 路径时回放到真实上下文（原生 Path2D 对象保持原样透传）。
+const PATH_ARG_METHODS = new Set(['fill', 'stroke', 'clip']);
 // Every texture upload overload takes the source last: three.js hands over the
 // canvas *node* it was given, and a native gl call rejects anything that is not
 // a real canvas (that was the "THREE.WebGLState: texSubImage2D" failure).
@@ -265,7 +268,15 @@ function wrapContext(context, onMutate) {
             return target[prop](...args);
           });
         } else {
-          bound.set(prop, (...args) => { if (paint) onMutate(); return target[prop](...args); });
+          bound.set(prop, (...args) => {
+            if (paint) onMutate();
+            if (PATH_ARG_METHODS.has(prop) && args[0] && args[0].__isPath2DShim) {
+              target.beginPath();
+              args[0]._replay(target);
+              return target[prop](...args.slice(1));
+            }
+            return target[prop](...args);
+          });
         }
       }
       return bound.get(prop);

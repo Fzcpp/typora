@@ -129,6 +129,257 @@ export function installWxGlobals(wx, options = {}) {
       signal.dispatchEvent({ type: 'abort', target: signal });
     }
   }
+  // 真机 JSVM 没有 Path2D 全局（实测 random-dice 画爱心图标时 ReferenceError 整局崩溃；
+  // 模拟器/浏览器都有所以测不出来）。补记录-回放式 shim：构造与路径命令只记录，
+  // SVG 路径串在构造时解析成绝对命令；fill/stroke 时由 compat 的 2D 包装回放
+  // （见 compat/src/dom/canvas.js 的 PATH_ARG_METHODS）。原生存在时不覆盖。
+  function replaySvgArc(ctx, x1, y1, rx, ry, rotDeg, large, sweep, x2, y2) {
+    if (x1 === x2 && y1 === y2) return;
+    if (!rx || !ry) { ctx.lineTo(x2, y2); return; }
+    const rot = (rotDeg * Math.PI) / 180;
+    const cosR = Math.cos(rot);
+    const sinR = Math.sin(rot);
+    let rX = Math.abs(rx);
+    let rY = Math.abs(ry);
+    const dx = (x1 - x2) / 2;
+    const dy = (y1 - y2) / 2;
+    let x1p = cosR * dx + sinR * dy;
+    let y1p = -sinR * dx + cosR * dy;
+    const lambda = (x1p * x1p) / (rX * rX) + (y1p * y1p) / (rY * rY);
+    if (lambda > 1) {
+      const s = Math.sqrt(lambda);
+      rX *= s;
+      rY *= s;
+    }
+    const num = Math.max(0, rX * rX * rY * rY - rX * rX * y1p * y1p - rY * rY * x1p * x1p);
+    const den = rX * rX * y1p * y1p + rY * rY * x1p * x1p;
+    const co = den ? Math.sqrt(num / den) : 0;
+    const factor = large !== sweep ? 1 : -1;
+    const cxp = factor * co * ((rX * y1p) / rY);
+    const cyp = factor * co * ((-rY * x1p) / rX);
+    const cx = cosR * cxp - sinR * cyp + (x1 + x2) / 2;
+    const cy = sinR * cxp + cosR * cyp + (y1 + y2) / 2;
+    const angle = (ux, uy, vx, vy) => {
+      const dot = (ux * vx + uy * vy) / (Math.hypot(ux, uy) * Math.hypot(vx, vy) || 1);
+      const clamped = Math.max(-1, Math.min(1, dot));
+      let a = Math.acos(clamped);
+      if (ux * vy - uy * vx < 0) a = -a;
+      return a;
+    };
+    const ux = (x1p - cxp) / rX;
+    const uy = (y1p - cyp) / rY;
+    const vx = (-x1p - cxp) / rX;
+    const vy = (-y1p - cyp) / rY;
+    const theta1 = angle(1, 0, ux, uy);
+    let dTheta = angle(ux, uy, vx, vy) % (Math.PI * 2);
+    if (!sweep && dTheta > 0) dTheta -= Math.PI * 2;
+    if (sweep && dTheta < 0) dTheta += Math.PI * 2;
+    const steps = Math.max(1, Math.ceil(Math.abs(dTheta) / (Math.PI / 2)));
+    for (let i = 0; i < steps; i++) {
+      const a1 = theta1 + (dTheta * i) / steps;
+      const a2 = theta1 + (dTheta * (i + 1)) / steps;
+      ctx.ellipse(cx, cy, rX, rY, rot, a1, a2, !sweep);
+    }
+  }
+
+  class Path2DShim {
+    constructor(input) {
+      this.__isPath2DShim = true;
+      this._cmds = [];
+      this._x = 0;
+      this._y = 0;
+      this._sx = 0;
+      this._sy = 0;
+      if (typeof input === 'string') this._parse(input);
+      else if (input && input._cmds) {
+        this._cmds = input._cmds.slice();
+        this._x = input._x;
+        this._y = input._y;
+        this._sx = input._sx;
+        this._sy = input._sy;
+      }
+    }
+    _setCur(x, y) { this._x = x; this._y = y; }
+    moveTo(x, y) { this._cmds.push(['M', x, y]); this._sx = x; this._sy = y; this._setCur(x, y); }
+    lineTo(x, y) { this._cmds.push(['L', x, y]); this._setCur(x, y); }
+    bezierCurveTo(c1x, c1y, c2x, c2y, x, y) { this._cmds.push(['C', c1x, c1y, c2x, c2y, x, y]); this._setCur(x, y); }
+    quadraticCurveTo(cx, cy, x, y) { this._cmds.push(['Q', cx, cy, x, y]); this._setCur(x, y); }
+    arc(x, y, r, start, end, ccw) { this._cmds.push(['CA', x, y, r, start, end, !!ccw]); }
+    arcTo(x1, y1, x2, y2, r) { this._cmds.push(['AT', x1, y1, x2, y2, r]); this._setCur(x2, y2); }
+    rect(x, y, w, h) { this._cmds.push(['R', x, y, w, h]); this._sx = x; this._sy = y; this._setCur(x, y); }
+    ellipse(x, y, rx, ry, rot, start, end, ccw) { this._cmds.push(['E', x, y, rx, ry, rot, start, end, !!ccw]); }
+    closePath() { this._cmds.push(['Z']); this._setCur(this._sx, this._sy); }
+    addPath(other, transform) {
+      if (other && other._cmds) this._cmds.push(['ADD', other._cmds, transform || null]);
+    }
+    _parse(d) {
+      let pos = 0;
+      const len = d.length;
+      const skipSep = () => { while (pos < len && /[\s,]/.test(d[pos])) pos++; };
+      const readNum = () => {
+        skipSep();
+        const m = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(d.slice(pos));
+        if (!m) return 0;
+        pos += m[0].length;
+        return parseFloat(m[0]);
+      };
+      const readFlag = () => {
+        skipSep();
+        const ch = d[pos];
+        if (ch === '0' || ch === '1') { pos++; return ch === '1' ? 1 : 0; }
+        return 0;
+      };
+      let cmd = null;
+      let x = 0;
+      let y = 0;
+      let sx = 0;
+      let sy = 0;
+      let pcx = null;
+      let pcy = null;
+      let qcx = null;
+      let qcy = null;
+      let prev = null;
+      let first = true;
+      const pushMove = (nx, ny) => { this._cmds.push(['M', nx, ny]); sx = nx; sy = ny; x = nx; y = ny; };
+      const pushLine = (nx, ny) => { this._cmds.push(['L', nx, ny]); x = nx; y = ny; };
+      while (pos < len) {
+        skipSep();
+        if (pos >= len) break;
+        const ch = d[pos];
+        if (/[MLHVCSQTAZmlhvcsqtaz]/.test(ch)) {
+          cmd = ch;
+          pos++;
+          first = true;
+        }
+        if (!cmd) break;
+        const up = cmd.toUpperCase();
+        const rel = cmd !== up;
+        if (up === 'Z') {
+          this._cmds.push(['Z']);
+          x = sx;
+          y = sy;
+          prev = 'Z';
+          pcx = pcy = qcx = qcy = null;
+          cmd = null;
+          continue;
+        }
+        if (up === 'M' && first) {
+          let nx = readNum();
+          let ny = readNum();
+          if (rel) { nx += x; ny += y; }
+          pushMove(nx, ny);
+          prev = 'M';
+          pcx = pcy = qcx = qcy = null;
+        } else if (up === 'M' || up === 'L') {
+          let nx = readNum();
+          let ny = readNum();
+          if (rel) { nx += x; ny += y; }
+          pushLine(nx, ny);
+          prev = 'L';
+          pcx = pcy = qcx = qcy = null;
+        } else if (up === 'H') {
+          let nx = readNum();
+          if (rel) nx += x;
+          pushLine(nx, y);
+          prev = 'L';
+        } else if (up === 'V') {
+          let ny = readNum();
+          if (rel) ny += y;
+          pushLine(x, ny);
+          prev = 'L';
+        } else if (up === 'C') {
+          let c1x = readNum(); let c1y = readNum(); let c2x = readNum(); let c2y = readNum(); let nx = readNum(); let ny = readNum();
+          if (rel) { c1x += x; c1y += y; c2x += x; c2y += y; nx += x; ny += y; }
+          this._cmds.push(['C', c1x, c1y, c2x, c2y, nx, ny]);
+          pcx = c2x; pcy = c2y;
+          x = nx; y = ny;
+          prev = 'C';
+        } else if (up === 'S') {
+          let c2x = readNum(); let c2y = readNum(); let nx = readNum(); let ny = readNum();
+          if (rel) { c2x += x; c2y += y; nx += x; ny += y; }
+          const c1x = prev === 'C' || prev === 'S' ? 2 * x - pcx : x;
+          const c1y = prev === 'C' || prev === 'S' ? 2 * y - pcy : y;
+          this._cmds.push(['C', c1x, c1y, c2x, c2y, nx, ny]);
+          pcx = c2x; pcy = c2y;
+          x = nx; y = ny;
+          prev = 'S';
+        } else if (up === 'Q') {
+          let cx = readNum(); let cy = readNum(); let nx = readNum(); let ny = readNum();
+          if (rel) { cx += x; cy += y; nx += x; ny += y; }
+          this._cmds.push(['Q', cx, cy, nx, ny]);
+          qcx = cx; qcy = cy;
+          x = nx; y = ny;
+          prev = 'Q';
+        } else if (up === 'T') {
+          let nx = readNum(); let ny = readNum();
+          if (rel) { nx += x; ny += y; }
+          const cx = prev === 'Q' || prev === 'T' ? 2 * x - qcx : x;
+          const cy = prev === 'Q' || prev === 'T' ? 2 * y - qcy : y;
+          this._cmds.push(['Q', cx, cy, nx, ny]);
+          qcx = cx; qcy = cy;
+          x = nx; y = ny;
+          prev = 'T';
+        } else if (up === 'A') {
+          const rx = readNum();
+          const ry = readNum();
+          const rot = readNum();
+          const large = readFlag();
+          const sweep = readFlag();
+          let nx = readNum();
+          let ny = readNum();
+          if (rel) { nx += x; ny += y; }
+          this._cmds.push(['VA', rx, ry, rot, large, sweep, nx, ny]);
+          x = nx; y = ny;
+          prev = 'A';
+        } else {
+          break;
+        }
+        first = false;
+      }
+      this._x = x;
+      this._y = y;
+      this._sx = sx;
+      this._sy = sy;
+    }
+    _replay(ctx) {
+      let x = 0;
+      let y = 0;
+      let sx = 0;
+      let sy = 0;
+      const run = (cmds) => {
+        for (const c of cmds) {
+          const op = c[0];
+          if (op === 'M') { ctx.moveTo(c[1], c[2]); sx = c[1]; sy = c[2]; x = c[1]; y = c[2]; }
+          else if (op === 'L') { ctx.lineTo(c[1], c[2]); x = c[1]; y = c[2]; }
+          else if (op === 'C') { ctx.bezierCurveTo(c[1], c[2], c[3], c[4], c[5], c[6]); x = c[5]; y = c[6]; }
+          else if (op === 'Q') { ctx.quadraticCurveTo(c[1], c[2], c[3], c[4]); x = c[3]; y = c[4]; }
+          else if (op === 'CA') {
+            ctx.arc(c[1], c[2], c[3], c[4], c[5], c[6]);
+            x = c[1] + c[3] * Math.cos(c[5]);
+            y = c[2] + c[3] * Math.sin(c[5]);
+          } else if (op === 'AT') { ctx.arcTo(c[1], c[2], c[3], c[4], c[5]); x = c[3]; y = c[4]; }
+          else if (op === 'R') { ctx.rect(c[1], c[2], c[3], c[4]); sx = c[1]; sy = c[2]; x = c[1]; y = c[2]; }
+          else if (op === 'E') {
+            ctx.ellipse(c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]);
+            const t = c[7];
+            x = c[1] + c[3] * Math.cos(t) * Math.cos(c[5]) - c[4] * Math.sin(t) * Math.sin(c[5]);
+            y = c[2] + c[3] * Math.cos(t) * Math.sin(c[5]) + c[4] * Math.sin(t) * Math.cos(c[5]);
+          } else if (op === 'VA') {
+            replaySvgArc(ctx, x, y, c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+            x = c[6]; y = c[7];
+          } else if (op === 'Z') { ctx.closePath(); x = sx; y = sy; }
+          else if (op === 'ADD') {
+            const tr = c[2];
+            if (tr) { ctx.save(); ctx.transform(tr.a, tr.b, tr.c, tr.d, tr.e, tr.f); }
+            run(c[1]);
+            if (tr) ctx.restore();
+          }
+        }
+      };
+      run(this._cmds);
+    }
+  }
+
   class RequestShim {
     constructor(input, init = {}) {
       const fromObject = input && typeof input === 'object' ? input : null;
@@ -310,6 +561,7 @@ export function installWxGlobals(wx, options = {}) {
     fetch: fetchImpl,
     AbortController: AbortControllerShim,
     AbortSignal: AbortSignalShim,
+    Path2D: Path2DShim,
     Image: function ImageShim() { return wx.createImage(); },
     Audio: function AudioShim(src) {
       const audio = wx.createInnerAudioContext();
@@ -369,6 +621,7 @@ export function installWxGlobals(wx, options = {}) {
   if (typeof globalThis.Response === 'undefined') globalThis.Response = ResponseShim;
   if (typeof globalThis.AbortSignal === 'undefined') globalThis.AbortSignal = AbortSignalShim;
   if (typeof globalThis.AbortController === 'undefined') globalThis.AbortController = AbortControllerShim;
+  if (typeof globalThis.Path2D === 'undefined') globalThis.Path2D = Path2DShim;
   win.TextEncoder = TextEncoderShim;
   win.TextDecoder = TextDecoderShim;
   if (typeof globalThis.TextEncoder === 'undefined') globalThis.TextEncoder = TextEncoderShim;
@@ -377,7 +630,13 @@ export function installWxGlobals(wx, options = {}) {
   if (typeof globalThis.WebAssembly === 'undefined' && typeof globalThis.WXWebAssembly !== 'undefined') {
     globalThis.WebAssembly = globalThis.WXWebAssembly;
   }
-  return { window: win, document: doc, fetch: fetchImpl };
+  return {
+    window: win,
+    document: doc,
+    fetch: fetchImpl,
+    // 原生优先、否则 shim 类本身：全局赋值在某些 realm 不生效时，入口经此显式传给 boot
+    Path2D: typeof globalThis.Path2D === 'function' ? globalThis.Path2D : Path2DShim
+  };
 }
 
 function makeResponse(status, data, binary) {

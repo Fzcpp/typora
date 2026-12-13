@@ -179,7 +179,9 @@ const GAME_SCOPE_NAMES = [
   // 不注入时落到 realm 全局，NW 宿主会对 shim AbortSignal 做品牌检查抛错。
   "addEventListener", "removeEventListener", "dispatchEvent",
   // history：wx 无此全局，boot 注入 no-op 形状（盒子头开局 replaceState 用）。
-  "history"
+  "history",
+  // Path2D：真机 JSVM 无此全局（random-dice 画图标崩溃），boot 注入原生或 shim。
+  "Path2D"
 ];
 const bundleFile = config.subpackage ? path.join(distDir, subRoot, "game.js") : path.join(distDir, "game.js");
 const sharedFile = path.join(distDir, "shared", "typora.js");

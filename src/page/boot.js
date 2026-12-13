@@ -260,7 +260,8 @@ export async function startTypora(options = {}) {
     compatBase, compatBundle = null, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js", runGame = null,
     installGlobals = true,
     platform: providedPlatform = null,
-    compat: providedCompat = null
+    compat: providedCompat = null,
+    path2D = null
   } = options;
   if (!providedCompat && !compatBase) throw new Error("[typora] 缺少 compatBase");
   if (!wasmUrl) throw new Error("[typora] 缺少 wasmUrl");
@@ -679,6 +680,11 @@ export async function startTypora(options = {}) {
     // 赋值不一定可达游戏函数作用域，静态入口形参里也带一份才稳妥（盒子头开局即用）。
     if (typeof globalThis.AbortController === 'function') scope.AbortController = globalThis.AbortController;
     if (typeof globalThis.AbortSignal === 'function') scope.AbortSignal = globalThis.AbortSignal;
+    // Path2D：真机 JSVM 无此全局（random-dice 画图标时 ReferenceError 整局崩溃），
+    // wx-globals 已装记录-回放 shim；模拟器/浏览器有原生时注入原生（回放分支不触发）。
+    // 入口经 options.path2D 显式传入优先：全局赋值在某些 realm 不生效时也能拿到类。
+    const Path2DCtor = path2D || globalThis.Path2D;
+    if (typeof Path2DCtor === 'function') scope.Path2D = Path2DCtor;
     // 裸 addEventListener/removeEventListener/dispatchEvent 同理注入 shim 窗口：
     // 不注入时游戏落到 realm 全局——模拟器是 NW 宿主窗口（对 shim AbortSignal 做
     // 品牌检查直接抛 Failed to convert value to 'AbortSignal'，盒子头 bindInput 实测），

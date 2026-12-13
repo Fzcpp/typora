@@ -14,11 +14,12 @@ import { startTypora } from "./boot.js";
 export async function startWxGame(options = {}) {
   const wx = options.wx || globalThis.wx;
   if (!wx) throw new Error("[wx-entry] 没有 wx 对象（不在小游戏环境？）");
-  installWxGlobals(wx, options);
+  const globals = installWxGlobals(wx, options);
   const platform = createWxPlatform({ wx });
   return startTypora({
     platform,
     compat,
+    path2D: globals.Path2D || null,
     wasmUrl: options.wasmUrl || "./layout_kernel.wasm",
     compiledUrl: options.compiledUrl || "./compiled.json",
     scriptUrl: options.scriptUrl || "./game.iife.js",
