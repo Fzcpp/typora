@@ -491,7 +491,6 @@ writeFileSync(path.join(distDir, "game.js"), `
   }
   function loadGame(id) {
     console.log("[typora] 加载分包 " + id);
-    try { if (wx.showLoading) wx.showLoading({ title: "进入" + gameTitleOf(id).replace(/\s*3D\s*$/, "").trim(), mask: true }); } catch (e) { /* 原生 loading 不可用时静默 */ }
     var task = wx.loadSubpackage({
       name: id,
       success: function () { console.log("[typora] 分包加载完成 " + id); },
