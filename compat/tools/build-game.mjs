@@ -12,6 +12,7 @@
  */
 
 import { readFile, writeFile, mkdir, readdir, copyFile, stat, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileCSS } from '../src/css/compile.js';
@@ -515,8 +516,25 @@ export async function buildGame(config = {}) {
   // bundle that awaits at module scope (metro-dash) failed to build. The
   // generated file keeps the .iife.js name because the boot script fetches it.
   const esbuild = await import('esbuild');
+  // 多脚本页面（如 boxhead 的 ui/*.js + demo 模块脚本）必须按顺序全部打包：
+  // 只打第一个脚本会丢掉其余逻辑（菜单在、3D 不在）。生成临时入口依次 import。
+  const scriptFiles = compiled.scripts
+    .map((script) => path.join(sourceDir, script))
+    .filter((file) => existsSync(file));
+  let entryPoint = scriptFiles[0];
+  let tempEntry = null;
+  if (scriptFiles.length > 1) {
+    tempEntry = path.join(outDir, '.multi-entry.js');
+    const lines = scriptFiles.map((file) => {
+      let rel = path.relative(outDir, file).split(path.sep).join('/');
+      if (!rel.startsWith('.')) rel = './' + rel;
+      return `import ${JSON.stringify(rel)};`;
+    });
+    await writeFile(tempEntry, lines.join('\n') + '\n', 'utf8');
+    entryPoint = tempEntry;
+  }
   await esbuild.build({
-    entryPoints: [path.join(sourceDir, compiled.scripts[0])],
+    entryPoints: [entryPoint],
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -524,6 +542,7 @@ export async function buildGame(config = {}) {
     outfile: path.join(outDir, 'game.iife.js'),
     logLevel: 'silent'
   });
+  if (tempEntry) await rm(tempEntry, { force: true });
 
   await writeFile(path.join(outDir, 'compiled.json'), JSON.stringify(compiled, null, 2) + '\n', 'utf8');
 
