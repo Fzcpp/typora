@@ -287,6 +287,29 @@ page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本
 - 集合构建、同步微信工程、门禁（npm test / conformance / wx-smoke）照旧。
   盒子头返回游戏厅走其既有 `lowpoly:exit` 接线，switch-lab 新增同款按钮。
 
+### 4.20 压缩是强制工作流（每款分包都要压）
+
+包体纪律：**每个游戏分包的每个可压缩载荷都必须压缩后入包**，不允许明文大文件进包。
+构建脚本已自动执行，新增资源类型必须显式归类（进下表某行或登记豁免理由）：
+
+| 对象 | 算法 | 入包形态 | 运行时 |
+| --- | --- | --- | --- |
+| `compiled.json`（每游戏） | 词典编码 + gzip 9 | `compiled.json.gz` | boot 内置 inflate 解压 + `decodeCompiled` |
+| 布局内核 wasm | 剥 name 段 + Brotli 11 | 主包单例 `layout_kernel.wasm.br` | `WXWebAssembly` 原生解压 |
+| JS（runtime / three / 游戏代码） | esbuild minify | 明文 `.js` | JSVM 禁止解压后 eval，只能 minify，这是唯一例外 |
+| assets：`.glb/.gltf/.json/.bin/.svg/.txt` | gzip 9 | 只存 `<原名>.gz`（如 `char_swat.glb.gz`） | wx-globals `fetch` 透明命中 `.gz` 并 inflate，游戏仍按原路径请求（`src/page/inflate.js` 为共用解码器，boot 与 wx-globals 同源） |
+| assets：`.png/.jpg/.webp/.mp3` | 不再压缩 | 原样 | 本身已是压缩格式（实测 gzip 对 PNG 只省 0.3%），且图片/音频走原生直读路径（`wx.createImage`/InnerAudio），套 `.gz` 会断链 |
+
+- 清单之外的**新未压缩格式**（如裸 `.bin` 已在清单内、新的二进制格式）必须先加进构建脚本的
+  可压缩清单（`build-collection.mjs` 与 `build-wx.mjs` 两处 `COMPRESSIBLE_ASSET` 同步）并在
+  本表登记，否则按明文入包视为构建违规。
+- 验收：构建报告分包体积 + 模拟器冒烟覆盖 GLB 游戏（clash 标题竞技场、boxhead 角色舞台、
+  sheep 棋盘、random-dice 骰子面）确认透明解压路径无误；`tools/wx-smoke.mjs` 对单包构建同样生效。
+- 实测收益（2026-12-13）：GLB 81 个共 2.13MB → gzip 约 0.57MB；集合总包 6.04MB → 4.38MB。
+  代价是加载期一次性 inflate（Node 实测最大单件 arena.glb 265KB 约 16ms，真机 JSVM 更慢但仍是加载阶段）；
+  wx-smoke 的 pacing 断言对这种启动尖峰敏感（random-dice 变更前亦有 79.9ms 的临界 FAIL 记录，
+  且不在适配三款门禁内）。
+
 ## 5. 真机模拟器冒烟清单（建议门）
 
 工具链：微信开发者工具模拟器 + wechatide-skill（MCP 已连时优先用 MCP 工具；skill stub 的门禁/场景以其根入口为准，业务 scene 从 `skillPath` 读）。以下以 MCP 工具名记述。

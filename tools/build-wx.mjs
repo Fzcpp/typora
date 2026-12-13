@@ -399,6 +399,9 @@ for (const [from, to] of assets) {
 
 // ---- 2.5) 游戏静态资源（图片/音频/关卡数据）----
 // 网页版的 assets/ 同时是游戏的运行时资源目录；小游戏里也要能按相对路径读到。
+// 压缩工作流（docs 4.20）：与 build-collection 一致，assets 可压缩类型 gzip 入包，
+// 运行时由 wx-globals 的 fetch 透明解压；已压缩格式（PNG/JPG/MP3/WebP）保持原样。
+const COMPRESSIBLE_ASSET = /\.(glb|gltf|json|bin|svg|txt)$/i;
 function copyDir(from, to) {
   if (!existsSync(from)) return;
   mkdirSync(to, { recursive: true });
@@ -406,6 +409,7 @@ function copyDir(from, to) {
     const source = path.join(from, entry.name);
     const target = path.join(to, entry.name);
     if (entry.isDirectory()) copyDir(source, target);
+    else if (COMPRESSIBLE_ASSET.test(entry.name)) writeFileSync(target + ".gz", gzipSync(readFileSync(source), { level: 9 }));
     else copyFileSync(source, target);
   }
 }

@@ -182,6 +182,26 @@ function copyDirRecursive(from, to) {
   return total;
 }
 
+// 压缩工作流（docs 4.20）：assets 里的可压缩类型一律 gzip 入包（只存 .gz），
+// 运行时由 wx-globals 的 fetch 透明解压，游戏仍按原路径请求。
+// PNG/JPG/MP3/WebP 等已压缩格式、以及走原生图片/音频直读路径的资源保持原样。
+const COMPRESSIBLE_ASSET = /\.(glb|gltf|json|bin|svg|txt)$/i;
+function copyAssetsCompressed(from, to) {
+  if (!existsSync(from)) return 0;
+  mkdirSync(to, { recursive: true });
+  let total = 0;
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const source = path.join(from, entry.name);
+    const target = path.join(to, entry.name);
+    if (entry.isDirectory()) total += copyAssetsCompressed(source, target);
+    else if (COMPRESSIBLE_ASSET.test(entry.name)) {
+      writeFileSync(target + ".gz", gzipSync(readFileSync(source), { level: 9 }));
+      total += statSync(target + ".gz").size;
+    } else { copyFileSync(source, target); total += statSync(source).size; }
+  }
+  return total;
+}
+
 function dirBytes(dir) {
   if (!existsSync(dir)) return 0;
   let total = 0;
@@ -385,7 +405,7 @@ for (const g of games) {
   const compiledObj = JSON.parse(readFileSync(path.join(g.webDir, "compiled.json"), "utf8"));
   const encodedText = JSON.stringify(encodeCompiled(compiledObj));
   writeFileSync(path.join(subDir, "compiled.json.gz"), gzipSync(Buffer.from(encodedText, "utf8"), { level: 9 }));
-  copyDirRecursive(path.join(g.webDir, "assets"), path.join(subDir, "assets"));
+  copyAssetsCompressed(path.join(g.webDir, "assets"), path.join(subDir, "assets"));
   g.built = true;
 }
 const builtGames = games.filter((g) => g.built);

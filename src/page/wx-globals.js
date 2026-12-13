@@ -11,6 +11,8 @@
  *   - `fetch` 先尝试包内文件（`wx.getFileSystemManager`），失败再走 `wx.request`，
  *     这样 compiled.json / wasm / 游戏 bundle 都能从代码包里直接读。
  */
+import { inflateGzip } from "./inflate.js";
+
 export function installWxGlobals(wx, options = {}) {
   if (!wx) throw new Error('[wx-globals] requires wx');
   const systemInfo = typeof wx.getSystemInfoSync === 'function'
@@ -669,6 +671,21 @@ function readPackaged(wx, url, binary, packageRoot = "") {
     try {
       return fs.readFileSync(file, binary ? undefined : 'utf8');
     } catch { /* 换下一个候选 */ }
+  }
+  // 压缩工作流（docs 4.20）：构建期 gzip 入包的 assets（.glb/.json 等）只存 .gz，
+  // 游戏仍按原路径请求；这里透明命中 .gz 并解压回原始字节/文本。
+  if (!bare.endsWith('.gz')) {
+    for (const file of candidates) {
+      try {
+        const packed = fs.readFileSync(file + '.gz');
+        const bytes = packed instanceof ArrayBuffer ? new Uint8Array(packed) : new Uint8Array(packed);
+        const inflated = inflateGzip(bytes);
+        if (binary) return inflated.buffer;
+        const Decoder = typeof globalThis.TextDecoder === 'function' ? globalThis.TextDecoder : null;
+        if (!Decoder) throw new Error('no TextDecoder');
+        return new Decoder('utf-8').decode(inflated);
+      } catch { /* 换下一个候选 */ }
+    }
   }
   return undefined;
 }
