@@ -121,8 +121,26 @@ export function createWxPlatform(options = {}) {
       };
     },
 
-    postMessage() { return false; },
-    isEmbedded() { return false; },
+    // 集合大厅即父窗口：游戏的 lowpoly:exit 消息在此被接住，清选中态并重启回大厅。
+    postMessage(message) {
+      console.log('[typora] platform postMessage ' + (message && message.type ? message.type : '(empty)'));
+      if (message && message.type === 'lowpoly:exit') {
+        console.log('[typora] 收到返回大厅消息，重启回大厅');
+        try { wx.removeStorageSync('__typora_game__'); } catch { /* 存储不可用 */ }
+        if (typeof wx.restartMiniProgram === 'function') {
+          wx.restartMiniProgram({
+            query: {},
+            success: () => console.log('[typora] 已重启回大厅'),
+            fail: (error) => console.error('[typora] 重启回大厅失败', error)
+          });
+          return true;
+        }
+      }
+      return false;
+    },
+    // 小游戏内恒有“父级”宿主（集合大厅）：让游戏的 window.parent !== window 分支成立，
+    // 否则它们会走 history.back/内部菜单而不是发 lowpoly:exit。
+    isEmbedded() { return true; },
 
     getLaunchQuery() {
       try {
