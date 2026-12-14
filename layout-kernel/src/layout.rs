@@ -132,6 +132,8 @@ struct StyleText<'a> {
     max_height: &'a str,
     margin_left: &'a str,
     margin_right: &'a str,
+    margin_top: &'a str,
+    margin_bottom: &'a str,
     container_type: &'a str,
     aspect_ratio: &'a str,
     webkit_line_clamp: &'a str,
@@ -160,6 +162,10 @@ struct StyleText<'a> {
     order: &'a str,
     grid_template_columns: &'a str,
     grid_template_rows: &'a str,
+    grid_template_areas: &'a str,
+    grid_auto_flow: &'a str,
+    grid_auto_rows: &'a str,
+    grid_auto_columns: &'a str,
     top: &'a str,
     right: &'a str,
     bottom: &'a str,
@@ -179,6 +185,8 @@ impl<'a> StyleText<'a> {
             max_height: style::text_of(style, "maxHeight"),
             margin_left: style::text_of(style, "marginLeft"),
             margin_right: style::text_of(style, "marginRight"),
+            margin_top: style::text_of(style, "marginTop"),
+            margin_bottom: style::text_of(style, "marginBottom"),
             container_type: style::text_of(style, "containerType"),
             aspect_ratio: style::text_of(style, "aspectRatio"),
             webkit_line_clamp: style::text_of(style, "webkitLineClamp"),
@@ -207,6 +215,10 @@ impl<'a> StyleText<'a> {
             order: style::text_of(style, "order"),
             grid_template_columns: style::text_of(style, "gridTemplateColumns"),
             grid_template_rows: style::text_of(style, "gridTemplateRows"),
+            grid_template_areas: style::text_of(style, "gridTemplateAreas"),
+            grid_auto_flow: style::text_of(style, "gridAutoFlow"),
+            grid_auto_rows: style::text_of(style, "gridAutoRows"),
+            grid_auto_columns: style::text_of(style, "gridAutoColumns"),
             top: style::text_of(style, "top"),
             right: style::text_of(style, "right"),
             bottom: style::text_of(style, "bottom"),
@@ -309,12 +321,12 @@ fn grid_content_keyword(value: &str) -> &'static str {
 
 /// flex item 的主轴尺寸按 min/max 夹一遍（box-sizing 语义与 layout_box 一致：
 /// border-box 时 min/max 含 padding+border）。
-fn clamp_main_size(style_value: &Value, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32) -> f32 {
-    let border_box = style::keyword(style_value, "boxSizing", "content-box") == "border-box";
+fn clamp_main_size(engine: &Engine, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32) -> f32 {
+    let border_box = engine.keyword(index, "boxSizing", "content-box") == "border-box";
     let (min_key, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
     let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
-    let min = shrink(style::resolved(&style::text_of(style_value, min_key), basis, font));
-    let max = shrink(style::resolved(&style::text_of(style_value, max_key), basis, font));
+    let min = shrink(engine.length_key(index, min_key, basis, font));
+    let max = shrink(engine.length_key(index, max_key, basis, font));
     clamp_to(main, min, max)
 }
 
@@ -919,6 +931,8 @@ impl<'a> Engine<'a> {
             "maxHeight" => text.max_height,
             "marginLeft" => text.margin_left,
             "marginRight" => text.margin_right,
+            "marginTop" => text.margin_top,
+            "marginBottom" => text.margin_bottom,
             "containerType" => text.container_type,
             "aspectRatio" => text.aspect_ratio,
             "webkitLineClamp" => text.webkit_line_clamp,
@@ -947,6 +961,10 @@ impl<'a> Engine<'a> {
             "order" => text.order,
             "gridTemplateColumns" => text.grid_template_columns,
             "gridTemplateRows" => text.grid_template_rows,
+            "gridTemplateAreas" => text.grid_template_areas,
+            "gridAutoFlow" => text.grid_auto_flow,
+            "gridAutoRows" => text.grid_auto_rows,
+            "gridAutoColumns" => text.grid_auto_columns,
             "top" => text.top,
             "right" => text.right,
             "bottom" => text.bottom,
@@ -2269,7 +2287,7 @@ impl<'a> Engine<'a> {
         let explicit_cols = columns.len();
         let explicit_rows = rows.len();
 
-        let areas = parse_areas(&style::text_of(&style_value, "gridTemplateAreas"));
+        let areas = parse_areas(&self.raw(index, "gridTemplateAreas"));
         add_area_names(&mut col_lines, &areas, false);
         add_area_names(&mut row_lines, &areas, true);
         let mut cells: Vec<Cell> = Vec::new();
@@ -2395,7 +2413,7 @@ impl<'a> Engine<'a> {
             placed.push(slot);
         }
         // 自动填充：行优先，从左到右找第一个放得下的位置（只定列的项把游标移到那一列）。
-        let flow = style::text_of(&style_value, "gridAutoFlow").to_lowercase();
+        let flow = self.raw(index, "gridAutoFlow").to_lowercase();
         let column_flow = flow.split_whitespace().any(|part| part == "column");
         let dense = flow.split_whitespace().any(|part| part == "dense");
         if column_flow {
@@ -2537,8 +2555,8 @@ impl<'a> Engine<'a> {
         // 否则退回 auto。`repeat(auto-fill)` 已经展开成显式轨道，这里只补放置产生的额外行列。
         let explicit_columns = columns.len();
         let explicit_rows = rows.len();
-        let auto_columns = parse_tracks(&style::text_of(&style_value, "gridAutoColumns"), cw, font_size, column_gap);
-        let auto_rows = parse_tracks(&style::text_of(&style_value, "gridAutoRows"), ch, font_size, row_gap);
+        let auto_columns = parse_tracks(&self.raw(index, "gridAutoColumns"), cw, font_size, column_gap);
+        let auto_rows = parse_tracks(&self.raw(index, "gridAutoRows"), ch, font_size, row_gap);
         while columns.len() < column_count {
             let index = columns.len() - explicit_columns;
             columns.push(if auto_columns.is_empty() {
@@ -3976,8 +3994,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             // 会把 .progress-note 推到行外 122px。
             let auto_left = self.raw(kid, "marginLeft") == "auto";
             let auto_right = self.raw(kid, "marginRight") == "auto";
-            let auto_top = style::text_of(&kid_style, "marginTop") == "auto";
-            let auto_bottom = style::text_of(&kid_style, "marginBottom") == "auto";
+            let auto_top = self.raw(kid, "marginTop") == "auto";
+            let auto_bottom = self.raw(kid, "marginBottom") == "auto";
             let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
             let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
             let grow = self.resolved_px_key(kid, "flexGrow", 0.0, kid_font);
@@ -4072,7 +4090,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 kid_padding.vertical() + kid_border.vertical()
             };
             let basis = if row_axis { cw } else { ch };
-            items[slot].main = clamp_main_size(&kid_style, row_axis, chrome_main, basis, kid_font, items[slot].main);
+            items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main);
         }
 
         // 分行。
@@ -4133,7 +4151,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 kid_padding.vertical() + kid_border.vertical()
             };
             let basis = if row_axis { cw } else { ch };
-            items[slot].main = clamp_main_size(&kid_style, row_axis, chrome_main, basis, kid_font, items[slot].main);
+            items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main);
         }
 
         // 交叉轴游标：row 从 cy 往下排，column 从 cx 往右排（多行时换的是这一轴）。
