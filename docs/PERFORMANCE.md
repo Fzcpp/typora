@@ -146,11 +146,18 @@
 ## 4. 下一步空间
 
 1. **首击剩余成本在游戏侧**：引擎侧 PNG/图像/WAAPI/几何已预热；首点仍有约 6–8ms 花在 three.js 首次 dim 材质/VAO 绑定和 96px 图标绘制上。要压到 5–6ms，需要游戏开局后预建 96px 图标、预渲染一次 dim 材质；这与「不改游戏源码」约束冲突，需单独批准。
-2. **持久布局树二期与启动账**：session 增量已落地（JSON delta）；容器登记已按需跳过，结构/样式失效已收敛，boot 文本解析已延后，CSS 规则索引、Rust session 热路径、Engine 样式热字段缓存、长度/边界缓存、热样式原文与数值预解析缓存、渲染器模糊 shader 惰性化、组目标 FBO 校验去除与批量并行 shader 链接已落地。砖块启动首屏同步布局 trace build 仍以约 104–133ms（测量下限约 100–118ms）与 kernel 约 23–28ms（trace 噪声较大；内核本体在 layout-replay 上连续七轮下降，近两轮约 4%/2%）为主；渲染器剩余主要是 createGLContext 宿主成本与首次布局的文本测量下限，不再以 build ≤70ms 为短期目标。下一轮做最终稳态分段/毛刺核对并按结果决定是否转维护。
+2. **持久布局树二期与启动账**：session 增量已落地（JSON delta）；容器登记已按需跳过，结构/样式失效已收敛，boot 文本解析已延后，CSS 规则索引、Rust session 热路径、Engine 样式热字段缓存、长度/边界缓存、热样式原文与数值预解析缓存、渲染器模糊 shader 惰性化、组目标 FBO 校验去除与批量并行 shader 链接已落地。砖块启动首屏同步布局 trace build 仍以约 104–133ms（测量下限约 100–118ms）与 kernel 约 23–27ms（trace 噪声较大；内核本体在 layout-replay 上连续七轮下降，近两轮约 4%/2%）为主；渲染器剩余主要是 createGLContext 宿主成本与首次布局的文本测量下限，不再以 build ≤70ms 为短期目标。最终稳态核对与停维护判断见下方「终局评估」。
 3. **画布脏子矩形上传**：当前只做“没画就不传”，下一步“画了只传变化区域”，主要改善 2D 游戏和低端机。
 4. **高 DPR / 微信画质**：直绘已在真实 pixelRatio 下消除整图上传，浏览器仍 DPR1。下一步是补齐连续帧间隔量具、起飞/落地残余布局与 120Hz 真机矩阵，禁止降分辨率换帧率。细则见 `WX-PERFORMANCE.md` 第 3 节。
-5. **首屏 shader 并行**：只延迟 link 状态不够，`getUniformLocation` 仍同步阻塞；需要把 location 查询也延迟到首次使用。
+5. **首屏 shader 并行**：7 个启动 program 已批量并行 link；`getUniformLocation` 查询仍同步发生，下一步可把 location 查询/首次等待延后到首次使用，与布局/测量时间重叠。
 6. **内存预算**：run texture 256MB/阴影缓存 512 条按设备内存自适应。
+
+### 终局评估（2026-12-15，第 12 轮）
+
+- 最新完整门 `verify-output/performance/full-2026-12-14T21-32-17-694Z.json` 为 26/26。皇战 optimized 1080 帧核验：frame 中位 2.9ms、p99 8.4ms、max 14.6ms（无 >40ms）；分段 collect p99 1.8ms、draw p99 3.0ms、layout p99 4.6ms、syncLayout 0。
+- 停维护门槛核对：稳态无 >40ms 毛刺、硬门全绿；但“稳态最大可测分段 ≤ 帧预算 10%”未达到（60Hz 预算 16.7ms 的 10% 为 1.67ms，draw p99 3.0ms、layout p99 4.6ms 仍高于门槛），因此目标保持 active，不标记 complete。启动侧同样受不可压下限约束：build ~104–133ms（首次字形整形约 100ms 下限）、kernel ~23–27ms（layout-replay 60-node p50 2.448ms）、createGLContext 宿主约 200ms。
+- 第 12 轮仅测试“惰性创建启动未用离屏目标”（textTarget、snapTexture、backdropA/B、backdropFbo）：临时 GL 慢调用合计 23→19ms，但 brick boot 中位 1062→1081ms（宿主噪声，无净收益），已回退且未提交代码。
+- 继续优化需要更大改动：Rust session 的跨布局样式缓存/内核 memoization（降低 scoped layout p99），或把 shader location 查询/首次等待进一步延后到与布局/测量重叠（本轮批量并行 link 已省去大部分 program link 同步成本）。
 
 ## 5. 纪律
 

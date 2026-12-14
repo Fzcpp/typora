@@ -38,6 +38,10 @@ WechatIDE 本轮已完成授权与扫码登录：`check_wechatide_status` 返回
 
 时钟注意：真机上 `performance.now()`、rAF 时间戳与 `Date.now()` 同为 epoch 毫秒量级，可直接互减对齐；但触摸事件 `timeStamp` 是另一时间轴（单调小数值），须**差分**比较（同一次点击前后两个触摸的间隔差）才有意义，单值不可减。模拟器自动化合成触摸的时间戳不可信，别拿它做绝对延迟结论。
 
+### 终局评估（2026-12-15，第 12 轮）
+
+最新完整门仍为 `full-2026-12-14T21-32-17-694Z.json`（26/26）；wx-smoke 三款 steady 帧间隔均无 >40ms（p99 20.1/20.3/20.2ms）；皇战 optimized 1080 帧稳态分段 collect p99 1.8ms、draw p99 3.0ms、layout p99 4.6ms，无 >40ms。最大分段仍高于 16.7ms 帧预算的 10%，未达到 `RENDER-PERF-GOAL.md` 的停维护门槛，目标保持 active；第 12 轮尝试启动期未用离屏目标惰性化，慢 GL 调用 23→19ms 但 boot 中位无明确收益（1062→1081ms），已回退。
+
 MCP 自动化（截图/控制台/点击）只作用于模拟器，真机通道连上后仍指向模拟器（已实证：系统信息返回 devtools 机型）；
 真机侧可自动化的只有两件事：`automation_viewport_action(remote, auto:true)` 触发“自动真机调试”对话框（最后“编译并自动调试”须人工点）、`auto_preview` 免扫码推预览到手机。看画面、读设备日志仍须人工。
 
