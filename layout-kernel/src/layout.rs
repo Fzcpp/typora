@@ -84,6 +84,14 @@ struct Engine<'a> {
     children: HashMap<Option<&'a str>, Vec<usize>>,
     /// path → 节点下标：inline 序列用 path 指回子盒。
     path_index: HashMap<&'a str, usize>,
+    /// 每趟布局都会反复读的静态样式：display/position/fontSize 只解析一次。
+    displays: Vec<&'a str>,
+    positions: Vec<&'a str>,
+    font_sizes: Vec<Option<f32>>,
+    display_none: Vec<bool>,
+    out_of_flow: Vec<bool>,
+    flex_containers: Vec<bool>,
+    grid_containers: Vec<bool>,
     out: Vec<Option<Box0>>,
     /// 行内流排出来的文字行：`record` 的时候并进 Box0。
     lines_of: HashMap<usize, Vec<LineBox>>,
@@ -688,23 +696,23 @@ impl<'a> Engine<'a> {
     }
 
     fn display_of(&self, index: usize) -> &str {
-        style::keyword(&self.nodes[index].style, "display", "block")
+        self.displays[index]
     }
 
     fn is_display_none(&self, index: usize) -> bool {
-        self.display_of(index) == "none"
+        self.display_none[index]
     }
 
     fn position_of(&self, index: usize) -> &str {
-        style::keyword(&self.nodes[index].style, "position", "static")
+        self.positions[index]
     }
 
     fn is_out_of_flow(&self, index: usize) -> bool {
-        matches!(self.position_of(index), "absolute" | "fixed")
+        self.out_of_flow[index]
     }
 
     fn is_flex_container(&self, index: usize) -> bool {
-        self.display_of(index).contains("flex")
+        self.flex_containers[index]
     }
 
     /// 该盒是不是 flex/grid 容器里**在流**的项。这类项的 width:auto 由父级对齐决定
@@ -726,6 +734,9 @@ impl<'a> Engine<'a> {
     }
 
     fn font_size_of(&self, index: usize, fallback: f32) -> f32 {
+        if let Some(size) = self.font_sizes[index] {
+            return size;
+        }
         let style_value = self.style_of(index);
         let size = style::resolved_px(style_value, "fontSize", 16.0, fallback);
         if size > 0.0 { size } else { fallback }
@@ -1885,7 +1896,7 @@ impl<'a> Engine<'a> {
     }
 
     fn is_grid_container(&self, index: usize) -> bool {
-        self.display_of(index).contains("grid")
+        self.grid_containers[index]
     }
 
     /// 匿名网格项的最大内容宽：容器自己的文本段（裁掉首尾空白）之和。
@@ -4088,10 +4099,40 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         .enumerate()
         .map(|(index, node)| (node.path.as_str(), index))
         .collect();
+    let displays: Vec<&str> = nodes
+        .iter()
+        .map(|node| style::keyword(&node.style, "display", "block"))
+        .collect();
+    let positions: Vec<&str> = nodes
+        .iter()
+        .map(|node| style::keyword(&node.style, "position", "static"))
+        .collect();
+    let display_none = displays.iter().map(|value| *value == "none").collect();
+    let out_of_flow = positions.iter().map(|value| matches!(*value, "absolute" | "fixed")).collect();
+    let flex_containers = displays.iter().map(|value| value.contains("flex")).collect();
+    let grid_containers = displays.iter().map(|value| value.contains("grid")).collect();
+    let font_sizes: Vec<Option<f32>> = nodes
+        .iter()
+        .map(|node| {
+            let raw = style::text_of(&node.style, "fontSize");
+            // px/百分比/无 em 的数学函数与 fallback 无关；含 em 的相对字号仍按老路径用 fallback 解。
+            if raw.is_empty() || raw.contains("em") {
+                return None;
+            }
+            style::resolved(raw, 16.0, 16.0).filter(|size| *size > 0.0)
+        })
+        .collect();
     let mut engine = Engine {
         nodes,
         children,
         path_index,
+        displays,
+        positions,
+        font_sizes,
+        display_none,
+        out_of_flow,
+        flex_containers,
+        grid_containers,
         out: (0..nodes.len()).map(|_| None).collect(),
         lines_of: HashMap::new(),
         grid_parents: Vec::new(),
