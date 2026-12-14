@@ -81,9 +81,9 @@ fn clamp_to(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
 
 struct Engine<'a> {
     nodes: &'a [Node],
-    children: HashMap<Option<String>, Vec<usize>>,
+    children: HashMap<Option<&'a str>, Vec<usize>>,
     /// path → 节点下标：inline 序列用 path 指回子盒。
-    path_index: HashMap<String, usize>,
+    path_index: HashMap<&'a str, usize>,
     out: Vec<Option<Box0>>,
     /// 行内流排出来的文字行：`record` 的时候并进 Box0。
     lines_of: HashMap<usize, Vec<LineBox>>,
@@ -684,7 +684,7 @@ impl<'a> Engine<'a> {
     }
 
     fn kids_of(&self, index: usize) -> Vec<usize> {
-        self.children.get(&Some(self.nodes[index].path.clone())).cloned().unwrap_or_default()
+        self.children.get(&Some(self.nodes[index].path.as_str())).cloned().unwrap_or_default()
     }
 
     fn display_of(&self, index: usize) -> &str {
@@ -714,11 +714,11 @@ impl<'a> Engine<'a> {
         if self.is_out_of_flow(index) {
             return false;
         }
-        let parent_path = match self.nodes[index].parent.clone() {
+        let parent_path = match self.nodes[index].parent.as_deref() {
             Some(path) => path,
             None => return false,
         };
-        let parent = match self.path_index.get(&parent_path).copied() {
+        let parent = match self.path_index.get(parent_path).copied() {
             Some(value) => value,
             None => return false,
         };
@@ -1171,7 +1171,7 @@ impl<'a> Engine<'a> {
                         trimmed
                     }
                     InlineEntry::Element { path } => {
-                        let kid = match self.path_index.get(path).copied() {
+                        let kid = match self.path_index.get(path.as_str()).copied() {
                             Some(value) => value,
                             None => continue,
                         };
@@ -1215,7 +1215,7 @@ impl<'a> Engine<'a> {
                     match entry {
                         InlineEntry::Text { width, .. } => total += *width,
                         InlineEntry::Element { path } => {
-                            let kid = match self.path_index.get(path).copied() {
+                            let kid = match self.path_index.get(path.as_str()).copied() {
                                 Some(value) => value,
                                 None => continue,
                             };
@@ -1334,7 +1334,7 @@ impl<'a> Engine<'a> {
                         break;
                     }
                     InlineEntry::Element { path } => {
-                        let node = match self.path_index.get(path).copied() {
+                        let node = match self.path_index.get(path.as_str()).copied() {
                             Some(value) => value,
                             None => continue,
                         };
@@ -1610,7 +1610,7 @@ impl<'a> Engine<'a> {
                         if text_only {
                             continue;
                         }
-                        let kid = match self.path_index.get(path) {
+                        let kid = match self.path_index.get(path.as_str()) {
                             Some(value) => *value,
                             None => continue,
                         };
@@ -3619,7 +3619,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         run_index += 1;
                     }
                     InlineEntry::Element { path } => {
-                        let kid = match self.path_index.get(path) {
+                        let kid = match self.path_index.get(path.as_str()) {
                             Some(value) => *value,
                             None => continue,
                         };
@@ -4074,21 +4074,25 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
 }
 
 pub fn run(request: &Request) -> Response {
-    let mut children: HashMap<Option<String>, Vec<usize>> = HashMap::new();
-    for (index, node) in request.nodes.iter().enumerate() {
-        children.entry(node.parent.clone()).or_default().push(index);
+    run_nodes(&request.viewport, &request.nodes)
+}
+
+/// Layout a preorder node slice directly (session-backed callers avoid cloning nodes).
+pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response {
+    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        children.entry(node.parent.as_deref()).or_default().push(index);
     }
-    let path_index = request
-        .nodes
+    let path_index: HashMap<&str, usize> = nodes
         .iter()
         .enumerate()
-        .map(|(index, node)| (node.path.clone(), index))
+        .map(|(index, node)| (node.path.as_str(), index))
         .collect();
     let mut engine = Engine {
-        nodes: &request.nodes,
+        nodes,
         children,
         path_index,
-        out: (0..request.nodes.len()).map(|_| None).collect(),
+        out: (0..nodes.len()).map(|_| None).collect(),
         lines_of: HashMap::new(),
         grid_parents: Vec::new(),
         subgrid_origins: HashMap::new(),
@@ -4098,7 +4102,7 @@ pub fn run(request: &Request) -> Response {
             engine.record(index, [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]);
         }
     }
-    let viewport_base = [0.0, 0.0, request.viewport.width, request.viewport.height];
+    let viewport_base = [0.0, 0.0, viewport.width, viewport.height];
     let roots: Vec<usize> = engine.children.get(&None).cloned().unwrap_or_default();
     for root in roots {
         if engine.is_out_of_flow(root) {
@@ -4106,12 +4110,12 @@ pub fn run(request: &Request) -> Response {
             continue;
         }
         let root_style = engine.style_of(root);
-        let root_margin = edges(&root_style, "margin", request.viewport.width, 16.0);
-        let root_y = engine.escaping_top(root, request.viewport.width, 16.0);
+        let root_margin = edges(&root_style, "margin", viewport.width, 16.0);
+        let root_y = engine.escaping_top(root, viewport.width, 16.0);
         // 根节点没有定位祖先：绝对定位的包含块是**初始包含块**（视口大小的盒），
         // 不是根元素自己的 padding box（body 高度为 0 时会把 top+bottom 解成 0）。
-        let initial = [0.0, 0.0, request.viewport.width, request.viewport.height];
-        engine.layout_box(root, root_margin.left, root_y, request.viewport.width, request.viewport.height, 16.0, Some(initial), None);
+        let initial = [0.0, 0.0, viewport.width, viewport.height];
+        engine.layout_box(root, root_margin.left, root_y, viewport.width, viewport.height, 16.0, Some(initial), None);
     }
     // 兜底：没被任何容器排到的节点补零盒（Chrome 对它们也给 0 盒），
     // 否则判定会把「路径没产出」算成「缺节点」。

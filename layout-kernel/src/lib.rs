@@ -14,14 +14,14 @@ pub mod layout;
 pub mod style;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 static RESULT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// tree 标识 → 已存节点（path 为键）。单线程 wasm，thread_local 足够。
-    static SESSION: RefCell<HashMap<String, HashMap<String, input::Node>>> = RefCell::new(HashMap::new());
+    /// tree 标识 → 已存节点（preorder Vec，按 path 合并）。
+    static SESSION: RefCell<HashMap<String, Vec<input::Node>>> = RefCell::new(HashMap::new());
 }
 
 fn respond(text: &str, parse: impl Fn(&str) -> Result<input::Request, serde_json::Error>) -> Vec<u8> {
@@ -45,29 +45,149 @@ fn take_input(pointer: *mut u8, len: usize) -> String {
     String::from_utf8_lossy(&input).to_string()
 }
 
-/// 按 parent/orderIndex 把 session 里的节点拼回 preorder 序列。
-fn ordered_nodes(map: &HashMap<String, input::Node>) -> Vec<input::Node> {
-    fn children_of<'a>(map: &'a HashMap<String, input::Node>, parent: &Option<String>, out: &mut Vec<input::Node>) {
-        let mut kids: Vec<&input::Node> = map.values().filter(|n| &n.parent == parent).collect();
-        kids.sort_by_key(|n| (n.order_index, n.path.clone()));
-        for kid in kids {
-            out.push(kid.clone());
-            let key = Some(kid.path.clone());
-            children_of(map, &key, out);
+/// Deterministic preorder matching the original HashMap session ordering:
+/// siblings sort by (orderIndex, path); nodes not reachable from parent=None are
+/// appended sorted by path. Nodes are moved, never deep-cloned (style Values are big).
+fn ordered_nodes_owned(map: HashMap<String, input::Node>) -> Vec<input::Node> {
+    let mut order: Vec<String> = Vec::with_capacity(map.len());
+    {
+        let mut children: HashMap<Option<&str>, Vec<&input::Node>> = HashMap::new();
+        for node in map.values() {
+            children.entry(node.parent.as_deref()).or_default().push(node);
+        }
+        for kids in children.values_mut() {
+            kids.sort_by(|a, b| a.order_index.cmp(&b.order_index).then_with(|| a.path.cmp(&b.path)));
+        }
+        fn walk<'a>(
+            children: &HashMap<Option<&'a str>, Vec<&'a input::Node>>,
+            parent: Option<&'a str>,
+            out: &mut Vec<String>,
+        ) {
+            if let Some(kids) = children.get(&parent) {
+                for kid in kids {
+                    out.push(kid.path.clone());
+                    walk(children, Some(kid.path.as_str()), out);
+                }
+            }
+        }
+        walk(&children, None, &mut order);
+        if order.len() < map.len() {
+            let placed: HashSet<&str> = order.iter().map(|path| path.as_str()).collect();
+            let mut rest: Vec<&str> = map
+                .values()
+                .filter(|node| !placed.contains(node.path.as_str()))
+                .map(|node| node.path.as_str())
+                .collect();
+            rest.sort_unstable();
+            for path in rest {
+                order.push(path.to_string());
+            }
         }
     }
-    let mut ordered: Vec<input::Node> = Vec::with_capacity(map.len());
-    children_of(map, &None, &mut ordered);
-    if ordered.len() < map.len() {
-        // 父节点缺失的孤儿（增量中途态）：按 path 补在末尾，别丢节点。
-        let placed: std::collections::HashSet<&str> = ordered.iter().map(|n| n.path.as_str()).collect();
-        let mut rest: Vec<&input::Node> = map.values().filter(|n| !placed.contains(n.path.as_str())).collect();
-        rest.sort_by(|a, b| a.path.cmp(&b.path));
-        for node in rest {
-            ordered.push(node.clone());
+    let mut map = map;
+    let mut ordered = Vec::with_capacity(order.len());
+    for path in order {
+        if let Some(node) = map.remove(&path) {
+            ordered.push(node);
         }
     }
     ordered
+}
+
+/// True when `nodes` is already the deterministic preorder that `ordered_nodes_owned`
+/// would produce (the JS backend emits full requests in that order). Checking reuses
+/// borrowed path/parent strings and lets reset adopt the parsed vector without moving
+/// every node through a HashMap.
+fn is_deterministic_preorder(nodes: &[input::Node]) -> bool {
+    if nodes.is_empty() {
+        return true;
+    }
+    let mut path_index: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        if path_index.insert(node.path.as_str(), index).is_some() {
+            return false;
+        }
+    }
+    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        children.entry(node.parent.as_deref()).or_default().push(index);
+    }
+    for kids in children.values_mut() {
+        kids.sort_by(|a, b| {
+            nodes[*a].order_index.cmp(&nodes[*b].order_index)
+                .then_with(|| nodes[*a].path.cmp(&nodes[*b].path))
+        });
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    if let Some(roots) = children.get(&None) {
+        stack.extend(roots.iter().rev().copied());
+    }
+    let mut cursor = 0usize;
+    while let Some(index) = stack.pop() {
+        if index != cursor {
+            return false;
+        }
+        cursor += 1;
+        if let Some(kids) = children.get(&Some(nodes[index].path.as_str())) {
+            stack.extend(kids.iter().rev().copied());
+        }
+    }
+    cursor == nodes.len()
+}
+
+/// Merge one delta into session nodes in place. Text/style-only upserts keep preorder
+/// unchanged and replace nodes in place; structural changes rebuild the same preorder.
+fn apply_delta(nodes: &mut Vec<input::Node>, reset: bool, remove: &[String], upsert: Vec<input::Node>) {
+    if reset {
+        nodes.clear();
+        if upsert.is_empty() {
+            return;
+        }
+        if is_deterministic_preorder(&upsert) {
+            *nodes = upsert;
+            return;
+        }
+        let mut map: HashMap<String, input::Node> = HashMap::with_capacity(upsert.len());
+        for node in upsert {
+            map.insert(node.path.clone(), node);
+        }
+        *nodes = ordered_nodes_owned(map);
+        return;
+    }
+    if !remove.is_empty() {
+        let specs: Vec<(String, String, String)> = remove
+            .iter()
+            .map(|path| (path.clone(), format!("{path}/"), format!("{path}::")))
+            .collect();
+        nodes.retain(|node| !specs.iter().any(|(exact, slash, colon)| {
+            node.path == *exact || node.path.starts_with(slash) || node.path.starts_with(colon)
+        }));
+    }
+    if upsert.is_empty() {
+        return;
+    }
+    let mut indices = Vec::with_capacity(upsert.len());
+    let mut in_place = true;
+    for node in &upsert {
+        match nodes.iter().position(|existing| existing.path == node.path) {
+            Some(index) if nodes[index].parent == node.parent && nodes[index].order_index == node.order_index => indices.push(index),
+            _ => { in_place = false; break; }
+        }
+    }
+    if in_place {
+        for (node, index) in upsert.into_iter().zip(indices) {
+            nodes[index] = node;
+        }
+        return;
+    }
+    let mut map: HashMap<String, input::Node> = nodes
+        .drain(..)
+        .map(|node| (node.path.clone(), node))
+        .collect();
+    for node in upsert {
+        map.insert(node.path.clone(), node);
+    }
+    *nodes = ordered_nodes_owned(map);
 }
 
 #[no_mangle]
@@ -88,59 +208,44 @@ pub extern "C" fn layout_len(pointer: *mut u8, len: usize) -> usize {
 #[no_mangle]
 pub extern "C" fn layout_session_len(pointer: *mut u8, len: usize) -> usize {
     let text = take_input(pointer, len);
-    let parsed = serde_json::from_str::<input::Request>(&text);
-    match &parsed {
-        Ok(request) => {
-            let tree = request.tree.clone();
-            let stored: HashMap<String, input::Node> =
-                request.nodes.iter().map(|n| (n.path.clone(), n.clone())).collect();
-            SESSION.with(|slot| {
-                slot.borrow_mut().insert(tree, stored);
-            });
-        }
-        Err(_) => {}
+    let request = match serde_json::from_str::<input::Request>(&text) {
+        Ok(request) => request,
+        Err(error) => return finish(format!("{{\"error\":\"{error}\"}}").into_bytes()),
+    };
+    let input::Request { viewport, nodes, tree } = request;
+    let response = layout::run_nodes(&viewport, &nodes);
+    let mut map: HashMap<String, input::Node> = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        map.insert(node.path.clone(), node);
     }
-    finish(respond(&text, |t| serde_json::from_str::<input::Request>(t)))
+    let ordered = ordered_nodes_owned(map);
+    SESSION.with(|slot| {
+        slot.borrow_mut().insert(tree, ordered);
+    });
+    let bytes = serde_json::to_string(&response)
+        .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
+        .into_bytes();
+    finish(bytes)
 }
 
 /// 增量布局：合并 remove/upsert 到 session 后整树重排（算法不变，只是输入不再全量过线）。
 #[no_mangle]
 pub extern "C" fn layout_delta_len(pointer: *mut u8, len: usize) -> usize {
     let text = take_input(pointer, len);
-    let parsed = serde_json::from_str::<input::DeltaRequest>(&text);
-    let request = match &parsed {
-        Ok(delta) => {
-            let merged = SESSION.with(|slot| {
-                let mut sessions = slot.borrow_mut();
-                let entry = sessions.entry(delta.tree.clone()).or_default();
-                if delta.reset {
-                    entry.clear();
-                }
-                for path in &delta.remove {
-                    entry.retain(|key, _| !(key == path || key.starts_with(&format!("{path}/")) || key.starts_with(&format!("{path}::"))));
-                }
-                for node in &delta.upsert {
-                    entry.insert(node.path.clone(), node.clone());
-                }
-                ordered_nodes(entry)
-            });
-            Some(input::Request {
-                viewport: delta.viewport.clone(),
-                nodes: merged,
-                tree: delta.tree.clone(),
-            })
-        }
-        Err(_) => None,
+    let delta = match serde_json::from_str::<input::DeltaRequest>(&text) {
+        Ok(delta) => delta,
+        Err(error) => return finish(format!("{{\"error\":\"{error}\"}}").into_bytes()),
     };
-    let bytes = match request {
-        Some(req) => {
-            serde_json::to_string(&layout::run(&req)).unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}")).into_bytes()
-        }
-        None => match serde_json::from_str::<input::DeltaRequest>(&text) {
-            Err(error) => format!("{{\"error\":\"{error}\"}}").into_bytes(),
-            Ok(_) => b"{\"error\":\"delta\"}".to_vec(),
-        },
-    };
+    let input::DeltaRequest { viewport, tree, reset, remove, upsert } = delta;
+    let response = SESSION.with(|slot| {
+        let mut sessions = slot.borrow_mut();
+        let nodes = sessions.entry(tree).or_default();
+        apply_delta(nodes, reset, &remove, upsert);
+        layout::run_nodes(&viewport, nodes)
+    });
+    let bytes = serde_json::to_string(&response)
+        .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
+        .into_bytes();
     finish(bytes)
 }
 

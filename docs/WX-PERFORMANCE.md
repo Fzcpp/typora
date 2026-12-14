@@ -8,7 +8,7 @@
 
 ### 当前浏览器 mock wx-smoke 口径
 
-`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-14T19-25-10-839Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/40/860.1ms**（2 个间隔 ≥60ms）、砖 **20/39.9/259.8/440ms**（5 个）、果 **20/20.1/220/1039.8ms**（4 个）；steady 为 **20/20.1/20.1/20.6ms、20/20.1/20.4/20.6ms、20/20.1/20.6/20.7ms**（各 180 帧、0 个 ≥60ms、全部 PASS）。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
+`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-14T19-42-46-433Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/40/899.9ms**（2 个间隔 ≥60ms）、砖 **20/40/319.9/540.1ms**（7 个）、果 **20/20.1/239.9/1040.1ms**（4 个）；steady 为 **20/20.1/20.3/20.5ms、20/20.1/20.5/20.6ms、20/20.1/20.4/20.5ms**（各 180 帧、0 个 ≥60ms、全部 PASS）。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
 
 WechatIDE 本轮已完成授权与扫码登录：`check_wechatide_status` 返回 `versionRelation=equal`、`loginExpired=false`。在 `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 上打开了项目窗口（reuse），模拟器刷新后完成 lobby → 羊了个羊 → 教程确认 → 点击亮牌入槽的主路径，并截图、做区域像素采样与控制台取证：控制台无 error，卡槽计数 0/7→1/7，天空/草地/沙地等区域取色正常。该工程包内仍是旧 `shared/typora.js` 与旧 `layout_kernel.wasm.br`，未同步本轮 Typora 改动，因此这份模拟器证据只证明旧包在模拟器的运行路径，不能证明本轮改动；旧包点牌后卡槽占位移动但牌面图标未显示，需要在同步当前 Typora 构建后复核是否已由当前源码修复。
 
@@ -16,14 +16,15 @@ WechatIDE 本轮已完成授权与扫码登录：`check_wechatide_status` 返回
 
 用 `TYPORA_WX_TRACE=1 node tools/wx-smoke.mjs brick-breaker` 对比基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json` 与优化后 trace（如 `wx-brick-breaker-2026-12-14T19-05-20-002Z.json`）：
 
-- **首屏同步布局（游戏脚本 resize 读 clientWidth 触发）**：约 324 节点；当前 build 约 **109–121ms**（其中 `measure` 约 100–118ms，见下）、kernel 约 **26–32ms**（调度波动时可到 ~40ms）、apply 1–3ms；`containerMs` 由 **14–18ms 降到 0**。
-- **首帧 forced full layout**：343 节点；优化后 trace build 3–7ms、kernel 7–14ms、apply 1–2ms；delta upserts 由 **343 降到 10**（结构/样式失效收敛后只重发变化节点）。
-- **加载页 3s 摘除（330 节点整树）**：trace 合计由 **约 46ms 降到 13–14ms**；build 13→1–2ms、kernel 16→9–12ms、container 16→0，upserts 由 **330 降到 6**。
+- **首屏同步布局（游戏脚本 resize 读 clientWidth 触发）**：约 324 节点；当前 build 约 **105–121ms**（其中 `measure` 约 100–118ms，见下）、kernel 约 **25–28ms**（调度波动时可到 ~32ms；本轮会话热路径前约 29–32ms）、apply 1–3ms；`containerMs` 由 **14–18ms 降到 0**。
+- **首帧 forced full layout**：343 节点；优化后 trace build 1–3ms、kernel 5–7ms、apply 1–2ms；delta upserts 由 **343 降到 10**（结构/样式失效收敛后只重发变化节点）。
+- **加载页 3s 摘除（330 节点整树）**：trace 合计由 **约 46ms 降到 7–8ms**；build 13→1–2ms、kernel 16→5–6ms、container 16→0，upserts 由 **330 降到 6**。
 - **容器查询收敛**：当前三款游戏编译产物都没有 `@container` 规则，故在 boot 期按 `rules/pseudoRules` 的 `container` 元数据直接跳过 afterLayout 登记遍历；有规则的页面（容器查询门）仍走原两趟收敛并通过逐项盒子/像素对拍。
 - **GPU/驱动一次性成本（仅 mock 口径）**：Chrome SwiftShader headless 中 `createGLContext` 约 195–376ms、shader `program` 约 132–199ms、首帧首个组目标 `makeTarget` 约 285ms（首帧 draw 约 310–354ms，稳态 draw 迅速回落到 <1ms 量级）；这是浏览器宿主/驱动成本，不能外推微信设备，也是后续 shader 延迟/并行项的测量参考。
 - **游戏回调**：启动期 `[typora-perf-spike]` 曾记录一次 `gameCb=47ms`（游戏自身 attract/首帧初始化），不归因 Typora 布局。
 - **样式匹配索引**：`compat/src/ui/tree.js` 为 `ACTIVE_RULES` 建右端复合选择器索引（tag/id/class 桶、保持原规则顺序、自定义 rules 数组仍全量扫描）；启动 profile 中 `matches` 自身约 **35→14ms**、`resolveComputedStyle` 自身约 **21→17ms**（单次 headless profile，宿主调度有波动），完整 conformance 136/136。
 - **文本测量下限（本轮新发现）**：brick 启动窗口约 103 次唯一 (font,text) 缓存未命中（约 21 个 fontKey），每次约 1ms；微基准显示 91 条中文句子单字体首次约 16–29ms、预热 166 个唯一字形后再测仅 0.3–0.4ms。尝试按 font+spacing+variant 分画布池消除 `ctx.font` 切换，实测 `measure` 仍约 120ms、无净收益，**已回退**。因此首屏 build 的主要成本是 Chrome/Skia 首次字形整形，短期不再以 build ≤70ms 为硬目标；改为约束测量未命中次数/唯一文本不增加，并把精力放到 kernel wasm（首布局 170KB delta 的 wasm 约 25ms）/渲染器启动与运行时布局。
+- **Rust session 热路径**：`layout-kernel/src/lib.rs` 的 session 改为确定性 preorder `Vec<Node>`，文本/样式原位 upsert 不重排；reset 校验已为 preorder 时直接接管，否则走确定性重排；`layout.rs` 的 `run_nodes` 借出节点切片，Engine 的 children/path_index 改用 `&str` 借用键，去掉每趟约 660 次 path/parent String clone。`layout-replay`（20 payloads × 200 轮，`outputEquivalent=true`）：60-node 圣水 payload p50 **6.527→5.902ms**、p90 6.817→6.157ms；pooled mean 5.092→4.513ms；reset payload 0 2.717→1.607ms、payload 9 28.15→25.426ms。新 WASM SHA-256 `5a6cba73ffcd26b879f67e6cebdfb75c312648c7fd9b23ca6747f67cb6d87252`。
 
 时钟注意：真机上 `performance.now()`、rAF 时间戳与 `Date.now()` 同为 epoch 毫秒量级，可直接互减对齐；但触摸事件 `timeStamp` 是另一时间轴（单调小数值），须**差分**比较（同一次点击前后两个触摸的间隔差）才有意义，单值不可减。模拟器自动化合成触摸的时间戳不可信，别拿它做绝对延迟结论。
 
@@ -61,8 +62,8 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 
 - 直绘保持 `directScreenCanvas:true`；渲染器自有 VAO、完整快照、低纹理单元隔离和真实 pixelRatio 保留。
 - 所有临时探针、uniform/draw 干预、texStorage 空操作与 texSubImage 重定向均已撤除；three 原生上传路径通过模拟器全流程和完整浏览器门。
-- 当前浏览器门禁：完整报告 `full-2026-12-14T19-25-10-839Z.json` 为 26/26（573.9s；本次运行时改动使 conformance 渲染缓存全量失效，故耗时较长），包含 134/134、136/136、69/69、wx-smoke 三款和 page-diff 0.29%/0.26%；该报告已使用新的 wx-smoke 启动前采样器，并覆盖启动期容器登记、boot 文本解析、结构/样式失效收敛、CSS 规则索引与字体度量缓存优化。wx-smoke 是浏览器 mock；WechatIDE 已登录并对旧 `minigame-1` 包完成模拟器主路径取证（控制台零 error），但模拟器工程包未同步本轮 Typora 源码，不能替代当前包/真机回归，最终设备回归仍以图标/顺序/点击/飞行为准。
-- 下一优先项不再是整图上传：继续实测起飞/落地残余布局（历史真机全树排版约 53–60ms）、进入牌局首帧（历史约 480–490ms）及 three 回调耗时。浏览器皇战热点已覆盖固定种子 replay：60-node 圣水布局的新 WASM 输出与旧 WASM 逐字节相同，最新一次 200 轮内核 p50/p90/p99 为 6.875/8.492/10.906ms（旧版 9.125/12.019/14.211ms）；页面 A/B 六轮几何、牌态、HUD 像素和帧门均通过。砖块启动分段已按新 sampler 与 trace 拆分记录（见上文「启动拆解」）：container 扫描已消除、加载页摘除与 forced layout 的 upserts 已收敛、规则匹配已索引；剩余首屏 kernel 的 wasm 反序列化/布局（约 25ms）与渲染器一次性 shader/上下文/组目标成本是下一批 A/B 对象，不得凭体感继续调 GL 状态。
+- 当前浏览器门禁：完整报告 `full-2026-12-14T19-42-46-433Z.json` 为 26/26（392.9s），包含 134/134、136/136、69/69、wx-smoke 三款和 page-diff 0.29%/0.26%；该报告已使用新的 wx-smoke 启动前采样器，并覆盖启动期容器登记、boot 文本解析、结构/样式失效收敛、CSS 规则索引与 Rust session 热路径。wx-smoke 是浏览器 mock；WechatIDE 已登录并对旧 `minigame-1` 包完成模拟器主路径取证（控制台零 error），但模拟器工程包未同步本轮 Typora 源码，不能替代当前包/真机回归，最终设备回归仍以图标/顺序/点击/飞行为准。
+- 下一优先项不再是整图上传：继续实测起飞/落地残余布局（历史真机全树排版约 53–60ms）、进入牌局首帧（历史约 480–490ms）及 three 回调耗时。浏览器皇战热点已覆盖固定种子 replay：60-node 圣水布局的新 WASM 输出与旧 WASM 逐字节相同，最新一次 200 轮内核 p50/p90/p99 为 6.875/8.492/10.906ms（旧版 9.125/12.019/14.211ms），本轮 session 热路径后 p50 进一步降到 5.902ms（p90 6.157ms，逐字节等价）；页面 A/B 六轮几何、牌态、HUD 像素和帧门均通过。砖块启动分段已按新 sampler 与 trace 拆分记录（见上文「启动拆解」）：container 扫描已消除、加载页摘除与 forced layout 的 upserts 已收敛、规则匹配与 Rust session 热路径已优化；剩余首屏 kernel 的 wasm JSON 反序列化/布局（约 25–28ms）与渲染器一次性 shader/上下文/组目标成本是下一批 A/B 对象，不得凭体感继续调 GL 状态。
 - 部分区域上传、隔帧上传不再是主路径需求；除非直绘在新设备回归失败，不引入额外上传策略。任何时间维度降级仍须独立开关、默认关并附 A/B。
 
 ### 3.4 明确不做的（画质红线）
@@ -79,7 +80,7 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 | 点牌分发（探针修复后） | 真机 6–17ms（首击约 40ms） | data URL 绕过 + 关闭 DOM 探针，见第 2 节 |
 | 飞行（纹理合成历史基线） | 60→30fps | 整图上传吃满帧预算 |
 | 飞行（直绘） | 真机实测明显恢复流畅，截图 HUD 达 60fps | 连续帧间隔分布仍需自动化量具补齐，不把单张截图当最终性能门 |
-| 浏览器 mock wx-smoke 稳态帧间隔 | 羊：20/20.1/20.1ms；砖：20/20.1/20.4ms；果：20/20.1/20.6ms（p50/p90/p99） | 两段各 180 帧，间隔 3.5s；最新完整门，不可外推微信设备 |
+| 浏览器 mock wx-smoke 稳态帧间隔 | 羊：20/20.1/20.3ms；砖：20/20.1/20.5ms；果：20/20.1/20.4ms（p50/p90/p99） | 两段各 180 帧，间隔 3.5s；最新完整门，不可外推微信设备 |
 | 模拟器 typora paint | 1–2ms（历史） | 旧 `minigame-1` 包已完成模拟器主路径截图/控制台取证（无 error），但未同步当前 Typora 源码、未采集 paint 分段；最新包待允许同步后复测 |
 
 ## 5. 性能改动的验证门
