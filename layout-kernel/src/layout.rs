@@ -58,13 +58,39 @@ fn clamp_to(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
 
 #[derive(Clone, Copy)]
 enum CachedLength {
-    /// 含 % / em / rem：结果依赖 basis/font，运行时再解。
+    /// 复杂表达式：运行时再解。
     Dynamic,
     /// 已解析；None 表示 auto/none/normal/空等无长度值。
     Known(Option<f32>),
+    /// 纯百分比 / em / rem：只缓存系数，运行时乘 basis/font/16。
+    Percent(f32),
+    Em(f32),
+    Rem(f32),
 }
 
 fn cached_length(raw: &str) -> CachedLength {
+    if raw.is_empty() || raw == "auto" || raw == "none" || raw == "normal" {
+        return CachedLength::Known(None);
+    }
+    if let Some(number) = raw.strip_suffix('%') {
+        return match number.trim().parse::<f32>() {
+            Ok(value) => CachedLength::Percent(value),
+            Err(_) => CachedLength::Dynamic,
+        };
+    }
+    // 与 style::resolved_single 的判定顺序一致：rem 必须先于 em。
+    if let Some(number) = raw.strip_suffix("rem") {
+        return match number.trim().parse::<f32>() {
+            Ok(value) => CachedLength::Rem(value),
+            Err(_) => CachedLength::Dynamic,
+        };
+    }
+    if let Some(number) = raw.strip_suffix("em") {
+        return match number.trim().parse::<f32>() {
+            Ok(value) => CachedLength::Em(value),
+            Err(_) => CachedLength::Dynamic,
+        };
+    }
     if raw.contains('%') || raw.contains("em") {
         CachedLength::Dynamic
     } else {
@@ -72,8 +98,34 @@ fn cached_length(raw: &str) -> CachedLength {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LineHeightKind {
+    Normal,
+    Factor(f32),
+    Absolute(f32),
+    Vanished,
+    Dynamic,
+}
+
+fn line_height_kind(raw: &str) -> LineHeightKind {
+    if raw.is_empty() || raw == "normal" {
+        return LineHeightKind::Normal;
+    }
+    if let Ok(factor) = raw.parse::<f32>() {
+        if factor > 0.0 && factor < 4.0 {
+            return LineHeightKind::Factor(factor);
+        }
+    }
+    match cached_length(raw) {
+        CachedLength::Known(Some(value)) if value > 0.0 => LineHeightKind::Absolute(value),
+        CachedLength::Known(_) => LineHeightKind::Vanished,
+        _ => LineHeightKind::Dynamic,
+    }
+}
+
 struct StyleLengths {
     line_height: CachedLength,
+    line_height_kind: LineHeightKind,
     width: CachedLength,
     height: CachedLength,
     min_width: CachedLength,
@@ -98,6 +150,7 @@ impl StyleLengths {
     fn new(text: &StyleText<'_>) -> Self {
         Self {
             line_height: cached_length(text.line_height),
+            line_height_kind: line_height_kind(text.line_height),
             width: cached_length(text.width),
             height: cached_length(text.height),
             min_width: cached_length(text.min_width),
@@ -1006,6 +1059,9 @@ impl<'a> Engine<'a> {
         };
         match slot {
             Some(CachedLength::Known(value)) => value,
+            Some(CachedLength::Percent(value)) => Some(basis * value / 100.0),
+            Some(CachedLength::Em(value)) => Some(value * font),
+            Some(CachedLength::Rem(value)) => Some(value * 16.0),
             _ => style::resolved(self.raw(index, key), basis, font),
         }
     }
@@ -1103,26 +1159,27 @@ impl<'a> Engine<'a> {
     }
 
     fn line_height_of(&self, index: usize, font: f32) -> f32 {
-        let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let raw = self.raw(index, "lineHeight");
         // line-height: normal 用平台量到的自然行高（DOM 探针版，CJK 回退字体才对）；
         // 退回 font*1.2 会让行内盒半行距多算 2px（line-height-normal 的 p[5]/span）。
-        if raw == "normal" || raw.is_empty() {
-            if let Some(metrics) = &self.nodes[index].font_metrics {
-                if let Some(natural) = metrics.normal_line_height {
-                    if natural > 0.0 { return natural; }
+        match self.lengths[index].line_height_kind {
+            LineHeightKind::Normal => {
+                if let Some(metrics) = &self.nodes[index].font_metrics {
+                    if let Some(natural) = metrics.normal_line_height {
+                        if natural > 0.0 { return natural; }
+                    }
                 }
+                font_size * 1.2
             }
-            return font_size * 1.2;
+            // 无单位 line-height 是**倍数**（`font: 14px/1.5` → 21px）。
+            LineHeightKind::Factor(factor) => factor * font_size,
+            LineHeightKind::Absolute(value) => value,
+            LineHeightKind::Vanished => font_size * 1.2,
+            LineHeightKind::Dynamic => {
+                let value = self.resolved_px_key(index, "lineHeight", font_size * 1.2, font_size);
+                if value > 0.0 { value } else { font_size * 1.2 }
+            }
         }
-        // 无单位 line-height 是**倍数**（`font: 14px/1.5` → 21px）。把它当 px 会让
-        // 行盒塌成 1.5px，整块文字挤成一条线。
-        if let Ok(factor) = raw.parse::<f32>() {
-            if factor > 0.0 && factor < 4.0 { return factor * font_size; }
-        }
-        let value = self.resolved_px_key(index, "lineHeight", font_size * 1.2, font_size);
-        if value > 0.0 { value } else { font_size * 1.2 }
     }
 
     /// 唯一入口：盒模型 + 尺寸覆盖 + 分派到块流或 flex。
