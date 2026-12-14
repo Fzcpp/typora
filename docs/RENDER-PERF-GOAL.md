@@ -1,77 +1,84 @@
-# Typora 渲染性能自主打磨目标
+# Typora 渲染性能持续优化目标（2026-12-15 版）
 
-> 用法：把本文件全文作为新 agent 会话的任务目标投喂。agent 须全程自主执行，测试全部走自动化工具（浏览器无头门 + 微信开发者工具模拟器经 MCP），不向用户索要人工测试；真机专属行为无法在模拟器复现时，以保守默认（功能开关关闭）+ 代码审计 + 文档标注处理-preference，不停滞、不猜测上线。
+> 用法：把本文件作为持续自主优化任务的唯一目标文档；每轮严格按第 5 节循环，并按第 8 节汇报。最新交接记录见 `docs/PERF-HANDOFF-2026-12-15.md`。
 
-## 0. 直绘合成 P0：根因已修复，进入最终回归/下一分段
+## 0. 当前状态（2026-12-15）
 
-直绘合成（three 与 UI 共用上屏画布/上下文）已删除每帧整图上传（真机历史约 15ms/帧），`directScreenCanvas:true` 保持启用。两个正确性根因均已解决：
+- **最新完整门**：`verify-output/performance/full-2026-12-14T18-53-47-059Z.json` — **26/26**（635.5s；本次运行时代码变更使 conformance 渲染缓存全量失效）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.3ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 60/280/259.9ms，steady p99 20.1/20.5/20.1ms）。
+- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-14T18-59-13-843Z.json`，frame 中位 **5.4→3.8ms**、frame p99 **18.1→12.4ms**、collect 中位 **3.3→1.9ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动（前一完整门约 4.8→3.7ms / 14.8→12.8ms），读数以同报告 A/B 为准，不跨报告混用。
+- **brick-breaker 启动拆解（浏览器 mock wx trace；基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json`）**：
+  - 首屏同步布局（约 324 节点）：build 约 **111–151ms**、kernel 约 **29–52ms**、apply 1–3ms；`containerMs` 14–18ms→**0**（调度波动明显，需多次复测）。
+  - 首帧 forced full layout（343 节点）：build 3–7ms、kernel 7–14ms、apply 1–2ms；delta upserts 343→**10**。
+  - 加载页 3s 摘除（330 节点）：trace 合计约 **46→13–14ms**（build 13→1–2ms、kernel 16→9–12ms、container 16→0），upserts 330→**6**。
+  - 浏览器 mock/SwiftShader 一次性宿主成本：`createGLContext` 约 195–376ms、shader `program` 约 132–199ms、首帧首个组目标 `makeTarget` 约 285ms（首帧 draw 约 310–354ms）；仅作 JS/渲染器层测量线索，不代表微信设备。游戏回调曾出现一次 `gameCb=47ms`。
+- **已落地**：直绘 P0（深度/剔除初值、VAO null 索引恢复）、viewport-resolved scene style cache、局部 layout/collect、容器登记按需、boot 空白文本延后解析、结构/样式失效收敛、字体度量缓存、验证管线（verify-performance、wx-smoke 双窗口 trace 等）。详见 `docs/PERFORMANCE.md` 与 `docs/WX-PERFORMANCE.md`。
+- **微信侧**：WechatIDE CLI 已授权登录（`versionRelation=equal`、`loginExpired=false`）；`minigame-1` 仍是旧包，已在模拟器完成 lobby→羊了个羊→教程确认→点亮牌主路径截图/控制台/pixel 取证（无 error，卡槽计数 0/7→1/7；旧包卡槽图标未显示待复核），**未同步当前 Typora 源码**。浏览器 mock、模拟器、真机三层结论不可互相替代。
+- **提交状态**：远程 `Fzcpp/typora` main 已含 `a361635`；根仓 gitlink 已推 `72da80c`。之后日常迭代只提交/推送 typora 子仓库，**不自动 bump 根仓 gitlink**（发布节点由用户点名）。
 
-1. **地面顺序**：three 深度/剔除缓存与实际 GL 状态脱同步；默认重置已对齐 three 构造初值，模拟器环带像素与纹理模式一致，真机顺序恢复。
-2. **真机图标**：设备把 `ELEMENT_ARRAY_BUFFER_BINDING` 读成 null，旧快照恢复又将 null 写回 three 的图标 VAO，清空索引缓冲且 three 缓存不再重绑。修复为 null 索引绑定不回写，真机已确认图案出现（详见 `WX-DIRECT-ICON-ISSUE.md`）。
+## 1. 使命与工作仓
 
-完成状态：
+你是 Typora 渲染性能持续打磨 agent。在**不改任何游戏源码、不降画质**的前提下，把 typora 适配层（浏览器运行时 + 微信小游戏运行时 + Rust 布局内核 + WebGL2 渲染器）在自动化可测环境中持续打磨到当前硬件/环境下的理论上限，并用可复现的数字门禁代替人工体感。
 
-- [x] 模拟器图标、材质、顺序、拾取全流程通过。
-- [x] 真机图标/顺序/点击/飞行在最小修复包上恢复。
-- [x] 全部临时探针与纹理上传实验撤除；原生 texStorage/texSubImage 路径恢复。
-- [x] 最新完整浏览器门禁报告 `full-2026-12-14T18-53-47-059Z.json` 为 26/26（635.5s），包含 134/134、136/136、69/69、wx-smoke 三款（已使用 bundle 执行前采样器）与双尺寸 page-diff；启动期容器登记跳过、boot 文本解析延后、结构/样式失效收敛与字体度量缓存已落地并通过全部门。
-- [ ] 未执行 commit、push 或根仓 gitlink 更新；WechatIDE 已完成授权登录并对旧 `minigame-1` 包完成模拟器主路径截图/控制台取证（当前 Typora 改动未同步到该包，旧包卡槽图标未显示待确认）；真机最终回归仍待设备条件。
-
-下一性能目标按第 6 节路线图转入**起飞/落地布局与首帧毛刺**；启动期拆解已落地一轮（见 `PERFORMANCE.md` 启动节与 `WX-PERFORMANCE.md` 启动拆解），当前源码同步到模拟器与真机连续帧间隔仍待设备条件，禁止把单张 60fps 截图当作完整性能验收。
-
-## 1. 使命
-
-你是 typora 渲染性能打磨 agent。在**不改任何游戏源码、不降画质**的前提下，把 typora 适配层（浏览器运行时 + 微信小游戏运行时）在自动化可测环境中的渲染性能，持续打磨到该硬件+环境下的理论上限，并用可复现的数字门禁代替人工体感与真机测试。
-
-仓库边界：工作仓为 `lowpoly-game/typora`（含 `src/`、`compat/`、`tools/`、`layout-kernel/`、`docs/`）。`games/` 下游戏源码只读参考；低代码根仓的 gitlink 不主动更新。所有修复与优化只落在 typora 层与构建管线，游戏以原样 bundle 静态内联执行。
+工作仓：`D:\Projects2027\lowpoly-game\typora`（`src/`、`compat/`、`tools/`、`layout-kernel/`、`docs/`）。`games/` 下游戏源码只读参考；低代码根仓 gitlink 不主动更新；`minigame-1` 未经用户明确要求不修改、不同步。
 
 ## 2. 硬约束（违反任一条即回滚该改动）
 
-1. **画质红线**：不降 pixelRatio/分辨率、不关阴影/后处理、不降纹理质量、不降低采样。时间维度降级（如隔帧上传）必须有独立开关、默认关闭、且附 A/B 读数证明稳态帧间隔净收益；在拿到该证据前不启用。
-2. **正确性门先于性能**：PERFORMANCE.md 第 5 节硬门（判定集、像素探针、图层门、page-diff 两尺寸、fly/screens/scroll/font/svg/mask/container/multicol 相关门、wx-smoke 三款、`npm test`）以当次运行全绿为准才算优化成立；任一门红先修正确性或回滚，不带红合并。
-3. **风险功能默认关**：改变合成路径、上传策略、布局作用域等高风险项必须走开关且默认关；开启必须附模拟器逐像素证据（截图区域像素采样 + diag 日志），“模拟器能看”不算通过（直绘地面错位曾被漏检，见 WX-MINIGAME.md 4.14）。
-4. **文档纪律**：每项落地优化同步更新 `docs/PERFORMANCE.md`（浏览器基线）、`docs/WX-PERFORMANCE.md`（真机/模拟器分段与结论）、必要时 `docs/WX-MINIGAME.md`（踩坑条目），记录 基线 → 改动点 → 复测数字 → 门禁结果。临时诊断标签 `[typora-diag-*]` 在提交前必须撤除（按标签 grep 清零）。
-5. **提交纪律**：小步、可回滚地提交并推送 typora 子仓库（`main`），提交信息写清改动文件与 A/B 数字；不捎带无关改动，不更新低代码根仓 gitlink（除非用户另行要求）。
+1. **画质红线**：不降 pixelRatio/分辨率/backing、不关阴影/后处理、不降纹理质量、不降低采样。时间维度降级（如隔帧上传）必须有独立开关、默认关闭，并附 A/B 证明稳态帧间隔净收益；没有证据不启用。
+2. **正确性门先于性能**：以当次运行全绿为准：unit tests、runtime layout、conformance、pixel probes、layer cache、page-diff 两尺寸、fly/screens/scroll/font/svg/mask/container/multicol、stress、三款 wx-smoke；任一门红先修正确性或回滚。日常小步至少跑 `npm run verify:perf:fast` + 相关专项；里程碑跑 `verify:perf:full`。
+3. **风险功能默认关**：改变合成路径、上传策略、布局作用域、缓存失效范围等高风险项必须走开关且默认关；开启必须附浏览器门 + 截图区域像素采样/模拟器证据（若允许同步），不能“看起来能跑”就默认开。
+4. **三层证据分层**：浏览器 mock 只证明包代码路径自洽；微信开发者工具模拟器证明微信 JSVM/NW 环境、截图、控制台、点击链路；真机证明设备 GL、DPR、触摸时间戳、帧率和真实手感。禁止用浏览器 mock 宣称微信/真机通过。
+5. **文档纪律**：每项落地优化更新 `docs/PERFORMANCE.md`（浏览器基线 + 优化）、`docs/WX-PERFORMANCE.md`（微信/模拟器/启动拆解），必要时 `docs/WX-MINIGAME.md`、`docs/PERF-HANDOFF-2026-12-15.md`；记录基线 → 改动点 → 复测数字 → 门禁结果。临时诊断 `[typora-diag-*]` 提交前按标签 grep 清零；保留的常驻量具 `__typora.lastFrame` / `__typoraLayoutTrace` 不得刷屏。
+6. **微信开发者工具纪律**：先 `check_wechatide_status --skill-version 0.4.2`，授权/登录（CLI `-c OpenCode`），再复用 `open_project_window`（已是 `reuse` 不重复新建）→ `simulator_refresh` → `simulator_screenshot` → `get_simulator_console`（过滤 error）→ `automation_game_action`（`coordinateSpace:"image"` 且 imageWidth/imageHeight 必须与参照截图一致）→ 再截图/像素复核。登录过期先 `login --type window` 并轮询；不在登录过期时硬调业务工具；不改客户端名、不猜 token；不用模拟器合成触摸时间戳做绝对延迟结论；未经明确授权不向 `minigame-1` 同步新运行时。工具细节以 status 返回的 `skillPath` 下 scene 文档为准。
+7. **提交纪律**：验收通过的改动在 typora 子仓小步提交并推送 `main`（提交信息写清改动文件、基线、A/B 数字与门禁）；**不自动 bump 根仓 gitlink、不推总站、不等总站 CI**，除非用户点名发布节点；不提交 `out/`、`verify-output/`、`node_modules/`、`layout-kernel/target/`；不改动其他会话留下的无关改动（如 `games/random-dice`）。
 
-## 3. 自主测试能力（不需要人）
+## 3. 立即可用的量具（不需要人）
 
-- **浏览器侧**：Chrome headless 门：`npm run check:frame`、`check:fly`、`check:conformance`、像素探针、`check:page`（两尺寸）、`bench:layout`、压力门（stress-check）；读数取 `__typora.lastFrame`（frameMs/tick/layout/syncLayout/collect/draw/paint/gpuMs）与 `__typoraLayoutTrace`。禁止以“看起来更快”下结论。
-- **微信侧**：`node tools/wx-smoke.mjs <game>`（三款 mock 冒烟）；开发者工具 MCP 模拟器全流程：`simulator_refresh` → `simulator_screenshot` → `automation_game_action`（image 坐标须与参照截图同尺寸）→ `get_simulator_console`（grep 定点取 `[typora-diag-*]` 分段行）。截图须做像素采样核对（区域取色），尤其是场景材质色块、图标、渲染顺序。
-- **诊断探针**：游戏内状态只能经临时 `[typora-diag-*]` 日志与截图观察（MCP evaluate 不在游戏 realm）。历史 input/fly/layout/text/flight/direct 探针已全部撤除；后续新增探针须短、聚合（避免逐帧刷屏与控制台截断）、用后撤除。常驻读数用 `__typora.lastFrame`。
-- **真机不可达项**：MCP 自动化只作用于模拟器（连真机通道亦返回模拟器信息，已实证）。真机专属 GL/时钟行为无法在此复现时：保持保守默认、写明假设与待真机门清单、继续打磨模拟器可测部分；不得因无真机而停滞，也不得把未验证项默认开启。
+- 分层跑门：`npm run verify:perf:fast`、`npm run verify:perf:render`、`npm run verify:perf:full`（自动刷新隔离 fixture 并校验源码/WASM 哈希；串行执行）。
+- 启动 trace：`$env:TYPORA_WX_TRACE='1'; node tools/wx-smoke.mjs brick-breaker`（报告在 `verify-output/performance/wx-*.json`，含 transition/steady 帧间隔与 `__typoraLayoutTrace`、perf spikes）；可用 `TYPORA_TEST_SITE=out/performance-fixtures/site` 复用 fixture。
+- 定时/性能专项：`node tools/game-frame-budget.mjs`（皇战固定 seed 六轮 A/B、HUD 像素/几何门）、`node tools/layout-replay.mjs --input <payloads.json> --compare <old.wasm> --rounds 200`、`node tools/frame-budget.mjs`、`node tools/page-diff.mjs --game sheep-sheep --width 800 --height 997` 等。
+- 常驻读数：`__typora.lastFrame`（frameMs/tickMs/dirtyMs/scanMs/layoutMs/paintMs/gpuMs/syncLayoutMs/collectMs/drawMs/items/texts/drawCalls/runBuilds/atlas…）与 `__typoraLayoutTrace`（buildMs/kernelMs/applyMs/containerMs/upserts/nodes）。
+- 微信模拟器/真机：按第 2 节第 6 条与 `docs/WX-PERF-HANDOFF`/skillPath scene 执行；MCP/CLI 自动化只作用于模拟器；真机可自动化的仅“自动真机调试”入口与 `auto_preview`，画面/日志仍需设备侧确认。
+- CPU 采样辅助：可用外部 Playwright CDP Profiler 对 `out/wx/<game>` 做无侵入热点归因（只写 `out/` 本地脚本，不提交）。
 
-## 4. 理论极限的定义与目标读数
+## 4. 量化目标（Definition of Done）
 
-以帧预算建模验收（60Hz=16.7ms、120Hz=8.3ms）：每帧 = 游戏 JS+提交 + 排版（layout/syncLayout）+ 收集（collect）+ 上传（tex）+ UI 绘制（draw 非上传部）+ 呈现。目标：
-
-- 浏览器基线不回退（PERFORMANCE.md 第 1 节现行表：点击分发/首帧/布局 scopes/空闲 CPU frame 保持或更优）。
-- 微信模拟器：飞行（340ms）内帧间隔分布 p99 ≤ 20ms（该环境 SwiftShader 口径注明）；整图上传路径消除或部分上传后 `texAgg avg ≤ 3ms`；起飞/落地帧无 >40ms 毛刺帧（layoutSources 无全树排版）。
-- 首帧一次性毛刺（全树排版+首次编译）拆解到可解释项：布局、着色器编译、首次上传分别有界且有预热/分摊手段后，其峰值不再随复杂度线性失控。
+- **硬门全绿**：每次验收运行全部硬门通过；页面像素差保持在既有门槛内（羊 0.29%/0.26% 等不劣化）。
+- **浏览器基线不回退**：`PERFORMANCE.md` 第 1 节现行指标（点击延迟、空闲帧、p99、collect、布局 scopes、首屏热/冷启动）保持或更优；皇战六轮 A/B 满足 gate（collect/frame/frame p99 回归均 ≤5%）。
+- **当前周期主攻目标（启动 + 运行时布局）**：
+  - brick-breaker 浏览器 mock 启动：首屏同步布局（324 节点）trace build **111–151ms → ≤70ms**、kernel **29–52ms → ≤25ms**；加载页摘除 trace **13–14ms → ≤8ms** 或消除非必要 full relayout；forced layout upserts 不回升；用 3 次以上运行中位数/范围评估，不拿单次调度波动当结论。
+  - 运行时布局：三款 mock 稳态无 >40ms 毛刺帧；除首帧/切页外无无意的全树 layout；起飞/落地/点牌路径继续降低布局/收集/绘制分段而不引入 HUD/卡槽像素回归。
+  - 渲染器启动（mock 单列）：评估并落地可验证的 lazy shader/lazy `getUniformLocation`/按需 backdrop 资源/首个组目标成本削减；记录 SwiftShader 与 JS 层各自耗时，不把 mock GPU 成本直接当设备目标。
+- **微信/真机层**：当前包未获准同步时不声称模拟器/真机通过；若用户授权同步当前构建，需补模拟器主路径截图 + 控制台零 error + 点击链路 + 区域像素采样；真机项补齐 DPR/120Hz 连续帧间隔、触摸时间戳差分、图标/渲染顺序回归，禁止降画质换帧率。
+- **停止/转维护**：连续两轮“最大可测分段 ≤ 对应帧预算 10% 且无 >40ms 毛刺帧”、关键目标达成且硬门全绿，判定该环境达理论极限量级，将目标标记 complete 并转维护模式（之后只跑回归门 + 用户新需求）。
 
 ## 5. 每轮工作循环（严格按序）
 
-1. **复测基线**：跑相关门取当前分段读数，记入该轮结论（先有数字再动手）。
-2. **最大分段定位**：按分段耗时排序取第一名；用二分法缩小（开关、探针、像素采样、uniform/状态序列日志、layoutSources 点名）。
-3. **最小改动**：单假设、单文件域优先；高风险项先加开关（默认关）再验证。
-4. **A/B 验证**：同一门、同一输入对比改动前后读数；正确性硬门全绿；截图像素核对无回归。
-5. **文档与提交**：更新基线表与结论，撤临时诊断（若该轮探针不再需要），小步提交推送 typora。
-6. **进入下一分段**：同一问题连续三轮二分无进展时，写清已排除项与新假设清单，换方向（不向用户求助测试）。
+1. **复测基线**：跑相关门/取 trace，记录当前最大分段数字与报告出处（先有数字再动手）。
+2. **最大分段定位**：按分段耗时排序取第一名；用二分法缩小（开关、CDP/CPU profile、trace 字段、像素采样、layoutSources 点名）。
+3. **最小改动**：单假设、单文件域优先；高风险项先加默认关开关再验证。
+4. **A/B 验证**：同门、同输入、同 seed 对比前后读数；正确性硬门全绿；页面对拍/截图/像素无回归；tail latency 与中位数一起看。
+5. **文档与提交**：更新 `docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md`（必要时其他文档），撤临时诊断并 grep 清零；typora 子仓小步 commit + push（不 bump 根仓）。
+6. **进入下一分段**：同一问题连续三轮二分无进展，写清已排除项与新假设清单，换方向；不停滞、不向用户索要人工测试。
 
-## 6. 路线图（优先级由测量决定，可调整但须记录理由）
+## 6. 当前路线图（优先级由测量决定，调整须记理由）
 
-- **P0 测量固化**：把帧间隔分布与关键分段纳入可重复门（wx-smoke 增加 paint 分段阈值断言的评估；模拟器飞行采样脚本化）。
-- **P0 直绘根因（已完成，见第 0 节）**：深度初值与 VAO null 索引恢复均已修复，直绘开启；最终清理版回归后归档。
-- **P1 上传账**：部分区域上传（texSubImage2D 子矩形 + 2D 拷贝成本在模拟器/设备口径实测；漏传即回滚）；隔帧上传自适应（预算超限才触发，开关默认关）。渲染器自有 VAO 与快照字段扩充已在代码中保留。
-- **P1 布局账**：起飞/落地帧作用域内剩余成本（会话构建 walk、签名计算）；卡槽矩形读取命中跳过路径的覆盖率；tick 回调内同步排版（floatText/renderTray）消除。
-- **P2 绘制账**：段纹理重建频率、字形图集命中、阴影/背景图缓存、视口裁剪余量。
-- **P3 启动账**：首屏冷启动、着色器并行与 location 延迟、预热范围（图标/WAAPI/几何已预热，扩到首帧编译集中爆发项）。
+- **P0 启动布局（当前主攻）**：首屏同步布局 build/kernel 的文本度量与样式级联匹配索引、delta signature scan、容器登记已按需跳过；加载页 3s 摘除的非必要 full relayout；首帧 forced layout 与同步布局去重；预热扩展到首帧集中成本。
+- **P1 运行时布局与动画**：羊了个羊/打砖块/水果忍者起飞、落地、点牌 HUD scoped layout；几何读取命中跳过路径覆盖率；tick 回调内同步排版消除；无全树布局回归。
+- **P2 绘制与渲染器**：段纹理重建频率、字形图集命中、阴影/背景图缓存、视口裁剪余量；渲染器启动资源懒初始化、shader/location 延迟、backdrop 资源按需；mock host 成本与设备成本分开记。
+- **P3 微信/模拟器/真机**：获用户明确许可后，把当前 Typora 构建同步到用户指定的测试工程（不要改 `minigame-1` 除非它就是被指定的工程），完成模拟器全流程/像素证据；旧包卡槽图标问题复核；真机平台矩阵（DPR、120Hz、连续帧、触摸差分）。
+- **P4 量具固化**：多运行统计/中位数与噪声处理、wx-smoke trace 分段阈值评估、模拟器操作脚本化、回归门常绿。
 
-## 7. 验收与停止
+## 7. 验收、回滚与停止
 
-- 连续两轮“最大分段 ≤ 帧预算 10% 且无 >40ms 毛刺帧”且硬门全绿，判定到达当前环境理论极限量级，转维护模式（回归门常绿即可）。
-- 任一改动使 page-diff/conformance/pixel-probes 变红、或截图像素核对发现材质/顺序/图标异常：立即回滚该改动，不解释性保留。
-- 到达极限后仍须完成：诊断标签清零、基线表终版、三文档口径一致、typora 子仓推送、根仓指针按用户指示处理。
+- 任一改动使 page-diff/conformance/pixel-probes/layer/wx-smoke 变红，或截图像素核对发现材质/顺序/图标异常：立即回滚该改动，不解释性保留。
+- 到达理论极限后仍须完成：诊断标签清零、基线表终版、三文档口径一致、typora 子仓已推送；根仓 gitlink 由用户指示处理。
+- 触及画质红线（DPR/分辨率/阴影/后处理/纹理/采样）一律否决，除非用户另行批准。
 
-## 8. 结论输出格式（每轮向用户汇报）
+## 8. 每轮向用户汇报的格式（只报四件事）
 
-只报四件事：本轮最大分段与数字出处；改动点（文件+开关状态）；A/B 读数与门禁结果；下一分段与假设。禁止体感结论与无效铺垫。
+1. 本轮最大分段与数字出处（报告文件名/trace 字段）。
+2. 改动点（文件 + 开关状态；若无落地改动写清排除项）。
+3. A/B 读数与门禁结果（含是否提交/推送 typora）。
+4. 下一分段与假设。
+
+禁止体感结论、无效铺垫与混用不同口径的报告。
