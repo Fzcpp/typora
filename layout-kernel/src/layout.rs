@@ -56,6 +56,93 @@ fn clamp_to(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
     out
 }
 
+/// 每个节点一次性缓存的布局热样式原文。布局一趟会反复读同一批键（payload 9 约 9.5 万次读 / 306 节点），
+/// 缓存后每个热键每节点只查一次 serde_json Map；未列出的键仍走 style::text_of 兜底。
+struct StyleText<'a> {
+    line_height: &'a str,
+    box_sizing: &'a str,
+    width: &'a str,
+    height: &'a str,
+    min_width: &'a str,
+    min_height: &'a str,
+    max_width: &'a str,
+    max_height: &'a str,
+    margin_left: &'a str,
+    margin_right: &'a str,
+    container_type: &'a str,
+    aspect_ratio: &'a str,
+    webkit_line_clamp: &'a str,
+    overflow: &'a str,
+    float: &'a str,
+    white_space: &'a str,
+    direction: &'a str,
+    text_align: &'a str,
+    text_indent: &'a str,
+    column_width: &'a str,
+    columns: &'a str,
+    column_count: &'a str,
+    column_gap: &'a str,
+    row_gap: &'a str,
+    justify_content: &'a str,
+    justify_items: &'a str,
+    align_items: &'a str,
+    align_self: &'a str,
+    align_content: &'a str,
+    justify_self: &'a str,
+    flex_direction: &'a str,
+    flex_wrap: &'a str,
+    flex_grow: &'a str,
+    flex_shrink: &'a str,
+    flex_basis: &'a str,
+    order: &'a str,
+    grid_template_columns: &'a str,
+    grid_template_rows: &'a str,
+}
+
+impl<'a> StyleText<'a> {
+    fn new(style: &'a Value) -> Self {
+        Self {
+            line_height: style::text_of(style, "lineHeight"),
+            box_sizing: style::text_of(style, "boxSizing"),
+            width: style::text_of(style, "width"),
+            height: style::text_of(style, "height"),
+            min_width: style::text_of(style, "minWidth"),
+            min_height: style::text_of(style, "minHeight"),
+            max_width: style::text_of(style, "maxWidth"),
+            max_height: style::text_of(style, "maxHeight"),
+            margin_left: style::text_of(style, "marginLeft"),
+            margin_right: style::text_of(style, "marginRight"),
+            container_type: style::text_of(style, "containerType"),
+            aspect_ratio: style::text_of(style, "aspectRatio"),
+            webkit_line_clamp: style::text_of(style, "webkitLineClamp"),
+            overflow: style::text_of(style, "overflow"),
+            float: style::text_of(style, "float"),
+            white_space: style::text_of(style, "whiteSpace"),
+            direction: style::text_of(style, "direction"),
+            text_align: style::text_of(style, "textAlign"),
+            text_indent: style::text_of(style, "textIndent"),
+            column_width: style::text_of(style, "columnWidth"),
+            columns: style::text_of(style, "columns"),
+            column_count: style::text_of(style, "columnCount"),
+            column_gap: style::text_of(style, "columnGap"),
+            row_gap: style::text_of(style, "rowGap"),
+            justify_content: style::text_of(style, "justifyContent"),
+            justify_items: style::text_of(style, "justifyItems"),
+            align_items: style::text_of(style, "alignItems"),
+            align_self: style::text_of(style, "alignSelf"),
+            align_content: style::text_of(style, "alignContent"),
+            justify_self: style::text_of(style, "justifySelf"),
+            flex_direction: style::text_of(style, "flexDirection"),
+            flex_wrap: style::text_of(style, "flexWrap"),
+            flex_grow: style::text_of(style, "flexGrow"),
+            flex_shrink: style::text_of(style, "flexShrink"),
+            flex_basis: style::text_of(style, "flexBasis"),
+            order: style::text_of(style, "order"),
+            grid_template_columns: style::text_of(style, "gridTemplateColumns"),
+            grid_template_rows: style::text_of(style, "gridTemplateRows"),
+        }
+    }
+}
 fn cached_edge_px(style_value: &Value, keys: [&str; 4]) -> [Option<f32>; 4] {
     keys.map(|key| {
         let raw = style::text_of(style_value, key);
@@ -89,6 +176,8 @@ struct Engine<'a> {
     out_of_flow: Vec<bool>,
     flex_containers: Vec<bool>,
     grid_containers: Vec<bool>,
+    /// 热样式原文缓存（每节点只查一次 serde_json Map）。
+    texts: Vec<StyleText<'a>>,
     /// 与 basis/font 无关的边距/内边距/边框宽（px 等）：只解析一次，百分比/em 留 None 运行时解。
     margin_px: Vec<[Option<f32>; 4]>,
     padding_px: Vec<[Option<f32>; 4]>,
@@ -743,6 +832,63 @@ impl<'a> Engine<'a> {
         if size > 0.0 { size } else { fallback }
     }
 
+    #[inline]
+    fn raw(&self, index: usize, key: &str) -> &'a str {
+        let text = &self.texts[index];
+        match key {
+            "lineHeight" => text.line_height,
+            "boxSizing" => text.box_sizing,
+            "width" => text.width,
+            "height" => text.height,
+            "minWidth" => text.min_width,
+            "minHeight" => text.min_height,
+            "maxWidth" => text.max_width,
+            "maxHeight" => text.max_height,
+            "marginLeft" => text.margin_left,
+            "marginRight" => text.margin_right,
+            "containerType" => text.container_type,
+            "aspectRatio" => text.aspect_ratio,
+            "webkitLineClamp" => text.webkit_line_clamp,
+            "overflow" => text.overflow,
+            "float" => text.float,
+            "whiteSpace" => text.white_space,
+            "direction" => text.direction,
+            "textAlign" => text.text_align,
+            "textIndent" => text.text_indent,
+            "columnWidth" => text.column_width,
+            "columns" => text.columns,
+            "columnCount" => text.column_count,
+            "columnGap" => text.column_gap,
+            "rowGap" => text.row_gap,
+            "justifyContent" => text.justify_content,
+            "justifyItems" => text.justify_items,
+            "alignItems" => text.align_items,
+            "alignSelf" => text.align_self,
+            "alignContent" => text.align_content,
+            "justifySelf" => text.justify_self,
+            "flexDirection" => text.flex_direction,
+            "flexWrap" => text.flex_wrap,
+            "flexGrow" => text.flex_grow,
+            "flexShrink" => text.flex_shrink,
+            "flexBasis" => text.flex_basis,
+            "order" => text.order,
+            "gridTemplateColumns" => text.grid_template_columns,
+            "gridTemplateRows" => text.grid_template_rows,
+            _ => style::text_of(self.style_of(index), key),
+        }
+    }
+
+    #[inline]
+    fn keyword(&self, index: usize, key: &str, fallback: &'a str) -> &'a str {
+        let value = self.raw(index, key);
+        if value.is_empty() { fallback } else { value }
+    }
+
+    #[inline]
+    fn resolved_px_key(&self, index: usize, key: &str, basis: f32, font: f32) -> f32 {
+        style::resolved(self.raw(index, key), basis, font).unwrap_or(0.0)
+    }
+
     /// 只覆盖盒子、保留已排出来的行盒：表格格内由 layout_box 排好文字后，
     /// table_layout 还要按列宽/行高再调一次盒子，直接 record 会把行盒清掉。
     fn record_keep_lines(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
@@ -763,8 +909,8 @@ impl<'a> Engine<'a> {
     fn is_bfc_root(&self, index: usize) -> bool {
         let style_value = self.style_of(index);
         let display = self.display_of(index);
-        let overflow = style::keyword(&style_value, "overflow", "visible");
-        let float_value = style::keyword(&style_value, "float", "none");
+        let overflow = self.keyword(index, "overflow", "visible");
+        let float_value = self.keyword(index, "float", "none");
         let position = self.position_of(index);
         !matches!(overflow, "visible")
             || float_value != "none"
@@ -807,7 +953,7 @@ impl<'a> Engine<'a> {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let line_height = self.line_height_of(index, font_size);
-        let raw = style::text_of(&style_value, "lineHeight");
+        let raw = self.raw(index, "lineHeight");
         let (ascent, descent) = match &self.nodes[index].font_metrics {
             // 平台量过基线偏移：上沿用实测值，盒高仍是容器的 line-height。
             // 试过改回半行距公式：行盒判定 55 → 50、盒 61 → 59，所以实测整体更准。
@@ -833,7 +979,7 @@ impl<'a> Engine<'a> {
     fn line_height_of(&self, index: usize, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let raw = style::text_of(&style_value, "lineHeight");
+        let raw = self.raw(index, "lineHeight");
         // line-height: normal 用平台量到的自然行高（DOM 探针版，CJK 回退字体才对）；
         // 退回 font*1.2 会让行内盒半行距多算 2px（line-height-normal 的 p[5]/span）。
         if raw == "normal" || raw.is_empty() {
@@ -849,7 +995,7 @@ impl<'a> Engine<'a> {
         if let Ok(factor) = raw.parse::<f32>() {
             if factor > 0.0 && factor < 4.0 { return factor * font_size; }
         }
-        let value = style::resolved_px(&style_value, "lineHeight", font_size * 1.2, font_size);
+        let value = self.resolved_px_key(index, "lineHeight", font_size * 1.2, font_size);
         if value > 0.0 { value } else { font_size * 1.2 }
     }
 
@@ -873,12 +1019,12 @@ impl<'a> Engine<'a> {
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
-        let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
+        let box_sizing = self.keyword(index, "boxSizing", "content-box");
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();
 
         let is_cell = self.display_of(index) == "table-cell";
-        let width_css = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size);
+        let width_css = style::resolved(&self.raw(index, "width"), containing_width, font_size);
         let mut content_w = match forced {
             Some((value, _)) => value,
             None => match width_css {
@@ -892,8 +1038,8 @@ impl<'a> Engine<'a> {
         // min/max-width 也受 box-sizing 影响：border-box 时它包含 padding+border，
         // 直接当内容宽 clamp 会让 `min-width:131px; padding:0 24px` 的按钮宽出 50px。
         let shrink = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome).max(0.0) } else { px });
-        let min_w = shrink(style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size));
-        let max_w = shrink(style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size));
+        let min_w = shrink(style::resolved(&self.raw(index, "minWidth"), containing_width, font_size));
+        let max_w = shrink(style::resolved(&self.raw(index, "maxWidth"), containing_width, font_size));
         content_w = clamp_to(content_w, min_w, max_w);
         // 表格 auto 宽是 shrink-to-fit（列自然宽 + 间距），不是填满包含块。
         if self.is_table_container(index) && width_css.is_none() && forced.is_none() {
@@ -903,7 +1049,7 @@ impl<'a> Engine<'a> {
         }
         // 容器尺寸 containment（container-type: size/inline-size）：auto 宽按 0 内容尺寸算
         // （spec §尺寸 containment 不看内容）。显式 width / forced 不受影响。
-        let container_type = style::keyword(&style_value, "containerType", "normal");
+        let container_type = self.keyword(index, "containerType", "normal");
         if (container_type == "size" || container_type == "inline-size") && width_css.is_none() && forced.is_none() {
             content_w = clamp_to(0.0, min_w, max_w);
         }
@@ -911,13 +1057,13 @@ impl<'a> Engine<'a> {
         // 直接当内容盒夹会让 `min-height:84px; padding:16px 18px; border:1px` 的卡片高 118
         // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
         let shrink_v = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome_v).max(0.0) } else { px });
-        let min_h_raw = style::text_of(&style_value, "minHeight");
+        let min_h_raw = self.raw(index, "minHeight");
         let min_h_css = match style::resolved(&min_h_raw, containing_height, font_size) {
             // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
             Some(value) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
             other => shrink_v(other),
         };
-        let max_h_raw = style::text_of(&style_value, "maxHeight");
+        let max_h_raw = self.raw(index, "maxHeight");
         let max_h_css = match style::resolved(&max_h_raw, containing_height, font_size) {
             Some(value) if max_h_raw.contains('%') && containing_height <= 0.0 => None,
             other => shrink_v(other),
@@ -925,8 +1071,8 @@ impl<'a> Engine<'a> {
 
         // `margin-left/right: auto`：定宽/受限宽块级盒的水平居中（CSS 2.1 §10.3.3）。
         // 少了它，`max-width:540px; margin:0 auto` 的文字整体贴左。
-        let auto_left = style::text_of(&style_value, "marginLeft") == "auto";
-        let auto_right = style::text_of(&style_value, "marginRight") == "auto";
+        let auto_left = self.raw(index, "marginLeft") == "auto";
+        let auto_right = self.raw(index, "marginRight") == "auto";
         let mut border_x = border_x;
         // 只在**普通块流**里做：flex/grid 项的主轴 auto 外边距由父级的 flex 算法吸收
         // （§9.5），这里再按整行宽居中会叠加两次。
@@ -937,7 +1083,7 @@ impl<'a> Engine<'a> {
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
         // 百分比高度按包含块的内容高度解；包含块高度不确定（auto）时按 CSS 语义退回 auto。
-        let height_raw = style::text_of(&style_value, "height");
+        let height_raw = self.raw(index, "height");
         let height_css = match style::resolved(&height_raw, containing_height, font_size) {
             Some(value) if height_raw.contains('%') && containing_height <= 0.0 => None,
             other => other,
@@ -987,15 +1133,15 @@ impl<'a> Engine<'a> {
                     let width = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
                     content_w = clamp_to(
                         width,
-                        style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
-                        style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size),
+                        style::resolved(&self.raw(index, "minWidth"), containing_width, font_size),
+                        style::resolved(&self.raw(index, "maxWidth"), containing_width, font_size),
                     );
                 }
                 (None, None) => {
                     content_w = clamp_to(
                         intrinsic_w,
-                        style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
-                        style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size),
+                        style::resolved(&self.raw(index, "minWidth"), containing_width, font_size),
+                        style::resolved(&self.raw(index, "maxWidth"), containing_width, font_size),
                     );
                     replaced_h = Some(intrinsic_h);
                 }
@@ -1005,7 +1151,7 @@ impl<'a> Engine<'a> {
         // aspect-ratio：高定算宽、宽定算高、两轴都 auto 时按宽度算高度。
         // 比例作用在**内容盒**上（border-box 的宽高已经在上面折算过了）。
         if replaced_h.is_none() {
-            let ratio_text = style::text_of(&style_value, "aspectRatio");
+            let ratio_text = self.raw(index, "aspectRatio");
             if !ratio_text.is_empty() && ratio_text != "auto" {
                 let mut parts = ratio_text.split('/');
                 let rw = parts.next().unwrap_or("").trim().parse::<f32>().unwrap_or(0.0);
@@ -1023,8 +1169,8 @@ impl<'a> Engine<'a> {
                     } else if width_auto {
                         content_w = clamp_to(
                             content_h / per_width,
-                            style::resolved(&style::text_of(&style_value, "minWidth"), containing_width, font_size),
-                            style::resolved(&style::text_of(&style_value, "maxWidth"), containing_width, font_size),
+                            style::resolved(&self.raw(index, "minWidth"), containing_width, font_size),
+                            style::resolved(&self.raw(index, "maxWidth"), containing_width, font_size),
                         );
                     }
                 }
@@ -1095,7 +1241,7 @@ impl<'a> Engine<'a> {
                 None => used_h.max(text_h).max(0.0),
             };
             // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
-            if let Ok(limit) = style::text_of(&style_value, "webkitLineClamp").parse::<f32>() {
+            if let Ok(limit) = self.raw(index, "webkitLineClamp").parse::<f32>() {
                 if limit > 0.0 {
                     content_h = content_h.min(limit * self.line_height_of(index, font_size));
                 }
@@ -1152,12 +1298,12 @@ impl<'a> Engine<'a> {
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
         let chrome = padding.horizontal() + border.horizontal();
-        let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
-        if let Some(value) = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size) {
+        let box_sizing = self.keyword(index, "boxSizing", "content-box");
+        if let Some(value) = style::resolved(&self.raw(index, "width"), containing_width, font_size) {
             return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
         }
         // 尺寸 containment：auto 宽的 max-content 就是 0（不看内容）。
-        let container_type = style::keyword(&style_value, "containerType", "normal");
+        let container_type = self.keyword(index, "containerType", "normal");
         if container_type == "size" || container_type == "inline-size" {
             return 0.0;
         }
@@ -1169,7 +1315,7 @@ impl<'a> Engine<'a> {
         // （匿名 flex item 就是裁过的，直接拿 text_metrics 会多算一截空白），
         // 行方向是各 item 之和 + gap；列方向取最宽的那一项。
         if self.is_flex_container(index) {
-            let row_flex = style::keyword(&style_value, "flexDirection", "row").starts_with("row");
+            let row_flex = self.keyword(index, "flexDirection", "row").starts_with("row");
             let mut single = 0.0f32;
             let mut total = 0.0f32;
             let mut count = 0usize;
@@ -1203,7 +1349,7 @@ impl<'a> Engine<'a> {
                 count += 1;
             }
             if row_flex {
-                let gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
+                let gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
                 if count > 1 {
                     total += gap * (count as f32 - 1.0);
                 }
@@ -1547,19 +1693,19 @@ impl<'a> Engine<'a> {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let strut = self.line_height_of(index, font_size);
-        let white_space = style::keyword(&style_value, "whiteSpace", "normal");
+        let white_space = self.keyword(index, "whiteSpace", "normal");
         let preserve = white_space.contains("pre");
         let nowrap = white_space.contains("nowrap") || white_space == "pre";
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
-        let rtl = style::keyword(&style_value, "direction", "ltr") == "rtl";
-        let align = match style::keyword(&style_value, "textAlign", "start") {
+        let rtl = self.keyword(index, "direction", "ltr") == "rtl";
+        let align = match self.keyword(index, "textAlign", "start") {
             "start" => if rtl { "right".to_string() } else { "left".to_string() },
             "end" => if rtl { "left".to_string() } else { "right".to_string() },
             // Blink 给 <caption> 的 UA 值是内部关键字 -webkit-center，计算样式原样带出。
             "-webkit-center" => "center".to_string(),
             other => other.to_string(),
         };
-        let indent = style::resolved(&style::text_of(&style_value, "textIndent"), cw, font_size).unwrap_or(0.0);
+        let indent = style::resolved(&self.raw(index, "textIndent"), cw, font_size).unwrap_or(0.0);
 
         let mut items: Vec<InlineItem> = Vec::new();
         let entries = self.inline_of(index);
@@ -1984,10 +2130,10 @@ impl<'a> Engine<'a> {
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
-        let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
-        let cols_raw = style::text_of(&style_value, "gridTemplateColumns");
-        let rows_raw = style::text_of(&style_value, "gridTemplateRows");
+        let column_gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
+        let row_gap = self.resolved_px_key(index, "rowGap", 0.0, font_size);
+        let cols_raw = self.raw(index, "gridTemplateColumns");
+        let rows_raw = self.raw(index, "gridTemplateRows");
         // subgrid：沿父网格的轨道与命名线切片（起源在父格定型时已登记在 subgrid_origins）；
         // 没有父网格信息时退回普通模板解析（auto 轨道）。
         let (mut columns, mut col_lines) = if template_is_subgrid(&cols_raw) {
@@ -2263,15 +2409,15 @@ impl<'a> Engine<'a> {
         for cell in &cells {
             if cell.index == ANON { continue; }
             let kid_style = self.style_of(cell.index);
-            if template_is_subgrid(&style::text_of(&kid_style, "gridTemplateColumns"))
-                || template_is_subgrid(&style::text_of(&kid_style, "gridTemplateRows")) {
+            if template_is_subgrid(&self.raw(cell.index, "gridTemplateColumns"))
+                || template_is_subgrid(&self.raw(cell.index, "gridTemplateRows")) {
                 self.subgrid_origins.insert(cell.index, (cell.col, cell.row, cell.col_span, cell.row_span));
             }
         }
 
         // auto-fit：没有用到的尾部轨道会塌缩，剩余空间分给有内容的轨道。
         // auto-fill 保留空轨道（本函数上面已按可用宽算好数量）。
-        if style::text_of(&style_value, "gridTemplateColumns").contains("auto-fit") {
+        if self.raw(index, "gridTemplateColumns").contains("auto-fit") {
             let used_columns = cells.iter().map(|cell| cell.col + cell.col_span).max().unwrap_or(0);
             if used_columns > 0 && used_columns < columns.len() {
                 columns.truncate(used_columns);
@@ -2354,7 +2500,7 @@ impl<'a> Engine<'a> {
             } else {
                 let kid_style = self.style_of(cell.index);
                 let kid_font = self.font_size_of(cell.index, font_size);
-                match style::resolved(&style::text_of(&kid_style, "height"), 0.0, kid_font) {
+                match style::resolved(&self.raw(cell.index, "height"), 0.0, kid_font) {
                     Some(value) => value,
                     None => {
                         let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None);
@@ -2374,7 +2520,7 @@ impl<'a> Engine<'a> {
             } else {
                 let kid_style = self.style_of(cell.index);
                 let kid_font = self.font_size_of(cell.index, font_size);
-                match style::resolved(&style::text_of(&kid_style, "height"), 0.0, kid_font) {
+                match style::resolved(&self.raw(cell.index, "height"), 0.0, kid_font) {
                     Some(value) => value,
                     None => {
                         let col_last = (cell.col + cell.col_span).min(column_sizes.len());
@@ -2408,7 +2554,7 @@ impl<'a> Engine<'a> {
         let free_w = if cw > 0.0 { (cw - used_w).max(0.0) } else { 0.0 };
         let free_h = if ch > 0.0 { (ch - used_h).max(0.0) } else { 0.0 };
         if free_w > 0.5 {
-            match grid_content_keyword(&style::keyword(&style_value, "justifyContent", "normal")) {
+            match grid_content_keyword(&self.keyword(index, "justifyContent", "normal")) {
                 "stretch" => {
                     let autos: Vec<usize> = columns.iter().enumerate().filter(|(_, spec)| matches!(spec, TrackSpec::Auto)).map(|(index, _)| index).collect();
                     if !autos.is_empty() {
@@ -2422,7 +2568,7 @@ impl<'a> Engine<'a> {
             }
         }
         if free_h > 0.5 {
-            match grid_content_keyword(&style::keyword(&style_value, "alignContent", "normal")) {
+            match grid_content_keyword(&self.keyword(index, "alignContent", "normal")) {
                 "stretch" => {
                     let autos: Vec<usize> = rows.iter().enumerate().filter(|(_, spec)| matches!(spec, TrackSpec::Auto)).map(|(index, _)| index).collect();
                     if !autos.is_empty() {
@@ -2503,8 +2649,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         final_pass: bool,
     ) {
         let style_value = self.style_of(container);
-        let justify = grid_align_keyword(&style::keyword(&style_value, "justifyItems", "normal"));
-        let align = grid_align_keyword(&style::keyword(&style_value, "alignItems", "normal"));
+        let justify = grid_align_keyword(&self.keyword(container, "justifyItems", "normal"));
+        let align = grid_align_keyword(&self.keyword(container, "alignItems", "normal"));
         let _ = rows;
         for cell in cells {
             let mut x = cx;
@@ -2545,8 +2691,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
 
             let kid_font = self.font_size_of(cell.index, font_size);
             let kid_style = self.style_of(cell.index);
-            let self_justify = style::keyword(&kid_style, "justifySelf", "auto");
-            let self_align = style::keyword(&kid_style, "alignSelf", "auto");
+            let self_justify = self.keyword(cell.index, "justifySelf", "auto");
+            let self_align = self.keyword(cell.index, "alignSelf", "auto");
             let cell_justify = if self_justify.is_empty() || self_justify == "auto" || self_justify == "normal" {
                 justify
             } else {
@@ -2562,10 +2708,10 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let kid_border = self.border_edges(cell.index, &kid_style, width, kid_font);
             let chrome = kid_padding.horizontal() + kid_border.horizontal();
             let chrome_v = kid_padding.vertical() + kid_border.vertical();
-            let border_box = style::keyword(&kid_style, "boxSizing", "content-box") == "border-box";
+            let border_box = self.keyword(cell.index, "boxSizing", "content-box") == "border-box";
             let avail_w = (width - kid_margin.horizontal()).max(0.0);
-            let declared_w = style::resolved(&style::text_of(&kid_style, "width"), width, kid_font);
-            let declared_h = style::resolved(&style::text_of(&kid_style, "height"), height, kid_font);
+            let declared_w = style::resolved(&self.raw(cell.index, "width"), width, kid_font);
+            let declared_h = style::resolved(&self.raw(cell.index, "height"), height, kid_font);
             let content_w = match declared_w {
                 Some(value) => if border_box { (value - chrome).max(0.0) } else { value.max(0.0) },
                 None if cell_justify == "stretch" => (avail_w - chrome).max(0.0),
@@ -2624,8 +2770,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
     fn cell_specified_width(&self, cell: usize, cw: f32, font: f32, collapse: bool) -> Option<f32> {
         let style_value = self.style_of(cell);
         let font_size = self.font_size_of(cell, font);
-        let value = style::resolved(&style::text_of(&style_value, "width"), cw, font_size)?;
-        if style::keyword(&style_value, "boxSizing", "content-box") == "border-box" {
+        let value = style::resolved(&self.raw(cell, "width"), cw, font_size)?;
+        if self.keyword(cell, "boxSizing", "content-box") == "border-box" {
             Some(value.max(0.0))
         } else {
             let padding = self.padding_edges(cell, &style_value, cw, font_size);
@@ -2923,8 +3069,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let cell_font = engine.font_size_of(cell.node, font_size);
             let padding = engine.padding_edges(cell.node, &style_value, inner_w, cell_font);
             let border = engine.border_edges(cell.node, &style_value, inner_w, cell_font);
-            if let Some(value) = style::resolved(&style::text_of(&style_value, "height"), 0.0, cell_font) {
-                if style::keyword(&style_value, "boxSizing", "content-box") == "border-box" {
+            if let Some(value) = style::resolved(&engine.raw(cell.node, "height"), 0.0, cell_font) {
+                if engine.keyword(cell.node, "boxSizing", "content-box") == "border-box" {
                     return value.max(0.0);
                 }
                 return value + padding.vertical() + effective_border_v(&border, collapse);
@@ -3144,14 +3290,14 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let style_value = self.style_of(index);
         let mut count: Option<usize> = None;
         let mut width: Option<f32> = None;
-        if let Ok(n) = style::text_of(&style_value, "columnCount").trim().parse::<usize>() {
+        if let Ok(n) = self.raw(index, "columnCount").trim().parse::<usize>() {
             if n > 0 { count = Some(n); }
         }
-        if let Some(w) = style::resolved(&style::text_of(&style_value, "columnWidth"), cw, font_size) {
+        if let Some(w) = style::resolved(&self.raw(index, "columnWidth"), cw, font_size) {
             if w > 0.0 { width = Some(w); }
         }
         if count.is_none() && width.is_none() {
-            for token in split_top(&style::text_of(&style_value, "columns")) {
+            for token in split_top(&self.raw(index, "columns")) {
                 if let Ok(n) = token.parse::<usize>() {
                     if n > 0 && count.is_none() { count = Some(n); }
                 } else if width.is_none() {
@@ -3162,7 +3308,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         if count.is_none() && width.is_none() {
             return None;
         }
-        let gap_raw = style::text_of(&style_value, "columnGap");
+        let gap_raw = self.raw(index, "columnGap");
         let gap = if gap_raw.is_empty() || gap_raw == "normal" {
             font_size
         } else {
@@ -3412,7 +3558,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
             let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
-            let float_value = style::keyword(&kid_style, "float", "none");
+            let float_value = self.keyword(kid, "float", "none");
 
             if float_value == "left" || float_value == "right" {
                 let is_left = float_value == "left";
@@ -3501,8 +3647,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 let fit = self.intrinsic_width(kid, cw, kid_font);
                 // 块容器里混有块级兄弟时，行内元素会被包进匿名块盒；这一行同样受
                 // text-align 影响。旧实现一律贴 cx，居中容器里的裸 <span> 会跑到左边。
-                let rtl = style::keyword(&style_value, "direction", "ltr") == "rtl";
-                let align = match style::keyword(&style_value, "textAlign", "start") {
+                let rtl = self.keyword(index, "direction", "ltr") == "rtl";
+                let align = match self.keyword(index, "textAlign", "start") {
                     "start" => if rtl { "right" } else { "left" },
                     "end" => if rtl { "left" } else { "right" },
                     "-webkit-center" => "center",
@@ -3574,23 +3720,23 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let direction = style::keyword(&style_value, "flexDirection", "row");
+        let direction = self.keyword(index, "flexDirection", "row");
         let row_axis = direction.starts_with("row");
         // 注意 "nowrap" 里也含 "wrap"，不能用 contains 判。
-        let wrap_value = style::keyword(&style_value, "flexWrap", "nowrap");
+        let wrap_value = self.keyword(index, "flexWrap", "nowrap");
         let wrap = wrap_value == "wrap" || wrap_value == "wrap-reverse";
         // Chrome 会把 flex-end 序列化成 flow-end（对齐关键字走的是 box-alignment 词表），统一归一化。
-        let mut justify = style::keyword(&style_value, "justifyContent", "normal");
+        let mut justify = self.keyword(index, "justifyContent", "normal");
         if justify == "normal" || justify == "flow-start" { justify = "flex-start"; }
         if justify == "flow-end" { justify = "flex-end"; }
         // align-items: normal 才算 stretch；flex-start 的计算值是 flow-start，
         // 它**不是** stretch（写成 stretch 会让 column 容器的子项全部填满宽度）。
-        let mut align_items = style::keyword(&style_value, "alignItems", "normal");
+        let mut align_items = self.keyword(index, "alignItems", "normal");
         if align_items.is_empty() || align_items == "normal" { align_items = "stretch"; }
         if align_items == "flow-start" { align_items = "flex-start"; }
         if align_items == "flow-end" { align_items = "flex-end"; }
-        let column_gap = style::resolved_px(&style_value, "columnGap", 0.0, font_size);
-        let row_gap = style::resolved_px(&style_value, "rowGap", 0.0, font_size);
+        let column_gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
+        let row_gap = self.resolved_px_key(index, "rowGap", 0.0, font_size);
         let gap_main = if row_axis { column_gap } else { row_gap };
         let gap_cross = if row_axis { row_gap } else { column_gap };
         let main_extent = if row_axis { cw } else { ch };
@@ -3668,7 +3814,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                             continue;
                         }
-                        let order = style::resolved_px(&self.style_of(kid), "order", 0.0, font_size);
+                        let order = self.resolved_px_key(kid, "order", 0.0, font_size);
                         raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None, span: None });
                     }
                 }
@@ -3678,7 +3824,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                     continue;
                 }
-                let order = style::resolved_px(&self.style_of(kid), "order", 0.0, font_size);
+                let order = self.resolved_px_key(kid, "order", 0.0, font_size);
                 raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None, span: None });
             }
         }
@@ -3720,25 +3866,25 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             // margin:auto 在主轴上要先于 justify-content 吸收剩余空间（CSS Flexbox §9.5），
             // 不能靠 layout_box 里那条**块级**居中规则——那是按整行宽减自身宽算的，
             // 会把 .progress-note 推到行外 122px。
-            let auto_left = style::text_of(&kid_style, "marginLeft") == "auto";
-            let auto_right = style::text_of(&kid_style, "marginRight") == "auto";
+            let auto_left = self.raw(kid, "marginLeft") == "auto";
+            let auto_right = self.raw(kid, "marginRight") == "auto";
             let auto_top = style::text_of(&kid_style, "marginTop") == "auto";
             let auto_bottom = style::text_of(&kid_style, "marginBottom") == "auto";
             let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
             let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-            let grow = style::resolved_px(&kid_style, "flexGrow", 0.0, kid_font);
-            let shrink = style::resolved_px(&kid_style, "flexShrink", 1.0, kid_font);
-            let basis_raw = style::text_of(&kid_style, "flexBasis");
+            let grow = self.resolved_px_key(kid, "flexGrow", 0.0, kid_font);
+            let shrink = self.resolved_px_key(kid, "flexShrink", 1.0, kid_font);
+            let basis_raw = self.raw(kid, "flexBasis");
             let basis = if main_extent > 0.0 { style::resolved(&basis_raw, main_extent, kid_font) } else { style::length(&basis_raw) };
             let size_css = if row_axis {
-                style::resolved(&style::text_of(&kid_style, "width"), cw, kid_font)
+                style::resolved(&self.raw(kid, "width"), cw, kid_font)
             } else {
-                style::resolved(&style::text_of(&kid_style, "height"), if ch > 0.0 { ch } else { 0.0 }, kid_font)
+                style::resolved(&self.raw(kid, "height"), if ch > 0.0 { ch } else { 0.0 }, kid_font)
             };
-            let cross_raw = if row_axis { style::text_of(&kid_style, "height") } else { style::text_of(&kid_style, "width") };
+            let cross_raw = if row_axis { self.raw(kid, "height") } else { self.raw(kid, "width") };
             let mut cross_css = if cross_raw.trim() == "auto" { None } else { style::resolved(&cross_raw, if cross_extent > 0.0 { cross_extent } else { cw }, kid_font) };
             if let Some(value) = cross_css {
-                if style::keyword(&kid_style, "boxSizing", "content-box") == "border-box" {
+                if self.keyword(kid, "boxSizing", "content-box") == "border-box" {
                     let chrome_cross = if row_axis {
                         kid_padding.vertical() + kid_border.vertical()
                     } else {
@@ -3747,11 +3893,11 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                     cross_css = Some((value - chrome_cross).max(0.0));
                 }
             }
-            let mut align = style::keyword(&kid_style, "alignSelf", "auto");
+            let mut align = self.keyword(kid, "alignSelf", "auto");
             if align == "flow-end" { align = "flex-end"; }
             if align == "flow-start" { align = "flex-start"; }
             if align == "auto" || align == "normal" { align = align_items.clone(); }
-            let box_sizing = style::keyword(&kid_style, "boxSizing", "content-box");
+            let box_sizing = self.keyword(kid, "boxSizing", "content-box");
             let chrome_main = if row_axis {
                 kid_padding.horizontal() + kid_border.horizontal()
             } else {
@@ -4054,15 +4200,15 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let margin = self.margin_edges(index, &style_value, base[2], font_size);
         let padding = self.padding_edges(index, &style_value, base[2], font_size);
         let border = self.border_edges(index, &style_value, base[2], font_size);
-        let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
+        let box_sizing = self.keyword(index, "boxSizing", "content-box");
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();
         let left = style::resolved(&style::text_of(&style_value, "left"), base[2], font_size);
         let right = style::resolved(&style::text_of(&style_value, "right"), base[2], font_size);
         let top = style::resolved(&style::text_of(&style_value, "top"), base[3], font_size);
         let bottom = style::resolved(&style::text_of(&style_value, "bottom"), base[3], font_size);
-        let width_css = style::resolved(&style::text_of(&style_value, "width"), base[2], font_size);
-        let height_css = style::resolved(&style::text_of(&style_value, "height"), base[3], font_size);
+        let width_css = style::resolved(&self.raw(index, "width"), base[2], font_size);
+        let height_css = style::resolved(&self.raw(index, "height"), base[3], font_size);
 
         let content_w = match width_css {
             Some(value) => {
@@ -4142,6 +4288,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
     let out_of_flow = positions.iter().map(|value| matches!(*value, "absolute" | "fixed")).collect();
     let flex_containers = displays.iter().map(|value| value.contains("flex")).collect();
     let grid_containers = displays.iter().map(|value| value.contains("grid")).collect();
+    let texts: Vec<StyleText> = nodes.iter().map(|node| StyleText::new(&node.style)).collect();
     let margin_px: Vec<[Option<f32>; 4]> = nodes
         .iter()
         .map(|node| cached_edge_px(&node.style, ["marginTop", "marginRight", "marginBottom", "marginLeft"]))
@@ -4176,6 +4323,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         out_of_flow,
         flex_containers,
         grid_containers,
+        texts,
         margin_px,
         padding_px,
         border_px,
