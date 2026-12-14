@@ -1058,18 +1058,34 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const texProgram = program(gl, VERTEX, TEXTURE_FRAGMENT);
 
   /* ---------------- backdrop-filter: blur ---------------- */
-  const backdropProgram = program(gl, BACKDROP_VERTEX, BACKDROP_FRAGMENT);
-  const boxProgram = program(gl, BACKDROP_VERTEX, BOX_FRAGMENT, BOX_FRAGMENT_GL1);
-  const boxPos = gl.getAttribLocation(boxProgram, "a_pos");
-  const boxTexLoc = gl.getUniformLocation(boxProgram, "u_tex");
-  const boxStepLoc = gl.getUniformLocation(boxProgram, "u_step");
-  const boxRadiusLoc = gl.getUniformLocation(boxProgram, "u_radius");
-  // uniform 位置查询是同步的驱动调用：每趟模糊都查一次，41 个阴影 × 6 趟就是几百次，
-  // 全部提前缓存（backdrop 与 box 两个程序共用 u_tex / u_step）。
-  const backdropTexLoc = gl.getUniformLocation(backdropProgram, "u_tex");
-  const backdropStepLoc = gl.getUniformLocation(backdropProgram, "u_step");
-  const backdropSigmaLoc = gl.getUniformLocation(backdropProgram, "u_sigma");
-  const backdropPos = gl.getAttribLocation(backdropProgram, "a_pos");
+  // 模糊程序（backdrop-filter 与 box-shadow 大半径）分开惰性链接：首屏只用其中
+  // 一个时不替另一个付 shader 编译。uniform 位置在各自首次创建时缓存。
+  let boxState = null;
+  const ensureBoxProgram = () => {
+    if (boxState) return boxState;
+    const boxProgram = program(gl, BACKDROP_VERTEX, BOX_FRAGMENT, BOX_FRAGMENT_GL1);
+    boxState = {
+      boxProgram,
+      boxPos: gl.getAttribLocation(boxProgram, "a_pos"),
+      boxTexLoc: gl.getUniformLocation(boxProgram, "u_tex"),
+      boxStepLoc: gl.getUniformLocation(boxProgram, "u_step"),
+      boxRadiusLoc: gl.getUniformLocation(boxProgram, "u_radius")
+    };
+    return boxState;
+  };
+  let backdropState = null;
+  const ensureBackdropProgram = () => {
+    if (backdropState) return backdropState;
+    const backdropProgram = program(gl, BACKDROP_VERTEX, BACKDROP_FRAGMENT);
+    backdropState = {
+      backdropProgram,
+      backdropTexLoc: gl.getUniformLocation(backdropProgram, "u_tex"),
+      backdropStepLoc: gl.getUniformLocation(backdropProgram, "u_step"),
+      backdropSigmaLoc: gl.getUniformLocation(backdropProgram, "u_sigma"),
+      backdropPos: gl.getAttribLocation(backdropProgram, "a_pos")
+    };
+    return backdropState;
+  };
   const backdropBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
@@ -1103,6 +1119,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   let backdropCache = null; // { gen, key, source }
 
   const backdropPass = (source, target, stepX, stepY, sigma) => {
+    const { backdropProgram, backdropTexLoc, backdropStepLoc, backdropSigmaLoc, backdropPos } = ensureBackdropProgram();
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
     gl.viewport(0, 0, PW, PH);
@@ -1125,6 +1142,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
 
   // 一趟盒式（1D）。半径单位是像素。
   const boxPass = (source, target, stepX, stepY, radius, targetW = width, targetH = height) => {
+    const { boxProgram, boxTexLoc, boxStepLoc, boxRadiusLoc, boxPos } = ensureBoxProgram();
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
     gl.viewport(0, 0, targetW, targetH);
@@ -1816,22 +1834,23 @@ export function createRectRenderer(gl, width, height, options = {}) {
   };
 
   const shadowBlurPass = (source, destination, axis, pass, sigma) => {
+    const state = pass.box ? ensureBoxProgram() : ensureBackdropProgram();
     gl.bindFramebuffer(gl.FRAMEBUFFER, destination);
     gl.viewport(0, 0, PW, PH);
     gl.disable(gl.BLEND);
-    const shaderProgram = pass.box ? boxProgram : backdropProgram;
-    const position = pass.box ? boxPos : backdropPos;
+    const shaderProgram = pass.box ? state.boxProgram : state.backdropProgram;
+    const position = pass.box ? state.boxPos : state.backdropPos;
     gl.useProgram(shaderProgram);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, source);
     if (pass.box) {
-      gl.uniform1i(boxTexLoc, TEX_BASE);
-      gl.uniform2f(boxStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
-      gl.uniform1i(boxRadiusLoc, pass.reach);
+      gl.uniform1i(state.boxTexLoc, TEX_BASE);
+      gl.uniform2f(state.boxStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
+      gl.uniform1i(state.boxRadiusLoc, pass.reach);
     } else {
-      gl.uniform1i(backdropTexLoc, TEX_BASE);
-      gl.uniform2f(backdropStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
-      gl.uniform1f(backdropSigmaLoc, sigma);
+      gl.uniform1i(state.backdropTexLoc, TEX_BASE);
+      gl.uniform2f(state.backdropStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
+      gl.uniform1f(state.backdropSigmaLoc, sigma);
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(position);
