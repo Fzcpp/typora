@@ -4,8 +4,8 @@
 
 ## 0. 当前状态（2026-12-15）
 
-- **最新完整门**：`verify-output/performance/full-2026-12-14T19-53-35-576Z.json` — **26/26**（396.0s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 40/240/240.1ms，steady p99 20.1/20.4/20.1ms）。
-- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-14T19-54-42-425Z.json`，frame 中位 **3.8→2.8ms**、frame p99 **12.5→9.9ms**、collect 中位 **2.0→1.0ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
+- **最新完整门**：`verify-output/performance/full-2026-12-14T20-12-29-737Z.json` — **26/26**（407.8s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 80/260/260ms，steady p99 20.1/20.1/20.1ms）。
+- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-14T20-13-37-356Z.json`，frame 中位 **3.8→2.8ms**、frame p99 **11.5→9.4ms**、collect 中位 **2.0→1.0ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
 - **brick-breaker 启动拆解（浏览器 mock wx trace；基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json`）**：
   - 首屏同步布局（约 324 节点）：当前 build 约 **105–121ms**（其中 `measure` 约 100–118ms）、kernel 约 **25–28ms**（调度波动可到 ~32ms）、apply 1–3ms；`containerMs` 14–18ms→**0**（调度波动明显，需多次复测）。
   - 首帧 forced full layout（343 节点）：build 1–3ms、kernel 5–7ms、apply 1–2ms；delta upserts 343→**10**。
@@ -15,6 +15,7 @@
 - **第 1 轮（2026-12-15）**：CSS 右端复合选择器规则索引落地（brick 启动 profile：matches 自身 ~35→14ms、resolveComputedStyle 自身 ~21→17ms）。核实文本测量下限：brick 首屏约 103 次唯一 (font,text) 未命中≈100ms，由 headless Chrome 首次字形整形主导；按字体分画布池实测无净收益并已回退。完整门 26/26 通过。
 - **第 2 轮（2026-12-15）**：Rust session 热路径落地（preorder Vec、原位 upsert、reset preorder 快速接管、借用 `&str` 的 children/path_index；WASM SHA-256 `5a6cba73…`）。`layout-replay` 20 payloads×200 轮 `outputEquivalent=true`：60-node p50 6.527→5.902ms、pooled mean 5.092→4.513ms、reset payload 0 2.717→1.607ms。brick trace 首屏 kernel 25–28ms、加载页摘除 7–8ms、后续 full-tree kernel 5–7ms。完整门 26/26 通过。
 - **第 3 轮（2026-12-15）**：Rust Engine 样式热字段缓存落地（每节点 display/position/非 em fontSize 与 display_none/out_of_flow/flex/grid 布尔标志只解析一次；WASM SHA-256 `50393d19…`）。原生 bench payload9 run 20.045→16.045ms、payload19 4.459→3.781ms；`layout-replay` 对第 2 轮 wasm `outputEquivalent=true`：60-node p50 6.094→4.986ms（−18.2%）、p99 6.833→5.745ms，pooled p90 19.014→15.546ms、p99 27.111→22.677ms。完整门 26/26 通过。
+- **第 4 轮（2026-12-15）**：`style.rs` 整数 px 快速解析 + Engine margin/padding/border 三组长度缓存落地（60 处调用改 Engine 方法；WASM SHA-256 `105a85af…`）。`layout-replay` 对第 3 轮 wasm `outputEquivalent=true`：60-node p50 5.034→3.601ms（−28.5%）、p90 5.234→3.768ms、p99 5.489→4.165ms；pooled p90 15.596→11.422ms、p99 22.714→17.308ms。brick trace 首屏 kernel 最新单次 24ms、后续 full-tree kernel 6–7ms。完整门 26/26 通过。
 - **微信侧**：WechatIDE CLI 已授权登录（`versionRelation=equal`、`loginExpired=false`）；`minigame-1` 仍是旧包，已在模拟器完成 lobby→羊了个羊→教程确认→点亮牌主路径截图/控制台/pixel 取证（无 error，卡槽计数 0/7→1/7；旧包卡槽图标未显示待复核），**未同步当前 Typora 源码**。浏览器 mock、模拟器、真机三层结论不可互相替代。
 - **提交状态**：远程 `Fzcpp/typora` main 已含 `a361635`；根仓 gitlink 已推 `72da80c`。之后日常迭代只提交/推送 typora 子仓库，**不自动 bump 根仓 gitlink**（发布节点由用户点名）。
 
@@ -48,7 +49,7 @@
 - **硬门全绿**：每次验收运行全部硬门通过；页面像素差保持在既有门槛内（羊 0.29%/0.26% 等不劣化）。
 - **浏览器基线不回退**：`PERFORMANCE.md` 第 1 节现行指标（点击延迟、空闲帧、p99、collect、布局 scopes、首屏热/冷启动）保持或更优；皇战六轮 A/B 满足 gate（collect/frame/frame p99 回归均 ≤5%）。
 - **当前周期主攻目标（启动 + 运行时布局）**：
-  - brick-breaker 浏览器 mock 启动：首屏同步布局（324 节点）build 以 **测量未命中次数/唯一 font-text 对不增加** 为硬约束，非测量 JS/样式/签名开销不劣化（测量下限约 100ms 源自 Chrome/Skia 首次字形整形，不再以 build ≤70ms 为短期硬目标）；kernel **当前约 25–28ms → ≤25ms**（继续拆 wasm JSON 反序列化/布局成本）；加载页摘除 trace **当前 7–8ms（已到 ≤8ms 目标）**，后续守住不回退或消除非必要 full relayout；forced layout upserts 不回升；用 3 次以上运行中位数/范围评估，不拿单次调度波动当结论。
+  - brick-breaker 浏览器 mock 启动：首屏同步布局（324 节点）build 以 **测量未命中次数/唯一 font-text 对不增加** 为硬约束，非测量 JS/样式/签名开销不劣化（测量下限约 100ms 源自 Chrome/Skia 首次字形整形，不再以 build ≤70ms 为短期硬目标）；kernel **当前约 24–28ms（最新 trace 24ms）→ 稳定 ≤25ms**（继续压 wasm 布局/解析）；加载页摘除 trace **当前 7–8ms（已到 ≤8ms 目标）**，后续守住不回退或消除非必要 full relayout；forced layout upserts 不回升；用 3 次以上运行中位数/范围评估，不拿单次调度波动当结论。
   - 运行时布局：三款 mock 稳态无 >40ms 毛刺帧；除首帧/切页外无无意的全树 layout；起飞/落地/点牌路径继续降低布局/收集/绘制分段而不引入 HUD/卡槽像素回归。
   - 渲染器启动（mock 单列）：评估并落地可验证的 lazy shader/lazy `getUniformLocation`/按需 backdrop 资源/首个组目标成本削减；记录 SwiftShader 与 JS 层各自耗时，不把 mock GPU 成本直接当设备目标。
 - **微信/真机层**：当前包未获准同步时不声称模拟器/真机通过；若用户授权同步当前构建，需补模拟器主路径截图 + 控制台零 error + 点击链路 + 区域像素采样；真机项补齐 DPR/120Hz 连续帧间隔、触摸时间戳差分、图标/渲染顺序回归，禁止降画质换帧率。

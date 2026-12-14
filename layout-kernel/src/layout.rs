@@ -25,29 +25,6 @@ impl Edges {
     fn vertical(&self) -> f32 { self.top + self.bottom }
 }
 
-fn edges(style_value: &Value, prefix: &str, basis: f32, font: f32) -> Edges {
-    let keys = match prefix {
-        "margin" => ["marginTop", "marginRight", "marginBottom", "marginLeft"],
-        "padding" => ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"],
-        _ => unreachable!("unsupported edge group: {prefix}"),
-    };
-    Edges {
-        top: style::resolved_px(style_value, keys[0], basis, font),
-        right: style::resolved_px(style_value, keys[1], basis, font),
-        bottom: style::resolved_px(style_value, keys[2], basis, font),
-        left: style::resolved_px(style_value, keys[3], basis, font),
-    }
-}
-
-/// 边框宽度在计算样式里是 borderTopWidth 这类带 Width 的键。
-fn border_edges(style_value: &Value, basis: f32, font: f32) -> Edges {
-    Edges {
-        top: style::resolved_px(style_value, "borderTopWidth", basis, font),
-        right: style::resolved_px(style_value, "borderRightWidth", basis, font),
-        bottom: style::resolved_px(style_value, "borderBottomWidth", basis, font),
-        left: style::resolved_px(style_value, "borderLeftWidth", basis, font),
-    }
-}
 
 /// collapse 模型下边框居中于格线：一个格子在水平方向实际占的边框宽是左右半边之和。
 fn effective_border_h(border: &Edges, collapse: bool) -> f32 {
@@ -79,6 +56,26 @@ fn clamp_to(value: f32, min: Option<f32>, max: Option<f32>) -> f32 {
     out
 }
 
+fn cached_edge_px(style_value: &Value, keys: [&str; 4]) -> [Option<f32>; 4] {
+    keys.map(|key| {
+        let raw = style::text_of(style_value, key);
+        if raw.is_empty() {
+            return Some(0.0);
+        }
+        if raw.contains('%') || raw.contains("em") {
+            return None;
+        }
+        Some(style::resolved(raw, 0.0, 0.0).unwrap_or(0.0))
+    })
+}
+
+fn resolve_edges(cached: &[Option<f32>; 4], style_value: &Value, keys: [&str; 4], basis: f32, font: f32) -> Edges {
+    let side = |index: usize| {
+        cached[index].unwrap_or_else(|| style::resolved_px(style_value, keys[index], basis, font))
+    };
+    Edges { top: side(0), right: side(1), bottom: side(2), left: side(3) }
+}
+
 struct Engine<'a> {
     nodes: &'a [Node],
     children: HashMap<Option<&'a str>, Vec<usize>>,
@@ -92,6 +89,10 @@ struct Engine<'a> {
     out_of_flow: Vec<bool>,
     flex_containers: Vec<bool>,
     grid_containers: Vec<bool>,
+    /// 与 basis/font 无关的边距/内边距/边框宽（px 等）：只解析一次，百分比/em 留 None 运行时解。
+    margin_px: Vec<[Option<f32>; 4]>,
+    padding_px: Vec<[Option<f32>; 4]>,
+    border_px: Vec<[Option<f32>; 4]>,
     out: Vec<Option<Box0>>,
     /// 行内流排出来的文字行：`record` 的时候并进 Box0。
     lines_of: HashMap<usize, Vec<LineBox>>,
@@ -782,9 +783,9 @@ impl<'a> Engine<'a> {
     fn escaping_top(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let margin = edges(&style_value, "margin", containing_width, font_size);
-        let padding = edges(&style_value, "padding", containing_width, font_size);
-        let border = border_edges(&style_value, containing_width, font_size);
+        let margin = self.margin_edges(index, &style_value, containing_width, font_size);
+        let padding = self.padding_edges(index, &style_value, containing_width, font_size);
+        let border = self.border_edges(index, &style_value, containing_width, font_size);
         if border.top > 0.0 || padding.top > 0.0 || !self.nodes[index].text.trim().is_empty() || self.is_bfc_root(index) {
             return margin.top;
         }
@@ -869,9 +870,9 @@ impl<'a> Engine<'a> {
         }
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let margin = edges(&style_value, "margin", containing_width, font_size);
-        let padding = edges(&style_value, "padding", containing_width, font_size);
-        let border = border_edges(&style_value, containing_width, font_size);
+        let margin = self.margin_edges(index, &style_value, containing_width, font_size);
+        let padding = self.padding_edges(index, &style_value, containing_width, font_size);
+        let border = self.border_edges(index, &style_value, containing_width, font_size);
         let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();
@@ -1148,8 +1149,8 @@ impl<'a> Engine<'a> {
     fn intrinsic_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let padding = edges(&style_value, "padding", containing_width, font_size);
-        let border = border_edges(&style_value, containing_width, font_size);
+        let padding = self.padding_edges(index, &style_value, containing_width, font_size);
+        let border = self.border_edges(index, &style_value, containing_width, font_size);
         let chrome = padding.horizontal() + border.horizontal();
         let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
         if let Some(value) = style::resolved(&style::text_of(&style_value, "width"), containing_width, font_size) {
@@ -1191,7 +1192,7 @@ impl<'a> Engine<'a> {
                         }
                         let kid_style = self.style_of(kid);
                         let kid_font = self.font_size_of(kid, font_size);
-                        let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+                        let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                         self.intrinsic_width(kid, containing_width, kid_font)
                             + kid_margin.horizontal()
                             + self.intrinsic_chrome(kid, containing_width, kid_font)
@@ -1235,7 +1236,7 @@ impl<'a> Engine<'a> {
                             }
                             let kid_style = self.style_of(kid);
                             let kid_font = self.font_size_of(kid, font_size);
-                            let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+                            let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                             total += self.intrinsic_width(kid, containing_width, kid_font)
                                 + kid_margin.horizontal()
                                 + self.intrinsic_chrome(kid, containing_width, kid_font);
@@ -1250,7 +1251,7 @@ impl<'a> Engine<'a> {
                 }
                 let kid_style = self.style_of(kid);
                 let kid_font = self.font_size_of(kid, font_size);
-                let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+                let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                 total += self.intrinsic_width(kid, containing_width, kid_font)
                     + kid_margin.horizontal()
                     + self.intrinsic_chrome(kid, containing_width, kid_font);
@@ -1269,7 +1270,7 @@ impl<'a> Engine<'a> {
             }
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
-            let kid_margin = edges(&kid_style, "margin", containing_width, kid_font);
+            let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
             widest = widest.max(self.intrinsic_width(kid, containing_width, kid_font) + kid_margin.horizontal());
         }
         widest
@@ -1305,9 +1306,9 @@ impl<'a> Engine<'a> {
     fn inline_element_item(&mut self, kid: usize, cw: f32, ch: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
         let kid_style = self.style_of(kid);
         let kid_font = self.font_size_of(kid, font_size);
-        let kid_margin = edges(&kid_style, "margin", cw, kid_font);
-        let kid_padding = edges(&kid_style, "padding", cw, kid_font);
-        let kid_border = border_edges(&kid_style, cw, kid_font);
+        let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
+        let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+        let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
         let content_w = self.intrinsic_width(kid, cw, kid_font);
         let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)));
         let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
@@ -1364,8 +1365,8 @@ impl<'a> Engine<'a> {
                         let offset_in_container = child_rect[1] - laid.rect[1];
                         let node_style = self.style_of(node);
                         let node_font = self.font_size_of(node, kid_font);
-                        let node_padding = edges(&node_style, "padding", cw, node_font);
-                        let node_border = border_edges(&node_style, cw, node_font);
+                        let node_padding = self.padding_edges(node, &node_style, cw, node_font);
+                        let node_border = self.border_edges(node, &node_style, cw, node_font);
                         let inner_baseline = match &self.nodes[node].text_metrics {
                             Some(metrics) => {
                                 let line_box = metrics.normal_line_height.unwrap_or(node_font * 1.2);
@@ -1810,8 +1811,8 @@ impl<'a> Engine<'a> {
                         if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
                             let kid_style = self.style_of(kid);
                             let kid_font = self.font_size_of(kid, font_size);
-                            let padding = edges(&kid_style, "padding", cw, kid_font);
-                            let border = border_edges(&kid_style, cw, kid_font);
+                            let padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+                            let border = self.border_edges(kid, &kid_style, cw, kid_font);
                             let content_top = y + item.ascent - metrics.ascent;
                             let content_h = metrics.ascent + metrics.descent;
                             let content_x = cursor + border.left + padding.left;
@@ -1890,13 +1891,43 @@ impl<'a> Engine<'a> {
     fn intrinsic_chrome(&self, index: usize, cw: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let padding = edges(&style_value, "padding", cw, font_size);
-        let border = border_edges(&style_value, cw, font_size);
+        let padding = self.padding_edges(index, &style_value, cw, font_size);
+        let border = self.border_edges(index, &style_value, cw, font_size);
         padding.horizontal() + border.horizontal()
     }
 
     fn is_grid_container(&self, index: usize) -> bool {
         self.grid_containers[index]
+    }
+
+    fn margin_edges(&self, index: usize, style_value: &Value, basis: f32, font: f32) -> Edges {
+        resolve_edges(
+            &self.margin_px[index],
+            style_value,
+            ["marginTop", "marginRight", "marginBottom", "marginLeft"],
+            basis,
+            font,
+        )
+    }
+
+    fn padding_edges(&self, index: usize, style_value: &Value, basis: f32, font: f32) -> Edges {
+        resolve_edges(
+            &self.padding_px[index],
+            style_value,
+            ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"],
+            basis,
+            font,
+        )
+    }
+
+    fn border_edges(&self, index: usize, style_value: &Value, basis: f32, font: f32) -> Edges {
+        resolve_edges(
+            &self.border_px[index],
+            style_value,
+            ["borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"],
+            basis,
+            font,
+        )
     }
 
     /// 匿名网格项的最大内容宽：容器自己的文本段（裁掉首尾空白）之和。
@@ -2427,7 +2458,7 @@ impl<'a> Engine<'a> {
                 Some(entry) => {
                     let kid_style = self.style_of(cell.index);
                     let kid_font = self.font_size_of(cell.index, font_size);
-                    let margin = edges(&kid_style, "margin", cw, kid_font);
+                    let margin = self.margin_edges(cell.index, &kid_style, cw, kid_font);
                     entry.rect[3] + margin.vertical()
                 }
                 None => 0.0,
@@ -2526,9 +2557,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             } else {
                 grid_align_keyword(self_align)
             };
-            let kid_margin = edges(&kid_style, "margin", width, kid_font);
-            let kid_padding = edges(&kid_style, "padding", width, kid_font);
-            let kid_border = border_edges(&kid_style, width, kid_font);
+            let kid_margin = self.margin_edges(cell.index, &kid_style, width, kid_font);
+            let kid_padding = self.padding_edges(cell.index, &kid_style, width, kid_font);
+            let kid_border = self.border_edges(cell.index, &kid_style, width, kid_font);
             let chrome = kid_padding.horizontal() + kid_border.horizontal();
             let chrome_v = kid_padding.vertical() + kid_border.vertical();
             let border_box = style::keyword(&kid_style, "boxSizing", "content-box") == "border-box";
@@ -2581,8 +2612,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
     fn cell_outer_width(&self, cell: usize, cw: f32, font: f32, collapse: bool) -> f32 {
         let style_value = self.style_of(cell);
         let font_size = self.font_size_of(cell, font);
-        let padding = edges(&style_value, "padding", cw, font_size);
-        let border = border_edges(&style_value, cw, font_size);
+        let padding = self.padding_edges(cell, &style_value, cw, font_size);
+        let border = self.border_edges(cell, &style_value, cw, font_size);
         if let Some(value) = self.cell_specified_width(cell, cw, font, collapse) {
             return value.max(0.0);
         }
@@ -2597,8 +2628,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         if style::keyword(&style_value, "boxSizing", "content-box") == "border-box" {
             Some(value.max(0.0))
         } else {
-            let padding = edges(&style_value, "padding", cw, font_size);
-            let border = border_edges(&style_value, cw, font_size);
+            let padding = self.padding_edges(cell, &style_value, cw, font_size);
+            let border = self.border_edges(cell, &style_value, cw, font_size);
             Some((value + padding.horizontal() + effective_border_h(&border, collapse)).max(0.0))
         }
     }
@@ -2741,23 +2772,23 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         }
         let tstyle = self.style_of(index);
         let tfont = self.font_size_of(index, font);
-        let tb = border_edges(&tstyle, cw, tfont);
+        let tb = self.border_edges(index, &tstyle, cw, tfont);
         let mut halves = [tb.left / 2.0, tb.right / 2.0, tb.top / 2.0, tb.bottom / 2.0];
         for cell in &grid.cells {
             if cell.col == 0 {
-                let b = border_edges(&self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
+                let b = self.border_edges(cell.node, &self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
                 halves[0] = halves[0].max(b.left / 2.0);
             }
             if cell.col + cell.colspan >= grid.ncols {
-                let b = border_edges(&self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
+                let b = self.border_edges(cell.node, &self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
                 halves[1] = halves[1].max(b.right / 2.0);
             }
             if cell.row == 0 {
-                let b = border_edges(&self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
+                let b = self.border_edges(cell.node, &self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
                 halves[2] = halves[2].max(b.top / 2.0);
             }
             if cell.row + cell.rowspan >= grid.nrows {
-                let b = border_edges(&self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
+                let b = self.border_edges(cell.node, &self.style_of(cell.node), cw, self.font_size_of(cell.node, font));
                 halves[3] = halves[3].max(b.bottom / 2.0);
             }
         }
@@ -2890,8 +2921,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let probe_h = |engine: &mut Self, cell: &TCell, inner_w: f32| -> f32 {
             let style_value = engine.style_of(cell.node);
             let cell_font = engine.font_size_of(cell.node, font_size);
-            let padding = edges(&style_value, "padding", inner_w, cell_font);
-            let border = border_edges(&style_value, inner_w, cell_font);
+            let padding = engine.padding_edges(cell.node, &style_value, inner_w, cell_font);
+            let border = engine.border_edges(cell.node, &style_value, inner_w, cell_font);
             if let Some(value) = style::resolved(&style::text_of(&style_value, "height"), 0.0, cell_font) {
                 if style::keyword(&style_value, "boxSizing", "content-box") == "border-box" {
                     return value.max(0.0);
@@ -2915,8 +2946,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let w = span_w(cell.col, cell.colspan, &col_w);
             let style_value = self.style_of(cell.node);
             let cell_font = self.font_size_of(cell.node, font_size);
-            let padding = edges(&style_value, "padding", w, cell_font);
-            let border = border_edges(&style_value, w, cell_font);
+            let padding = self.padding_edges(cell.node, &style_value, w, cell_font);
+            let border = self.border_edges(cell.node, &style_value, w, cell_font);
             let inner_w = (w - padding.horizontal() - effective_border_h(&border, collapse)).max(0.0);
             let h = probe_h(self, cell, inner_w);
             if h > row_h[cell.row] {
@@ -2930,8 +2961,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let w = span_w(cell.col, cell.colspan, &col_w);
             let style_value = self.style_of(cell.node);
             let cell_font = self.font_size_of(cell.node, font_size);
-            let padding = edges(&style_value, "padding", w, cell_font);
-            let border = border_edges(&style_value, w, cell_font);
+            let padding = self.padding_edges(cell.node, &style_value, w, cell_font);
+            let border = self.border_edges(cell.node, &style_value, w, cell_font);
             let inner_w = (w - padding.horizontal() - effective_border_h(&border, collapse)).max(0.0);
             let need = probe_h(self, cell, inner_w);
             let end = (cell.row + cell.rowspan).min(grid.nrows);
@@ -2949,8 +2980,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let layout_caption = |engine: &mut Self, cap: usize, cap_y: f32| -> f32 {
             let cap_style = engine.style_of(cap);
             let cap_font = engine.font_size_of(cap, font_size);
-            let cap_padding = edges(&cap_style, "padding", cw, cap_font);
-            let cap_border = border_edges(&cap_style, cw, cap_font);
+            let cap_padding = engine.padding_edges(cap, &cap_style, cw, cap_font);
+            let cap_border = engine.border_edges(cap, &cap_style, cw, cap_font);
             let inner_w = (cw - cap_padding.horizontal() - cap_border.horizontal()).max(0.0);
             let used = if engine.has_inline_content(cap) {
                 engine.inline_fill(cap, cx, cap_y, inner_w, 0.0, cap_font, base, false)
@@ -3013,9 +3044,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 + spy * ((cell.rowspan.min(grid.nrows - cell.row).saturating_sub(1)) as f32);
             let style_value = self.style_of(cell.node);
             let cell_font = self.font_size_of(cell.node, font_size);
-            let margin = edges(&style_value, "margin", w, cell_font);
-            let padding = edges(&style_value, "padding", w, cell_font);
-            let border = border_edges(&style_value, w, cell_font);
+            let margin = self.margin_edges(cell.node, &style_value, w, cell_font);
+            let padding = self.padding_edges(cell.node, &style_value, w, cell_font);
+            let border = self.border_edges(cell.node, &style_value, w, cell_font);
             let inner_w = (w - padding.horizontal() - effective_border_h(&border, collapse)).max(0.0);
             let inner_h = (h - padding.vertical() - effective_border_v(&border, collapse)).max(0.0);
             let (inset_l, inset_t) = if collapse {
@@ -3209,7 +3240,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 }
                 let kid_style = self.style_of(kid);
                 let kid_font = self.font_size_of(kid, font_size);
-                let margin = edges(&kid_style, "margin", col_w, kid_font);
+                let margin = self.margin_edges(kid, &kid_style, col_w, kid_font);
                 if let Some(entry) = self.out.get(kid).and_then(|slot| slot.as_ref()) {
                     units.push(Unit {
                         top: entry.rect[1] - margin.top - cy,
@@ -3348,8 +3379,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
     ) -> (std::primitive::f32, std::primitive::f32) {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let padding = edges(&style_value, "padding", cw, font_size);
-        let border = border_edges(&style_value, cw, font_size);
+        let padding = self.padding_edges(index, &style_value, cw, font_size);
+        let border = self.border_edges(index, &style_value, cw, font_size);
         let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty() && !self.is_bfc_root(index);
 
         // 浮动：贴在当前流位置，按左/右并排；浮动不推进 cursor、也不撑高父盒。
@@ -3380,7 +3411,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             }
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
-            let kid_margin = edges(&kid_style, "margin", cw, kid_font);
+            let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
             let float_value = style::keyword(&kid_style, "float", "none");
 
             if float_value == "left" || float_value == "right" {
@@ -3685,7 +3716,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             };
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
-            let kid_margin = edges(&kid_style, "margin", cw, kid_font);
+            let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
             // margin:auto 在主轴上要先于 justify-content 吸收剩余空间（CSS Flexbox §9.5），
             // 不能靠 layout_box 里那条**块级**居中规则——那是按整行宽减自身宽算的，
             // 会把 .progress-note 推到行外 122px。
@@ -3693,8 +3724,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let auto_right = style::text_of(&kid_style, "marginRight") == "auto";
             let auto_top = style::text_of(&kid_style, "marginTop") == "auto";
             let auto_bottom = style::text_of(&kid_style, "marginBottom") == "auto";
-            let kid_padding = edges(&kid_style, "padding", cw, kid_font);
-            let kid_border = border_edges(&kid_style, cw, kid_font);
+            let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+            let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
             let grow = style::resolved_px(&kid_style, "flexGrow", 0.0, kid_font);
             let shrink = style::resolved_px(&kid_style, "flexShrink", 1.0, kid_font);
             let basis_raw = style::text_of(&kid_style, "flexBasis");
@@ -3779,8 +3810,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let kid = match items[slot].node { Some(value) => value, None => continue };
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
-            let kid_padding = edges(&kid_style, "padding", cw, kid_font);
-            let kid_border = border_edges(&kid_style, cw, kid_font);
+            let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+            let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
             let chrome_main = if row_axis {
                 kid_padding.horizontal() + kid_border.horizontal()
             } else {
@@ -3840,8 +3871,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let kid = match items[slot].node { Some(value) => value, None => continue };
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
-            let kid_padding = edges(&kid_style, "padding", cw, kid_font);
-            let kid_border = border_edges(&kid_style, cw, kid_font);
+            let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+            let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
             let chrome_main = if row_axis {
                 kid_padding.horizontal() + kid_border.horizontal()
             } else {
@@ -4020,9 +4051,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         }
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let margin = edges(&style_value, "margin", base[2], font_size);
-        let padding = edges(&style_value, "padding", base[2], font_size);
-        let border = border_edges(&style_value, base[2], font_size);
+        let margin = self.margin_edges(index, &style_value, base[2], font_size);
+        let padding = self.padding_edges(index, &style_value, base[2], font_size);
+        let border = self.border_edges(index, &style_value, base[2], font_size);
         let box_sizing = style::keyword(&style_value, "boxSizing", "content-box");
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();
@@ -4111,6 +4142,18 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
     let out_of_flow = positions.iter().map(|value| matches!(*value, "absolute" | "fixed")).collect();
     let flex_containers = displays.iter().map(|value| value.contains("flex")).collect();
     let grid_containers = displays.iter().map(|value| value.contains("grid")).collect();
+    let margin_px: Vec<[Option<f32>; 4]> = nodes
+        .iter()
+        .map(|node| cached_edge_px(&node.style, ["marginTop", "marginRight", "marginBottom", "marginLeft"]))
+        .collect();
+    let padding_px: Vec<[Option<f32>; 4]> = nodes
+        .iter()
+        .map(|node| cached_edge_px(&node.style, ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]))
+        .collect();
+    let border_px: Vec<[Option<f32>; 4]> = nodes
+        .iter()
+        .map(|node| cached_edge_px(&node.style, ["borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"]))
+        .collect();
     let font_sizes: Vec<Option<f32>> = nodes
         .iter()
         .map(|node| {
@@ -4133,6 +4176,9 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         out_of_flow,
         flex_containers,
         grid_containers,
+        margin_px,
+        padding_px,
+        border_px,
         out: (0..nodes.len()).map(|_| None).collect(),
         lines_of: HashMap::new(),
         grid_parents: Vec::new(),
@@ -4151,7 +4197,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
             continue;
         }
         let root_style = engine.style_of(root);
-        let root_margin = edges(&root_style, "margin", viewport.width, 16.0);
+        let root_margin = engine.margin_edges(root, &root_style, viewport.width, 16.0);
         let root_y = engine.escaping_top(root, viewport.width, 16.0);
         // 根节点没有定位祖先：绝对定位的包含块是**初始包含块**（视口大小的盒），
         // 不是根元素自己的 padding box（body 高度为 0 时会把 top+bottom 解成 0）。

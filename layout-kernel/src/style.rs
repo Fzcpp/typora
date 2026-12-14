@@ -187,9 +187,43 @@ fn resolved_single(token: &str, basis: f32, font: f32) -> Option<f32> {
     }
     length(text)
 }
+/// 常见整数 `12px` / `-4px` 的快速解析；小数/科学计数法仍走 f32::from_str，
+/// 保证与原来逐字节相同的 f32 舍入结果（不能自己做十进制累加）。
+#[inline]
+fn fast_px(text: &str) -> Option<f32> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || !bytes.ends_with(b"px") {
+        return None;
+    }
+    let number = &bytes[..bytes.len() - 2];
+    let mut index = 0usize;
+    let negative = match number.first() {
+        Some(b'-') => { index = 1; true }
+        Some(b'+') => { index = 1; false }
+        _ => false,
+    };
+    let start = index;
+    let mut whole = 0u64;
+    while index < number.len() && number[index].is_ascii_digit() {
+        whole = whole * 10 + u64::from(number[index] - b'0');
+        index += 1;
+        if index - start > 8 {
+            return None;
+        }
+    }
+    if index == start || index != number.len() {
+        return None;
+    }
+    let value = whole as f32;
+    Some(if negative { -value } else { value })
+}
+
 /// 百分比相对 basis；em 相对 font；其余按绝对长度。数学函数交给 eval_math。
 pub fn resolved(token: &str, basis: f32, font: f32) -> Option<f32> {
     let text = token.trim();
+    if let Some(value) = fast_px(text) {
+        return Some(value);
+    }
     if math_function(text).is_some() { return Some(eval_math(text, basis, font)); }
     resolved_single(text, basis, font)
 }
