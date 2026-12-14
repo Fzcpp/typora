@@ -29,16 +29,16 @@
 
 | 指标 | 无缓存 | 样式缓存 | 变化 |
 | --- | ---: | ---: | ---: |
-| Typora frame 中位数 | 5.4ms | 3.8ms | −29.6% |
-| Typora frame p90 | 7.1ms | 4.9ms | −31.0% |
-| Typora frame p99 | 18.1ms | 12.4ms | −31.5% |
-| collect 中位数 | 3.3ms | 1.9ms | −42.4% |
+| Typora frame 中位数 | 3.8ms | 2.8ms | −26.3% |
+| Typora frame p90 | 4.7ms | 3.3ms | −29.8% |
+| Typora frame p99 | 12.7ms | 10.0ms | −21.3% |
+| collect 中位数 | 2.1ms | 1.0ms | −52.4% |
 | 间隔 p50/p90 | 20.0/20.1ms | 20.0/20.1ms | 约 50Hz headless vsync；尾部受宿主调度噪声影响 |
 | 稳态布局源 | `b#timer` → `header.battle-top`（28 节点、4 upserts）；`b#elixir-count` → `div.battle-bottom`（60 节点） | 相同 | 无 full layout，几何一致 |
 
-缓存以计算样式对象身份和视口宽高为键，`__typoraDisableSceneStyleCache` 只用于 A/B 关闭路径；视口变化或级联产生新样式对象时失效。缓存命中 81,660 / 92,442 次查询（88.3%）。最终报告为 `verify-output/performance/clash-frame-2026-12-14T18-59-13-843Z.json`（2026-12-15 完整门内运行），截图在同名目录中。headless 调度有波动，更早一次完整门读数约 frame 中位 4.8→3.7ms、p99 14.8→12.8ms。计时、布局和截图门均在浏览器环境完成，不代表微信设备实测。
+缓存以计算样式对象身份和视口宽高为键，`__typoraDisableSceneStyleCache` 只用于 A/B 关闭路径；视口变化或级联产生新样式对象时失效。缓存命中 81,660 / 92,442 次查询（88.3%）。最终报告为 `verify-output/performance/clash-frame-2026-12-14T19-29-52-581Z.json`（2026-12-15 完整门内运行），截图在同名目录中。headless 调度有波动，更早完整门读数在 frame 中位 5.4→3.8ms 到 4.8→3.7ms、p99 18.1→12.4ms 到 14.8→12.8ms 之间。计时、布局和截图门均在浏览器环境完成，不代表微信设备实测。
 
-> 20ms 帧间隔是 headless 环境的 vsync（约 50Hz），不是引擎算不过来。60Hz 预算 16.7ms、120Hz 预算 8.3ms，当前 CPU+GPU 约 3.8ms，仍有明显余量。
+> 20ms 帧间隔是 headless 环境的 vsync（约 50Hz），不是引擎算不过来。60Hz 预算 16.7ms、120Hz 预算 8.3ms，当前 CPU+GPU 约 2.8ms，仍有明显余量。
 
 ### 微信真机基线（2026-12-13，羊了个羊，直绘 + 真实 DPR）
 
@@ -78,7 +78,7 @@
   - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2`：压力/降频。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-14T18-53-47-059Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/60/980ms**、砖 **20/39.8/280/580ms**、果 **20/20.1/259.9/1080ms**；steady 为 **20/20.1/20.1/20.4ms、20/20.1/20.5/20.7ms、20/20.1/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-14T19-25-10-839Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/40/860.1ms**、砖 **20/39.9/259.8/440ms**、果 **20/20.1/220/1039.8ms**；steady 为 **20/20.1/20.1/20.6ms、20/20.1/20.4/20.6ms、20/20.1/20.6/20.7ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -100,7 +100,7 @@
 - 动画/backdrop/canvas 作为动态项，只重画动态子树。
 - 视口裁剪（96px 余量），长列表只收集可见项。
 - 字形图集 1024² 自适应 2048；阴影缓存、backdrop 半分辨率。
-- Viewport-resolved scene style cache：以计算样式对象身份 + 视口宽高缓存绘制端样式转换；样式级联产生新对象或 resize 时重新计算。皇战最新完整门 A/B 六轮 1080 帧/模式，collect 中位 **3.3→1.9ms（−42.4%）**、frame p99 **18.1→12.4ms（−31.5%）**；原先“跳过相同 inline style 写入”实验因 p99 与缓存段正确性门未通过而撤回。
+- Viewport-resolved scene style cache：以计算样式对象身份 + 视口宽高缓存绘制端样式转换；样式级联产生新对象或 resize 时重新计算。皇战最新完整门 A/B 六轮 1080 帧/模式，collect 中位 **2.1→1.0ms（−52.4%）**、frame p99 **12.7→10.0ms（−21.3%）**；原先“跳过相同 inline style 写入”实验因 p99 与缓存段正确性门未通过而撤回。
 - Rust 长度/边距热路径：边距与内边距属性名改为静态键，`calc/min/max/clamp` 前缀判断不再创建小写副本；WASM 输出保持逐字节一致，实战回放与六轮页面 A/B 均通过。
 - 小画布 `willReadFrequently` + stored-deflate PNG + 缓存；RGBA 无损，PNG 直接写进最终 buffer，省掉 IDAT 的 37KB CRC 拷贝和 chunk 二次复制，96×96 首张编码约 4.0 → 3.1ms；失败时回退宿主原生 `canvas.toDataURL()`。真机已确认颜色正常，点击延迟由 data URL 画布直传解决。
 - 画布绘制版本：2D/WebGL 内容未变时跳过整张 `texImage2D`。
@@ -124,6 +124,8 @@
 - boot 空白文本延后解析：raw 空白文本不再在 `buildNode` 时逐个调用 `layoutStyleOf(parent)`（此前每次 appendChild 还会失效父/祖先计算样式，导致重复级联），改为整棵树建完后一次性解析；headless profile 中 `resolveComputedStyle` inclusive 约 **294ms→140ms**（单次 profile，机器调度有波动）。
 - 结构选择器失效收敛（`compat/src/ui/tree.js`）：按活动 CSS 选择器能力决定计算样式失效范围。无结构伪类时 append/insert/remove 不再清整棵父/子树；仅有 `:first-child` 时 append 不失效、insert/remove 只失效旧/新首元素；class/attr/id 变更只在存在 `:has`/`+`/`~` 时上溯祖先/兄弟。brick-breaker 启动 delta：首帧 forced layout upserts **343→10**，加载页摘除 upserts **330→6**；加载页摘除 trace 合计 **约46ms→13–14ms**（build 13→1–2ms、kernel 16→9–12ms、container 16→0）。
 - 字体级度量缓存（`src/text/measure.js`）：`xHeight` 与 `spaceWidth` 按 font+spacing+variant+host 只量一次，之前每段新文本都会重复 `measureText("x")`/`measureText(" ")`。
+- CSS 右端复合选择器索引：`resolveComputedStyle` 只对节点 tag/id/class 能命中的规则桶取候选，并保持原规则顺序；传入自定义 rules 数组时仍全量扫描，保证测试/容器查询语义不变。brick 启动 headless profile 中 `matches` 自身约 **35→14ms**、`resolveComputedStyle` 自身约 **21→17ms**（单次 profile，宿主调度有波动）。
+- 文本测量下限（brick 启动，headless Chrome）：首屏同步布局 build 约 109–121ms 中 `measure` 约 100–118ms；启动窗口约 103 次唯一 (font,text) 未命中（约 21 个唯一 fontKey），每次约 1ms。微基准显示 91 条中文句子在单一字体首次合计约 16–29ms、预热 166 个唯一字形后再测仅 0.3–0.4ms；按字体分画布/合批只省 `ctx.font` 切换，实测 `measure` 仍约 120ms、无净收益，已回退。后续不把 build ≤70ms 作为短期硬目标，改为约束测量未命中次数/唯一文本不增加并继续压非测量 JS、wasm 与渲染器启动成本。
 - 启动分段实测（brick-breaker，浏览器 mock wx，`wx-brick-breaker-2026-12-14T19-05-20-002Z.json` / 基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json`）：首屏同步布局约 324 节点，trace build 约 111–151ms、kernel 约 29–52ms（宿主调度波动）、container 0；首帧 forced layout 343 节点，trace build 3–7ms、kernel 7–14ms、upserts 10（基线 343）；加载页 3s 摘除整树 330 节点，trace build 1–2ms、kernel 9–12ms、upserts 6（基线 330）、总 13–14ms（基线 46ms）。浏览器 mock/SwiftShader 的 `createGLContext` 约 195–376ms、shader `program` 约 132–199ms、首次首个组目标 `makeTarget` 约 285ms（首帧 draw 约 310–354ms）属于宿主/驱动一次性成本，不是设备实测结论；游戏自身首帧回调曾出现 `gameCb=47ms`。
 
 ### 动画/兼容
@@ -134,7 +136,7 @@
 ## 4. 下一步空间
 
 1. **首击剩余成本在游戏侧**：引擎侧 PNG/图像/WAAPI/几何已预热；首点仍有约 6–8ms 花在 three.js 首次 dim 材质/VAO 绑定和 96px 图标绘制上。要压到 5–6ms，需要游戏开局后预建 96px 图标、预渲染一次 dim 材质；这与「不改游戏源码」约束冲突，需单独批准。
-2. **持久布局树二期**：session 增量已落地（JSON delta）；容器查询无规则时的整树 afterLayout 扫描已按需跳过，结构变更/class 变更的计算样式失效已收敛，boot 空白文本解析已延后。砖块启动首屏同步布局的 trace 仍以 build 约 111–151ms、kernel 约 29–52ms 为主，其中 build 的热点是首屏文本度量（`measure`）与剩余节点的样式级联；下一步用 A/B 拆解整树变化的 JS build/签名扫描、文本度量与内核布局成本。渲染器侧剩余的浏览器 mock 一次性成本（createGLContext、shader program/link、首个组目标分配）与 getUniformLocation 延迟到首次使用属于 P3 启动项。
+2. **持久布局树二期与启动账**：session 增量已落地（JSON delta）；容器登记已按需跳过，结构/样式失效已收敛，boot 文本解析已延后，CSS 规则索引已落地。砖块启动首屏同步布局的 trace 仍以 build 约 109–121ms、kernel 约 26–32ms 为主；build 的测量下限由 headless Chrome 首次字形整形主导（见启动节），短期不再承诺把 build 压到 70ms，下一步拆解 170KB 首屏 delta 的 wasm 反序列化/内核布局（kernel）、测量以外 JS 开销与渲染器启动一次性成本（createGLContext、shader program/link、首个组目标分配、getUniformLocation 延迟到首次使用）。
 3. **画布脏子矩形上传**：当前只做“没画就不传”，下一步“画了只传变化区域”，主要改善 2D 游戏和低端机。
 4. **高 DPR / 微信画质**：直绘已在真实 pixelRatio 下消除整图上传，浏览器仍 DPR1。下一步是补齐连续帧间隔量具、起飞/落地残余布局与 120Hz 真机矩阵，禁止降分辨率换帧率。细则见 `WX-PERFORMANCE.md` 第 3 节。
 5. **首屏 shader 并行**：只延迟 link 状态不够，`getUniformLocation` 仍同步阻塞；需要把 location 查询也延迟到首次使用。

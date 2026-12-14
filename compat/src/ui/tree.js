@@ -946,6 +946,67 @@ let activeElementHook = null;
  * a node created after boot resolves the same cascade a booted node does.
  */
 let ACTIVE_RULES = [];
+// 右端复合选择器索引：解析样式时只需检查与节点的 tag/id/class 可能命中的规则，
+// 而不是每个节点都遍历整份样式表。只对 ACTIVE_RULES 生效，传入自定义规则数组时仍走全量扫描。
+let ACTIVE_RULE_INDEX = { universal: [], byId: new Map(), byClass: new Map(), byTag: new Map() };
+const ACTIVE_RULE_POSITIONS = new WeakMap();
+function addRuleToIndexBucket(bucket, key, rule) {
+  let list = bucket.get(key);
+  if (!list) { list = []; bucket.set(key, list); }
+  list.push(rule);
+}
+function refreshActiveRuleIndex() {
+  const index = { universal: [], byId: new Map(), byClass: new Map(), byTag: new Map() };
+  ACTIVE_RULES.forEach((rule, position) => { if (rule) ACTIVE_RULE_POSITIONS.set(rule, position); });
+  for (const rule of ACTIVE_RULES) {
+    if (!rule) continue;
+    const parts = splitSelectorList(String(rule.selector ?? ""))
+      .map((part) => tokenizeComplex(part))
+      .filter((part) => part.length > 0);
+    if (!parts.length) { index.universal.push(rule); continue; }
+    const placements = [];
+    let universal = false;
+    for (const complex of parts) {
+      const compound = parseCompound(complex[complex.length - 1].text);
+      if (!compound) { universal = true; break; }
+      if (compound.id) placements.push(["id", compound.id]);
+      else if (compound.classes.length) placements.push(["class", compound.classes[0]]);
+      else if (compound.tag) placements.push(["tag", compound.tag]);
+      else { universal = true; break; }
+    }
+    if (universal) { index.universal.push(rule); continue; }
+    const placed = new Set();
+    for (const [type, key] of placements) {
+      const mark = type + "\u0000" + key;
+      if (placed.has(mark)) continue;
+      placed.add(mark);
+      if (type === "id") addRuleToIndexBucket(index.byId, key, rule);
+      else if (type === "class") addRuleToIndexBucket(index.byClass, key, rule);
+      else addRuleToIndexBucket(index.byTag, key, rule);
+    }
+  }
+  ACTIVE_RULE_INDEX = index;
+}
+function candidateRulesForNode(node) {
+  const index = ACTIVE_RULE_INDEX;
+  const out = [];
+  const seen = new Set();
+  const push = (list) => {
+    if (!list) return;
+    for (const rule of list) {
+      if (!seen.has(rule)) { seen.add(rule); out.push(rule); }
+    }
+  };
+  push(index.universal);
+  if (node.id) push(index.byId.get(node.id));
+  if (node._classes && node._classes.size) {
+    for (const name of node._classes) push(index.byClass.get(name));
+  }
+  const tag = String(node.tagName || "").toLowerCase();
+  if (tag) push(index.byTag.get(tag));
+  if (out.length > 1) out.sort((a, b) => (ACTIVE_RULE_POSITIONS.get(a) ?? 0) - (ACTIVE_RULE_POSITIONS.get(b) ?? 0));
+  return out;
+}
 
 /**
  * 容器查询的尺寸登记：节点 → 上一趟版式量到的边框盒尺寸。
@@ -1135,6 +1196,7 @@ export function setActiveRules(rules) {
   ACTIVE_RULES = Array.isArray(rules) ? rules : [];
   rebuildLayoutClasses();
   refreshStructuralInvalidation();
+  refreshActiveRuleIndex();
 }
 
 /** `::before` / `::after` rules, produced by the same compile pass as the cascade. */
@@ -1649,7 +1711,8 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   }
   computed.display = defaultDisplay(node.tagName);
   const matched = [];
-  for (const rule of rules) {
+  const candidates = rules === ACTIVE_RULES ? candidateRulesForNode(node) : rules;
+  for (const rule of candidates) {
     if (rule.container && !containerRuleMatches(node, rule.container, rules, variables)) continue;
     if (!matches(node, rule.selector)) continue;
     matched.push(cascadeOrder(rule));
