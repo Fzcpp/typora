@@ -103,29 +103,38 @@ function applyBaselineStyle(node, data, context) {
   node._bootRuleKeys = ruleKeys;
 }
 
-/**
- * Text for a '#text' node.
- *
- * The build-time tokenizer collapses whitespace runs because that is what
- * white-space:normal renders, and it keeps the untouched run on the node when
- * the two differ. Whether that run comes back is a layout question, so the
- * parent's computed white-space decides it here instead of at build time
- * (the tokenizer has no cascade to consult).
- */
-function textContentFor(data, parent) {
-  const folded = data.text ?? '';
-  const source = data.raw;
-  if (source == null || !parent) return folded;
-  let keyword = 'normal';
-  try {
-    keyword = String(layoutStyleOf(parent).whiteSpace || 'normal').trim().toLowerCase();
-  } catch {
-    keyword = 'normal';
-  }
+function textForWhiteSpace(folded, source, keyword) {
   if (keyword === 'pre' || keyword === 'pre-wrap' || keyword === 'break-spaces') return String(source);
   // pre-line keeps newlines but still collapses the other white space runs.
   if (keyword === 'pre-line') return String(source).replace(/[^\S\n]+/g, ' ').replace(/ ?\n ?/g, '\n');
   return folded;
+}
+
+/**
+ * Resolve the untouched whitespace runs after the whole tree exists.
+ *
+ * Doing this while buildNode appends children used to call layoutStyleOf(parent)
+ * for every text node, and each sibling append invalidated the parent/ancestors
+ * again — rebuilding the same cascades many times during boot. One post-build
+ * pass resolves each parent once and the computed styles stay cached for layout.
+ */
+function resolveRawText(node) {
+  if (!node) return;
+  if (node.nodeType === 3) {
+    const raw = node._rawText;
+    if (raw != null && raw !== node._text) {
+      let keyword = 'normal';
+      try {
+        if (node.parentElement) keyword = String(layoutStyleOf(node.parentElement).whiteSpace || 'normal').trim().toLowerCase();
+      } catch {
+        keyword = 'normal';
+      }
+      node._text = textForWhiteSpace(node._text, raw, keyword);
+    }
+    node._rawText = null;
+    return;
+  }
+  for (const child of node._children || []) resolveRawText(child);
 }
 
 function buildNode(data, context, parent = null) {
@@ -136,7 +145,8 @@ function buildNode(data, context, parent = null) {
 
   if (tag === '#text') {
     const node = new UINode('#text');
-    node.textContent = textContentFor(data, parent);
+    node._text = data.text ?? '';
+    if (data.raw != null) node._rawText = String(data.raw);
     if (parent) parent.appendChild(node);
     // 文本节点不参与级联，颜色/字号由父节点继承（C 负责）。
     return node;
@@ -177,7 +187,12 @@ function buildNode(data, context, parent = null) {
     for (const child of node._children) {
       const last = merged[merged.length - 1];
       if (child.nodeType === 3 && last && last.nodeType === 3) {
-        last.textContent = String(last.textContent) + String(child.textContent);
+        const folded = String(last._text) + String(child._text);
+        if (last._rawText != null || child._rawText != null) {
+          last._rawText = String(last._rawText != null ? last._rawText : last._text)
+            + String(child._rawText != null ? child._rawText : child._text);
+        }
+        last._text = folded;
         continue;
       }
       merged.push(child);
@@ -237,6 +252,7 @@ export function boot(options = {}) {
   const context = { platform, rules, canvasFactory, canvasNodes: [] };
 
   const root = buildNode(compiled.root, context);
+  resolveRawText(root);
   const dom = installDomShim(platform, root, {
     installGlobals: options.installGlobals !== false,
     rules,

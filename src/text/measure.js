@@ -116,6 +116,9 @@ export function createTextMeasure(options = {}) {
   const { canvas: measureCanvas, ctx } = createMeasureCanvas();
   const cache = new Map();
   const probes = new Map();
+  // 字体级度量（xHeight / 空格宽）只跟 font+spacing+variant+host 有关，
+  // 之前每遇到一段新文本都重新 measureText("x") 和 measureText(" ")。
+  const fontMetricsCache = new Map();
   let lastVariantKey = null;
 
   const apply = (font, letterSpacing, variant = NORMAL_VARIANT) => {
@@ -261,7 +264,17 @@ export function createTextMeasure(options = {}) {
     const m = ctx.measureText(layoutText || (options.sample || "中Hg"));
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    const xHeight = Number(ctx.measureText("x").actualBoundingBoxAscent) || 0;
+    const fontKey = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host);
+    let fontMetrics = fontMetricsCache.get(fontKey);
+    if (!fontMetrics) {
+      const runSpace = layoutRun(font, spacing, host, " ", variant);
+      fontMetrics = {
+        xHeight: Number(ctx.measureText("x").actualBoundingBoxAscent) || 0,
+        spaceWidth: (runSpace || { width: ctx.measureText(" ").width }).width
+      };
+      fontMetricsCache.set(fontKey, fontMetrics);
+    }
+    const xHeight = fontMetrics.xHeight;
     const sample = value.trim() ? value : (options.sample || "中Hg");
     const layoutProbe = probe(font, sample, host, variant);
     // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
@@ -296,7 +309,7 @@ export function createTextMeasure(options = {}) {
       trimWidth,
       // 折叠空格的宽度也按布局量：16px Times 里 canvas 给 4.0、布局给 4.73，
       // 差的那 0.73px 会一路累积成整行偏移（inline-flex-trim 的第二行）。
-      spaceWidth: (layoutRun(font, spacing, host, " ", variant) || { width: ctx.measureText(" ").width }).width,
+      spaceWidth: fontMetrics.spaceWidth,
       lineAscent: lineProbe.ascent,
       lineBoxHeight: lineProbe.box
     };
@@ -395,7 +408,7 @@ export function createTextMeasure(options = {}) {
     return out;
   };
 
-  return { measure, advances, fontOf, clear() { cache.clear(); probes.clear(); } };
+  return { measure, advances, fontOf, clear() { cache.clear(); probes.clear(); fontMetricsCache.clear(); } };
 }
 
 export default createTextMeasure;

@@ -15,7 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const site = path.resolve(root, "..", "site");
+const site = process.env.TYPORA_TEST_SITE ? path.resolve(process.env.TYPORA_TEST_SITE) : path.resolve(root, "..", "site");
 const requireFromTypora = createRequire(import.meta.url);
 const { chromium } = requireFromTypora("playwright");
 const { PNG } = requireFromTypora("pngjs");

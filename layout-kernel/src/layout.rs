@@ -26,11 +26,16 @@ impl Edges {
 }
 
 fn edges(style_value: &Value, prefix: &str, basis: f32, font: f32) -> Edges {
+    let keys = match prefix {
+        "margin" => ["marginTop", "marginRight", "marginBottom", "marginLeft"],
+        "padding" => ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"],
+        _ => unreachable!("unsupported edge group: {prefix}"),
+    };
     Edges {
-        top: style::resolved_px(style_value, &format!("{prefix}Top"), basis, font),
-        right: style::resolved_px(style_value, &format!("{prefix}Right"), basis, font),
-        bottom: style::resolved_px(style_value, &format!("{prefix}Bottom"), basis, font),
-        left: style::resolved_px(style_value, &format!("{prefix}Left"), basis, font),
+        top: style::resolved_px(style_value, keys[0], basis, font),
+        right: style::resolved_px(style_value, keys[1], basis, font),
+        bottom: style::resolved_px(style_value, keys[2], basis, font),
+        left: style::resolved_px(style_value, keys[3], basis, font),
     }
 }
 

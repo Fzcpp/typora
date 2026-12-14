@@ -88,7 +88,7 @@
 
 已撤除：全部 `[typora-diag-*]`、`__diagDirect*`、draw/uniform/bind 包装、像素回读、品红替换、mipmap/anisotropy 干预、texStorage 空操作及 texSubImage 重定向。源码 grep 已清零；`compat/src/ui/events.js` 与 `animation.js` 也恢复到无诊断改动。
 
-清理版门禁：`npm test` 132/132、conformance 136/136、pixel-probes 69/69、wx-smoke 三款 PASS（brick-breaker 首轮受负载影响 p99=60.1ms，减负复跑 40.1ms PASS）、page-diff 800×997=0.28%、1440×900=0.25%；模拟器菜单→教程→牌局→点牌入槽全通过且控制台无错误。清理版已推送真机做最终回归。
+当前浏览器完整门禁报告 `full-2026-12-14T17-37-03-654Z.json` 为 26/26：`npm test` 134/134、conformance 136/136、pixel-probes 69/69、wx-smoke 三款 PASS（旧 sampler 口径下分别采启动过渡与稳态 180 帧，稳态 p99 均低于 60ms）、page-diff 800×997=0.29%、1440×900=0.26%；模拟器菜单→教程→牌局→点牌入槽的历史证据仍有效。当前 WechatIDE skill status 已授权但 `loginExpired:true`，设备侧最终回归待重新登录后补做；wx-smoke 启动 sampler 修改后的完整门也需重跑。
 
 ## 5. 根因与正确恢复语义
 

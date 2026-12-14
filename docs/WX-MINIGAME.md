@@ -9,6 +9,8 @@
 > **改 wx 入口（`src/page/boot.js`、`wx-globals.js`、`compat/src/platform/wx.js`）、
 > `tools/build-wx.mjs` 或 compat 的 canvas/GL 补丁前先读一遍，改完按第 5 节清单验证。**
 
+> **本轮交接状态（2026-12-15）**：浏览器侧最后一份完整性能报告为 `verify-output/performance/full-2026-12-14T17-37-03-654Z.json`（26/26）。之后 `tools/wx-smoke.mjs` 的启动 sampler 已前移到游戏 bundle 执行之前，因此三款 mock 的完整门需要重跑；当前 WechatIDE status 已授权但 `loginExpired:true`，模拟器/真机新增取证尚未完成。完整改动、复现命令和未决项见 `docs/PERF-HANDOFF-2026-12-15.md`。
+
 ## 1. 结论与边界
 
 - 网页版 three.js 游戏（DOM+Canvas）→ typora 适配版（Rust 布局内核 + WebGL2）→ 微信小游戏包，游戏仓库源码一行不改；所有平台差异收敛在适配层与构建期生成代码里。
@@ -262,8 +264,8 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
    强制删除原生 Path2D 的 Chrome mock 已验回放路径无崩溃且 glyph 正常。
 
 复验（模拟器）：盒子头菜单布局/物理点击/快速开始对局、皇战标题竞技场/对战（低画质直渲与高画质
-composer 两路）、羊了个羊 wx-smoke 均正常；`npm test` 132/132、conformance 136/136、
-page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本节结论前先跑设备）。
+ composer 两路）、羊了个羊 wx-smoke 均正常；历史当轮 `npm test` 132/132、conformance 136/136、
+ page-diff 羊 0.28% 与当时基线一致。当前门禁结果见 `PERFORMANCE.md`；本节所记设备复验仍需启动授权的模拟器/真机环境。
 
 ### 4.19 全量竖屏 UI 重排（2026-12-13）：改游戏源 + 按 390 重编管线
 
@@ -376,7 +378,7 @@ page-diff 羊 0.28% 与基线一致。仍待真机预览逐项确认（改为本
 2. **开窗与刷新**：`project_list` 确认工程已导入 → `open_project_window` → `simulator_refresh`。窗口已开时 open 返回 reuse，不重复开窗。
 3. **首屏证据**：`simulator_screenshot`（`wait` 给足启动时间，wasm+three 冷启动约数秒）+ `get_simulator_console grep -n -i error`。判断：黑屏=启动失败；只有 3D 没有 UI=查视口/屏幕画布（第 4.7/4.8 条）；UI 与 3D 齐全且无 error=通过。
 4. **交互冒烟**：`automation_game_action tap` 用 `coordinateSpace: "image"` 并带与参照截图一致的 `imageWidth/Height`（截图返回的尺寸是优化后的像素尺寸，不是逻辑像素，别混用）。至少走一条主路径（如 开始 → 教程确认 → 点一张亮牌入槽并确认计数变化）再截图复核。
-5. **回归门**（改共享代码时）：`node tools/wx-smoke.mjs <game>` 三款、`npm test`、conformance + pixel-probes、页面差**两个尺寸**。注意：wx-smoke 的 pacing 断言对整机负载敏感（打砖块 p99 曾在模拟器开窗时测到 60ms 临界 FAIL、关窗后复跑 40.1ms PASS），失败先关模拟器/减负复跑再定性。
+5. **回归门**（改共享代码时）：`node tools/wx-smoke.mjs <game>` 三款、`npm test`、conformance + pixel-probes、页面差**两个尺寸**。wx-smoke 在浏览器 mock 中记录 180 帧启动过渡，再等待 3.5s 后记录 180 帧稳定窗口，稳定窗口按 p99 < 60ms 判定；它不替代开发者工具模拟器或真机。失败时保留报告中的两段帧间隔、布局追踪与错误信息再定性。
 6. **真机性能冒烟**：慢点一张牌看是否立即起飞；连点数张确认无“不飞”；飞行期间观察帧率。改直绘/上传/度量路径必须真机回归图标、渲染顺序与点击跟手，模拟器全绿不算通过。直绘索引缓冲根因与复验结论见 4.14 / `WX-DIRECT-ICON-ISSUE.md`。
 
 ## 6. 已知缺口

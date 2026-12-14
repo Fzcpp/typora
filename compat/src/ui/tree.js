@@ -1094,9 +1094,47 @@ function rebuildLayoutClasses() {
   LAYOUT_CLASSES = set;
   ATTRIBUTE_NAMES = attributes;
 }
+// Structural DOM mutations only invalidate cached computed styles for rules whose
+// match can depend on child order/type presence. Appending at the end cannot change
+// :first-child/:nth-child of existing siblings, so it only needs the narrower set
+// below (:empty/:has change on the parent; :last-child/:only-child/:nth-last-* on
+// existing children). Games without these selectors skip the full-subtree cascade
+// reset when appending/removing tiles, which also keeps layout delta signatures stable.
+// Selectors that can observe anything beyond the element itself:
+//  - broad structural: :has/:empty (parent/ancestors), :last-child/:only-child/:nth-*
+//    and :*-of-type (existing siblings change match on any insertion/removal), + / ~;
+//  - :first-child alone is special: appending at the end never changes existing
+//    first-child matches, and insertion/removal only invalidates the old/new first child.
+const BROAD_STRUCTURAL_SELECTOR_RE = /:has\(|:empty|:last-child|:only-child|:nth-child|:nth-last-child|:first-of-type|:last-of-type|:only-of-type|:nth-of-type|:nth-last-of-type|[+~]/;
+const FIRST_CHILD_SELECTOR_RE = /:first-child/;
+// A class/attribute/id change on a node only needs to invalidate ancestors/siblings when a
+// selector can observe descendants or siblings (:has, +, ~). Child-position pseudos
+// (:first-child etc.) depend on tree shape, not on another node's class.
+const STYLE_CHANGE_ANCESTOR_SELECTOR_RE = /:has\(|[+~]/;
+let STRUCTURE_INVALIDATES_COMPUTED = false;
+let APPEND_INVALIDATES_COMPUTED = false;
+let FIRST_CHILD_ONLY_STRUCTURE = false;
+let STYLE_CHANGE_INVALIDATES_ANCESTORS = false;
+function refreshStructuralInvalidation() {
+  const selectors = [...ACTIVE_RULES, ...ACTIVE_PSEUDO_RULES].map((rule) => String((rule && rule.selector) || ""));
+  const broad = selectors.some((selector) => BROAD_STRUCTURAL_SELECTOR_RE.test(selector));
+  const first = selectors.some((selector) => FIRST_CHILD_SELECTOR_RE.test(selector));
+  STRUCTURE_INVALIDATES_COMPUTED = broad || first;
+  APPEND_INVALIDATES_COMPUTED = broad;
+  FIRST_CHILD_ONLY_STRUCTURE = !broad && first;
+  STYLE_CHANGE_INVALIDATES_ANCESTORS = selectors.some((selector) => STYLE_CHANGE_ANCESTOR_SELECTOR_RE.test(selector));
+}
+function firstElementChildOfElement(node) {
+  for (const child of node._children || []) {
+    if (child && child.nodeType === 1 && !child._pseudo) return child;
+  }
+  return null;
+}
+
 export function setActiveRules(rules) {
   ACTIVE_RULES = Array.isArray(rules) ? rules : [];
   rebuildLayoutClasses();
+  refreshStructuralInvalidation();
 }
 
 /** `::before` / `::after` rules, produced by the same compile pass as the cascade. */
@@ -1104,6 +1142,7 @@ let ACTIVE_PSEUDO_RULES = [];
 
 export function setActivePseudoRules(rules) {
   ACTIVE_PSEUDO_RULES = Array.isArray(rules) ? rules : [];
+  refreshStructuralInvalidation();
 }
 
 /**
@@ -1410,10 +1449,18 @@ function scopedAncestorOf(node, root, viewport) {
  */
 export function layoutPlan(root, viewport) {
   const subtrees = [];
+  const sources = [];
   let full = false;
+  const sourceLabel = (node) => {
+    const tag = String(node.tagName || node.tag || '?').toLowerCase();
+    const id = node.id ? '#' + String(node.id) : '';
+    const classes = String(node.className || '').trim().split(/\s+/).filter(Boolean).slice(0, 2);
+    return tag + id + (classes.length ? '.' + classes.join('.') : '');
+  };
   const visit = (node) => {
     if (full) return;
     if (node.dirty && node.dirty.layout && node._paintSource) {
+      sources.push(sourceLabel(node));
       const box = scopedAncestorOf(node, root, viewport);
       if (!box || box === root) { full = true; return; }
       // fixed 子树的祖先上有布局源（body 字号、根变量）时，子树自身的位置/继承也会变。
@@ -1427,8 +1474,8 @@ export function layoutPlan(root, viewport) {
     for (const child of node._children || []) visit(child);
   };
   visit(root);
-  if (full || !subtrees.length) return { full: true, subtrees: [] };
-  return { full: false, subtrees };
+  if (full || !subtrees.length) return { full: true, subtrees: [], sources };
+  return { full: false, subtrees, sources };
 }
 
 /**
@@ -1984,7 +2031,7 @@ export class UINode {
       else delete this.attrs.hidden;
       this.markDirty('layout');
       this.invalidateComputed();
-      this.invalidateAncestorComputed();
+      if (STYLE_CHANGE_INVALIDATES_ANCESTORS) this.invalidateAncestorComputed();
     }
   }
 
@@ -2015,8 +2062,10 @@ export class UINode {
     // （飞牌）也会被 layoutPlan 判成「必须整页重排」。
     this.markDirtyAggregate('layout');
     child.markDirtySource('layout');
-    this.invalidateComputed();
-    this.invalidateAncestorComputed();
+    if (APPEND_INVALIDATES_COMPUTED) {
+      this.invalidateComputed();
+      this.invalidateAncestorComputed();
+    }
     return child;
   }
 
@@ -2025,23 +2074,42 @@ export class UINode {
     const index = this._children.indexOf(reference);
     if (index < 0) return this.appendChild(child);
     if (child.parentElement) child.parentElement.removeChild(child);
+    const firstBeforeInsert = firstElementChildOfElement(this);
     child.parentElement = this;
     this._children.splice(index, 0, child);
+    if (FIRST_CHILD_ONLY_STRUCTURE) {
+      // inserted before the previous first element child -> it loses :first-child
+      this.markDirtyAggregate('layout');
+      child.markDirtySource('layout');
+      const firstAfter = firstElementChildOfElement(this);
+      if (firstBeforeInsert && firstBeforeInsert !== child && firstAfter !== firstBeforeInsert) firstBeforeInsert.markDirty('style');
+      return child;
+    }
     this.markDirtyAggregate('layout');
     child.markDirtySource('layout');
-    this.invalidateComputed();
-    this.invalidateAncestorComputed();
+    if (STRUCTURE_INVALIDATES_COMPUTED) {
+      this.invalidateComputed();
+      this.invalidateAncestorComputed();
+    }
     return child;
   }
 
   removeChild(child) {
     const index = this._children.indexOf(child);
     if (index >= 0) {
+      const wasFirstElement = child && child.nodeType === 1 && !child._pseudo && firstElementChildOfElement(this) === child;
       this._children.splice(index, 1);
       child.parentElement = null;
       this.markDirtyAggregate('layout');
-      this.invalidateComputed();
-      this.invalidateAncestorComputed();
+      if (FIRST_CHILD_ONLY_STRUCTURE) {
+        if (wasFirstElement) {
+          const firstAfter = firstElementChildOfElement(this);
+          if (firstAfter) firstAfter.markDirty('style');
+        }
+      } else if (STRUCTURE_INVALIDATES_COMPUTED) {
+        this.invalidateComputed();
+        this.invalidateAncestorComputed();
+      }
     }
     return child;
   }
@@ -2208,7 +2276,7 @@ export class UINode {
     if (String(name).startsWith('data-') && !ATTRIBUTE_NAMES.has(String(name))) return;
     this.markDirty('paint');
     this.invalidateComputed();
-    this.invalidateAncestorComputed();
+    if (STYLE_CHANGE_INVALIDATES_ANCESTORS) this.invalidateAncestorComputed();
   }
   toggleAttribute(name, force) {
     const on = force === undefined ? !this.hasAttribute(name) : !!force;
@@ -2409,7 +2477,7 @@ export class UINode {
     this.dirty[kind] = true;
     this.dirty.paint = true;
     if (kind === 'layout') { this.dirty.layout = true; LAYOUT_VERSION += 1; }
-    if (kind === 'style') this.invalidateComputed();
+    if (kind === 'style' && STYLE_CHANGE_INVALIDATES_ANCESTORS) this.invalidateComputed();
     if (this.parentElement) this.parentElement.markDirtyAggregate(kind);
   }
 

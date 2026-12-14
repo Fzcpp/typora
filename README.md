@@ -75,7 +75,7 @@ game.iife.js ───┘            │
 | 空闲 CPU frame / GPU UI pass | **1.2–1.6ms / 1.7–2.9ms** |
 | UI draw call / segments | **4 / 8** |
 | 首屏热启动 / 冷启动 | **381–389ms / 约 1.05s** |
-| 压力门（800 卡、DPR2、CPU 4× 降频） | p99 **20.5ms**（原版 20.5） |
+| 压力门（400 节点、1440×900、动画/背景滤镜/文本） | 原版/Typora p99 约 **20.3/20.4ms**；两边均无 >25ms 间隔 |
 
 > GPU 计时走 WebGL2 `EXT_disjoint_timer_query_webgl2`，无扩展时零开销；
 > `lastFrame.gpuMs` 和 `frame-budget` 一起判断 CPU/GPU 谁先撞墙。
@@ -90,8 +90,8 @@ game.iife.js ───┘            │
 - 资源默认打进包（`compiled.json` / `layout_kernel.wasm` / `assets/`），游戏源码构建期静态内联进 `game.js`（真机 JSVM 禁 Function/eval、包内 .js 读不到），细节与踩坑见 [docs/WX-MINIGAME.md](docs/WX-MINIGAME.md)；
   超过主包限制时用 `--remote <cdn>`（仅 compiled/资源，wasm 远程路径真机不可行）。
 - WebGL2 优先，WebGL1 兜底；`?gl=1` 可强制 WebGL1 做兼容验证。
-- 冒烟门：`node tools/wx-smoke.mjs <game>`（浏览器 mock wx 跑真实小游戏包）。
-- 已知缺口：当前按逻辑像素建画布（DPR1），高 DPR 屏会被系统放大，画面偏软；高 DPR 路径是后续工作。
+- 冒烟门：`node tools/wx-smoke.mjs <game>`（浏览器 mock wx 跑真实小游戏包；bundle 执行前装 sampler，启动过渡与 3.5s 后稳态各采 180 帧，稳态 p99 < 60ms；最新完整门 `full-2026-12-14T18-53-47-059Z.json` 三款全 PASS）。
+- 浏览器页面门使用 DPR1；微信直绘路径保留真实 `pixelRatio`，高 DPR 设备仍需在授权的模拟器/真机环境补做持续帧间隔与锐度取证。
 
 ## 判定与门
 
@@ -124,6 +124,7 @@ node tools/container-check.mjs                             # @container 查询�
 node tools/multicol-check.mjs                              # 多列布局双侧平衡分发对拍
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/layer-check.mjs                                   # 图层 vs 直接绘制逐像素
+node tools/layout-replay.mjs --compare <before.wasm>          # 皇战真实 delta 回放，输出逐请求等价 + 分位
 
 # 小游戏
 node tools/wx-smoke.mjs sheep-sheep
@@ -131,7 +132,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 132/132
+npm test                                                     # 134/134
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
@@ -143,12 +144,12 @@ npm test                                                     # 132/132
 
 | 游戏 | 800×997 | 1440×900 | 说明 |
 | --- | --- | --- | --- |
-| 羊了个羊 | **0.38%** | **0.30%** | 飞牌、卡槽、HUD、拖尾 |
+| 羊了个羊 | **0.29%** | **0.26%** | 飞牌、卡槽、HUD、拖尾 |
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：判定集 **136/136**、像素探针 **69/69**、图层门 **0 差异**、页面对拍羊了个羊 **0.28%/0.24%**、
-`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS。
+门的状态：最后一份完整报告 `full-2026-12-14T18-53-47-059Z.json` 为 **26/26**（635.5s，包含新 wx-smoke 启动前采样器与启动期布局优化；本次 conformance 渲染缓存因运行时变更全量失效，故耗时较长），包含判定集 **136/136**、像素探针 **69/69**、图层门 **0 差异**、页面对拍羊了个羊 **0.29%/0.26%**、
+`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS；皇战六轮 A/B 的 frame 中位 **5.4→3.8ms**、collect 中位 **3.3→1.9ms**、frame p99 **18.1→12.4ms**。
 
 ## 目录
 
@@ -156,7 +157,7 @@ npm test                                                     # 132/132
 layout-kernel/        Rust 布局内核（src/ + dist/layout_kernel.wasm）
 compat/src/           DOM shim / 级联 / 事件 / 平台适配（browser、wx）
 compat/tools/         构建期编译器
-conformance/          126 例判定语料（cases.json / cases/ / pending/）
+conformance/          136 例判定语料（cases.json / cases/ / pending/）
 docs/                 LAYOUT-KERNEL / RENDER-GAPS / PERFORMANCE
 src/page/boot.js      页面运行时：视口、GL 画布、帧循环、resize、布局调度
 src/page/wx-entry.js  微信小游戏入口

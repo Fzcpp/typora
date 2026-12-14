@@ -25,7 +25,7 @@ function parseArgs(argv) {
   // blobDelta：连通块只统计**可见**色差。原来用 12/255（≈4.7%），一整块渐变上
   // 肉眼看不出的色差会连成上万像素的「结构差异」，于是出现 paint 0.00%、遮罩后 0px、
   // 但连通块 11503px 的自相矛盾。32/255 ≈ 12.5% 才是肉眼可辨的量级。
-  const out = { case: "box-sizing", threshold: 0.005, blob: 16, blobDelta: 32, ink: 0.5, inkMass: 0.15, masks: [], text: process.env.TYPORA_TEXT === "1", outDir: path.join(root, "out", "render") };
+  const out = { case: "box-sizing", threshold: 0.005, blob: 16, blobDelta: 32, ink: 0.5, inkMass: 0.15, readyTimeout: Number(process.env.TYPORA_RENDER_READY_TIMEOUT) || 15000, masks: [], text: process.env.TYPORA_TEXT === "1", outDir: path.join(root, "out", "render") };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
     if (key === "--case") out.case = argv[++i];
@@ -40,6 +40,7 @@ function parseArgs(argv) {
     else if (key === "--mask") out.masks.push(argv[++i]);
     else if (key === "--text") out.text = true;
     else if (key === "--report") out.report = path.resolve(argv[++i]);
+    else if (key === "--ready-timeout") out.readyTimeout = Number(argv[++i]);
     else if (key === "--no-text") out.text = false;
   }
   return out;
@@ -97,7 +98,7 @@ const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });
 try {
-  await page.waitForFunction(() => globalThis.__typoraRender && globalThis.__typoraRender.mode === "gl2-rect", null, { timeout: 5000 });
+  await page.waitForFunction(() => globalThis.__typoraRender && globalThis.__typoraRender.mode === "gl2-rect", null, { timeout: config.readyTimeout });
 } catch (error) {
   // 页面里抛错时先把它亮出来，不然只看到一句 waitForFunction 超时。
   console.error("[render] 页面没就绪: " + (errors[0] || String(error && error.message ? error.message : error)));

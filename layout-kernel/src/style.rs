@@ -47,6 +47,18 @@ fn split_args(text: &str) -> Vec<&str> {
     out
 }
 
+/// 普通长度直接返回。数学函数只比较前缀，不为每次属性读取分配小写副本。
+fn math_function(text: &str) -> Option<(&'static str, &str)> {
+    if !matches!(text.as_bytes().first(), Some(b'c' | b'C' | b'm' | b'M')) { return None; }
+    for name in ["calc", "min", "max", "clamp"] {
+        if text.get(..name.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(name)) {
+            let rest = text[name.len()..].trim_start();
+            if rest.starts_with('(') { return Some((name, rest)); }
+        }
+    }
+    None
+}
+
 fn skip_space(text: &str, pos: &mut usize) {
     while let Some(ch) = text[*pos..].chars().next() {
         if ch.is_whitespace() { *pos += ch.len_utf8(); } else { break; }
@@ -137,25 +149,21 @@ fn parse_sum(text: &str, pos: &mut usize, basis: f32, font: f32) -> Option<f32> 
 /// `calc()` / `min()` / `max()` / `clamp()` 求值；不是数学函数就按单个长度解。
 pub fn eval_math(expr: &str, basis: f32, font: f32) -> f32 {
     let text = expr.trim();
-    let lower = text.to_ascii_lowercase();
-    for name in ["calc", "min", "max", "clamp"] {
-        if lower.starts_with(name) {
-            let rest = text[name.len()..].trim_start();
-            if let Some(inner) = rest.strip_prefix('(').and_then(|value| value.strip_suffix(')')) {
-                let args = split_args(inner);
-                let values: Vec<f32> = args.iter().map(|arg| eval_math(arg, basis, font)).collect();
-                return match name {
-                    "calc" => values.first().copied().unwrap_or(0.0),
-                    "min" => values.iter().copied().reduce(f32::min).unwrap_or(0.0),
-                    "max" => values.iter().copied().reduce(f32::max).unwrap_or(0.0),
-                    _ => {
-                        let low = values.first().copied().unwrap_or(0.0);
-                        let mid = values.get(1).copied().unwrap_or(low);
-                        let high = values.get(2).copied().unwrap_or(mid);
-                        mid.max(low).min(high)
-                    }
-                };
-            }
+    if let Some((name, rest)) = math_function(text) {
+        if let Some(inner) = rest.strip_prefix('(').and_then(|value| value.strip_suffix(')')) {
+            let args = split_args(inner);
+            let values: Vec<f32> = args.iter().map(|arg| eval_math(arg, basis, font)).collect();
+            return match name {
+                "calc" => values.first().copied().unwrap_or(0.0),
+                "min" => values.iter().copied().reduce(f32::min).unwrap_or(0.0),
+                "max" => values.iter().copied().reduce(f32::max).unwrap_or(0.0),
+                _ => {
+                    let low = values.first().copied().unwrap_or(0.0);
+                    let mid = values.get(1).copied().unwrap_or(low);
+                    let high = values.get(2).copied().unwrap_or(mid);
+                    mid.max(low).min(high)
+                }
+            };
         }
     }
     let mut pos = 0usize;
@@ -182,12 +190,7 @@ fn resolved_single(token: &str, basis: f32, font: f32) -> Option<f32> {
 /// 百分比相对 basis；em 相对 font；其余按绝对长度。数学函数交给 eval_math。
 pub fn resolved(token: &str, basis: f32, font: f32) -> Option<f32> {
     let text = token.trim();
-    let lower = text.to_ascii_lowercase();
-    for name in ["calc", "min", "max", "clamp"] {
-        if lower.starts_with(name) && lower[name.len()..].trim_start().starts_with('(') {
-            return Some(eval_math(text, basis, font));
-        }
-    }
+    if math_function(text).is_some() { return Some(eval_math(text, basis, font)); }
     resolved_single(text, basis, font)
 }
 
@@ -198,4 +201,19 @@ pub fn resolved_px(style: &Value, key: &str, basis: f32, font: f32) -> f32 {
 pub fn keyword<'a>(style: &'a Value, key: &str, fallback: &'a str) -> &'a str {
     let value = text_of(style, key);
     if value.is_empty() { fallback } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolved;
+
+    #[test]
+    fn math_names_ignore_ascii_case_and_keep_unit_bases() {
+        assert_eq!(resolved("CaLc(50% - 2em)", 200.0, 12.0), Some(76.0));
+        assert_eq!(resolved("mIn (25rem, 100%)", 640.0, 12.0), Some(400.0));
+        assert_eq!(resolved("MAX(10px, 25%)", 80.0, 12.0), Some(20.0));
+        assert_eq!(resolved("cLaMp(8px, 4em, 30px)", 80.0, 12.0), Some(30.0));
+        assert_eq!(resolved("min-content", 80.0, 12.0), None);
+        assert_eq!(resolved("m宽度", 80.0, 12.0), None);
+    }
 }

@@ -15,7 +15,7 @@ import { createRectRenderer } from "../gl/renderer.js";
 import { createGLContext, wantsGL1 } from "../gl/context.js";
 import { createScenePainter } from "./scene.js";
 import { svgStyleTextOf } from "./svg-markup.js";
-import { cssStyleOf } from "./css.js";
+import { cssStyleOf, createViewportStyleCache } from "./css.js";
 import { resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
 import { createBackgroundImageRegistry } from "./background-images.js";
@@ -322,11 +322,13 @@ export async function startTypora(options = {}) {
   // 折算成 px。两者不做的话 canvas 拿到的是非法字体串（`.8em`），键帽里的数字画不出来。
   // 度量与内核**不**参与，避免行宽跟着变（试过，整体会更差）。
   const fontSizeCache = new WeakMap();
+  const sceneStyleCache = createViewportStyleCache();
   const relativeFontPx = (node) => {
     if (!node) return 16;
+    const source = compat.layoutStyleOf(node) || {};
     const cached = fontSizeCache.get(node);
-    if (cached) return cached;
-    const raw = String(resolveViewportUnits({ ...(compat.layoutStyleOf(node) || {}) }, viewport).fontSize ?? "").trim();
+    if (cached && cached.source === source && cached.width === viewport.width && cached.height === viewport.height) return cached.value;
+    const raw = String(resolveViewportUnits({ ...source }, viewport).fontSize ?? "").trim();
     let px = Number.parseFloat(raw);
     const em = /^(-?[\d.]+)em$/.exec(raw);
     const pct = /^(-?[\d.]+)%$/.exec(raw);
@@ -334,15 +336,29 @@ export async function startTypora(options = {}) {
     else if (pct) px = (Number(pct[1]) / 100) * relativeFontPx(node.parentElement);
     else if (/rem$/.test(raw)) px = Number.parseFloat(raw) * 16;
     if (!Number.isFinite(px) || px <= 0) px = 16;
-    fontSizeCache.set(node, px);
+    fontSizeCache.set(node, { source, width: viewport.width, height: viewport.height, value: px });
     return px;
   };
   const RELATIVE_FONT_RE = /(?:[\d.])em$|^[\d.]+%$|rem$/i;
-  const sceneStyleOf = (node) => {
-    const style = resolveViewportUnits({ ...styleOfNode(node) }, viewport);
+  const buildSceneStyle = (node, source) => {
+    const style = resolveViewportUnits({ ...source }, viewport);
     const raw = String(style.fontSize ?? "").trim();
     return RELATIVE_FONT_RE.test(raw) ? { ...style, fontSize: relativeFontPx(node) + "px" } : style;
   };
+  const sceneStyleOf = (node) => {
+    const source = styleOfNode(node);
+    const cacheEnabled = globalThis.__typoraDisableSceneStyleCache !== true;
+    const probe = globalThis.__typoraSceneStyleCacheProbe;
+    if (!cacheEnabled) {
+      if (probe && typeof probe === 'object') probe.misses = (probe.misses || 0) + 1;
+      return buildSceneStyle(node, source);
+    }
+    return sceneStyleCache.get(source, viewport.width, viewport.height, () => buildSceneStyle(node, source), probe);
+  };
+  // @container 规则存在时才需要登记容器尺寸；没有规则的页面（当前所有游戏）不必在每次
+  // 排版后遍历全树解析计算样式，省掉启动首次 full layout 后的整树扫样式。
+  const hasContainerQueries = [...(compiled.rules || []), ...(compiled.pseudoRules || [])]
+    .some((rule) => !!(rule && rule.container));
   compat.registerBackend("rust", () => createRustBackend({
     kernel,
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
@@ -350,7 +366,7 @@ export async function startTypora(options = {}) {
     advances: (style, text, node) => measure.advances(cssStyleOf(style), text, node),
     styleOf: styleOfNode,
     // 容器尺寸回授：登记本趟量到的容器尺寸，变了就失效全树计算样式（后端会重排一趟）。
-    afterLayout: (layoutRoot) => {
+    ...(hasContainerQueries ? { afterLayout: (layoutRoot) => {
       if (typeof compat.setContainerSize !== "function") return false;
       let changed = false;
       const walk = (node) => {
@@ -366,7 +382,7 @@ export async function startTypora(options = {}) {
         layoutRoot.invalidateComputed();
       }
       return changed;
-    }
+    } } : {}),
   }));
   compat.setDefaultBackend("rust", {});
 
@@ -377,6 +393,16 @@ export async function startTypora(options = {}) {
   let syncedLayoutVersion = -1;
   let lastLayoutScopes = null;
   let lastSyncLayout = null;
+  let lastLayoutKind = 'none';
+  let lastLayoutWho = '';
+  let lastLayoutSources = '';
+  const layoutLabel = (node) => {
+    if (!node) return 'root';
+    const tag = String(node.tagName || node.tag || '?').toLowerCase();
+    const id = node.id ? '#' + String(node.id) : '';
+    const classes = String(node.className || '').trim().split(/\s+/).filter(Boolean).slice(0, 2);
+    return tag + id + (classes.length ? '.' + classes.join('.') : '');
+  };
   const runPendingLayout = (force) => {
     if (!force && (!root.dirty || !root.dirty.layout)) return false;
     const version = compat.layoutVersion();
@@ -385,17 +411,30 @@ export async function startTypora(options = {}) {
     if (force) {
       compat.layout(root, viewport);
       lastLayoutScopes = null;
+      lastLayoutKind = 'full-forced';
+      lastLayoutWho = layoutLabel(root);
+      lastLayoutSources = '';
     } else {
       const plan = compat.layoutPlan(root, viewport);
+      lastLayoutSources = (plan.sources || []).slice(0, 12).join(',');
       if (plan.full) {
         compat.layout(root, viewport);
         lastLayoutScopes = null;
+        lastLayoutKind = 'full';
+        lastLayoutWho = layoutLabel(root);
       } else {
         for (const scope of plan.subtrees) compat.layout(scope, viewport);
         lastLayoutScopes = plan.subtrees;
+        lastLayoutKind = 'scoped';
+        lastLayoutWho = plan.subtrees.slice(0, 6).map(layoutLabel).join(',');
       }
     }
-    lastSyncLayout = { ms: +(performance.now() - started).toFixed(2), scopes: lastLayoutScopes ? lastLayoutScopes.length : 0 };
+    lastSyncLayout = {
+      ms: +(performance.now() - started).toFixed(2),
+      scopes: lastLayoutScopes ? lastLayoutScopes.length : 0,
+      kind: lastLayoutKind,
+      who: lastLayoutWho
+    };
     compat.clearLayoutSources(root);
     syncedLayoutVersion = version;
     return true;
@@ -433,8 +472,8 @@ export async function startTypora(options = {}) {
   // 性能采样（默认关；wx 存储 __typora_perf 置 1 后每 120 帧打一行 [typora-perf]）：
   // 分开测游戏帧回调耗时（update+render）与 typora 合成帧耗时，定位低帧率归属。
   let perfEnabled = false;
-  try { perfEnabled = !!(globalThis.wx && globalThis.wx.getStorageSync && globalThis.wx.getStorageSync('__typora_perf')); } catch { perfEnabled = false; }
-  const perfAcc = { frames: 0, frameMs: 0, maxFrameMs: 0, paintMs: 0, gpuMs: 0, layoutMs: 0, collectMs: 0, drawMs: 0, runBuilds: 0, liveMax: 0, canvasMs: 0, backdropMs: 0, backdropN: 0, backdropWho: "", buildWho: "", layerMs: 0, presentMs: 0, drawItemMs: 0, glyphsMs: 0, rendererDrawMs: 0, buildRunMs: 0, drawCalls: 0, gameMs: 0, gameFrames: 0, gameMaxMs: 0 };
+  try { perfEnabled = globalThis.__typoraPerf === true || !!(globalThis.wx && globalThis.wx.getStorageSync && globalThis.wx.getStorageSync('__typora_perf')); } catch { perfEnabled = false; }
+  const perfAcc = { frames: 0, frameMs: 0, maxFrameMs: 0, paintMs: 0, gpuMs: 0, layoutMs: 0, fullLayouts: 0, scopedLayouts: 0, layoutWho: "", syncLayoutMs: 0, syncLayouts: 0, syncScopes: 0, syncWho: "", collectMs: 0, drawMs: 0, runBuilds: 0, liveMax: 0, canvasMs: 0, backdropMs: 0, backdropN: 0, backdropWho: "", buildWho: "", layerMs: 0, presentMs: 0, drawItemMs: 0, glyphsMs: 0, rendererDrawMs: 0, buildRunMs: 0, drawCalls: 0, gameMs: 0, gameFrames: 0, gameMaxMs: 0 };
   // 微信端品牌加载页状态（wx-only，见下方安装处）：重启后、游戏首帧前的空窗期全黑，
   // 用落在保留树里的加载节点顶住，由 paintFrame 在首帧后择机摘除。
   let bootLoadingNode = null;
@@ -547,8 +586,11 @@ export async function startTypora(options = {}) {
       lastFrame.tickMs = +(afterTick - frameStart).toFixed(2);
       lastFrame.dirtyMs = +(afterDirty - afterTick).toFixed(2);
       lastFrame.scanMs = +(afterScan - afterDirty).toFixed(2);
-      lastFrame.syncLayoutMs = lastSyncLayout ? lastSyncLayout.ms : 0;
-      lastFrame.syncScopes = lastSyncLayout ? lastSyncLayout.scopes : 0;
+      lastFrame.syncLayoutMs = !layoutStart && lastSyncLayout ? lastSyncLayout.ms : 0;
+      lastFrame.syncScopes = !layoutStart && lastSyncLayout ? lastSyncLayout.scopes : 0;
+      lastFrame.layoutKind = lastSyncLayout ? lastSyncLayout.kind : 'none';
+      lastFrame.layoutWho = lastSyncLayout ? lastSyncLayout.who : '';
+      lastFrame.layoutSources = lastSyncLayout ? lastLayoutSources : '';
       if (perfEnabled) {
         perfAcc.frames += 1;
         perfAcc.frameMs += lastFrame.frameMs;
@@ -556,6 +598,15 @@ export async function startTypora(options = {}) {
         perfAcc.paintMs += lastFrame.paintMs;
         perfAcc.gpuMs += lastFrame.gpuMs;
         perfAcc.layoutMs += lastFrame.layoutMs;
+        if (lastFrame.layoutKind === 'full' || lastFrame.layoutKind === 'full-forced') perfAcc.fullLayouts += 1;
+        if (lastFrame.layoutKind === 'scoped') perfAcc.scopedLayouts += 1;
+        if (lastFrame.layoutWho) perfAcc.layoutWho = lastFrame.layoutWho;
+        perfAcc.syncLayoutMs += lastFrame.syncLayoutMs || 0;
+        if (lastFrame.syncLayoutMs > 0) {
+          perfAcc.syncLayouts += 1;
+          perfAcc.syncScopes += lastFrame.syncScopes || 0;
+          if (lastFrame.layoutWho) perfAcc.syncWho = lastFrame.layoutWho;
+        }
         perfAcc.collectMs += lastFrame.collectMs || 0;
         perfAcc.drawMs += lastFrame.drawMs || 0;
         perfAcc.runBuilds += lastFrame.runBuilds || 0;
@@ -564,6 +615,8 @@ export async function startTypora(options = {}) {
           console.log('[typora-perf-spike] t=' + Math.round(performance.now() / 1000) + 's'
             + ' frameMs=' + lastFrame.frameMs + ' paintMs=' + lastFrame.paintMs + ' gpuMs=' + lastFrame.gpuMs
             + ' layoutMs=' + lastFrame.layoutMs + ' collectMs=' + (lastFrame.collectMs || 0) + ' drawMs=' + (lastFrame.drawMs || 0)
+            + ' layoutKind=' + (lastFrame.layoutKind || 'none') + (lastFrame.layoutWho ? ' layoutWho=[' + lastFrame.layoutWho + ']' : '')
+            + ' syncLayoutMs=' + (lastFrame.syncLayoutMs || 0) + ' syncScopes=' + (lastFrame.syncScopes || 0)
             + ' runBuilds=' + (lastFrame.runBuilds || 0) + ' live=' + (lastFrame.liveCount || 0)
             + ' backdropN=' + (lastFrame.diagBackdropN || 0) + ' layouts=' + layouts + ' paints=' + paints
             + (lastFrame.diagBuildWho ? ' buildWho=[' + lastFrame.diagBuildWho + ']' : ''));
@@ -586,6 +639,9 @@ export async function startTypora(options = {}) {
           console.log('[typora-perf] t=' + Math.round(performance.now() / 1000) + 's'
             + ' typoraAvg=' + (perfAcc.frameMs / n).toFixed(2) + 'ms typoraMax=' + perfAcc.maxFrameMs.toFixed(2) + 'ms'
             + ' paintAvg=' + (perfAcc.paintMs / n).toFixed(2) + 'ms gpuAvg=' + (perfAcc.gpuMs / n).toFixed(2) + 'ms layoutAvg=' + (perfAcc.layoutMs / n).toFixed(2) + 'ms'
+            + ' layoutFull=' + perfAcc.fullLayouts + ' layoutScoped=' + perfAcc.scopedLayouts + (perfAcc.layoutWho ? ' layoutWho=[' + perfAcc.layoutWho + ']' : '')
+            + ' syncLayoutAvg=' + (perfAcc.syncLayoutMs / n).toFixed(2) + 'ms syncLayoutN=' + perfAcc.syncLayouts
+            + (perfAcc.syncLayouts ? ' syncScopesAvg=' + (perfAcc.syncScopes / perfAcc.syncLayouts).toFixed(1) + (perfAcc.syncWho ? ' syncWho=[' + perfAcc.syncWho + ']' : '') : '')
             + ' collectAvg=' + (perfAcc.collectMs / n).toFixed(2) + 'ms drawAvg=' + (perfAcc.drawMs / n).toFixed(2) + 'ms runBuilds=' + perfAcc.runBuilds + ' liveMax=' + perfAcc.liveMax
             + ' canvasAvg=' + (perfAcc.canvasMs / n).toFixed(2) + 'ms backdropAvg=' + (perfAcc.backdropMs / n).toFixed(2) + 'ms backdropN=' + perfAcc.backdropN + (perfAcc.backdropWho ? ' backdropWho=[' + perfAcc.backdropWho + ']' : '') + ' layerAvg=' + (perfAcc.layerMs / n).toFixed(2) + 'ms presentAvg=' + (perfAcc.presentMs / n).toFixed(2) + 'ms'
             + ' drawItemAvg=' + (perfAcc.drawItemMs / n).toFixed(2) + 'ms glyphsAvg=' + (perfAcc.glyphsMs / n).toFixed(2) + 'ms rendererDrawAvg=' + (perfAcc.rendererDrawMs / n).toFixed(2) + 'ms buildRunAvg=' + (perfAcc.buildRunMs / n).toFixed(2) + 'ms drawCalls=' + perfAcc.drawCalls
@@ -594,6 +650,8 @@ export async function startTypora(options = {}) {
             + (g ? ' gameAvg=' + (perfAcc.gameMs / g).toFixed(2) + 'ms gameMax=' + perfAcc.gameMaxMs.toFixed(2) + 'ms gameN=' + g : ' gameN=0'));
           perfAcc.frames = 0; perfAcc.frameMs = 0; perfAcc.maxFrameMs = 0;
           perfAcc.paintMs = 0; perfAcc.gpuMs = 0; perfAcc.layoutMs = 0;
+          perfAcc.fullLayouts = 0; perfAcc.scopedLayouts = 0; perfAcc.layoutWho = '';
+          perfAcc.syncLayoutMs = 0; perfAcc.syncLayouts = 0; perfAcc.syncScopes = 0; perfAcc.syncWho = '';
           perfAcc.collectMs = 0; perfAcc.drawMs = 0; perfAcc.runBuilds = 0; perfAcc.liveMax = 0;
           perfAcc.canvasMs = 0; perfAcc.backdropMs = 0; perfAcc.backdropN = 0; perfAcc.backdropWho = ""; perfAcc.buildWho = ""; perfAcc.layerMs = 0; perfAcc.presentMs = 0;
           perfAcc.drawItemMs = 0; perfAcc.glyphsMs = 0; perfAcc.rendererDrawMs = 0; perfAcc.buildRunMs = 0; perfAcc.drawCalls = 0;
@@ -602,6 +660,9 @@ export async function startTypora(options = {}) {
       }
       lastSyncLayout = null;
       lastLayoutScopes = null;
+      lastLayoutKind = 'none';
+      lastLayoutWho = '';
+      lastLayoutSources = '';
       forceUi = false;
       paints += 1;
       // 品牌加载页：首帧画出后留 450ms 展示窗口再摘（游戏自带加载页如皇战 #loading 会接棒显示）；

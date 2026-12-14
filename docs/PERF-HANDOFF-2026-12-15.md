@@ -1,0 +1,291 @@
+# Typora 性能优化交接（2026-12-15）
+
+本文是当前会话的可执行交接记录。新会话应先读本文，再读 `docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md` 和 `docs/RENDER-PERF-GOAL.md`，然后从第 7 节的第一项继续。报告文件的时间戳使用 UTC；当前本地工作目录是 Windows。
+
+## 1. 任务边界与工作区状态
+
+- 工作目录：`D:\Projects2027\lowpoly-game\typora`
+- 当前 Typora 子仓库 HEAD：`982385055ff0af520e9f711728b325dec9411f1d`
+- 所有本轮 Typora 改动仍在工作树中，**没有 commit、push、部署、预览或同步到其他项目**。
+- 目标是只优化 Typora 适配层、Rust 布局内核和验证工具；不改任何游戏源码，不降低 DPR、backing 分辨率、阴影、后处理或纹理质量。
+- `D:\Projects2027\lowpoly-game\games\random-dice\src\render\stage.ts` 是其他工作留下的修改，必须保持不动。
+- `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 仍使用自己包内的旧 `shared/typora.js` 与 `layout_kernel.wasm.br`；本轮没有重编、替换或同步它。
+- 当前 Typora 工作树的改动文件如下：
+
+```text
+README.md
+compat/src/ui/tree.js
+docs/PERFORMANCE.md
+docs/RENDER-PERF-GOAL.md
+docs/WX-DIRECT-ICON-ISSUE.md
+docs/WX-MINIGAME.md
+docs/WX-PERFORMANCE.md
+layout-kernel/dist/layout_kernel.wasm
+layout-kernel/src/layout.rs
+layout-kernel/src/style.rs
+package.json
+src/layout/rust-backend.js
+src/page/boot.js
+src/page/css.js
+src/page/scene.js
+tools/conformance-typora.mjs
+tools/fly-animation.mjs
+tools/frame-budget.mjs
+tools/page-diff.mjs
+tools/render-golden.mjs
+tools/screen-cycle.mjs
+tools/viewport-adapt.mjs
+tools/wx-smoke.mjs
+test/viewport-style-cache.test.mjs
+tools/check-performance-fixture.mjs
+tools/game-frame-budget.mjs
+tools/layout-replay.mjs
+tools/prepare-performance.mjs
+tools/verify-performance.mjs
+```
+
+`out/`、`verify-output/`、`node_modules/`、`layout-kernel/target/` 是本地验证产物，不提交。
+
+## 2. 已完成的实现
+
+### 2.1 绘制样式缓存
+
+- `src/page/css.js` 新增 `createViewportStyleCache()`。
+- `src/page/boot.js` 为每次 boot 建立 `WeakMap`，以计算样式对象身份、viewport 宽高为键，缓存绘制端可直接使用的样式转换结果。
+- 计算样式对象因级联、class 或属性变化而替换时自然失效；resize 改变宽高时失效。
+- `__typoraDisableSceneStyleCache === true` 只用于 A/B 基线关闭缓存；默认开启。
+- 相对字号缓存也改为同时校验计算样式对象身份和 viewport，避免旧的按节点永久缓存污染 resize 或级联变化。
+- `test/viewport-style-cache.test.mjs` 覆盖同一对象命中、viewport 变化、对象替换和显式 clear。
+
+### 2.2 局部布局、脏源诊断和增量收集
+
+- `compat/src/ui/tree.js` 区分真正的 layout source 与祖先的 aggregate dirty 标记；新增 fixed/absolute 浮层时，父级只作聚合脏，新增节点才是布局源。
+- `layoutPlan()` 返回布局源标签，`src/page/boot.js` 将其记录到 `lastFrame.layoutKind/layoutWho/layoutSources`，并保留 full/scoped 的计数。
+- `src/page/scene.js` 对 fixed 子树做局部 recollect；运行时子树替换后若旧 item 已脱离 rendering root，则走 `fullCollect()`，避免残留绘制节点。祖先检查限定在传入 root 内，避免把 `html` 外层误判为脱离。
+- `src/layout/rust-backend.js` 修正 delta layout 的时间归属，记录 `buildMs/kernelMs/applyMs/containerMs/upserts/nodes`；容器查询需要时最多收敛三趟。
+- `lastFrame` 增加同步布局是否发生、作用域数、来源和类型。微信诊断日志增加 full/scoped layout、sync layout、游戏回调和 Typora 合成耗时。
+- timer 和 elixir-count 的文字宽度变化仍然会触发布局；没有用“文本内容相同就跳过所有 reflow”的方式掩盖真实几何变化。
+
+### 2.3 Rust/WASM
+
+- `layout-kernel/src/layout.rs`：边距和内边距属性名使用静态键，减少热路径中的临时字符串分配。
+- `layout-kernel/src/style.rs`：`calc/min/max/clamp` 函数名用不分配小写副本的 ASCII 大小写无关前缀判断；增加混合大小写、`rem/em/%` 回归测试。
+- 已用 release 构建更新 `layout-kernel/dist/layout_kernel.wasm`。当前新 WASM SHA-256：`0d8c0c4b957960383abbd5fffe61ad64369206586475a14ad3b54b6ff09d3a75`。
+- 旧基线 `out/pre-edges.wasm` SHA-256：`7661d8955f64b421c9170565913b7b1b5cb2c4144493de118a3a80540a8fe171`。
+- 新旧 WASM 的实战 delta 回放输出逐请求、逐轮逐字节一致。
+
+### 2.4 验证管线
+
+- `tools/prepare-performance.mjs` 将当前 `src/`、`compat/src/` 和 WASM 复制到忽略的 `out/performance-fixtures/site`，只在隔离夹具中构建网页适配版；支持 `fast/render/full/battle`。
+- `tools/check-performance-fixture.mjs` 在测试前后核对源文件列表和 SHA-256，防止对旧 fixture 测量。
+- `tools/verify-performance.mjs` 增加 `fast`、`render`、`full` 三档，计时任务串行，渲染 conformance 可有界并行且有按源码/运行时表/黄金图/Chrome 版本的缓存。
+- `tools/conformance-typora.mjs` 支持 `--out` 和 `TYPORA_CONFORMANCE_JOBS=1..8`；`tools/render-golden.mjs` 支持可配置 ready timeout。
+- `game-frame-budget.mjs` 使用固定种子、交替 A/B 顺序、独立 raw timings、几何和卡牌状态检查；HUD 区域由采样时的 transformed `getBoundingClientRect()` 得到，要求非空且与 viewport 相交。像素门按同模式校准噪声，不允许 elixir 区域出现超出校准的差异。
+- `tools/layout-replay.mjs` 可以自动捕获皇战真实 delta 请求并保存 `.payloads.json`，也可以用 `--input` 复用；提供逐 payload、逐 round 的输出比较和 raw timings。没有 `--compare` 时 `outputEquivalent` 为 `null`，不会把未比较误报成等价。
+- `tools/wx-smoke.mjs` 现在在 bundle 执行前开始启动窗口采样；`TYPORA_WX_TRACE=1` 时还收集 `[typora-perf]`、`[typora-perf-spike]` 和布局 trace。稳定窗口仍是等待 3.5 秒后另采 180 个 rAF 间隔。
+
+### 2.5 文件变更索引
+
+| 文件 | 本轮职责 |
+| --- | --- |
+| `compat/src/ui/tree.js` | layout source/aggregate dirty 区分、scoped layout source 标签、局部布局计划与脏标记行为 |
+| `src/page/boot.js` | viewport 样式/相对字号缓存接线、full/scoped/sync layout 诊断、微信 perf 日志、加载页生命周期字段 |
+| `src/page/css.js` | `createViewportStyleCache()` |
+| `src/page/scene.js` | scoped recollect、detached item 的 full collect 回退、静态段清理 |
+| `src/layout/rust-backend.js` | delta build/kernel/apply/container 计时与容器收敛 pass |
+| `layout-kernel/src/layout.rs` | edges 热路径静态属性键 |
+| `layout-kernel/src/style.rs` | CSS math function 无分配 ASCII case-insensitive 识别与测试 |
+| `layout-kernel/dist/layout_kernel.wasm` | Rust release 产物，必须和内核源码一起处理 |
+| `test/viewport-style-cache.test.mjs` | 新样式缓存单测 |
+| `package.json` | 新增单测文件和 `bench:layout-replay`、`bench:game-frame`、三档 `verify:perf` script |
+| `tools/prepare-performance.mjs` | 隔离 fixture 构建，支持 fast/render/full/battle |
+| `tools/check-performance-fixture.mjs` | fixture 与当前源码/WASM SHA-256 equality gate |
+| `tools/verify-performance.mjs` | 串行性能 suite、分档、报告和 fixture 前后检查 |
+| `tools/game-frame-budget.mjs` | 固定 seed 皇战 A/B、HUD transformed rect、几何/牌态/像素/尾延迟门 |
+| `tools/layout-replay.mjs` | 皇战真实 delta 捕获、payload 保存、旧新 WASM 逐轮逐请求输出等价和 raw timing |
+| `tools/wx-smoke.mjs` | wx mock 双窗口采样；当前 sampler 在 bundle 执行前启动，trace 可选 |
+| `tools/conformance-typora.mjs` | `--out`、有界 render worker、源码/浏览器版本缓存、错误退出码 |
+| `tools/render-golden.mjs` | 可配置 render ready timeout、render error 进入结果 |
+| `tools/fly-animation.mjs`、`frame-budget.mjs`、`page-diff.mjs`、`screen-cycle.mjs`、`viewport-adapt.mjs` | 支持 `TYPORA_TEST_SITE`，让所有性能/正确性门使用隔离 fixture |
+| `README.md`、`docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md`、`docs/WX-MINIGAME.md`、`docs/WX-DIRECT-ICON-ISSUE.md`、`docs/RENDER-PERF-GOAL.md` | 基线、方法、wx 限制、直绘状态和交接口径更新 |
+
+## 3. 已验证数字
+
+### 3.1 完整浏览器门
+
+完整报告：`verify-output/performance/full-2026-12-14T17-37-03-654Z.json`，运行时间 389.7 秒，**26/26 通过**，前后 fixture 源核对均通过（40 个文件）。报告生成时的主要结果：
+
+| 门 | 结果 |
+| --- | --- |
+| unit tests | 134/134 |
+| runtime layout | 136/136 |
+| conformance | 136/136 |
+| pixel probes | 69/69 |
+| layer equivalence | 0 差异 |
+| page diff（羊，800×997 / 1440×900） | 0.29% / 0.26% |
+| stress（400 节点，1440×900，动画/滤镜/文本，原版/Typora 各 360 帧） | p99 约 20.3 / 20.4ms；两边均无 >25ms 间隔 |
+| wx-smoke 稳态门 | 羊、砖、果均 PASS；各稳定窗口 180 帧，p99 <60ms |
+
+注意：这份完整报告生成于本次 `wx-smoke` 启动采样改为“bundle 执行前开始”之前。它仍是完整门的最后一份 26/26 证据，但修改 `tools/wx-smoke.mjs` 后应重新跑 full，不能把旧报告当作新采样器的完整回归。
+
+### 3.2 皇战样式缓存 A/B
+
+报告：`verify-output/performance/clash-frame-2026-12-14T17-38-05-091Z.json`。Chrome headless/SwiftShader，390×844，固定 seed `1592594996`，六轮交替，每种模式 1080 个采样帧。该报告的所有 correctness gate 均通过：scene、geometry、layout geometry、card state、no full layouts、HUD pixels。
+
+| 指标 | 无缓存 | 样式缓存 | 变化 |
+| --- | ---: | ---: | ---: |
+| collect p50 | 2.7ms | 1.9ms | -29.6% |
+| frame p50 | 4.6ms | 3.9ms | -15.2% |
+| frame p90 | 6.1ms | 5.6ms | -8.2% |
+| frame p99 | 14.6ms | 12.8ms | -12.3% |
+| frame max | 40.9ms | 28.7ms | |
+| interval p99 | 20.4ms | 20.2ms | |
+| cache hits | 0 | 81,660 / 92,442 lookups（88.3%） | |
+
+稳态布局源仍是 `b#timer → header.battle-top`（28 nodes、4 upserts）和 `b#elixir-count → div.battle-bottom`（60 nodes）；两模式没有 full layout，几何与 HUD 像素门相同。此前更早报告中的 `4.5→3.4ms`、`15.2→10.4ms` 是较早成功测量，不是本轮最终 17:38 报告的数字。
+
+### 3.3 Rust delta replay
+
+现场捕获报告：`verify-output/performance/layout-replay-2026-12-14T17-46-47-543Z.json`，输入：`verify-output/performance/layout-replay-2026-12-14T17-46-47-543Z.payloads.json`。
+
+- 自动捕获到 20 条请求；请求中包含 title/deck/battle 路径和精确 60-upsert 的 elixir 请求（index 19，tree `t9`，`reset:true`）。
+- `--compare out/pre-edges.wasm --rounds 200`：两版本共比较 4,040 个 payload-round 组合，`outputEquivalent=true`。
+- 精确 60-upsert 请求 index 19：新 WASM p50/p90/p99 `6.875/8.492/10.906ms`；旧 WASM `9.125/12.019/14.211ms`。
+- 同一输入再次 `--rounds 200` 的复测报告 `layout-replay-2026-12-14T17-50-48-939Z.json` 仍逐字节等价，60-upsert p50/p90/p99 为新 `6.352/7.314/11.264ms`、旧 `8.353/9.864/13.474ms`。这是主机调度噪声下的复测范围，不应把一次 p99 当成跨机器固定常数。
+- `layout-replay-2026-12-14T17-48-29-726Z.json` 只使用新 WASM，故 `outputEquivalent:null`；这是工具预期行为，不是失败。
+- 旧的 `verify-output/performance/layout-replay-final.json` 在修正精确 `upserts===60` 聚合前生成；其 index-18 单项原始数据可参考，但 pooled target60 不能引用。
+
+### 3.4 微信 mock 启动与稳态
+
+完整门旧采样（报告：`wx-sheep-sheep-2026-12-14T17-43-05-056Z.json`、`wx-brick-breaker-2026-12-14T17-43-18-937Z.json`、`wx-fruit-ninja-2026-12-14T17-43-33-225Z.json`）的 transition 是在 `__typora.lastFrame` 出现后才开始，稳态前等待 3.5 秒：
+
+| 游戏 | transition p99/max | steady p99/max | ≥60ms transition |
+| --- | ---: | ---: | ---: |
+| sheep-sheep | 20.3 / 20.6ms | 20.5 / 20.7ms | 0 |
+| brick-breaker | 40.3 / 60.0ms | 20.4 / 21.0ms | 2 |
+| fruit-ninja | 20.5 / 20.7ms | 20.2 / 20.4ms | 0 |
+
+为避免漏掉 bundle 执行、首个 forced layout 和首帧编译，当前 `wx-smoke.mjs` 已改为在页面 init script 中先装 rAF sampler，再加载游戏 bundle。带 `TYPORA_WX_TRACE=1` 的砖块报告为 `wx-brick-breaker-2026-12-14T17-58-23-324Z.json`：
+
+- transition `p50/p90/p99/max = 20/40/359.9/600.1ms`，11 个间隔 ≥60ms；这是包含最早启动阶段的新口径，不能与旧 transition 数字直接横比。
+- steady `p50/p90/p99/max = 20/20.1/20.4/20.6ms`，0 个间隔 ≥60ms，报告 PASS。
+- trace 确实看到一次约 330 节点的 full layout：采样 paint 记录约 `frameMs=89ms`、`layoutMs=74ms`，delta trace 约 `buildMs=24ms`、`kernelMs=20ms`、`containerMs=27ms`。这说明启动/加载页转换仍是主要热点之一。
+- 同一 trace 的游戏回调 `gameMax` 约 7ms；因此这次证据支持“至少一次慢帧由 Typora full layout/容器收敛造成”，但不能把所有启动窗口间隔都归因给这一帧。初始强制布局、GPU 编译和浏览器调度仍需分开测量。
+
+## 4. 已否决或撤回的实验
+
+1. **跳过相同 inline style 写入**：六轮 A/B 的 frame median 曾约 `4.5→2.6ms`（-42.2%），collect median 约 `2.7→0.8ms`，但 frame p99 `15.0→17.2ms`（+14.7%），并且 elixir bar 出现可重复的 1,717 像素差异。已撤回，不要重新启用或把这组数字当最终收益。
+2. **dirty-node index 实验**：早期 A/B 没有可靠地走到 indexed build，不能作为性能结论，已放弃。
+3. **改变 timer/elixir 的布局触发**：文字宽度真实改变，会改变几何；保留 reflow。
+4. **降低 DPR/backing 分辨率或隔帧上传**：违反画质约束，未启用。微信直绘继续使用真实 `pixelRatio`。
+5. **把浏览器 mock 结果当成真机结论**：不允许。mock 只验证真实小游戏包和 wx 分支在 Chrome 宿主下的行为；模拟器、真机、DPR/120Hz 连续帧和锐度仍需独立证据。
+
+## 5. WeChatIDE 状态与 blocker
+
+本会话已完成 skill status 授权，随后 `check_wechatide_status --skill-version 0.4.2` 返回：
+
+- `versionRelation=equal`
+- `loginExpired=true`
+- CLI token 不要求；MCP token 由工具管理
+
+已触发登录窗口，但扫码登录任务在本会话末尾尚未形成可用的登录状态；因此没有新增模拟器截图、控制台、连续帧或真机结论。新会话应重新按 WeChatIDE 的登录流程执行 login，成功后再打开项目并按对应场景流程验证。不要因为浏览器 mock PASS 就宣称微信设备性能通过。
+
+## 6. 复现命令
+
+在 PowerShell 中执行，先设置本机 Chrome：
+
+```powershell
+cd D:\Projects2027\lowpoly-game\typora
+$env:CHROME = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+```
+
+准备隔离夹具并核对：
+
+```powershell
+node tools/prepare-performance.mjs full
+$env:TYPORA_TEST_SITE = (Resolve-Path 'out/performance-fixtures/site').Path
+node tools/check-performance-fixture.mjs
+```
+
+完整门（当前启动采样器改动后必须重新跑一次）：
+
+```powershell
+Remove-Item Env:TYPORA_TEST_SITE -ErrorAction SilentlyContinue
+node tools/verify-performance.mjs full
+```
+
+`verify-performance` 会自己设置隔离 `TYPORA_TEST_SITE`。报告会写到 `verify-output/performance/full-*.json` 和 `latest-full.json`。
+
+单独跑皇战 A/B：
+
+```powershell
+$env:TYPORA_TEST_SITE = (Resolve-Path 'out/performance-fixtures/site').Path
+$env:TYPORA_FRAME_TRIALS = '6'
+$env:TYPORA_FRAME_SEED = '1592594996'
+node tools/game-frame-budget.mjs
+```
+
+捕获并回放真实布局请求：
+
+```powershell
+$env:TYPORA_TEST_SITE = (Resolve-Path 'out/performance-fixtures/site').Path
+node tools/layout-replay.mjs --compare out/pre-edges.wasm --rounds 200
+```
+
+复用已有输入时直接用 `node` 最稳妥（Windows 下不要依赖 npm PowerShell shim 转发参数）：
+
+```powershell
+node tools/layout-replay.mjs `
+  --input verify-output/performance/layout-replay-2026-12-14T17-46-47-543Z.payloads.json `
+  --compare out/pre-edges.wasm --rounds 200
+```
+
+只测新 WASM 时：
+
+```powershell
+node tools/layout-replay.mjs `
+  --input verify-output/performance/layout-replay-2026-12-14T17-46-47-543Z.payloads.json `
+  --rounds 3
+```
+
+此时报告的 `outputEquivalent` 应为 `null`，这是因为没有提供比较 WASM。
+
+当前 wx trace：
+
+```powershell
+$env:TYPORA_TEST_SITE = (Resolve-Path 'out/performance-fixtures/site').Path
+$env:TYPORA_WX_TRACE = '1'
+node tools/wx-smoke.mjs brick-breaker
+node tools/wx-smoke.mjs sheep-sheep
+node tools/wx-smoke.mjs fruit-ninja
+Remove-Item Env:TYPORA_WX_TRACE -ErrorAction SilentlyContinue
+```
+
+## 7. 新会话的下一步顺序
+
+1. 读本文和三份主文档，确认 `git status`；不要清理或覆盖现有未提交改动。
+2. 用当前 `wx-smoke.mjs` 重新跑三款 mock，确认“bundle 前启动窗口”采样没有语法/时序回归；随后跑 `npm test`。
+3. 跑 `node tools/verify-performance.mjs full`，以新 sampler 生成新的完整报告；把新报告中的真实数字回填 `PERFORMANCE.md`、`WX-PERFORMANCE.md` 和 README，避免混用旧 transition 口径。
+4. 继续拆解打砖块启动：分别记录 bundle/forced full layout、loading 节点摘除、容器查询收敛、GPU 编译和游戏回调；不要仅凭一个 60ms rAF 间隔做优化。
+5. 若优化布局，优先检查约 330 节点 full request 的 JS build/signature scan 与 container pass；每个改动都要保持 full correctness gate、HUD 像素和 page diff。
+6. WeChatIDE 登录成功后，按 skill scene 打开**当前允许验证的 Typora 项目**，再做模拟器截图、控制台和交互证据；仍不要改 `minigame-1`，除非用户另行要求同步。
+7. 只有用户明确要求时才 commit/push；本轮没有发布动作。
+
+## 8. 建议的新会话开场文本
+
+可将下面这段直接发给新会话：
+
+> 请在 `D:\Projects2027\lowpoly-game\typora` 继续 Typora 性能优化。先完整阅读 `docs/PERF-HANDOFF-2026-12-15.md`、`docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md`、`docs/RENDER-PERF-GOAL.md`，保留当前所有未提交改动，不碰 `games/` 和 `minigame-1`。先按交接第 7 节重新验证当前 `wx-smoke` 启动采样器，再跑完整门并用最新报告校正文档；然后继续定位约 330 节点启动 full layout。所有结论必须有可复现 A/B、tail latency 和正确性门证据，不降低 DPR/分辨率，也不要 commit/push/同步，除非我另行要求。
+
+## 9. 本轮续作进展（2026-12-15，本地）
+
+- **WechatIDE**：`wechatide -c OpenCode auth` 授权成功，`check_wechatide_status --skill-version 0.4.2` 返回 `versionRelation=equal`、`loginExpired=false`（当前用户已登录）。`minigame-1` 以 reuse 打开窗口，`simulator_refresh` 后截图/控制台取证：lobby → 羊了个羊 → 教程确认 → 点一张亮牌，控制台无 error，卡槽计数 0/7→1/7，天空/草地/沙地像素采样正常。注意该工程包内仍是旧 `shared/typora.js` 与旧 `layout_kernel.wasm.br`（未同步本轮改动）；旧包点牌后卡槽占位移动但牌面图标未显示，需在允许同步当前 Typora 构建后复核。未修改 `minigame-1`。
+- **完整门（优化前，新 sampler）**：`full-2026-12-14T18-33-14-726Z.json`，26/26，424.0s；三款 wx-smoke 均 PASS（transition 羊 20/20.1/80/980ms、砖 20/40/379.9/580.1ms、果 20/20.1/299.8/1180ms）。
+- **本轮新增优化（仍在工作树，未 commit/push）**：
+  - `src/page/boot.js`：仅在编译产物存在 `@container` 规则时注册 `afterLayout` 容器尺寸登记；无规则页面跳过整树样式扫描（brick 启动 trace containerMs 14–18→0、加载页摘除 16→0）。
+  - `compat/src/boot.js`：boot 期 raw 空白文本延后到整棵树建完后统一解析，避免 appendChild 反复失效父/祖先计算样式后的重复级联（profile 中 resolveComputedStyle inclusive 约 294→140ms）。
+  - `compat/src/ui/tree.js`：按活动选择器能力收敛计算样式失效（无结构伪类跳过 append/insert/remove 整树失效；仅 :first-child 时走首元素快路径；class/attr 仅在 :has/+/~ 存在时上溯）；brick 启动 forced layout upserts 343→10、加载页摘除 330→6，加载页摘除 trace 约 46→13–14ms。
+  - `src/text/measure.js`：xHeight/spaceWidth 按 font+spacing+variant+host 缓存。
+  - 文档已回填新数字；`docs/PERFORMANCE.md` 启动节与 `docs/WX-PERFORMANCE.md` 启动拆解有分段表。
+- **完整门（优化后）**：`full-2026-12-14T18-53-47-059Z.json`，26/26，635.5s（conformance 渲染缓存因运行时变更全量失效）；unit 134/134、conformance 136/136、pixel probes 69/69、page-diff 0.29%/0.26%、三款 wx-smoke PASS（transition 羊 20/20.1/60/980ms、砖 20/39.8/280/580ms、果 20/20.1/259.9/1080ms；steady p99 均 ≤20.5ms）。皇战最新 A/B：frame 中位 5.4→3.8ms、collect 3.3→1.9ms、p99 18.1→12.4ms。
+- **下一步**：首屏同步布局 build 仍约 111–151ms（文本度量 + 样式级联/内核）、kernel 约 29–52ms；渲染器浏览器 mock 一次性成本（createGLContext、shader program、首个组目标）与 getUniformLocation 延迟是后续分段。继续保持「不改游戏源码、不降画质、不 commit/push/同步 minigame-1」。

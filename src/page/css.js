@@ -70,6 +70,29 @@ function textOf(key, value) {
 
 const STYLE_CACHE = new WeakMap();
 
+/** Cache renderer-ready styles by computed-style identity and viewport. */
+export function createViewportStyleCache() {
+  const cache = new WeakMap();
+  return {
+    get(source, width, height, create, probe = null) {
+      if (source && typeof source === "object") {
+        const cached = cache.get(source);
+        if (cached && cached.width === width && cached.height === height) {
+          if (probe) probe.hits = (probe.hits || 0) + 1;
+          return cached.value;
+        }
+      }
+      const value = create();
+      if (source && typeof source === "object") cache.set(source, { width, height, value });
+      if (probe) probe.misses = (probe.misses || 0) + 1;
+      return value;
+    },
+    clear(source) {
+      if (source && typeof source === "object") cache.delete(source);
+    }
+  };
+}
+
 /**
  * @param {object} style 兼容层的计算样式
  * @returns {object} 渲染器可直接读的样式

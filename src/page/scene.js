@@ -532,6 +532,19 @@ export function createScenePainter({ renderer, viewport, styleOf, transformMatri
      * 这里把子树对应的 item 块替换掉，其余 item（菜单、按钮）原样复用。
      */
     const recollectScopes = (scopes) => {
+      // A removed node is no longer reachable while walking any planned scope,
+      // but its previously collected item can still sit between that scope's
+      // cached items. A full collect removes such detached items and their layer
+      // pixels; partial replacement would otherwise leave a visual ghost.
+      const attachedToRoot = (node) => {
+        let current = node;
+        while (current && current !== root) current = current.parentElement;
+        return current === root;
+      };
+      if (items.some((item) => !attachedToRoot(item.node))) {
+        fullCollect();
+        return;
+      }
       const removed = new Set();
       for (const scope of scopes) {
         if (!scope || scope === root) { fullCollect(); return; }

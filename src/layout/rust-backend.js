@@ -511,9 +511,11 @@ export function createRustBackend(options = {}) {
       // 任何不一致（内核报错/响应异常）都清掉 session 缓存并退回下方无状态全量路。
       if (typeof kernel.layoutDelta === 'function') {
         const state = sessionStateFor(root);
-        const startedAt = performance.now();
+        const trace = globalThis.__typoraLayoutTrace;
+        let buildMs = 0, kernelMs = 0, applyMs = 0, containerMs = 0, upserts = 0;
         try {
-          const runPass = () => {
+          const runPass = (checkContainers) => {
+            const started = trace ? performance.now() : 0;
             const delta = {
               cache: state.cache,
               upserts: [],
@@ -522,6 +524,7 @@ export function createRustBackend(options = {}) {
             };
             const req = buildRequest(root, viewport, { ...options, delta });
             const removals = state.sent ? [...delta.oldKeys].filter((p) => !delta.visited.has(p)) : [];
+            const built = trace ? performance.now() : 0;
             const response = kernel.layoutDelta({
               tree: state.tree,
               viewport: req.viewport,
@@ -529,30 +532,33 @@ export function createRustBackend(options = {}) {
               remove: removals,
               upsert: delta.upserts
             });
-            return { response, removals, visitedCount: delta.visited.size };
-          };
-          let pass = runPass();
-          const builtAt = performance.now();
-          if (!pass.response || pass.response.error) throw new Error((pass.response && pass.response.error) || 'delta 无响应');
-          applyBoxes(root, pass.response);
-          for (const p of pass.removals) state.cache.delete(p);
-          state.sent = true;
-          let laidAt = performance.now();
-          if (typeof options.afterLayout === 'function') {
-            for (let k = 0; k < 2; k++) {
-              if (!options.afterLayout(root)) break;
-              pass = runPass();
-              if (!pass.response || pass.response.error) throw new Error((pass.response && pass.response.error) || 'delta 无响应');
-              applyBoxes(root, pass.response);
-              for (const p of pass.removals) state.cache.delete(p);
-              laidAt = performance.now();
+            const laid = trace ? performance.now() : 0;
+            if (!response || response.error) throw new Error((response && response.error) || 'delta 无响应');
+            applyBoxes(root, response);
+            const applied = trace ? performance.now() : 0;
+            for (const p of removals) state.cache.delete(p);
+            state.sent = true;
+            const containerStart = trace && checkContainers ? performance.now() : 0;
+            const changed = checkContainers && typeof options.afterLayout === 'function' && options.afterLayout(root);
+            if (trace) {
+              buildMs += built - started;
+              kernelMs += laid - built;
+              applyMs += applied - laid;
+              containerMs += containerStart ? performance.now() - containerStart : 0;
+              upserts += delta.upserts.length;
             }
-          }
-          if (globalThis.__typoraLayoutTrace) {
-            globalThis.__typoraLayoutTrace.push({
-              buildMs: +(builtAt - startedAt).toFixed(2),
-              kernelMs: +(laidAt - builtAt).toFixed(2),
-              applyMs: +(performance.now() - laidAt).toFixed(2),
+            return { changed, visitedCount: delta.visited.size };
+          };
+          let pass = runPass(true);
+          if (pass.changed) pass = runPass(true);
+          if (pass.changed) pass = runPass(false);
+          if (trace) {
+            trace.push({
+              buildMs: +buildMs.toFixed(2),
+              kernelMs: +kernelMs.toFixed(2),
+              applyMs: +applyMs.toFixed(2),
+              containerMs: +containerMs.toFixed(2),
+              upserts,
               nodes: pass.visitedCount,
               delta: true
             });
