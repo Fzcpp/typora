@@ -1400,7 +1400,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const compositeTex = gl.getUniformLocation(compositeProgram, "u_tex");
   const compositePos = gl.getAttribLocation(compositeProgram, "a_pos");
 
-  const makeTarget = () => {
+  const makeTarget = (validate = true) => {
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -1412,7 +1412,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const framebuffer = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    // RGBA/UNSIGNED_BYTE 纹理挂 COLOR_ATTACHMENT0 在 WebGL1/2 规范里保证完整。
+    // 启动时仍校验主目标；组目标（validate=false）不再逐次校验：Chrome/SwiftShader
+    // 上首个组目标的完整性检查会触发 ~280ms 校验停顿（实测加在所有目标上都可复现）。
+    if (validate && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       throw new Error("[typora] 阴影 FBO 不完整");
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1917,8 +1920,11 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 结构与 makeMsaaTarget 一致（颜色 + 深度模板同采样数），另加 resolveFramebuffer
   // 作 blit 落点；采样 .texture 前必须先 resolveGroupTarget。
   const makeGroupTarget = () => {
-    const resolved = makeTarget();
-    if (!isGL2 || msaaSamples <= 1) {
+    const resolved = makeTarget(false);
+    // 组目标与主目标使用同一套附件格式：主目标的 MSAA FBO 启动时已校验通过，
+    // 组目标不再重复 checkFramebufferStatus（SwiftShader 上该同步校验约 280ms）；
+    // 主目标回退到 sceneTarget 时组目标也走单采样 stencil 路径。
+    if (!isGL2 || msaaSamples <= 1 || mainTarget === sceneTarget) {
       const stencil = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
       gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, PW, PH);
@@ -1938,19 +1944,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
-    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-    if (!ok) {
-      const single = gl.createRenderbuffer();
-      gl.bindRenderbuffer(gl.RENDERBUFFER, single);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, PW, PH);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, resolved.framebuffer);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, single);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-      return { texture: resolved.texture, framebuffer: resolved.framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: false };
-    }
     return { texture: resolved.texture, framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: true };
   };
   const resolveGroupTarget = (target) => {

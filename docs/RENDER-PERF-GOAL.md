@@ -4,14 +4,14 @@
 
 ## 0. 当前状态（2026-12-15）
 
-- **最新完整门**：`verify-output/performance/full-2026-12-14T21-07-20-529Z.json` — **26/26**（379.7s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.6ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 40/259.9/260ms，steady p99 20.4/20.4/20.5ms）。
-- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-14T21-08-24-145Z.json`，frame 中位 **3.7→2.7ms**、frame p99 **10.4→7.7ms**、collect 中位 **1.9→1.0ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
+- **最新完整门**：`verify-output/performance/full-2026-12-14T21-16-38-206Z.json` — **26/26**（562.7s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.6ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 40/240/220ms，steady p99 20.4/20.5/20.5ms）。
+- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-14T21-21-11-692Z.json`，frame 中位 **3.7→2.5ms**、frame p99 **11.2→7.5ms**、collect 中位 **2.0→0.9ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
 - **brick-breaker 启动拆解（浏览器 mock wx trace；基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json`）**：
   - 首屏同步布局（约 324 节点）：当前 build 约 **105–121ms**（其中 `measure` 约 100–118ms）、kernel 约 **25–28ms**（调度波动可到 ~32ms）、apply 1–3ms；`containerMs` 14–18ms→**0**（调度波动明显，需多次复测）。
   - 首帧 forced full layout（343 节点）：build 1–3ms、kernel 5–7ms、apply 1–2ms；delta upserts 343→**10**。
   - 加载页 3s 摘除（330 节点）：trace 合计约 **46→7–8ms**（build 1–2ms、kernel 5–6ms、container 0），upserts 330→**6**。
   - 浏览器 mock/SwiftShader 一次性宿主成本：`createGLContext` 约 195–376ms、shader `program` 约 132–199ms、首帧首个组目标 `makeTarget` 约 285ms（首帧 draw 约 310–354ms）；仅作 JS/渲染器层测量线索，不代表微信设备。游戏回调曾出现一次 `gameCb=47ms`。
-- **已落地**：直绘 P0（深度/剔除初值、VAO null 索引恢复）、viewport-resolved scene style cache、局部 layout/collect、容器登记按需、boot 空白文本延后解析、结构/样式失效收敛、字体度量缓存、验证管线（verify-performance、wx-smoke 双窗口 trace 等）。详见 `docs/PERFORMANCE.md` 与 `docs/WX-PERFORMANCE.md`。
+- **已落地**：直绘 P0（深度/剔除初值、VAO null 索引恢复）、viewport-resolved scene style cache、局部 layout/collect、容器登记按需、boot 空白文本延后解析、结构/样式失效收敛、字体度量缓存、Rust session/样式/长度缓存、渲染器模糊 shader 惰性化与组目标 FBO 校验去除、验证管线（verify-performance、wx-smoke 双窗口 trace 等）。详见 `docs/PERFORMANCE.md` 与 `docs/WX-PERFORMANCE.md`。
 - **第 1 轮（2026-12-15）**：CSS 右端复合选择器规则索引落地（brick 启动 profile：matches 自身 ~35→14ms、resolveComputedStyle 自身 ~21→17ms）。核实文本测量下限：brick 首屏约 103 次唯一 (font,text) 未命中≈100ms，由 headless Chrome 首次字形整形主导；按字体分画布池实测无净收益并已回退。完整门 26/26 通过。
 - **第 2 轮（2026-12-15）**：Rust session 热路径落地（preorder Vec、原位 upsert、reset preorder 快速接管、借用 `&str` 的 children/path_index；WASM SHA-256 `5a6cba73…`）。`layout-replay` 20 payloads×200 轮 `outputEquivalent=true`：60-node p50 6.527→5.902ms、pooled mean 5.092→4.513ms、reset payload 0 2.717→1.607ms。brick trace 首屏 kernel 25–28ms、加载页摘除 7–8ms、后续 full-tree kernel 5–7ms。完整门 26/26 通过。
 - **第 3 轮（2026-12-15）**：Rust Engine 样式热字段缓存落地（每节点 display/position/非 em fontSize 与 display_none/out_of_flow/flex/grid 布尔标志只解析一次；WASM SHA-256 `50393d19…`）。原生 bench payload9 run 20.045→16.045ms、payload19 4.459→3.781ms；`layout-replay` 对第 2 轮 wasm `outputEquivalent=true`：60-node p50 6.094→4.986ms（−18.2%）、p99 6.833→5.745ms，pooled p90 19.014→15.546ms、p99 27.111→22.677ms。完整门 26/26 通过。
@@ -21,6 +21,7 @@
 - **第 7 轮（2026-12-15）**：Rust 热长度预解析落地（`StyleLengths` 19 键一次解析，%/em 动态 fallback；WASM SHA-256 `0e96faf0…`）。`layout-replay` 对第 6 轮 wasm `outputEquivalent=true`：60-node p50 2.800→2.559ms（−8.6%）、p99 3.289→3.049ms，pooled p90 8.667→8.130ms、p99 13.768→12.948ms。完整门 26/26 通过。
 - **第 8 轮（2026-12-15）**：Rust flex 主轴 `clamp_main_size` 改走 Engine 缓存，marginTop/Bottom 与 gridAuto*/gridTemplateAreas 补键预取落地（WASM SHA-256 `3d53423e…`）。`layout-replay` 对第 7 轮 wasm `outputEquivalent=true`：60-node p50 2.563→2.463ms（−3.9%）、p90 2.830→2.670ms、p99 3.988→3.713ms；pooled p90 8.089→7.808ms、p99 13.341→12.802ms。完整门 26/26 通过。
 - **第 9 轮（2026-12-15）**：Rust CachedLength 增加 Percent/Em/Rem 系数缓存与 lineHeight 预分类（WASM SHA-256 `47669540…`）。`layout-replay` 对第 8 轮 wasm `outputEquivalent=true`：60-node p50 2.509→2.448ms（−2.4%）、p90 2.673→2.624ms、p99 2.982→3.014ms，pooled p90 7.896→7.670ms、p99 12.772→12.423ms。内核收益已递减；渲染器启动慢点定位为首个组目标的 checkFramebufferStatus 停顿（.crt/.shell 都触发组），下轮转渲染器启动安全优化。完整门 26/26 通过。
+- **第 10 轮（2026-12-15）**：渲染器组目标 FBO 校验去除（`makeTarget(validate=false)` 用于组目标，启动目标继续校验；MSAA/单采样由同格式主目标的有效性保证）。brick 浏览器 mock 慢 GL 调用（≥5ms）合计 395–467ms→130–153ms，`checkFramebufferStatus` 278–333ms 停顿消失；完整门 26/26 通过（conformance 缓存因渲染源码变更全量失效，562.7s）。下一目标：评估 `KHR_parallel_shader_compile` 异步编译与首次使用等待。
 - **微信侧**：WechatIDE CLI 已授权登录（`versionRelation=equal`、`loginExpired=false`）；`minigame-1` 仍是旧包，已在模拟器完成 lobby→羊了个羊→教程确认→点亮牌主路径截图/控制台/pixel 取证（无 error，卡槽计数 0/7→1/7；旧包卡槽图标未显示待复核），**未同步当前 Typora 源码**。浏览器 mock、模拟器、真机三层结论不可互相替代。
 - **提交状态**：远程 `Fzcpp/typora` main 已含 `a361635`；根仓 gitlink 已推 `72da80c`。之后日常迭代只提交/推送 typora 子仓库，**不自动 bump 根仓 gitlink**（发布节点由用户点名）。
 
