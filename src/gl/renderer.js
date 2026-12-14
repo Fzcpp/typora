@@ -571,6 +571,63 @@ function program(gl, vertexSource, fragmentSource, fragmentSourceGL1 = null) {
   return result;
 }
 
+// 启动期同时链接多个 program：开启 KHR_parallel_shader_compile 后先全部 link，
+// 再统一等 COMPLETION_STATUS_KHR；浏览器/驱动可并行编译多份 shader。没有该扩展
+// 的环境退回逐个同步 program()，行为与原先一致。
+function programBatch(gl, specs) {
+  const parallel = typeof gl.getExtension === "function" ? gl.getExtension("KHR_parallel_shader_compile") : null;
+  if (!parallel) return specs.map(([vertexSource, fragmentSource, fragmentSourceGL1]) => program(gl, vertexSource, fragmentSource, fragmentSourceGL1));
+  const isGL2Context = typeof gl.blitFramebuffer === "function" && typeof gl.renderbufferStorageMultisample === "function";
+  let perGl = shaderCache.get(gl);
+  if (!perGl) {
+    perGl = new Map();
+    shaderCache.set(gl, perGl);
+  }
+  const freshlyCompiled = [];
+  const shaderFor = (type, source) => {
+    const key = type + "\u0000" + source;
+    let shader = perGl.get(key);
+    if (!shader) {
+      shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      perGl.set(key, shader);
+      freshlyCompiled.push(shader);
+    }
+    return shader;
+  };
+  const entries = [];
+  for (const [vertexSource, fragmentSource, fragmentSourceGL1] of specs) {
+    const vertex = isGL2Context ? vertexSource : toGLSL1(vertexSource, "vertex");
+    const fragment = isGL2Context ? fragmentSource : (fragmentSourceGL1 || toGLSL1(fragmentSource, "fragment"));
+    const result = gl.createProgram();
+    gl.attachShader(result, shaderFor(gl.VERTEX_SHADER, vertex));
+    gl.attachShader(result, shaderFor(gl.FRAGMENT_SHADER, fragment));
+    gl.linkProgram(result);
+    entries.push(result);
+  }
+  const completion = parallel.COMPLETION_STATUS_KHR || 0x91B1;
+  let pending = true;
+  while (pending) {
+    if (typeof gl.isContextLost === "function" && gl.isContextLost()) throw new Error("[typora] 上下文丢失，program 链接中断");
+    pending = false;
+    for (const result of entries) {
+      if (!gl.getProgramParameter(result, completion)) { pending = true; break; }
+    }
+  }
+  for (const shader of freshlyCompiled) {
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      throw new Error("[typora] shader 编译失败: " + gl.getShaderInfoLog(shader));
+    }
+  }
+  for (const result of entries) {
+    if (!gl.getProgramParameter(result, gl.LINK_STATUS)) {
+      throw new Error("[typora] program 链接失败: " + gl.getProgramInfoLog(result));
+    }
+  }
+  return entries;
+}
+
 export function isTransparent(color) {
   const text = String(color || "").trim().toLowerCase();
   if (!text || text === "transparent") return true;
@@ -1007,7 +1064,19 @@ export function createRectRenderer(gl, width, height, options = {}) {
     pollGpuQueries();
   };
 
-  const shader = program(gl, VERTEX, FRAGMENT);
+  // 启动期 7 个常用 program 一起提交链接，再用 KHR_parallel_shader_compile 等完成；
+  // 避免逐个 program() 同步卡在 shader/link 编译上。
+  const [
+    shader, polyShader, insetShader, texProgram, gradProgram, compositeProgram, shadowBlitProgram
+  ] = programBatch(gl, [
+    [VERTEX, FRAGMENT],
+    [POLY_VERTEX, POLY_FRAGMENT],
+    [VERTEX, INSET_FRAGMENT],
+    [VERTEX, TEXTURE_FRAGMENT],
+    [VERTEX, GRADIENT_FRAGMENT],
+    [FULLSCREEN_VERTEX, COMPOSITE_FRAGMENT],
+    [SHADOW_BLIT_VERTEX, SHADOW_BLIT_FRAGMENT]
+  ]);
   const buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
@@ -1028,7 +1097,6 @@ export function createRectRenderer(gl, width, height, options = {}) {
   gl.enable(gl.BLEND);
   applyBlend();
 
-  const polyShader = program(gl, POLY_VERTEX, POLY_FRAGMENT);
   const polyColor = gl.getUniformLocation(polyShader, "u_color");
   const polyMatrix = gl.getUniformLocation(polyShader, "u_matrix");
   const polyOrigin = gl.getUniformLocation(polyShader, "u_origin");
@@ -1036,7 +1104,6 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const polyPoints = [0, 1, 2, 3].map((index) => gl.getUniformLocation(polyShader, "u_p" + index));
   const polyPos = gl.getAttribLocation(polyShader, "a_pos");
 
-  const insetShader = program(gl, VERTEX, INSET_FRAGMENT);
   const insetRect = gl.getUniformLocation(insetShader, "u_rect");
   const insetColor = gl.getUniformLocation(insetShader, "u_color");
   const insetOpacity = gl.getUniformLocation(insetShader, "u_opacity");
@@ -1055,7 +1122,6 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const insetOrigin = gl.getUniformLocation(insetShader, "u_origin");
   const insetCanvas = gl.getUniformLocation(insetShader, "u_canvas");
 
-  const texProgram = program(gl, VERTEX, TEXTURE_FRAGMENT);
 
   /* ---------------- backdrop-filter: blur ---------------- */
   // 模糊程序（backdrop-filter 与 box-shadow 大半径）分开惰性链接：首屏只用其中
@@ -1335,7 +1401,6 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
-  const gradProgram = program(gl, VERTEX, GRADIENT_FRAGMENT);
   const gradRect = gl.getUniformLocation(gradProgram, "u_rect");
   const gradSize = gl.getUniformLocation(gradProgram, "u_size");
   const gradKind = gl.getUniformLocation(gradProgram, "u_kind");
@@ -1396,7 +1461,6 @@ export function createRectRenderer(gl, width, height, options = {}) {
   gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
 
-  const compositeProgram = program(gl, FULLSCREEN_VERTEX, COMPOSITE_FRAGMENT);
   const compositeTex = gl.getUniformLocation(compositeProgram, "u_tex");
   const compositePos = gl.getAttribLocation(compositeProgram, "a_pos");
 
@@ -2193,7 +2257,6 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 合成，一帧几百次 FBO 绑定/绘制，实测把 20ms 的预算顶到 40ms（掉到 25fps）。
   // 阴影只由「盒子几何 + 圆角 + 颜色/模糊/spread/偏移 + 变换」决定，与帧内容无关，
   // 所以渲染一次后把支撑集裁出来缓存；命中时只贴一张小纹理。
-  const shadowBlitProgram = program(gl, SHADOW_BLIT_VERTEX, SHADOW_BLIT_FRAGMENT);
   const shadowBlitRect = gl.getUniformLocation(shadowBlitProgram, "u_rect");
   const shadowBlitCanvas = gl.getUniformLocation(shadowBlitProgram, "u_canvas");
   const shadowBlitTex = gl.getUniformLocation(shadowBlitProgram, "u_tex");
