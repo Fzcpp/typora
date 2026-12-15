@@ -1576,7 +1576,11 @@ function localRootCandidate(node, box) {
   } else {
     const display = localStyleText(style.display) || 'block';
     if (display.startsWith('inline')) return null;
-    if ((flexParent || gridParent) && minWidthAuto) return null;
+    // flex 主轴上的 min-width:auto 是内容最小尺寸；交叉轴（flex column 的 width）不是。
+    const flexDirection = localStyleText(parentStyle.flexDirection) || 'row';
+    const flexMainAxisRow = flexDirection === 'row' || flexDirection === 'row-reverse';
+    if (gridParent && minWidthAuto) return null;
+    if (flexParent && flexMainAxisRow && minWidthAuto) return null;
     if (LOCAL_CONTENT_KEYWORD_RE.test(localStyleText(widthValue))) return null;
   }
   // 合成根把包含块换成了视口：百分比 padding 会按不同基准解析，直接排除。
