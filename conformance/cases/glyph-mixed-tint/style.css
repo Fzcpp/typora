@@ -1,0 +1,13 @@
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/24px Arial, sans-serif; }
+.stage { width: 600px; }
+.row { box-sizing: border-box; width: 600px; margin: 0 0 10px; padding: 6px 10px; background: #111827; font: 700 30px/42px "Microsoft YaHei", Arial, sans-serif; }
+.tint1 { color: #4d8dff; }
+.tint2 { color: #ffb03a; }
+.tint3 { color: #e6edf3; }
+.red { color: #ff5a6e; }
+.green { color: #35e0a0; }
+.blue { color: #38bdf8; }
+.effects { font-size: 28px; line-height: 42px; }
+.stroke { color: #f2f7ef; -webkit-text-stroke: 1.5px #40e0ff; }
+.shadow { color: #ffb03a; text-shadow: 2px 2px 0 #2d6cdf; margin-left: 16px; }
+.emoji { font-family: "Segoe UI Emoji", "Microsoft YaHei", Arial, sans-serif; font-size: 30px; color: #e6edf3; }

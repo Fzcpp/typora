@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>typora · dynamic-layout</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+  <header id="hud" class="hud">
+    <div id="hud-clock" class="hud-clock">
+      <span class="hud-label">TIME</span>
+      <b id="hud-timer" class="hud-timer">2:55</b>
+    </div>
+  </header>
+  <header id="hud-bad" class="hud-bad">
+    <div id="hud-bad-clock" class="hud-bad-clock">
+      <span class="hud-label">BAD</span>
+      <b id="hud-bad-timer" class="hud-timer">2:55</b>
+    </div>
+  </header>
+  <main class="stage">
+    <div id="same-width" class="mono same-width">1111</div>
+    <div id="width-change" class="mono width-change">1111</div>
+    <div id="empty-host" class="empty-host"></div>
+    <ul id="list" class="list">
+      <li class="item">A</li>
+      <li class="item">B</li>
+      <li class="item">C</li>
+    </ul>
+    <div id="hidden-wrap" class="hidden-wrap">
+      <div id="hidden-card" class="hidden-card">Hidden</div>
+    </div>
+    <div id="class-target" class="class-target">Class</div>
+    <div id="attr-host" class="attr-host"><span id="attr-target" class="attr-target" data-state="off">Attr</span></div>
+    <div id="pseudo-wrap" class="pseudo-wrap"><div id="pseudo-target" class="pseudo-target">Pseudo</div></div>
+    <div id="query-target-1" class="query-item">Query</div>
+    <div id="query-list" class="query-list"><span class="q-hot">q1</span></div>
+    <div id="bg-target" class="bg-target">BG</div>
+    <div id="var-host" class="var-host"><div id="var-child" class="var-child">VAR</div></div>
+    <div id="reattach-box" class="reattach-box">Reattach</div>
+  </main>
+</body>
+</html>

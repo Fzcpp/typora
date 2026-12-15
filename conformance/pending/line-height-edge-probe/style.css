@@ -1,0 +1,18 @@
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/24px Arial, "Microsoft YaHei", sans-serif; }
+.stage { width: 560px; }
+.row { box-sizing: border-box; width: 560px; margin: 0 0 9px; padding: 4px 8px; background: #162820; border: 1px solid #26333f; color: #e6edf3; }
+.lh0 { line-height: 0; }
+.lh1 { line-height: 1px; }
+.lh8 { line-height: 8px; }
+.lh-normal { line-height: normal; }
+.lh-num { line-height: 1.35; }
+.lh-pct { line-height: 150%; }
+.lh-px { line-height: 31px; }
+.lh-pre { line-height: normal; white-space: pre; }
+.lh-mixed { line-height: normal; }
+.spacing { letter-spacing: 0.7px; word-spacing: 3px; text-transform: uppercase; }
+.small { font-family: "Segoe UI", Arial, sans-serif; font-size: 11px; }
+.tall { font-family: "Microsoft YaHei", sans-serif; font-size: 32px; line-height: normal; }
+.tiny { font-family: "Segoe UI", Arial, sans-serif; font-size: 9px; line-height: 1; }
+.mono { font-family: Consolas, "Courier New", monospace; }
+.emoji { font-family: "Segoe UI Emoji", "Microsoft YaHei", sans-serif; }

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>typora · dynamic-input</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+  <div id="hit-order-wrap" class="group">
+    <div id="paint-top" class="hitbox abs hit-order">PAINT-T</div>
+    <div id="dom-later" class="hitbox normal hit-order">DOM-N</div>
+  </div>
+  <div id="pe-wrap" class="group">
+    <div id="pe-under" class="hitbox abs pe">UNDER</div>
+    <div id="pe-top" class="hitbox abs blocked pe">TOP</div>
+  </div>
+  <div id="clip-wrap" class="group">
+    <div id="clip-under" class="hitbox abs clip-u">C-UNDER</div>
+    <div id="clip-parent" class="clip-parent"><div id="clip-child" class="hitbox abs clip-c">C-CHILD</div></div>
+  </div>
+  <div id="on-wrap" class="group">
+    <div id="on-prop" class="hitbox abs on-prop">ONPROP</div>
+  </div>
+  <div id="result">none</div>
+</body>
+</html>

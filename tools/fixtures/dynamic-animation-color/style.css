@@ -1,0 +1,8 @@
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0f14; color: #e6edf3; font: 14px/20px Arial, sans-serif; }
+#anim-parent { position: absolute; left: 20px; top: 20px; width: 420px; height: 260px; box-sizing: border-box; padding: 12px; background: #111827; font: 700 26px/40px Arial, sans-serif; animation: parentColor 2s linear infinite !important; animation-play-state: paused !important; animation-delay: -0.5s !important; animation-fill-mode: both !important; }
+@keyframes parentColor { from { color: #ff4d4d; } to { color: #4dff88; } }
+.anim-child { height: 44px; }
+.anim-own { height: 44px; animation: ownColor 2s linear infinite !important; animation-play-state: paused !important; animation-delay: -1.5s !important; animation-fill-mode: both !important; }
+@keyframes ownColor { from { color: #38bdf8; } to { color: #f472b6; } }
+.anim-current { height: 44px; box-sizing: border-box; border: 6px solid currentColor; padding-left: 8px; }
+.anim-bg { width: 100px; height: 30px; background-color: currentColor; }

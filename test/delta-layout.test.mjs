@@ -105,6 +105,35 @@ test('持久 session：文本变宽与样式变化后增量结果与全量一致
   assert.deepEqual(collectBoxes(t.body), collectBoxes(fresh.body));
 });
 
+test('持久 session：隐藏子树增量剪枝，显示后恢复并与全量一致', () => {
+  const hiddenText = textOf('VAL');
+  const hidden = node('div', { fontSize: '14px', lineHeight: '20px', display: 'block' }, [], hiddenText);
+  const label = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('LBL'));
+  const panel = node('div', { display: 'block', padding: '8px' }, [label, hidden]);
+  const body = node('body', { width: '800px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [panel]);
+  const backend = createRustBackend({ kernel, measure, advances });
+  backend.mount(body);
+  backend.compute({ width: 800, height: 600 });
+  panel.style = { ...panel.style, display: 'none' };
+  panel.dirty = { layout: true };
+  panel._paintSource = true;
+  backend.compute({ width: 800, height: 600 });
+  const hiddenUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
+  assert.ok(hiddenUpserts.includes('body/div[1]'), '隐藏根本身要更新');
+  assert.ok(!hiddenUpserts.some((p) => p.startsWith('body/div[1]/div[')), '隐藏时不发送其后代: ' + hiddenUpserts.join(','));
+  panel.style = { ...panel.style, display: 'block' };
+  backend.compute({ width: 800, height: 600 });
+  const shownUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
+  assert.ok(shownUpserts.includes('body/div[1]/div[2]'), '显示后要重发隐藏子树后代: ' + shownUpserts.join(','));
+  const freshHiddenText = textOf('VAL');
+  const freshHidden = node('div', { fontSize: '14px', lineHeight: '20px', display: 'block' }, [], freshHiddenText);
+  const freshLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('LBL'));
+  const freshPanel = node('div', { display: 'block', padding: '8px' }, [freshLabel, freshHidden]);
+  const freshBody = node('body', { width: '800px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [freshPanel]);
+  freshLayout(freshBody);
+  assert.deepEqual(collectBoxes(body), collectBoxes(freshBody));
+});
+
 test('持久 session：删节点与加节点后增量结果与全量一致', () => {
   const t = buildTree();
   const backend = createRustBackend({ kernel, measure, advances });

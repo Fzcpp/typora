@@ -1,0 +1,12 @@
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/24px Arial, sans-serif; }
+.stage { width: 560px; }
+.row { box-sizing: border-box; width: 560px; margin: 0 0 12px; padding: 5px 8px; background: #162820; border: 1px solid #26333f; }
+.wrap { width: 360px; line-height: normal; }
+.cjk { font-family: "Microsoft YaHei", sans-serif; font-size: 20px; }
+.latin { font-family: Georgia, "Times New Roman", serif; font-size: 21px; }
+.mono { font-family: Consolas, "Courier New", monospace; font-size: 18px; }
+.serif { font-family: Georgia, "Times New Roman", serif; font-size: 19px; }
+.emoji { font-family: "Segoe UI Emoji", "Microsoft YaHei", sans-serif; font-size: 20px; }
+.tight { line-height: 1.1; }
+.yahei { font-family: "Microsoft YaHei", sans-serif; font-size: 18px; }
+.pre { white-space: pre-line; line-height: normal; }
