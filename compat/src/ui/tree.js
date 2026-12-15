@@ -2304,8 +2304,11 @@ export class UINode {
 
   /** Does this node paint? A hidden-but-present box still occupies space. */
   get painted() {
-    if (!this.visible) return false;
-    return String(layoutStyleOf(this).visibility || 'visible') !== 'hidden';
+    // 命中/绘制都要读它：一次样式查表同时判 display/visibility，别再各查一次。
+    if (this.hidden) return false;
+    const style = layoutStyleOf(this);
+    if (String(style.display) === 'none') return false;
+    return String(style.visibility || 'visible') !== 'hidden';
   }
 
   appendChild(child) {

@@ -63,6 +63,15 @@ function containsPoint(node, x, y) {
 
 /** Find the topmost visible node at a viewport point. */
 export function hitTest(root, x, y) {
+  const legacy = globalThis.__typoraDisableInputFastPath === true;
+  const probe = globalThis.__typoraInputProbe || null;
+  if (probe) probe.hitTestCalls = (probe.hitTestCalls || 0) + 1;
+  return hitTestAt(root, x, y, probe, legacy);
+}
+
+function hitTestAt(root, x, y, probe, legacy) {
+  if (probe) probe.nodesVisited = (probe.nodesVisited || 0) + 1;
+  // painted 已经判过 hidden/display/visibility；旧路径额外再取一次样式。
   if (!root.painted) return null;
   // body/html 的高度由内容决定，绝对定位的子树可以完全落在 0 高度之外；
   // 浏览器里它们照样能收到指针事件。文档根不参与命中裁剪，子节点仍逐层判断。
@@ -71,12 +80,14 @@ export function hitTest(root, x, y) {
   if (!documentRoot && !containsPoint(root, x, y)) return null;
   // display:none / visibility:hidden 的整棵子树不可命中（菜单、教程、结算页在玩局
   // 时都是隐藏的）。不剪枝会对 130 多个隐藏节点逐个算视觉盒，一次点击多花几十毫秒。
-  const style = tree.layoutStyleOf(root);
-  const display = String(style.display || '').trim().toLowerCase();
-  const visibility = String(style.visibility || '').trim().toLowerCase();
-  if (display === 'none' || visibility === 'hidden') return null;
+  if (legacy) {
+    const style = tree.layoutStyleOf(root);
+    const display = String(style.display || '').trim().toLowerCase();
+    const visibility = String(style.visibility || '').trim().toLowerCase();
+    if (display === 'none' || visibility === 'hidden') return null;
+  }
   for (let index = root._children.length - 1; index >= 0; index--) {
-    const hit = hitTest(root._children[index], x, y);
+    const hit = hitTestAt(root._children[index], x, y, probe, legacy);
     if (hit) return hit;
   }
   return root.style.pointerEvents === 'none' ? null : root;
@@ -193,8 +204,12 @@ export function createInput(platform, getRoot, getCanvas) {
   platform.onTouchMove((event) => {
     const point = toLocal(event);
     lastPoint = point;
-    setHover(nearestInteractive(hitTest(getRoot(), point.x, point.y)));
-    const target = pressed || nearestInteractive(hitTest(getRoot(), point.x, point.y));
+    const hit = nearestInteractive(hitTest(getRoot(), point.x, point.y));
+    setHover(hit);
+    // 未按下时旧路径为 hover 与 pointermove 各做一次完整命中；同一事件内复用。
+    const target = pressed || (globalThis.__typoraDisableInputFastPath === true
+      ? nearestInteractive(hitTest(getRoot(), point.x, point.y))
+      : hit);
     if (target) {
       target.dispatchEvent({
         type: 'pointermove', clientX: point.x, clientY: point.y,
