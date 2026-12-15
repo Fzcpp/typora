@@ -159,7 +159,7 @@ export function createInput(platform, getRoot, getCanvas) {
    * which drops the hovered node and leaves `hovered` pointing at a detached
    * node; Chrome re-evaluates the element under a stationary cursor for us.
    */
-  const refreshHover = () => {
+  const refreshHover = (knownHit = undefined, canReuse = false) => {
     const root = getRoot();
     if (hovered && (!root || !root.contains(hovered))) {
       hovered.classList.remove('hover');
@@ -167,6 +167,12 @@ export function createInput(platform, getRoot, getCanvas) {
     }
     if (coarsePointer) { setHover(null); return; }
     if (!root || !lastPoint) return;
+    // pointerup/click 处理器没有改树且没有待排 layout 时，pointerup 的命中就是
+    // 当前光标下的目标；省掉一次同步 flushLayout + 整树 hitTest。
+    if (canReuse) {
+      setHover(knownHit || null);
+      return;
+    }
     // The replacement nodes have no layout until the next frame. Hit testing
     // them here needs the same synchronous layout a browser getBoundingClientRect
     // would force, otherwise every box is still 0×0 and we would clear hover.
@@ -232,6 +238,7 @@ export function createInput(platform, getRoot, getCanvas) {
     lastPoint = point;
     const hit = nearestInteractive(hitTest(getRoot(), point.x, point.y));
     const target = pressed || hit;
+    const epochBefore = typeof tree.mutationEpoch === 'function' ? tree.mutationEpoch() : null;
     if (target) {
       target.dispatchEvent({
         type: 'pointerup', clientX: point.x, clientY: point.y,
@@ -243,7 +250,14 @@ export function createInput(platform, getRoot, getCanvas) {
       }
     }
     // Must run AFTER click: the handler may have replaced the hovered node.
-    refreshHover();
+    // 处理器没有改动树且没有待排 layout 时，pointerup 的命中结果可以复用。
+    const rootAfter = getRoot();
+    const layoutPending = !!(rootAfter && rootAfter.dirty && rootAfter.dirty.layout);
+    const unchanged = epochBefore != null && typeof tree.mutationEpoch === 'function'
+      && tree.mutationEpoch() === epochBefore;
+    const reuseHit = globalThis.__typoraDisableRefreshHoverFastPath !== true
+      && unchanged && !layoutPending;
+    refreshHover(hit, reuseHit);
     setPressed(null);
     pressed = null;
     startPoint = null;

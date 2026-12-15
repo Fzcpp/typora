@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T14-49-22-952Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/140.1/939.9ms**、砖 **20/40.1/379.9/639.9ms**、果 **20/20.1/339.9/1119.9ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.1ms、20/20.1/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T15-09-15-562Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/140/680ms**、砖 **20/39.9/320/400ms**、果 **20/20.1/260/940ms**；steady p50/p90/p99 为 **20/20.1/20.2ms、20/20.1/20.1ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -209,6 +209,8 @@
 - **新总周期第 21 轮（2026-12-15）**：G1 第一阶段补齐 `gl.flush()`：上一轮 kick 后编译命令可能停在命令缓冲里，直到 ensure 查询状态才送达，导致 47–48ms 等待只是被推迟而没有真正后台推进。`kickRendererPrograms` 在提交 link 后调用 `gl.flush()`（只提交不等结果；失败保持原语义）。fresh Chrome（禁用 shader disk/program cache）A/B：legacy 程序等待 **88.5/162.7ms**；deferred 在 kick 与 ensure 之间有 **564.9/382.7ms** 其他启动工作，ensure 时剩余等待 **4.2/2.7ms**（kick 提交 0.9–1.0ms），程序编译等待几乎全部被隐藏。首帧总时刻仍在宿主负载噪声内（legacy 1428/1567ms vs deferred 1590/1411ms），不宣称总启动时延下降。完整门 `full-2026-12-15T14-34-32-983Z.json` **26/26（646.2s）**。
 
 - **新总周期第 22 轮（2026-12-15）**：布局源发现改走帧级源集合：`layoutPlan` 不再对整棵树做 DFS 找 `dirty.layout && _paintSource`，而是遍历本帧 `PAINT_SOURCES`，只保留挂载在当前 root 下的 layout 源；祖先本身是布局源时抑制后代源，保持旧 DFS 的剪枝语义。开关 `__typoraDisableSourceLayoutPlan`，探针 `__typoraLayoutPlanProbe`（calls/sourcePlans/scanPlans/scannedNodes/sourceChecks/planSources/totalMs）。皇战标题→卡组→对局+6s 两轮 A/B：legacy 每次 plan 扫描 **17,467–23,867 节点 / 16–24 plans（约 995–1,092 节点/plan）**，总计 **5.4–9.2ms**；fast 扫描节点 **0**，**16–17 plans** 共检查 **1,440–1,445 个源（约 85–90/plan）**、planSources 19–20、总计 **2.6–3.2ms**（每 plan 约 0.16–0.19ms vs 0.34–0.38ms；两臂 HUD 定时器相位不同导致 planner 调用次数不同，节点/源计数为每 plan 对照）。完整门 `full-2026-12-15T14-49-22-952Z.json` **26/26（772.3s）**。
+
+- **新总周期第 23 轮（2026-12-15）**：无副作用点击的 hover 命中复用（输入 P1）：`compat/src/ui/tree.js` 新增 `MUTATION_EPOCH`（`markDirtySource` 与 `removeChild` 等树变更递增；导出 `mutationEpoch()`）；`compat/src/ui/events.js` 在 pointerup/click 派发前记录 epoch，派发后若 epoch 未变且 root 没有待排 layout，则 `refreshHover` 直接复用 pointerup 的命中结果，省掉一次同步 `flushLayout + hitTest`；有 DOM/样式改动或待排 layout 时仍走旧的重新命中路径。开关 `__typoraDisableRefreshHoverFastPath`。在皇战页注入一个无副作用点击的固定按钮做 A/B：legacy 每次点击 **3** 次 hitTest，fast **2** 次，四次交替点击 handler 均触发（clicks 1→4），root layout 均保持 clean；有 DOM 重建的点击由 hover-check 门覆盖并保持旧刷新语义。完整门 `full-2026-12-15T15-09-15-562Z.json` **26/26（731.3s）**。
 
 ## 4. 下一步空间
 

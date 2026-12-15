@@ -24,6 +24,10 @@ const IDENTITY_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
 // 本帧绘制源集合：markDirtySource 登记，boot 在 layout 之后取走供 scene 增量重收，
 // 避免每次脏帧都遍历整棵树找 _paintSource（S1 的轻量版本）。
 const PAINT_SOURCES = new Set();
+// 输入层的轻量变更纪元：任何会改变 DOM/样式的写入都递增，pointerup→click 期间
+// 未变且没有待排 layout 时，hover 目标可复用 pointerup 的命中结果。
+let MUTATION_EPOCH = 0;
+export function mutationEpoch() { return MUTATION_EPOCH; }
 // 无绘制源的纯聚合脏（例如 removeChild）需要单独登记，帧末清脏时才能顺着
 // 祖先链把聚合标记清掉；普通 markDirty 会通过源节点覆盖祖先。
 const DIRTY_AGGREGATE_ROOTS = new Set();
@@ -2478,6 +2482,7 @@ export class UINode {
       child.parentElement = null;
       this.markDirtyAggregate('layout');
       DIRTY_AGGREGATE_ROOTS.add(this);
+      MUTATION_EPOCH += 1;
       if (FIRST_CHILD_ONLY_STRUCTURE) {
         if (wasFirstElement) {
           const firstAfter = firstElementChildOfElement(this);
@@ -2856,6 +2861,7 @@ export class UINode {
   /** 真正发生变化的节点：绘制端据此做增量刷新（只重算这些子树）。 */
   markDirtySource(kind = 'paint') {
     // 任何非文本更新都会清掉“仅文本刷新”标记；textContent 同宽快路径在 markDirty 之后重新置位。
+    MUTATION_EPOCH += 1;
     this._paintTextSource = false;
     this.dirty[kind] = true;
     this.dirty.paint = true;
