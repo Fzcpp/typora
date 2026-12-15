@@ -711,6 +711,9 @@ export function kickRendererPrograms(gl) {
   batch.kickedAt = nowMs();
   batch.kickedEarly = true;
   eagerProgramBatches.set(gl, batch);
+  // 不 flush 时编译命令可能停在命令缓冲里，直到 ensure 查询状态才送到 GPU/驱动，
+  // 导致这段时间被 JS 主线程占满却没有后台编译进展；flush 只提交不等结果。
+  try { if (typeof gl.flush === "function") gl.flush(); } catch { /* 失败时保持原等待语义 */ }
   return batch;
 }
 function waitRendererPrograms(gl) {
