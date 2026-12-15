@@ -1420,8 +1420,11 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const gradMatrix = gl.getUniformLocation(gradProgram, "u_matrix");
   const gradOrigin = gl.getUniformLocation(gradProgram, "u_origin");
   const gradCanvas = gl.getUniformLocation(gradProgram, "u_canvas");
+  // 渐变 uniform 上传用可复用 scratch，避免每个渐变每帧分配两个 TypedArray。
+  const gradColorScratch = new Float32Array(32);
+  const gradPositionScratch = new Float32Array(8);
 
-  const fillGradient = (rect, radii, spec) => {
+  const fillGradient = (rect, radii, spec, originOffset = null) => {
     if (!spec || !spec.stops.length) return;
     gl.useProgram(gradProgram);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -1433,23 +1436,22 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.uniform2f(gradSize, rect[2], rect[3]);
     gl.uniform1i(gradKind, spec.kind);
     gl.uniform2f(gradDir, spec.dir[0], spec.dir[1]);
-    const offset = spec.offset || [0, 0];
+    const offset = originOffset || spec.offset || [0, 0];
     gl.uniform2f(gradOriginOffset, offset[0], offset[1]);
     gl.uniform1f(gradLen, spec.len);
     gl.uniform2f(gradCenter, spec.center[0], spec.center[1]);
     gl.uniform2f(gradRadii, spec.radii[0], spec.radii[1]);
     gl.uniform1f(gradRepeat, spec.repeat || 0);
     gl.uniform1f(gradOpacity, currentOpacity);
-    const stops = spec.stops.slice(0, 8);
-    const colors = new Float32Array(32);
-    const positions = new Float32Array(8);
-    stops.forEach((stop, index) => {
-      colors.set(stop.color, index * 4);
-      positions[index] = stop.pos;
-    });
-    gl.uniform4fv(gradStops, colors);
-    gl.uniform1fv(gradPositions, positions);
-    gl.uniform1i(gradCount, stops.length);
+    const stops = spec.stops;
+    const count = Math.min(stops.length, 8);
+    for (let index = 0; index < count; index += 1) {
+      gradColorScratch.set(stops[index].color, index * 4);
+      gradPositionScratch[index] = stops[index].pos;
+    }
+    gl.uniform4fv(gradStops, gradColorScratch);
+    gl.uniform1fv(gradPositions, gradPositionScratch);
+    gl.uniform1i(gradCount, count);
     for (let index = 0; index < 4; index += 1) {
       gl.uniform2f(gradRadiusLocs[index], radii[index][0], radii[index][1]);
     }
@@ -2661,6 +2663,24 @@ export function createRectRenderer(gl, width, height, options = {}) {
     return true;
   };
 
+  // 渐变解析只依赖背景原文和背景盒尺寸；稳态每帧重画同一卡片时直接复用解析结果。
+  // 上限 256 条，避免长页面/多动画产生无界缓存。
+  const gradientSpecCache = new Map();
+  const cachedGradientSpec = (image, w, h) => {
+    if (globalThis.__typoraDisableGradientSpecCache === true) return parseGradients(image, [0, 0, w, h])[0];
+    const key = w + "x" + h + "|" + image;
+    const probe = globalThis.__typoraGradientCacheProbe;
+    if (gradientSpecCache.has(key)) {
+      if (probe && typeof probe === 'object') probe.hits = (probe.hits || 0) + 1;
+      return gradientSpecCache.get(key);
+    }
+    if (probe && typeof probe === 'object') probe.misses = (probe.misses || 0) + 1;
+    const spec = parseGradients(image, [0, 0, w, h])[0] || null;
+    if (gradientSpecCache.size >= 256) gradientSpecCache.delete(gradientSpecCache.keys().next().value);
+    gradientSpecCache.set(key, spec);
+    return spec;
+  };
+
   const drawBackgrounds = (rect, radii, style, force) => {
     // background-clip:text 需要字形遮罩（T2）；现在画整盒会把标题变成一条渐变块。
     if (!force && String(style.backgroundClip || "").includes("text")) return false;
@@ -2688,20 +2708,20 @@ export function createRectRenderer(gl, width, height, options = {}) {
         // 默认铺满时渐变线仍属于 background-origin（padding box）：长度与相位都要按它算。
         // 绘制区域是 background-clip（border box），把中心差作为 u_tOrigin 传给着色器。
         const originRect = backgroundBox(rect, style, "backgroundOrigin");
-        const spec = parseGradients(image, [0, 0, originRect[2], originRect[3]])[0];
+        const spec = cachedGradientSpec(image, originRect[2], originRect[3]);
         if (spec) {
-          spec.offset = [
+          const offset = [
             (originRect[0] + originRect[2] * 0.5) - (rect[0] + rect[2] * 0.5),
             (originRect[1] + originRect[3] * 0.5) - (rect[1] + rect[3] * 0.5)
           ];
-          fillGradient(rect, radii, spec);
+          fillGradient(rect, radii, spec, offset);
           painted = true;
         }
         continue;
       }
       const originRect = backgroundBox(rect, style, "backgroundOrigin");
       const [tileW, tileH] = backgroundSize(size, originRect);
-      const spec = parseGradients(image, [0, 0, tileW, tileH])[0];
+      const spec = cachedGradientSpec(image, tileW, tileH);
       if (!spec) continue;
       const tiles = backgroundTiles(originRect, size, position, repeat);
       setScissor(rect);

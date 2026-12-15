@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T07-45-52-434Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.2/200/1339.9ms**、砖 **20/20.2/440/719.9ms**、果 **20/20.1/419.9/1660ms**；steady 为 **20/20.1/20.2/20.3ms、20/20.1/20.2/20.3ms、20/20.1/20.2/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T08-05-57-065Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.2/159.9/1180ms**、砖 **20/20.2/460/760ms**、果 **20/20.1/439.9/1660ms**；steady 为 **20/20.1/20.2/20.3ms、20/20.1/20.2/20.3ms、20/20.1/20.2/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -161,6 +161,9 @@
   - 同页 A/B（n=300 `--anim-all --text`，90 帧窗口，`__typoraDisableShadowTranslationCache` 切换）：平移缓存开启 vs 完整矩阵 —— frame p50 **23.2→35.7ms / 32.2→45.3ms**、draw p50 **12.9→25.6ms / 20.0→32.3ms**、gpu p50 **20.1→30.3ms / 26.6→38.3ms**（同一轮内对比，宿主时间漂移明显，但两组方向一致）。`__typoraDisableShadowScissorClear` 可关闭支撑集 scissor 清理做 A/B。
   - 定向门：unit **134/134**、fly PASS、page-diff **0.29%/0.26%**、hover PASS、layer 0；三款 wx-smoke PASS。完整门 `full-2026-12-15T07-21-32-464Z.json` **26/26**（457.0s）。
   - 测试稳定性修复：Clash 六轮 A/B 的几何比较对 `timer`/`clockRow` 宽度、`elixirCount` x/宽度做内容宽度归一化，并把布局几何改为唯一快照集合比较（事件次数/时间戳不作回归信号）；否则不同 wall-clock 相位触发的额外 timer/elixir layout 会把正常差异误报为几何失败。完整门内 Clash `clash-frame-2026-12-15T07-23-04-813Z.json`：frame 中位 **5.7→4.1ms**、collect **3.4→1.7ms**、p99 **19.7→19.0ms**，性能/几何/HUD 像素门均 PASS。
+
+- **新总周期第 1 轮（2026-12-15）**：渐变解析缓存与 uniform scratch 复用（`src/gl/renderer.js`）：以背景原文 + 背景盒尺寸为键缓存 `parseGradients` 结果（上限 256；`__typoraGradientCacheProbe` 记录 hits/misses；`__typoraDisableGradientSpecCache=true` 回退纯解析 A/B）；`fillGradient` 复用 `Float32Array(32/8)`，不再每帧新建 stop 数组。同页 A/B（n=300 `--anim-all --text`，1440×900，120 帧窗口）：cache vs 每次解析 frame p50 **42.7→46.7ms / 49.5→51.4ms**、draw p50 **24.4→28.3ms / 31.5→32.3ms**；缓存臂每 120 帧 hits=4410 / misses=0。完整门 `full-2026-12-15T08-05-57-065Z.json` 26/26（812.5s）。
+- **同轮负结果（未保留）**：尝试把 `run_nodes` 的 StyleText/StyleLengths/样式预处理缓存持久化到 Rust session/Node（L1 样式缓存假设）。`layout-replay` 输出逐字节等价；2000 轮 4-upsert HUD payload p50 **0.213 vs 0.211ms**、200 轮 steady pooled p50 **0.284→0.307ms**，收益在噪声内且大 payload 无收益；已回退 Rust/wasm 改动，未提交。后续 L1 若继续，需要改结构索引/布局几何跳过（或 L4 局部布局），不能只缓存样式原文。
 
 ## 4. 下一步空间
 

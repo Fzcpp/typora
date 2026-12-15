@@ -4,8 +4,8 @@
 
 ## 0. 当前状态（2026-12-15）
 
-- **最新完整门**：`verify-output/performance/full-2026-12-15T07-45-52-434Z.json` — **26/26**（707.3s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 200/440/419.9ms，steady p99 20.2/20.2/20.2ms；本次 transition 宿主噪声偏大）。
-- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-15T07-51-30-941Z.json`，frame 中位 **7.5→4.7ms**、frame p99 **31.8→19.8ms**、collect 中位 **4.4→1.9ms**；style cache 83,380 hits / 10,798 misses（88.5%）。headless 调度有波动，读数以同报告 A/B 为准；几何比较已对动态文本宽度归一化并按唯一布局快照集合比较（见第 2 轮）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
+- **最新完整门**：`verify-output/performance/full-2026-12-15T08-05-57-065Z.json` — **26/26**（812.5s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 159.9/460/439.9ms，steady p99 20.2/20.2/20.2ms；宿主 transition 噪声偏大）。
+- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-15T08-13-15-382Z.json`，frame 中位 **7.8→5.1ms**、frame p99 **35.9→25.6ms**、collect 中位 **4.8→2.1ms**；宿主负载偏高，读数以同报告 A/B 为准。headless 调度有波动，读数以同报告 A/B 为准；几何比较已对动态文本宽度归一化并按唯一布局快照集合比较（见第 2 轮）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
 - **brick-breaker 启动拆解（浏览器 mock wx trace；基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json`）**：
   - 首屏同步布局（约 324 节点）：当前 build 约 **105–121ms**（其中 `measure` 约 100–118ms）、kernel 约 **23–27ms**（调度波动可到 ~32ms）、apply 1–3ms；`containerMs` 14–18ms→**0**（调度波动明显，需多次复测）。
   - 首帧 forced full layout（343 节点）：build 1–3ms、kernel 5–7ms、apply 1–2ms；delta upserts 343→**10**。
@@ -39,7 +39,8 @@
 
 - **工作清单来源**：`C:\Users\ScottMeyers\Desktop\新建文件夹` 下 9 份报告：场景 O(N)/全量收集收敛、大量 UI 同屏动画下一步、动态文字、动态样式/文本/类名更新路径、皇室战争微信模拟器实测与问题记录、启动期 shader 编译与布局重叠、输入 hover/hitTest/首击、渲染四类瓶颈、Rust 布局 session 增量计算。逐项实施清单保存在本会话本地 `out/colleague-*-plan.md`（不提交）。
 - **优先级**：① 微信模拟器 HUD scoped layout 26–70ms（`header.battle-top`/`div.battle-bottom`）与切屏 572/277ms 尖峰归因；② 动态文字/类名/style 更新路径与属性分类正确性；③ Rust session L0–L4、场景 S0–S4、启动 G0–G2；④ 输入语义门与快路径；⑤ 阴影/图集/opacity 组/backdrop/字形渐变与保留式 2D 合批。每项先量具后改、单假设、开关默认关、同场景 A/B、像素对齐、硬门全绿。
-- **Phase 0 已完成（2026-12-15）**：`callKernel` 增加 JSON encode / wasm call / JSON parse / response 字节与节点分项；`__typoraLayoutTrace` 增加 `visitedNodes/scopeNodes/removed/reset/responseBytes/responseNodes/kernelCalls`；全量路径 `delta=false/reset=true`；`layout-replay` 报告拆 `target60Reset` + `steadyRows/steadyPooled`；`glyphsFor` 改 `textByItem.get` 热路径查找；PERFORMANCE 口径纠正。完整门 `full-2026-12-15T07-45-52-434Z.json` 26/26（707.3s）。下一项：统一动态文字/更新夹具+计数器、B-P0-2 根因、属性分类元数据，再进 L1/L2 与场景脏源集合。
+- **Phase 0 已完成（2026-12-15）**：`callKernel` 增加 JSON encode / wasm call / JSON parse / response 字节与节点分项；`__typoraLayoutTrace` 增加 `visitedNodes/scopeNodes/removed/reset/responseBytes/responseNodes/kernelCalls`；全量路径 `delta=false/reset=true`；`layout-replay` 报告拆 `target60Reset` + `steadyRows/steadyPooled`；`glyphsFor` 改 `textByItem.get` 热路径查找；PERFORMANCE 口径纠正。完整门 `full-2026-12-15T07-45-52-434Z.json` 26/26（707.3s）。
+- **Phase 1 / 第 1 轮（2026-12-15）**：渐变解析缓存 + uniform scratch 复用落地（`src/gl/renderer.js`；同页 A/B frame p50 42.7→46.7 / 49.5→51.4ms、draw p50 24.4→28.3 / 31.5→32.3ms，cache hits 4410/120 帧、misses 0）；完整门 `full-2026-12-15T08-05-57-065Z.json` 26/26（812.5s）。同期验证 Rust 样式预处理缓存 L1 假设：输出等价但 HUD payload 2000 轮 p50 0.213 vs 0.211ms、steady pooled p50 0.284→0.307ms，收益在噪声内，已回退且未提交；后续 L1 需改结构索引/布局几何跳过。下一项：统一动态文字/更新夹具+计数器、B-P0-2 根因、属性分类元数据、L2/L3 或局部布局快速路径。
 - **纪律不变**：不改游戏源码、不降 DPR/分辨率/字号/阴影/描边/纹理/采样；`minigame-1` 同事当前包仅作模拟器定位证据，未经用户明确要求不自动同步/修改；不自动 bump 根仓 gitlink。
 - **Phase 顺序**：Phase 0 量具/归因 → 低风险确定性收益（Rust L1/L2、文本/度量快路径、属性分类、场景脏源、输入双 hitTest、G1）→ 增量协议/收集（L3/S2/G2）→ 高风险（L4/S3/图集颜色分离、opacity 组/backdrop、保留式 2D 合批）。
 
