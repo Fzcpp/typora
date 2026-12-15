@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T11-37-04-047Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/40/760ms**、砖 **20/39.9/240/380.1ms**、果 **20/20.1/279.8/1020ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.2ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T11-51-50-455Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/60/780ms**、砖 **20/20.1/259.9/379.9ms**、果 **20/20.1/220.1/939.8ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.1ms、20/20.1/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -191,6 +191,8 @@
 
 - **新总周期第 13 轮（2026-12-15）**：事件派发快路径：`compat/src/ui/tree.js` 对普通合成事件直接赋字段（真实 `Event` 仍用 defineProperty），`dispatchEvent` 在无监听者/无 `on*` 处理器的祖先上不再逐层设置 `currentTarget`、也不再复制空监听数组；开关 `__typoraDisableDispatchFastPath`。20 层祖先链、根上一各 `pointermove` 监听、20,000 次冒泡派发微基准：legacy **196–212ms** → fast **49–56ms**；`once`、中途 `stopPropagation`、根 `on*` 处理器语义检查通过。完整门 `full-2026-12-15T11-37-04-047Z.json` 26/26（558.2s）。
   - 排除记录：lineHeight:normal 的 probe 复用未命中（皇战卡组计算值全为 `1.5`）；尝试用 normal probe 解析推导显式 line-height 1.2/1.5/2 的 ascent，实测偏差 0.1–1.75px，已放弃未提交。
+
+- **新总周期第 14 轮（2026-12-15）**：场景脏帧绘制源集合（S1 轻量版）：`compat/src/ui/tree.js` 的 `markDirtySource` 把源登记进本帧 `PAINT_SOURCES`，新增 `takePaintSources()`；`boot.js` 在 layout 后取走并在 scene 传入；`scene.js` 当本帧源全部是已有 item 的元素时直接使用该列表，跳过整树 `_paintSource` 扫描，遇到新节点或列表为空则回退旧扫描。新增 `__typoraPaintSourceProbe`（scanFrames/scannedNodes/trackedFrames/trackedSources）与回退开关 `__typoraDisablePaintSourceList`；`bundle.js` 与 `tools/build-game.mjs` 补导出。皇战 battle 5s 窗口交替 A/B：legacy **224–243 次整树扫描 / 140,896–152,847 访问节点**，fast **0 次扫描 / 245–246 次 tracked 帧（约 10 源/帧）**；collectMs 各窗口读数 **1.0/1.0/1.6ms → 0.7/0.8/0.6ms**，frameMs 各窗口 **2.7/2.2/3.5 → 1.9/2.5/2.6ms**（宿主噪声大，扫描节点数为确定性指标）。完整门 `full-2026-12-15T11-51-50-455Z.json` 26/26（551.0s）。
 
 ## 4. 下一步空间
 

@@ -21,6 +21,16 @@ import {
 
 const IDENTITY_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
 
+// 本帧绘制源集合：markDirtySource 登记，boot 在 layout 之后取走供 scene 增量重收，
+// 避免每次脏帧都遍历整棵树找 _paintSource（S1 的轻量版本）。
+const PAINT_SOURCES = new Set();
+export function takePaintSources() {
+  if (!PAINT_SOURCES.size) return [];
+  const list = Array.from(PAINT_SOURCES);
+  PAINT_SOURCES.clear();
+  return list;
+}
+
 /** left ∘ right: apply `right` first, then `left`. */
 function multiplyMatrix(left, right) {
   return {
@@ -2756,6 +2766,7 @@ export class UINode {
     // button toggled its class and the canvas showed the old frame forever.
     if (kind === 'style') { this._styleSource = true; this.invalidateComputed(); }
     this._paintSource = true;
+    PAINT_SOURCES.add(this);
   }
 
   markDirtyAggregate(kind = 'paint') {

@@ -90,6 +90,7 @@ async function loadCompat(base, bundle) {
       setContainerSize: m.setContainerSize,
       setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
+      takePaintSources: m.takePaintSources,
       layoutVersion: m.layoutVersion,
       layoutPlan: m.layoutPlan,
       createInput: m.createInput,
@@ -123,6 +124,7 @@ async function loadCompat(base, bundle) {
     setContainerSize: treeModule.setContainerSize,
     setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
+    takePaintSources: treeModule.takePaintSources,
     layoutVersion: treeModule.layoutVersion,
     layoutPlan: treeModule.layoutPlan,
     createInput: eventModule.createInput,
@@ -670,6 +672,12 @@ export async function startTypora(options = {}) {
         forceLayout = false;
         layouts += 1;
       }
+      // 布局/容器查询期间可能又 markDirtySource；在 scene 重收前一次取走本帧源列表，
+      // 避免 scene 再遍历整棵树找 _paintSource。开关回退时仍然取走（防止集合累积）。
+      const trackedPaintSources = typeof compat.takePaintSources === 'function' ? compat.takePaintSources() : null;
+      const paintSources = treeDirty && globalThis.__typoraDisablePaintSourceList !== true
+        ? trackedPaintSources
+        : null;
       const paintStart = performance.now();
       const paintFlags = globalThis.__typoraPaintFlags || {};
       renderer.gpuBegin();
@@ -680,6 +688,7 @@ export async function startTypora(options = {}) {
         skipBoxes: paintFlags.skipBoxes === true,
         redrawUi: forceUi,
         treeDirty,
+        paintSources,
         layoutDirty,
         layoutScopes: lastLayoutScopes
       });

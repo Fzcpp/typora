@@ -766,13 +766,42 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       else fullCollect();
     } else if (treeDirty) {
       // 用「变化来源」而不是脏标记：markDirty 会把标记传给祖先，按祖先判断会把整棵子树重画。
-      const sources = [];
-      const stack = [root];
-      while (stack.length) {
-        const node = stack.pop();
-        if (!isElement(node)) continue;
-        if (node._paintSource) sources.push(node);
-        for (const kid of node.children || []) stack.push(kid);
+      // boot 在 layout 之后取来本帧源列表；全部是已有 item 时直接使用，省掉全树扫描。
+      // 只要含新节点（尚无 item）或列表为空，就回退旧扫描，保持新增/挂载语义一致。
+      const probe = globalThis.__typoraPaintSourceProbe;
+      let sources = [];
+      let usedTracked = false;
+      const tracked = options.paintSources;
+      if (Array.isArray(tracked) && tracked.length && globalThis.__typoraDisablePaintSourceList !== true) {
+        let usable = true;
+        for (const node of tracked) {
+          if (!node || !node._paintSource || !isElement(node)) continue;
+          let attached = node;
+          while (attached && attached !== root) attached = attached.parentElement;
+          if (attached !== root) continue;
+          if (!itemByNode.has(node)) { usable = false; break; }
+          sources.push(node);
+        }
+        if (usable && sources.length) usedTracked = true;
+      }
+      if (!usedTracked) {
+        sources = [];
+        const stack = [root];
+        let scannedNodes = 0;
+        while (stack.length) {
+          const node = stack.pop();
+          scannedNodes += 1;
+          if (!isElement(node)) continue;
+          if (node._paintSource) sources.push(node);
+          for (const kid of node.children || []) stack.push(kid);
+        }
+        if (probe) {
+          probe.scanFrames = (probe.scanFrames || 0) + 1;
+          probe.scannedNodes = (probe.scannedNodes || 0) + scannedNodes;
+        }
+      } else if (probe) {
+        probe.trackedFrames = (probe.trackedFrames || 0) + 1;
+        probe.trackedSources = (probe.trackedSources || 0) + sources.length;
       }
       let needsCollect = sources.length === 0;
       const live = new Set();
