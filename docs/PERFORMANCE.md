@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T10-22-57-497Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/40/739.9ms**、砖 **20/20.1/280/419.9ms**、果 **20/20.1/300/959.9ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.1ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T10-41-57-587Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/120/800ms**、砖 **20/40/259.9/440ms**、果 **20/20.1/280.1/1099.9ms**；steady p50/p90/p99 为 **20/20.1/20.2ms、20/20.1/20.2ms、20/20.1/20.2ms**（宿主 transition 波动较大）。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -180,6 +180,8 @@
 - **新总周期第 7 轮（2026-12-15）**：局部子树布局扩展到圣水行：`compat/src/ui/tree.js` 允许 flex **column** 父级中“显式宽度”的交叉轴候选（`.elixir-row`；主轴上的 min-width:auto 仍只对 row 父级保守拒绝），使底栏圣水计数更新只重排 16 节点的 `.elixir-row`，不再重排 60 节点的 `div.battle-bottom`。模拟器同包 A/B：禁用局部时 header 28 节点/1 upsert/kernel 10–16ms，底栏 60 节点/11 upserts/kernel 21–26ms；启用局部时 header **5 节点/1 upsert/kernel 0–2ms**，底栏 **16 节点/11 upserts/kernel 1–2ms**。桌面浏览器候选验证：`.elixir-row` 局部 16 节点/kernel 0.4ms vs 非局部 60 节点/kernel 3ms，盒结果一致。完整门 `full-2026-12-15T10-05-55-121Z.json` 26/26（501.7s）。
 
 - **新总周期第 8 轮（2026-12-15）**：字形实例化批次（2D 合批第一段）：`src/gl/renderer.js` 新增惰性创建的 `GLYPH_BATCH` 着色器与批次 VAO；WebGL2 有 `drawArraysInstanced`/VAO 时，同图集同 tint 的多个字形 quad 合并为一次 `drawArraysInstanced`（逐实例矩形/UVRect/clamp，逐顶点仍走 4 顶点 TRIANGLE_STRIP，三角剖分与混合顺序保持逐 quad 一致）；单字形、WebGL1 无实例化能力、tint 不一致或 background-clip 文本路径保留原逐 quad 路径；新增 `__typoraDisableGlyphBatch` A/B 开关与 `__typoraGlyphBatchProbe`（batches/batchedQuads/fallbackCalls/fallbackQuads）。A/B（无图层 200 卡片动画文本压测、2s 窗口交替）：字形 draw call **3700→200**、总 `drawArrays` **约 19000→15300（-19.4%）**；drawMs p50 1.3→1.3–1.4ms（CPU 读数无显著变化，收益以 draw call 计）。完整门 `full-2026-12-15T10-22-57-497Z.json` 26/26（610.3s）。
+
+- **新总周期第 9 轮（2026-12-15）**：增量布局请求跳过隐藏后代：`src/layout/rust-backend.js` 的 delta `buildRequest` 默认不为 `display:none` 子树的后代发送骨架条目，只保留隐藏根（父节点 inline 仍可解引用），会话差异负责移除旧后代，`applyBoxes` 统一归零；非增量请求保留原骨架以维持判定/回退路径；开关 `__typoraDisableHiddenSubtreePrune`。桌面/模拟器节点 A/B：标题→卡组隐藏标题 scope **100→1**、卡组 scope **306→273**；卡组→对局 full body **617→106**（hidden title/deck 后代不再入请求）；可见屏盒结果不变。模拟器该轮切屏帧时间受宿主负载漂移主导（同一 enabled 开关两次标题→卡组 602/763ms vs disabled 389ms，且后次更慢），不把帧时间当成本轮净收益；请求节点减少是确定性结果。完整门 `full-2026-12-15T10-41-57-587Z.json` 26/26（395.9s）。
 
 ## 4. 下一步空间
 

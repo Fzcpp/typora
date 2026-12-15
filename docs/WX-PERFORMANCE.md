@@ -8,7 +8,7 @@
 
 ### 当前浏览器 mock wx-smoke 口径
 
-`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-15T10-22-57-497Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/40/739.9ms**（2 个间隔 ≥60ms）、砖 **20/20.1/280/419.9ms**（7 个）、果 **20/20.1/300/959.9ms**（4 个）；steady p99 为 **20.1/20.1/20.1ms**（各 180 帧、0 个 ≥60ms、全部 PASS）；宿主 transition 噪声仍大，steady 无回归。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
+`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-15T10-41-57-587Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/120/800ms**（3 个间隔 ≥60ms）、砖 **20/40/259.9/440ms**（10 个）、果 **20/20.1/280.1/1099.9ms**（6 个）；steady p99 为 **20.2/20.2/20.2ms**（各 180 帧、0 个 ≥60ms、全部 PASS）；宿主 transition 噪声仍大，steady 无回归。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
 
 WechatIDE 本轮已完成授权与扫码登录：`check_wechatide_status` 返回 `versionRelation=equal`、`loginExpired=false`。在 `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 上打开了项目窗口（reuse），模拟器刷新后完成 lobby → 羊了个羊 → 教程确认 → 点击亮牌入槽的主路径，并截图、做区域像素采样与控制台取证：控制台无 error，卡槽计数 0/7→1/7，天空/草地/沙地等区域取色正常。该工程包内仍是旧 `shared/typora.js` 与旧 `layout_kernel.wasm.br`，未同步本轮 Typora 改动，因此这份模拟器证据只证明旧包在模拟器的运行路径，不能证明本轮改动；旧包点牌后卡槽占位移动但牌面图标未显示，需要在同步当前 Typora 构建后复核是否已由当前源码修复。
 
@@ -110,6 +110,7 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 - **Round 6 A/B（局部子树布局）**：同一当前源码包、同一导航流程；`__typoraDisableLocalScopedLayout` 切换。禁用局部时 header HUD **28 节点 / 1 upsert / kernel 12–16ms**；启用局部时 **5 节点 / 1 upsert / kernel 0–1ms**（首次 reset 约 1ms）。底栏（`div.battle-bottom` 60 节点 / 11 upserts）仍走外围 scope，kernel **24–30ms**；下一步需在不放松 flex min-width 语义的前提下扩展到固定尺寸的 `.elixir-orb` 等候选。
 - **Round 7 A/B（局部子树布局扩展到圣水行）**：`tree.js` 允许 flex column 父级的显式宽度交叉轴候选（`.elixir-row`），仍拒绝 flex row 主轴 min-width:auto 无证明的候选。同一当前包 A/B：禁用局部时 header **28 节点/1 upsert/kernel 10–16ms**、底栏 **60 节点/11 upserts/kernel 21–26ms**；启用局部时 header **5 节点/1 upsert/kernel 0–2ms**、底栏 **16 节点/11 upserts/kernel 1–2ms**（首次底栏局部 reset 16 节点/1 upsert/kernel 1ms）。
 - **Round 8（字形实例化批次）**：`src/gl/renderer.js` 对同图集同 tint 的字形 quad 走 WebGL2 实例化单次 draw；微信上下文没有 `drawArraysInstanced`/自有 VAO 时自动保留逐 quad 路径，功能与像素路径不变。Chrome 无图层 200 卡片动画文本 A/B（2s 窗口）：字形 draw call **3700→200**、总 `drawArrays` **19000→15300（-19.4%）**；本轮未在微信模拟器单独采样 glyph 路径，wx-smoke 三款全 PASS。
+- **Round 9（隐藏后代不再进增量请求）**：`src/layout/rust-backend.js` delta 请求跳过 `display:none` 后代骨架（保留隐藏根；非增量请求仍发骨架）；`__typoraDisableHiddenSubtreePrune` 可回退。模拟器当前源码节点 A/B：标题→卡组隐藏标题 scope **100→1**、卡组 scope **306→273**；卡组→对局 full body **617→106**；title/deck/battle 可见盒与 `removed`（85）语义不变。模拟器帧时间被宿主负载漂移主导（enabled 两次标题→卡组 602/763ms，disabled 389ms），本轮只记录确定性节点下降；剩余切屏瓶颈是可见卡组 273 节点的首次 build/kernel 与新屏首帧绘制。
 
 ## 5. 性能改动的验证门
 

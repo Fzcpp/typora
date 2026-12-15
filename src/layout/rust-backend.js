@@ -234,6 +234,10 @@ export function buildRequest(root, viewport, options = {}) {
   const nodes = [];
 
   const delta = options.delta || null;
+  // 增量 session 里隐藏子树的骨架条目仍会占内核节点表/序列化体积：默认只保留
+  // 隐藏根（父节点的 inline 引理），后代不再发送，盒子由 applyBoxes 的统一归零负责。
+  // 非增量（判定/runtime/回退路径）保持原骨架，开关可一键回退。
+  const pruneHiddenDelta = Boolean(delta) && globalThis.__typoraDisableHiddenSubtreePrune !== true;
   const emit = (entryToSend, sig) => {
     if (delta) {
       delta.visited.add(entryToSend.path);
@@ -292,6 +296,7 @@ export function buildRequest(root, viewport, options = {}) {
     const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
     // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
     const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
+    const hidden = String(style.display || '').trim().toLowerCase() === 'none';
     const entry = {
       path,
       parent: parentPathOf(path),
@@ -339,8 +344,10 @@ export function buildRequest(root, viewport, options = {}) {
         && cached.intrinsicKey === sig.intrinsicKey
         && cached.spanKey === sig.spanKey
         && cached.svgKey === sig.svgKey) {
-        if (String(style.display || '').trim().toLowerCase() === 'none') {
-          enumerateTouched(node, path);
+        if (hidden) {
+          // 增量剪枝：后代不标记 visited（首次隐藏时从 session 移除），
+          // 不再走 enumerateTouched 把旧骨架条目保留在节点表里。
+          if (!pruneHiddenDelta) enumerateTouched(node, path);
         } else if (entry.tag !== 'svg') {
           descendLight(node, path, ownFontPx);
         }
@@ -350,10 +357,12 @@ export function buildRequest(root, viewport, options = {}) {
     // display:none 的整棵子树不参与排版：Chrome 里它们的盒子全是 0，
     // 渲染与命中测试也会跳过。整棵子树的文本度量/样式序列化是纯浪费——
     // 羊了个羊在玩局时有 130 个隐藏节点，占请求量近一半。
-    // 但后代仍要发骨架条目（只有路径/tag/display:none）：内核对没排到的节点补零盒，
-    // 缺了条目判定侧就把「没排到」误报成「缺节点」（dom-api 的零尺寸 span）。
-    if (String(style.display || '').trim().toLowerCase() === 'none') {
+    // 非增量/回退路径仍给后代发骨架条目（只有路径/tag/display:none）：内核对没排到的
+    // 节点补零盒，避免判定侧把「没排到」误报成「缺节点」（dom-api 的零尺寸 span）。
+    // 增量路径 pruneHiddenDelta=true 时后代完全不发，applyBoxes 统一归零。
+    if (hidden) {
       emit(entry, sig || SKELETON_SIG);
+      if (pruneHiddenDelta) return;
       const skeleton = (parentNode, parentPath) => {
         const counters = new Map();
         let order = 0;
