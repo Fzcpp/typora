@@ -478,6 +478,13 @@ export async function startTypora(options = {}) {
     const classes = String(node.className || '').trim().split(/\s+/).filter(Boolean).slice(0, 2);
     return tag + id + (classes.length ? '.' + classes.join('.') : '');
   };
+  const layoutBoxMatches = (node, expected) => {
+    const box = node && node.layout;
+    if (!box) return false;
+    const near = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 0.02;
+    return near(box.x, expected.x) && near(box.y, expected.y)
+      && near(box.w, expected.w) && near(box.h, expected.h);
+  };
   const runPendingLayout = (force) => {
     if (!force && (!root.dirty || !root.dirty.layout)) return false;
     const version = compat.layoutVersion();
@@ -498,10 +505,33 @@ export async function startTypora(options = {}) {
         lastLayoutKind = 'full';
         lastLayoutWho = layoutLabel(root);
       } else {
-        for (const scope of plan.subtrees) compat.layout(scope, viewport);
-        lastLayoutScopes = plan.subtrees;
+        for (const subtree of plan.subtrees || []) compat.layout(subtree, viewport);
+        const locals = Array.isArray(plan.locals) ? plan.locals : [];
+        const failedFallbacks = new Set();
+        const succeededLocals = [];
+        for (const local of locals) {
+          compat.layout(local.node, viewport, {
+            localRoot: {
+              x: local.box.x, y: local.box.y, width: local.box.w,
+              height: local.autoHeight ? null : local.box.h
+            }
+          });
+          if (layoutBoxMatches(local.node, local.box)) succeededLocals.push(local);
+          else failedFallbacks.add(local.fallback);
+        }
+        for (const fallback of failedFallbacks) compat.layout(fallback, viewport);
+        const scopes = [];
+        const seen = new Set();
+        const addScope = (node) => { if (node && !seen.has(node)) { seen.add(node); scopes.push(node); } };
+        for (const subtree of plan.subtrees || []) addScope(subtree);
+        for (const local of succeededLocals) {
+          if (failedFallbacks.has(local.fallback)) continue;
+          addScope(local.node);
+        }
+        for (const fallback of failedFallbacks) addScope(fallback);
+        lastLayoutScopes = scopes;
         lastLayoutKind = 'scoped';
-        lastLayoutWho = plan.subtrees.slice(0, 6).map(layoutLabel).join(',');
+        lastLayoutWho = scopes.slice(0, 6).map(layoutLabel).join(',');
       }
     }
     lastSyncLayout = {

@@ -90,7 +90,7 @@ function warnOnce(backend, error) {
 }
 
 /** Lay out synchronously with the default backend (falls back to js). */
-export function layout(root, viewport) {
+export function layout(root, viewport, options = {}) {
   // Generated content has to exist before anything measures the tree.
   syncPseudoElements(root);
   const backend = getBackend();
@@ -101,7 +101,7 @@ export function layout(root, viewport) {
   }
   backend.mount(root);
   try {
-    backend.compute(viewport);
+    backend.compute(viewport, options);
   } catch (error) {
     lastFallback = error;
     warnOnce(backend, error);

@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T09-25-33-289Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/39.9/679.9ms**、砖 **20/20.1/400/559.9ms**、果 **20/20.1/220/860ms**；steady p50/p90/p99 为 **20/20.1/20.4ms、20/20.1/20.3ms、20/20.1/20.4ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T09-54-25-720Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/39.9/720ms**、砖 **20/20.3/220/300ms**、果 **20/20.1/180/740ms**；steady p50/p90/p99 为 **20/20.2/20.5ms、20/20.1/20.7ms、20/20.1/20.4ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -174,6 +174,8 @@
 - **微信模拟器复测补充（2026-12-15）**：当前源码独立模拟器包（未改 minigame-1）的皇战 HUD trace 显示 `header.battle-top` 28 节点 4-upsert：build 1–2ms、kernel 16–42ms；`div.battle-bottom` 60 节点 14-upsert：build 1–2ms、kernel 32–40ms；scoped 布局帧 layoutMs 29–66ms、frameMs 41–83ms。最大分段是 Rust 内核几何布局（wasmCall），不是 JS build/request 或样式预处理；下一步优先验证减少内核布局范围/次数的改动。详见 [WX-PERFORMANCE.md](WX-PERFORMANCE.md) 4.1。
 
 - **新总周期第 5 轮（2026-12-15）**：宽度变化 `textContent` 替换不误清祖先计算样式（B-P2-3 安全子集）：`compat/src/ui/tree.js` 在“单个 Text 子节点被另一个 Text 节点替换”时保留新 Text 节点语义，但不走 `appendChild` 的 APPEND 结构失效链；只有 `TEXT_CONTENT_INVALIDATES_COMPUTED`（存在 `:empty/:has(/::first-letter/::first-line`）为真时才清本节点/祖先计算样式；元素子节点结构不变，`+`/`~`/`:last-child` 等选择器无需失效。A/B 开关 `__typoraDisableTextReplaceNoInvalidate=true`。桌面完整门 `full-2026-12-15T09-25-33-289Z.json` 26/26（550.0s）。模拟器同场景 A/B（当前源码独立包，未改 minigame-1）：旧 arm 头 HUD upserts **4**、kernel 11–25ms；新 arm upserts **1**、kernel 13–19ms；底部旧 upserts **14**、kernel 21–26ms，新 upserts **11**、kernel 24–30ms；build 均 0–3ms。upserts/计算样式失效下降，但 kernel 几何时间未降（宿主噪声内），再次确认 HUD 尖峰要继续从内核布局范围/几何计算下手。
+
+- **新总周期第 6 轮（2026-12-15）**：局部子树布局（HUD 定时器）：`compat/src/ui/tree.js` 在现有 fixed/absolute scope 内为布局源选择“盒尺寸不依赖内容”的容器（flex row 且宽自动、flex-basis 确定、min-width 非 auto、不换行；普通块流 width:auto；显式宽度；overflow 非 auto/scroll；无百分比 padding；static 候选不含脱流/粘性后代），返回 `locals` 描述。`src/layout/rust-backend.js` 支持 `localRoot` 合成样式（绝对定位到旧盒坐标、margin 清零、旧宽、border-box，height 显式保留/auto 探测），并按合成几何变化重置该 root 的内核 session；trace 增加 `local` 标记。`src/page/boot.js` 调用局部布局并核对旧盒（x/y/w/h 误差 ≤0.02），不一致回退外围 scope，场景按局部 scope 重收。开关 `__typoraDisableLocalScopedLayout=true`。模拟器同包 A/B（当前源码、未改 minigame-1）：禁用局部时 header 28 节点 / 1 upsert / kernel **12–16ms**；启用局部时 header **5 节点 / 1 upsert / kernel 0–1ms**（首次 reset 约 1ms），底栏仍为 60 节点 / 11 upserts / kernel 24–30ms。桌面 browser local 样本也显示 header 28→5 节点、kernel 1.4–3.1→0.3–0.8ms。完整门 `full-2026-12-15T09-54-25-720Z.json` 26/26（539.6s）。
 
 ## 4. 下一步空间
 

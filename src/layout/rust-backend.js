@@ -213,6 +213,22 @@ export function buildRequest(root, viewport, options = {}) {
   // 生产路径上节点的 `style` 是 boot 期的基线包，真正的计算值（继承、运行时 class 变化）
   // 在布局样式里。注入 styleOf 让内核吃计算值；没注入时退回 node.style。
   const styleOf = options.styleOf || ((node) => node.style || {});
+  const localRoot = options.localRoot || null;
+  // 局部根只在传给内核的样式上合成定位/尺寸；节点真实计算样式与 delta 签名不受影响。
+  const localRootStyle = (style) => {
+    const overlay = { ...style };
+    overlay.position = 'absolute';
+    overlay.left = localRoot.x;
+    overlay.top = localRoot.y;
+    overlay.right = 'auto';
+    overlay.bottom = 'auto';
+    overlay.marginTop = 0; overlay.marginRight = 0; overlay.marginBottom = 0; overlay.marginLeft = 0;
+    overlay.width = localRoot.width;
+    overlay.boxSizing = 'border-box';
+    if (localRoot.height == null) delete overlay.height;
+    else overlay.height = localRoot.height;
+    return overlay;
+  };
   // 逐字符步进：断行只用它。宿主没给就退回「整段原子」的旧路径。
   const advances = options.advances || null;
   const nodes = [];
@@ -272,7 +288,7 @@ export function buildRequest(root, viewport, options = {}) {
     // 整块标题塌成 0×0，页面上直接消失。
     // 相对字号先折算成 px（见 relativeFontPx）：度量与内核必须看到同一个数。
     const rawStyle = styleOf(node) || {};
-    const style = compactStyle(rawStyle, viewport, parentFontPx);
+    const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx);
     const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
     // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
     const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
@@ -501,8 +517,10 @@ export function createRustBackend(options = {}) {
     mount(next) {
       root = next;
     },
-    compute(viewport) {
+    compute(viewport, localOptions = {}) {
       if (!root) return false;
+      const localRoot = localOptions && localOptions.localRoot ? localOptions.localRoot : null;
+      const requestOptions = localRoot ? { ...options, localRoot } : options;
       const kernel = options.kernel;
       if (!kernel || typeof kernel.layout !== 'function') {
         throw new Error('[typora] rust backend 需要 kernel.layout(request)');
@@ -511,6 +529,19 @@ export function createRustBackend(options = {}) {
       // 任何不一致（内核报错/响应异常）都清掉 session 缓存并退回下方无状态全量路。
       if (typeof kernel.layoutDelta === 'function') {
         const state = sessionStateFor(root);
+        // 局部根的合成几何/尺寸变了必须让内核 session 重新收到根节点；否则旧合成样式会被沿用。
+        if (localRoot) {
+          const localKey = [localRoot.x, localRoot.y, localRoot.width, localRoot.height == null ? 'auto' : localRoot.height].join('|');
+          if (state.localKey !== localKey) {
+            state.localKey = localKey;
+            state.sent = false;
+            state.cache.clear();
+          }
+        } else if (state.localKey != null) {
+          state.localKey = null;
+          state.sent = false;
+          state.cache.clear();
+        }
         const trace = globalThis.__typoraLayoutTrace;
         let buildMs = 0, kernelMs = 0, applyMs = 0, containerMs = 0, upserts = 0;
         let removedTotal = 0;
@@ -525,7 +556,7 @@ export function createRustBackend(options = {}) {
               visited: new Set(),
               oldKeys: new Set(state.cache.keys())
             };
-            const req = buildRequest(root, viewport, { ...options, delta });
+            const req = buildRequest(root, viewport, { ...requestOptions, delta });
             const removals = state.sent ? [...delta.oldKeys].filter((p) => !delta.visited.has(p)) : [];
             removedTotal += removals.length;
             const built = trace ? performance.now() : 0;
@@ -572,6 +603,7 @@ export function createRustBackend(options = {}) {
               removed: removedTotal,
               reset: firstReset,
               delta: true,
+              ...(localRoot ? { local: true } : {}),
               ...(kernelDetail ? {
                 jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
                 wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),
@@ -597,7 +629,7 @@ export function createRustBackend(options = {}) {
       }
       const started = performance.now();
       const kernelDetail = globalThis.__typoraLayoutTrace ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 } : null;
-      let request = buildRequest(root, viewport, options);
+      let request = buildRequest(root, viewport, requestOptions);
       const built = performance.now();
       let response = kernel.layout(request, kernelDetail);
       let laid = performance.now();
@@ -609,7 +641,7 @@ export function createRustBackend(options = {}) {
       if (typeof options.afterLayout === 'function') {
         for (let pass = 0; pass < 2; pass++) {
           if (!options.afterLayout(root)) break;
-          request = buildRequest(root, viewport, options);
+          request = buildRequest(root, viewport, requestOptions);
           response = kernel.layout(request, kernelDetail);
           laid = performance.now();
           if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
@@ -629,6 +661,7 @@ export function createRustBackend(options = {}) {
           removed: 0,
           reset: true,
           delta: false,
+          ...(localRoot ? { local: true } : {}),
           ...(kernelDetail ? {
             jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
             wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),

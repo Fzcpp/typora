@@ -1511,6 +1511,107 @@ function scopedAncestorOf(node, root, viewport) {
   return fixedAncestorOf(node);
 }
 
+const LOCAL_WIDTH_AUTO_RE = /^auto$/i;
+const LOCAL_CONTENT_KEYWORD_RE = /^(min-content|max-content|fit-content)$/i;
+const localStyleText = (value) => (value == null ? '' : String(value).trim().toLowerCase());
+
+// 子节点里有没有会因父级改成 positioned 而改变包含块的脱流盒。
+function hasOutOfFlowDescendant(node) {
+  for (const kid of node._children || []) {
+    if (!kid || kid.nodeType !== 1 || kid._pseudo) continue;
+    const style = layoutStyleOf(kid);
+    const position = localStyleText(style.position) || 'static';
+    if (position === 'absolute' || position === 'fixed' || position === 'sticky') return true;
+    if (hasOutOfFlowDescendant(kid)) return true;
+  }
+  return false;
+}
+
+/**
+ * 局部根候选：盒尺寸不受内容影响，可在不重排外围 scope 的情况下单独重排。
+ * 不满足任一前提即返回 null，退回现有 fixed/absolute scope：
+ *  - 节点自身不是布局源（否则它自己的 width/margin/position 可能变）；
+ *  - position 仅 static/relative，且不发生 auto/scroll 溢出；
+ *  - 宽度独立：显式宽度（flex/grid 父级还需非 auto min-width），或普通块流 width:auto，
+ *    或 flex row 的 width:auto + 确定 flex-basis + 非 auto min-width；
+ *  - 静态定位节点不能含绝对/固定/sticky 后代；
+ *  - height 显式时强制旧高；否则按旧宽排完比较自然高度，变化由 boot 回退外层 scope。
+ */
+function localRootCandidate(node, box) {
+  if (!node || node.nodeType !== 1 || node._pseudo || node === box) return null;
+  if (node.dirty && node.dirty.layout && node._paintSource) return null;
+  const style = layoutStyleOf(node);
+  const position = localStyleText(style.position) || 'static';
+  if (position !== 'static' && position !== 'relative') return null;
+  if (localStyleText(style.display) === 'none') return null;
+  const oldBox = node.layout;
+  if (!oldBox || !(oldBox.w > 0) || !(oldBox.h > 0)
+    || !Number.isFinite(oldBox.x) || !Number.isFinite(oldBox.y)
+    || !Number.isFinite(oldBox.w) || !Number.isFinite(oldBox.h)) return null;
+  const parent = node.parentElement;
+  if (!parent) return null;
+  const parentStyle = layoutStyleOf(parent);
+  const parentDisplay = localStyleText(parentStyle.display) || 'block';
+  const flexParent = parentDisplay.includes('flex');
+  const gridParent = parentDisplay.includes('grid');
+  const widthValue = style.width;
+  const widthAuto = widthValue == null || widthValue === '' || LOCAL_WIDTH_AUTO_RE.test(localStyleText(widthValue));
+  const minWidthAuto = style.minWidth == null || style.minWidth === '' || localStyleText(style.minWidth) === 'auto';
+  if (widthAuto) {
+    let widthIndependent = false;
+    if (flexParent) {
+      const direction = localStyleText(parentStyle.flexDirection) || 'row';
+      const wrap = localStyleText(parentStyle.flexWrap) || 'nowrap';
+      const basis = style.flexBasis;
+      const basisAuto = basis == null || basis === '' || localStyleText(basis) === 'auto' || LOCAL_CONTENT_KEYWORD_RE.test(localStyleText(basis));
+      widthIndependent = (direction === 'row' || direction === 'row-reverse')
+        && wrap !== 'wrap' && wrap !== 'wrap-reverse' && !minWidthAuto && !basisAuto;
+    } else if (!gridParent) {
+      const display = localStyleText(style.display) || 'block';
+      const floatValue = localStyleText(style.float) || 'none';
+      widthIndependent = floatValue === 'none'
+        && /^(block|flex|grid|list-item|table-caption|flow-root)$/.test(display);
+    }
+    if (!widthIndependent) return null;
+  } else {
+    const display = localStyleText(style.display) || 'block';
+    if (display.startsWith('inline')) return null;
+    if ((flexParent || gridParent) && minWidthAuto) return null;
+    if (LOCAL_CONTENT_KEYWORD_RE.test(localStyleText(widthValue))) return null;
+  }
+  // 合成根把包含块换成了视口：百分比 padding 会按不同基准解析，直接排除。
+  for (const key of ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']) {
+    const value = style[key];
+    if (typeof value === 'string' && value.includes('%')) return null;
+  }
+  const overflowX = localStyleText(style.overflowX) || localStyleText(style.overflow) || 'visible';
+  const overflowY = localStyleText(style.overflowY) || localStyleText(style.overflow) || 'visible';
+  for (const value of [overflowX, overflowY]) {
+    if (value === 'auto' || value === 'scroll' || value === 'overlay') return null;
+  }
+  if (position === 'static' && hasOutOfFlowDescendant(node)) return null;
+  const heightValue = style.height;
+  const heightText = localStyleText(heightValue);
+  const heightAuto = heightValue == null || heightText === '' || heightText === 'auto' || LOCAL_CONTENT_KEYWORD_RE.test(heightText);
+  return {
+    node,
+    box: { x: oldBox.x, y: oldBox.y, w: oldBox.w, h: oldBox.h },
+    autoHeight: heightAuto,
+    fallback: box
+  };
+}
+
+/** 找 source（文本节点从父元素起）到外围 scope 之间最高（离 scope 最近）的局部根候选。 */
+function localRootOf(source, box) {
+  let cursor = source && source.nodeType === 3 ? source.parentElement : source;
+  let found = null;
+  while (cursor && cursor !== box) {
+    const candidate = localRootCandidate(cursor, box);
+    if (candidate) found = candidate;
+    cursor = cursor.parentElement;
+  }
+  return found;
+}
 /**
  * 只重排脏的脱流子树（fixed / 绝对定位盒）。
  *
@@ -1519,8 +1620,11 @@ function scopedAncestorOf(node, root, viewport) {
  */
 export function layoutPlan(root, viewport) {
   const subtrees = [];
+  const locals = [];
   const sources = [];
+  const groups = new Map();
   let full = false;
+  const localDisabled = globalThis.__typoraDisableLocalScopedLayout === true;
   const sourceLabel = (node) => {
     const tag = String(node.tagName || node.tag || '?').toLowerCase();
     const id = node.id ? '#' + String(node.id) : '';
@@ -1538,14 +1642,33 @@ export function layoutPlan(root, viewport) {
         if (String(cursor.tagName || '').toLowerCase() === 'html') break;
         if (cursor.dirty && cursor.dirty.layout && cursor._paintSource) { full = true; return; }
       }
-      if (!subtrees.includes(box)) subtrees.push(box);
+      let group = groups.get(box);
+      if (!group) { group = []; groups.set(box, group); }
+      group.push(node);
       return;
     }
     for (const child of node._children || []) visit(child);
   };
   visit(root);
-  if (full || !subtrees.length) return { full: true, subtrees: [], sources };
-  return { full: false, subtrees, sources };
+  if (full || !groups.size) return { full: true, subtrees: [], locals: [], sources };
+  for (const [box, group] of groups) {
+    if (!localDisabled) {
+      const candidates = new Map();
+      let allLocal = true;
+      for (const source of group) {
+        const candidate = localRootOf(source, box);
+        if (!candidate) { allLocal = false; break; }
+        candidates.set(candidate.node, candidate);
+      }
+      if (allLocal && candidates.size) {
+        for (const candidate of candidates.values()) locals.push(candidate);
+        continue;
+      }
+    }
+    subtrees.push(box);
+  }
+  if (!subtrees.length && !locals.length) return { full: true, subtrees: [], locals: [], sources };
+  return { full: false, subtrees, locals, sources };
 }
 
 /**
