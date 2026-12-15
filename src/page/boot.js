@@ -647,7 +647,8 @@ export async function startTypora(options = {}) {
     // 不标 layout；同一帧里据此重新收集清单并出图，避免慢一帧。
     compat.tickAnimations(now);
     const afterTick = performance.now();
-    // isDirty 是整棵树的一次遍历：每帧只算一次，结果给背景图扫描、重排与绘制复用。
+    // 布局根的聚合脏标志已由 markDirty 传播维护；fast isDirty 每帧 O(1)，
+    // 结果给背景图扫描、重排与绘制复用（旧全树递归保留在开关后）。
     const treeDirty = compat.isDirty(root);
     const afterDirty = performance.now();
     let afterScan = afterDirty;

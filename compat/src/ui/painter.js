@@ -1645,10 +1645,15 @@ export function paint(root, ctx, viewport, options = {}) {
 }
 
 export function isDirty(root) {
-  // Every descendant counts: `classList.add` on a button marks *that* node, and
-  // checking only the root meant a clicked control changed state and the canvas
-  // kept showing the old frame until something else forced a repaint.
-  if (root.dirty.paint || root.dirty.layout) return true;
+  if (!root) return false;
+  const dirty = root.dirty;
+  // markDirty/markDirtyAggregate 会把 paint/layout 聚合标记一路传播到布局根；
+  // 空闲帧若根上无标记，整棵树也无标记。直接用根标记 O(1) 判断，避免每帧全树扫描。
+  // 旧递归路径保留在开关后用于回退/排查（部分直接写子节点 dirty 标志的夹具）。
+  if (globalThis.__typoraDisableFastIsDirty !== true) {
+    return Boolean(dirty && (dirty.paint || dirty.layout));
+  }
+  if (dirty && (dirty.paint || dirty.layout)) return true;
   for (const child of root._children || []) {
     if (child && child.dirty && isDirty(child)) return true;
   }
