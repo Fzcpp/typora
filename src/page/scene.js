@@ -105,6 +105,7 @@ function clearDirtyTree(node) {
   }
   node._paintSource = false;
   node._styleSource = false;
+  node._paintTextSource = false;
   const kids = node._children || node.children;
   if (!kids) return;
   for (const kid of kids) clearDirtyTree(kid);
@@ -695,26 +696,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return { world, opacity, groupChain };
     };
 
-    // 只重算一个 item 的样式/世界矩阵/文字计划。
-    const refreshItem = (item) => {
+    // 只重算一个 item 的文字计划（使用当前 node.lines 与样式）；同宽文本快路径的专用刷新。
+    const refreshTextPlan = (item, style) => {
       const node = item.node;
-      const style = styleOfNode(node);
-      item.style = style;
-      const ancestry = ancestryOf(node);
-      let matrix = worldOf(style, item.geometry, ancestry.world);
-      const sticky = stickyTranslationOf(node);
-      if (sticky.x || sticky.y) matrix = compose(matrix, [1, 0, 0, 1, sticky.x, sticky.y]);
-      item.transform = { matrix, origin: [0, 0] };
-      item.ancestorOpacity = ancestry.opacity * opacityOf(style);
-      // 组链与 collect 同口径重算：祖先级别在 ancestryOf 里，本元素级别在这里补。
-      {
-        let chain = ancestry.groupChain;
-        const ownOpacity = opacityOf(style);
-        if (ownOpacity < 1) chain = [...chain, { kind: "opacity", key: node, value: item.ancestorOpacity }];
-        const maskDesc = maskDescriptorOf(node, style, item.geometry, matrix);
-        if (maskDesc) chain = [...chain, { kind: "mask", key: node, mask: maskDesc }];
-        item.groupChain = chain;
-      }
       const entry = textByItem.get(item);
       if (!entry) return;
       const font = fontOf(style);
@@ -748,6 +732,29 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       item._glyphs = undefined;
     };
 
+    // 只重算一个 item 的样式/世界矩阵/文字计划。
+    const refreshItem = (item) => {
+      const node = item.node;
+      const style = styleOfNode(node);
+      item.style = style;
+      const ancestry = ancestryOf(node);
+      let matrix = worldOf(style, item.geometry, ancestry.world);
+      const sticky = stickyTranslationOf(node);
+      if (sticky.x || sticky.y) matrix = compose(matrix, [1, 0, 0, 1, sticky.x, sticky.y]);
+      item.transform = { matrix, origin: [0, 0] };
+      item.ancestorOpacity = ancestry.opacity * opacityOf(style);
+      // 组链与 collect 同口径重算：祖先级别在 ancestryOf 里，本元素级别在这里补。
+      {
+        let chain = ancestry.groupChain;
+        const ownOpacity = opacityOf(style);
+        if (ownOpacity < 1) chain = [...chain, { kind: "opacity", key: node, value: item.ancestorOpacity }];
+        const maskDesc = maskDescriptorOf(node, style, item.geometry, matrix);
+        if (maskDesc) chain = [...chain, { kind: "mask", key: node, mask: maskDesc }];
+        item.groupChain = chain;
+      }
+      refreshTextPlan(item, style);
+    };
+
     const paintStart = performance.now();
     let collectDone = 0;
     if (!cachedItems || atlasOverflow) {
@@ -769,6 +776,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
       let needsCollect = sources.length === 0;
       const live = new Set();
+      // 被普通（样式/结构）来源波及的 item 必须走完整刷新；仅文本来源可跳过世界矩阵/groupChain 重算。
+      const fullRefresh = new Set();
+      const textOnly = new Set();
+      const textOnlyEnabled = globalThis.__typoraDisableTextOnlySceneRefresh !== true;
       for (const node of sources) {
         if (needsCollect) break;
         const item = itemByNode.get(node);
@@ -804,6 +815,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           if (movedIntoViewport(node)) { needsCollect = true; break; }
           continue;
         }
+        // textContent 同宽快路径：样式与几何未变，只重算文字计划，不重算 ancestry/world/opacity。
+        if (node._paintTextSource && textOnlyEnabled && !(node.dirty && node.dirty.layout)) {
+          live.add(item);
+          textOnly.add(item);
+          continue;
+        }
         // 结构变化（新增节点/改 display/position）会带 layout 标记，必须全量重收。
         if (node.dirty && node.dirty.layout) { needsCollect = true; break; }
         const style = styleOfNode(node);
@@ -812,12 +829,13 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (hidden) { needsCollect = true; break; }
         if (!item.positioned && positioned) { needsCollect = true; break; }
         live.add(item);
+        fullRefresh.add(item);
         const walk = [node];
         while (walk.length) {
           const cur = walk.pop();
           for (const kid of cur.children || []) {
             const kidItem = itemByNode.get(kid);
-            if (kidItem) live.add(kidItem);
+            if (kidItem) { live.add(kidItem); fullRefresh.add(kidItem); }
             walk.push(kid);
           }
         }
@@ -825,7 +843,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (needsCollect) {
         fullCollect();
       } else {
-        for (const item of live) refreshItem(item);
+        for (const item of live) {
+          if (textOnly.has(item) && !fullRefresh.has(item)) refreshTextPlan(item, item.style || styleOfNode(item.node));
+          else refreshItem(item);
+        }
         liveItemsThisFrame = live;
       }
     }

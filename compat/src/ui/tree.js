@@ -2063,12 +2063,17 @@ export class UINode {
               && Number.isFinite(before.width) && Number.isFinite(after.width)
               && Math.abs(before.width - after.width) < 0.01
               && Math.abs((before.normalLineHeight || 0) - (after.normalLineHeight || 0)) < 0.01) {
+              // 同一帧里本节点若已有非文本改动（class/style/layout），这一帧不能只刷新文字计划。
+              const hadOtherSource = !!(this._styleSource
+                || (this.dirty && this.dirty.layout)
+                || (this._paintSource && !this._paintTextSource));
               only._text = text;
               this.lines = [{ ...lines[0], text, end: text.length }];
               this.markDirty("paint");
               const skipInvalidate = fast && !TEXT_CONTENT_INVALIDATES_COMPUTED;
               if (skipInvalidate) {
                 this._textWidthCache = { style, text, metrics: after };
+                if (!hadOtherSource) this._paintTextSource = true;
               } else {
                 this.invalidateComputed();
                 this._textWidthCache = null;
@@ -2084,6 +2089,7 @@ export class UINode {
       }
     }
     this._textWidthCache = null;
+    this._paintTextSource = false;
     for (const child of this._children) child.parentElement = null;
     this._children.length = 0;
     if (this.nodeType === 3) {
@@ -2550,6 +2556,8 @@ export class UINode {
 
   /** 真正发生变化的节点：绘制端据此做增量刷新（只重算这些子树）。 */
   markDirtySource(kind = 'paint') {
+    // 任何非文本更新都会清掉“仅文本刷新”标记；textContent 同宽快路径在 markDirty 之后重新置位。
+    this._paintTextSource = false;
     this.dirty[kind] = true;
     this.dirty.paint = true;
     // 只有显式 layout 变更才需要重排；style 变更由 invalidateStyle 判定几何是否真的变了。
@@ -2579,6 +2587,7 @@ export class UINode {
     this.dirty.layout = false;
     this.dirty.paint = false;
     this._styleSource = false;
+    this._paintTextSource = false;
   }
 
   toJSON() {

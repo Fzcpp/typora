@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T08-22-43-959Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.2/220.1/1259.8ms**、砖 **20/20.2/519.9/860ms**、果 **20/20.1/499.9/1700ms**；steady 为 **20/20.1/20.3/20.4ms、20/20.1/20.2/20.2ms、20/20.1/20.2/20.3ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T08-40-57-066Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/219.9/1299.9ms**、砖 **20/20.2/520/800ms**、果 **20/20.1/419.9/1699.9ms**；steady 为 **20/20.1/20.2/20.3ms、20/20.1/20.2/20.3ms、20/20.1/20.2/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -166,6 +166,8 @@
 - **同轮负结果（未保留）**：尝试把 `run_nodes` 的 StyleText/StyleLengths/样式预处理缓存持久化到 Rust session/Node（L1 样式缓存假设）。`layout-replay` 输出逐字节等价；2000 轮 4-upsert HUD payload p50 **0.213 vs 0.211ms**、200 轮 steady pooled p50 **0.284→0.307ms**，收益在噪声内且大 payload 无收益；已回退 Rust/wasm 改动，未提交。后续 L1 若继续，需要改结构索引/布局几何跳过（或 L4 局部布局），不能只缓存样式原文。
 
 - **新总周期第 2 轮（2026-12-15）**：textContent 同宽快路径缓存与安全失效（`compat/src/ui/tree.js`）：只有规则选择器出现 `:empty`/`:has(`/`::first-letter`/`::first-line` 时 `TEXT_CONTENT_INVALIDATES_COMPUTED` 才为真；无内容依赖选择器时同宽文本更新保留 `_computed` 并跳过 `invalidateComputed()`。节点缓存上次 `(computedStyle, text, width/normalLineHeight)`，旧文本不再重复 measure（仅 style 对象与原文本一致时命中）；正常重排/需要失效时清空缓存。A/B 开关 `__typoraDisableTextContentFastPath=true` 强制旧路径；探针 `__typoraTextUpdateProbe` 记录 measureCalls/cachedOldMeasurements/fastUpdates/invalidationSkipped。定向 A/B（n=300 `--anim-all --text`，每帧更新 300 个 `.note` 同宽文本，80 帧窗口、toggle）：fast/old 对比 measureCalls **29,850/30,225 vs 48,000**、collect p50 **11.3 vs 14.8ms / 11.1 vs 15.2ms**（约 −25%）、frame p50 **91.4 vs 99.5ms / 94.1 vs 102.5ms**（约 −8%）；缓存命中旧度量 17,550/17,775 次，跳过 invalidation 17,775/18,000 次。完整门 `full-2026-12-15T08-22-43-959Z.json` 26/26（846.7s）。
+
+- **新总周期第 3 轮（2026-12-15）**：文字专用 scene 刷新（A-P1-1 后半）：`compat/src/ui/tree.js` 为无失效的同宽 `textContent` 更新打 `_paintTextSource`；同一帧内若本节点已有 class/style/layout 非文本改动则不置位，避免漏算样式；`src/page/scene.js` 抽出 `refreshTextPlan`，treeDirty 分支将 text-only 来源放入 `textOnly`，只重算该 item 的文字计划；普通来源及其后代进入 `fullRefresh` 仍走完整刷新，`clearDirtyTree/clearDirty` 清理标记。A/B 开关 `__typoraDisableTextOnlySceneRefresh=true` 回退完整 refreshItem。定向 A/B（300 个 `.note` 每帧同宽更新，80 帧窗口，toggle）：textscene vs fullscene 的 collect p50 **11.5 vs 12.3ms / 11.2 vs 11.3ms**（小幅）；frame p50 95.1 vs 103ms / 100.9 vs 94.6ms（宿主噪声大）；draw 基本持平。完整门 `full-2026-12-15T08-40-57-066Z.json` 26/26（861.1s）。
 
 ## 4. 下一步空间
 
