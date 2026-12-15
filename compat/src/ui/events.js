@@ -123,7 +123,8 @@ export function createInput(platform, getRoot, getCanvas) {
   let lastPoint = null;
   // Touch-only devices must not keep a sticky hover after a tap: there is no
   // cursor to move away, so Chrome would not leave the control hovered either.
-  const coarsePointer = Boolean(platform.getSystemInfoSync?.().pointerCoarse);
+  const coarsePointer = Boolean(platform.getSystemInfoSync?.().pointerCoarse)
+    || globalThis.__typoraForceCoarsePointer === true;
 
   /** `:active` and `:focus` only exist if someone sets them: a tap both presses
    *  and focuses a control, and the focus has to survive the release. The class
@@ -204,12 +205,20 @@ export function createInput(platform, getRoot, getCanvas) {
   platform.onTouchMove((event) => {
     const point = toLocal(event);
     lastPoint = point;
-    const hit = nearestInteractive(hitTest(getRoot(), point.x, point.y));
-    setHover(hit);
+    // 粗指针（触摸）没有 hover：旧路径仍为 hover 做一次命中并切 .hover class；
+    // 拖动时 pressed 已确定，这等于每次触摸移动都白跑一整棵树的 hitTest。
+    const coarseSkipHover = coarsePointer && globalThis.__typoraDisableCoarseHoverSkip !== true;
+    let hit = null;
+    if (!coarseSkipHover) {
+      hit = nearestInteractive(hitTest(getRoot(), point.x, point.y));
+      setHover(hit);
+    } else if (hovered) {
+      setHover(null);
+    }
     // 未按下时旧路径为 hover 与 pointermove 各做一次完整命中；同一事件内复用。
     const target = pressed || (globalThis.__typoraDisableInputFastPath === true
       ? nearestInteractive(hitTest(getRoot(), point.x, point.y))
-      : hit);
+      : (hit || (hit = nearestInteractive(hitTest(getRoot(), point.x, point.y)))));
     if (target) {
       target.dispatchEvent({
         type: 'pointermove', clientX: point.x, clientY: point.y,
