@@ -1934,6 +1934,14 @@ export function computedValue(node, name) {
  * getter: an own property shadows the prototype accessor.
  */
 function defineEventField(event, name, value) {
+  // 合成事件都是普通对象：直接赋值等价于 defineProperty 的默认数据属性，
+  // 只有真实 Event（原型上的只读访问器）才需要 defineProperty 遮蔽。
+  if (globalThis.__typoraDisableDispatchFastPath !== true) {
+    const proto = Object.getPrototypeOf(event);
+    if (proto === Object.prototype || proto === null) {
+      try { event[name] = value; return; } catch { /* 冻结对象落入 defineProperty 兜底 */ }
+    }
+  }
   try {
     Object.defineProperty(event, name, { value, configurable: true, writable: true, enumerable: true });
   } catch {
@@ -2635,24 +2643,40 @@ export class UINode {
       evt.stopPropagation = function () { evt.cancelBubble = true; evt.propagationStopped = true; };
     }
     const bubbles = evt.bubbles !== false;
+    const fastDispatch = globalThis.__typoraDisableDispatchFastPath !== true;
     let node = this;
     let stopped = false;
     while (node && !stopped) {
-      defineEventField(evt, 'currentTarget', node);
-      const records = [...(node._listeners.get(evt.type) || [])];
-      for (const record of records) {
-        const handler = typeof record === 'function' ? record : record.handler;
-        if (typeof handler !== 'function') continue;
-        if (record && record.once) node.removeEventListener(evt.type, handler);
-        handler.call(node, evt);
-        if (evt.cancelBubble || evt.propagationStopped) { stopped = true; break; }
-      }
-      // Element `on*` properties (onanimationstart, onanimationend, ...) are
-      // listeners too; games set them directly on nodes for CSS animations.
-      const onHandler = node['on' + evt.type];
-      if (typeof onHandler === 'function') {
+      const listenerSet = node._listeners.get(evt.type);
+      // 无监听者的祖先：旧路径仍逐层定 currentTarget、复制空数组（每层一次分配）。
+      // 只在该层确实有监听者或 on* 处理器时才设置/派发，语义不变。
+      if (fastDispatch && (!listenerSet || listenerSet.size === 0)) {
+        const onHandler = node['on' + evt.type];
+        if (typeof onHandler !== 'function') {
+          if (!bubbles) break;
+          node = node.parentElement;
+          continue;
+        }
+        defineEventField(evt, 'currentTarget', node);
         onHandler.call(node, evt);
         if (evt.cancelBubble || evt.propagationStopped) stopped = true;
+      } else {
+        defineEventField(evt, 'currentTarget', node);
+        const records = [...(listenerSet || [])];
+        for (const record of records) {
+          const handler = typeof record === 'function' ? record : record.handler;
+          if (typeof handler !== 'function') continue;
+          if (record && record.once) node.removeEventListener(evt.type, handler);
+          handler.call(node, evt);
+          if (evt.cancelBubble || evt.propagationStopped) { stopped = true; break; }
+        }
+        // Element `on*` properties (onanimationstart, onanimationend, ...) are
+        // listeners too; games set them directly on nodes for CSS animations.
+        const onHandler = node['on' + evt.type];
+        if (typeof onHandler === 'function') {
+          onHandler.call(node, evt);
+          if (evt.cancelBubble || evt.propagationStopped) stopped = true;
+        }
       }
       if (stopped) break;
       if (!bubbles) break;

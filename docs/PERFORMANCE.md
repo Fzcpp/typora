@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T11-19-30-134Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/40.1/759.8ms**、砖 **20/39.9/240/360.1ms**、果 **20/20.1/240/860ms**；steady p50/p90/p99 为 **20/20.1/20.2ms、20/20.1/20.2ms、20/20.1/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T11-37-04-047Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/40/760ms**、砖 **20/39.9/240/380.1ms**、果 **20/20.1/279.8/1020ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.2ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -188,6 +188,9 @@
 - **新总周期第 11 轮（2026-12-15）**：粗指针（触摸/无 hover 设备）移动时跳过 hover 命中：`compat/src/ui/events.js` 在 `coarsePointer` 下清理已有 hover 后不再为 `.hover` 做 `hitTest`；拖动（`pressed` 已确定）时零命中测试。wx 平台 `pointerCoarse=true`，`refreshHover` 原本就已跳过；`__typoraDisableCoarseHoverSkip` 可回退，`__typoraForceCoarsePointer` 仅诊断。stress 页强制粗指针 + 卡片 pointerdown 后 400 次 pointermove A/B：legacy **89–106.7ms / 1 hitTest/事件 / 163 节点/事件**；新路径 **1.7–2.2ms / 0 hitTest / 0 节点**（目标 pointermove 派发与业务 handler 仍保留）。完整门 `full-2026-12-15T11-04-19-922Z.json` 26/26（536.1s）。
 
 - **新总周期第 12 轮（2026-12-15）**：空闲帧脏检查 O(1)：`compat/src/ui/painter.js` 的 `isDirty(root)` 直接读布局根的 `dirty.paint/layout` 聚合标志（`markDirty`/`markDirtyAggregate` 已负责传播），不再每帧递归扫描整棵树；旧递归保留在开关 `__typoraDisableFastIsDirty` 后。1093 节点干净树 50,000 次调用微基准：legacy **1183.9–1361.9ms**、fast **0.25–2.83ms**；深层节点 `markDirty('paint'/'layout')` 后根聚合仍检测到。皇战卡组页强制刷新 A/B（当前 fixture）：`dirtyMs` 中位 legacy **0.8–1.0ms** → fast **0.0ms**；强制刷新时的 frameMs 受布局/绘制主导，不混作总帧收益。完整门 `full-2026-12-15T11-19-30-134Z.json` 26/26（743.7s）。
+
+- **新总周期第 13 轮（2026-12-15）**：事件派发快路径：`compat/src/ui/tree.js` 对普通合成事件直接赋字段（真实 `Event` 仍用 defineProperty），`dispatchEvent` 在无监听者/无 `on*` 处理器的祖先上不再逐层设置 `currentTarget`、也不再复制空监听数组；开关 `__typoraDisableDispatchFastPath`。20 层祖先链、根上一各 `pointermove` 监听、20,000 次冒泡派发微基准：legacy **196–212ms** → fast **49–56ms**；`once`、中途 `stopPropagation`、根 `on*` 处理器语义检查通过。完整门 `full-2026-12-15T11-37-04-047Z.json` 26/26（558.2s）。
+  - 排除记录：lineHeight:normal 的 probe 复用未命中（皇战卡组计算值全为 `1.5`）；尝试用 normal probe 解析推导显式 line-height 1.2/1.5/2 的 ascent，实测偏差 0.1–1.75px，已放弃未提交。
 
 ## 4. 下一步空间
 
