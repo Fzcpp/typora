@@ -147,6 +147,8 @@ export function createTextMeasure(options = {}) {
   };
   const METRIC_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontKerning"];
   const probeHost = (font, host) => {
+    const diag = globalThis.__typoraMeasureProbe;
+    if (diag) diag.probeWrappers = (diag.probeWrappers || 0) + 1;
     let inherited = !!(host && host.parentElement && typeof getComputedStyle === "function");
     let container = inherited ? host.parentElement : document.body;
     // 隐藏子树里放不进能布局的宿主（宿主盒高会是 0）：退回 body，并把字体全写成显式。
@@ -193,6 +195,47 @@ export function createTextMeasure(options = {}) {
     wrapper.remove();
     probes.set(key, value);
     return value;
+  };
+
+  // 同一宿主/文本上，normal 与显式 line-height 只换一行样式：复用同一个 wrapper 与文本节点。
+  // 旧路径会建两个 wrapper、两次插入文本；但行盒计算里的字体 shaping 只有一次真正
+  // 变化（line-height 不改文字），合并后正常/显式行盒读数与旧路径逐位一致。
+  const probePair = (font, lineHeight, text, host, variant = NORMAL_VARIANT) => {
+    // 无 DOM/小游戏探针关闭：不要为了取缓存键先做两次字符串拼接和 Map 查找。
+    if (!domProbes || typeof document === "undefined" || !document.body) {
+      return {
+        normal: { strutAscent: 0, natural: 0 },
+        line: { ascent: 0, box: 0 }
+      };
+    }
+    const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
+    const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + lineHeight + "|" + text;
+    const normalCached = probes.get(normalKey);
+    const lineCached = probes.get(lineKey);
+    if (normalCached && lineCached) return { normal: normalCached, line: lineCached };
+    if (normalCached) return { normal: normalCached, line: probeLine(font, lineHeight, text, host, variant) };
+    if (lineCached) return { normal: probe(font, text, host, variant), line: lineCached };
+    const wrapper = probeHost(font, host);
+    wrapper.style.lineHeight = "normal";
+    wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
+    const marker = document.createElement("span");
+    marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+    // 与旧 probe/probeLine 一样，先量盒再插零尺寸 marker；显式行高量盒前把 marker 取下，
+    // 保证空文本时盒高仍为 0（marker 参与行盒会让空文本盒被撑起）。
+    const normalRect = wrapper.getBoundingClientRect();
+    wrapper.appendChild(marker);
+    const normal = { strutAscent: marker.getBoundingClientRect().top - normalRect.top, natural: normalRect.height };
+    marker.remove();
+    wrapper.style.lineHeight = lineHeight || "normal";
+    const lineRect = wrapper.getBoundingClientRect();
+    wrapper.appendChild(marker);
+    const line = { ascent: marker.getBoundingClientRect().top - lineRect.top, box: lineRect.height };
+    wrapper.remove();
+    const diag = globalThis.__typoraMeasureProbe;
+    if (diag) diag.pairedProbeBuilds = (diag.pairedProbeBuilds || 0) + 1;
+    probes.set(normalKey, normal);
+    probes.set(lineKey, line);
+    return { normal, line };
   };
 
   // 按**实际 line-height** 量行盒：半行距由平台分，内核直用这两个数。
@@ -276,9 +319,18 @@ export function createTextMeasure(options = {}) {
     }
     const xHeight = fontMetrics.xHeight;
     const sample = value.trim() ? value : (options.sample || "中Hg");
-    const layoutProbe = probe(font, sample, host, variant);
-    // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
-    const lineProbe = probeLine(font, (style && style.lineHeight) || "normal", sample, host, variant);
+    const lineHeight = (style && style.lineHeight) || "normal";
+    let layoutProbe;
+    let lineProbe;
+    if (globalThis.__typoraDisableCombinedMeasureProbe === true) {
+      layoutProbe = probe(font, sample, host, variant);
+      // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
+      lineProbe = probeLine(font, lineHeight, sample, host, variant);
+    } else {
+      const paired = probePair(font, lineHeight, sample, host, variant);
+      layoutProbe = paired.normal;
+      lineProbe = paired.line;
+    }
     // 字体盒优先用 DOM 探针（同源于布局的字面解析）；无宿主/无 DOM 时保留 canvas 度量。
     let boxAscent = ascent;
     let boxDescent = descent;
