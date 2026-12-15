@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T10-05-55-121Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/39.9/640ms**、砖 **20/20.2/220/300ms**、果 **20/20.3/180/780ms**；steady p50/p90/p99 为 **20/20.1/20.5ms、20/20.1/20.4ms、20/20.3/20.5ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T10-22-57-497Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/40/739.9ms**、砖 **20/20.1/280/419.9ms**、果 **20/20.1/300/959.9ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.1ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -178,6 +178,8 @@
 - **新总周期第 6 轮（2026-12-15）**：局部子树布局（HUD 定时器）：`compat/src/ui/tree.js` 在现有 fixed/absolute scope 内为布局源选择“盒尺寸不依赖内容”的容器（flex row 且宽自动、flex-basis 确定、min-width 非 auto、不换行；普通块流 width:auto；显式宽度；overflow 非 auto/scroll；无百分比 padding；static 候选不含脱流/粘性后代），返回 `locals` 描述。`src/layout/rust-backend.js` 支持 `localRoot` 合成样式（绝对定位到旧盒坐标、margin 清零、旧宽、border-box，height 显式保留/auto 探测），并按合成几何变化重置该 root 的内核 session；trace 增加 `local` 标记。`src/page/boot.js` 调用局部布局并核对旧盒（x/y/w/h 误差 ≤0.02），不一致回退外围 scope，场景按局部 scope 重收。开关 `__typoraDisableLocalScopedLayout=true`。模拟器同包 A/B（当前源码、未改 minigame-1）：禁用局部时 header 28 节点 / 1 upsert / kernel **12–16ms**；启用局部时 header **5 节点 / 1 upsert / kernel 0–1ms**（首次 reset 约 1ms），底栏仍为 60 节点 / 11 upserts / kernel 24–30ms。桌面 browser local 样本也显示 header 28→5 节点、kernel 1.4–3.1→0.3–0.8ms。完整门 `full-2026-12-15T09-54-25-720Z.json` 26/26（539.6s）。
 
 - **新总周期第 7 轮（2026-12-15）**：局部子树布局扩展到圣水行：`compat/src/ui/tree.js` 允许 flex **column** 父级中“显式宽度”的交叉轴候选（`.elixir-row`；主轴上的 min-width:auto 仍只对 row 父级保守拒绝），使底栏圣水计数更新只重排 16 节点的 `.elixir-row`，不再重排 60 节点的 `div.battle-bottom`。模拟器同包 A/B：禁用局部时 header 28 节点/1 upsert/kernel 10–16ms，底栏 60 节点/11 upserts/kernel 21–26ms；启用局部时 header **5 节点/1 upsert/kernel 0–2ms**，底栏 **16 节点/11 upserts/kernel 1–2ms**。桌面浏览器候选验证：`.elixir-row` 局部 16 节点/kernel 0.4ms vs 非局部 60 节点/kernel 3ms，盒结果一致。完整门 `full-2026-12-15T10-05-55-121Z.json` 26/26（501.7s）。
+
+- **新总周期第 8 轮（2026-12-15）**：字形实例化批次（2D 合批第一段）：`src/gl/renderer.js` 新增惰性创建的 `GLYPH_BATCH` 着色器与批次 VAO；WebGL2 有 `drawArraysInstanced`/VAO 时，同图集同 tint 的多个字形 quad 合并为一次 `drawArraysInstanced`（逐实例矩形/UVRect/clamp，逐顶点仍走 4 顶点 TRIANGLE_STRIP，三角剖分与混合顺序保持逐 quad 一致）；单字形、WebGL1 无实例化能力、tint 不一致或 background-clip 文本路径保留原逐 quad 路径；新增 `__typoraDisableGlyphBatch` A/B 开关与 `__typoraGlyphBatchProbe`（batches/batchedQuads/fallbackCalls/fallbackQuads）。A/B（无图层 200 卡片动画文本压测、2s 窗口交替）：字形 draw call **3700→200**、总 `drawArrays` **约 19000→15300（-19.4%）**；drawMs p50 1.3→1.3–1.4ms（CPU 读数无显著变化，收益以 draw call 计）。完整门 `full-2026-12-15T10-22-57-497Z.json` 26/26（610.3s）。
 
 ## 4. 下一步空间
 

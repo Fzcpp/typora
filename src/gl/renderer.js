@@ -167,6 +167,51 @@ const INSET_FRAGMENT = [
   "}"
 ].join("\n");
 
+// 字形批次：同一图集、同一 tint 的多个 quad 合成一次实例化 drawArrays。
+// 逐实例携带矩形/tint/clamp，逐顶点仍走原来的 4 顶点 TRIANGLE_STRIP，
+// 三角剖分和混合顺序都与逐 quad fillTexture 完全一致。
+const GLYPH_BATCH_VERTEX = [
+  "#version 300 es",
+  "in vec2 a_pos;",
+  "in vec4 a_rect;",
+  "in vec4 a_uvRect;",
+  "in vec4 a_clamp;",
+  "uniform mat3 u_matrix;",
+  "uniform vec2 u_origin;",
+  "uniform vec2 u_canvas;",
+  "out vec2 v_uv;",
+  "out vec4 v_uvRect;",
+  "out vec4 v_clamp;",
+  "vec2 applyTransform(vec2 p) {",
+  "  vec2 q = p - u_origin;",
+  "  return u_origin + (u_matrix * vec3(q, 1.0)).xy;",
+  "}",
+  "void main() {",
+  "  vec2 p = mix(a_rect.xy, a_rect.zw, a_pos);",
+  "  p = applyTransform(p);",
+  "  v_uv = a_pos;",
+  "  v_uvRect = a_uvRect;",
+  "  v_clamp = a_clamp;",
+  "  gl_Position = vec4(p.x / u_canvas.x * 2.0 - 1.0, 1.0 - p.y / u_canvas.y * 2.0, 0.0, 1.0);",
+  "}"
+].join("\n");
+const GLYPH_BATCH_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform float u_opacity;",
+  "uniform vec2 u_texSize;",
+  "uniform vec4 u_tint;",
+  "in vec2 v_uv;",
+  "in vec4 v_uvRect;",
+  "in vec4 v_clamp;",
+  "out vec4 outColor;",
+  "void main() {",
+  "  vec2 texel = clamp((v_uvRect.xy + v_uv * v_uvRect.zw) * u_texSize, v_clamp.xy, v_clamp.zw);",
+  "  vec4 sampled = texture(u_tex, texel / u_texSize);",
+  "  outColor = vec4(sampled.rgb * u_tint.rgb, sampled.a * u_tint.a * u_opacity);",
+  "}"
+].join("\n");
 const TEXTURE_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
@@ -1424,6 +1469,136 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
+  // 惰性创建字形批次资源：只有真正出现多字形文本时才编译这个小 shader，
+  // 不在启动期给 7 个常用 program 再加一份同步编译成本。
+  let glyphBatchState = null;
+  let glyphBatchUnavailable = false;
+  const ensureGlyphBatch = () => {
+    if (glyphBatchState) return glyphBatchState;
+    if (glyphBatchUnavailable) return null;
+    if (!vao || typeof gl.drawArraysInstanced !== "function" || typeof gl.vertexAttribDivisor !== "function") {
+      glyphBatchUnavailable = true;
+      return null;
+    }
+    const glyphProgram = program(gl, GLYPH_BATCH_VERTEX, GLYPH_BATCH_FRAGMENT);
+    const posLoc = gl.getAttribLocation(glyphProgram, "a_pos");
+    const rectLoc = gl.getAttribLocation(glyphProgram, "a_rect");
+    const uvLoc = gl.getAttribLocation(glyphProgram, "a_uvRect");
+    const clampLoc = gl.getAttribLocation(glyphProgram, "a_clamp");
+    const instanceBuffer = gl.createBuffer();
+    const batchVao = gl.createVertexArray();
+    gl.bindVertexArray(batchVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+    const STRIDE = 12 * 4;
+    gl.enableVertexAttribArray(rectLoc);
+    gl.vertexAttribPointer(rectLoc, 4, gl.FLOAT, false, STRIDE, 0);
+    gl.vertexAttribDivisor(rectLoc, 1);
+    gl.enableVertexAttribArray(uvLoc);
+    gl.vertexAttribPointer(uvLoc, 4, gl.FLOAT, false, STRIDE, 16);
+    gl.vertexAttribDivisor(uvLoc, 1);
+    gl.enableVertexAttribArray(clampLoc);
+    gl.vertexAttribPointer(clampLoc, 4, gl.FLOAT, false, STRIDE, 32);
+    gl.vertexAttribDivisor(clampLoc, 1);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    glyphBatchState = {
+      program: glyphProgram,
+      vao: batchVao,
+      buffer: instanceBuffer,
+      capacity: 0,
+      scratch: new Float32Array(0),
+      sampler: gl.getUniformLocation(glyphProgram, "u_tex"),
+      opacity: gl.getUniformLocation(glyphProgram, "u_opacity"),
+      texSize: gl.getUniformLocation(glyphProgram, "u_texSize"),
+      tint: gl.getUniformLocation(glyphProgram, "u_tint"),
+      matrix: gl.getUniformLocation(glyphProgram, "u_matrix"),
+      origin: gl.getUniformLocation(glyphProgram, "u_origin"),
+      canvas: gl.getUniformLocation(glyphProgram, "u_canvas")
+    };
+    return glyphBatchState;
+  };
+
+  // 同图集、同 tint 的字形 quad 走一个实例化 draw call；单字形或无实例化能力时
+  // 保留原来的逐 quad fillTexture。返回是否真的走了批次路径（测试/A-B 可观察）。
+  const fillTextureQuads = (quads, texture) => {
+    if (!quads || !quads.length) return false;
+    const probe = globalThis.__typoraGlyphBatchProbe;
+    const state = quads.length >= 2 && globalThis.__typoraDisableGlyphBatch !== true ? ensureGlyphBatch() : null;
+    if (!state) {
+      if (probe) {
+        probe.fallbackCalls = (probe.fallbackCalls || 0) + 1;
+        probe.fallbackQuads = (probe.fallbackQuads || 0) + quads.length;
+      }
+      for (const quad of quads) fillTexture(quad.rect, texture, quad.uv, { tint: quad.color });
+      return false;
+    }
+    const tint = quads[0].color || WHITE;
+    for (let index = 1; index < quads.length; index += 1) {
+      const color = quads[index].color || WHITE;
+      if (color[0] !== tint[0] || color[1] !== tint[1] || color[2] !== tint[2] || (color[3] ?? 1) !== (tint[3] ?? 1)) {
+        for (const quad of quads) fillTexture(quad.rect, texture, quad.uv, { tint: quad.color });
+        return false;
+      }
+    }
+    const meta = textureSizes.get(texture);
+    const texW = meta ? meta.pixels[0] : 1;
+    const texH = meta ? meta.pixels[1] : 1;
+    const need = quads.length * 12;
+    if (state.scratch.length < need) state.scratch = new Float32Array(Math.max(need, state.scratch.length * 2));
+    const data = state.scratch;
+    let offset = 0;
+    for (const quad of quads) {
+      const rect = quad.rect;
+      const uv = quad.uv;
+      const x0 = rect[0];
+      const y0 = rect[1];
+      const x1 = x0 + rect[2];
+      const y1 = y0 + rect[3];
+      data[offset++] = x0;
+      data[offset++] = y0;
+      data[offset++] = x1;
+      data[offset++] = y1;
+      data[offset++] = uv[0];
+      data[offset++] = uv[1];
+      data[offset++] = uv[2];
+      data[offset++] = uv[3];
+      const cx0 = uv[0] * texW;
+      const cy0 = uv[1] * texH;
+      const cx1 = (uv[0] + uv[2]) * texW;
+      const cy1 = (uv[1] + uv[3]) * texH;
+      data[offset++] = Math.min(cx0 + 0.5, cx1 - 0.5);
+      data[offset++] = Math.min(cy0 + 0.5, cy1 - 0.5);
+      data[offset++] = Math.max(cx1 - 0.5, cx0 + 0.5);
+      data[offset++] = Math.max(cy1 - 0.5, cy0 + 0.5);
+    }
+    gl.bindVertexArray(state.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, state.buffer);
+    if (need > state.capacity) {
+      state.capacity = Math.max(need, state.capacity * 2, 256);
+      gl.bufferData(gl.ARRAY_BUFFER, state.capacity * 4, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, need));
+    gl.useProgram(state.program);
+    gl.uniform2f(state.canvas, width, height);
+    applyMatrix(state.matrix, state.origin);
+    gl.uniform2f(state.texSize, texW, texH);
+    gl.uniform4f(state.tint, tint[0], tint[1], tint[2], tint.length > 3 ? tint[3] : 1);
+    gl.uniform1f(state.opacity, currentOpacity);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(state.sampler, TEX_BASE);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, quads.length);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    if (probe) {
+      probe.batches = (probe.batches || 0) + 1;
+      probe.batchedQuads = (probe.batchedQuads || 0) + quads.length;
+    }
+    return true;
+  };
   const gradRect = gl.getUniformLocation(gradProgram, "u_rect");
   const gradSize = gl.getUniformLocation(gradProgram, "u_size");
   const gradKind = gl.getUniformLocation(gradProgram, "u_kind");
@@ -3031,13 +3206,12 @@ export function createRectRenderer(gl, width, height, options = {}) {
         if (Array.isArray(glyphs.shadows)) {
           // 阴影先贴，字形再盖上去：与 CSS 的 text-shadow 叠放顺序一致。
           // 图集 cell 已按阴影色光栅化，这里仍按世界矩阵贴同一张纹理。
-          for (const quad of glyphs.shadows) {
-            fillTexture(quad.rect, glyphs.texture, quad.uv, { tint: quad.color });
-          }
+          fillTextureQuads(glyphs.shadows, glyphs.texture);
         }
-        for (const quad of glyphs.quads) {
-          if (paintTexture) fillTextureClipped(quad.rect, glyphs.texture, quad.uv, paintTexture);
-          else fillTexture(quad.rect, glyphs.texture, quad.uv, { tint: quad.color });
+        if (paintTexture) {
+          for (const quad of glyphs.quads) fillTextureClipped(quad.rect, glyphs.texture, quad.uv, paintTexture);
+        } else {
+          fillTextureQuads(glyphs.quads, glyphs.texture);
         }
         if (Array.isArray(glyphs.decorations)) {
           for (const mark of glyphs.decorations) {
