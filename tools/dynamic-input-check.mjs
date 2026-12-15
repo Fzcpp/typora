@@ -38,6 +38,28 @@ const scenarios = [
     ],
   },
   {
+    id: 'pointer-events-class-toggle',
+    fixture: 'dynamic-input',
+    regions: ['#pe-wrap', '#result'],
+    state: readInputState,
+    steps: [
+      { name: 'remove-blocked-click', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          doc.getElementById('pe-top').classList.remove('blocked');
+        });
+        await clickPoint(page, 350, 70);
+      } },
+      { name: 'add-blocked-click', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          doc.getElementById('pe-top').classList.add('blocked');
+        });
+        await clickPoint(page, 350, 70);
+      } }
+    ],
+  },
+  {
     id: 'clip-overflow-hit',
     fixture: 'dynamic-input',
     regions: ['#clip-wrap', '#result'],

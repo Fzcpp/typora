@@ -11,7 +11,8 @@
  */
 
 import { specificityOf, compareCascade } from '../css/selector.js';
-import { resolveCurrentColor, parseBorderShorthand } from '../css/values.js';
+import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel } from '../css/values.js';
+import { parseFontShorthand } from './text.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
 import {
@@ -1261,6 +1262,15 @@ function substituteVars(value, vars, depth = 0) {
 const RUNTIME_BORDER_SIDES = { borderTop: 'Top', borderRight: 'Right', borderBottom: 'Bottom', borderLeft: 'Left' };
 const RUNTIME_BORDER_SIDE_NAMES = ['Top', 'Right', 'Bottom', 'Left'];
 
+const RUNTIME_SHORTHAND_KEYS = new Set([
+  'border', ...Object.keys(RUNTIME_BORDER_SIDES),
+  'padding', 'margin', 'inset', 'gap', 'gridGap',
+  'placeItems', 'placeContent', 'placeSelf',
+  'flex', 'flexFlow', 'gridColumn', 'gridRow', 'gridArea', 'font'
+]);
+const RUNTIME_CSS_WIDE = /^(inherit|initial|unset|revert|revert-layer)$/i;
+const RUNTIME_BOX_SIDES = [['top', 'Top'], ['right', 'Right'], ['bottom', 'Bottom'], ['left', 'Left']];
+
 function applyRuntimeBorder(computed, key, text) {
   const parsed = parseBorderShorthand(text, {});
   const width = parsed.width;
@@ -1284,6 +1294,105 @@ function applyRuntimeBorder(computed, key, text) {
     set('border' + side + 'Style', style);
   }
   return keys;
+}
+
+/** Expand var()-bearing shorthands to the longhands layout and text read. */
+function applyRuntimeShorthand(computed, key, text) {
+  const whole = String(text == null ? '' : text).trim();
+  if (!whole || RUNTIME_CSS_WIDE.test(whole)) return null;
+  if (key === 'border' || RUNTIME_BORDER_SIDES[key]) return applyRuntimeBorder(computed, key, whole);
+  const keys = [];
+  const set = (name, value) => { computed[name] = value; keys.push(name); };
+  if (key === 'padding' || key === 'margin') {
+    const box = parseBox(whole, coerceLength, {});
+    if (!box) return null;
+    computed[key] = { top: box.top, right: box.right, bottom: box.bottom, left: box.left };
+    keys.push(key);
+    for (const [side, name] of RUNTIME_BOX_SIDES) set(key + name, box[side]);
+    return keys;
+  }
+  if (key === 'inset') {
+    const box = parseBox(whole, coerceLength, {});
+    if (!box) return null;
+    for (const [side, name] of RUNTIME_BOX_SIDES) set(side, box[side]);
+    return keys;
+  }
+  if (key === 'gap' || key === 'gridGap') {
+    const parts = splitTopLevel(whole, ' ').filter(Boolean);
+    if (!parts.length) return null;
+    set('rowGap', coerceLength(parts[0], {}));
+    set('columnGap', coerceLength(parts[1] != null ? parts[1] : parts[0], {}));
+    return keys;
+  }
+  if (key === 'placeItems' || key === 'placeContent' || key === 'placeSelf') {
+    const parts = splitTopLevel(whole, ' ').filter(Boolean);
+    if (!parts.length) return null;
+    const first = parts[0];
+    const second = parts[1] != null ? parts[1] : first;
+    if (key === 'placeItems') { set('alignItems', first); set('justifyItems', second); }
+    else if (key === 'placeContent') { set('alignContent', first); set('justifyContent', second); }
+    else { set('alignSelf', first); set('justifySelf', second); }
+    return keys;
+  }
+  if (key === 'flex') {
+    const lower = whole.toLowerCase();
+    if (lower === 'none' || lower === 'auto' || lower === 'initial') {
+      set('flex', lower);
+      set('flexGrow', lower === 'auto' ? 1 : 0);
+      set('flexShrink', lower === 'none' ? 0 : 1);
+      set('flexBasis', 'auto');
+      return keys;
+    }
+    const parts = splitTopLevel(whole, ' ').filter(Boolean);
+    const grow = parts[0] != null ? coerceNumber(parts[0]) : 0;
+    const shrink = parts[1] != null ? coerceNumber(parts[1]) : 1;
+    const basis = parts[2] != null ? coerceLength(parts[2], {}) : 0;
+    set('flex', typeof grow === 'number' ? grow : coerceLength(whole, {}));
+    set('flexGrow', grow);
+    set('flexShrink', shrink);
+    set('flexBasis', basis);
+    return keys;
+  }
+  if (key === 'flexFlow') {
+    const parts = splitTopLevel(whole, ' ').filter(Boolean);
+    if (!parts.length) return null;
+    for (const part of parts) {
+      if (/wrap/.test(part)) set('flexWrap', part);
+      else set('flexDirection', part);
+    }
+    return keys;
+  }
+  if (key === 'gridColumn' || key === 'gridRow') {
+    const parts = splitTopLevel(whole, '/').map((part) => part.trim()).filter(Boolean);
+    set(key, whole);
+    if (parts.length) set(key + 'Start', parts[0]);
+    set(key + 'End', parts.length > 1 ? parts[1] : 'auto');
+    return keys;
+  }
+  if (key === 'gridArea') {
+    const parts = whole.split('/').map((part) => part.trim());
+    const rowStart = parts[0] && parts[0] !== '' ? parts[0] : 'auto';
+    const colStart = parts[1] && parts[1] !== '' ? parts[1] : rowStart;
+    const rowEnd = parts[2] && parts[2] !== '' ? parts[2] : rowStart;
+    const colEnd = parts[3] && parts[3] !== '' ? parts[3] : colStart;
+    set('gridRowStart', rowStart);
+    set('gridColumnStart', colStart);
+    set('gridRowEnd', rowEnd);
+    set('gridColumnEnd', colEnd);
+    return keys;
+  }
+  if (key === 'font') {
+    const parsed = parseFontShorthand(whole);
+    if (!parsed) return null;
+    set('font', whole);
+    set('fontStyle', parsed.fontStyle);
+    set('fontWeight', parsed.fontWeight);
+    set('fontSize', parsed.fontSize);
+    set('fontFamily', parsed.fontFamily);
+    set('lineHeight', parsed.lineHeight != null ? parsed.lineHeight : 'normal');
+    return keys;
+  }
+  return null;
 }
 
 /** Every value of a computed style, with var() resolved for this element. */
@@ -2159,10 +2268,13 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     const vars = elementVars || {};
     for (const key of Object.keys(source)) {
       const value = source[key];
-      if (typeof value === 'string' && (key === 'border' || RUNTIME_BORDER_SIDES[key])) {
-        const keys = applyRuntimeBorder(computed, key, substituteVars(value, vars));
-        if (trackImportant) for (const name of keys) important.add(name);
-        continue;
+      if (typeof value === 'string' && (key === 'border' || RUNTIME_BORDER_SIDES[key]
+        || (value.includes('var(') && RUNTIME_SHORTHAND_KEYS.has(key)))) {
+        const keys = applyRuntimeShorthand(computed, key, substituteVars(value, vars));
+        if (keys) {
+          if (trackImportant) for (const name of keys) important.add(name);
+          continue;
+        }
       }
       computed[key] = value;
       if (trackImportant) important.add(key);

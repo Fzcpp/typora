@@ -54,23 +54,26 @@ node tools/dynamic-input-check.mjs
   场景刷新祖先 item；`structure-list` 转绿。
 - 动态 `var()`：所有自定义属性保留到运行时解析，`style-vars-background` /
   `gradient-var-change` / `gradient-class-change` 转绿。保留 raw 值后 `border` 等简写必须在
-  运行时按规则顺序展开（否则羊了个羊菜单边框消失、卡片/按钮各差 2px）；`border` / 四边简写
-  现走运行时展开，并补了自定义属性与规则覆盖的单测。
+  运行时按规则顺序展开（否则羊了个羊菜单边框消失、卡片/按钮各差 2px）；`border` / 四边、
+  box/gap/place/flex/grid/font 简写都走运行时展开，并补了自定义属性与规则覆盖的单测。
 - 直接改 `el.id`：`id` setter 同时失效选择器与计算样式/布局；`id-property-selector-style` 转绿。
 - CSS 动画：颜色可按继承/`currentColor` 重解析；宽度等盒长度按布局属性插值并触发重排；
   `animation-color-inheritance`、`animation-fallback-properties` 转绿。
 - 命中顺序按绘制阶段和 z-index，而不是 DOM 倒序；仅 `el.onclick = ...` 也视为可交互目标；
   `hit-order-paint-vs-dom`、`onclick-property-target` 转绿。
+- 命中层读取计算样式的 `pointer-events`（不再读 boot 拍平的 `style`），并新增
+  `pointer-events-class-toggle` 覆盖运行时增删 `.blocked` 的双向点击。
 - 同一帧既有局部布局源又有布局外的样式源时，场景不再只重收布局子树而漏掉绘制源；
   `click-class-repaint` 转绿。
 - 静态判定：`line-height-edge-probe`（#144）、`mixed-font-linebox`（#145）从 pending 转正；
   内核修复 `line-height:0` 被当作 normal、`line-height:normal` 的主字体 strut 口径、
   混排行内文本/空格的盒高与 `<br>` 基线；`flex-column-text-ink` 仍留在 pending 观察。
 - 新增单测：`compat/test/hit-test-visual.test.js` 覆盖定位元素压过 DOM 后序普通流、
-  z-index 命中与负 z-index 层级。
+  z-index 命中与负 z-index 层级；`compat/test/cascade-runtime.test.js` 覆盖 var() border 与
+  box/gap/font 简写的运行时展开、规则顺序与自定义属性更新。
 
-当前门：动态 layout **29/29**、render **20/20**、input **6/6**；conformance **139/139**、
-runtime-layout **139/139**、单测 **162/162**；完整性能门 **26/26**（`full-2026-12-15T20-25-12-489Z.json`）。
+当前门：动态 layout **29/29**、render **20/20**、input **7/7**；conformance **139/139**、
+runtime-layout **139/139**、单测 **163/163**；完整性能门 **26/26**（`full-2026-12-15T20-39-02-015Z.json`）。
 动态门仍单独运行，尚未并入 `verify:perf:full`。
 
 早期曾把 clip 误报为失败，复核时是输入夹具里 `.clicked` 视觉样式本身的点击重绘问题；

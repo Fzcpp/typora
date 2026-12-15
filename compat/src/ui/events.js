@@ -98,35 +98,33 @@ function hitOrderChildren(children) {
 
 /** Find the topmost visible node at a viewport point. */
 export function hitTest(root, x, y) {
-  const legacy = globalThis.__typoraDisableInputFastPath === true;
   const probe = globalThis.__typoraInputProbe || null;
   if (probe) probe.hitTestCalls = (probe.hitTestCalls || 0) + 1;
-  return hitTestAt(root, x, y, probe, legacy);
+  return hitTestAt(root, x, y, probe);
 }
 
-function hitTestAt(root, x, y, probe, legacy) {
+function hitTestAt(root, x, y, probe) {
   if (probe) probe.nodesVisited = (probe.nodesVisited || 0) + 1;
-  // painted 已经判过 hidden/display/visibility；旧路径额外再取一次样式。
-  if (!root.painted) return null;
+  // One computed-style read covers hidden/display/visibility and pointer-events.
+  // Reading root.style.pointerEvents only saw the boot-time flattened value, so
+  // classList changes (pointer-events from a class) did not change hit targets.
+  if (root.hidden) return null;
+  const style = tree.layoutStyleOf(root);
+  const display = String(style.display || '').trim().toLowerCase();
+  if (display === 'none') return null;
+  const visibility = String(style.visibility || 'visible').trim().toLowerCase();
+  if (visibility === 'hidden') return null;
   // body/html 的高度由内容决定，绝对定位的子树可以完全落在 0 高度之外；
   // 浏览器里它们照样能收到指针事件。文档根不参与命中裁剪，子节点仍逐层判断。
   const doc = root.ownerDocument;
   const documentRoot = !root.parentElement || (doc && (doc.body === root || doc.documentElement === root));
   if (!documentRoot && !containsPoint(root, x, y)) return null;
-  // display:none / visibility:hidden 的整棵子树不可命中（菜单、教程、结算页在玩局
-  // 时都是隐藏的）。不剪枝会对 130 多个隐藏节点逐个算视觉盒，一次点击多花几十毫秒。
-  if (legacy) {
-    const style = tree.layoutStyleOf(root);
-    const display = String(style.display || '').trim().toLowerCase();
-    const visibility = String(style.visibility || '').trim().toLowerCase();
-    if (display === 'none' || visibility === 'hidden') return null;
-  }
   const ordered = hitOrderChildren(root._children || []);
   for (let index = ordered.length - 1; index >= 0; index--) {
-    const hit = hitTestAt(ordered[index].child, x, y, probe, legacy);
+    const hit = hitTestAt(ordered[index].child, x, y, probe);
     if (hit) return hit;
   }
-  return root.style.pointerEvents === 'none' ? null : root;
+  return String(style.pointerEvents || '').trim().toLowerCase() === 'none' ? null : root;
 }
 
 function hasOwnEventHandler(node) {

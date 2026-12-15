@@ -40,15 +40,23 @@ function fixture() {
         {
           tag: 'button', id: 'authored', classes: ['btn'], attrs: {}, text: null,
           style: { backgroundColor: 'rgb(9, 9, 9)' }, children: []
-        }
+        },
+        { tag: 'div', id: 'shorthand', classes: ['shorthand'], attrs: {}, text: null, style: {}, children: [] }
       ]
     },
     rules: [
       { selector: '.btn', specificity: [0, 1, 0], order: 1, style: { backgroundColor: 'rgb(1, 1, 1)', boxShadow: 'base', border: '1px solid var(--line)' } },
       { selector: '.btn.hover', specificity: [0, 2, 0], order: 2, style: { backgroundColor: 'rgb(2, 2, 2)', boxShadow: 'hover', borderTopColor: 'rgb(2, 2, 3)' } },
-      { selector: '.btn.hover', specificity: [0, 2, 0], order: 3, important: true, style: { color: 'rgb(3, 3, 3)' } }
+      { selector: '.btn.hover', specificity: [0, 2, 0], order: 3, important: true, style: { color: 'rgb(3, 3, 3)' } },
+      { selector: '.shorthand', specificity: [0, 1, 0], order: 4, style: { padding: 'var(--pad)', margin: 'var(--margin)', gap: 'var(--gap)', font: 'var(--font)' } }
     ],
-    variables: { '--line': 'rgb(1, 2, 3)' },
+    variables: {
+      '--line': 'rgb(1, 2, 3)',
+      '--pad': '4px 6px',
+      '--margin': '1px 2px 3px 4px',
+      '--gap': '3px 5px',
+      '--font': '700 12px/18px Arial'
+    },
     unsupported: [],
     scripts: [],
     assets: []
@@ -122,6 +130,32 @@ test('var() 的 border 简写在运行时展开，且按规则顺序被长属性
   assert.equal(style.borderTopWidth, 2);
   assert.equal(style.borderTopStyle, 'dashed');
   assert.equal(style.borderTopColor, 'rgb(5, 6, 7)');
+});
+
+test('var() 的 box / gap / font 简写在运行时展开', () => {
+  const { root } = booted();
+  const el = root.querySelector('#shorthand');
+  let style = layoutStyleOf(el);
+
+  assert.equal(style.paddingTop, 4);
+  assert.equal(style.paddingRight, 6);
+  assert.equal(style.paddingBottom, 4);
+  assert.equal(style.paddingLeft, 6);
+  assert.equal(style.marginTop, 1);
+  assert.equal(style.marginRight, 2);
+  assert.equal(style.marginBottom, 3);
+  assert.equal(style.marginLeft, 4);
+  assert.equal(style.rowGap, 3);
+  assert.equal(style.columnGap, 5);
+  assert.equal(style.fontWeight, 700);
+  assert.equal(style.fontSize, 12);
+  assert.equal(style.fontFamily, 'Arial');
+  assert.equal(style.lineHeight, '18px');
+
+  el.style.setProperty('--pad', '8px 10px');
+  style = layoutStyleOf(el);
+  assert.equal(style.paddingTop, 8);
+  assert.equal(style.paddingRight, 10);
 });
 
 test('!important 规则压过内联', () => {
