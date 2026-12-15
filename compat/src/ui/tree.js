@@ -1694,6 +1694,9 @@ export function layoutPlan(root, viewport) {
   const sources = [];
   const groups = new Map();
   let full = false;
+  const planProbe = globalThis.__typoraLayoutPlanProbe;
+  const planStart = planProbe ? performance.now() : 0;
+  if (planProbe) planProbe.calls = (planProbe.calls || 0) + 1;
   const localDisabled = globalThis.__typoraDisableLocalScopedLayout === true;
   const sourceLabel = (node) => {
     const tag = String(node.tagName || node.tag || '?').toLowerCase();
@@ -1701,25 +1704,50 @@ export function layoutPlan(root, viewport) {
     const classes = String(node.className || '').trim().split(/\s+/).filter(Boolean).slice(0, 2);
     return tag + id + (classes.length ? '.' + classes.join('.') : '');
   };
-  const visit = (node) => {
-    if (full) return;
-    if (node.dirty && node.dirty.layout && node._paintSource) {
-      sources.push(sourceLabel(node));
-      const box = scopedAncestorOf(node, root, viewport);
-      if (!box || box === root) { full = true; return; }
-      // fixed 子树的祖先上有布局源（body 字号、根变量）时，子树自身的位置/继承也会变。
-      for (let cursor = box.parentElement; cursor; cursor = cursor.parentElement) {
-        if (String(cursor.tagName || '').toLowerCase() === 'html') break;
-        if (cursor.dirty && cursor.dirty.layout && cursor._paintSource) { full = true; return; }
-      }
-      let group = groups.get(box);
-      if (!group) { group = []; groups.set(box, group); }
-      group.push(node);
-      return;
+  const addSource = (node) => {
+    sources.push(sourceLabel(node));
+    const box = scopedAncestorOf(node, root, viewport);
+    if (!box || box === root) { full = true; return; }
+    // fixed 子树的祖先上有布局源（body 字号、根变量）时，子树自身的位置/继承也会变。
+    for (let cursor = box.parentElement; cursor; cursor = cursor.parentElement) {
+      if (String(cursor.tagName || '').toLowerCase() === 'html') break;
+      if (cursor.dirty && cursor.dirty.layout && cursor._paintSource) { full = true; return; }
     }
-    for (const child of node._children || []) visit(child);
+    let group = groups.get(box);
+    if (!group) { group = []; groups.set(box, group); }
+    group.push(node);
   };
-  visit(root);
+  if (globalThis.__typoraDisableSourceLayoutPlan === true) {
+    if (planProbe) planProbe.scanPlans = (planProbe.scanPlans || 0) + 1;
+    const visit = (node) => {
+      if (planProbe) planProbe.scannedNodes = (planProbe.scannedNodes || 0) + 1;
+      if (full) return;
+      if (node.dirty && node.dirty.layout && node._paintSource) { addSource(node); return; }
+      for (const child of node._children || []) visit(child);
+    };
+    visit(root);
+  } else {
+    // 源集合已经包含本帧所有 markDirtySource 节点：只看 layout 源，跳过整树 DFS。
+    // 与旧 DFS 语义对齐：祖先本身是布局源时，其下后代源不会单独进入 plan。
+    if (planProbe) planProbe.sourcePlans = (planProbe.sourcePlans || 0) + 1;
+    for (const node of PAINT_SOURCES) {
+      if (planProbe) planProbe.sourceChecks = (planProbe.sourceChecks || 0) + 1;
+      if (!node || !node.dirty || !node.dirty.layout || !node._paintSource) continue;
+      let attached = node;
+      while (attached && attached !== root) attached = attached.parentElement;
+      if (attached !== root) continue;
+      let ancestorSource = false;
+      for (let cursor = node === root ? null : node.parentElement; cursor; cursor = cursor.parentElement) {
+        if (cursor.dirty && cursor.dirty.layout && cursor._paintSource) { ancestorSource = true; break; }
+        if (cursor === root) break;
+      }
+      if (ancestorSource) continue;
+      if (planProbe) planProbe.planSources = (planProbe.planSources || 0) + 1;
+      addSource(node);
+      if (full) break;
+    }
+  }
+  if (planProbe) planProbe.totalMs = (planProbe.totalMs || 0) + (performance.now() - planStart);
   if (full || !groups.size) return { full: true, subtrees: [], locals: [], sources };
   for (const [box, group] of groups) {
     if (!localDisabled) {

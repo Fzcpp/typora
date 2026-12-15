@@ -8,7 +8,7 @@
 
 ### 当前浏览器 mock wx-smoke 口径
 
-`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-15T14-34-32-983Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/140/699.9ms**（3 个间隔 ≥60ms）、砖 **20/40/319.8/419.9ms**（10 个）、果 **20/20.1/300.1/1059.8ms**（4 个）；steady p99 为 **20.1/20.1/20.2ms**（各 180 帧、0 个 ≥60ms、全部 PASS）。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
+`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-15T14-49-22-952Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/140.1/939.9ms**（3 个间隔 ≥60ms）、砖 **20/40.1/379.9/639.9ms**（17 个）、果 **20/20.1/339.9/1119.9ms**（5 个）；steady p99 为 **20.1/20.1/20.2ms**（各 180 帧、0 个 ≥60ms、全部 PASS）。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
 
 WechatIDE 本轮已完成授权与扫码登录：`check_wechatide_status` 返回 `versionRelation=equal`、`loginExpired=false`。在 `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 上打开了项目窗口（reuse），模拟器刷新后完成 lobby → 羊了个羊 → 教程确认 → 点击亮牌入槽的主路径，并截图、做区域像素采样与控制台取证：控制台无 error，卡槽计数 0/7→1/7，天空/草地/沙地等区域取色正常。该工程包内仍是旧 `shared/typora.js` 与旧 `layout_kernel.wasm.br`，未同步本轮 Typora 改动，因此这份模拟器证据只证明旧包在模拟器的运行路径，不能证明本轮改动；旧包点牌后卡槽占位移动但牌面图标未显示，需要在同步当前 Typora 构建后复核是否已由当前源码修复。
 
@@ -126,7 +126,8 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 - **Round 20（启动期 shader 提前 kick / renderer 延迟创建，G1 第一阶段）**：`renderer.js` 拆分 kick/wait 并按 gl 缓存 eager program 批次；`createDeferredRectRenderer` 首次访问才建真实 renderer；boot 在 createGLContext 后尽早 kick，仅 KHR_parallel_shader_compile 可用时启用；`__typoraShaderProbe` / `__typoraDisableDeferredRenderer`。fresh Chrome A/B：程序等待 70–78ms → ensure 剩余 47–48ms（中间 246–277ms 其余启动工作，kick 提交 <1ms），约 25ms 等待被隐藏；总首帧无明确净收益。wx 共用该路径；真机 KHR 扩展支持与后台编译行为本轮未取样，缺失时回退旧同步路径；三款 wx-smoke PASS。## 5. 性能改动的验证门
 
 - **Round 21（kick 后 gl.flush 让后台编译真正推进）**：`kickRendererPrograms` 在 link 后调用 `gl.flush()`（只提交、不等待）；fresh Chrome A/B 中 ensure 剩余等待由上一轮 47–48ms 降到 4.2/2.7ms，kick 与 ensure 间有 383–565ms 其他启动工作；首帧总时刻仍受宿主负载噪声影响，不宣称总启动时延下降。wx 共用该路径：真机若有 KHR_parallel_shader_compile，flush 后驱动可能后台编译；缺失时仍回退旧同步路径，本轮未在模拟器/真机单独采样。完整门 `full-2026-12-15T14-34-32-983Z.json` 26/26（646.2s），三款 wx-smoke PASS。
-改共享代码（measure/boot/scene/canvas/平台层）后：模拟器全流程截图 + 控制台零错误、`wx-smoke` 三款、`npm test`、conformance + pixel-probes、page-diff 两尺寸；涉及直绘/上传路径的还必须真机逐项回归图标、渲染顺序、点击跟手、飞行帧率——模拟器全绿不构成真机通过（4.14 已两次回退）。
+
+- **Round 22（布局源发现走帧级源集合）**：`layoutPlan` 遍历 `PAINT_SOURCES` 而非整树 DFS，保留 ancestor-source 剪枝；`__typoraLayoutPlanProbe` / `__typoraDisableSourceLayoutPlan`。皇战标题→卡组→对局+6s A/B：legacy 约 995–1,092 节点/plan（合计 1.7–2.4 万节点）/0.34–0.38ms/plan；fast 0 节点扫描，约 85–90 源检查/plan（合计 1,440–1,445）/0.16–0.19ms/plan。wx 共用该路径，本轮未在模拟器单独采样；完整门 `full-2026-12-15T14-49-22-952Z.json` 26/26（772.3s），三款 wx-smoke PASS。改共享代码（measure/boot/scene/canvas/平台层）后：模拟器全流程截图 + 控制台零错误、`wx-smoke` 三款、`npm test`、conformance + pixel-probes、page-diff 两尺寸；涉及直绘/上传路径的还必须真机逐项回归图标、渲染顺序、点击跟手、飞行帧率——模拟器全绿不构成真机通过（4.14 已两次回退）。
 
 提交纪律：`[typora-diag-*]` 临时诊断全部撤除后才可提交；真机贴回的日志只认过滤后的分段行，宿主噪音（`baseOperateWXData` 等）不要贴、不要据此下结论。
 
