@@ -374,9 +374,14 @@ const baselineLayoutBuild = pooledLayoutBuild('baseline');
 const optimizedLayoutBuild = pooledLayoutBuild('optimized');
 const rectsClose = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length
   && a.every((value, index) => Number.isFinite(value) && Number.isFinite(b[index]) && Math.abs(value - b[index]) <= 0.5);
+// 计时器数字和圣水计数文本按当前秒数/计数变化，字宽会自然改变；这是内容差异，不是布局回归。
+// 比较位置/高度等不稳定字段时忽略宽度（elixirCount 居中时 x 也随宽度变化），避免计时相位误报。
+const rectsCloseWidthFree = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length
+  && a.every((value, index) => index === 2 || (Number.isFinite(value) && Number.isFinite(b[index]) && Math.abs(value - b[index]) <= 0.5));
 const checkGeometry = (base, candidate) => {
   if (!base?.hudRects || !candidate?.hudRects) return false;
-  return ['battle', 'timer', 'elixir'].every((key) => rectsClose(base.hudRects[key], candidate.hudRects[key]))
+  return ['battle', 'elixir'].every((key) => rectsClose(base.hudRects[key], candidate.hudRects[key]))
+    && rectsCloseWidthFree(base.hudRects.timer, candidate.hudRects.timer)
     && ['enemy', 'clock', 'player'].every((key) => rectsClose(base.topHudRects?.[key], candidate.topHudRects?.[key]))
     && base.hudRects.hand.length === candidate.hudRects.hand.length
     && base.hudRects.hand.every((rect, index) => rectsClose(rect, candidate.hudRects.hand[index]))
@@ -385,16 +390,27 @@ const checkGeometry = (base, candidate) => {
 };
 const geometryEquivalent = samplesByMode.baseline.length === trials && samplesByMode.optimized.length === trials
   && samplesByMode.baseline.every((baseline, trial) => checkGeometry(baseline.check, samplesByMode.optimized[trial]?.check));
+// 计时器/圣水倒计时会在不同 wall-clock 相位触发额外的 scoped layout，事件次数和时间戳也不应作为回归信号；
+// 只比较归一化后的唯一布局快照集合，并忽略由动态文本造成的宽度/x 变化；其他 HUD 几何仍严格比较。
+const layoutGeometryKey = (geometry) => JSON.stringify({
+  sources: geometry.sources || "",
+  timer: Array.isArray(geometry.timer) ? [geometry.timer[0], geometry.timer[1], geometry.timer[3]] : geometry.timer,
+  clockRow: Array.isArray(geometry.clockRow) ? [geometry.clockRow[0], geometry.clockRow[1], geometry.clockRow[3]] : geometry.clockRow,
+  elixirCount: Array.isArray(geometry.elixirCount) ? [geometry.elixirCount[1], geometry.elixirCount[3]] : geometry.elixirCount,
+  clock: geometry.clock,
+  enemy: geometry.enemy,
+  player: geometry.player,
+  elixirOrb: geometry.elixirOrb,
+  bottom: geometry.bottom,
+  hand: geometry.hand
+});
 const layoutGeometryEquivalent = samplesByMode.baseline.length === trials && samplesByMode.optimized.length === trials
   && samplesByMode.baseline.every((baseline, trial) => {
     const candidate = samplesByMode.optimized[trial];
-    if (!candidate || baseline.layoutGeometry.length !== candidate.layoutGeometry.length) return false;
-    return baseline.layoutGeometry.every((geometry, index) => {
-      const compared = candidate.layoutGeometry[index];
-      return geometry.sources === compared?.sources
-        && ['timer', 'clock', 'clockRow', 'enemy', 'player', 'elixirCount', 'elixirOrb', 'bottom', 'hand']
-          .every((key) => rectsClose(geometry[key], compared[key]));
-    });
+    if (!candidate) return false;
+    const baselineSet = new Set(baseline.layoutGeometry.map(layoutGeometryKey));
+    const candidateSet = new Set(candidate.layoutGeometry.map(layoutGeometryKey));
+    return baselineSet.size === candidateSet.size && [...baselineSet].every((key) => candidateSet.has(key));
   });
 const baselineCheck = samplesByMode.baseline[0]?.check;
 const cardStateEquivalent = Boolean(baselineCheck)
@@ -425,6 +441,7 @@ summary.comparison = {
   optimizedLayoutBuildMedian: optimizedLayoutBuild.median,
   geometryEquivalent,
   layoutGeometryEquivalent,
+  geometryNormalization: "dynamic text widths normalized; unique layout snapshots (timer/clockRow/elixirCount content-dependent fields ignored)",
   cardStateEquivalent,
   noFullLayouts,
   hudPixels

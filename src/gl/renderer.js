@@ -2264,6 +2264,17 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const shadowBlitPos = gl.getAttribLocation(shadowBlitProgram, "a_pos");
   const shadowCache = new Map();
   const SHADOW_CACHE_MAX = 512;
+  const dropShadowEntry = (key) => {
+    const stale = shadowCache.get(key);
+    if (!stale) return;
+    if (stale.texture) gl.deleteTexture(stale.texture);
+    shadowCache.delete(key);
+  };
+  // T| 开头是纯平移复用条目，F| 开头是完整矩阵条目；共享 512 条上限，淘汰时一起删纹理。
+  const storeShadowEntry = (key, entry) => {
+    while (shadowCache.size >= SHADOW_CACHE_MAX) dropShadowEntry(shadowCache.keys().next().value);
+    shadowCache.set(key, entry);
+  };
 
   const blitShadow = (region, texture, opacity) => {
     const savedTransform = currentTransform;
@@ -2298,15 +2309,53 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const sradii = radii.map((radius) => [Math.max(0, radius[0] + spread), Math.max(0, radius[1] + spread)]);
     const m = currentTransform.matrix;
     const o = currentTransform.origin;
-    const key = rect.join(",") + "|" + radii.join(";") + "|" + shadow.color + "|" + shadow.blur
-      + "|" + spread + "|" + shadow.ox + "|" + shadow.oy + "|" + m.join(",") + "|" + o.join(",");
-    let entry = shadowCache.get(key);
+    const localKey = rect.join(",") + "|" + radii.join(";") + "|" + shadow.color + "|" + shadow.blur
+      + "|" + spread + "|" + shadow.ox + "|" + shadow.oy;
+    const fullKey = "F|" + localKey + "|" + m.join(",") + "|" + o.join(",");
+    const translateKey = "T|" + localKey;
+    // 纯平移变换不改变阴影形状与模糊核，只是整体位移；按平移向量复用同一张缓存纹理，
+    // 动画 transform 不再每帧把这张阴影重新 clear/fill/blur/copy。其余矩阵继续按完整键缓存。
+    const translationOnly = globalThis.__typoraDisableShadowTranslationCache !== true
+      && m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1;
+    let entry = null;
+    let drawRegion = null;
+    if (translationOnly) {
+      const cached = shadowCache.get(translateKey);
+      if (cached) {
+        const dx = m[4] - cached.tx;
+        const dy = m[5] - cached.ty;
+        entry = cached;
+        drawRegion = [cached.region[0] + dx, cached.region[1] + dy, cached.region[2], cached.region[3]];
+      }
+    }
+    if (!entry) {
+      const exact = shadowCache.get(fullKey);
+      if (exact) {
+        entry = exact;
+        drawRegion = exact.region;
+      }
+    }
     if (!entry) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
       gl.viewport(0, 0, PW, PH);
       gl.disable(gl.BLEND);
       gl.clearColor(tint[0], tint[1], tint[2], 0);
+      // 只清当前阴影的支撑集（shape 包围盒 + blur reach），不再每个 cache miss 清整张
+      // targetA。命中缓存时不会走到这里；支撑集外的旧纹素既不会被 blur 读也不会被 copy。
+      const clearReach = shadow.blur > 0 ? shadowReach(shadow.blur / 2) : 0;
+      const clearBounds = screenBounds(srect);
+      const clearX0 = Math.max(0, Math.floor(clearBounds[0] - clearReach - 1));
+      const clearY0 = Math.max(0, Math.floor(clearBounds[1] - clearReach - 1));
+      const clearX1 = Math.min(width, Math.ceil(clearBounds[2] + clearReach + 1));
+      const clearY1 = Math.min(height, Math.ceil(clearBounds[3] + clearReach + 1));
+      const scissorClear = globalThis.__typoraDisableShadowScissorClear !== true
+        && clearX1 > clearX0 && clearY1 > clearY0 && !gl.isEnabled(gl.SCISSOR_TEST);
+      if (scissorClear) {
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(clearX0 * PS, PH - clearY1 * PS, (clearX1 - clearX0) * PS, (clearY1 - clearY0) * PS);
+      }
       gl.clear(gl.COLOR_BUFFER_BIT);
+      if (scissorClear) gl.disable(gl.SCISSOR_TEST);
       fill(srect, [tint[0], tint[1], tint[2]], sradii, tint[3]);
       if (shadow.blur > 0) blurShadow(srect, shadow.blur / 2);
       // CSS 背景与边框：外阴影只画在**边框盒之外**，在内侧被边框盒裁掉。
@@ -2330,36 +2379,43 @@ export function createRectRenderer(gl, width, height, options = {}) {
       // 把支撑集裁进一张小纹理：阴影只可能落在「spread 盒 + 模糊支撑」里。
       const reach = shadow.blur > 0 ? shadowReach(shadow.blur / 2) : 0;
       const bounds = screenBounds(srect);
-      const x0 = Math.max(0, Math.floor(bounds[0] - reach - 1));
-      const y0 = Math.max(0, Math.floor(bounds[1] - reach - 1));
-      const x1 = Math.min(width, Math.ceil(bounds[2] + reach + 1));
-      const y1 = Math.min(height, Math.ceil(bounds[3] + reach + 1));
+      const rawX0 = Math.floor(bounds[0] - reach - 1);
+      const rawY0 = Math.floor(bounds[1] - reach - 1);
+      const rawX1 = Math.ceil(bounds[2] + reach + 1);
+      const rawY1 = Math.ceil(bounds[3] + reach + 1);
+      const x0 = Math.max(0, rawX0);
+      const y0 = Math.max(0, rawY0);
+      const x1 = Math.min(width, rawX1);
+      const y1 = Math.min(height, rawY1);
+      const unclipped = rawX0 >= 0 && rawY0 >= 0 && rawX1 <= width && rawY1 <= height;
       const rw = Math.max(1, x1 - x0);
       const rh = Math.max(1, y1 - y0);
       const texture = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, rw * PS, rh * PS, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       // copyTexSubImage2D 用 GL 的左下原点：屏幕 y0..y1 对应 GL 行 (height-y1)..(height-y0)。
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
       gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x0 * PS, PH - y1 * PS, rw * PS, rh * PS);
       entry = { texture, region: [x0, y0, rw, rh] };
-      if (shadowCache.size >= SHADOW_CACHE_MAX) {
-        const oldest = shadowCache.keys().next().value;
-        const stale = shadowCache.get(oldest);
-        if (stale) gl.deleteTexture(stale.texture);
-        shadowCache.delete(oldest);
+      if (translationOnly && unclipped) {
+        // 记录生成时的平移量；后续纯平移帧只做 GPU 纹理平移，不再走模糊链。
+        entry.tx = m[4];
+        entry.ty = m[5];
+        storeShadowEntry(translateKey, entry);
+      } else {
+        storeShadowEntry(fullKey, entry);
       }
-      shadowCache.set(key, entry);
+      drawRegion = entry.region;
     }
     bindDrawTarget();
     gl.enable(gl.BLEND);
     applyBlend();
-    blitShadow(entry.region, entry.texture, currentOpacity);
+    blitShadow(drawRegion, entry.texture, currentOpacity);
   };
 
   // ---- 静态 UI 图层 ----------------------------------------------------------------

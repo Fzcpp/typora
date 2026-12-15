@@ -79,7 +79,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T06-36-39-434Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/139.8/839.9ms**、砖 **20/39.9/280/439.9ms**、果 **20/20.3/240/1180ms**；steady 为 **20/20.1/20.4/20.5ms、20/20.1/20.2/20.4ms、20/20.1/20.2/20.6ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T07-21-32-464Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/160/940ms**、砖 **20/39.9/379.8/620.1ms**、果 **20/20.1/300.1/1199.9ms**；steady 为 **20/20.1/20.2/20.2ms、20/20.1/20.2/20.4ms、20/20.1/20.2/20.3ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -154,6 +154,12 @@
 - 对照：n=300 `anim-all` 无文字时 Typora p50 40.1 / p99 100 / 回调 46.4–61ms，说明主要成本不是文字颜色重栅格；n=300 静态文字不放动画时 Typora p50 20 / p99 20.1 / 回调 0.8–1.1ms，通过。既有压力门（n=400，仅 8 张卡片动画 + backdrop + text）仍为 p99 20.1ms / 回调 2.4–2.9ms，PASS。
 - 结论：**瓶颈在动画通路/动态绘制，而不是布局或文本静态缓存**。下一轮先用 CDP/CPU profile 拆出 300 卡片动画下每帧的样式更新、collect、GFX/绘制耗时，再按序实现：保留式渲染命令 + 2D 合批；transform/opacity 动画快路径（跳过级联/布局/全树收集）；字形/图集与 opacity 组/阴影专项；布局属性动画需要时再做跨布局样式缓存。
 - **第 1 轮（2026-12-15，动画周期）**：CDP/`lastFrame` 归因显示 collectMs 约 22–35ms、样式缓存每秒约 1.8 万次 miss、drawMs 约 6–10ms；实现动画 overlay 渲染样式快路径（见「动画/兼容」）后，collect p50 降到 4–6ms、样式 miss 清零，完整门 `full-2026-12-15T06-36-39-434Z.json` **26/26**（400.9s）。同页 A/B 的 frame 中位数受 SwiftShader draw/GPU 漂移影响，稳定收益体现在 collect/style CPU；端到端 `anim-all` 仍需下一阶段的绘制成本优化（shadow cache 命中动画 transform、2D 合批）。
+- **第 2 轮（2026-12-15，动画周期）**：阴影绘制专项优化（`src/gl/renderer.js`）：
+  - 纯平移变换的阴影缓存复用：缓存键拆成 `T|localKey`（平移复用）和 `F|localKey|matrix|origin`（完整矩阵回退）；首次平移生成成功且支撑集未出屏时缓存基准纹理与基准平移，后续帧只按平移差做 GPU 纹理位移，不再每帧执行 clear/fill/blur/copy。屏幕边缘导致支撑集被裁剪的首次捕获仍走完整矩阵路径（保持像素语义）；纹理过滤改为 `LINEAR`。
+  - 缓存 miss 的 `targetA` 清理只清当前阴影支撑集（shape 包围盒 + blur reach，受 viewport/既有 scissor 约束），不再每个 miss 清整屏。
+  - 同页 A/B（n=300 `--anim-all --text`，90 帧窗口，`__typoraDisableShadowTranslationCache` 切换）：平移缓存开启 vs 完整矩阵 —— frame p50 **23.2→35.7ms / 32.2→45.3ms**、draw p50 **12.9→25.6ms / 20.0→32.3ms**、gpu p50 **20.1→30.3ms / 26.6→38.3ms**（同一轮内对比，宿主时间漂移明显，但两组方向一致）。`__typoraDisableShadowScissorClear` 可关闭支撑集 scissor 清理做 A/B。
+  - 定向门：unit **134/134**、fly PASS、page-diff **0.29%/0.26%**、hover PASS、layer 0；三款 wx-smoke PASS。完整门 `full-2026-12-15T07-21-32-464Z.json` **26/26**（457.0s）。
+  - 测试稳定性修复：Clash 六轮 A/B 的几何比较对 `timer`/`clockRow` 宽度、`elixirCount` x/宽度做内容宽度归一化，并把布局几何改为唯一快照集合比较（事件次数/时间戳不作回归信号）；否则不同 wall-clock 相位触发的额外 timer/elixir layout 会把正常差异误报为几何失败。完整门内 Clash `clash-frame-2026-12-15T07-23-04-813Z.json`：frame 中位 **5.7→4.1ms**、collect **3.4→1.7ms**、p99 **19.7→19.0ms**，性能/几何/HUD 像素门均 PASS。
 
 ## 4. 下一步空间
 
