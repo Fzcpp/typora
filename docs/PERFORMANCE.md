@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T12-15-49-205Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/40/720.1ms**、砖 **20/20.1/239.9/340ms**、果 **20/20.1/240/880ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.1ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T12-28-30-331Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/39.9/260/1220ms**、砖 **20/40.1/359.8/580ms**、果 **20/20.1/340.3/1439.6ms**；steady p50/p90/p99 为 **20/20.1/20.1ms、20/20.1/20.2ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -197,6 +197,8 @@
 - **新总周期第 15 轮（2026-12-15）**：脏帧清标记走源集合（S1 后半）：`compat/src/ui/tree.js` 新增 `clearDirtyNodes(sources, root)`，只清本帧源及其祖先链（含 `dirty.layout/paint`、`_paintSource/_styleSource/_paintTextSource`），`removeChild` 的纯聚合脏登记到 `DIRTY_AGGREGATE_ROOTS`；`boot.js` 把 layout 后取到的源列表作为 `clearDirty` 回调传给 scene；scene 在 `treeDirty` 帧优先走该回调，源列表为空时回退 `clearDirtyTree` 全树递归。开关 `__typoraDisableTrackedDirtyClear`，探针 `__typoraDirtyClearProbe`（trackedFrames/fullFrames/fullClearNodes）。皇战 battle 5s 交替 A/B：legacy **250/163/250 帧全树清理、385,250/251,183/385,250 节点**；fast **0 全树清理、251/241/251 tracked 帧**；frameMs 各窗口 **2.3/2.1/2.8 → 2.2/1.7/1.2ms**（宿主噪声大；被清节点数是确定性指标）。完整门 `full-2026-12-15T12-03-48-805Z.json` 26/26（598.2s）。
 
 - **新总周期第 16 轮（2026-12-15）**：背景图帧内扫描也改走源集合：`compat/src/ui/tree.js` 新增 `peekPaintSources()` 供 boot 在 layout 前取得本帧源；`src/page/background-images.js` 的 `scanDirty(root, styleReader, sources)` 在 `root._paintSource` 时仍整树扫描，否则只处理源列表里已挂载的元素；`src/page/boot.js` 传入源列表，开关 `__typoraDisableBackgroundSourceScan`，探针 `__typoraBackgroundScanProbe`。皇战 battle 5s 窗口 A/B：legacy **118–251 次全树扫描、181,838–386,791 节点**；fast **0 全树节点、236–250 次源扫描、2,371–2,512 源节点**（root 整树扫描 0 次）；`lastFrame.scanMs` 0.4/0.3/0.1 → 0/0/0。完整门 `full-2026-12-15T12-15-49-205Z.json` 26/26（661.7s）。
+
+- **新总周期第 17 轮（2026-12-15）**：布局后清源也改走源列表：`compat/src/ui/tree.js` 的 `clearLayoutSources(node, sources)` 在传入源列表时只清这些源上的 `dirty.layout`，旧“整树递归找 `_paintSource`”保留为回退；`src/page/boot.js` 在 `runPendingLayout` 末尾用 `peekPaintSources()` 传入（列表为空则回退旧扫描）。新开关 `__typoraDisableLayoutSourceClear`，探针 `__typoraLayoutClearProbe`（sourceCalls/sourceNodes/fullCalls/fullNodes）。桌面皇战标题→卡组→对局并等待 6s 的 A/B：legacy 整树递归 **28,836 次节点访问**；fast **17 次 sourceCalls、2,496 个源**，fullCalls/fullNodes **0**（节点访问约 91% 减少）。完整门 `full-2026-12-15T12-28-30-331Z.json` 26/26（603.9s）。
 
 ## 4. 下一步空间
 

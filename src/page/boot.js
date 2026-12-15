@@ -546,7 +546,11 @@ export async function startTypora(options = {}) {
       kind: lastLayoutKind,
       who: lastLayoutWho
     };
-    compat.clearLayoutSources(root);
+    const layoutCleanSources = globalThis.__typoraDisableLayoutSourceClear === true
+      || typeof compat.peekPaintSources !== 'function'
+      ? null
+      : compat.peekPaintSources();
+    compat.clearLayoutSources(root, layoutCleanSources && layoutCleanSources.length ? layoutCleanSources : null);
     syncedLayoutVersion = version;
     return true;
   };

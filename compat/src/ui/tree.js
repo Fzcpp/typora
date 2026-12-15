@@ -1737,8 +1737,23 @@ function canSkipLayoutFlush(node) {
 }
 
 /** 同步排版已经跑过：只清源节点上的 layout 标记，保留祖先聚合标记给下一帧。 */
-export function clearLayoutSources(node) {
+export function clearLayoutSources(node, sources) {
+  const probe = globalThis.__typoraLayoutClearProbe;
+  if (Array.isArray(sources)) {
+    if (probe) {
+      probe.sourceCalls = (probe.sourceCalls || 0) + 1;
+      probe.sourceNodes = (probe.sourceNodes || 0) + sources.length;
+    }
+    for (const source of sources) {
+      if (source && source._paintSource && source.dirty) source.dirty.layout = false;
+    }
+    return;
+  }
   if (!node) return;
+  if (probe) {
+    probe.fullCalls = (probe.fullCalls || 0) + 1;
+    probe.fullNodes = (probe.fullNodes || 0) + 1;
+  }
   if (node._paintSource && node.dirty) node.dirty.layout = false;
   for (const child of node._children || []) clearLayoutSources(child);
 }
