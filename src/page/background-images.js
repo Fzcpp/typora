@@ -96,33 +96,54 @@ export function createBackgroundImageRegistry({ renderer, readStyle = () => ({})
      * 帧内增量扫描：只看本帧的脏节点，不重读整棵树的样式。
      * 背景图只会在样式变化时变；一个新出现的 URL 必然带着 _paintSource。
      */
-    scanDirty(root, styleReader = readStyle) {
+    scanDirty(root, styleReader = readStyle, sources = null) {
+      const probe = globalThis.__typoraBackgroundScanProbe;
+      if (probe) probe.frames = (probe.frames || 0) + 1;
       let scheduled = 0;
       // body 自己是源 = 根变量/根字号变化（html 的脏会转发到 body）：
       // 后代的 backgroundImage 可能由 var() 计算出来，必须整树重扫一次。
       if (root._paintSource === true) {
+        if (probe) probe.rootFullFrames = (probe.rootFullFrames || 0) + 1;
         for (const url of collectUrls(root, styleReader)) if (register(url)) scheduled += 1;
         return scheduled;
       }
-      const walk = (node) => {
-        if (!node || node.nodeType === 3) return;
-        if (node._paintSource === true) {
-          // 运行时背景图几乎都是内联写进去的（卡槽/暂存区图标）；_inlineBackground
-          // 由 Style setter 维护，避免为每个节点读一次 style Proxy。
-          if (node._inlineBackground === true) {
-            const inline = node.style ? node.style.backgroundImage : "";
-            if (typeof inline === "string" && inline.includes("url(")) {
-              for (const url of urlsOfBackground({ backgroundImage: inline })) {
-                if (register(url)) scheduled += 1;
-              }
-            }
-          }
-          if (node._styleSource === true) {
-            for (const url of urlsOfBackground(styleReader(node))) {
+      const visitSource = (node) => {
+        if (!node || node.nodeType === 3 || node._paintSource !== true) return;
+        // 运行时背景图几乎都是内联写进去的（卡槽/暂存区图标）；_inlineBackground
+        // 由 Style setter 维护，避免为每个节点读一次 style Proxy。
+        if (node._inlineBackground === true) {
+          const inline = node.style ? node.style.backgroundImage : "";
+          if (typeof inline === "string" && inline.includes("url(")) {
+            for (const url of urlsOfBackground({ backgroundImage: inline })) {
               if (register(url)) scheduled += 1;
             }
           }
         }
+        if (node._styleSource === true) {
+          for (const url of urlsOfBackground(styleReader(node))) {
+            if (register(url)) scheduled += 1;
+          }
+        }
+      };
+      // 帧级源列表（boot 在 layout 前 peek 后传入）：只处理脏源，跳过全树扫描。
+      if (Array.isArray(sources)) {
+        if (probe) {
+          probe.sourceFrames = (probe.sourceFrames || 0) + 1;
+          probe.sourceNodes = (probe.sourceNodes || 0) + sources.length;
+        }
+        for (const node of sources) {
+          if (!node || node.nodeType === 3) continue;
+          let attached = node;
+          while (attached && attached !== root) attached = attached.parentElement;
+          if (attached !== root) continue;
+          visitSource(node);
+        }
+        return scheduled;
+      }
+      const walk = (node) => {
+        if (probe) probe.scannedNodes = (probe.scannedNodes || 0) + 1;
+        if (!node || node.nodeType === 3) return;
+        visitSource(node);
         const kids = node._children || node.children;
         if (!Array.isArray(kids)) return;
         for (const kid of kids) walk(kid);

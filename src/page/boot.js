@@ -91,6 +91,7 @@ async function loadCompat(base, bundle) {
       setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
       takePaintSources: m.takePaintSources,
+      peekPaintSources: m.peekPaintSources,
       clearDirtyNodes: m.clearDirtyNodes,
       layoutVersion: m.layoutVersion,
       layoutPlan: m.layoutPlan,
@@ -126,6 +127,7 @@ async function loadCompat(base, bundle) {
     setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
     takePaintSources: treeModule.takePaintSources,
+    peekPaintSources: treeModule.peekPaintSources,
     clearDirtyNodes: treeModule.clearDirtyNodes,
     layoutVersion: treeModule.layoutVersion,
     layoutPlan: treeModule.layoutPlan,
@@ -661,7 +663,13 @@ export async function startTypora(options = {}) {
     if (dirty) {
       // [背景图] 独立接入点：增量注册运行时新增/变化的 backgroundImage（入槽图标、park-slot）。
       // 只在树真的脏时扫：canvas 每帧在动的帧不该再走一遍全树。
-      if (treeDirty) backgroundImages.scanDirty(root);
+      if (treeDirty) {
+        const scanSources = globalThis.__typoraDisableBackgroundSourceScan === true
+          || typeof compat.peekPaintSources !== 'function'
+          ? null
+          : compat.peekPaintSources();
+        backgroundImages.scanDirty(root, undefined, scanSources);
+      }
       afterScan = performance.now();
       // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
       // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次

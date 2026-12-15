@@ -33,6 +33,9 @@ export function takePaintSources() {
   PAINT_SOURCES.clear();
   return list;
 }
+export function peekPaintSources() {
+  return PAINT_SOURCES.size ? Array.from(PAINT_SOURCES) : [];
+}
 export function clearDirtyNodes(sources, root) {
   if (!root) return false;
   if ((!sources || !sources.length) && !DIRTY_AGGREGATE_ROOTS.size) return false;
