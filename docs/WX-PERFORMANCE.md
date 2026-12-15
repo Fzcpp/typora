@@ -1,6 +1,8 @@
-# 微信真机性能手册（2026-12-15）
+# 微信真机性能手册（2026-12-16 更新）
 
-> **当前状态（2026-12-15）**：点击延迟两段根因已修复；直绘共享上下文已消除每帧整图上传，深度顺序与真机图标根因均已定位修复，`directScreenCanvas:true` 保持启用。全部临时诊断与纹理上传实验已撤除。本轮进一步收敛了启动期容器登记、boot 文本解析、结构/样式失效范围、CSS 规则索引与字体度量缓存（见 `PERFORMANCE.md` 启动节），并核实了首屏文本测量的字形整形下限；下一性能项转入内核/渲染器启动成本与运行时布局毛刺（见第 3 节及 `RENDER-PERF-GOAL.md`）。浏览器基线见 `PERFORMANCE.md`，适配踩坑见 `WX-MINIGAME.md` 4.13–4.15。
+> **当前状态（2026-12-16）**：点击延迟两段根因已修复；直绘共享上下文已消除每帧整图上传，深度顺序与真机图标根因均已定位修复，`directScreenCanvas:true` 保持启用。全部临时诊断与纹理上传实验已撤除。启动期容器登记、boot 文本解析、结构/样式失效范围、CSS 规则索引、字体度量缓存、局部 HUD 布局、可见性裁剪与选择器缓存等已落地；首屏文本测量的字形整形下限已核实。下一性能项是 HUD/切屏剩余内核几何成本、保留式渲染与通用 2D 合批等（见第 3 节及 `RENDER-PERF-GOAL.md`）。浏览器基线见 `PERFORMANCE.md`，适配踩坑见 `WX-MINIGAME.md`。
+>
+> **2026-12-16 更新**：最新完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**；三款 wx-smoke steady p99 均 20.2ms，transition p99 羊/砖/果为 140/320/279.9ms。`minigame-1` 已按用户要求同步 Typora `7b29000` 运行时与当前内核，并在微信开发者工具模拟器完成 lobby → 皇室战争标题 → 卡组 → 对战冒烟（console error 为空）；同步细节、哈希与回滚见 `MINIGAME-1-SYNC.md`。此验证仅覆盖一条模拟器路径，不替代真机/全矩阵结论。
 
 ## 1. 测量方法（真机）
 
@@ -38,9 +40,9 @@ WechatIDE 本轮已完成授权与扫码登录：`check_wechatide_status` 返回
 
 时钟注意：真机上 `performance.now()`、rAF 时间戳与 `Date.now()` 同为 epoch 毫秒量级，可直接互减对齐；但触摸事件 `timeStamp` 是另一时间轴（单调小数值），须**差分**比较（同一次点击前后两个触摸的间隔差）才有意义，单值不可减。模拟器自动化合成触摸的时间戳不可信，别拿它做绝对延迟结论。
 
-### 终局评估（2026-12-15，第 12 轮）
+### 终局评估（历史：2026-12-15 第 12 轮）
 
-最新完整门仍为 `full-2026-12-14T21-32-17-694Z.json`（26/26）；wx-smoke 三款 steady 帧间隔均无 >40ms（p99 20.1/20.3/20.2ms）；皇战 optimized 1080 帧稳态分段 collect p99 1.8ms、draw p99 3.0ms、layout p99 4.6ms，无 >40ms。最大分段仍高于 16.7ms 帧预算的 10%，未达到 `RENDER-PERF-GOAL.md` 的停维护门槛，目标保持 active；第 12 轮尝试启动期未用离屏目标惰性化，慢 GL 调用 23→19ms 但 boot 中位无明确收益（1062→1081ms），已回退。
+当时完整门为 `full-2026-12-14T21-32-17-694Z.json`（26/26）；wx-smoke 三款 steady 帧间隔均无 >40ms；皇战 optimized 1080 帧稳态分段 collect p99 1.8ms、draw p99 3.0ms、layout p99 4.6ms，无 >40ms。最大分段仍高于 16.7ms 帧预算的 10%，未达到 `RENDER-PERF-GOAL.md` 的停维护门槛；第 12 轮尝试启动期未用离屏目标惰性化，慢 GL 调用 23→19ms 但 boot 中位无明确收益（1062→1081ms），已回退。该段是历史记录；当前完整门与最新结果见本文顶部和 `README.md`。
 
 MCP 自动化（截图/控制台/点击）只作用于模拟器，真机通道连上后仍指向模拟器（已实证：系统信息返回 devtools 机型）；
 真机侧可自动化的只有两件事：`automation_viewport_action(remote, auto:true)` 触发“自动真机调试”对话框（最后“编译并自动调试”须人工点）、`auto_preview` 免扫码推预览到手机。看画面、读设备日志仍须人工。
@@ -76,8 +78,8 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 
 - 直绘保持 `directScreenCanvas:true`；渲染器自有 VAO、完整快照、低纹理单元隔离和真实 pixelRatio 保留。
 - 所有临时探针、uniform/draw 干预、texStorage 空操作与 texSubImage 重定向均已撤除；three 原生上传路径通过模拟器全流程和完整浏览器门。
-- 当前浏览器门禁：完整报告 `full-2026-12-14T21-32-17-694Z.json` 为 26/26（588.9s），包含 134/134、136/136、69/69、wx-smoke 三款和 page-diff 0.29%/0.26%；该报告覆盖启动期容器登记、boot 文本解析、结构/样式失效收敛、CSS 规则索引、Rust session、Engine 样式/长度/热样式缓存、热长度预解析、flex clamp、系数/lineHeight 预分类、渲染器模糊 shader 惰性化、组目标 FBO 校验去除与批量并行 shader 链接。wx-smoke 是浏览器 mock；WechatIDE 已登录并对旧 `minigame-1` 包完成模拟器主路径取证（控制台零 error），但模拟器工程包未同步本轮 Typora 源码，不能替代当前包/真机回归，最终设备回归仍以图标/顺序/点击/飞行为准。
-- 下一优先项不再是整图上传：继续实测起飞/落地残余布局（历史真机全树排版约 53–60ms）、进入牌局首帧（历史约 480–490ms）及 three 回调耗时。浏览器皇战热点已覆盖固定种子 replay：60-node 圣水布局的新 WASM 输出与旧 WASM 逐字节相同，最新一次 200 轮内核 p50/p90/p99 连续优化到 6.875→5.902→4.986→3.601→2.784→2.559→2.463→2.448ms（旧基线 9.125/12.019/14.211ms，且逐字节等价）；页面 A/B 六轮几何、牌态、HUD 像素和帧门均通过。砖块启动分段已按新 sampler 与 trace 拆分记录（见上文「启动拆解」）：container 扫描已消除、加载页摘除与 forced layout 的 upserts 已收敛、规则匹配、Rust session、Engine 样式与边界缓存、StyleText 热样式缓存、热长度预解析、flex clamp 缓存、系数/lineHeight 预分类、模糊 shader 惰性化、组目标 FBO 校验去除、批量并行 shader 链接已优化；剩余渲染器 createGLContext 宿主成本与首屏文本测量下限，不再凭体感继续调 GL 状态。
+- 当前浏览器门禁：最新完整报告 `full-2026-12-15T15-27-54-565Z.json` 为 **26/26（608.6s）**，包含 unit 140/140、runtime layout 136/136、conformance 136/136、pixel probes 69/69、layer 0、page-diff 0.29%/0.26%、三款 wx-smoke PASS 与 stress 门；报告覆盖至 Round 24（选择器缓存、输入复用、源集合、局部 HUD 布局、内核热缓存与启动 shader 优化）。wx-smoke 是浏览器 mock；WechatIDE 已登录（client dsh、loginExpired=false），并已对最新同步的 `minigame-1` 完成皇室战争模拟器主路径（console error 为空）。同步详情见 `MINIGAME-1-SYNC.md`；最新模拟器/真机全矩阵与旧包羊了个羊卡槽图标问题仍需在最新包复测。
+- 当时下一优先项（后续路线以 `README.md` / `ANALYSIS-REPORT-STATUS.md` 为准）不再是整图上传：继续实测起飞/落地残余布局（历史真机全树排版约 53–60ms）、进入牌局首帧（历史约 480–490ms）及 three 回调耗时。浏览器皇战热点已覆盖固定种子 replay：60-node 圣水布局的新 WASM 输出与旧 WASM 逐字节相同，最新一次 200 轮内核 p50/p90/p99 连续优化到 6.875→5.902→4.986→3.601→2.784→2.559→2.463→2.448ms（旧基线 9.125/12.019/14.211ms，且逐字节等价）；页面 A/B 六轮几何、牌态、HUD 像素和帧门均通过。砖块启动分段已按新 sampler 与 trace 拆分记录（见上文「启动拆解」）：container 扫描已消除、加载页摘除与 forced layout 的 upserts 已收敛、规则匹配、Rust session、Engine 样式与边界缓存、StyleText 热样式缓存、热长度预解析、flex clamp 缓存、系数/lineHeight 预分类、模糊 shader 惰性化、组目标 FBO 校验去除、批量并行 shader 链接已优化；剩余渲染器 createGLContext 宿主成本与首屏文本测量下限，不再凭体感继续调 GL 状态。
 - 部分区域上传、隔帧上传不再是主路径需求；除非直绘在新设备回归失败，不引入额外上传策略。任何时间维度降级仍须独立开关、默认关并附 A/B。
 
 ### 3.4 明确不做的（画质红线）
@@ -94,7 +96,7 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 | 点牌分发（探针修复后） | 真机 6–17ms（首击约 40ms） | data URL 绕过 + 关闭 DOM 探针，见第 2 节 |
 | 飞行（纹理合成历史基线） | 60→30fps | 整图上传吃满帧预算 |
 | 飞行（直绘） | 真机实测明显恢复流畅，截图 HUD 达 60fps | 连续帧间隔分布仍需自动化量具补齐，不把单张截图当最终性能门 |
-| 浏览器 mock wx-smoke 稳态帧间隔 | 羊：20/20.1/20.1ms；砖：20/20.1/20.3ms；果：20/20.1/20.2ms（p50/p90/p99） | 两段各 180 帧，间隔 3.5s；最新完整门，不可外推微信设备 |
+| 浏览器 mock wx-smoke 稳态帧间隔 | 羊：20/20.1/20.2ms；砖：20/20.1/20.2ms；果：20/20.1/20.2ms（p50/p90/p99） | 两段各 180 帧，间隔 3.5s；最新完整门，不可外推微信设备 |
 | 模拟器 HUD layout | **29–66ms**（当前源码本地模拟器包，2026-12-15） | `header.battle-top` 28 节点 / `div.battle-bottom` 60 节点；build 1–2ms，Rust kernel/wasmCall 16–42/32–40ms；详见下方 4.1。该表数据来自独立模拟器包；`minigame-1` 已于 2026-12-16 按用户要求同步到最新 Typora 构建 |
 
 ### 4.1 微信开发者工具模拟器实测（2026-12-15，皇战 HUD）
@@ -123,7 +125,7 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 
 - **Round 19（动态样式布局属性分类补全）**：`tree.js` `LAYOUT_PROPS` 补齐字体/度量、flex/grid、盒模型/列/表格/边框等真实布局属性；`Style.removeProperty` 与 `removeAttribute` 失效分类对齐 setter；4 个单测覆盖（unit 138/138）；`__typoraDisableLayoutPropClassification` 保留旧行为回退。皇战标题→卡组→对局+4s A/B：新旧分类 layouts 完全一致（1/1/6），无新增布局触发。wx 共用该分类表，本轮未在模拟器单独采样；完整门 `full-2026-12-15T14-05-02-472Z.json` 26/26（486.1s），三款 wx-smoke PASS。
 
-- **Round 20（启动期 shader 提前 kick / renderer 延迟创建，G1 第一阶段）**：`renderer.js` 拆分 kick/wait 并按 gl 缓存 eager program 批次；`createDeferredRectRenderer` 首次访问才建真实 renderer；boot 在 createGLContext 后尽早 kick，仅 KHR_parallel_shader_compile 可用时启用；`__typoraShaderProbe` / `__typoraDisableDeferredRenderer`。fresh Chrome A/B：程序等待 70–78ms → ensure 剩余 47–48ms（中间 246–277ms 其余启动工作，kick 提交 <1ms），约 25ms 等待被隐藏；总首帧无明确净收益。wx 共用该路径；真机 KHR 扩展支持与后台编译行为本轮未取样，缺失时回退旧同步路径；三款 wx-smoke PASS。## 5. 性能改动的验证门
+- **Round 20（启动期 shader 提前 kick / renderer 延迟创建，G1 第一阶段）**：`renderer.js` 拆分 kick/wait 并按 gl 缓存 eager program 批次；`createDeferredRectRenderer` 首次访问才建真实 renderer；boot 在 createGLContext 后尽早 kick，仅 KHR_parallel_shader_compile 可用时启用；`__typoraShaderProbe` / `__typoraDisableDeferredRenderer`。fresh Chrome A/B：程序等待 70–78ms → ensure 剩余 47–48ms（中间 246–277ms 其余启动工作，kick 提交 <1ms），约 25ms 等待被隐藏；总首帧无明确净收益。wx 共用该路径；真机 KHR 扩展支持与后台编译行为本轮未取样，缺失时回退旧同步路径；三款 wx-smoke PASS。
 
 - **Round 21（kick 后 gl.flush 让后台编译真正推进）**：`kickRendererPrograms` 在 link 后调用 `gl.flush()`（只提交、不等待）；fresh Chrome A/B 中 ensure 剩余等待由上一轮 47–48ms 降到 4.2/2.7ms，kick 与 ensure 间有 383–565ms 其他启动工作；首帧总时刻仍受宿主负载噪声影响，不宣称总启动时延下降。wx 共用该路径：真机若有 KHR_parallel_shader_compile，flush 后驱动可能后台编译；缺失时仍回退旧同步路径，本轮未在模拟器/真机单独采样。完整门 `full-2026-12-15T14-34-32-983Z.json` 26/26（646.2s），三款 wx-smoke PASS。
 
@@ -131,7 +133,8 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 
 - **Round 23（无副作用点击复用 hover 命中）**：`tree.js` 新增 `MUTATION_EPOCH`，`events.js` 在 pointerup/click 期间无树变更且无待排 layout 时复用 pointerup 命中，省一次 flushLayout+hitTest；开关 `__typoraDisableRefreshHoverFastPath`。皇战页注入无副作用按钮 A/B：legacy 每次点击 3 次 hitTest，fast 2 次，click handler 均触发；有 DOM 改动的点击仍走旧刷新路径。wx 共用该输入路径，真机触摸/原生 hover 语义未单独采样；完整门 `full-2026-12-15T15-09-15-562Z.json` 26/26（731.3s），三款 wx-smoke PASS。
 
-- **Round 24（简单选择器结果缓存）**：`tree.js` 缓存 tag/#id/.class + 后代/子组合器查询结果，按 scope 存储、class/id/结构/伪元素变化失效；开关 `__typoraDisableSimpleSelectorCache`，探针 `__typoraQueryProbe`。皇战 battle 5s A/B（每臂 1757 次查询）：legacy scanNodes 2,705,780；fast cacheHits 1708、cacheMisses 49、scanNodes 75,460（−97.2%）。wx 游戏脚本使用同一 DOM shim/查询路径，本轮未在模拟器单独采样；完整门 `full-2026-12-15T15-27-54-565Z.json` 26/26（608.6s），三款 wx-smoke PASS。提交纪律：`[typora-diag-*]` 临时诊断全部撤除后才可提交；真机贴回的日志只认过滤后的分段行，宿主噪音（`baseOperateWXData` 等）不要贴、不要据此下结论。
+- **Round 24（简单选择器结果缓存）**：`tree.js` 缓存 tag/#id/.class + 后代/子组合器查询结果，按 scope 存储、class/id/结构/伪元素变化失效；开关 `__typoraDisableSimpleSelectorCache`，探针 `__typoraQueryProbe`。皇战 battle 5s A/B（每臂 1757 次查询）：legacy scanNodes 2,705,780；fast cacheHits 1708、cacheMisses 49、scanNodes 75,460（−97.2%）。wx 游戏脚本使用同一 DOM shim/查询路径，本轮未在模拟器单独采样；完整门 `full-2026-12-15T15-27-54-565Z.json` 26/26（608.6s），三款 wx-smoke PASS。
+- **2026-12-16（minigame-1 最新包）**：仅替换 `shared/typora.js` 与 `layout_kernel.wasm.br`，模拟器刷新后 lobby → 皇室战争标题 → 卡组 → 对战正常，console error grep 为空；仅验证这一条模拟器路径，未做真机/全矩阵。详见 `MINIGAME-1-SYNC.md`。
 
 ### 大量 UI 同屏动画（2026-12-15 开工）
 
@@ -140,4 +143,9 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 2026-12-15 第 1 轮已落地动画 overlay 渲染样式快路径（compat/boot 共享，详见 `docs/PERFORMANCE.md`）；第 2 轮落地纯平移阴影缓存复用与支撑集 scissor 清理（`src/gl/renderer.js`）。两轮 wx-smoke 三款均 PASS，但微信侧尚未单独采集这两项优化的动画收益。
 
 2026-12-15 新总周期第 1 轮新增渐变解析缓存与 uniform scratch 复用（src/gl/renderer.js，共享渲染器）；三款 wx-smoke 仍 PASS，微信真机侧未单独测该快路径收益。
+
+## 5. 性能改动的验证门
+
+- 改共享代码（measure/boot/scene/canvas/平台层）后：模拟器全流程截图 + 控制台零错误、`wx-smoke` 三款、`npm test`、conformance + pixel-probes、page-diff 两尺寸；涉及直绘/上传路径的还必须真机回归图标、渲染顺序、点击跟手与飞行帧率——模拟器全绿不构成真机通过（记录见 `WX-MINIGAME.md` 4.14）。
+- 提交纪律：`[typora-diag-*]` 临时诊断全部撤除后才可提交；真机贴回的日志只认过滤后的分段行，宿主噪音（`baseOperateWXData` 等）不要贴、不要据此下结论。
 

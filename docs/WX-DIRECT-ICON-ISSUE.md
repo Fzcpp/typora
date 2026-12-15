@@ -1,6 +1,8 @@
 # 直绘模式图标丢失问题记录（2026-12-13，根因已修复）
 
 > 状态：**ROOT-CAUSED / FIX VERIFIED**。真机已确认牌面图案恢复。根因是共享上下文快照把设备不可信的 `null ELEMENT_ARRAY_BUFFER` 写回 three 的图标 VAO，清空索引缓冲后 three 缓存又跳过重绑。本文保留排查证据、16 条已排除假设与最终修复；清理版最终真机回归和提交状态见第 4、6 节。
+>
+> **2026-12-16 复核**：最新完整门 `full-2026-12-15T15-27-54-565Z.json` 26/26（unit 140/140、conformance 136/136、pixel probes 69/69、三款 wx-smoke PASS）；WechatIDE 已登录（client `dsh`、`loginExpired=false`）；`minigame-1` 已同步最新 runtime/kernel，模拟器 lobby → 皇室战争标题 → 卡组 → 对战无 error。同步细节见 `MINIGAME-1-SYNC.md`。
 
 ## 1. 症状
 
@@ -88,7 +90,7 @@
 
 已撤除：全部 `[typora-diag-*]`、`__diagDirect*`、draw/uniform/bind 包装、像素回读、品红替换、mipmap/anisotropy 干预、texStorage 空操作及 texSubImage 重定向。源码 grep 已清零；`compat/src/ui/events.js` 与 `animation.js` 也恢复到无诊断改动。
 
-当前浏览器完整门禁报告 `full-2026-12-14T17-37-03-654Z.json` 为 26/26：`npm test` 134/134、conformance 136/136、pixel-probes 69/69、wx-smoke 三款 PASS（旧 sampler 口径下分别采启动过渡与稳态 180 帧，稳态 p99 均低于 60ms）、page-diff 800×997=0.29%、1440×900=0.26%；模拟器菜单→教程→牌局→点牌入槽的历史证据仍有效。当前 WechatIDE skill status 已授权但 `loginExpired:true`，设备侧最终回归待重新登录后补做；wx-smoke 启动 sampler 修改后的完整门也需重跑。
+当前最新完整门禁报告 `full-2026-12-15T15-27-54-565Z.json` 为 **26/26（608.6s）**：`npm test` 140/140、runtime layout 136/136、conformance 136/136、pixel-probes 69/69、wx-smoke 三款 PASS、page-diff 0.29%/0.26%；临时诊断已撤除。WechatIDE 现为已授权/已登录（client `dsh`、`versionRelation=equal`、`loginExpired=false`）；2026-12-16 已把最新 Typora runtime/kernel 同步到 `minigame-1`，模拟器完成 lobby → 皇室战争标题 → 卡组 → 对战（console error 为空）。最新包的九款全矩阵与真机侧回归仍需复验。
 
 ## 5. 根因与正确恢复语义
 

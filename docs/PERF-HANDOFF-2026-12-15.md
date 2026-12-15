@@ -1,17 +1,19 @@
-# Typora 性能优化交接（2026-12-15）
+# Typora 性能优化交接（2026-12-15 起，2026-12-16 更新）
 
-本文是当前会话的可执行交接记录。新会话应先读本文，再读 `docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md` 和 `docs/RENDER-PERF-GOAL.md`，然后从第 7 节的第一项继续。报告文件的时间戳使用 UTC；当前本地工作目录是 Windows。
+本文是当前会话的可执行交接记录。新会话应先读本文，再读 [README.md](README.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md)、[PERFORMANCE.md](PERFORMANCE.md)、[WX-PERFORMANCE.md](WX-PERFORMANCE.md)、[WX-MINIGAME.md](WX-MINIGAME.md) 和 [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md)，然后从第 7 节和 §4/§6 的当前剩余项继续。报告文件的时间戳使用 UTC；当前本地工作目录是 Windows。
+
+> **最新状态（2026-12-16，后续会话请先读本节）**：Typora 引擎代码止于 `7b29000`；`c336d0a` 与本次文档整理只改 docs/同步记录。最新完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**；皇战最新 A/B `clash-frame-2026-12-15T15-33-01-753Z.json` frame 中位 3.7→2.3ms、p99 6.6→5.3ms、collect 2.3→1.0ms。九份同事报告目标**未完成**，Phase 1 目标轮已完成到 Round 24/24；`minigame-1` 已按用户明确要求同步 runtime/kernel（[MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)），并完成皇室战争一条模拟器主路径（console error 为空）。下方第 1–8 节是第一周期交接原文，其中“未提交/下一步/微信未登录”等说法已被后续轮次覆盖；第 9 节是滚动日志，末尾为最新。当前优先级以 [ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) 与 [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) §4/§6 为准。
 
 ## 1. 任务边界与工作区状态
 
 - 工作目录：`D:\Projects2027\lowpoly-game\typora`
-- 当前 Typora 子仓库 HEAD：`982385055ff0af520e9f711728b325dec9411f1d`
-- 所有本轮 Typora 改动仍在工作树中，**没有 commit、push、部署、预览或同步到其他项目**。
+- 第一周期起点 Typora HEAD 为 `9823850…`；截至 2026-12-16，引擎代码已推送至 `7b29000`，其后文档提交 `c336d0a` 与本轮文档整理不含引擎改动。
+- 第一周期的改动已提交并推送 Typora 子仓；不自动 bump 根仓 gitlink。当前工作树状态以 `git status` 为准。
 - 目标是只优化 Typora 适配层、Rust 布局内核和验证工具；不改任何游戏源码，不降低 DPR、backing 分辨率、阴影、后处理或纹理质量。
 - `D:\Projects2027\lowpoly-game\games\random-dice\src\render\stage.ts` 是其他工作留下的修改，必须保持不动。
 - `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 在本轮时仍使用自己包内的旧 `shared/typora.js` 与 `layout_kernel.wasm.br`；本轮没有重编、替换或同步它。
 - **2026-12-16 用户明确要求同步**：已按 Typora `7b29000` 源码重建集合，仅替换 minigame-1 的 `shared/typora.js`（SHA-256 `ae6ae67528893932…`）与 `layout_kernel.wasm.br`（解压后 SHA-256 `47669540df827252…`，544419 B）；其余 184 个生成文件与重建产物逐字节一致，`project.config.json`/`project.private.config.json`/`README.md`/`.eslintrc.js` 保留原样；WeChat DevTools 模拟器刷新后 lobby → 皇室战争标题 → 卡组 → 对战通过，console error grep 为空；更新前备份在 `typora/out/minigame-1-backup-20261216-001600`。
-- 当前 Typora 工作树的改动文件如下：
+- 第一周期结束时工作树的改动文件如下（历史；现已全部提交）：
 
 ```text
 README.md
@@ -47,7 +49,7 @@ tools/verify-performance.mjs
 
 `out/`、`verify-output/`、`node_modules/`、`layout-kernel/target/` 是本地验证产物，不提交。
 
-## 2. 已完成的实现
+## 2. 已完成的实现（第一周期，历史）
 
 ### 2.1 绘制样式缓存
 
@@ -110,7 +112,7 @@ tools/verify-performance.mjs
 | `tools/fly-animation.mjs`、`frame-budget.mjs`、`page-diff.mjs`、`screen-cycle.mjs`、`viewport-adapt.mjs` | 支持 `TYPORA_TEST_SITE`，让所有性能/正确性门使用隔离 fixture |
 | `README.md`、`docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md`、`docs/WX-MINIGAME.md`、`docs/WX-DIRECT-ICON-ISSUE.md`、`docs/RENDER-PERF-GOAL.md` | 基线、方法、wx 限制、直绘状态和交接口径更新 |
 
-## 3. 已验证数字
+## 3. 已验证数字（第一周期，历史）
 
 ### 3.1 完整浏览器门
 
@@ -181,15 +183,12 @@ tools/verify-performance.mjs
 4. **降低 DPR/backing 分辨率或隔帧上传**：违反画质约束，未启用。微信直绘继续使用真实 `pixelRatio`。
 5. **把浏览器 mock 结果当成真机结论**：不允许。mock 只验证真实小游戏包和 wx 分支在 Chrome 宿主下的行为；模拟器、真机、DPR/120Hz 连续帧和锐度仍需独立证据。
 
-## 5. WeChatIDE 状态与 blocker
+## 5. WeChatIDE 状态与 blocker（2026-12-16 更新）
 
-本会话已完成 skill status 授权，随后 `check_wechatide_status --skill-version 0.4.2` 返回：
-
-- `versionRelation=equal`
-- `loginExpired=true`
-- CLI token 不要求；MCP token 由工具管理
-
-已触发登录窗口，但扫码登录任务在本会话末尾尚未形成可用的登录状态；因此没有新增模拟器截图、控制台、连续帧或真机结论。新会话应重新按 WeChatIDE 的登录流程执行 login，成功后再打开项目并按对应场景流程验证。不要因为浏览器 mock PASS 就宣称微信设备性能通过。
+- `check_wechatide_status --skill-version 0.4.2`（client `dsh`）返回 `versionRelation=equal`、`loginExpired=false`；CLI token 不要求，MCP token 由工具管理。
+- 已复用打开 `minigame-1` 项目窗口、`simulator_refresh`；对最新同步包完成 lobby → 皇室战争标题 → 卡组 → 对战，`get_simulator_console` 过滤 error 为空。
+- 尚未完成：九款全矩阵、最新包真机、iOS JSVM、旧包羊了个羊卡槽图标复核、自动真机调试/连续帧量具。不要因为浏览器 mock 或一条模拟器路径 PASS 就宣称微信设备性能通过。
+- 最新同步步骤/哈希/回滚见 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)；`minigame-1` 无本地 Git，回滚依赖 `out/` 备份。
 
 ## 6. 复现命令
 
@@ -262,21 +261,20 @@ node tools/wx-smoke.mjs fruit-ninja
 Remove-Item Env:TYPORA_WX_TRACE -ErrorAction SilentlyContinue
 ```
 
-## 7. 新会话的下一步顺序
+## 7. 新会话的下一步顺序（2026-12-16 更新）
 
-1. 读本文和三份主文档，确认 `git status`；不要清理或覆盖现有未提交改动。
-2. 用当前 `wx-smoke.mjs` 重新跑三款 mock，确认“bundle 前启动窗口”采样没有语法/时序回归；随后跑 `npm test`。
-3. 跑 `node tools/verify-performance.mjs full`，以新 sampler 生成新的完整报告；把新报告中的真实数字回填 `PERFORMANCE.md`、`WX-PERFORMANCE.md` 和 README，避免混用旧 transition 口径。
-4. 继续拆解打砖块启动：分别记录 bundle/forced full layout、loading 节点摘除、容器查询收敛、GPU 编译和游戏回调；不要仅凭一个 60ms rAF 间隔做优化。
-5. 若优化布局，优先检查约 330 节点 full request 的 JS build/signature scan 与 container pass；每个改动都要保持 full correctness gate、HUD 像素和 page diff。
-6. WeChatIDE 登录成功后，按 skill scene 打开**当前允许验证的 Typora 项目**，再做模拟器截图、控制台和交互证据；仍不要改 `minigame-1`，除非用户另行要求同步。
-7. 只有用户明确要求时才 commit/push；本轮没有发布动作。
+1. 先读 [README.md](README.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md)、[PERFORMANCE.md](PERFORMANCE.md)、[WX-PERFORMANCE.md](WX-PERFORMANCE.md)、[WX-MINIGAME.md](WX-MINIGAME.md)、[RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) 和本文；确认 `git status`，不要清理或覆盖他人未提交改动（如 `games/random-dice`）。
+2. 最新完整门已全绿（26/26，608.6s）；若改动后回归，按 `PERFORMANCE.md` §2 运行 `node tools/verify-performance.mjs full`。单测为 140/140。
+3. 剩余优先级：场景 `fullCollect`/局部增删收敛 → 保留式渲染与通用 2D 合批 → Rust session changed-only/JS 增量与 release → 切屏可见卡组首次 build/kernel 与 G1 后续 → 真机/模拟器全矩阵与输入/测量尾部。详见 [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) §4/§6。
+4. 改布局时同时记录 build/kernel/apply、布局触发来源与节点数；改渲染时同时保留像素/几何/HUD 门；不把宿主噪声或单次 60ms rAF 当结论。
+5. WeChatIDE 登录态正常（client `dsh`）；`minigame-1` 已同步并验证一条皇室战争模拟器路径，后续同步按 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)，不要覆盖其 `project.config.json`/`project.private.config.json` 等自定义文件。
+6. 验收通过的改动仍按纪律在 typora 子仓小步 commit + push，不自动 bump 根仓 gitlink；只有用户点名发布节点才处理根仓。
 
 ## 8. 建议的新会话开场文本
 
 可将下面这段直接发给新会话：
 
-> 请在 `D:\Projects2027\lowpoly-game\typora` 继续 Typora 性能优化。先完整阅读 `docs/PERF-HANDOFF-2026-12-15.md`、`docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md`、`docs/RENDER-PERF-GOAL.md`，保留当前所有未提交改动，不碰 `games/` 和 `minigame-1`。先按交接第 7 节重新验证当前 `wx-smoke` 启动采样器，再跑完整门并用最新报告校正文档；然后继续定位约 330 节点启动 full layout。所有结论必须有可复现 A/B、tail latency 和正确性门证据，不降低 DPR/分辨率，也不要 commit/push/同步，除非我另行要求。
+> 请在 `D:\Projects2027\lowpoly-game\typora` 继续 Typora 性能优化。先完整阅读 `docs/README.md`、`docs/ANALYSIS-REPORT-STATUS.md`、`docs/PERF-HANDOFF-2026-12-15.md`、`docs/PERFORMANCE.md`、`docs/WX-PERFORMANCE.md`、`docs/WX-MINIGAME.md`、`docs/RENDER-PERF-GOAL.md`。当前引擎代码到 `7b29000`、最新完整门 `full-2026-12-15T15-27-54-565Z.json` 26/26（608.6s），九份同事报告目标未完成、Phase 1 已完成到 Round 24/24；`minigame-1` 已同步（见 `docs/MINIGAME-1-SYNC.md`）。请保持 `games/random-dice` 中他人改动不动；按 `RENDER-PERF-GOAL.md` §4/§6 的剩余优先级继续，每轮先复测基线、单假设最小改动、同场景 A/B、硬门全绿，更新文档并小步提交推送 typora 子仓；未经明确要求不要再改 `minigame-1`、不自动 bump 根仓 gitlink。所有结论须有可复现 A/B/tail latency/正确性门证据，不降低 DPR/分辨率/阴影/后处理/纹理/采样。
 
 ## 9. 本轮续作进展（2026-12-15，本地）
 
@@ -332,3 +330,4 @@ Remove-Item Env:TYPORA_WX_TRACE -ErrorAction SilentlyContinue
 - **新总周期第 23 轮（2026-12-15）**：无副作用点击复用 hover 命中（输入 P1）：`tree.js` 新增 `MUTATION_EPOCH`（markDirtySource/removeChild 递增）；`events.js` 在 pointerup/click 期间 epoch 未变且 root 无待排 layout 时复用 pointerup 命中，省一次 flushLayout+hitTest；有改动或待排 layout 时回退旧路径；开关 `__typoraDisableRefreshHoverFastPath`。皇战页注入无副作用固定按钮 A/B：legacy 3 次 hitTest/click，fast 2 次，四次交替 handler 均触发、layout 保持 clean。完整门 `full-2026-12-15T15-09-15-562Z.json` 26/26（731.3s）；未改游戏源码、未 bump 根仓 gitlink、未同步 minigame-1。
 - **新总周期第 24 轮（2026-12-15）**：简单选择器结果缓存：`tree.js` 对 tag/#id/.class + 后代/子组合器查询按 scope 缓存，元素结构、id/class、textContent 清除元素子节点、伪元素创建/移除时通过 `invalidateSelectorCache` 失效；输出数组复制；新增 id accessor；开关 `__typoraDisableSimpleSelectorCache`，探针 `__typoraQueryProbe`。皇战 battle 5s A/B（每臂 1757 次查询）：legacy scanNodes 2,705,780；fast cacheHits 1708、cacheMisses 49、scanNodes 75,460（−97.2%）；新增 2 个单测（unit 140/140）。完整门 `full-2026-12-15T15-27-54-565Z.json` 26/26（608.6s）；未改游戏源码、未 bump 根仓 gitlink、未同步 minigame-1。
 - **未提交排除项**：Rust session 惰性 path→index 在 layout-replay 19 个真实 delta×100 轮上输出等价但无收益（t1 313 in-place upsert p50 1.683→1.802ms、steady pooled p50 0.261→0.3ms）；DOM 探针 marker 全程存在在 lineHeight 0px 等边界改变显式行盒（912 组中 171 组差异）。
+- **2026-12-16（同步与文档收尾）**：用户明确要求后把 `minigame-1` 更新到 Typora `7b29000` runtime 与内核 `47669540…`（见 `MINIGAME-1-SYNC.md`，模拟器皇室战争主路径已验）；随后统一整理 `docs/`（新建 README.md / ANALYSIS-REPORT-STATUS.md / MINIGAME-1-SYNC.md，更新全部现有文档，并清理 `docs/分析报告/` 下最后 3 份旧报告）。本轮不改引擎代码、不改游戏源码、不 bump 根仓 gitlink；最新完整门仍为 `full-2026-12-15T15-27-54-565Z.json` 26/26。

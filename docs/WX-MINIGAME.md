@@ -1,15 +1,12 @@
-# 微信小游戏适配手册（2026-12-13）
+# 微信小游戏适配手册（2026-12-16 更新）
 
-> **当前状态（2026-12-13）**：羊了个羊已通过 typora 适配层在真实微信开发者工具模拟器跑通
-> （菜单 → 教程 → 牌局 → 点牌入槽，控制台零错误），已提交 `705f35a`（修复）与 `4425446`（本文档）。
-> 工作区另有未提交的真机性能修复（data URL 解码绕过、wx 关闭文本 DOM 探针、直绘共享上下文）；
-> 临时诊断已全部撤除。真机性能现状与下一步见 `WX-PERFORMANCE.md`。零游戏源码改动。
+> **当前状态（2026-12-16）**：最新完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**，三款 wx-smoke PASS。`minigame-1` 已同步 Typora `7b29000` 运行时与当前内核；微信开发者工具模拟器完成 lobby → 皇室战争标题 → 卡组 → 对战冒烟（console error 为空）。WechatIDE：client `dsh`、`versionRelation=equal`、`loginExpired=false`。临时诊断与纹理上传实验均已撤除；游戏源码未改。
 > **直绘真机图标丢失已定位并修复：不可信的 null 索引缓冲不得回写 VAO。完整记录见 `WX-DIRECT-ICON-ISSUE.md`。**
-> 本文记录打包管线、浏览器 mock 与真实 wx 的关键差异、逐项踩坑根因和真机冒烟清单。
+> 本文记录打包管线、浏览器 mock 与真实 wx 的关键差异、逐项踩坑根因和真机冒烟清单；真机性能与最新模拟器读数见 `WX-PERFORMANCE.md`，同步步骤见 `MINIGAME-1-SYNC.md`。
 > **改 wx 入口（`src/page/boot.js`、`wx-globals.js`、`compat/src/platform/wx.js`）、
-> `tools/build-wx.mjs` 或 compat 的 canvas/GL 补丁前先读一遍，改完按第 5 节清单验证。**
+> `tools/build-wx.mjs` / `tools/build-collection.mjs` 或 compat 的 canvas/GL 补丁前先读一遍，改完按第 5 节清单验证。**
 
-> **本轮交接状态（2026-12-15）**：浏览器侧最后一份完整性能报告为 `verify-output/performance/full-2026-12-14T17-37-03-654Z.json`（26/26）。之后 `tools/wx-smoke.mjs` 的启动 sampler 已前移到游戏 bundle 执行之前，因此三款 mock 的完整门需要重跑；当前 WechatIDE status 已授权但 `loginExpired:true`，模拟器/真机新增取证尚未完成。完整改动、复现命令和未决项见 `docs/PERF-HANDOFF-2026-12-15.md`。
+> **交接状态（2026-12-16）**：最新完整门 `verify-output/performance/full-2026-12-15T15-27-54-565Z.json`（26/26）；WechatIDE `loginExpired=false`，本轮已用它验证新同步的 `minigame-1` 皇室战争模拟器主路径（console error 为空）。同步细节、哈希、回滚和后续步骤见 `MINIGAME-1-SYNC.md`；最新改动与未决项见 `PERF-HANDOFF-2026-12-15.md` 与 `RENDER-PERF-GOAL.md`。
 
 ## 1. 结论与边界
 
@@ -44,6 +41,17 @@ node tools/build-wx.mjs sheep-sheep `
 ```
 
 复制后逐文件与临时产物做 SHA256 比对。模板工程残留的 `js/`、`images/`、`audio/` 与新包无引用时可移出工程目录（先 grep 包内确认无 `images/`、`audio/`、`js/main` 引用），移出前备份到工程同级目录，不要直接删除。
+
+**合集（N 合 1）与 minigame-1 同步**：`C:\Users\ScottMeyers\WeChatProjects\minigame-1` 使用 9 款游戏的合集产物，主包共享 Typora runtime/three/wasm，各游戏在 `games/<id>/` 分包。本次只重建并同步 Typora 运行时/内核，命令与注意事项：
+
+```powershell
+cd D:\Projects2027\lowpoly-game\typora
+node tools/build-collection.mjs --games boxhead,brick-breaker,clash-royale,crossy-road,flippy-knife,fruit-ninja,metro-dash,random-dice,sheep-sheep --dist out/wx-collection
+```
+
+- `build-collection.mjs` 读取 `site/typora/<id>` 的 `compiled.json`/assets，并读取 `site/typora/layout_kernel.wasm`。该 wasm 可能落后于 `layout-kernel/dist/layout_kernel.wasm`；本次同步后按当前 dist 内核重新压缩写入集合，解压 SHA-256 为 `47669540…`。只同步引擎前务必核对内核来源。
+- 同步 `minigame-1` 时保留 `project.config.json`（真实 AppID）、`project.private.config.json`、`README.md`、`.eslintrc.js`；其余集合生成文件可比对覆盖。186 个生成文件在本次只有 `shared/typora.js` 与 `layout_kernel.wasm.br` 变化。
+- 本次同步的完整哈希、模拟器验证、回滚与未来步骤见 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
 
 **分包模式（不走 CDN，每游戏一包，2026-12-13 已验证样板）**：
 
@@ -263,9 +271,9 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
    包装在 fill/stroke/clip 收到 shim 路径时回放绘制；原生存在时不覆盖、透传不变。
    强制删除原生 Path2D 的 Chrome mock 已验回放路径无崩溃且 glyph 正常。
 
-复验（模拟器）：盒子头菜单布局/物理点击/快速开始对局、皇战标题竞技场/对战（低画质直渲与高画质
+复验（模拟器，2026-12-13 历史记录）：盒子头菜单布局/物理点击/快速开始对局、皇战标题竞技场/对战（低画质直渲与高画质
  composer 两路）、羊了个羊 wx-smoke 均正常；历史当轮 `npm test` 132/132、conformance 136/136、
- page-diff 羊 0.28% 与当时基线一致。当前门禁结果见 `PERFORMANCE.md`；本节所记设备复验仍需启动授权的模拟器/真机环境。
+ page-diff 羊 0.28% 与当时基线一致。当前完整门与微信状态见 `README.md` / `WX-PERFORMANCE.md`；本节设备复验为当时记录，最新同步包的模拟器证据仅覆盖皇室战争路线（见 `MINIGAME-1-SYNC.md`）。
 
 ### 4.19 全量竖屏 UI 重排（2026-12-13）：改游戏源 + 按 390 重编管线
 
@@ -372,7 +380,7 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 
 ## 5. 真机模拟器冒烟清单（建议门）
 
-工具链：微信开发者工具模拟器 + wechatide-skill（MCP 已连时优先用 MCP 工具；skill stub 的门禁/场景以其根入口为准，业务 scene 从 `skillPath` 读）。以下以 MCP 工具名记述。
+工具链：微信开发者工具模拟器 + wechatide-skill（MCP 已连时优先用 MCP 工具；skill stub 的门禁/场景以其根入口为准，业务 scene 从 `skillPath` 读）。以下以 MCP 工具名记述。截至 2026-12-16 的最新完整门为 `full-2026-12-15T15-27-54-565Z.json`（26/26）；本轮已用该清单完成新同步 `minigame-1` 的皇室战争模拟器路径冒烟（非全矩阵）。
 
 1. **门禁**：`check_wechatide_status --skill-version <stub 版本>`，确认 `versionRelation: equal`（或按 stub §3 处理落后）、`loginExpired: false`，记下 `skillPath`。
 2. **开窗与刷新**：`project_list` 确认工程已导入 → `open_project_window` → `simulator_refresh`。窗口已开时 open 返回 reuse，不重复开窗。
@@ -385,19 +393,22 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
 
 | 项 | 状态 |
 | --- | --- |
-| 真机 / iOS JSVM | 未验证；模拟器通过不等于真机通过，上线前跑真机预览或云测 |
-| 高 DPR | three 画布已恢复真实 `pixelRatio`（`min(dpr,2)` backing）；typora UI 层仍按逻辑视口尺寸建屏幕画布、宿主呈现时放大，UI 文字锐度待量化（README 既有缺口） |
+| 真机 / iOS JSVM | 本轮同步后未重跑；模拟器通过不等于真机通过，上线前跑真机预览或云测 |
+| 高 DPR | three 画布已恢复真实 `pixelRatio`（`min(dpr,2)` backing）；typora UI 层仍按逻辑视口尺寸建屏幕画布、宿主呈现时放大，UI 文字锐度待量化（README 既有缺口）；最新同步包未真机复测 |
 | 飞行帧率 | 直绘已消除每帧整图上传，真机实测飞行明显恢复流畅；最终清理版的持续帧率数字仍需自动化量具补齐，见 `WX-PERFORMANCE.md` 第 3 节 |
 | 诊断日志 | 临时探针（`[typora-diag]` 等）用后撤除；常驻低频日志仅 `[typora-wx] 启动视口=/包内读取未命中/fetch 失败`（每启动一行、未命中按 URL 去重） |
-| 手机竖屏布局 | 390×844 下教程卡文字右端裁切、棋盘在取景中占比偏小；浏览器 typora 同尺寸页面差也达 31%（烘焙视口 800×997 的响应式问题，非 wx 特有），单独立项 |
+| 手机竖屏布局 | 历史观察：390×844 下教程卡文字右端裁切、棋盘在取景中占比偏小；后续完整门 page-diff 已降至 0.29%/0.26%，但最新同步包未重新做视觉点验，单独立项保留 |
 | `--remote` 远程模式 | 脚本已恒为静态内联；compiled/资源可走远程，但远程 wasm 无法用 WXWebAssembly 路径加载，真机远程模式不可行，现按打包进包为准 |
 | 作用域参数名单 | 手工维护三处：`build-wx.mjs` 与 `build-collection.mjs` 的 `GAME_SCOPE_NAMES`（必须一致）、compat shim aliases；wx 专属注入（innerWidth/AbortController/history 等）另在 boot 的 `providedPlatform` 分支，新增全局时同步检查三处 |
+| minigame-1 最新包 | 2026-12-16 已同步 runtime/kernel；模拟器仅验证 lobby → 皇室战争标题 → 卡组 → 对战一条路径；九款全矩阵、真机与旧包羊了个羊卡槽图标问题未复核（见 `MINIGAME-1-SYNC.md`） |
 
 ## 7. 文件地图
 
 | 文件 | wx 相关职责 |
 | --- | --- |
 | `tools/build-wx.mjs` | 生成静态内联入口、打 IIFE 包、复制 compiled/wasm/assets、写 game.json/工程配置模板 |
+| `tools/build-collection.mjs` | 9 款游戏 N 合 1 合集构建（共享 runtime/three/wasm；读取 site/typora/<id> 与 site/typora/layout_kernel.wasm） |
+| `docs/MINIGAME-1-SYNC.md` | minigame-1 同步记录、哈希、步骤与回滚 |
 | `src/page/wx-entry.js` | 小游戏入口：装 globals → 建 wx 平台 → `startTypora({ runGame })` |
 | `src/page/wx-globals.js` | document/window/fetch/WebAssembly/rAF 的浏览器形状 shim；包内文件优先读；Request/Headers/Response |
 | `src/page/boot.js` | 运行时主干：URL 解析兜底、wasm 加载（WX 路径）、视口取值、屏幕画布取用、脚本执行（runGame / 网页 Function 兜底） |

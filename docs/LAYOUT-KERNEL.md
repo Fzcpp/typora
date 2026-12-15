@@ -1,15 +1,25 @@
 # 布局内核（Rust）
 
-> **当前状态（2026-12-13）**：内核已接浏览器/微信小游戏，判定集 **136/136**、像素探针 69/69。运行时走持久布局树 session 增量协议（JSON delta；整树变更帧 kernel 0.1–0.5ms、build 仍受全树 walk 限制，见 `PERFORMANCE.md`）；HUD 数字等文本变宽帧的主要成本在 JS 侧 build 与文本度量。
+> **当前状态（2026-12-16）**：内核已接浏览器/微信小游戏；最新完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**，runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**。生产路径为 WASM 持久 session + JSON delta（整树/局部 scope/隐藏后代裁剪）；当前内核 `layout-kernel/dist/layout_kernel.wasm` 的 SHA-256 为 `47669540df82725256b843ff1fbeca2575c44ef0374494cc882ff956aafe0847`（544,419 B），微信集合 `layout_kernel.wasm.br` 解压后与此一致。
 >
-> 性能相关的内核改动：`Engine` 借用请求树（不再整棵 `request.nodes.clone()`），`style_of`/`inline_of` 借出，`style::text_of` 返回 `&str`，去掉每节点每属性的 String 分配；`display:none` 子树在 `buildRequest`/绘制收集/命中测试/背景图扫描里提前剪掉。以上改动不改变布局口径，判定集保持 136/136。微信真机下文本 DOM 探针关闭（`domProbes:false`），`strutAscent/normalLineHeight` 回退 canvas 字体盒、`lineAscent/lineBoxHeight` 省略由内核兜底（见下「度量来源」节补充）；浏览器判定不受影响。
+> 性能相关已落地：session 改确定性 preorder `Vec<Node>`、文本/样式原位 upsert、reset preorder 接管；`Engine` 借用请求树、`style_of`/`inline_of`/`text_of` 借用；Engine 样式热字段、StyleText、StyleLengths、CachedLength 系数与 lineHeight 预分类；JS 侧局部子树布局、隐藏后代请求裁剪、`layoutPlan` 源集合。微信真机下文本 DOM 探针关闭（`domProbes:false`），浏览器判定不受影响。
 >
-> 历史章节里的 62/62 是当时的迁移阶段读数；以本节和 `typora/README.md` 为准。
+> 仍未完成：changed-only 输出与 JS 增量 apply、输出缓冲复用、session 释放/内存、out-of-flow clean 子树复用；首屏/切屏仍有 JS build 与文本测量成本。惰性 session path→index 在真实 delta 上实测无收益，已回退。
+>
+> 以下至文末是 2026-12-08–13 的迁移/正确性记录；其中“未做”“下一增量”等表述描述当时状态，不代表当前实现。当前口径以本节、`README.md` 与 `PERFORMANCE.md` 为准。
 
 `layout-kernel/` 是 T3 的布局内核：Rust 写、原生二进制、stdin/stdout 走 JSON。
 浏览器里的 WASM 打包留到 T4 接线，现在先把「算得对不对」这条回路跑通。
 
-## 契约
+## 当前生产协议（2026-12-16）
+
+- 内核源码在 `layout-kernel/src/`，浏览器/微信通过 `wasm32-unknown-unknown` 模块加载；JS 侧在 `src/layout/rust-backend.js` 维护 root/local scope。
+- 首次或需要重置的 scope 发完整骨架；后续发签名变化的节点（JSON delta），内核按 parent/path 合并并在 session 中重排；同一会话内响应盒传回 JS。
+- 隐藏 `display:none` 后代在增量请求中不发送（保留隐藏根）；局部子树布局可在固定/绝对定位 scope 内合成局部根，核对旧盒不一致时回退外围 scope。
+- 错误/异常响应时 JS 清理 session 并退回无状态全量，保证不回传坏状态。
+- 当前限制：输出仍是 scope 内完整结果（非 changed-only）；局部 out-of-flow clean 子树复用、session 生命周期/内存预算未做。
+
+## 契约（历史原型，2026-12-08）
 
 - 请求：`{ viewport, nodes: [{ path, parent, tag, text, style }] }`，样式是 Chrome 的计算样式原始字符串，
   **一个坐标都不给**。
