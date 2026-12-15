@@ -173,7 +173,7 @@ const kebabToCamel = (key) => String(key).replace(/-([a-z])/g, (_, c) => c.toUpp
 const stylePropKey = (prop) => { const s = String(prop); return s.startsWith('--') ? s : kebabToCamel(s); };
 const camelToKebab = (key) => String(key).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
 
-const LAYOUT_PROPS = new Set([
+const LEGACY_LAYOUT_PROPS = new Set([
   'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
   'padding', 'paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom',
   'margin', 'marginLeft', 'marginRight', 'marginTop', 'marginBottom',
@@ -181,6 +181,35 @@ const LAYOUT_PROPS = new Set([
   'flex', 'flexGrow', 'flexShrink', 'flexDirection', 'alignItems',
   'justifyContent', 'gap', 'hidden', 'overflow', 'zIndex'
 ]);
+// 与 Rust 布局内核实际读取的样式键对齐，并补上决定文字度量/换行的字体属性。
+// 这些键变化必须标 layout，否则运行时改字体、行高、网格轨道或 flex-wrap 会沿用旧盒。
+const LAYOUT_PROPS = new Set([
+  ...LEGACY_LAYOUT_PROPS,
+  // 文字度量 / 换行 / 对齐
+  'fontSize', 'fontFamily', 'fontWeight', 'fontStyle', 'fontStretch',
+  'lineHeight', 'letterSpacing', 'wordSpacing',
+  'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
+  'textTransform', 'textIndent', 'textAlign', 'verticalAlign',
+  'whiteSpace', 'direction', 'wordBreak', 'overflowWrap', 'textOverflow',
+  'webkitLineClamp', 'WebkitLineClamp',
+  // flex / grid 对齐与轨道
+  'flexBasis', 'flexWrap', 'order', 'alignSelf', 'alignContent',
+  'justifyItems', 'justifySelf',
+  'gridTemplateColumns', 'gridTemplateRows', 'gridTemplateAreas',
+  'gridAutoColumns', 'gridAutoRows', 'gridAutoFlow',
+  'gridColumnStart', 'gridColumnEnd', 'gridRowStart', 'gridRowEnd', 'gridArea',
+  'rowGap', 'columnGap',
+  // 盒模型 / 边框 / 列 / 表格 / 包含块
+  'boxSizing', 'aspectRatio', 'containerType', 'float', 'clear',
+  'overflowX', 'overflowY',
+  'columns', 'columnCount', 'columnWidth',
+  'borderWidth', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+  'borderSpacing', 'borderCollapse'
+]);
+// 仅用于旧/新分类的 A/B 回退（必须在 boot 前设置，规则类表也随之生成）。
+const LEGACY_LAYOUT_CLASSIFICATION = typeof globalThis !== 'undefined'
+  && globalThis.__typoraDisableLayoutPropClassification === true;
+const ACTIVE_LAYOUT_PROPS = LEGACY_LAYOUT_CLASSIFICATION ? LEGACY_LAYOUT_PROPS : LAYOUT_PROPS;
 
 /** Properties that inherit in CSS and matter to the painter/text layer. */
 export const INHERITED_PROPS = new Set([
@@ -494,7 +523,7 @@ export class Style {
         }
         // 运行时写入就是真内联：boot 期由规则派生出来的同一个键，从此按内联算。
         target.node._bootRuleKeys?.delete(key);
-        target.node.markDirty(LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
+        target.node.markDirty(ACTIVE_LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
         target.node.invalidateComputed();
         if (spec && from !== undefined && value !== undefined && String(from) !== String(value)) {
           startTransition(target.node, key, from, value, spec);
@@ -537,7 +566,7 @@ export class Style {
     const key = stylePropKey(name);
     const previous = this._values[key];
     delete this._values[key];
-    this.node.markDirty('paint');
+    this.node.markDirty(!LEGACY_LAYOUT_CLASSIFICATION && ACTIVE_LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
     this.node.invalidateComputed();
     return previous ?? '';
   }
@@ -1177,7 +1206,7 @@ function rebuildLayoutClasses() {
   const attributes = new Set();
   for (const rule of ACTIVE_RULES) {
     const style = rule.style || {};
-    if (!Object.keys(style).some((key) => LAYOUT_PROPS.has(key))) continue;
+    if (!Object.keys(style).some((key) => ACTIVE_LAYOUT_PROPS.has(key))) continue;
     for (const match of String(rule.selector || '').matchAll(/\.([A-Za-z0-9_-]+)/g)) set.add(match[1]);
   }
   for (const rule of ACTIVE_RULES) {
@@ -2594,9 +2623,15 @@ export class UINode {
       if (name === 'hidden') this.hidden = false;
     }
     if (String(name).startsWith('data-') && !ATTRIBUTE_NAMES.has(String(name))) return;
-    this.markDirty('paint');
-    this.invalidateComputed();
-    if (STYLE_CHANGE_INVALIDATES_ANCESTORS) this.invalidateAncestorComputed();
+    if (LEGACY_LAYOUT_CLASSIFICATION) {
+      this.markDirty('paint');
+      this.invalidateComputed();
+      if (STYLE_CHANGE_INVALIDATES_ANCESTORS) this.invalidateAncestorComputed();
+    } else {
+      // 与 setAttribute 镜像：属性移除同样可能改变选择器/attr() 几何。
+      this.markDirty('style');
+      this.markDirty('layout');
+    }
   }
   toggleAttribute(name, force) {
     const on = force === undefined ? !this.hasAttribute(name) : !!force;
