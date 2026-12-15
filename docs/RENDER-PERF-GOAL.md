@@ -24,7 +24,7 @@
 - **第 10 轮（2026-12-15）**：渲染器组目标 FBO 校验去除（`makeTarget(validate=false)` 用于组目标，启动目标继续校验；MSAA/单采样由同格式主目标的有效性保证）。brick 浏览器 mock 慢 GL 调用（≥5ms）合计 395–467ms→130–153ms，`checkFramebufferStatus` 278–333ms 停顿消失；完整门 26/26 通过（conformance 缓存因渲染源码变更全量失效，562.7s）。下一目标：评估 `KHR_parallel_shader_compile` 异步编译与首次使用等待。
 - **第 11 轮（2026-12-15）**：渲染器批量并行 shader 链接落地（7 个常用 program 一起 link，`KHR_parallel_shader_compile` + `COMPLETION_STATUS_KHR` 等待，无扩展回退同步；`shaderCache` 与失败诊断保留）。fresh Chrome 真实 shader 微基准同步 140.5/183.4/140.4ms，批量并行 59.4/66.7/55.2ms；应用内 ≥5ms GL 慢调用合计 130–153ms→23ms；完整门 26/26 通过（588.9s）。剩余主要是 createGLContext 宿主成本与首屏文本测量下限。
 - **第 12 轮（2026-12-15）**：终局核对：最新完整门 `full-2026-12-14T21-32-17-694Z.json` 26/26；皇战 optimized 1080 帧稳态无 >40ms，分段 collect p99 1.8ms、draw p99 3.0ms、layout p99 4.6ms；未达到“稳态最大分段 ≤ 帧预算 10%”（60Hz 16.7ms 的 10%=1.67ms），目标保持 active，不标记 complete。仅测试启动期未用离屏目标惰性化（GL 慢调用 23→19ms，但 boot 中位 1062→1081ms，无净收益），已回退，未提交代码。
-- **微信侧**：WechatIDE CLI 已授权登录（`versionRelation=equal`、`loginExpired=false`）；`minigame-1` 仍是旧包，已在模拟器完成 lobby→羊了个羊→教程确认→点亮牌主路径截图/控制台/pixel 取证（无 error，卡槽计数 0/7→1/7；旧包卡槽图标未显示待复核），**未同步当前 Typora 源码**。浏览器 mock、模拟器、真机三层结论不可互相替代。
+- **微信侧**：WechatIDE CLI 已授权登录（`versionRelation=equal`、`loginExpired=false`）；`minigame-1` 此前为旧包，已在模拟器完成 lobby→羊了个羊→教程确认→点亮牌主路径截图/控制台/pixel 取证（无 error，卡槽计数 0/7→1/7；旧包卡槽图标未显示待复核）。**2026-12-16 用户明确要求后已同步到最新 Typora 构建**：Typora `7b29000` 源码、kernel SHA-256 `47669540…`、186 个生成文件与 `out/wx-collection` 逐字节一致；模拟器 lobby→皇室战争标题→卡组→对战正常、error 日志为空。旧包卡槽图标问题未在本次复核，仍待验证。浏览器 mock、模拟器、真机三层结论不可互相替代。
 - **提交状态**：远程 `Fzcpp/typora` main 已含旧周期第 1–11 轮代码提交（至 `543a96f`）、终局文档 `c42d023`、动画目标开工提交 `5074167` 与动画周期第 1 轮 `0c90cb3`；根仓 gitlink 已推 `72da80c`。之后日常迭代只提交/推送 typora 子仓库，**不自动 bump 根仓 gitlink**（发布节点由用户点名）。
 
 ## 0.1 新周期目标：大量 UI 同屏动画（2026-12-15 开工）

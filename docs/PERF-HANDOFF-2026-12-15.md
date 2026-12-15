@@ -9,7 +9,8 @@
 - 所有本轮 Typora 改动仍在工作树中，**没有 commit、push、部署、预览或同步到其他项目**。
 - 目标是只优化 Typora 适配层、Rust 布局内核和验证工具；不改任何游戏源码，不降低 DPR、backing 分辨率、阴影、后处理或纹理质量。
 - `D:\Projects2027\lowpoly-game\games\random-dice\src\render\stage.ts` 是其他工作留下的修改，必须保持不动。
-- `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 仍使用自己包内的旧 `shared/typora.js` 与 `layout_kernel.wasm.br`；本轮没有重编、替换或同步它。
+- `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 在本轮时仍使用自己包内的旧 `shared/typora.js` 与 `layout_kernel.wasm.br`；本轮没有重编、替换或同步它。
+- **2026-12-16 用户明确要求同步**：已按 Typora `7b29000` 源码重建集合，仅替换 minigame-1 的 `shared/typora.js`（SHA-256 `ae6ae67528893932…`）与 `layout_kernel.wasm.br`（解压后 SHA-256 `47669540df827252…`，544419 B）；其余 184 个生成文件与重建产物逐字节一致，`project.config.json`/`project.private.config.json`/`README.md`/`.eslintrc.js` 保留原样；WeChat DevTools 模拟器刷新后 lobby → 皇室战争标题 → 卡组 → 对战通过，console error grep 为空；更新前备份在 `typora/out/minigame-1-backup-20261216-001600`。
 - 当前 Typora 工作树的改动文件如下：
 
 ```text
