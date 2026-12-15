@@ -61,6 +61,41 @@ function containsPoint(node, x, y) {
   return inBox({ x: layout.x - scroll.x, y: layout.y - scroll.y, w: layout.w, h: layout.h }, x, y);
 }
 
+/**
+ * Hit traversal must follow CSS paint order, not DOM order. Normal-flow boxes
+ * paint before positioned boxes; z-index then orders positioned siblings.
+ * This mirrors the canvas painter's stacking phases (CSS 2.1 appendix E,
+ * simplified like painter.paintOrder).
+ */
+function stackingKey(node) {
+  if (!node || node.nodeType === 3) return 0;
+  const raw = tree.layoutStyleOf(node).zIndex;
+  const text = raw == null ? '' : String(raw).trim();
+  if (text === '' || text === 'auto') return 0;
+  const numeric = Number(text);
+  return Number.isFinite(numeric) ? numeric : 0;
+}
+
+function stackingPhase(node, z) {
+  if (!node || node.nodeType !== 1) return 1;
+  const position = String(tree.layoutStyleOf(node).position || 'static').trim().toLowerCase();
+  if (position === 'static') return 1;
+  if (z < 0) return 0;
+  if (z > 0) return 3;
+  return 2;
+}
+
+function hitOrderChildren(children) {
+  const entries = [];
+  for (let index = 0; index < children.length; index += 1) {
+    const child = children[index];
+    const z = stackingKey(child);
+    entries.push({ child, index, z, phase: stackingPhase(child, z) });
+  }
+  entries.sort((left, right) => (left.phase - right.phase) || (left.z - right.z) || (left.index - right.index));
+  return entries;
+}
+
 /** Find the topmost visible node at a viewport point. */
 export function hitTest(root, x, y) {
   const legacy = globalThis.__typoraDisableInputFastPath === true;
@@ -86,11 +121,20 @@ function hitTestAt(root, x, y, probe, legacy) {
     const visibility = String(style.visibility || '').trim().toLowerCase();
     if (display === 'none' || visibility === 'hidden') return null;
   }
-  for (let index = root._children.length - 1; index >= 0; index--) {
-    const hit = hitTestAt(root._children[index], x, y, probe, legacy);
+  const ordered = hitOrderChildren(root._children || []);
+  for (let index = ordered.length - 1; index >= 0; index--) {
+    const hit = hitTestAt(ordered[index].child, x, y, probe, legacy);
     if (hit) return hit;
   }
   return root.style.pointerEvents === 'none' ? null : root;
+}
+
+function hasOwnEventHandler(node) {
+  if (!node) return false;
+  for (const key of Object.keys(node)) {
+    if (key.length > 2 && key.startsWith('on') && typeof node[key] === 'function') return true;
+  }
+  return false;
 }
 
 function nearestInteractive(node) {
@@ -107,6 +151,7 @@ function nearestInteractive(node) {
     const ariaDisabled = current.attrs && current.attrs['aria-disabled'] === 'true';
     const interactive = !disabled && !ariaDisabled && (current.role === 'button' || current.role === 'list' || current.role === 'scroll'
       || current._listeners?.size > 0 || current.attrs.interactive
+      || hasOwnEventHandler(current)
       || tag === 'button' || tag === 'a' || current.attrs.role === 'button');
     if (interactive) return current;
     current = current.parentElement;

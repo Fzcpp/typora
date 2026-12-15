@@ -11,12 +11,13 @@
  */
 
 import { specificityOf, compareCascade } from '../css/selector.js';
-import { resolveCurrentColor } from '../css/values.js';
+import { resolveCurrentColor, parseBorderShorthand } from '../css/values.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
 import {
   createAnimation, activeAnimationsOf, cancelAnimationsFor,
-  compiledKeyframesToFrames, getActiveKeyframes, splitCssList
+  compiledKeyframesToFrames, getActiveKeyframes, splitCssList,
+  setAnimationLayoutPropertyCheck
 } from './animation.js';
 
 const IDENTITY_MATRIX = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
@@ -118,6 +119,7 @@ export function clearDirtyNodes(sources, root) {
       cursor._paintSource = false;
       cursor._styleSource = false;
       cursor._paintTextSource = false;
+      cursor._styleAffectedSource = false;
       if (cursor === root) break;
     }
   };
@@ -281,6 +283,10 @@ const LEGACY_LAYOUT_CLASSIFICATION = typeof globalThis !== 'undefined'
   && globalThis.__typoraDisableLayoutPropClassification === true;
 const ACTIVE_LAYOUT_PROPS = LEGACY_LAYOUT_CLASSIFICATION ? LEGACY_LAYOUT_PROPS : LAYOUT_PROPS;
 
+/** Exposed for the runtime animation overlay: layout-affecting tracks need a reflow. */
+export function isLayoutProperty(name) { return ACTIVE_LAYOUT_PROPS.has(stylePropKey(String(name))); }
+setAnimationLayoutPropertyCheck(isLayoutProperty);
+
 /** Properties that inherit in CSS and matter to the painter/text layer. */
 export const INHERITED_PROPS = new Set([
   'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
@@ -301,6 +307,15 @@ const COLOR_VALUE_KEYS = new Set([
   'outlineColor', 'caretColor', 'columnRuleColor', 'textDecorationColor', 'textEmphasisColor',
   'boxShadow', 'boxShadowLayers', 'textShadow', 'textStroke', 'WebkitTextStroke'
 ]);
+
+function containsCurrentColor(value) {
+  if (typeof value === 'string') return /\bcurrentcolor\b/i.test(value);
+  if (Array.isArray(value)) return value.some(containsCurrentColor);
+  if (value && typeof value === 'object') {
+    for (const inner of Object.values(value)) if (containsCurrentColor(inner)) return true;
+  }
+  return false;
+}
 
 /** Initial values used when neither the cascade nor an ancestor sets a value. */
 export const INITIAL_STYLE = {
@@ -1238,6 +1253,39 @@ function substituteVars(value, vars, depth = 0) {
   return next === value ? next : substituteVars(next, vars, depth + 1);
 }
 
+// Compile-time shorthands normally expand to the longhands layout/paint read.
+// A var()-bearing declaration is kept raw for runtime substitution, so border
+// shorthands must be expanded here after the variables are known; otherwise
+// borderTopWidth stays 0 and every bordered box is 2px small (and rule order
+// must be preserved, so this happens while applying each matched rule).
+const RUNTIME_BORDER_SIDES = { borderTop: 'Top', borderRight: 'Right', borderBottom: 'Bottom', borderLeft: 'Left' };
+const RUNTIME_BORDER_SIDE_NAMES = ['Top', 'Right', 'Bottom', 'Left'];
+
+function applyRuntimeBorder(computed, key, text) {
+  const parsed = parseBorderShorthand(text, {});
+  const width = parsed.width;
+  const color = parsed.color;
+  const style = parsed.style;
+  const keys = [];
+  const set = (name, value) => { computed[name] = value; keys.push(name); };
+  if (key === 'border') {
+    set('borderWidth', width);
+    set('borderColor', color);
+    set('borderStyle', style);
+    for (const side of RUNTIME_BORDER_SIDE_NAMES) {
+      set('border' + side + 'Width', width);
+      set('border' + side + 'Color', color);
+      set('border' + side + 'Style', style);
+    }
+  } else {
+    const side = RUNTIME_BORDER_SIDES[key];
+    set('border' + side + 'Width', width);
+    set('border' + side + 'Color', color);
+    set('border' + side + 'Style', style);
+  }
+  return keys;
+}
+
 /** Every value of a computed style, with var() resolved for this element. */
 function applyElementVariables(computed, vars) {
   for (const key of Object.keys(computed)) {
@@ -1486,15 +1534,56 @@ export function baseLayoutStyleOf(node) {
   return node._computed || resolveComputedStyle(node, ACTIVE_RULES);
 }
 
+function inheritedAnimatedColorOf(node, style) {
+  if (!node || (style && style._inheritsColor === false)) return null;
+  for (let cursor = node.parentElement; cursor; cursor = cursor.parentElement) {
+    const overlay = cursor._animatedStyle;
+    if (overlay && overlay.color != null) {
+      const color = String(overlay.color).trim();
+      if (color) return color;
+    }
+    // An ancestor with its own colour stops the inheritance chain before any
+    // higher animated-colour ancestor can reach this node.
+    if (cursor._computed && cursor._computed._inheritsColor === false) return null;
+  }
+  return null;
+}
+
 export function layoutStyleOf(node) {
   const style = baseLayoutStyleOf(node);
   // Web Animations overlay: the animation module writes paint-only values to
   // node._animatedStyle. Apply them AFTER the cascade, on a fresh object, so
   // the cached _computed stays clean and fill/cancel can undo them cleanly.
-  if (node._animatedStyle && Object.keys(node._animatedStyle).length) {
-    return { ...style, ...node._animatedStyle };
+  const overlay = node._animatedStyle;
+  const hasOverlay = !!(overlay && Object.keys(overlay).length);
+  const ownAnimatedColor = hasOverlay && overlay.color != null ? String(overlay.color) : null;
+  const inheritedColor = ownAnimatedColor == null ? inheritedAnimatedColorOf(node, style) : null;
+  const animatedColor = ownAnimatedColor != null ? ownAnimatedColor : inheritedColor;
+  const colorChanged = animatedColor != null && String(animatedColor) !== String(style.color);
+  if (!hasOverlay && !inheritedColor) return style;
+  // Color is inherited in CSS: an animated ancestor's color reaches every
+  // descendant that does not declare its own color. currentColor tokens were
+  // substituted against the static cascade color, so re-resolve them for the
+  // live animated color before merging this node's own overlay.
+  let out = style;
+  if (inheritedColor != null && !hasOverlay) {
+    if (colorChanged) {
+      out = { ...style, color: inheritedColor };
+      const raw = style._currentColorRaw;
+      if (raw) for (const key of Object.keys(raw)) out[key] = resolveCurrentColor(raw[key], inheritedColor);
+    }
+    return out;
   }
-  return style;
+  out = { ...style };
+  if (colorChanged) {
+    out.color = animatedColor;
+    const raw = style._currentColorRaw;
+    if (raw) for (const key of Object.keys(raw)) out[key] = resolveCurrentColor(raw[key], animatedColor);
+  }
+  if (hasOverlay) {
+    for (const key of Object.keys(overlay)) out[key] = overlay[key];
+  }
+  return out;
 }
 
 /** 真正的布局源（不是 markDirtyAggregate 打到祖先上的聚合标记）。 */
@@ -2040,19 +2129,6 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   }
   matched.sort(compareCascade);
   const important = new Set();
-  // UA 默认样式是最低层：b/strong/th/h1-h6 → font-weight:700、button 的 padding/box-sizing/
-  // text-align、ul 的 list-style-type、input[type=checkbox] 的 margin…
-  // 原来只有**初始编译树**在 boot 的 applyBaselineStyle 里套过这张表，运行时 createElement
-  // 出来的元素一张都没有。羊了个羊的关卡卡标题是运行时创建的 <strong>，于是字重落到 400：
-  // 字形细了，同一字体族的空格宽也从 3.872 变 2.555（13px），整行窄 2.63px、居中后起点右移 1.32px。
-  // 放在级联里而不是 createElement 里，是因为两个运行时（v1 的 js 布局与 typora 的
-  // wasm 内核）都从这里取计算样式，一处补两边都生效。
-  Object.assign(computed, uaStyleFor(node.tagName, node.attrs));
-  for (const rule of matched) {
-    if (rule.important) continue;
-    Object.assign(computed, rule.style);
-  }
-  if (node.baseStyle) Object.assign(computed, node.baseStyle);
   const bag = node.style && typeof node.style.toJSON === 'function' ? node.style.toJSON() : { ...node.style };
   // boot 把 UA 表和命中的规则拍平进了 node.style。它们不是内联声明——级联已经在上面
   // 重新算过一遍，再当内联叠一次就等于把规则钉死：加了类（hover/active/选中）压不过
@@ -2065,13 +2141,67 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
       if (!bootKeys.has(key)) inline[key] = bag[key];
     }
   }
-  Object.assign(computed, inline);
+  // Element-scoped variables are final once the matched rules and inline bag
+  // are known. Use them to expand raw var()-bearing border declarations while
+  // applying the cascade, preserving the shorthand-vs-longhand rule order.
+  let hasVars = Object.keys(ACTIVE_VAR_DEFAULTS).length > 0 || !!(parentComputed && parentComputed._vars);
+  if (!hasVars) {
+    for (const rule of matched) if (rule.vars && Object.keys(rule.vars).length) { hasVars = true; break; }
+  }
+  if (!hasVars) {
+    for (const key of Object.keys(inline)) {
+      if (key.startsWith('--') && inline[key] != null && inline[key] !== '') { hasVars = true; break; }
+    }
+  }
+  const elementVars = hasVars ? variablesFor(node, parentComputed, matched, inline) : null;
+  const applyEntries = (source, trackImportant = false) => {
+    if (!source) return;
+    const vars = elementVars || {};
+    for (const key of Object.keys(source)) {
+      const value = source[key];
+      if (typeof value === 'string' && (key === 'border' || RUNTIME_BORDER_SIDES[key])) {
+        const keys = applyRuntimeBorder(computed, key, substituteVars(value, vars));
+        if (trackImportant) for (const name of keys) important.add(name);
+        continue;
+      }
+      computed[key] = value;
+      if (trackImportant) important.add(key);
+    }
+  };
+  // UA 默认样式是最低层：b/strong/th/h1-h6 → font-weight:700、button 的 padding/box-sizing/
+  // text-align、ul 的 list-style-type、input[type=checkbox] 的 margin…
+  // 原来只有**初始编译树**在 boot 的 applyBaselineStyle 里套过这张表，运行时 createElement
+  // 出来的元素一张都没有。羊了个羊的关卡卡标题是运行时创建的 <strong>，于是字重落到 400：
+  // 字形细了，同一字体族的空格宽也从 3.872 变 2.555（13px），整行窄 2.63px、居中后起点右移 1.32px。
+  // 放在级联里而不是 createElement 里，是因为两个运行时（v1 的 js 布局与 typora 的
+  // wasm 内核）都从这里取计算样式，一处补两边都生效。
+  let hasColorDeclaration = false;
+  const uaStyle = uaStyleFor(node.tagName, node.attrs);
+  if (Object.prototype.hasOwnProperty.call(uaStyle, 'color')) hasColorDeclaration = true;
+  applyEntries(uaStyle);
+  for (const rule of matched) {
+    if (rule.important) continue;
+    if (rule.style && Object.prototype.hasOwnProperty.call(rule.style, 'color')) hasColorDeclaration = true;
+    applyEntries(rule.style);
+  }
+  if (node.baseStyle) {
+    if (Object.prototype.hasOwnProperty.call(node.baseStyle, 'color')) hasColorDeclaration = true;
+    applyEntries(node.baseStyle);
+  }
+  if (Object.prototype.hasOwnProperty.call(inline, 'color')) hasColorDeclaration = true;
+  applyEntries(inline);
   for (const rule of matched) {
     if (!rule.important) continue;
-    Object.assign(computed, rule.style);
-    for (const key of Object.keys(rule.style)) important.add(key);
+    if (rule.style && Object.prototype.hasOwnProperty.call(rule.style, 'color')) hasColorDeclaration = true;
+    applyEntries(rule.style, true);
   }
   for (const key of Object.keys(inline)) important.delete(key);
+
+  // Track whether `color` came from inheritance: CSS animations can animate an
+  // ancestor colour, and this node's inheritable colour must follow it.
+  const rawColorDeclaration = computed.color;
+  const inheritsColor = !hasColorDeclaration
+    || /^(inherit|unset|revert|revert-layer)$/i.test(String(rawColorDeclaration == null ? '' : rawColorDeclaration).trim());
 
   // CSS-wide keywords are computed values, not paint tokens. `button { color:
   // inherit }` used to leave the literal string "inherit" in the cascade; the
@@ -2086,16 +2216,22 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     && !/^currentcolor$/i.test(computed.color.trim())
     ? computed.color.trim()
     : INITIAL_STYLE.color;
+  // Keep the pre-resolution tokens for every property that uses currentColor;
+  // when an animated ancestor/own colour changes, layoutStyleOf re-resolves
+  // these without recomputing the whole cascade.
+  const currentColorRaw = {};
   for (const key of COLOR_VALUE_KEYS) {
+    if (computed[key] != null && containsCurrentColor(computed[key])) currentColorRaw[key] = computed[key];
     if (computed[key] != null) computed[key] = resolveCurrentColor(computed[key], currentColor);
   }
 
   Object.defineProperty(computed, 'important', { value: important, enumerable: false, configurable: true });
+  Object.defineProperty(computed, '_inheritsColor', { value: inheritsColor, enumerable: false, configurable: true });
+  if (Object.keys(currentColorRaw).length) Object.defineProperty(computed, '_currentColorRaw', { value: currentColorRaw, enumerable: false, configurable: true });
   // Element-scoped custom properties, resolved against this node's cascade.
-  if (Object.keys(ACTIVE_VAR_DEFAULTS).length) {
-    const vars = variablesFor(node, parentComputed, matched, inline);
-    applyElementVariables(computed, vars);
-    Object.defineProperty(computed, '_vars', { value: vars, enumerable: false, configurable: true });
+  if (elementVars) {
+    applyElementVariables(computed, elementVars);
+    Object.defineProperty(computed, '_vars', { value: elementVars, enumerable: false, configurable: true });
   }
   node._computed = computed;
   node._computedTouched = true;
@@ -2170,6 +2306,8 @@ export class UINode {
   }
 
   get nodeName() { return this.tagName; }
+  /** Internal generated box marker (`::before` / `::after`); layout & paint read it. */
+  get pseudo() { return this._pseudo || ''; }
   /** `img.src = url` is a property in the DOM; the painter draws from `attrs`. */
   get src() { return this.attrs.src || ''; }
   set src(value) {
@@ -2222,6 +2360,13 @@ export class UINode {
     if (this._id === next) return;
     this._id = next;
     invalidateSelectorCache();
+    // `id` 是属性反射：运行时直接改 id 与 setAttribute('id') 一样，可能改变
+    // #id / :has(#id) 等选择器的计算样式，并可能改变几何。构造函数阶段还未
+    // 建立 dirty 槽位，此时只记录值。
+    if (this.dirty) {
+      this.markDirty('style');
+      this.markDirty('layout');
+    }
   }
 
   get title() { return this.attrs.title ?? ''; }
@@ -2983,7 +3128,16 @@ export class UINode {
     this.dirty[kind] = true;
     this.dirty.paint = true;
     if (kind === 'layout') { this.dirty.layout = true; LAYOUT_VERSION += 1; }
-    if (kind === 'style' && STYLE_CHANGE_INVALIDATES_ANCESTORS) this.invalidateComputed();
+    if (kind === 'style' && STYLE_CHANGE_INVALIDATES_ANCESTORS) {
+      this.invalidateComputed();
+      // 后代 class / 属性变化可能翻转祖先或兄弟的选择器结果（:has / + / ~）。
+      // 计算样式失效之后，绘制源列表也要带上这些受影响祖先，否则祖先自己的
+      // 背景/边框仍沿用上一帧的 item 样式。标记只用于绘制，不参与 layoutPlan。
+      if (this._styleAffectedSource !== true) {
+        this._styleAffectedSource = true;
+        PAINT_SOURCES.add(this);
+      }
+    }
     if (this.parentElement) this.parentElement.markDirtyAggregate(kind);
   }
 

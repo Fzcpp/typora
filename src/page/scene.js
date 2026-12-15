@@ -108,6 +108,7 @@ function clearDirtyTree(node) {
   node._paintSource = false;
   node._styleSource = false;
   node._paintTextSource = false;
+  node._styleAffectedSource = false;
   const kids = node._children || node.children;
   if (!kids) return;
   for (const kid of kids) clearDirtyTree(kid);
@@ -452,7 +453,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       // translateX(-50%) 居中，每次点牌只改一个格子；和工具栏同段时，
       // 首张牌要连带重建 30 个 item。只对有多层子树的“大块”切段：
       // 单节点浮层（hover 位移的小方块）切段反而增加绘制/失效边界。
-      const childElements = (node.children || []).filter(isElement).length;
+      const childElements = (node._children || node.children || []).filter(isElement).length;
       const ownComposite = position === "absolute"
         && style.transform != null && String(style.transform).trim() !== "" && String(style.transform).trim() !== "none"
         && childElements >= 2;
@@ -502,7 +503,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           }
         }
       }
-      const kids = (node.children || []).filter(isElement);
+      const kids = (node._children || node.children || []).filter(isElement);
       const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
       const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
       const scrollParent = scrollWorld(world, node, style);
@@ -558,7 +559,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         const walk = (node) => {
           if (!isElement(node)) return;
           nodes.add(node);
-          for (const kid of node.children || []) walk(kid);
+          for (const kid of node._children || node.children || []) walk(kid);
         };
         walk(scope);
         // 子树已存在：原地更新 item 的几何/样式/文字，不重建整块。
@@ -757,6 +758,26 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       refreshTextPlan(item, style);
     };
 
+    // A scoped layout frame only recollects the laid-out fixed subtrees. If the
+    // same frame also carries paint-only sources outside those scopes (a button
+    // hover while a HUD number reflows), those items would keep their previous
+    // styles while their dirty flags are cleared at the end of the frame.
+    const sourcesCoveredByScopes = (sources, scopes) => {
+      if (!Array.isArray(sources) || !sources.length || !scopes.length) return false;
+      const scopeSet = new Set(scopes);
+      for (const source of sources) {
+        if (!source) continue;
+        let cursor = source.nodeType === 3 ? source.parentElement : source;
+        let covered = false;
+        while (cursor) {
+          if (scopeSet.has(cursor)) { covered = true; break; }
+          cursor = cursor.parentElement;
+        }
+        if (!covered) return false;
+      }
+      return true;
+    };
+
     const paintStart = performance.now();
     let collectDone = 0;
     if (!cachedItems || atlasOverflow) {
@@ -764,8 +785,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     } else if (layoutDirty) {
       // 只排了 fixed 子树时只重收这些子树；整树排版/首次收集才全量。
       const scopes = Array.isArray(options.layoutScopes) ? options.layoutScopes : null;
-      if (scopes && scopes.length) recollectScopes(scopes);
-      else fullCollect();
+      if (scopes && scopes.length) {
+        const tracked = options.paintSources;
+        const canStayScoped = !treeDirty || sourcesCoveredByScopes(tracked, scopes);
+        if (canStayScoped) recollectScopes(scopes);
+        else fullCollect();
+      } else fullCollect();
     } else if (treeDirty) {
       // 用「变化来源」而不是脏标记：markDirty 会把标记传给祖先，按祖先判断会把整棵子树重画。
       // boot 在 layout 之后取来本帧源列表；全部是已有 item 时直接使用，省掉全树扫描。
@@ -777,7 +802,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (Array.isArray(tracked) && tracked.length && globalThis.__typoraDisablePaintSourceList !== true) {
         let usable = true;
         for (const node of tracked) {
-          if (!node || !node._paintSource || !isElement(node)) continue;
+          if (!node || (!node._paintSource && !node._styleAffectedSource) || !isElement(node)) continue;
           let attached = node;
           while (attached && attached !== root) attached = attached.parentElement;
           if (attached !== root) continue;
@@ -794,8 +819,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           const node = stack.pop();
           scannedNodes += 1;
           if (!isElement(node)) continue;
-          if (node._paintSource) sources.push(node);
-          for (const kid of node.children || []) stack.push(kid);
+          if (node._paintSource || node._styleAffectedSource) sources.push(node);
+          for (const kid of node._children || node.children || []) stack.push(kid);
         }
         if (probe) {
           probe.scanFrames = (probe.scanFrames || 0) + 1;
@@ -833,7 +858,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             while (pending.length) {
               const current = pending.pop();
               if (itemByNode.has(current)) { existing = true; break; }
-              for (const kid of current.children || []) pending.push(kid);
+              for (const kid of current._children || current.children || []) pending.push(kid);
             }
             if (!existing) {
               const before = items.length;
@@ -864,7 +889,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         const walk = [node];
         while (walk.length) {
           const cur = walk.pop();
-          for (const kid of cur.children || []) {
+          for (const kid of cur._children || cur.children || []) {
             const kidItem = itemByNode.get(kid);
             if (kidItem) { live.add(kidItem); fullRefresh.add(kidItem); }
             walk.push(kid);

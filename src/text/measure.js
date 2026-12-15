@@ -292,19 +292,20 @@ export function createTextMeasure(options = {}) {
    * 量一段文本（text 为空时只给字体度量）。
    * @returns {{width:number, ascent:number, descent:number, strutAscent:number, normalLineHeight:number, xHeight:number, trimWidth:number, spaceWidth:number}}
    */
-  const measure = (style, text, node) => {
+  const measure = (style, text, node, options = {}) => {
     const host = node && node.host ? node.host : null;
     const font = fontOf(style || {});
     const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
     const variant = variantOf(style || {});
     const value = text == null ? "" : String(text);
-    const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value;
+    const sampleFallback = options.sample || "中Hg";
+    const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value + "|" + sampleFallback;
     const cached = cache.get(key);
     if (cached) return cached;
     // text-transform 改的是真正排版的文本（uppercase 更宽）：量与步进都用变换后的字符。
     const layoutText = transformText(value, style && style.textTransform);
     apply(font, spacing, variant);
-    const m = ctx.measureText(layoutText || (options.sample || "中Hg"));
+    const m = ctx.measureText(layoutText || sampleFallback);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     const fontKey = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host);
@@ -318,7 +319,7 @@ export function createTextMeasure(options = {}) {
       fontMetricsCache.set(fontKey, fontMetrics);
     }
     const xHeight = fontMetrics.xHeight;
-    const sample = value.trim() ? value : (options.sample || "中Hg");
+    const sample = value.trim() ? value : sampleFallback;
     const lineHeight = (style && style.lineHeight) || "normal";
     let layoutProbe;
     let lineProbe;

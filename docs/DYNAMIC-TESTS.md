@@ -44,35 +44,35 @@ node tools/dynamic-input-check.mjs
   `compat/test/layout-plan.test.js`（源集合、祖先源抑制、未挂载源、DFS 回退）、
   `test/delta-layout.test.mjs` 中新增的隐藏子树与嵌套/隐藏期间增删子树的持久 session 用例。
 
-## 当前失败（2026-12-16，本会话只加测试，未修）
+## 本轮修复（2026-12-16）
 
-来自动态门（未接入 `verify:perf:full`，先保持独立运行）：
+原记录的动态失败已全部转绿，并新增了命中顺序单测与两个静态判定用例：
 
-- `pseudo-content-dynamic`：适配页首帧就不画 `::before` 内容。
-- `structure-list`：remove `.hot` 后列表仍保留 `:has(.hot)` 的绿色边框。
-- `style-vars-background` / `gradient-var-change`：在祖先/元素上改自定义属性，
-  `var()` 的使用方没有更新（两者均 fast/legacy 失败）。
-- `id-property-selector-style`：`el.id = ...` 只失效了选择器缓存，计算样式缓存仍是旧的；
-  同样的变更走 `setAttribute('id')` 能正确刷新。
-- `animation-color-inheritance`：暂停在负 delay 帧的 CSS 颜色动画没有出现在页面运行时；
-  `animation-fallback-properties`：动画改 `width` 后 Typora 盒宽少 20px。
-- `hit-order-paint-vs-dom`：参考页点击重叠区命中绝对定位的绘制上层 `paint-top`，
-  Typora 命中 DOM 后序的正常流元素 `dom-later`。
-- `onclick-property-target`：仅 `el.onclick = ...` 的元素点击没有送达（`addEventListener` 的
-  `click` 正常）。
-- `click-class-repaint`：点击处理器里给当前元素加带样式的 class 后，结果文本和 DOM class
-  都变了（state 与参考一致），但该元素的背景色没有重绘；同一 class 直接 `classList.add`
-  则能正确重绘。
+- 伪元素页面运行时未生成/排版/绘制：布局与场景统一走包含伪元素的 `_children`，
+  `UINode` 暴露 `pseudo`；`pseudo-content-dynamic` 转绿。
+- `:has` 祖先缓存：类/属性变化时聚合脏链把祖先标成绘制受影响源（不进入 layoutPlan），
+  场景刷新祖先 item；`structure-list` 转绿。
+- 动态 `var()`：所有自定义属性保留到运行时解析，`style-vars-background` /
+  `gradient-var-change` / `gradient-class-change` 转绿。保留 raw 值后 `border` 等简写必须在
+  运行时按规则顺序展开（否则羊了个羊菜单边框消失、卡片/按钮各差 2px）；`border` / 四边简写
+  现走运行时展开，并补了自定义属性与规则覆盖的单测。
+- 直接改 `el.id`：`id` setter 同时失效选择器与计算样式/布局；`id-property-selector-style` 转绿。
+- CSS 动画：颜色可按继承/`currentColor` 重解析；宽度等盒长度按布局属性插值并触发重排；
+  `animation-color-inheritance`、`animation-fallback-properties` 转绿。
+- 命中顺序按绘制阶段和 z-index，而不是 DOM 倒序；仅 `el.onclick = ...` 也视为可交互目标；
+  `hit-order-paint-vs-dom`、`onclick-property-target` 转绿。
+- 同一帧既有局部布局源又有布局外的样式源时，场景不再只重收布局子树而漏掉绘制源；
+  `click-class-repaint` 转绿。
+- 静态判定：`line-height-edge-probe`（#144）、`mixed-font-linebox`（#145）从 pending 转正；
+  内核修复 `line-height:0` 被当作 normal、`line-height:normal` 的主字体 strut 口径、
+  混排行内文本/空格的盒高与 `<br>` 基线；`flex-column-text-ink` 仍留在 pending 观察。
+- 新增单测：`compat/test/hit-test-visual.test.js` 覆盖定位元素压过 DOM 后序普通流、
+  z-index 命中与负 z-index 层级。
 
-通过覆盖项：`pointer-events-from-class`、`clip-overflow-hit`、`hidden-overlay-click`、
-`paint-source-list-fast-path`、`layout-source-plan-fast-path`、全部 `dynamic-prune` 场景、
-字形批次/局部上传、阴影缓存、渐变 class 缓存与三种渲染器首帧路径。
+当前门：动态 layout **29/29**、render **20/20**、input **6/6**；conformance **139/139**、
+runtime-layout **139/139**、单测 **162/162**；完整性能门 **26/26**（`full-2026-12-15T20-25-12-489Z.json`）。
+动态门仍单独运行，尚未并入 `verify:perf:full`。
+
 早期曾把 clip 误报为失败，复核时是输入夹具里 `.clicked` 视觉样式本身的点击重绘问题；
 现在命中语义类用例只看结果文本/state，`.clicked` 不再带视觉样式，另由 `click-class-repaint`
-单独暴露该重绘问题。
-
-静态判定用例另有两个已放 `conformance/pending/`：`line-height-edge-probe` 与
-`mixed-font-linebox`（运行时布局与出图同时失败，详见各自的 README）。
-通过的新增静态用例为 `glyph-mixed-tint`（#143）。
-
-动态门当前不接入全量门，等这些失败修掉后再评估是否并入；单测 `npm test` 当前 158/158。
+单独覆盖该重绘问题。

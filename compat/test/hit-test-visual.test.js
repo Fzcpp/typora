@@ -66,6 +66,40 @@ test('pointer-events:none 的节点仍被忽略', () => {
   assert.notEqual(hitTest(root, 120, 120), card);
 });
 
+test('命中顺序按绘制阶段：定位元素压过 DOM 靠后的普通流', () => {
+  const root = makeNode({ tag: 'body', w: 500, h: 500 });
+  // DOM 顺序：定位元素先写、普通流后写；CSS 先把普通流画在下面，再把定位元素画在上面。
+  const positioned = makeNode({ x: 100, y: 100, w: 100, h: 60, parent: root });
+  positioned.style.position = 'absolute';
+  const flow = makeNode({ x: 100, y: 100, w: 100, h: 60, parent: root });
+
+  assert.equal(hitTest(root, 150, 130), positioned);
+  assert.notEqual(hitTest(root, 150, 130), flow);
+});
+
+test('定位元素按 z-index 命中，与 DOM 顺序无关', () => {
+  const root = makeNode({ tag: 'body', w: 500, h: 500 });
+  const top = makeNode({ x: 100, y: 100, w: 100, h: 60, parent: root });
+  top.style.position = 'relative';
+  top.style.zIndex = '5';
+  // 后者 DOM 更靠后、z-index 更小，仍应命中前面的高 z 元素。
+  const below = makeNode({ x: 100, y: 100, w: 100, h: 60, parent: root });
+  below.style.position = 'relative';
+  below.style.zIndex = '1';
+
+  assert.equal(hitTest(root, 150, 130), top);
+});
+
+test('命中顺序：负 z-index 位于普通流之下', () => {
+  const root = makeNode({ tag: 'body', w: 500, h: 500 });
+  const flow = makeNode({ x: 100, y: 100, w: 100, h: 60, parent: root });
+  const negative = makeNode({ x: 100, y: 100, w: 100, h: 60, parent: root });
+  negative.style.position = 'absolute';
+  negative.style.zIndex = '-1';
+
+  assert.equal(hitTest(root, 150, 130), flow);
+});
+
 test('命中测试只读：不标脏、不写样式、不触发重排', () => {
   const root = makeNode({ tag: 'body', w: 500, h: 500 });
   const card = makeNode({

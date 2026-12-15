@@ -19,6 +19,29 @@ import { svgIntrinsicOf } from '../page/svg-markup.js';
 
 const TEXT_TAGS = new Set(['#text']);
 
+// 布局遍历必须包含运行时生成的 ::before/::after 盒；DOM 的 children / childNodes
+// 视图会过滤它们，但伪元素是真实排版/绘制子盒。测试替身有时把文本放在 childNodes
+// 而不是 _children，这里按 DOM 顺序补齐缺项，避免丢掉文本节点。
+const childrenOf = (node) => {
+  const dom = node.childNodes || node.children || [];
+  const own = node._children;
+  if (!Array.isArray(own) || !Array.isArray(dom)) return Array.isArray(dom) ? dom : [];
+  let hasPseudo = false;
+  for (const child of own) if (child && child._pseudo) { hasPseudo = true; break; }
+  if (!hasPseudo) return dom;
+  // DOM views hide generated pseudo boxes; buildRequest still needs them in their
+  // true tree position. Keep the DOM order for normal/text children and splice
+  // pseudo boxes according to the retained `_children` order.
+  const merged = [];
+  const seen = new Set();
+  for (const child of own) {
+    if (!child) continue;
+    if (child._pseudo || dom.includes(child)) { merged.push(child); seen.add(child); }
+  }
+  for (const child of dom) if (!seen.has(child)) merged.push(child);
+  return merged;
+};
+
 // 只有视口单位要在这里解析：% 要看包含块、em 要看父字号，都由内核自己算。
 const VIEWPORT_UNIT_RE = /(?:^|[^\w-])-?(?:\d*\.)?\d+(?:vmin|vmax|vw|vh)\b/i;
 
@@ -175,7 +198,7 @@ function sessionStateFor(root) {
 
 function shallowSigOf(node) {
   const parts = [];
-  for (const child of node.childNodes || node.children || []) {
+  for (const child of childrenOf(node)) {
     if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
     if (child.nodeType === 3 || child.tag === '#text' || child.tagName === '#text') {
       parts.push("T" + String(child.text ?? child.nodeValue ?? child.textContent ?? ""));
@@ -250,7 +273,7 @@ export function buildRequest(root, viewport, options = {}) {
   // 干净子树轻量枚举：只拼路径（同 walk 的计数规则），不碰样式/量宽。
   const enumerateTouched = (node, path) => {
     const counters = new Map();
-    for (const child of node.childNodes || node.children || []) {
+    for (const child of childrenOf(node)) {
       if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
       const childTag = String(child.tagName || child.tag || '').toLowerCase();
       if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
@@ -269,7 +292,7 @@ export function buildRequest(root, viewport, options = {}) {
   const descendLight = (node, path, parentFontPx) => {
     const counters = new Map();
     let order = 0;
-    for (const child of node.childNodes || node.children || []) {
+    for (const child of childrenOf(node)) {
       if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
       const childTag = String(child.tagName || child.tag || '').toLowerCase();
       if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
@@ -366,7 +389,7 @@ export function buildRequest(root, viewport, options = {}) {
       const skeleton = (parentNode, parentPath) => {
         const counters = new Map();
         let order = 0;
-        for (const child of parentNode.childNodes || parentNode.children || []) {
+        for (const child of childrenOf(parentNode)) {
           if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
           const childTag = String(child.tagName || child.tag || '').toLowerCase();
           if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
@@ -404,7 +427,7 @@ export function buildRequest(root, viewport, options = {}) {
     // 文本段在 node.text 里的起点：各文本节点按顺序拼，偏移也按顺序累加。
     let textOffset = 0;
     // childNodes 才有文本节点（兼容层的 `children` 只给元素）；DOM 与 UINode 都认。
-    for (const child of node.childNodes || node.children || []) {
+    for (const child of childrenOf(node)) {
       if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
       const tag = String(child.tagName || child.tag || '').toLowerCase();
       if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') {
@@ -459,12 +482,24 @@ export function buildRequest(root, viewport, options = {}) {
     // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
     const font = measure(style, entry.text.trim() ? entry.text : null, node);
     if (font) {
+      // line-height: normal's strut belongs to the primary font, not to every
+      // fallback glyph that happens to appear in the element's own text. Probe
+      // the primary font with a Latin sample so CJK fallback metrics only grow
+      // the individual lines that actually use them.
+      const rawLineHeight = style && style.lineHeight;
+      const normalLineHeight = rawLineHeight == null || rawLineHeight === ''
+        || String(rawLineHeight).trim().toLowerCase() === 'normal';
+      const primary = normalLineHeight ? measure(style, null, node, { sample: 'Hg' }) : null;
       entry.fontMetrics = {
         ascent: font.ascent,
         descent: font.descent,
         strutAscent: font.strutAscent || 0,
         ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}),
-        ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {})
+        ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {}),
+        ...(primary && primary.normalLineHeight ? {
+          primaryNormalLineHeight: primary.normalLineHeight,
+          primaryLineAscent: primary.lineAscent
+        } : {})
       };
     }
     emit(entry, sig || SKELETON_SIG);
@@ -483,14 +518,14 @@ export function applyBoxes(root, response) {
     if (node.layout) node.layout = { x: 0, y: 0, w: 0, h: 0 };
     if (node.contentLayout) node.contentLayout = { x: 0, y: 0, w: 0, h: 0 };
     if (node.lines) node.lines = [];
-    for (const child of node.children || []) reset(child);
+    for (const child of childrenOf(node)) reset(child);
   };
   reset(root);
   const byPath = new Map();
   const walk = (node, path) => {
     byPath.set(path, node);
     const counters = new Map();
-    for (const child of node.children || []) {
+    for (const child of childrenOf(node)) {
       const tag = String(child.tagName || child.tag || '').toLowerCase();
       if (TEXT_TAGS.has(tag) || child.tag === '#text') continue;
       if (child.pseudo) {

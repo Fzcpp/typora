@@ -7,10 +7,11 @@
  * resumes at the right frame instead of replaying from zero.
  *
  * transform, opacity, colours, border colours, box-shadow (multiple shadows /
- * spread / inset), filter and clip-path are interpolated. All of them are
- * paint-only: ticking marks 'paint', never 'layout'. The computed cascade is
- * never touched — animated values live on node._animatedStyle and are removed
- * when the animation finishes/cancels.
+ * spread / inset), filter, clip-path and a set of box lengths (width/height,
+ * inset, margin/padding, borders, flex-basis, gaps) are interpolated. Layout
+ * lengths mark the node 'layout' so the next frame reflows; paint-only ones
+ * mark 'paint'. The computed cascade is never touched — animated values live
+ * on node._animatedStyle and are removed when the animation finishes/cancels.
  *
  * CSS animation* longhands are comma lists: each index describes one animation
  * (tree.js pairs them through splitCssList()). Every animation also emits the
@@ -122,8 +123,13 @@ function recomputeOverlay(node) {
   if (stylesEqual(previous, merged)) return;
   if (Object.keys(merged).length) node._animatedStyle = merged;
   else delete node._animatedStyle;
-  // transform/opacity are not layout properties: paint only, never reflow.
-  node.markDirty('paint');
+  // Only paint-only overlays can skip layout; animated width/height/inset/etc.
+  // must reflow the affected subtree each tick.
+  let layoutChanged = false;
+  for (const key of new Set([...Object.keys(previous), ...Object.keys(merged)])) {
+    if (previous[key] !== merged[key] && layoutPropertyCheck(key)) { layoutChanged = true; break; }
+  }
+  node.markDirty(layoutChanged ? 'layout' : 'paint');
 }
 
 function stylesEqual(a, b) {
@@ -547,12 +553,30 @@ export function interpolateClipPath(from, to, t) {
   return rightText;
 }
 
+const LENGTH_ANIM_PROPS = new Set([
+  'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
+  'top', 'right', 'bottom', 'left',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+  'flexBasis', 'rowGap', 'columnGap', 'gap'
+]);
+
 const SUPPORTED_PROPS = new Set([
   'transform', 'opacity',
   'color', 'backgroundColor',
   'borderColor', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor',
-  'boxShadow', 'filter', 'clipPath'
+  'boxShadow', 'filter', 'clipPath',
+  ...LENGTH_ANIM_PROPS
 ]);
+
+// tree.js calls this at module init so the authoritative ACTIVE_LAYOUT_PROPS
+// table (including boot-switch classification) drives reflow decisions.
+const DEFAULT_LAYOUT_CHECK = (key) => LENGTH_ANIM_PROPS.has(key);
+let layoutPropertyCheck = DEFAULT_LAYOUT_CHECK;
+export function setAnimationLayoutPropertyCheck(check) {
+  layoutPropertyCheck = typeof check === 'function' ? check : DEFAULT_LAYOUT_CHECK;
+}
 
 const COLOR_PROPS = new Set([
   'color', 'backgroundColor',
@@ -619,7 +643,11 @@ export function normalizeKeyframes(input) {
     for (const key of Object.keys(frame)) {
       if (key === 'offset' || !SUPPORTED_PROPS.has(key)) continue;
       if (!tracks[key]) tracks[key] = [];
-      tracks[key].push({ offset: frame.offset, value: frame[key] });
+      const rawValue = frame[key];
+      // Compiler keyframes store px lengths as bare numbers; give them their
+      // unit back so interpolation and downstream style resolution agree.
+      const value = LENGTH_ANIM_PROPS.has(key) && typeof rawValue === 'number' ? rawValue + 'px' : rawValue;
+      tracks[key].push({ offset: frame.offset, value });
     }
   }
   return tracks;
@@ -998,6 +1026,7 @@ export class Animation {
       else if (key === 'filter') style.filter = interpolateFilter(from.value, to.value, t);
       else if (key === 'clipPath') style.clipPath = interpolateClipPath(from.value, to.value, t);
       else if (COLOR_PROPS.has(key)) style[key] = interpolateColor(from.value, to.value, t);
+      else if (LENGTH_ANIM_PROPS.has(key)) style[key] = interpolateValue(from.value, to.value, t);
       else style[key] = t >= 1 ? to.value : from.value;
     }
     this._style = style;

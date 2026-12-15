@@ -44,10 +44,11 @@ function fixture() {
       ]
     },
     rules: [
-      { selector: '.btn', specificity: [0, 1, 0], order: 1, style: { backgroundColor: 'rgb(1, 1, 1)', boxShadow: 'base' } },
-      { selector: '.btn.hover', specificity: [0, 2, 0], order: 2, style: { backgroundColor: 'rgb(2, 2, 2)', boxShadow: 'hover' } },
+      { selector: '.btn', specificity: [0, 1, 0], order: 1, style: { backgroundColor: 'rgb(1, 1, 1)', boxShadow: 'base', border: '1px solid var(--line)' } },
+      { selector: '.btn.hover', specificity: [0, 2, 0], order: 2, style: { backgroundColor: 'rgb(2, 2, 2)', boxShadow: 'hover', borderTopColor: 'rgb(2, 2, 3)' } },
       { selector: '.btn.hover', specificity: [0, 2, 0], order: 3, important: true, style: { color: 'rgb(3, 3, 3)' } }
     ],
+    variables: { '--line': 'rgb(1, 2, 3)' },
     unsupported: [],
     scripts: [],
     assets: []
@@ -91,6 +92,36 @@ test('运行时写的内联仍然压过级联', () => {
   el.style.backgroundColor = 'rgb(7, 7, 7)';
 
   assert.equal(layoutStyleOf(el).backgroundColor, 'rgb(7, 7, 7)');
+});
+
+test('var() 的 border 简写在运行时展开，且按规则顺序被长属性覆盖', () => {
+  const { root } = booted();
+  const el = root.querySelector('#plain');
+
+  let style = layoutStyleOf(el);
+  assert.equal(style.borderTopWidth, 1);
+  assert.equal(style.borderTopStyle, 'solid');
+  assert.equal(style.borderTopColor, 'rgb(1, 2, 3)');
+
+  // 后面的 .btn.hover 长属性必须压过 base 里 border 简写展开出的颜色。
+  el.classList.add('hover');
+  style = layoutStyleOf(el);
+  assert.equal(style.borderTopWidth, 1, 'hover 只改颜色，宽度仍来自 base 的 border 简写');
+  assert.equal(style.borderTopColor, 'rgb(2, 2, 3)');
+  el.classList.remove('hover');
+
+  // 运行时改自定义属性后，raw var() 简写要重新展开。
+  el.style.setProperty('--line', 'rgb(8, 9, 10)');
+  style = layoutStyleOf(el);
+  assert.equal(style.borderTopWidth, 1);
+  assert.equal(style.borderTopColor, 'rgb(8, 9, 10)');
+
+  // 运行时直接写 border 简写也要展开成布局读的长属性。
+  el.style.border = '2px dashed rgb(5, 6, 7)';
+  style = layoutStyleOf(el);
+  assert.equal(style.borderTopWidth, 2);
+  assert.equal(style.borderTopStyle, 'dashed');
+  assert.equal(style.borderTopColor, 'rgb(5, 6, 7)');
 });
 
 test('!important 规则压过内联', () => {

@@ -103,7 +103,6 @@ enum LineHeightKind {
     Normal,
     Factor(f32),
     Absolute(f32),
-    Vanished,
     Dynamic,
 }
 
@@ -117,8 +116,9 @@ fn line_height_kind(raw: &str) -> LineHeightKind {
         }
     }
     match cached_length(raw) {
-        CachedLength::Known(Some(value)) if value > 0.0 => LineHeightKind::Absolute(value),
-        CachedLength::Known(_) => LineHeightKind::Vanished,
+        // line-height: 0 is a real zero-height line box, not a missing value.
+        CachedLength::Known(Some(value)) => LineHeightKind::Absolute(value),
+        CachedLength::Known(None) => LineHeightKind::Dynamic,
         _ => LineHeightKind::Dynamic,
     }
 }
@@ -881,7 +881,10 @@ fn push_unit(
     // 按字身 content area 算的话，font-size:96px / line-height:.84 的标题行盒会从
     // 80.64 涨到 108.3——真实页面里 h1 与 span 之间的换行缩进就是一个纯空白段。
     if space {
-        unit.line_metrics = Some((unit.ascent, strut - unit.ascent));
+        // A space inside a text run is still part of that run's inline box. Using
+        // the container strut here made whitespace carry the parent's half-leading
+        // instead of the run's (normal line-height mixed-size rows grew 3px).
+        unit.line_metrics = Some((unit.ascent, unit.descent));
     }
     items.push(unit);
 }
@@ -1136,6 +1139,19 @@ impl<'a> Engine<'a> {
         let font_size = self.font_size_of(index, font);
         let line_height = self.line_height_of(index, font_size);
         let raw = self.raw(index, "lineHeight");
+        // CSS line-height:normal resolves its strut from the element's primary
+        // font. Content fallback metrics (CJK on a Latin stack) must grow only
+        // the lines that use them, not every line of the block.
+        if matches!(self.lengths[index].line_height_kind, LineHeightKind::Normal) {
+            if let Some(metrics) = &self.nodes[index].font_metrics {
+                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
+                    let ascent = metrics.primary_line_ascent.unwrap_or(metrics.ascent);
+                    if ascent > 0.0 {
+                        return (ascent, natural - ascent);
+                    }
+                }
+            }
+        }
         let (ascent, descent) = match &self.nodes[index].font_metrics {
             // 平台量过基线偏移：上沿用实测值，盒高仍是容器的 line-height。
             // 试过改回半行距公式：行盒判定 55 → 50、盒 61 → 59，所以实测整体更准。
@@ -1174,7 +1190,6 @@ impl<'a> Engine<'a> {
             // 无单位 line-height 是**倍数**（`font: 14px/1.5` → 21px）。
             LineHeightKind::Factor(factor) => factor * font_size,
             LineHeightKind::Absolute(value) => value,
-            LineHeightKind::Vanished => font_size * 1.2,
             LineHeightKind::Dynamic => {
                 let value = self.resolved_px_key(index, "lineHeight", font_size * 1.2, font_size);
                 if value > 0.0 { value } else { font_size * 1.2 }
@@ -1790,7 +1805,10 @@ impl<'a> Engine<'a> {
         let mut template = self.inline_text_item(0.0, ascent, descent, strut, normal, strut_ascent);
         if line_ascent > 0.0 {
             template.ascent = line_ascent;
-            template.descent = strut - line_ascent;
+            // The probe's box height belongs to this text run (normal line-height
+            // uses the real font box, not the container's strut). Subtracting the
+            // container strut inflated mixed-size lines by the difference.
+            template.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
         }
         let total = text.chars().count();
         // (字符, 步进, 原文本里的字符序号)
@@ -1875,7 +1893,14 @@ impl<'a> Engine<'a> {
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
-        let strut = self.line_height_of(index, font_size);
+        let mut strut = self.line_height_of(index, font_size);
+        if matches!(self.lengths[index].line_height_kind, LineHeightKind::Normal) {
+            if let Some(metrics) = &self.nodes[index].font_metrics {
+                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
+                    strut = natural;
+                }
+            }
+        }
         let white_space = self.keyword(index, "whiteSpace", "normal");
         let preserve = white_space.contains("pre");
         let nowrap = white_space.contains("nowrap") || white_space == "pre";
@@ -1903,7 +1928,7 @@ impl<'a> Engine<'a> {
                             let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural_line_height.or(*normal_line_height), *strut_ascent);
                             if *line_ascent > 0.0 {
                                 item.ascent = *line_ascent;
-                                item.descent = strut - *line_ascent;
+                                item.descent = (if *line_box_height > 0.0 { *line_box_height } else { strut }) - *line_ascent;
                             }
                             item.run = None;
                             items.push(item);
@@ -1923,7 +1948,7 @@ impl<'a> Engine<'a> {
                                 let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural, *strut_ascent);
                                 if *line_ascent > 0.0 {
                                     item.ascent = *line_ascent;
-                                    item.descent = strut - *line_ascent;
+                                    item.descent = (if *line_box_height > 0.0 { *line_box_height } else { strut }) - *line_ascent;
                                 }
                                 // 纯空白段（span 之间的换行缩进）：平台给的 ascent/descent 是 0/0，
                                 // 走半行距公式会得到 (strut/2, strut/2)，再和 strut 自身的上沿 68
@@ -2169,9 +2194,12 @@ impl<'a> Engine<'a> {
                         } else {
                             kid_font
                         };
-                        // 垂直居中的那半行距取整：12px + line-height 1.6 时理论上沉 1.6，
-                        // Chrome 报的是 41（行顶 40），两处样本都落在「半个行距向下取整」上。
-                        let br_y = line_top + ((line_height - font_box) / 2.0).max(0.0).floor();
+                        // Chrome aligns the zero-width <br> box on the line baseline, not
+                        // centered in the line box: normal line-height rows offset it by
+                        // (line ascent - font ascent), while the old centering formula was
+                        // 1px off when the primary strut differed from fallback metrics.
+                        let _ = (line_height, font_box);
+                        let br_y = line_top + ascent - font_ascent;
                         if let Some(entry) = self.out[kid].as_mut() {
                             entry.rect = [cursor, br_y, 0.0, font_box];
                             entry.content = [cursor, br_y, 0.0, font_box];

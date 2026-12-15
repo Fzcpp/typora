@@ -377,10 +377,10 @@ export function compileCSS(source, options = {}) {
   const css = stripComments(source);
   const collected = collectCustomProperties(css);
   const variables = collected.variables;
-  // A name declared more than once depends on the element; leave those as var()
-  // for the runtime and keep the rest as build-time constants.
+  // Custom properties are writable at runtime (style.setProperty('--x', ...));
+  // keep all var() references so per-element resolution sees live values.
   const dynamic = new Set();
-  for (const [name, count] of collected.counts) if (count > 1) dynamic.add(name);
+  for (const name of collected.counts.keys()) dynamic.add(name);
   // The :root value becomes the runtime default for a scoped variable.
   const rootDefaults = {};
   // Resolve custom-property chains once so var() consumers see final values.

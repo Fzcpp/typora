@@ -131,7 +131,7 @@ for (const id of cases) {
         }
       };
       const request = buildRequest(rootNode, viewport, {
-        measure: (style, text) => measure.measure(style, text),
+        measure: (style, text, node, options) => measure.measure(style, text, node, options),
         advances: (style, text) => measure.advances(style, text)
       });
       const response = kernel.layout(request);

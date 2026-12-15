@@ -416,6 +416,18 @@ export async function startTypora(options = {}) {
     return flag;
   };
   const animatedRenderCache = new WeakMap();
+  // An animated color is inherited just like a declared color. The fast base
+  // cache holds only the static cascade, so a node whose own overlay doesn't
+  // set color must take the full live-style path when an animated ancestor's
+  // color reaches it.
+  const hasAnimatedColorAncestor = (node) => {
+    if (!node || (node._computed && node._computed._inheritsColor === false)) return false;
+    for (let cursor = node.parentElement; cursor; cursor = cursor.parentElement) {
+      if (cursor._animatedStyle && cursor._animatedStyle.color != null) return true;
+      if (cursor._computed && cursor._computed._inheritsColor === false) return false;
+    }
+    return false;
+  };
   const sceneRenderStyleOf = (node) => {
     if (globalThis.__typoraDisableAnimatedRenderStyleFastPath === true) return cssStyleOf(sceneStyleOf(node));
     const overlay = node && node._animatedStyle;
@@ -429,6 +441,12 @@ export async function startTypora(options = {}) {
       if (typeof value !== "string" && typeof value !== "number") return cssStyleOf(sceneStyleOf(node));
       if (typeof value === "string" && CURRENT_COLOR_TOKEN.test(value)) return cssStyleOf(sceneStyleOf(node));
     }
+    // A node that inherits an animated color and has no color overlay of its
+    // own must include that inherited color; the base cache does not.
+    if (overlay.color == null && hasAnimatedColorAncestor(node)) return cssStyleOf(sceneStyleOf(node));
+    // currentColor-derived properties must follow the live animated color even
+    // if the base cascade no longer contains the literal token.
+    if (node._computed && node._computed._currentColorRaw && Object.keys(node._computed._currentColorRaw).length) return cssStyleOf(sceneStyleOf(node));
     const baseRaw = baseSceneStyleOf(node);
     if (baseHasCurrentColor(baseRaw)) return cssStyleOf(sceneStyleOf(node));
     const cached = animatedRenderCache.get(node);
@@ -451,7 +469,7 @@ export async function startTypora(options = {}) {
   compat.registerBackend("rust", () => createRustBackend({
     kernel,
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
-    measure: (style, text, node) => measure.measure(cssStyleOf(style), text, node),
+    measure: (style, text, node, options) => measure.measure(cssStyleOf(style), text, node, options),
     advances: (style, text, node) => measure.advances(cssStyleOf(style), text, node),
     styleOf: styleOfNode,
     // 容器尺寸回授：登记本趟量到的容器尺寸，变了就失效全树计算样式（后端会重排一趟）。

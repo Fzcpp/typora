@@ -133,6 +133,11 @@ pub struct FontMetrics {
     pub line_ascent: f32,
     #[serde(default, rename = "lineBoxHeight")]
     pub line_box_height: f32,
+    /// line-height:normal 的 strut 取主字体（不是 CJK 回退字体）的自然行高与上沿。
+    #[serde(default, rename = "primaryNormalLineHeight")]
+    pub primary_normal_line_height: Option<f32>,
+    #[serde(default, rename = "primaryLineAscent")]
+    pub primary_line_ascent: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
