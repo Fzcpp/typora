@@ -90,7 +90,7 @@ game.iife.js ───┘            │
 - 资源默认打进包（`compiled.json` / `layout_kernel.wasm` / `assets/`），游戏源码构建期静态内联进 `game.js`（真机 JSVM 禁 Function/eval、包内 .js 读不到），细节与踩坑见 [docs/WX-MINIGAME.md](docs/WX-MINIGAME.md)；
   超过主包限制时用 `--remote <cdn>`（仅 compiled/资源，wasm 远程路径真机不可行）。
 - WebGL2 优先，WebGL1 兜底；`?gl=1` 可强制 WebGL1 做兼容验证。
-- 冒烟门：`node tools/wx-smoke.mjs <game>`（浏览器 mock wx 跑真实小游戏包；bundle 执行前装 sampler，启动过渡与 3.5s 后稳态各采 180 帧，稳态 p99 < 60ms；最新完整门 `full-2026-12-15T14-05-02-472Z.json` 三款全 PASS）。
+- 冒烟门：`node tools/wx-smoke.mjs <game>`（浏览器 mock wx 跑真实小游戏包；bundle 执行前装 sampler，启动过渡与 3.5s 后稳态各采 180 帧，稳态 p99 < 60ms；最新完整门 `full-2026-12-15T14-20-19-136Z.json` 三款全 PASS）。
 - 浏览器页面门使用 DPR1；微信直绘路径保留真实 `pixelRatio`，高 DPR 设备仍需在授权的模拟器/真机环境补做持续帧间隔与锐度取证。
 
 ## 判定与门
@@ -148,8 +148,8 @@ npm test                                                     # 138/138
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：最后一份完整报告 `full-2026-12-15T14-05-02-472Z.json` 为 **26/26**（486.1s，包含新 wx-smoke 启动前采样器、启动期布局优化、CSS 规则索引、Rust session 热路径、Engine 样式/长度/热样式缓存与热长度预解析、flex clamp 缓存、长度表达系数缓存、lineHeight 预分类、渲染器模糊 shader 惰性化、组目标 FBO 校验去除、批量并行 shader 链接、动画 overlay 渲染样式快路径、纯平移阴影缓存复用、布局 trace 分项、渐变解析缓存、textContent 同宽快路径缓存、文字专用 scene 刷新、字形图集局部上传、文本替换失效收敛、局部子树布局与底栏圣水行局部化、字形实例化合批、增量请求隐藏后代剪枝、输入命中热路径复用、粗指针拖动零命中、空闲帧脏检查 O(1)、事件派发快路径、场景脏帧绘制源集合与源集合清除、背景图 dirty 扫描源集合化、布局清源走源列表、切屏文字探针合并、动态样式布局属性分类补全），包含判定集 **136/136**、像素探针 **69/69**、图层门 **0 差异**、页面对拍羊了个羊 **0.29%/0.26%**、
-`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS；皇战六轮 A/B 的 frame 中位 **4.9→2.9ms**、collect 中位 **3.1→1.3ms**、frame p99 **11.6→9.1ms**。
+门的状态：最后一份完整报告 `full-2026-12-15T14-20-19-136Z.json` 为 **26/26**（734.7s，包含新 wx-smoke 启动前采样器、启动期布局优化、CSS 规则索引、Rust session 热路径、Engine 样式/长度/热样式缓存与热长度预解析、flex clamp 缓存、长度表达系数缓存、lineHeight 预分类、渲染器模糊 shader 惰性化、组目标 FBO 校验去除、批量并行 shader 链接、动画 overlay 渲染样式快路径、纯平移阴影缓存复用、布局 trace 分项、渐变解析缓存、textContent 同宽快路径缓存、文字专用 scene 刷新、字形图集局部上传、文本替换失效收敛、局部子树布局与底栏圣水行局部化、字形实例化合批、增量请求隐藏后代剪枝、输入命中热路径复用、粗指针拖动零命中、空闲帧脏检查 O(1)、事件派发快路径、场景脏帧绘制源集合与源集合清除、背景图 dirty 扫描源集合化、布局清源走源列表、切屏文字探针合并、动态样式布局属性分类补全、启动期 shader 提前 kick / renderer 延迟创建），包含判定集 **136/136**、像素探针 **69/69**、图层门 **0 差异**、页面对拍羊了个羊 **0.29%/0.26%**、
+`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS；皇战六轮 A/B 的 frame 中位 **5.1→2.8ms**、collect 中位 **3.3→1.2ms**、frame p99 **11.4→8.9ms**。
 
 ## 目录
 

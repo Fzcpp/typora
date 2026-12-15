@@ -11,7 +11,7 @@
  */
 import { createRustBackend } from "../layout/rust-backend.js";
 import { createTextMeasure } from "../text/measure.js";
-import { createRectRenderer } from "../gl/renderer.js";
+import { createRectRenderer, createDeferredRectRenderer, kickRendererPrograms } from "../gl/renderer.js";
 import { createGLContext, wantsGL1 } from "../gl/context.js";
 import { createScenePainter } from "./scene.js";
 import { svgStyleTextOf } from "./svg-markup.js";
@@ -294,6 +294,14 @@ export async function startTypora(options = {}) {
   try {
     console.log('[typora-wx] gl halfFloat=' + !!gl.getExtension('EXT_color_buffer_float') + ' floatLinear=' + !!gl.getExtension('OES_texture_float_linear') + ' version=' + gl.getParameter(gl.VERSION));
   } catch { /* 扩展探测失败不挡启动 */ }
+  // 启动早期先提交 eager shader 编译/link；实际等待与 location 查询延迟到首次绘制前，
+  // 与兼容层启动、游戏脚本初始化、首屏布局重叠。没有并行编译扩展时保持旧同步路径，
+  // 避免把 renderer 初始化整体推迟却无法隐藏编译等待。
+  const canParallelShaderCompile = typeof gl.getExtension === 'function'
+    && !!gl.getExtension('KHR_parallel_shader_compile');
+  const deferredRendererEnabled = canParallelShaderCompile
+    && globalThis.__typoraDisableDeferredRenderer !== true;
+  if (deferredRendererEnabled) kickRendererPrograms(gl);
 
   // 2) 平台 + 兼容层启动：DOM shim、级联、canvas 节点。
   const platform = providedPlatform || compat.createBrowserPlatform({ win: window, doc: document });
@@ -556,8 +564,10 @@ export async function startTypora(options = {}) {
   };
   compat.setLayoutHost(() => runPendingLayout(false));
 
-  // 4) 绘制换成 GL2。
-  let renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: false, scale: renderScale });
+  // 4) 绘制换成 GL2。deferred 模式下 renderer 在首帧布局之后、首次绘制前才真正创建。
+  let renderer = deferredRendererEnabled
+    ? createDeferredRectRenderer(gl, viewport.width, viewport.height, { directPresent: false, scale: renderScale })
+    : createRectRenderer(gl, viewport.width, viewport.height, { directPresent: false, scale: renderScale });
   // 内联 SVG 的页面样式（类名 fill/stroke）：独立文档里没有页面 CSS，编译规则里
   // 的表现属性要注成 <style> 带进去（见 svg-markup.js 的 svgStyleTextOf）。
   const svgStyleText = svgStyleTextOf(compiled.rules || []);

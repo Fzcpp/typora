@@ -616,12 +616,31 @@ function program(gl, vertexSource, fragmentSource, fragmentSourceGL1 = null) {
   return result;
 }
 
-// 启动期同时链接多个 program：开启 KHR_parallel_shader_compile 后先全部 link，
-// 再统一等 COMPLETION_STATUS_KHR；浏览器/驱动可并行编译多份 shader。没有该扩展
-// 的环境退回逐个同步 program()，行为与原先一致。
-function programBatch(gl, specs) {
-  const parallel = typeof gl.getExtension === "function" ? gl.getExtension("KHR_parallel_shader_compile") : null;
-  if (!parallel) return specs.map(([vertexSource, fragmentSource, fragmentSourceGL1]) => program(gl, vertexSource, fragmentSource, fragmentSourceGL1));
+const EAGER_PROGRAM_SPECS = [
+  [VERTEX, FRAGMENT],
+  [POLY_VERTEX, POLY_FRAGMENT],
+  [VERTEX, INSET_FRAGMENT],
+  [VERTEX, TEXTURE_FRAGMENT],
+  [VERTEX, GRADIENT_FRAGMENT],
+  [FULLSCREEN_VERTEX, COMPOSITE_FRAGMENT],
+  [SHADOW_BLIT_VERTEX, SHADOW_BLIT_FRAGMENT]
+];
+// 同一 gl 的 eager program 批次：先 kick（只提交编译/link），等真正创建 renderer
+// 时再统一 wait。这样编译可与游戏脚本、首屏布局重叠；dispose 时清空。
+const eagerProgramBatches = new WeakMap();
+const nowMs = () => (typeof performance !== "undefined" && performance && typeof performance.now === "function") ? performance.now() : Date.now();
+function parallelShaderCompile(gl) {
+  return typeof gl.getExtension === "function" ? gl.getExtension("KHR_parallel_shader_compile") : null;
+}
+function startProgramBatch(gl, specs) {
+  const startedAt = nowMs();
+  const parallel = parallelShaderCompile(gl);
+  if (!parallel) {
+    return {
+      programs: specs.map(([vertexSource, fragmentSource, fragmentSourceGL1]) => program(gl, vertexSource, fragmentSource, fragmentSourceGL1)),
+      freshlyCompiled: [], ready: true, parallel: false, kickedAt: startedAt
+    };
+  }
   const isGL2Context = typeof gl.blitFramebuffer === "function" && typeof gl.renderbufferStorageMultisample === "function";
   let perGl = shaderCache.get(gl);
   if (!perGl) {
@@ -652,6 +671,12 @@ function programBatch(gl, specs) {
     entries.push(result);
   }
   const completion = parallel.COMPLETION_STATUS_KHR || 0x91B1;
+  return { programs: entries, freshlyCompiled, completion, ready: false, parallel: true, kickedAt: startedAt };
+}
+function waitProgramBatch(gl, batch) {
+  if (batch.ready) return batch.programs;
+  const completion = batch.completion;
+  const entries = batch.programs;
   let pending = true;
   while (pending) {
     if (typeof gl.isContextLost === "function" && gl.isContextLost()) throw new Error("[typora] 上下文丢失，program 链接中断");
@@ -660,7 +685,7 @@ function programBatch(gl, specs) {
       if (!gl.getProgramParameter(result, completion)) { pending = true; break; }
     }
   }
-  for (const shader of freshlyCompiled) {
+  for (const shader of batch.freshlyCompiled) {
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
       throw new Error("[typora] shader 编译失败: " + gl.getShaderInfoLog(shader));
     }
@@ -670,7 +695,52 @@ function programBatch(gl, specs) {
       throw new Error("[typora] program 链接失败: " + gl.getProgramInfoLog(result));
     }
   }
+  batch.ready = true;
   return entries;
+}
+/** 在启动早期只提交 eager program 的编译/link；没有并行编译扩展时不做任何事。 */
+export function kickRendererPrograms(gl) {
+  if (!gl) return null;
+  trackGlObjects(gl);
+  const existing = eagerProgramBatches.get(gl);
+  if (existing) return existing;
+  if (!parallelShaderCompile(gl)) return null;
+  const submitStartAt = nowMs();
+  const batch = startProgramBatch(gl, EAGER_PROGRAM_SPECS);
+  batch.submitMs = +(nowMs() - submitStartAt).toFixed(2);
+  batch.kickedAt = nowMs();
+  batch.kickedEarly = true;
+  eagerProgramBatches.set(gl, batch);
+  return batch;
+}
+function waitRendererPrograms(gl) {
+  let batch = eagerProgramBatches.get(gl);
+  if (!batch) {
+    const submitStartAt = nowMs();
+    batch = startProgramBatch(gl, EAGER_PROGRAM_SPECS);
+    batch.submitMs = +(nowMs() - submitStartAt).toFixed(2);
+    batch.kickedAt = nowMs();
+    batch.kickedEarly = false;
+    eagerProgramBatches.set(gl, batch);
+  }
+  if (!batch.ready) {
+    const waitStartAt = nowMs();
+    waitProgramBatch(gl, batch);
+    const waitEndAt = nowMs();
+    const probe = globalThis.__typoraShaderProbe;
+    if (probe) {
+      probe.kickAt = batch.kickedAt;
+      probe.submitMs = batch.submitMs || 0;
+      probe.waitStartAt = waitStartAt;
+      probe.waitEndAt = waitEndAt;
+      probe.waitMs = +(waitEndAt - waitStartAt).toFixed(2);
+      probe.overlapMs = batch.kickedEarly ? +(waitStartAt - batch.kickedAt).toFixed(2) : 0;
+      probe.kickedEarly = batch.kickedEarly === true;
+      probe.parallel = batch.parallel === true;
+      probe.programs = batch.programs.length;
+    }
+  }
+  return batch.programs;
 }
 
 export function isTransparent(color) {
@@ -1027,6 +1097,7 @@ function disposeGlObjects(gl) {
   // shaderCache 以 gl 为键缓存已编译 shader 对象：对象已被删除，缓存必须同步清，
   // 否则下一代 boot 会拿着已删句柄去 attachShader（链接报 No compiled shaders）。
   shaderCache.delete(gl);
+  eagerProgramBatches.delete(gl);
   let disposed = 0;
   for (const [createName, deleteName, key] of GL_OBJECT_PAIRS) {
     const rawDelete = state.originals[deleteName];
@@ -1042,6 +1113,51 @@ function disposeGlObjects(gl) {
     installGlMethod(gl, name, state.originals[name]);
   }
   return disposed;
+}
+
+/**
+ * 延迟到首次真正访问 renderer API 时才创建完整 renderer。启动早期可以先
+ * kickRendererPrograms(gl) 提交 shader 编译，随后这段时间可与游戏脚本/首屏布局重叠。
+ * 常用无状态属性（texBase/gpuMs/setDirectPresent/dispose）在未 ensure 前也能安全读取。
+ */
+export function createDeferredRectRenderer(gl, width, height, options = {}) {
+  kickRendererPrograms(gl);
+  let texBaseHint = 0;
+  try {
+    const maxTexUnits = gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS) || 16;
+    texBaseHint = maxTexUnits >= 10 ? 8 : 0;
+  } catch { /* 读取失败时回退 0 */ }
+  let real = null;
+  let directPresent = !!options.directPresent;
+  const ensure = () => {
+    if (real) return real;
+    real = createRectRenderer(gl, width, height, { ...options, directPresent });
+    return real;
+  };
+  const dispose = () => {
+    if (real) {
+      const disposed = real.dispose();
+      real = null;
+      return disposed;
+    }
+    try { return disposeGlObjects(gl); } finally { eagerProgramBatches.delete(gl); }
+  };
+  return new Proxy({}, {
+    get(_target, prop) {
+      if (prop === "setDirectPresent") return (value) => { directPresent = !!value; if (real) real.setDirectPresent(value); };
+      if (prop === "dispose") return dispose;
+      if (prop === "gpuMs") return real ? real.gpuMs : 0;
+      if (prop === "texBase") return real ? real.texBase : texBaseHint;
+      if (prop === "then") return undefined;
+      const renderer = ensure();
+      return renderer[prop];
+    },
+    set(_target, prop, value) {
+      const renderer = ensure();
+      renderer[prop] = value;
+      return true;
+    }
+  });
 }
 
 export function createRectRenderer(gl, width, height, options = {}) {
@@ -1113,15 +1229,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 避免逐个 program() 同步卡在 shader/link 编译上。
   const [
     shader, polyShader, insetShader, texProgram, gradProgram, compositeProgram, shadowBlitProgram
-  ] = programBatch(gl, [
-    [VERTEX, FRAGMENT],
-    [POLY_VERTEX, POLY_FRAGMENT],
-    [VERTEX, INSET_FRAGMENT],
-    [VERTEX, TEXTURE_FRAGMENT],
-    [VERTEX, GRADIENT_FRAGMENT],
-    [FULLSCREEN_VERTEX, COMPOSITE_FRAGMENT],
-    [SHADOW_BLIT_VERTEX, SHADOW_BLIT_FRAGMENT]
-  ]);
+  ] = waitRendererPrograms(gl);
   const buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
