@@ -855,7 +855,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     const glyphsFor = (item) => {
       if (skipText) return null;
       if (item._glyphs) return item._glyphs;
-      const entry = textPlan.find((row) => row.item === item);
+      const entry = textByItem.get(item);
       if (!entry) return null;
       const quads = [];
       const shadows = [];

@@ -513,6 +513,9 @@ export function createRustBackend(options = {}) {
         const state = sessionStateFor(root);
         const trace = globalThis.__typoraLayoutTrace;
         let buildMs = 0, kernelMs = 0, applyMs = 0, containerMs = 0, upserts = 0;
+        let removedTotal = 0;
+        const firstReset = !state.sent;
+        const kernelDetail = trace ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 } : null;
         try {
           const runPass = (checkContainers) => {
             const started = trace ? performance.now() : 0;
@@ -524,6 +527,7 @@ export function createRustBackend(options = {}) {
             };
             const req = buildRequest(root, viewport, { ...options, delta });
             const removals = state.sent ? [...delta.oldKeys].filter((p) => !delta.visited.has(p)) : [];
+            removedTotal += removals.length;
             const built = trace ? performance.now() : 0;
             const response = kernel.layoutDelta({
               tree: state.tree,
@@ -531,9 +535,12 @@ export function createRustBackend(options = {}) {
               reset: !state.sent,
               remove: removals,
               upsert: delta.upserts
-            });
+            }, kernelDetail);
             const laid = trace ? performance.now() : 0;
             if (!response || response.error) throw new Error((response && response.error) || 'delta 无响应');
+            if (kernelDetail) {
+              kernelDetail.responseNodes += Array.isArray(response.nodes) ? response.nodes.length : (Array.isArray(response.changed) ? response.changed.length : 0);
+            }
             applyBoxes(root, response);
             const applied = trace ? performance.now() : 0;
             for (const p of removals) state.cache.delete(p);
@@ -560,7 +567,19 @@ export function createRustBackend(options = {}) {
               containerMs: +containerMs.toFixed(2),
               upserts,
               nodes: pass.visitedCount,
-              delta: true
+              visitedNodes: pass.visitedCount,
+              scopeNodes: state.cache.size,
+              removed: removedTotal,
+              reset: firstReset,
+              delta: true,
+              ...(kernelDetail ? {
+                jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
+                wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),
+                jsonParseMs: +kernelDetail.jsonParseMs.toFixed(2),
+                responseBytes: kernelDetail.responseBytes,
+                responseNodes: kernelDetail.responseNodes,
+                kernelCalls: kernelDetail.kernelCalls
+              } : {})
             });
           }
           return true;
@@ -577,11 +596,13 @@ export function createRustBackend(options = {}) {
         }
       }
       const started = performance.now();
+      const kernelDetail = globalThis.__typoraLayoutTrace ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 } : null;
       let request = buildRequest(root, viewport, options);
       const built = performance.now();
-      let response = kernel.layout(request);
+      let response = kernel.layout(request, kernelDetail);
       let laid = performance.now();
       if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
+      if (kernelDetail) kernelDetail.responseNodes += Array.isArray(response.nodes) ? response.nodes.length : 0;
       applyBoxes(root, response);
       // 容器查询两趟收敛：登记容器尺寸后若有变化（回调已失效计算样式），重建请求再排一趟。
       // 容器自身尺寸通常不依赖内层样式，两趟足够；上限 3 趟防振荡。
@@ -589,9 +610,10 @@ export function createRustBackend(options = {}) {
         for (let pass = 0; pass < 2; pass++) {
           if (!options.afterLayout(root)) break;
           request = buildRequest(root, viewport, options);
-          response = kernel.layout(request);
+          response = kernel.layout(request, kernelDetail);
           laid = performance.now();
           if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
+          if (kernelDetail) kernelDetail.responseNodes += Array.isArray(response.nodes) ? response.nodes.length : 0;
           applyBoxes(root, response);
         }
       }
@@ -600,7 +622,21 @@ export function createRustBackend(options = {}) {
           buildMs: +(built - started).toFixed(2),
           kernelMs: +(laid - built).toFixed(2),
           applyMs: +(performance.now() - laid).toFixed(2),
-          nodes: request.nodes.length
+          nodes: request.nodes.length,
+          visitedNodes: request.nodes.length,
+          scopeNodes: request.nodes.length,
+          upserts: request.nodes.length,
+          removed: 0,
+          reset: true,
+          delta: false,
+          ...(kernelDetail ? {
+            jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
+            wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),
+            jsonParseMs: +kernelDetail.jsonParseMs.toFixed(2),
+            responseBytes: kernelDetail.responseBytes,
+            responseNodes: kernelDetail.responseNodes,
+            kernelCalls: kernelDetail.kernelCalls
+          } : {})
         });
       }
       return true;

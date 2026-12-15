@@ -175,6 +175,7 @@ const rows = payloads.map((text, index) => {
   const request = JSON.parse(text);
   return { index, tree: request.tree, reset: request.reset, upserts: request.upsert.length, bytes: Buffer.byteLength(text), ...Object.fromEntries(Object.keys(runners).map((name) => [name, stats(measurements[name][index])])) };
 });
+const steadyRows = rows.filter((row) => !row.reset);
 const report = {
   game, seed, rounds, warmupRounds, payloads: payloads.length,
   capture: capturePath ? path.relative(root, capturePath) : path.relative(root, path.resolve(inputPath)),
@@ -182,13 +183,18 @@ const report = {
   outputEquivalent: wasmBefore ? compared === payloads.length * (rounds + warmupRounds) : null,
   compared, rawMs: measurements,
   pooled: Object.fromEntries(Object.keys(runners).map((name) => [name, stats(measurements[name].flat())])),
-  target60: rows.filter((row) => row.upserts === 60 && row.reset),
+  // 口径：upserts===60 且 reset===true 是首次进入 scope 的 reset 样本，不是稳态 delta。
+  target60Reset: rows.filter((row) => row.upserts === 60 && row.reset),
+  steadyRows,
+  steadyPooled: Object.fromEntries(Object.keys(runners).map((name) => [name, steadyRows.length ? stats(steadyRows.flatMap((row) => measurements[name][row.index])) : null])),
   rows
 };
 mkdirSync(path.dirname(outputPath), { recursive: true });
 writeFileSync(outputPath, JSON.stringify(report, null, 2) + '\n');
 console.log(`[layout-replay] payloads=${payloads.length} rounds=${rounds} outputEquivalent=${report.outputEquivalent}`);
 console.log('[layout-replay] pooled ' + Object.entries(report.pooled).map(([name, value]) => `${name} p50/p90/p99=${value.p50}/${value.p90}/${value.p99}ms`).join(' · '));
-if (report.target60.length) console.log('[layout-replay] 60-node ' + report.target60.map((row) => `${Object.keys(runners).map((name) => `${name}=${row[name].p50}/${row[name].p90}/${row[name].p99}`).join(',')}`).join(' · '));
+if (report.target60Reset.length) console.log('[layout-replay] reset 60-node ' + report.target60Reset.map((row) => `${Object.keys(runners).map((name) => `${name}=${row[name].p50}/${row[name].p90}/${row[name].p99}`).join(',')}`).join(' · '));
+if (report.steadyRows.length) console.log('[layout-replay] steady pooled ' + Object.entries(report.steadyPooled).map(([name, value]) => `${name}=${value ? value.p50 + '/' + value.p90 + '/' + value.p99 : '-'}`).join(' · '));
+console.log('[layout-replay] rows steady=' + report.steadyRows.length + ' reset=' + (rows.length - report.steadyRows.length));
 console.log('[layout-replay] report=' + path.relative(root, outputPath));
 process.exitCode = report.outputEquivalent === false ? 1 : 0;

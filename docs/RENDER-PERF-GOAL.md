@@ -4,8 +4,8 @@
 
 ## 0. 当前状态（2026-12-15）
 
-- **最新完整门**：`verify-output/performance/full-2026-12-15T07-21-32-464Z.json` — **26/26**（457.0s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 160/379.8/300.1ms，steady p99 20.2/20.2/20.2ms）。
-- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-15T07-23-04-813Z.json`，frame 中位 **5.7→4.1ms**、frame p99 **19.7→19.0ms**、collect 中位 **3.4→1.7ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动，读数以同报告 A/B 为准；几何比较已对动态文本宽度归一化并按唯一布局快照集合比较（见第 2 轮）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
+- **最新完整门**：`verify-output/performance/full-2026-12-15T07-45-52-434Z.json` — **26/26**（707.3s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 200/440/419.9ms，steady p99 20.2/20.2/20.2ms；本次 transition 宿主噪声偏大）。
+- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-15T07-51-30-941Z.json`，frame 中位 **7.5→4.7ms**、frame p99 **31.8→19.8ms**、collect 中位 **4.4→1.9ms**；style cache 83,380 hits / 10,798 misses（88.5%）。headless 调度有波动，读数以同报告 A/B 为准；几何比较已对动态文本宽度归一化并按唯一布局快照集合比较（见第 2 轮）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
 - **brick-breaker 启动拆解（浏览器 mock wx trace；基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json`）**：
   - 首屏同步布局（约 324 节点）：当前 build 约 **105–121ms**（其中 `measure` 约 100–118ms）、kernel 约 **23–27ms**（调度波动可到 ~32ms）、apply 1–3ms；`containerMs` 14–18ms→**0**（调度波动明显，需多次复测）。
   - 首帧 forced full layout（343 节点）：build 1–3ms、kernel 5–7ms、apply 1–2ms；delta upserts 343→**10**。
@@ -34,6 +34,14 @@
 - **第 1 轮（2026-12-15，动画周期）**：CDP/`lastFrame` 归因：300 卡片动画下 collectMs 约 22–35ms、样式缓存约 1.8 万 miss/s、drawMs 6–10ms，collect 主要成本是动画节点每帧反复展开整份样式并执行 viewport/css 转换。实现动画 overlay 渲染样式快路径（`baseLayoutStyleOf` + `sceneRenderStyleOf` + scene 注入，复杂键/currentColor 回退旧路径），同页 A/B 90 帧窗口 collect p50 **35.0→5.3 / 40.3→8.5ms**、frame p50 **50.2→33.4 / 57.8→51.9ms**、样式 miss **59,055 / 59,690→0**；300 个节点快/慢样式 JSON 采样全等。完整门 `full-2026-12-15T06-36-39-434Z.json` **26/26**（400.9s；首次完整门在 Clash 六轮 A/B 出现 timer 宽度/布局 trace 计数时序性误报，单独六轮与次轮完整门均 PASS；记录为测试时序脆弱项）。
 - **第 2 轮（2026-12-15，动画周期）**：`src/gl/renderer.js` 实现纯平移阴影缓存复用（T/F 双键、基准平移位移贴图、未裁剪才缓存；非平移/裁剪边界保留完整矩阵路径）与 miss 支撑集 scissor clear，纹理过滤改 LINEAR；同页 A/B frame p50 23.2→35.7 / 32.2→45.3ms（translate-cache vs full-matrix）、draw p50 12.9→25.6 / 20.0→32.3ms、gpu p50 20.1→30.3 / 26.6→38.3ms。另修复 Clash 六轮 A/B 的 wall-clock 计时相位误报（动态文本宽度归一化 + 唯一布局快照集合比较），完整门 `full-2026-12-15T07-21-32-464Z.json` **26/26**（457.0s）。下一轮转动画绘制合批与保留式命令列表。
 - **下一轮第一步**：阴影平移复用后，动画场景剩余成本主要在逐图元 draw/uniform 与动态文本/组；下一步实现保留式渲染命令 + 2D 合批（纯色/圆角/文本/图片 quad 优先），同时保持静态层缓存与像素等价；不降画质、不改游戏源码。
+
+## 0.2 新总目标：九份同事分析报告全部实施（2026-12-15 起）
+
+- **工作清单来源**：`C:\Users\ScottMeyers\Desktop\新建文件夹` 下 9 份报告：场景 O(N)/全量收集收敛、大量 UI 同屏动画下一步、动态文字、动态样式/文本/类名更新路径、皇室战争微信模拟器实测与问题记录、启动期 shader 编译与布局重叠、输入 hover/hitTest/首击、渲染四类瓶颈、Rust 布局 session 增量计算。逐项实施清单保存在本会话本地 `out/colleague-*-plan.md`（不提交）。
+- **优先级**：① 微信模拟器 HUD scoped layout 26–70ms（`header.battle-top`/`div.battle-bottom`）与切屏 572/277ms 尖峰归因；② 动态文字/类名/style 更新路径与属性分类正确性；③ Rust session L0–L4、场景 S0–S4、启动 G0–G2；④ 输入语义门与快路径；⑤ 阴影/图集/opacity 组/backdrop/字形渐变与保留式 2D 合批。每项先量具后改、单假设、开关默认关、同场景 A/B、像素对齐、硬门全绿。
+- **Phase 0 已完成（2026-12-15）**：`callKernel` 增加 JSON encode / wasm call / JSON parse / response 字节与节点分项；`__typoraLayoutTrace` 增加 `visitedNodes/scopeNodes/removed/reset/responseBytes/responseNodes/kernelCalls`；全量路径 `delta=false/reset=true`；`layout-replay` 报告拆 `target60Reset` + `steadyRows/steadyPooled`；`glyphsFor` 改 `textByItem.get` 热路径查找；PERFORMANCE 口径纠正。完整门 `full-2026-12-15T07-45-52-434Z.json` 26/26（707.3s）。下一项：统一动态文字/更新夹具+计数器、B-P0-2 根因、属性分类元数据，再进 L1/L2 与场景脏源集合。
+- **纪律不变**：不改游戏源码、不降 DPR/分辨率/字号/阴影/描边/纹理/采样；`minigame-1` 同事当前包仅作模拟器定位证据，未经用户明确要求不自动同步/修改；不自动 bump 根仓 gitlink。
+- **Phase 顺序**：Phase 0 量具/归因 → 低风险确定性收益（Rust L1/L2、文本/度量快路径、属性分类、场景脏源、输入双 hitTest、G1）→ 增量协议/收集（L3/S2/G2）→ 高风险（L4/S3/图集颜色分离、opacity 组/backdrop、保留式 2D 合批）。
 
 ## 1. 使命与工作仓
 

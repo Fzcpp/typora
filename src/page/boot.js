@@ -299,20 +299,34 @@ export async function startTypora(options = {}) {
   const api = instance.exports;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  const callKernel = (fnName, payload) => {
+  const callKernel = (fnName, payload, detail = null) => {
+    let t0 = 0, t1 = 0, t2 = 0;
+    if (detail) t0 = performance.now();
     const input = encoder.encode(JSON.stringify(payload));
+    if (detail) t1 = performance.now();
     const pointer = api.alloc(input.length);
     new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
     const length = api[fnName](pointer, input.length);
-    return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
+    if (detail) t2 = performance.now();
+    const text = decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length));
+    const response = JSON.parse(text);
+    if (detail) {
+      const t3 = performance.now();
+      detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (t1 - t0);
+      detail.wasmCallMs = (detail.wasmCallMs || 0) + (t2 - t1);
+      detail.jsonParseMs = (detail.jsonParseMs || 0) + (t3 - t2);
+      detail.responseBytes = (detail.responseBytes || 0) + length;
+      detail.kernelCalls = (detail.kernelCalls || 0) + 1;
+    }
+    return response;
   };
   const kernel = {
-    layout(request) {
-      return callKernel("layout_len", request);
+    layout(request, detail) {
+      return callKernel("layout_len", request, detail);
     },
     // 持久 session 增量布局：老 wasm 没有该导出时后端自动退回无状态全量。
     layoutDelta: typeof api.layout_delta_len === "function"
-      ? (delta) => callKernel("layout_delta_len", delta)
+      ? (delta, detail) => callKernel("layout_delta_len", delta, detail)
       : null
   };
   const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });

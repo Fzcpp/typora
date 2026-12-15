@@ -70,7 +70,8 @@
   - `syncLayoutMs / syncScopes`（同步几何读取触发的布局）
   - `collectMs / drawMs`（scene 收集/绘制）
   - `items / texts / drawCalls / segCount / runBuilds / runHits / atlas`
-- `__typoraLayoutTrace`（数组）：每次 Rust 布局的 `{ buildMs, kernelMs, applyMs, containerMs, upserts, nodes }`。
+- `__typoraLayoutTrace`（数组）：每次 Rust 布局的 `{ buildMs, kernelMs, applyMs, containerMs, upserts, nodes }`；2026-12-15 起附带 `visitedNodes / scopeNodes / removed / reset / jsonEncodeMs / wasmCallMs / jsonParseMs / responseBytes / responseNodes / kernelCalls`（`nodes` 仍为 buildRequest 访问节点数；`reset=true` 表示首次 scope 全量）。
+- **布局回放口径纠正**：`layout-replay` 的 `target60`（upserts=60）此前是 `reset=true` 的首次 scope 样本；报告现已拆成 `target60Reset` 与 `steadyRows/steadyPooled`，不要把 reset 样本当稳态 delta。Clash 某个 scope 的稳态样本是 `header.battle-top` 约 28 节点/4 upserts（build≈1.2–1.6ms、kernel≈1.1–1.4ms，trace 随宿主波动）；历史文档若统称“60-node”请按此区分。
 - `node tools/bench-layout.mjs`：增量布局量具（初始帧 / 文本变宽 / 无变化读几何三段 trace 读数）。
 - 门：
   - `node tools/frame-budget.mjs`：空闲重排 0、点击延迟。
@@ -79,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T07-21-32-464Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/160/940ms**、砖 **20/39.9/379.8/620.1ms**、果 **20/20.1/300.1/1199.9ms**；steady 为 **20/20.1/20.2/20.2ms、20/20.1/20.2/20.4ms、20/20.1/20.2/20.3ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T07-45-52-434Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.2/200/1339.9ms**、砖 **20/20.2/440/719.9ms**、果 **20/20.1/419.9/1660ms**；steady 为 **20/20.1/20.2/20.3ms、20/20.1/20.2/20.3ms、20/20.1/20.2/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -173,7 +174,7 @@
 ### 终局评估（2026-12-15，第 12 轮）
 
 - 最新完整门 `verify-output/performance/full-2026-12-14T21-32-17-694Z.json` 为 26/26。皇战 optimized 1080 帧核验：frame 中位 2.9ms、p99 8.4ms、max 14.6ms（无 >40ms）；分段 collect p99 1.8ms、draw p99 3.0ms、layout p99 4.6ms、syncLayout 0。
-- 停维护门槛核对：稳态无 >40ms 毛刺、硬门全绿；但“稳态最大可测分段 ≤ 帧预算 10%”未达到（60Hz 预算 16.7ms 的 10% 为 1.67ms，draw p99 3.0ms、layout p99 4.6ms 仍高于门槛），因此目标保持 active，不标记 complete。启动侧同样受不可压下限约束：build ~104–133ms（首次字形整形约 100ms 下限）、kernel ~23–27ms（layout-replay 60-node p50 2.448ms）、createGLContext 宿主约 200ms。
+- 停维护门槛核对：稳态无 >40ms 毛刺、硬门全绿；但“稳态最大可测分段 ≤ 帧预算 10%”未达到（60Hz 预算 16.7ms 的 10% 为 1.67ms，draw p99 3.0ms、layout p99 4.6ms 仍高于门槛），因此目标保持 active，不标记 complete。启动侧同样受不可压下限约束：build ~104–133ms（首次字形整形约 100ms 下限）、kernel ~23–27ms（layout-replay reset 60-node p50 2.448ms）、createGLContext 宿主约 200ms。
 - 第 12 轮仅测试“惰性创建启动未用离屏目标”（textTarget、snapTexture、backdropA/B、backdropFbo）：临时 GL 慢调用合计 23→19ms，但 brick boot 中位 1062→1081ms（宿主噪声，无净收益），已回退且未提交代码。
 - 继续优化需要更大改动：Rust session 的跨布局样式缓存/内核 memoization（降低 scoped layout p99），或把 shader location 查询/首次等待进一步延后到与布局/测量重叠（本轮批量并行 link 已省去大部分 program link 同步成本）。
 
