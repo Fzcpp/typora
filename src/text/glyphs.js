@@ -392,6 +392,18 @@ export function createGlyphAtlas(options = {}) {
   // 图集内容的版本号：新增 cell 或清空重来都 +1。绘制端靠它决定要不要重传纹理
   // （2048² 的 RGBA 是 16MB，每次重绘都传一遍比画一遍还贵）。
   let version = 0;
+  // 本帧新增 cell 的脏矩形（canvas 后备像素坐标）。渲染端只上传这片区域；
+  // reset/扩容清空整图时退回全量上传。
+  let dirtyRect = null;
+  let fullDirty = true;
+  const markDirtyRect = (x0, y0, x1, y1) => {
+    if (!(x1 > x0 && y1 > y0)) return;
+    if (!dirtyRect) { dirtyRect = [x0, y0, x1, y1]; return; }
+    if (x0 < dirtyRect[0]) dirtyRect[0] = x0;
+    if (y0 < dirtyRect[1]) dirtyRect[1] = y0;
+    if (x1 > dirtyRect[2]) dirtyRect[2] = x1;
+    if (y1 > dirtyRect[3]) dirtyRect[3] = y1;
+  };
   let penX = 0;
   let penY = 0;
   let rowHeight = 0;
@@ -503,6 +515,14 @@ export function createGlyphAtlas(options = {}) {
       u0: penX / page, v0: penY / page,
       advance, grow, ascent: charAscent
     };
+    const scaleX = canvas.width / page;
+    const scaleY = canvas.height / page;
+    markDirtyRect(
+      Math.max(0, Math.floor(penX * scaleX)),
+      Math.max(0, Math.floor(penY * scaleY)),
+      Math.min(canvas.width, Math.ceil((penX + width) * scaleX)),
+      Math.min(canvas.height, Math.ceil((penY + height) * scaleY))
+    );
     cells.set(key, cell);
     version += 1;
     penX += width;
@@ -688,6 +708,8 @@ export function createGlyphAtlas(options = {}) {
     rowHeight = 0;
     overflow = 0;
     version += 1;
+    dirtyRect = null;
+    fullDirty = true;
   };
 
   return {
@@ -704,6 +726,19 @@ export function createGlyphAtlas(options = {}) {
     },
     get overflow() { return overflow; },
     get size() { return cells.size; },
+    /** 取走自上次上传以来的脏区（后备像素坐标）；full 表示必须整图重传/重新分配纹理。 */
+    takeUpload() {
+      const upload = {
+        version,
+        full: fullDirty,
+        width: canvas.width,
+        height: canvas.height,
+        rect: dirtyRect ? [dirtyRect[0], dirtyRect[1], dirtyRect[2] - dirtyRect[0], dirtyRect[3] - dirtyRect[1]] : null
+      };
+      dirtyRect = null;
+      fullDirty = false;
+      return upload;
+    },
     /** 已用区域（像素）：用来判断 2048² 是否过大、能否缩到 1024²。 */
     get usage() {
       return { page, usedHeight: penY + rowHeight, penX, rowHeight };

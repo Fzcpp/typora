@@ -856,11 +856,32 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 只有真的光栅化了新字形才重传：2048² RGBA 是 16MB，每次重绘都传一遍，
     // 单这一项就能吃掉几毫秒，而绝大多数帧的图集没有任何变化。
     if (textPlan.length) {
+      const uploadProbe = globalThis.__typoraGlyphUploadProbe;
       if (!textTexture) {
         textTexture = renderer.createTexture(atlas.canvas);
         textTextureVersion = atlas.version;
+        if (typeof atlas.takeUpload === "function") atlas.takeUpload();
+        if (uploadProbe && typeof uploadProbe === "object") {
+          uploadProbe.full = (uploadProbe.full || 0) + 1;
+          uploadProbe.bytes = (uploadProbe.bytes || 0) + atlas.canvas.width * atlas.canvas.height * 4;
+        }
       } else if (textTextureVersion !== atlas.version) {
-        renderer.updateTexture(textTexture, atlas.canvas);
+        const upload = typeof atlas.takeUpload === "function" ? atlas.takeUpload() : null;
+        const forceFull = globalThis.__typoraDisableGlyphAtlasPartialUpload === true;
+        if (!upload || upload.full || !upload.rect || forceFull) {
+          renderer.updateTexture(textTexture, atlas.canvas);
+          if (uploadProbe && typeof uploadProbe === "object") {
+            uploadProbe.full = (uploadProbe.full || 0) + 1;
+            uploadProbe.bytes = (uploadProbe.bytes || 0) + atlas.canvas.width * atlas.canvas.height * 4;
+          }
+        } else {
+          renderer.updateTextureRegion(textTexture, atlas.canvas, upload.rect);
+          if (uploadProbe && typeof uploadProbe === "object") {
+            uploadProbe.region = (uploadProbe.region || 0) + 1;
+            uploadProbe.regionPixels = (uploadProbe.regionPixels || 0) + upload.rect[2] * upload.rect[3];
+            uploadProbe.bytes = (uploadProbe.bytes || 0) + upload.rect[2] * upload.rect[3] * 4;
+          }
+        }
         textTextureVersion = atlas.version;
       }
     }

@@ -1361,6 +1361,29 @@ export function createRectRenderer(gl, width, height, options = {}) {
     textureSizes.set(texture, { pixels: [image.width || 1, image.height || 1] });
   };
 
+  // 局部更新纹理子矩形（源 canvas 与目标坐标都用像素；UNPACK_SKIP 让 WebGL2 从源偏移裁剪）。
+  // 调用方负责在 reset/扩容时走 updateTexture 全量路径。
+  const updateTextureRegion = (texture, image, rect) => {
+    if (!rect || !(rect[2] > 0) || !(rect[3] > 0)) return;
+    image = unwrapTextureSource(image);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, rect[0]);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, rect[1]);
+    try {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, rect[0], rect[1], rect[2], rect[3], gl.RGBA, gl.UNSIGNED_BYTE, image);
+    } finally {
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    }
+    const meta = textureSizes.get(texture);
+    if (!meta || meta.pixels[0] !== image.width || meta.pixels[1] !== image.height) {
+      textureSizes.set(texture, { pixels: [image.width || 1, image.height || 1] });
+    }
+  };
+
   // natural：源图的逻辑尺寸；clampRect：允许采样的源区间 [x0, y0, x1, y1]（边界，非中心）。
   // SVG 纹理按更高倍率光栅化后，纹素坐标要同比放大，crop 的语义仍保持逻辑尺寸。
   const fillTexture = (rect, texture, uv, options) => {
@@ -2831,6 +2854,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     /** 同进程切换拆除：删掉本上下文记账的全部 GL 对象并还原方法，返回删除计数。 */
     dispose() { return disposeGlObjects(gl); },
     updateTexture,
+    updateTextureRegion,
     setBackgroundImages,
     createTexture,
     // options.skipBox / skipText：分阶段绘制用（块背景一遍、行内层含文字一遍）。
