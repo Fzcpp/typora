@@ -4,16 +4,21 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background:
 #pe-wrap { left: 260px; top: 20px; }
 #clip-wrap { left: 500px; top: 20px; }
 #on-wrap { left: 300px; top: 220px; }
+#hide-wrap { left: 560px; top: 220px; }
+#stamp-wrap { left: 20px; top: 220px; }
 .hitbox { width: 180px; height: 100px; color: #fff; font: 700 18px/100px Arial, sans-serif; text-align: center; }
 .abs { position: absolute; left: 0; top: 0; }
 .hit-order { background: #1d4ed8; }
 #paint-top { background: #3b82f6; }
-#dom-later { position: relative; background: #ef4444; }
+#dom-later { background: #ef4444; }
 .pe { background: #7c3aed; }
 .blocked { pointer-events: none; }
 .clip-u { background: #059669; }
 .clip-parent { position: absolute; left: 0; top: 0; width: 120px; height: 100px; overflow: hidden; }
 .clip-c { position: absolute; left: 80px; top: 0; width: 120px; height: 100px; background: #f59e0b; color: #111; }
 .on-prop { left: 0; top: 0; background: #0ea5e9; color: #082f49; }
-.clicked { background: #facc15 !important; color: #111 !important; }
+.hide-under { background: #0d9488; }
+.hide-over { background: #e11d48; }
+.stamp-box { background: #7c3aed; }
+.stamp { background-color: #facc15 !important; color: #111 !important; }
 #result { position: absolute; left: 20px; top: 400px; width: 600px; height: 40px; background: #111827; color: #e2e8f0; font: 700 20px/40px Arial, sans-serif; padding-left: 8px; }

@@ -1,0 +1,24 @@
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0f14; color: #e6edf3; font: 14px/20px Arial, sans-serif; }
+#prune-stage { position: absolute; left: 20px; top: 20px; width: 760px; height: 560px; }
+.panel { position: absolute; top: 0; padding: 10px; box-sizing: border-box; background: #111827; border: 1px solid #334155; color: #e2e8f0; font: 700 16px/24px Arial, sans-serif; }
+#prune-main { left: 0; width: 420px; }
+#prune-side { left: 440px; width: 300px; }
+.row { box-sizing: border-box; padding: 4px 8px; }
+.box { box-sizing: border-box; padding: 6px; margin-top: 6px; }
+.visible-a { min-height: 40px; background: #1d4ed8; }
+.outer { background: #5b21b6; }
+.outer-label { background: #7c3aed; }
+#prune-inner { position: relative; }
+.inner { background: #b45309; }
+.prune-abs { position: absolute; right: 6px; bottom: 6px; width: 72px; height: 22px; background: #ec4899; color: #fff; font: 700 14px/22px Arial, sans-serif; text-align: center; }
+.leaf { background: #d97706; color: #111; margin-top: 2px; }
+.visible-b { min-height: 40px; margin-top: 6px; background: #047857; }
+.side-hidden { background: #155e75; }
+.side-label { background: #0e7490; }
+.side-inner { background: #0f766e; }
+.side-leaf { background: #14b8a6; color: #052e24; }
+.side-visible { min-height: 40px; margin-top: 6px; background: #4d7c0f; }
+.is-hidden { display: none; }
+.added { background: #be123c; color: #fff; }
+.glyph-wrap { position: absolute; left: 0; top: 330px; width: 420px; height: 84px; box-sizing: border-box; background: #111827; border: 1px solid #334155; }
+.glyph { padding: 14px; font: 700 28px/40px "Microsoft YaHei", Arial, sans-serif; color: #e2e8f0; white-space: nowrap; }

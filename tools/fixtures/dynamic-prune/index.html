@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>typora · dynamic-prune</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+  <div id="prune-stage">
+    <div id="prune-main" class="panel">
+      <div id="prune-visible-a" class="row visible-a">VISIBLE A</div>
+      <div id="prune-outer" class="box outer">
+        <div id="prune-outer-label" class="row outer-label">OUTER LABEL</div>
+        <div id="prune-inner" class="box inner">
+          <div id="prune-leaf-1" class="row leaf">LEAF ONE</div>
+          <div id="prune-leaf-2" class="row leaf">LEAF TWO</div>
+          <div id="prune-abs" class="prune-abs">ABS</div>
+        </div>
+      </div>
+      <div id="prune-visible-b" class="row visible-b">VISIBLE B</div>
+    </div>
+    <div id="prune-side" class="panel">
+      <div id="side-hidden" class="box side-hidden">
+        <div id="side-label" class="row side-label">SIDE HIDDEN</div>
+        <div id="side-inner" class="box side-inner"><div id="side-leaf" class="row leaf">SIDE LEAF</div></div>
+      </div>
+      <div id="side-visible" class="row side-visible">SIDE VISIBLE</div>
+    </div>
+    <div id="prune-glyph-wrap" class="glyph-wrap">
+      <div id="prune-glyph" class="glyph">AAAA 1111</div>
+    </div>
+  </div>
+</body>
+</html>

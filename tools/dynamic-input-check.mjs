@@ -55,6 +55,38 @@ const scenarios = [
       { name: 'click-on-prop', run: async ({ page }) => { await clickPoint(page, 390, 270); } }
     ],
   },
+  {
+    id: 'hidden-overlay-click',
+    fixture: 'dynamic-input',
+    regions: ['#hide-wrap', '#result'],
+    state: readInputState,
+    steps: [
+      { name: 'click-visible-over', run: async ({ page }) => { await clickPoint(page, 650, 270); } },
+      { name: 'hide-over', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          doc.getElementById('hide-over').style.display = 'none';
+        });
+      } },
+      { name: 'click-through-hidden', run: async ({ page }) => { await clickPoint(page, 650, 270); } },
+      { name: 'show-over', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          doc.getElementById('hide-over').style.display = 'block';
+        });
+      } },
+      { name: 'click-visible-again', run: async ({ page }) => { await clickPoint(page, 650, 270); } }
+    ],
+  },
+  {
+    id: 'click-class-repaint',
+    fixture: 'dynamic-input',
+    regions: ['#stamp-wrap', '#result'],
+    state: readInputState,
+    steps: [
+      { name: 'click-stamp', run: async ({ page }) => { await clickPoint(page, 110, 270); } }
+    ],
+  },
 ];
 
 const failed = await runDynamicSuite({ toolName: 'dynamic-input', scenarios, only, verbose });

@@ -134,6 +134,50 @@ test('持久 session：隐藏子树增量剪枝，显示后恢复并与全量一
   assert.deepEqual(collectBoxes(body), collectBoxes(freshBody));
 });
 
+
+test('持久 session：嵌套隐藏与隐藏期间增删后代，显示后重建', () => {
+  const outerLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('OUTER'));
+  const innerLabelText = textOf('INNER');
+  const innerLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], innerLabelText);
+  const leaf = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('LEAF'));
+  const inner = node('div', { display: 'block', padding: '4px' }, [innerLabel, leaf]);
+  const outer = node('div', { display: 'block' }, [outerLabel, inner]);
+  const body = node('body', { width: '800px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [outer]);
+  const backend = createRustBackend({ kernel, measure, advances });
+  backend.mount(body);
+  backend.compute({ width: 800, height: 600 });
+
+  inner.style = { ...inner.style, display: 'none' };
+  backend.compute({ width: 800, height: 600 });
+  const hideUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
+  assert.ok(!hideUpserts.some((p) => p.startsWith('body/div[1]/div[2]/')), '隐藏时不应发送 inner 后代: ' + hideUpserts.join(','));
+
+  // 隐藏期间改文本、删旧子节点、加新子节点；这些都不应进入请求，直到 inner 恢复显示。
+  innerLabelText.text = 'CHANGED';
+  innerLabelText.textContent = 'CHANGED';
+  const extra = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('EXTRA'));
+  inner.children.push(extra);
+  inner.children.splice(inner.children.indexOf(leaf), 1);
+  backend.compute({ width: 800, height: 600 });
+  const stillHidden = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
+  assert.ok(!stillHidden.some((p) => p.startsWith('body/div[1]/div[2]/')), '隐藏期间也不应发送后代: ' + stillHidden.join(','));
+
+  inner.style = { ...inner.style, display: 'block' };
+  backend.compute({ width: 800, height: 600 });
+  const shownUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
+  assert.ok(shownUpserts.includes('body/div[1]/div[2]/div[1]'), '显示后要发送修改过的旧后代');
+  assert.ok(shownUpserts.includes('body/div[1]/div[2]/div[2]'), '显示后要发送隐藏期间新增的后代');
+
+  const freshOuterLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('OUTER'));
+  const freshInnerLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('CHANGED'));
+  const freshExtra = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('EXTRA'));
+  const freshInner = node('div', { display: 'block', padding: '4px' }, [freshInnerLabel, freshExtra]);
+  const freshOuter = node('div', { display: 'block' }, [freshOuterLabel, freshInner]);
+  const freshBody = node('body', { width: '800px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [freshOuter]);
+  freshLayout(freshBody);
+  assert.deepEqual(collectBoxes(body), collectBoxes(freshBody));
+});
+
 test('持久 session：删节点与加节点后增量结果与全量一致', () => {
   const t = buildTree();
   const backend = createRustBackend({ kernel, measure, advances });

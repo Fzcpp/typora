@@ -292,6 +292,192 @@ const scenarios = [
       { name: 'restore', run: async ({ page }) => { await page.setViewportSize({ width: 800, height: 600 }); } }
     ],
   },
+  {
+    id: 'prune-nested-hide-mutate-show',
+    fixture: 'dynamic-prune',
+    regions: ['#prune-main', '#prune-outer', '#prune-inner', '#prune-abs', '#prune-side', '#side-hidden', '#side-inner'],
+    rects: ['#prune-main', '#prune-outer', '#prune-inner', '#prune-abs', '#side-hidden', '#side-inner'],
+    maxRegionRatio: 0.06,
+    arms: [
+      { name: 'fast' },
+      { name: 'legacy', flags: ['__typoraDisableHiddenSubtreePrune'] }
+    ],
+    steps: [
+      { name: 'hide-inner', run: async ({ page }) => { await toggleClass(page, '#prune-inner', 'is-hidden', true); } },
+      { name: 'mutate-hidden-inner', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          const inner = doc.querySelector('#prune-inner');
+          doc.querySelector('#prune-leaf-1').textContent = 'HIDDEN EDIT';
+          const extra = doc.createElement('div');
+          extra.id = 'prune-leaf-3'; extra.className = 'row leaf added'; extra.textContent = 'NEW LEAF';
+          inner.appendChild(extra);
+          inner.removeChild(doc.querySelector('#prune-leaf-2'));
+        });
+      } },
+      { name: 'hide-outer', run: async ({ page }) => { await toggleClass(page, '#prune-outer', 'is-hidden', true); } },
+      { name: 'mutate-hidden-outer', run: async ({ page }) => {
+        await toggleClass(page, '#prune-inner', 'is-hidden', false);
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          doc.querySelector('#prune-outer-label').textContent = 'OUTER EDIT';
+        });
+      } },
+      { name: 'show-outer', run: async ({ page }) => { await toggleClass(page, '#prune-outer', 'is-hidden', false); } },
+      { name: 'hide-side', run: async ({ page }) => { await toggleClass(page, '#side-hidden', 'is-hidden', true); } },
+      { name: 'mutate-side-hidden', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          doc.querySelector('#side-leaf').textContent = 'SIDE EDIT';
+          const extra = doc.createElement('div');
+          extra.className = 'row leaf added'; extra.textContent = 'SIDE NEW';
+          doc.querySelector('#side-inner').appendChild(extra);
+        });
+      } },
+      { name: 'show-side', run: async ({ page }) => { await toggleClass(page, '#side-hidden', 'is-hidden', false); } },
+      { name: 'hide-all-again', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          for (const selector of ['#prune-outer', '#side-hidden']) doc.querySelector(selector).classList.add('is-hidden');
+        });
+      } },
+      { name: 'show-all-again', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          for (const selector of ['#prune-outer', '#side-hidden']) doc.querySelector(selector).classList.remove('is-hidden');
+        });
+      } }
+    ],
+  },
+  {
+    id: 'prune-detach-reattach-while-hidden',
+    fixture: 'dynamic-prune',
+    regions: ['#prune-main', '#prune-outer', '#prune-inner'],
+    rects: ['#prune-main', '#prune-outer', '#prune-inner'],
+    maxRegionRatio: 0.06,
+    arms: [
+      { name: 'fast' },
+      { name: 'legacy', flags: ['__typoraDisableHiddenSubtreePrune'] }
+    ],
+    steps: [
+      { name: 'hide-outer', run: async ({ page }) => { await toggleClass(page, '#prune-outer', 'is-hidden', true); } },
+      { name: 'detach-inner', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          const outer = doc.querySelector('#prune-outer'); const inner = doc.querySelector('#prune-inner');
+          globalThis.__pruneDetached = inner; outer.removeChild(inner);
+          inner.querySelector('#prune-leaf-1').textContent = 'DETACHED EDIT';
+          const extra = doc.createElement('div');
+          extra.className = 'row leaf added'; extra.textContent = 'DETACHED NEW';
+          inner.appendChild(extra);
+        });
+      } },
+      { name: 'reattach-inner', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          doc.querySelector('#prune-outer').appendChild(globalThis.__pruneDetached);
+        });
+      } },
+      { name: 'show-outer', run: async ({ page }) => { await toggleClass(page, '#prune-outer', 'is-hidden', false); } }
+    ],
+  },
+  {
+    id: 'prune-hidden-glyph-skip',
+    fixture: 'dynamic-prune',
+    regions: ['#prune-glyph-wrap'],
+    maxRegionRatio: 0.12,
+    steps: [
+      { name: 'hide-glyph', run: async ({ page }) => { await setStyle(page, '#prune-glyph-wrap', 'display', 'none'); } },
+      { name: 'hidden-glyph-change', run: async ({ page, adapted }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          globalThis.__typoraGlyphUploadProbe = {};
+          globalThis.__typoraGlyphBatchProbe = {};
+          doc.querySelector('#prune-glyph').textContent = 'ZZZ 9999';
+        });
+        await page.waitForTimeout(260);
+        if (adapted) {
+          const upload = await page.evaluate(() => globalThis.__typoraGlyphUploadProbe || {});
+          if ((upload.full || 0) > 0 || (upload.region || 0) > 0) throw new Error('隐藏文本仍触发了字形上传: ' + JSON.stringify(upload));
+        }
+      } },
+      { name: 'show-glyph', run: async ({ page }) => { await setStyle(page, '#prune-glyph-wrap', 'display', 'block'); } }
+    ],
+    async verify({ page }) {
+      const upload = await page.evaluate(() => globalThis.__typoraGlyphUploadProbe || {});
+      return (upload.region || 0) > 0 || (upload.full || 0) > 0 ? [] : ['显示后没有为隐藏期间改写的字形上传: ' + JSON.stringify(upload)];
+    },
+  },
+  {
+    id: 'paint-source-list-fast-path',
+    fixture: 'dynamic-layout',
+    regions: ['#same-width', '#class-target', '#bg-target'],
+    rects: ['#same-width', '#class-target', '#bg-target'],
+    arms: [
+      { name: 'fast' },
+      { name: 'legacy', flags: ['__typoraDisablePaintSourceList', '__typoraDisableBackgroundSourceScan', '__typoraDisableTrackedDirtyClear'] }
+    ],
+    steps: [
+      { name: 'paint-batch', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          globalThis.__typoraPaintSourceProbe = {};
+          globalThis.__typoraBackgroundScanProbe = {};
+          globalThis.__typoraDirtyClearProbe = {};
+          doc.querySelector('#same-width').style.color = '#fbbf24';
+          doc.querySelector('#class-target').style.backgroundColor = '#22c55e';
+          doc.querySelector('#bg-target').style.backgroundColor = '#f43f5e';
+        });
+      } }
+    ],
+    async verify({ page }) {
+      const out = await page.evaluate(() => ({
+        paint: globalThis.__typoraPaintSourceProbe || {},
+        background: globalThis.__typoraBackgroundScanProbe || {},
+        dirty: globalThis.__typoraDirtyClearProbe || {}
+      }));
+      const errors = [];
+      if (!(out.paint.trackedFrames > 0)) errors.push('绘制源集合没有命中: ' + JSON.stringify(out.paint));
+      if ((out.paint.scanFrames || 0) > 0) errors.push('纯绘制帧仍回退整树扫描: ' + JSON.stringify(out.paint));
+      if (!(out.background.sourceFrames > 0)) errors.push('背景扫描没有走源集合: ' + JSON.stringify(out.background));
+      if ((out.background.rootFullFrames || 0) > 0) errors.push('背景扫描不应整树重扫: ' + JSON.stringify(out.background));
+      if (!(out.dirty.trackedFrames > 0)) errors.push('清脏没有走源集合: ' + JSON.stringify(out.dirty));
+      if ((out.dirty.fullFrames || 0) > 0) errors.push('清脏不应回退整树: ' + JSON.stringify(out.dirty));
+      return errors;
+    },
+  },
+  {
+    id: 'layout-source-plan-fast-path',
+    fixture: 'dynamic-layout',
+    regions: ['#width-change'],
+    rects: ['#width-change'],
+    arms: [
+      { name: 'fast' },
+      { name: 'legacy', flags: ['__typoraDisableSourceLayoutPlan', '__typoraDisableLayoutSourceClear'] }
+    ],
+    steps: [
+      { name: 'layout-batch', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          globalThis.__typoraLayoutPlanProbe = {};
+          globalThis.__typoraLayoutClearProbe = {};
+          doc.querySelector('#width-change').style.width = '180px';
+        });
+      } }
+    ],
+    async verify({ page }) {
+      const out = await page.evaluate(() => ({
+        plan: globalThis.__typoraLayoutPlanProbe || {},
+        clear: globalThis.__typoraLayoutClearProbe || {}
+      }));
+      const errors = [];
+      if (!(out.plan.sourcePlans > 0)) errors.push('layoutPlan 没有走源集合: ' + JSON.stringify(out.plan));
+      if ((out.plan.scanPlans || 0) > 0) errors.push('layoutPlan 回退了整树 DFS: ' + JSON.stringify(out.plan));
+      if (!(out.clear.sourceCalls > 0)) errors.push('布局后清源没有走源列表: ' + JSON.stringify(out.clear));
+      if ((out.clear.fullCalls || 0) > 0) errors.push('布局后清源回退了整树递归: ' + JSON.stringify(out.clear));
+      return errors;
+    },
+  },
 ];
 
 const failed = await runDynamicSuite({ toolName: 'dynamic-layout', fixture: 'dynamic-layout', scenarios, only, verbose });
