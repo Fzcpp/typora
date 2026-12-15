@@ -31,6 +31,72 @@ export function mutationEpoch() { return MUTATION_EPOCH; }
 // 无绘制源的纯聚合脏（例如 removeChild）需要单独登记，帧末清脏时才能顺着
 // 祖先链把聚合标记清掉；普通 markDirty 会通过源节点覆盖祖先。
 const DIRTY_AGGREGATE_ROOTS = new Set();
+
+// 简单选择器（tag / #id / .class 及后代/子组合器）的结果缓存：这类匹配只依赖
+// 元素结构、id 与 class；这些变化通过版本号整体失效。没有属性/伪类，所以文本与
+// 样式更新不需要失效，HUD 每帧按 id 查询可以稳定命中。
+let QUERY_CACHE_VERSION = 0;
+const QUERY_CACHE = new WeakMap();
+const SIMPLE_SELECTOR_CACHE = new Map();
+const SIMPLE_COMPOUND_RE = /^(?:[a-zA-Z*][A-Za-z0-9_-]*)?(?:[#.][A-Za-z_][A-Za-z0-9_-]*)*$/;
+function invalidateSelectorCache() { QUERY_CACHE_VERSION += 1; }
+function computeSimpleSelector(text) {
+  if (!text) return false;
+  // 排除属性、伪类、逗号、兄弟组合器与转义：只允许简单标识符/后代/子组合器。
+  if (/[^A-Za-z0-9_#.\->\s]/.test(text)) return false;
+  const tokens = text.replace(/\s*>\s*/g, ' > ').trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === '>') {
+      if (i === 0 || i === tokens.length - 1 || tokens[i - 1] === '>') return false;
+      continue;
+    }
+    if (!SIMPLE_COMPOUND_RE.test(token)) return false;
+  }
+  return true;
+}
+function isSimpleCachedSelector(selector) {
+  if (globalThis.__typoraDisableSimpleSelectorCache === true) return false;
+  const text = String(selector).trim();
+  let cached = SIMPLE_SELECTOR_CACHE.get(text);
+  if (cached === undefined) {
+    cached = computeSimpleSelector(text);
+    if (SIMPLE_SELECTOR_CACHE.size >= 1024) SIMPLE_SELECTOR_CACHE.clear();
+    SIMPLE_SELECTOR_CACHE.set(text, cached);
+  }
+  return cached;
+}
+function scanSimpleSelector(scope, text, firstOnly) {
+  const probe = globalThis.__typoraQueryProbe;
+  let entry = QUERY_CACHE.get(scope);
+  if (!entry || entry.version !== QUERY_CACHE_VERSION) {
+    entry = { version: QUERY_CACHE_VERSION, selectors: new Map() };
+    QUERY_CACHE.set(scope, entry);
+  }
+  const cached = entry.selectors.get(text);
+  if (cached) {
+    if (probe) probe.cacheHits = (probe.cacheHits || 0) + 1;
+    return firstOnly ? (cached[0] || null) : cached.slice();
+  }
+  if (probe) {
+    probe.cacheMisses = (probe.cacheMisses || 0) + 1;
+    probe.scanCalls = (probe.scanCalls || 0) + 1;
+  }
+  const found = [];
+  const visit = (node) => {
+    for (const child of node._children) {
+      if (probe) probe.scanNodes = (probe.scanNodes || 0) + 1;
+      if (matches(child, text)) found.push(child);
+      visit(child);
+    }
+  };
+  visit(scope);
+  if (entry.selectors.size >= 512) entry.selectors.clear();
+  entry.selectors.set(text, found);
+  return firstOnly ? (found[0] || null) : found.slice();
+}
+
 export function takePaintSources() {
   if (!PAINT_SOURCES.size) return [];
   const list = Array.from(PAINT_SOURCES);
@@ -404,6 +470,7 @@ export class ClassList {
     for (const name of next) this.node._classes.add(name);
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
+    invalidateSelectorCache();
   }
   remove(...names) {
     const next = names.map((name) => String(name || '')).filter((name) => name && this.node._classes.has(name));
@@ -412,6 +479,7 @@ export class ClassList {
     for (const name of next) this.node._classes.delete(name);
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
+    invalidateSelectorCache();
   }
   contains(name) { return this.node._classes.has(String(name)); }
   toggle(name, force) {
@@ -439,6 +507,7 @@ export class ClassList {
     this.node._classes = next;
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
+    invalidateSelectorCache();
   }
   toString() { return this.value; }
   [Symbol.iterator]() { return this.node._classes[Symbol.iterator](); }
@@ -1360,6 +1429,7 @@ function syncPseudo(host, which) {
       const index = host._children.indexOf(existing);
       if (index >= 0) host._children.splice(index, 1);
       existing.parentElement = null;
+      invalidateSelectorCache();
     }
     return;
   }
@@ -1376,6 +1446,7 @@ function syncPseudo(host, which) {
       const index = host._children.indexOf(existing);
       if (index >= 0) host._children.splice(index, 1);
       existing.parentElement = null;
+      invalidateSelectorCache();
     }
     return;
   }
@@ -1397,6 +1468,8 @@ function syncPseudo(host, which) {
   node.parentElement = host;
   if (which === '::before') host._children.unshift(node);
   else host._children.push(node);
+  invalidateSelectorCache();
+  MUTATION_EPOCH += 1;
   setPseudoText(node, text);
 }
 
@@ -2143,6 +2216,13 @@ export class UINode {
   get previousElementSibling() { return previousElementSibling(this); }
   get className() { return this.classList.value; }
   set className(value) { this.classList.value = value; }
+  get id() { return this._id || ''; }
+  set id(value) {
+    const next = value == null ? '' : String(value);
+    if (this._id === next) return;
+    this._id = next;
+    invalidateSelectorCache();
+  }
 
   get title() { return this.attrs.title ?? ''; }
   set title(value) { this.attrs.title = String(value ?? ''); }
@@ -2367,6 +2447,7 @@ export class UINode {
     }
     this._textWidthCache = null;
     this._paintTextSource = false;
+    if (this._children.some((child) => child.nodeType !== 3)) invalidateSelectorCache();
     for (const child of this._children) child.parentElement = null;
     this._children.length = 0;
     if (this.nodeType === 3) {
@@ -2442,6 +2523,7 @@ export class UINode {
     // （飞牌）也会被 layoutPlan 判成「必须整页重排」。
     this.markDirtyAggregate('layout');
     child.markDirtySource('layout');
+    if (child.nodeType !== 3) invalidateSelectorCache();
     if (APPEND_INVALIDATES_COMPUTED) {
       this.invalidateComputed();
       this.invalidateAncestorComputed();
@@ -2457,6 +2539,7 @@ export class UINode {
     const firstBeforeInsert = firstElementChildOfElement(this);
     child.parentElement = this;
     this._children.splice(index, 0, child);
+    if (child.nodeType !== 3) invalidateSelectorCache();
     if (FIRST_CHILD_ONLY_STRUCTURE) {
       // inserted before the previous first element child -> it loses :first-child
       this.markDirtyAggregate('layout');
@@ -2483,6 +2566,7 @@ export class UINode {
       this.markDirtyAggregate('layout');
       DIRTY_AGGREGATE_ROOTS.add(this);
       MUTATION_EPOCH += 1;
+      if (child.nodeType !== 3) invalidateSelectorCache();
       if (FIRST_CHILD_ONLY_STRUCTURE) {
         if (wasFirstElement) {
           const firstAfter = firstElementChildOfElement(this);
@@ -2673,12 +2757,26 @@ export class UINode {
     return on;
   }
 
-  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  querySelector(selector) {
+    const text = String(selector);
+    if (isSimpleCachedSelector(text)) {
+      const probe = globalThis.__typoraQueryProbe;
+      if (probe) probe.calls = (probe.calls || 0) + 1;
+      return scanSimpleSelector(this, text.trim(), true);
+    }
+    return this.querySelectorAll(text)[0] || null;
+  }
   querySelectorAll(selector) {
+    const text = String(selector);
+    const probe = globalThis.__typoraQueryProbe;
+    if (probe) probe.calls = (probe.calls || 0) + 1;
+    if (isSimpleCachedSelector(text)) return scanSimpleSelector(this, text.trim(), false);
     const found = [];
+    if (probe) probe.scanCalls = (probe.scanCalls || 0) + 1;
     const visit = (node) => {
       for (const child of node._children) {
-        if (matches(child, selector)) found.push(child);
+        if (probe) probe.scanNodes = (probe.scanNodes || 0) + 1;
+        if (matches(child, text)) found.push(child);
         visit(child);
       }
     };

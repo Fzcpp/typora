@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T15-09-15-562Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/140/680ms**、砖 **20/39.9/320/400ms**、果 **20/20.1/260/940ms**；steady p50/p90/p99 为 **20/20.1/20.2ms、20/20.1/20.1ms、20/20.1/20.1ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T15-27-54-565Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/140/699.9ms**、砖 **20/39.9/320/399.9ms**、果 **20/20.1/279.9/1000ms**；steady p50/p90/p99 为 **20/20.1/20.2ms、20/20.1/20.2ms、20/20.1/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -211,6 +211,9 @@
 - **新总周期第 22 轮（2026-12-15）**：布局源发现改走帧级源集合：`layoutPlan` 不再对整棵树做 DFS 找 `dirty.layout && _paintSource`，而是遍历本帧 `PAINT_SOURCES`，只保留挂载在当前 root 下的 layout 源；祖先本身是布局源时抑制后代源，保持旧 DFS 的剪枝语义。开关 `__typoraDisableSourceLayoutPlan`，探针 `__typoraLayoutPlanProbe`（calls/sourcePlans/scanPlans/scannedNodes/sourceChecks/planSources/totalMs）。皇战标题→卡组→对局+6s 两轮 A/B：legacy 每次 plan 扫描 **17,467–23,867 节点 / 16–24 plans（约 995–1,092 节点/plan）**，总计 **5.4–9.2ms**；fast 扫描节点 **0**，**16–17 plans** 共检查 **1,440–1,445 个源（约 85–90/plan）**、planSources 19–20、总计 **2.6–3.2ms**（每 plan 约 0.16–0.19ms vs 0.34–0.38ms；两臂 HUD 定时器相位不同导致 planner 调用次数不同，节点/源计数为每 plan 对照）。完整门 `full-2026-12-15T14-49-22-952Z.json` **26/26（772.3s）**。
 
 - **新总周期第 23 轮（2026-12-15）**：无副作用点击的 hover 命中复用（输入 P1）：`compat/src/ui/tree.js` 新增 `MUTATION_EPOCH`（`markDirtySource` 与 `removeChild` 等树变更递增；导出 `mutationEpoch()`）；`compat/src/ui/events.js` 在 pointerup/click 派发前记录 epoch，派发后若 epoch 未变且 root 没有待排 layout，则 `refreshHover` 直接复用 pointerup 的命中结果，省掉一次同步 `flushLayout + hitTest`；有 DOM/样式改动或待排 layout 时仍走旧的重新命中路径。开关 `__typoraDisableRefreshHoverFastPath`。在皇战页注入一个无副作用点击的固定按钮做 A/B：legacy 每次点击 **3** 次 hitTest，fast **2** 次，四次交替点击 handler 均触发（clicks 1→4），root layout 均保持 clean；有 DOM 重建的点击由 hover-check 门覆盖并保持旧刷新语义。完整门 `full-2026-12-15T15-09-15-562Z.json` **26/26（731.3s）**。
+
+- **新总周期第 24 轮（2026-12-15）**：简单选择器结果缓存（battle `querySelector` 热路径）：`compat/src/ui/tree.js` 对 tag/#id/.class + 后代/子组合器（无属性/伪类/兄弟选择器）的查询按 scope 缓存 `querySelector`/`querySelectorAll` 结果；输出数组对调用方复制，不让外部改动污染缓存。元素结构、id/class、`textContent` 清除元素子节点及伪元素创建/移除时整体失效（新增 id accessor；`invalidateSelectorCache` 版本号）；开关 `__typoraDisableSimpleSelectorCache`，探针 `__typoraQueryProbe`。皇战 battle 5s A/B（每臂 1757 次查询）：legacy **scanCalls 1757 / scanNodes 2,705,780**；fast **cacheHits 1708 / cacheMisses 49 / scanCalls 49 / scanNodes 75,460**（节点遍历下降约 **97.2%**）；`lastFrame` frameMs legacy 2.3/2.1 vs fast 1.6/1.9ms（宿主噪声内，方向一致）。新增 2 个缓存失效/数组隔离单测，unit **140/140**。完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**。
+- **排除项（未提交）**：Rust session 惰性 path→index 在 `layout-replay` 19 个真实 delta×100 轮上输出等价但无收益（t1 313 个 in-place upsert p50 1.683→1.802ms、steady pooled p50 0.261→0.3ms）；DOM 探针 marker 全程存在在 lineHeight 0px 等边界改变显式行盒（912 组中 171 组差异），未采用。
 
 ## 4. 下一步空间
 

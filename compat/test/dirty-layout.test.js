@@ -91,3 +91,27 @@ test('removeAttribute 与 setAttribute 一样标 layout', () => {
   el.removeAttribute('title');
   assert.equal(root.dirty.layout, true);
 });
+
+test('简单选择器缓存随 class/id/结构变化失效', () => {
+  const { root } = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+  const el = root.querySelector('#plain');
+  assert.equal(root.querySelectorAll('.btn').length, 1);
+  assert.equal(root.querySelectorAll('.btn')[0], el);
+  el.classList.add('extra');
+  assert.equal(root.querySelectorAll('.extra')[0], el);
+  el.id = 'renamed';
+  assert.equal(root.querySelector('#plain'), null);
+  assert.equal(root.querySelector('#renamed'), el);
+  root.textContent = 'gone';
+  assert.equal(root.querySelector('#renamed'), null);
+  root.appendChild(el);
+  assert.equal(root.querySelector('#renamed'), el);
+});
+
+test('querySelectorAll 不向调用方暴露缓存数组', () => {
+  const { root } = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+  const first = root.querySelectorAll('.btn');
+  assert.equal(first.length, 1);
+  first.length = 0;
+  assert.equal(root.querySelectorAll('.btn').length, 1);
+});
