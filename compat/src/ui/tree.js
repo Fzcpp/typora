@@ -1176,6 +1176,9 @@ let STRUCTURE_INVALIDATES_COMPUTED = false;
 let APPEND_INVALIDATES_COMPUTED = false;
 let FIRST_CHILD_ONLY_STRUCTURE = false;
 let STYLE_CHANGE_INVALIDATES_ANCESTORS = false;
+// 只有 :empty/:has/::first-letter/::first-line 这类选择器会观察文本内容；没有它们时，
+// 同宽 textContent 快路径可以保留 _computed（否则每次数字更新都重算整份样式）。
+let TEXT_CONTENT_INVALIDATES_COMPUTED = true;
 function refreshStructuralInvalidation() {
   const selectors = [...ACTIVE_RULES, ...ACTIVE_PSEUDO_RULES].map((rule) => String((rule && rule.selector) || ""));
   const broad = selectors.some((selector) => BROAD_STRUCTURAL_SELECTOR_RE.test(selector));
@@ -1184,6 +1187,7 @@ function refreshStructuralInvalidation() {
   APPEND_INVALIDATES_COMPUTED = broad;
   FIRST_CHILD_ONLY_STRUCTURE = !broad && first;
   STYLE_CHANGE_INVALIDATES_ANCESTORS = selectors.some((selector) => STYLE_CHANGE_ANCESTOR_SELECTOR_RE.test(selector));
+  TEXT_CONTENT_INVALIDATES_COMPUTED = selectors.some((selector) => /:empty|:has\(|::first-letter|::first-line/.test(selector));
 }
 function firstElementChildOfElement(node) {
   for (const child of node._children || []) {
@@ -2041,8 +2045,20 @@ export class UINode {
         if (lines.length === 1 && !/[\r\n]/.test(text) && !/[\r\n]/.test(only._text)
           && !whiteSpace.includes("pre")) {
           try {
-            const before = textWidthHook(this, only._text);
+            const fast = globalThis.__typoraDisableTextContentFastPath !== true;
+            const probe = globalThis.__typoraTextUpdateProbe;
+            const cached = fast ? this._textWidthCache : null;
+            const cacheUsable = !!(cached && cached.style === style && cached.text === only._text);
+            let before;
+            if (cacheUsable) {
+              before = cached.metrics;
+              if (probe && typeof probe === 'object') probe.cachedOldMeasurements = (probe.cachedOldMeasurements || 0) + 1;
+            } else {
+              before = textWidthHook(this, only._text);
+              if (probe && typeof probe === 'object') probe.measureCalls = (probe.measureCalls || 0) + 1;
+            }
             const after = textWidthHook(this, text);
+            if (probe && typeof probe === 'object') probe.measureCalls = (probe.measureCalls || 0) + 1;
             if (before && after
               && Number.isFinite(before.width) && Number.isFinite(after.width)
               && Math.abs(before.width - after.width) < 0.01
@@ -2050,13 +2066,24 @@ export class UINode {
               only._text = text;
               this.lines = [{ ...lines[0], text, end: text.length }];
               this.markDirty("paint");
-              this.invalidateComputed();
+              const skipInvalidate = fast && !TEXT_CONTENT_INVALIDATES_COMPUTED;
+              if (skipInvalidate) {
+                this._textWidthCache = { style, text, metrics: after };
+              } else {
+                this.invalidateComputed();
+                this._textWidthCache = null;
+              }
+              if (probe && typeof probe === 'object') {
+                if (fast) probe.fastUpdates = (probe.fastUpdates || 0) + 1;
+                if (skipInvalidate) probe.invalidationSkipped = (probe.invalidationSkipped || 0) + 1;
+              }
               return;
             }
           } catch { /* 度量不可用时走正常重排 */ }
         }
       }
     }
+    this._textWidthCache = null;
     for (const child of this._children) child.parentElement = null;
     this._children.length = 0;
     if (this.nodeType === 3) {
