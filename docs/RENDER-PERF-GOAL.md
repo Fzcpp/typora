@@ -4,8 +4,8 @@
 
 ## 0. 当前状态（2026-12-15）
 
-- **最新完整门**：`verify-output/performance/full-2026-12-14T21-32-17-694Z.json` — **26/26**（588.9s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 139.9/300/220ms，steady p99 20.1/20.3/20.2ms）。
-- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-14T21-37-07-351Z.json`，frame 中位 **4.1→2.9ms**、frame p99 **12.1→8.4ms**、collect 中位 **2.3→1.1ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
+- **最新完整门**：`verify-output/performance/full-2026-12-15T06-36-39-434Z.json` — **26/26**（400.9s）。unit **134/134**、runtime layout **136/136**、conformance **136/136**、pixel probes **69/69**、layer 0 差异、page-diff 羊了个羊 **0.29%/0.26%**、stress p99 约 20.1–20.5ms 且无 >25ms 间隔、三款 wx-smoke PASS（羊/砖/果 transition p99 139.8/280/240ms，steady p99 20.4/20.2/20.2ms）。
+- **皇战六轮 A/B（390×844，固定 seed 1592594996，Chrome headless/SwiftShader）**：最新报告 `clash-frame-2026-12-15T06-37-46-049Z.json`，frame 中位 **4.1→2.9ms**、frame p99 **12.2→9.1ms**、collect 中位 **2.2→1.0ms**；style cache 81,660 hits / 10,782 misses（88.3%）。headless 调度有波动（早前完整门读数约 4.8–5.4→3.7–3.8ms / 14.8–18.1→12.4–12.8ms），读数以同报告 A/B 为准，不跨报告混用。
 - **brick-breaker 启动拆解（浏览器 mock wx trace；基线 `wx-brick-breaker-2026-12-14T18-42-02-484Z.json`）**：
   - 首屏同步布局（约 324 节点）：当前 build 约 **105–121ms**（其中 `measure` 约 100–118ms）、kernel 约 **23–27ms**（调度波动可到 ~32ms）、apply 1–3ms；`containerMs` 14–18ms→**0**（调度波动明显，需多次复测）。
   - 首帧 forced full layout（343 节点）：build 1–3ms、kernel 5–7ms、apply 1–2ms；delta upserts 343→**10**。
@@ -25,13 +25,14 @@
 - **第 11 轮（2026-12-15）**：渲染器批量并行 shader 链接落地（7 个常用 program 一起 link，`KHR_parallel_shader_compile` + `COMPLETION_STATUS_KHR` 等待，无扩展回退同步；`shaderCache` 与失败诊断保留）。fresh Chrome 真实 shader 微基准同步 140.5/183.4/140.4ms，批量并行 59.4/66.7/55.2ms；应用内 ≥5ms GL 慢调用合计 130–153ms→23ms；完整门 26/26 通过（588.9s）。剩余主要是 createGLContext 宿主成本与首屏文本测量下限。
 - **第 12 轮（2026-12-15）**：终局核对：最新完整门 `full-2026-12-14T21-32-17-694Z.json` 26/26；皇战 optimized 1080 帧稳态无 >40ms，分段 collect p99 1.8ms、draw p99 3.0ms、layout p99 4.6ms；未达到“稳态最大分段 ≤ 帧预算 10%”（60Hz 16.7ms 的 10%=1.67ms），目标保持 active，不标记 complete。仅测试启动期未用离屏目标惰性化（GL 慢调用 23→19ms，但 boot 中位 1062→1081ms，无净收益），已回退，未提交代码。
 - **微信侧**：WechatIDE CLI 已授权登录（`versionRelation=equal`、`loginExpired=false`）；`minigame-1` 仍是旧包，已在模拟器完成 lobby→羊了个羊→教程确认→点亮牌主路径截图/控制台/pixel 取证（无 error，卡槽计数 0/7→1/7；旧包卡槽图标未显示待复核），**未同步当前 Typora 源码**。浏览器 mock、模拟器、真机三层结论不可互相替代。
-- **提交状态**：远程 `Fzcpp/typora` main 已含第 1–11 轮迭代提交（至 `543a96f`）；根仓 gitlink 已推 `72da80c`。之后日常迭代只提交/推送 typora 子仓库，**不自动 bump 根仓 gitlink**（发布节点由用户点名）。
+- **提交状态**：远程 `Fzcpp/typora` main 已含第 1–11 轮迭代提交（至 `543a96f`）、终局文档 `c42d023`、动画目标开工提交 `5074167`；根仓 gitlink 已推 `72da80c`。之后日常迭代只提交/推送 typora 子仓库，**不自动 bump 根仓 gitlink**（发布节点由用户点名）。
 
 ## 0.1 新周期目标：大量 UI 同屏动画（2026-12-15 开工）
 
 - **目标**：在保持 DOM/CSS 兼容、像素门和画质硬约束下，把大量 UI 同屏动画的每帧成本从“随节点数线性增长的逐图元绘制”压到以合批、实际变化节点和 GPU 填充为主；优先顺序：保留式渲染命令/2D 合批 → transform/opacity 动画快路径（绕过级联/布局/全树收集）→ 字形/图集缓存 → opacity 组/遮罩/阴影 → 有布局属性动画需要时的跨布局布局缓存。
 - **专项基线（2026-12-15，n=300，1440×900，Chrome headless/SwiftShader，`--anim-all` 全卡片 1.2s transform+color CSS 动画）**：Typora frame p50/p90/p99/max **40.1/60.1/80.1/119.8ms**、rAF 回调 p50/p90 **48/60.5ms**；原版 Chrome p50/p99 **20/20.2ms**、回调 0.1–0.2ms；items 75、paints +183/帧、layouts +0。无文字同场景仍为 40.1/100ms（主因不是文字颜色重栅格）；静态文字同规模为 20/20.1ms（通过）；既有压力门（n=400、8 张动画卡片）p99 20.1ms PASS。
-- **下一轮第一步**：对 `--anim-all` 基线做 CDP/CPU profile 与 `__typora.lastFrame` 分段摘录，确认样式更新、collect、绘制/合批各自占比；再以单假设最小改动推进，新增门和 A/B 报告写入本节与 `docs/PERFORMANCE.md`。**注意：不改游戏源码、不降画质、不自动 bump 根仓 gitlink、不同步 minigame-1。**
+- **第 1 轮（2026-12-15，动画周期）**：CDP/`lastFrame` 归因：300 卡片动画下 collectMs 约 22–35ms、样式缓存约 1.8 万 miss/s、drawMs 6–10ms，collect 主要成本是动画节点每帧反复展开整份样式并执行 viewport/css 转换。实现动画 overlay 渲染样式快路径（`baseLayoutStyleOf` + `sceneRenderStyleOf` + scene 注入，复杂键/currentColor 回退旧路径），同页 A/B 90 帧窗口 collect p50 **35.0→5.3 / 40.3→8.5ms**、frame p50 **50.2→33.4 / 57.8→51.9ms**、样式 miss **59,055 / 59,690→0**；300 个节点快/慢样式 JSON 采样全等。完整门 `full-2026-12-15T06-36-39-434Z.json` **26/26**（400.9s；首次完整门在 Clash 六轮 A/B 出现 timer 宽度/布局 trace 计数时序性误报，单独六轮与次轮完整门均 PASS；记录为测试时序脆弱项）。
+- **下一轮第一步**：动画快路径后 collect 已降到 4–6ms，剩余端到端瓶颈是绘制/GPU（shadow cache key 含 transform 使动画卡片每帧 blur shadow；逐图元 draw call 无合批）。下一步用同夹具 A/B 做 shadow 缓存本地空间化/合批化，再推进 2D 合批；不降画质、不改游戏源码。
 
 ## 1. 使命与工作仓
 

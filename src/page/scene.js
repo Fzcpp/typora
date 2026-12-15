@@ -121,9 +121,12 @@ function treeHasDirty(node) {
   return false;
 }
 
-export function createScenePainter({ renderer, viewport, styleOf, transformMatrix, transformOrigin, svgStyleText, rasterScale, onImageReady }) {
+export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf, transformMatrix, transformOrigin, svgStyleText, rasterScale, onImageReady }) {
   const svgRasterScale = rasterScale ? Math.min(3, Math.max(1, Number(rasterScale) || 1)) : 2;
-  if (typeof styleOf === "function") {
+  if (typeof renderStyleOf === "function") {
+    // 调用方可以直接给出渲染态样式（动画 overlay 快路径），避免每帧重新展开整份级联样式。
+    styleResolver = renderStyleOf;
+  } else if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
   }
   const atlas = createGlyphAtlas({ rasterScale: Math.min(2, Math.max(1, Number(rasterScale) || 1)) });

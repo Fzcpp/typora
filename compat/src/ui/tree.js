@@ -1334,9 +1334,13 @@ function syncPseudo(host, which) {
  * `getComputedStyle` reported the right values — layout and inspection
  * disagreed on the same element.
  */
-export function layoutStyleOf(node) {
+export function baseLayoutStyleOf(node) {
   if (!node) return INITIAL_STYLE;
-  const style = node._computed || resolveComputedStyle(node, ACTIVE_RULES);
+  return node._computed || resolveComputedStyle(node, ACTIVE_RULES);
+}
+
+export function layoutStyleOf(node) {
+  const style = baseLayoutStyleOf(node);
   // Web Animations overlay: the animation module writes paint-only values to
   // node._animatedStyle. Apply them AFTER the cascade, on a fresh object, so
   // the cached _computed stays clean and fill/cancel can undo them cleanly.

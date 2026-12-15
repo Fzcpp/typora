@@ -86,6 +86,7 @@ async function loadCompat(base, bundle) {
       setLayoutHost: m.setLayoutHost,
       isDirty: m.isDirty,
       layoutStyleOf: m.layoutStyleOf,
+      baseLayoutStyleOf: m.baseLayoutStyleOf,
       setContainerSize: m.setContainerSize,
       setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
@@ -118,6 +119,7 @@ async function loadCompat(base, bundle) {
     setLayoutHost: hostModule.setLayoutHost,
     isDirty: dirtyModule.isDirty,
     layoutStyleOf: treeModule.layoutStyleOf,
+    baseLayoutStyleOf: treeModule.baseLayoutStyleOf,
     setContainerSize: treeModule.setContainerSize,
     setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
@@ -355,7 +357,66 @@ export async function startTypora(options = {}) {
     }
     return sceneStyleCache.get(source, viewport.width, viewport.height, () => buildSceneStyle(node, source), probe);
   };
-  // @container 规则存在时才需要登记容器尺寸；没有规则的页面（当前所有游戏）不必在每次
+  const baseStyleOfNode = (node) => (typeof compat.baseLayoutStyleOf === "function" ? compat.baseLayoutStyleOf(node) : styleOfNode(node));
+  // 动画 overlay 只改少数渲染属性（transform/opacity/颜色）。逐个重新展开整份计算样式 +
+  // resolveViewportUnits + cssStyleOf 会让 300 个动画节点每帧付出几十毫秒；这里缓存基态
+  // 渲染样式，仅把 overlay 的几个键转换后合进去。遇到 currentColor 等需要整份样式联动的
+  // 键时回退到原来的完整路径，保证像素语义完全一致。
+  const baseSceneStyleOf = (node) => {
+    const source = baseStyleOfNode(node);
+    const cacheEnabled = globalThis.__typoraDisableSceneStyleCache !== true;
+    const probe = globalThis.__typoraSceneStyleCacheProbe;
+    if (!cacheEnabled) return buildSceneStyle(node, source);
+    return sceneStyleCache.get(source, viewport.width, viewport.height, () => buildSceneStyle(node, source), probe);
+  };
+  const ANIM_FAST_KEYS = new Set(["transform", "opacity", "color", "backgroundColor"]);
+  const CURRENT_COLOR_TOKEN = /\bcurrentcolor\b/i;
+  const hasCurrentColorToken = (value) => {
+    if (typeof value === "string") return CURRENT_COLOR_TOKEN.test(value);
+    if (value && typeof value === "object") {
+      for (const child of Object.values(value)) if (hasCurrentColorToken(child)) return true;
+    }
+    return false;
+  };
+  const baseCurrentColorCache = new WeakMap();
+  const baseHasCurrentColor = (raw) => {
+    let flag = baseCurrentColorCache.get(raw);
+    if (flag === undefined) {
+      flag = hasCurrentColorToken(raw);
+      baseCurrentColorCache.set(raw, flag);
+    }
+    return flag;
+  };
+  const animatedRenderCache = new WeakMap();
+  const sceneRenderStyleOf = (node) => {
+    if (globalThis.__typoraDisableAnimatedRenderStyleFastPath === true) return cssStyleOf(sceneStyleOf(node));
+    const overlay = node && node._animatedStyle;
+    if (!overlay) return cssStyleOf(sceneStyleOf(node));
+    const keys = Object.keys(overlay);
+    if (!keys.length) return cssStyleOf(sceneStyleOf(node));
+    for (const key of keys) {
+      if (!ANIM_FAST_KEYS.has(key)) return cssStyleOf(sceneStyleOf(node));
+      const value = overlay[key];
+      if (value == null) continue;
+      if (typeof value !== "string" && typeof value !== "number") return cssStyleOf(sceneStyleOf(node));
+      if (typeof value === "string" && CURRENT_COLOR_TOKEN.test(value)) return cssStyleOf(sceneStyleOf(node));
+    }
+    const baseRaw = baseSceneStyleOf(node);
+    if (baseHasCurrentColor(baseRaw)) return cssStyleOf(sceneStyleOf(node));
+    const cached = animatedRenderCache.get(node);
+    if (cached && cached.baseRaw === baseRaw && cached.overlay === overlay) return cached.value;
+    const out = { ...cssStyleOf(baseRaw) };
+    const resolved = resolveViewportUnits({ ...overlay }, viewport);
+    for (const [key, value] of Object.entries(resolved)) {
+      if (value == null) continue;
+      if (key === "opacity") out.opacity = String(value);
+      else if (typeof value === "number") out[key] = value + "px";
+      else out[key] = String(value);
+    }
+    animatedRenderCache.set(node, { baseRaw, overlay, value: out });
+    return out;
+  };
+  // @container 规则存在时才需要登记容器尺寸；对于没有规则的页面（当前所有游戏）不必在每次
   // 排版后遍历全树解析计算样式，省掉启动首次 full layout 后的整树扫样式。
   const hasContainerQueries = [...(compiled.rules || []), ...(compiled.pseudoRules || [])]
     .some((rule) => !!(rule && rule.container));
@@ -449,7 +510,7 @@ export async function startTypora(options = {}) {
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
   let scene = createScenePainter({
-    renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
+    renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
     transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
     // 图片解码完成通知：强制下一帧重绘并清段缓存（含图段在解码完成前烘焙的空白会被重建）。
     onImageReady: () => { forcePaint = true; forceUi = true; }
@@ -704,7 +765,7 @@ export async function startTypora(options = {}) {
     canvas.style.height = next.height + "px";
     renderer = createRectRenderer(gl, viewport.width, viewport.height, { directPresent: directActive, scale: renderScale });
     scene = createScenePainter({
-      renderer, viewport, styleOf: sceneStyleOf, svgStyleText, rasterScale: renderScale,
+      renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
       onImageReady: () => { forcePaint = true; forceUi = true; }
     });
