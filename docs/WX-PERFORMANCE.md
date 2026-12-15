@@ -8,7 +8,7 @@
 
 ### 当前浏览器 mock wx-smoke 口径
 
-`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-15T11-51-50-455Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/60/780ms**（3 个间隔 ≥60ms）、砖 **20/20.1/259.9/379.9ms**（5 个）、果 **20/20.1/220.1/939.8ms**（4 个）；steady p99 为 **20.1/20.1/20.2ms**（各 180 帧、0 个 ≥60ms、全部 PASS）。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
+`tools/wx-smoke.mjs` 在本机 Chrome 中加载微信小游戏包 mock。当前版本在游戏 bundle 执行前安装 sampler，记录包含最早启动、首次 forced layout 和首帧编译的 180 个过渡间隔；再等待 3.5s（覆盖 wx 启动加载页的 3s 最短展示及其一次性摘除排版）并记录 180 个稳定帧间隔，分位使用 `floor((n - 1) * q)`。稳定帧门槛为 p99 < 60ms，过渡数据仅作诊断并写入报告。最新完整门报告 `full-2026-12-15T12-03-48-805Z.json` 已生成（26/26）：三款 transition p50/p90/p99/max 为羊 **20/20.1/139.9/940.1ms**（3 个间隔 ≥60ms）、砖 **20/20.2/319.9/699.8ms**（8 个）、果 **20/20.1/320/1260ms**（4 个）；steady p99 为 **20.1/20.1/20.1ms**（各 180 帧、0 个 ≥60ms、全部 PASS）。单次复跑 transition 读数会受宿主调度波动影响（同口径多次运行砖 p99 约 220–320ms、max 约 420–580ms）；新旧 transition 口径不可直接横比。这些是浏览器 mock/SwiftShader 结果，不是微信开发者工具模拟器或真机结果。
 
 WechatIDE 本轮已完成授权与扫码登录：`check_wechatide_status` 返回 `versionRelation=equal`、`loginExpired=false`。在 `C:\Users\ScottMeyers\WeChatProjects\minigame-1` 上打开了项目窗口（reuse），模拟器刷新后完成 lobby → 羊了个羊 → 教程确认 → 点击亮牌入槽的主路径，并截图、做区域像素采样与控制台取证：控制台无 error，卡槽计数 0/7→1/7，天空/草地/沙地等区域取色正常。该工程包内仍是旧 `shared/typora.js` 与旧 `layout_kernel.wasm.br`，未同步本轮 Typora 改动，因此这份模拟器证据只证明旧包在模拟器的运行路径，不能证明本轮改动；旧包点牌后卡槽占位移动但牌面图标未显示，需要在同步当前 Typora 构建后复核是否已由当前源码修复。
 
@@ -116,6 +116,7 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 - **Round 12（每帧脏检查 O(1)）**：`compat/src/ui/painter.js` `isDirty` 直接读布局根聚合标记，避免每帧全树递归；`__typoraDisableFastIsDirty` 回退旧递归。1093 节点干净树 50k 次调用：legacy 1183.9–1361.9ms → fast 0.25–2.83ms；皇战卡组强制刷新 A/B dirtyMs 中位 0.8–1.0 → 0.0ms。本轮未在微信模拟器单独采样该指标；wx-smoke 三款 PASS。
 - **Round 13（事件派发快路径）**：普通合成事件直接字段赋值；`dispatchEvent` 跳过无监听/无 `on*` 祖先的 currentTarget 设置与空数组复制；开关 `__typoraDisableDispatchFastPath`。20 层祖先链 + 根监听 20k 次冒泡派发：196–212ms → 49–56ms；微信/浏览器的触摸转 pointer 同样走该派发路径，本轮未在模拟器单独采样，wx-smoke 三款 PASS。
 - **Round 14（场景脏帧绘制源集合）**：`tree.js` 维护本帧源集合并由 boot 传给 scene；scene 对已有 item 的源直接处理，跳过全树 `_paintSource` 扫描，新节点/空列表回退旧扫描；`__typoraPaintSourceProbe` 计数、`__typoraDisablePaintSourceList` 回退；`tools/build-game.mjs` 与 bundle 导出补齐。皇战 battle A/B：5s 窗口扫描节点 140,896–152,847 → 0（tracked 245–246 帧、约 10 源/帧），collectMs 各窗口 1.0/1.0/1.6 → 0.7/0.8/0.6ms；wx 共用该路径，本轮未在模拟器单独采样，wx-smoke 三款 PASS。
+- **Round 15（源集合清除脏标记）**：`clearDirtyNodes` 只清源与其祖先链；removeChild 纯聚合脏登记 `DIRTY_AGGREGATE_ROOTS`；boot→scene `clearDirty` 回调，空源列表回退全树清理；`__typoraDirtyClearProbe` / `__typoraDisableTrackedDirtyClear`。皇战 battle A/B：legacy 每个 5s 窗口 163–250 次全树清理、25.1–38.5 万节点清理，fast 0 次全树清理、241–251 tracked 帧。wx 共用该路径，本轮未在模拟器单独采样，wx-smoke 三款 PASS。
 
 ## 5. 性能改动的验证门
 

@@ -91,6 +91,7 @@ async function loadCompat(base, bundle) {
       setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
       takePaintSources: m.takePaintSources,
+      clearDirtyNodes: m.clearDirtyNodes,
       layoutVersion: m.layoutVersion,
       layoutPlan: m.layoutPlan,
       createInput: m.createInput,
@@ -125,6 +126,7 @@ async function loadCompat(base, bundle) {
     setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
     takePaintSources: treeModule.takePaintSources,
+    clearDirtyNodes: treeModule.clearDirtyNodes,
     layoutVersion: treeModule.layoutVersion,
     layoutPlan: treeModule.layoutPlan,
     createInput: eventModule.createInput,
@@ -689,6 +691,12 @@ export async function startTypora(options = {}) {
         redrawUi: forceUi,
         treeDirty,
         paintSources,
+        clearDirty: (node) => {
+          if (!trackedPaintSources || !trackedPaintSources.length) return false;
+          if (globalThis.__typoraDisableTrackedDirtyClear === true) return false;
+          if (typeof compat.clearDirtyNodes !== 'function') return false;
+          return compat.clearDirtyNodes(trackedPaintSources, node) === true;
+        },
         layoutDirty,
         layoutScopes: lastLayoutScopes
       });

@@ -98,6 +98,8 @@ const boxOf = (node) => {
 /** 递归清脏：只认 layout / paint 两个标记（style 标记是级联缓存的失效位，由 tree 自己管）。 */
 function clearDirtyTree(node) {
   if (!node) return;
+  const clearProbe = globalThis.__typoraDirtyClearProbe;
+  if (clearProbe) clearProbe.fullClearNodes = (clearProbe.fullClearNodes || 0) + 1;
   const dirty = node.dirty;
   if (dirty) {
     dirty.layout = false;
@@ -1138,7 +1140,16 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     renderer.present();
     diag.presentMs += performance.now() - presentT0;
     // 树没脏时不需要走整棵树清标记（每帧少一次全树遍历）。
-    if (treeDirty) clearDirtyTree(root);
+    if (treeDirty) {
+      const clearProbe = globalThis.__typoraDirtyClearProbe;
+      const handled = typeof options.clearDirty === 'function' ? options.clearDirty(root) === true : false;
+      if (handled) {
+        if (clearProbe) clearProbe.trackedFrames = (clearProbe.trackedFrames || 0) + 1;
+      } else {
+        clearDirtyTree(root);
+        if (clearProbe) clearProbe.fullFrames = (clearProbe.fullFrames || 0) + 1;
+      }
+    }
     return {
       drawn, items: items.length, texts: textPlan.length, cells: atlas.size,
       overflow: atlas.overflow, dynamic, layer: layerUsed,
