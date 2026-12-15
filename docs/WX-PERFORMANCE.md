@@ -95,7 +95,17 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 | 飞行（纹理合成历史基线） | 60→30fps | 整图上传吃满帧预算 |
 | 飞行（直绘） | 真机实测明显恢复流畅，截图 HUD 达 60fps | 连续帧间隔分布仍需自动化量具补齐，不把单张截图当最终性能门 |
 | 浏览器 mock wx-smoke 稳态帧间隔 | 羊：20/20.1/20.1ms；砖：20/20.1/20.3ms；果：20/20.1/20.2ms（p50/p90/p99） | 两段各 180 帧，间隔 3.5s；最新完整门，不可外推微信设备 |
-| 模拟器 typora paint | 1–2ms（历史） | 旧 `minigame-1` 包已完成模拟器主路径截图/控制台取证（无 error），但未同步当前 Typora 源码、未采集 paint 分段；最新包待允许同步后复测 |
+| 模拟器 HUD layout | **29–66ms**（当前源码本地模拟器包，2026-12-15） | `header.battle-top` 28 节点 / `div.battle-bottom` 60 节点；build 1–2ms，Rust kernel/wasmCall 16–42/32–40ms；详见下方 4.1。旧 `minigame-1` 包未同步、未改 |
+
+### 4.1 微信开发者工具模拟器实测（2026-12-15，皇战 HUD）
+
+> 日期：2026-12-15。环境：微信开发者工具 3.18.2（2026.12.10）、模拟器 WebGL2、390×844、直绘。项目为本会话独立导入的 `typora/out/wx-sim/clash-royale`（由当前 Typora 源码 `tools/build-wx.mjs clash-royale` 生成；未改 `minigame-1`）；仅在本地实验包的 `game.js` 追加重建 `__typoraLayoutTrace` 每秒输出日志与启用 `__typora_perf`，这些诊断修改不提交仓库。
+
+- **HUD 稳态 trace**：`header.battle-top` 28 节点、4 upserts、reset=false 时 build **1–2ms**、kernel **16–42ms**（其中 wasmCall 16–40ms、jsonEncode/jsonParse 0–1ms）、apply 0–1ms；`div.battle-bottom` 60 节点、14 upserts 时 build **1–2ms**、kernel **32–40ms**；首次 60 节点 reset build 4ms、kernel 40–42ms。
+- **帧尖峰**：scoped 布局帧 frameMs **41–83ms**、layoutMs **29–66ms**、collect 2–6ms、draw 5–13ms；可见 `layoutWho=header.battle-top`、`div.battle-bottom`（某一帧两者同排：layout 66ms、frame 83ms），与同事报告 26–70ms 量级一致。
+- **切屏**：标题→卡组 scoped frameMs **616ms**（layout 374ms、collect 83ms、draw 100ms；buildWho 含 deck-head n=132）；卡组→对局 full frameMs **241ms**（layout 108ms、collect 27ms、draw 32ms）。同一次会话受模拟器宿主抖动、日志开销影响，不能直接作为真机结论。
+- **归因结论**：HUD 尖峰的最大分段是 **Rust 内核几何布局（wasmCall）**，不是 JS `buildRequest`（1–2ms），也不是样式/文本预处理；因此 L2/L3 的 JS 构建、协议、apply 优化对 HUD 尖峰的直接影响有限。`__typora_perf` 里 `gameCb` 仍可出现 556/48/41ms 级别的游戏侧回调，需与 Typora 分账。
+- **下一步假设**：先在模拟器同场景验证「避免不必要内核布局」（固定槽/局部子树布局）或「内核侧减少全 scope 几何计算」的单项改动；任何样本都要同时记录 build/kernel/apply 与布局触发来源，不能用渲染/collect 数据代替。
 
 ## 5. 性能改动的验证门
 

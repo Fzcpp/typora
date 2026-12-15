@@ -171,6 +171,8 @@
 
 - **新总周期第 4 轮（2026-12-15）**：字形图集脏矩形局部上传（A-P1-3）：`src/text/glyphs.js` 在 cellFor 光栅化时按 canvas 后备像素累计本帧脏矩形，`reset/扩容` 置 full；新增 `takeUpload()` 返回 `{full, rect, width, height}`。`src/gl/renderer.js` 新增 `updateTextureRegion`：用 WebGL2 `texSubImage2D` + `UNPACK_SKIP_PIXELS/ROWS` 从源 canvas 偏移裁剪子矩形上传，并复位 pixelStore；`src/page/scene.js` 在首次创建纹理时消费初始 full，版本变化时按 `upload.full/rect` 选择整图或局部上传（`__typoraDisableGlyphAtlasPartialUpload=true` 可 A/B 回退，`__typoraGlyphUploadProbe` 记录 full/region/bytes）。定向 A/B（每帧向可见文本追加 2 个新字符、40 帧窗口、n=20 stress static+anim）：局部 arm **39/40 次区域上传、853,776 / 863,184 bytes**；整图 arm **40 次全量上传、167,772,160 bytes**（每次 1024²×4，约 196× 上传量下降）。frame p50 13.9/18.0 vs 14.8/15.9ms（宿主噪声，字节与上传次数为确定量）。完整门 `full-2026-12-15T08-59-03-236Z.json` 26/26（877.3s）。
 
+- **微信模拟器复测补充（2026-12-15）**：当前源码独立模拟器包（未改 minigame-1）的皇战 HUD trace 显示 `header.battle-top` 28 节点 4-upsert：build 1–2ms、kernel 16–42ms；`div.battle-bottom` 60 节点 14-upsert：build 1–2ms、kernel 32–40ms；scoped 布局帧 layoutMs 29–66ms、frameMs 41–83ms。最大分段是 Rust 内核几何布局（wasmCall），不是 JS build/request 或样式预处理；下一步优先验证减少内核布局范围/次数的改动。详见 [WX-PERFORMANCE.md](WX-PERFORMANCE.md) 4.1。
+
 ## 4. 下一步空间
 
 1. **首击剩余成本在游戏侧**：引擎侧 PNG/图像/WAAPI/几何已预热；首点仍有约 6–8ms 花在 three.js 首次 dim 材质/VAO 绑定和 96px 图标绘制上。要压到 5–6ms，需要游戏开局后预建 96px 图标、预渲染一次 dim 材质；这与「不改游戏源码」约束冲突，需单独批准。
