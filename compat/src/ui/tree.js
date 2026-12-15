@@ -2088,6 +2088,35 @@ export class UINode {
         }
       }
     }
+    // 单个文本子节点被另一个文本节点替换（宽度变化分支）：元素子节点结构不变，
+    // + / ~ / :last-child / :has(元素) 等结构选择器不会翻转；只有 :empty / :has(文本内容)
+    // / ::first-letter / ::first-line 这类内容依赖规则需要清计算样式。这里保留 Text
+    // 节点替换的 DOM 语义（仍是新 Text 节点），只绕开 appendChild 的整条祖先失效链。
+    const onlyTextChild = this.nodeType === 1 && this._children.length === 1
+      && this._children[0].nodeType === 3 && !this._children[0]._pseudo;
+    if (onlyTextChild && globalThis.__typoraDisableTextReplaceNoInvalidate !== true) {
+      const old = this._children[0];
+      old.parentElement = null;
+      this._children.length = 0;
+      this._textWidthCache = null;
+      this._paintTextSource = false;
+      this._text = '';
+      if (text !== '') {
+        const node = new UINode('#text');
+        node._text = text;
+        node.parentElement = this;
+        this._children.push(node);
+      }
+      this.markDirtyAggregate('layout');
+      if (this._children.length) this._children[0].markDirtySource('layout');
+      else this.markDirtySource('layout');
+      if (TEXT_CONTENT_INVALIDATES_COMPUTED) {
+        this.invalidateComputed();
+        this.invalidateAncestorComputed();
+      }
+      this.markDirty('paint');
+      return;
+    }
     this._textWidthCache = null;
     this._paintTextSource = false;
     for (const child of this._children) child.parentElement = null;

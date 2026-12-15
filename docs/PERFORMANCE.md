@@ -80,7 +80,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T08-59-03-236Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/40/240.1/1440.1ms**、砖 **20/20.2/739.9/1139.9ms**、果 **20/20.1/380/1419.9ms**；steady p50/p90/p99 为 **20/20.1/20.2ms、20/20.1/20.2ms、20/20.1/20.2ms**（sheep steady max 39.9ms，为宿主瞬时尖峰）。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T09-25-33-289Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/39.9/679.9ms**、砖 **20/20.1/400/559.9ms**、果 **20/20.1/220/860ms**；steady p50/p90/p99 为 **20/20.1/20.4ms、20/20.1/20.3ms、20/20.1/20.4ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -172,6 +172,8 @@
 - **新总周期第 4 轮（2026-12-15）**：字形图集脏矩形局部上传（A-P1-3）：`src/text/glyphs.js` 在 cellFor 光栅化时按 canvas 后备像素累计本帧脏矩形，`reset/扩容` 置 full；新增 `takeUpload()` 返回 `{full, rect, width, height}`。`src/gl/renderer.js` 新增 `updateTextureRegion`：用 WebGL2 `texSubImage2D` + `UNPACK_SKIP_PIXELS/ROWS` 从源 canvas 偏移裁剪子矩形上传，并复位 pixelStore；`src/page/scene.js` 在首次创建纹理时消费初始 full，版本变化时按 `upload.full/rect` 选择整图或局部上传（`__typoraDisableGlyphAtlasPartialUpload=true` 可 A/B 回退，`__typoraGlyphUploadProbe` 记录 full/region/bytes）。定向 A/B（每帧向可见文本追加 2 个新字符、40 帧窗口、n=20 stress static+anim）：局部 arm **39/40 次区域上传、853,776 / 863,184 bytes**；整图 arm **40 次全量上传、167,772,160 bytes**（每次 1024²×4，约 196× 上传量下降）。frame p50 13.9/18.0 vs 14.8/15.9ms（宿主噪声，字节与上传次数为确定量）。完整门 `full-2026-12-15T08-59-03-236Z.json` 26/26（877.3s）。
 
 - **微信模拟器复测补充（2026-12-15）**：当前源码独立模拟器包（未改 minigame-1）的皇战 HUD trace 显示 `header.battle-top` 28 节点 4-upsert：build 1–2ms、kernel 16–42ms；`div.battle-bottom` 60 节点 14-upsert：build 1–2ms、kernel 32–40ms；scoped 布局帧 layoutMs 29–66ms、frameMs 41–83ms。最大分段是 Rust 内核几何布局（wasmCall），不是 JS build/request 或样式预处理；下一步优先验证减少内核布局范围/次数的改动。详见 [WX-PERFORMANCE.md](WX-PERFORMANCE.md) 4.1。
+
+- **新总周期第 5 轮（2026-12-15）**：宽度变化 `textContent` 替换不误清祖先计算样式（B-P2-3 安全子集）：`compat/src/ui/tree.js` 在“单个 Text 子节点被另一个 Text 节点替换”时保留新 Text 节点语义，但不走 `appendChild` 的 APPEND 结构失效链；只有 `TEXT_CONTENT_INVALIDATES_COMPUTED`（存在 `:empty/:has(/::first-letter/::first-line`）为真时才清本节点/祖先计算样式；元素子节点结构不变，`+`/`~`/`:last-child` 等选择器无需失效。A/B 开关 `__typoraDisableTextReplaceNoInvalidate=true`。桌面完整门 `full-2026-12-15T09-25-33-289Z.json` 26/26（550.0s）。模拟器同场景 A/B（当前源码独立包，未改 minigame-1）：旧 arm 头 HUD upserts **4**、kernel 11–25ms；新 arm upserts **1**、kernel 13–19ms；底部旧 upserts **14**、kernel 21–26ms，新 upserts **11**、kernel 24–30ms；build 均 0–3ms。upserts/计算样式失效下降，但 kernel 几何时间未降（宿主噪声内），再次确认 HUD 尖峰要继续从内核布局范围/几何计算下手。
 
 ## 4. 下一步空间
 
