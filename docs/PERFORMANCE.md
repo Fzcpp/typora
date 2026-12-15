@@ -76,6 +76,7 @@
   - `node tools/frame-budget.mjs`：空闲重排 0、点击延迟。
   - `node tools/fly-animation.mjs`：飞牌帧数/transform/持续时间，no-preference + reduce；同时把卡槽矩形与原版 Chrome 对拍（≤1px）、检查落点误差（≤6px）和落点像素（首槽亮、其余槽暗）。
   - `node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2`：压力/降频。
+  - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
 - `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-14T21-32-17-694Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/139.9/820ms**、砖 **20/39.8/300/419.9ms**、果 **20/20.1/220/960ms**；steady 为 **20/20.1/20.1/20.2ms、20/20.1/20.3/20.4ms、20/20.1/20.2/20.3ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
@@ -142,6 +143,15 @@
 
 - `prefers-reduced-motion` 只压缩 CSS animation/transition，`Element.animate()` 保持原版行为（飞牌在 reduce 下仍可见）。
 - 飞牌门覆盖 no-preference 与 reduce。
+
+## 3.1 下一阶段：大量 UI 同屏动画（2026-12-15 开工）
+
+目标从“启动 + 静态/少量动态 UI”切换到“大量 UI 同屏动画”。本轮先建立基准：
+
+- 命令：`node tools/stress-check.mjs --count 300 --text --anim-all --rounds 2 --json out/ui-anim-css-baseline.json`（1440×900、dpr=1、Chrome headless/SwiftShader，原版 Chrome 与 Typora 同夹具 A/B）。`--anim-all` 让 300 张卡片全部跑 1.2s `transform + color + background-color` CSS 动画。
+- 基线（n=300，anim-all + text）：Typora frame 间隔 **p50 40.1 / p90 60.1 / p99 80.1 / max 119.8ms**（>30ms 351/360）、rAF 回调 **p50 48 / p90 60.5ms**；原版 Chrome **p50 20 / p99 20.2 / max 40ms**、回调 0.1–0.2ms。Typora 稳态 `items 75 / drawn 75 / paints +183 每帧 / layouts +0`。
+- 对照：n=300 `anim-all` 无文字时 Typora p50 40.1 / p99 100 / 回调 46.4–61ms，说明主要成本不是文字颜色重栅格；n=300 静态文字不放动画时 Typora p50 20 / p99 20.1 / 回调 0.8–1.1ms，通过。既有压力门（n=400，仅 8 张卡片动画 + backdrop + text）仍为 p99 20.1ms / 回调 2.4–2.9ms，PASS。
+- 结论：**瓶颈在动画通路/动态绘制，而不是布局或文本静态缓存**。下一轮先用 CDP/CPU profile 拆出 300 卡片动画下每帧的样式更新、collect、GFX/绘制耗时，再按序实现：保留式渲染命令 + 2D 合批；transform/opacity 动画快路径（跳过级联/布局/全树收集）；字形/图集与 opacity 组/阴影专项；布局属性动画需要时再做跨布局样式缓存。
 
 ## 4. 下一步空间
 

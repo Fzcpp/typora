@@ -27,6 +27,12 @@
 - **微信侧**：WechatIDE CLI 已授权登录（`versionRelation=equal`、`loginExpired=false`）；`minigame-1` 仍是旧包，已在模拟器完成 lobby→羊了个羊→教程确认→点亮牌主路径截图/控制台/pixel 取证（无 error，卡槽计数 0/7→1/7；旧包卡槽图标未显示待复核），**未同步当前 Typora 源码**。浏览器 mock、模拟器、真机三层结论不可互相替代。
 - **提交状态**：远程 `Fzcpp/typora` main 已含第 1–11 轮迭代提交（至 `543a96f`）；根仓 gitlink 已推 `72da80c`。之后日常迭代只提交/推送 typora 子仓库，**不自动 bump 根仓 gitlink**（发布节点由用户点名）。
 
+## 0.1 新周期目标：大量 UI 同屏动画（2026-12-15 开工）
+
+- **目标**：在保持 DOM/CSS 兼容、像素门和画质硬约束下，把大量 UI 同屏动画的每帧成本从“随节点数线性增长的逐图元绘制”压到以合批、实际变化节点和 GPU 填充为主；优先顺序：保留式渲染命令/2D 合批 → transform/opacity 动画快路径（绕过级联/布局/全树收集）→ 字形/图集缓存 → opacity 组/遮罩/阴影 → 有布局属性动画需要时的跨布局布局缓存。
+- **专项基线（2026-12-15，n=300，1440×900，Chrome headless/SwiftShader，`--anim-all` 全卡片 1.2s transform+color CSS 动画）**：Typora frame p50/p90/p99/max **40.1/60.1/80.1/119.8ms**、rAF 回调 p50/p90 **48/60.5ms**；原版 Chrome p50/p99 **20/20.2ms**、回调 0.1–0.2ms；items 75、paints +183/帧、layouts +0。无文字同场景仍为 40.1/100ms（主因不是文字颜色重栅格）；静态文字同规模为 20/20.1ms（通过）；既有压力门（n=400、8 张动画卡片）p99 20.1ms PASS。
+- **下一轮第一步**：对 `--anim-all` 基线做 CDP/CPU profile 与 `__typora.lastFrame` 分段摘录，确认样式更新、collect、绘制/合批各自占比；再以单假设最小改动推进，新增门和 A/B 报告写入本节与 `docs/PERFORMANCE.md`。**注意：不改游戏源码、不降画质、不自动 bump 根仓 gitlink、不同步 minigame-1。**
+
 ## 1. 使命与工作仓
 
 你是 Typora 渲染性能持续打磨 agent。在**不改任何游戏源码、不降画质**的前提下，把 typora 适配层（浏览器运行时 + 微信小游戏运行时 + Rust 布局内核 + WebGL2 渲染器）在自动化可测环境中持续打磨到当前硬件/环境下的理论上限，并用可复现的数字门禁代替人工体感。

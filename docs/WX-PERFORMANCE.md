@@ -102,3 +102,7 @@ ghost 是 `<img src=dataURL>`，真机 `wx.createImage` 对 data URL 的异步�
 改共享代码（measure/boot/scene/canvas/平台层）后：模拟器全流程截图 + 控制台零错误、`wx-smoke` 三款、`npm test`、conformance + pixel-probes、page-diff 两尺寸；涉及直绘/上传路径的还必须真机逐项回归图标、渲染顺序、点击跟手、飞行帧率——模拟器全绿不构成真机通过（4.14 已两次回退）。
 
 提交纪律：`[typora-diag-*]` 临时诊断全部撤除后才可提交；真机贴回的日志只认过滤后的分段行，宿主噪音（`baseOperateWXData` 等）不要贴、不要据此下结论。
+
+### 大量 UI 同屏动画（2026-12-15 开工）
+
+浏览器专项基线已建（`tools/stress-check.mjs --anim-all`）：n=300、全卡片 1.2s transform+color CSS 动画时，Typora 在 Chrome headless/SwiftShader 下 frame p99 80.1ms（原版 20.2ms）。该场景尚未加入 `wx-smoke` 包级门；真机动画矩阵仍待补，不能把浏览器基线外推为微信设备结论。

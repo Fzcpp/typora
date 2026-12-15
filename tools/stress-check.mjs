@@ -5,6 +5,7 @@
  *
  *   node tools/stress-check.mjs
  *   node tools/stress-check.mjs --count 400 --backdrop --anim --text
+ *   node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2   # 全部卡片动画
  *   node tools/stress-check.mjs --count 160 --width 1920 --height 1080 --dpr 2 --throttle 4 --rounds 5
  *   node tools/stress-check.mjs --json out/stress.json
  *
@@ -66,6 +67,7 @@ const USAGE = [
   "  --dpr <n>         设备像素比，默认 1",
   "  --throttle <n>    CDP CPU 降速倍数，默认 1",
   "  --anim            8 张卡片加 CSS 动画",
+  "  --anim-all        所有卡片都加 CSS 动画（大量 UI 同屏动画压测）",
   "  --backdrop        覆盖视口的 backdrop-filter: blur(8px) 面板",
   "  --text            每张卡片加中英混排文字",
   "  --rounds <n>      每路径重复轮数，默认 3",
@@ -95,6 +97,7 @@ let dpr = 1;
 let throttle = 1;
 let rounds = 3;
 let anim = false;
+let animAll = false;
 let backdrop = false;
 let text = false;
 let jsonPath = "";
@@ -108,6 +111,7 @@ for (let index = 0; index < argv.length; index += 1) {
   else if (arg === "--throttle") throttle = numberArg(arg, argv[++index], 1, 20, true);
   else if (arg === "--rounds") rounds = numberArg(arg, argv[++index], 1, 20, true);
   else if (arg === "--anim") anim = true;
+  else if (arg === "--anim-all") { anim = true; animAll = true; }
   else if (arg === "--backdrop") backdrop = true;
   else if (arg === "--text") text = true;
   else if (arg === "--json") {
@@ -121,7 +125,8 @@ for (let index = 0; index < argv.length; index += 1) {
 const search = (() => {
   const params = new URLSearchParams();
   params.set("n", String(count));
-  if (anim) params.set("anim", "1");
+  if (animAll) params.set("anim", "all");
+  else if (anim) params.set("anim", "1");
   if (backdrop) params.set("backdrop", "1");
   if (text) params.set("text", "1");
   return "?" + params.toString();
@@ -129,7 +134,7 @@ const search = (() => {
 
 const configLabel = "n=" + count + " · " + width + "×" + height
   + " · dpr=" + dpr + " · cpu=" + throttle
-  + " · " + (anim ? "anim" : "static")
+  + " · " + (animAll ? "anim-all" : (anim ? "anim" : "static"))
   + "/" + (backdrop ? "backdrop" : "flat")
   + "/" + (text ? "text" : "plain");
 
@@ -515,6 +520,7 @@ const run = async () => {
           throttle,
           rounds,
           anim,
+          animAll,
           backdrop,
           text,
           search,

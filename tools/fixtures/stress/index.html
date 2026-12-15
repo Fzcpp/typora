@@ -150,12 +150,14 @@ body {
   const rawCount = Number.parseInt(params.get('n') || '160', 10);
   const requested = Number.isFinite(rawCount) ? rawCount : 160;
   const n = Math.max(1, Math.min(800, requested));
-  const anim = params.get('anim') === '1';
+  const animParam = params.get('anim') || '';
+  const animAll = animParam === 'all';
+  const anim = animParam === '1' || animAll;
   const backdrop = params.get('backdrop') === '1';
   const text = params.get('text') === '1';
 
   const flags = [
-    anim ? 'anim' : 'static',
+    animAll ? 'anim-all' : (anim ? 'anim' : 'static'),
     backdrop ? 'backdrop' : 'flat',
     text ? 'text' : 'plain'
   ].join(' · ');
@@ -175,7 +177,9 @@ body {
 
   // 精确挑 8 张（n < 8 时就是全部）：按卡片区间均匀分布，规模变化时仍然确定。
   const animated = new Set();
-  if (anim) {
+  if (animAll) {
+    for (let index = 0; index < n; index += 1) animated.add(index);
+  } else if (anim) {
     const slots = Math.min(8, n);
     for (let slot = 0; slot < slots; slot += 1) {
       animated.add(Math.floor(((slot + 0.5) * n) / slots));
