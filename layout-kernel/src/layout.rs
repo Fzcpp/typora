@@ -4337,6 +4337,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             /// 主轴 margin:auto：CSS Flexbox §9.5，先于 justify-content 吸收剩余空间。
             margin_auto_lead: bool,
             margin_auto_trail: bool,
+            /// 交叉轴 margin:auto：CSS Flexbox §9.5，优先于 align-self（居中/靠端由 auto 外边距吸收）。
+            margin_auto_cross_lead: bool,
+            margin_auto_cross_trail: bool,
             /// 匿名文字 item：字符区间与行盒上沿（要回填行盒给绘制端）。
             span: Option<(usize, usize, usize, f32)>,
         }
@@ -4426,6 +4429,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         main_trail: 0.0,
                         margin_auto_lead: false,
                         margin_auto_trail: false,
+                        margin_auto_cross_lead: false,
+                        margin_auto_cross_trail: false,
                         cross_lead: 0.0,
                         cross_trail: 0.0,
                         cross_css: entry.cross,
@@ -4507,6 +4512,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 chrome_cross,
                 margin_auto_lead: if row_axis { auto_left } else { auto_top },
                 margin_auto_trail: if row_axis { auto_right } else { auto_bottom },
+                margin_auto_cross_lead: if row_axis { auto_top } else { auto_left },
+                margin_auto_cross_trail: if row_axis { auto_bottom } else { auto_right },
                 span: None,
             });
         }
@@ -4694,18 +4701,31 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             for (slot_index, slot) in line.iter().enumerate() {
                 let item = &items[*slot];
                 // cross_used 是**内容**尺寸（forced 传的是内容盒）。
+                // 交叉轴 auto margin 优先于 align-self（CSS Flexbox §9.5）：有 auto 时
+                // align 不再拉伸/居中/靠端，剩余交叉空间全归 auto 外边距（双 auto 居中，
+                // 单 auto 把项推向对端）。.modal-card::before 的 margin:0 auto 2px 靠这条居中。
+                let cross_auto_lead = item.margin_auto_cross_lead;
+                let cross_auto_trail = item.margin_auto_cross_trail;
+                let cross_auto = cross_auto_lead || cross_auto_trail;
                 let outer_cross = line_cross - item.cross_lead - item.cross_trail - item.chrome_cross;
-                let cross_used = if item.align == "stretch" && item.cross_css.is_none() {
+                let cross_used = if item.align == "stretch" && item.cross_css.is_none() && !cross_auto {
                     outer_cross.max(0.0)
                 } else {
                     (natural[*slot] - item.cross_lead - item.cross_trail - item.chrome_cross).max(0.0)
                 };
                 // 偏移也按边框盒算：cross_used 是内容尺寸，要补回 leads/trails 与 chrome。
                 let outer = cross_used + item.cross_lead + item.cross_trail + item.chrome_cross;
-                let cross_offset = match item.align.as_str() {
-                    "center" => (line_cross - outer) / 2.0,
-                    "flex-end" | "end" => line_cross - outer,
-                    _ => 0.0,
+                let cross_offset = if cross_auto {
+                    let free = (line_cross - outer).max(0.0);
+                    if cross_auto_lead && cross_auto_trail { free / 2.0 }
+                    else if cross_auto_lead { free }
+                    else { 0.0 }
+                } else {
+                    match item.align.as_str() {
+                        "center" => (line_cross - outer) / 2.0,
+                        "flex-end" | "end" => line_cross - outer,
+                        _ => 0.0,
+                    }
                 };
                 let main_pos = main_cursor + item.main_lead;
                 let cross_pos = cursor_cross + item.cross_lead + cross_offset;
