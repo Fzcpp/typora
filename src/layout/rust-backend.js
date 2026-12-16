@@ -231,6 +231,18 @@ function compactStyle(source, viewport, parentFontPx) {
   return value;
 }
 
+const hasTransformContainingBlock = (style, node) => {
+  // runtime-layout / golden 节点带已解析 matrix；生产兼容层计算样式是原始 transform 串。
+  if (node && Array.isArray(node.matrix) && node.matrix.length >= 6) return true;
+  const raw = style && style.transform;
+  if (raw == null) return false;
+  if (typeof raw === 'string') {
+    const text = raw.trim().toLowerCase();
+    return !!text && text !== 'none';
+  }
+  return Boolean(raw);
+};
+
 export function buildRequest(root, viewport, options = {}) {
   const measure = options.measure || (() => null);
   // 生产路径上节点的 `style` 是 boot 期的基线包，真正的计算值（继承、运行时 class 变化）
@@ -315,6 +327,8 @@ export function buildRequest(root, viewport, options = {}) {
     // 整块标题塌成 0×0，页面上直接消失。
     // 相对字号先折算成 px（见 relativeFontPx）：度量与内核必须看到同一个数。
     const rawStyle = styleOf(node) || {};
+    // transform 非 none 的祖先为 fixed 后代建立包含块（内核只读这个布尔标志决定包含块链）。
+    const transformContainingBlock = hasTransformContainingBlock(rawStyle, node);
     const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx);
     const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
     // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
@@ -335,6 +349,7 @@ export function buildRequest(root, viewport, options = {}) {
     entry.colSpan = spanOf(node.colSpan ?? node.attrs?.colspan ?? node.attrs?.colSpan);
     entry.rowSpan = spanOf(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
     entry.orderIndex = orderIndex;
+    if (transformContainingBlock) entry.transformContainingBlock = true;
     // replaced 元素（canvas 缓冲、img）的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸。
     const intrinsic = node.intrinsicSize;
     if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
@@ -353,6 +368,7 @@ export function buildRequest(root, viewport, options = {}) {
         shallow: shallowSigOf(node),
         intrinsicKey: entry.intrinsic ? entry.intrinsic[0] + "x" + entry.intrinsic[1] : "",
         spanKey: entry.colSpan + "," + entry.rowSpan,
+        transformKey: transformContainingBlock ? "1" : "",
         svgKey: entry.tag === 'svg'
           ? JSON.stringify([node.attrs?.width || "", node.attrs?.height || "", node.attrs?.viewBox || ""])
           : ""
@@ -366,6 +382,7 @@ export function buildRequest(root, viewport, options = {}) {
         && cached.shallow === sig.shallow
         && cached.intrinsicKey === sig.intrinsicKey
         && cached.spanKey === sig.spanKey
+        && cached.transformKey === sig.transformKey
         && cached.svgKey === sig.svgKey) {
         if (hidden) {
           // 增量剪枝：后代不标记 visited（首次隐藏时从 session 移除），

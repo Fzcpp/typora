@@ -110,6 +110,9 @@ pub struct Node {
     /// 元素兄弟间的顺序（文本节点不算）：持久 session 按它重建兄弟序。
     #[serde(default, rename = "orderIndex")]
     pub order_index: usize,
+    /// 该元素的 transform 非 none：它建立包含块，fixed 后代相对它的 padding box 定位。
+    #[serde(default, rename = "transformContainingBlock")]
+    pub transform_containing_block: bool,
 }
 
 fn one_span() -> usize {

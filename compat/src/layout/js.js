@@ -30,6 +30,16 @@ import { declaresProperty, defaultDisplay, layoutStyleOf } from '../ui/tree.js';
 
 const EDGE_ORDER = ['top', 'right', 'bottom', 'left'];
 const POSITIONED = new Set(['relative', 'absolute', 'fixed', 'sticky']);
+// transform 非 none 的元素为 fixed 后代建立包含块（CSS Transforms L1）。
+function hasTransformContainingBlock(style) {
+  const raw = style && style.transform;
+  if (raw == null) return false;
+  if (typeof raw === 'string') {
+    const text = raw.trim().toLowerCase();
+    return !!text && text !== 'none';
+  }
+  return Boolean(raw);
+}
 const EMPTY_SIZE = Object.freeze({ width: 0, minWidth: 0, height: 0 });
 const TEXT_INHERIT = [
   'fontStyle', 'fontWeight', 'fontSize', 'fontFamily', 'lineHeight',
@@ -2269,7 +2279,7 @@ function mirrorAlignment(align) {
   return align;
 }
 
-function placeAbsolute(node, containing) {
+function placeAbsolute(node, containing, context = {}) {
   const style = layoutStyleOf(node);
   const margins = boxOf(style, 'margin', containing.w);
   const insets = insetOf(style, containing.w, containing.h);
@@ -2314,7 +2324,9 @@ function placeAbsolute(node, containing) {
     containing,
     ref: { w: containing.w, h: containing.h },
     isRoot: false,
-    availableWidth: size.w || containing.w
+    availableWidth: size.w || containing.w,
+    fixedContaining: context.fixedContaining ?? null,
+    viewport: context.viewport ?? { x: 0, y: 0, w: containing.w, h: containing.h }
   });
 }
 
@@ -2403,14 +2415,22 @@ function arrange(node, x, y, width, height, context) {
   const position = String(style.position || 'static');
   // An absolutely positioned box resolves against the padding box of its
   // containing block, not against the content box.
-  const containing = context.isRoot || POSITIONED.has(position)
-    ? {
-        x: x + border.left,
-        y: y + border.top,
-        w: Math.max(0, size.w - border.left - border.right),
-        h: Math.max(0, size.h - border.top - border.bottom)
-      }
-    : context.containing;
+  const paddingBox = {
+    x: x + border.left,
+    y: y + border.top,
+    w: Math.max(0, size.w - border.left - border.right),
+    h: Math.max(0, size.h - border.top - border.bottom)
+  };
+  const containing = context.isRoot || POSITIONED.has(position) ? paddingBox : context.containing;
+  // fixed 忽略 positioned 祖先；只有最近的 transform 祖先（padding box）或视口能当包含块。
+  const childFixedContaining = hasTransformContainingBlock(style)
+    ? paddingBox
+    : (context.fixedContaining ?? null);
+  const viewport = context.viewport || {
+    x: 0, y: 0,
+    w: Math.max(0, Number(context.ref && context.ref.w) || 0),
+    h: Math.max(0, Number(context.ref && context.ref.h) || 0)
+  };
 
   const flow = [];
   for (const child of node._children) {
@@ -2422,15 +2442,28 @@ function arrange(node, x, y, width, height, context) {
     }
     if (!child.visible) continue;
     const childPosition = String(layoutStyleOf(child).position || 'static');
-    if (childPosition === 'absolute' || childPosition === 'fixed') placeAbsolute(child, containing);
-    else flow.push(child);
+    if (childPosition === 'fixed') {
+      placeAbsolute(child, childFixedContaining || viewport, {
+        fixedContaining: childFixedContaining,
+        viewport
+      });
+    } else if (childPosition === 'absolute') {
+      placeAbsolute(child, containing, {
+        fixedContaining: childFixedContaining,
+        viewport
+      });
+    } else flow.push(child);
   }
 
   if (!flow.length) return;
 
   // `containerIsRoot` lets flex/grid know the viewport is standing in for an
   // auto-height root box, so that height must not be distributed as free space.
-  const childContext = { containing, ref: { w: inner.w, h: inner.h }, isRoot: false, containerIsRoot: context.isRoot === true, availableWidth: inner.w };
+  const childContext = {
+    containing, ref: { w: inner.w, h: inner.h }, isRoot: false,
+    containerIsRoot: context.isRoot === true, availableWidth: inner.w,
+    fixedContaining: childFixedContaining, viewport
+  };
   const display = outerDisplay(node);
   if (display === 'grid') layoutGrid(node, style, inner, flow, childContext);
   else if (display === 'flex') layoutFlex(node, style, inner, flow, childContext);
@@ -3095,7 +3128,9 @@ export function layoutTree(root, viewport) {
       containing: null,
       ref: { w: width, h: height },
       isRoot: true,
-      availableWidth: width
+      availableWidth: width,
+      fixedContaining: null,
+      viewport: { x: 0, y: 0, w: width, h: height }
     });
   } finally {
     measureCache = null;
