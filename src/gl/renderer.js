@@ -212,8 +212,9 @@ const GLYPH_BATCH_FRAGMENT = [
   "  outColor = vec4(sampled.rgb * u_tint.rgb, sampled.a * u_tint.a * u_opacity);",
   "}"
 ].join("\n");
-// SDF 原型（默认关闭）：从 R 通道距离重建覆盖率。与现行位图 shader 分开成独立程序，
-// 保证未开开关时完全沿用原 shader/字节输出，也避免 WebGL1 没开导数扩展时碰 fwidth。
+// SDF（仅 hybrid/all 且出现 sdf quad 时惰性编译）：从 R 通道距离重建覆盖率。
+// 与现行位图 shader 分开成独立程序，关闭时完全沿用原 shader/字节输出；
+// WebGL1 无 fwidth 时由 sdfGL1Fragment 提供固定 AA 变体。
 const GLYPH_SDF_BATCH_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
@@ -279,6 +280,15 @@ const SDF_TEXTURE_FRAGMENT = [
   "  outColor = vec4(u_tint.rgb, u_tint.a * cov * u_opacity);",
   "}"
 ].join("\n");
+// WebGL1 没有 fwidth：降级副本把 AA 宽度换成 JS 换算好的固定归一化值，
+// GL2 仍用 fwidth(dist) * u_sdf_aa（每个屏幕像素恒定 AA）。
+const sdfGL1Fragment = (source) => toGLSL1(
+  String(source).replace(
+    /float\s+aa\s*=\s*max\(fwidth\(dist\)\s*\*\s*u_sdf_aa,\s*0\.0001\);/,
+    "float aa = max(u_sdf_aa, 0.0001);"
+  ),
+  "fragment"
+);
 
 // backdrop-filter：把当前画面当背景，做两趟可分离高斯再贴回去。
 // Chrome 的 CSS blur(r) 用 sigma = r/2。
@@ -1943,8 +1953,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const texOrigin = gl.getUniformLocation(texProgram, "u_origin");
   const texCanvas = gl.getUniformLocation(texProgram, "u_canvas");
 
-  // SDF 原型渲染参数（仅 flag 开启后由 quad.sdf 触发；关闭时这些程序永不创建）。
-  const sdfShaderParams = (source) => {
+  // SDF 渲染参数（仅 flag 开启后由 quad.sdf 触发；关闭时这些程序永不创建）。
+  const gl2Context = typeof gl.blitFramebuffer === "function" && typeof gl.renderbufferStorageMultisample === "function";
+  const sdfShaderParams = (source, fixedScale = null) => {
     const raw = globalThis.__typoraGlyphSDF;
     const cfg = raw && typeof raw === "object" ? raw : {};
     const threshold = Number.isFinite(Number(cfg.threshold)) ? Number(cfg.threshold) : 0.5;
@@ -1953,6 +1964,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     // 小字号 SDF 源放大（如 12px × scale(4)）时，hinted 栅格笔画相对设计值偏粗；
     // 按世界变换尺度做温和收边，scale=1 不参与。默认系数由夹具 A/B 定，可 cfg.scaleBias 覆盖/置 0。
     const m = currentTransform && currentTransform.matrix;
+    let sx = 1;
+    let sy = 1;
     if (m) {
       const det = Math.abs(m[0] * m[3] - m[1] * m[2]);
       if (det > 1) {
@@ -1960,15 +1973,23 @@ export function createRectRenderer(gl, width, height, options = {}) {
         const factor = cfg.scaleBias != null && Number.isFinite(Number(cfg.scaleBias)) ? Number(cfg.scaleBias) : 0.043;
         if (factor > 0 && scale > 1.05) bias -= (scale - 1) * factor;
       }
+      sx = Math.hypot(Number(m[0]) || 0, Number(m[1]) || 0) || 1;
+      sy = Math.hypot(Number(m[2]) || 0, Number(m[3]) || 0) || 1;
     }
     let aa = Number(cfg.aa);
     if (!Number.isFinite(aa) || aa <= 0) aa = 0.75;
-    return { edge: threshold - bias / (2 * range), aa };
+    const glyphScale = fixedScale != null && Number(fixedScale) > 0
+      ? Number(fixedScale)
+      : (source && Number(source.sdfScale) > 0 ? Number(source.sdfScale) : 1);
+    // WebGL1 固定 AA：按 fwidth 的屏幕导数估算 1/(2*range*S*PS)*(1/sx+1/sy)；
+    // PS 是物理超采样倍率，GL2 的 fwidth 也按物理像素算，两者在 PS=1/2 下一致。
+    const fixedAA = aa / (2 * range * glyphScale * PS) * (1 / sx + 1 / sy);
+    return { edge: threshold - bias / (2 * range), aa, fixedAA: Math.max(0.0001, fixedAA) };
   };
   let sdfTexState = null;
   const ensureSdfTexProgram = () => {
     if (sdfTexState) return sdfTexState;
-    const sdfProgram = program(gl, VERTEX, SDF_TEXTURE_FRAGMENT);
+    const sdfProgram = program(gl, VERTEX, SDF_TEXTURE_FRAGMENT, sdfGL1Fragment(SDF_TEXTURE_FRAGMENT));
     sdfTexState = {
       program: sdfProgram,
       pos: gl.getAttribLocation(sdfProgram, "a_pos"),
@@ -2072,6 +2093,79 @@ export function createRectRenderer(gl, width, height, options = {}) {
     }
   };
 
+  // SDF 图集：单通道 1 字节/纹素（GL2 R8/RED，GL1 LUMINANCE），显存与上传量是 RGBA 位图图集的 1/4。
+  // 只用于 SDF 距离缓冲，绝不走 RGBA 画布转纹理路径。
+  const sdfFormat = gl2Context
+    ? { internal: gl.R8, format: gl.RED }
+    : { internal: gl.LUMINANCE, format: gl.LUMINANCE };
+  let sdfRegionScratch = null;
+  const withSdfStore = (upload) => {
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    try { upload(); } finally { gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4); }
+  };
+  const sdfDims = (sdfWidth, sdfHeight) => [
+    Math.max(1, Math.round(Number(sdfWidth) || 1)),
+    Math.max(1, Math.round(Number(sdfHeight) || 1))
+  ];
+  const createSdfTexture = (sdfWidth, sdfHeight, data) => {
+    const [w, h] = sdfDims(sdfWidth, sdfHeight);
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    withSdfStore(() => {
+      gl.texImage2D(gl.TEXTURE_2D, 0, sdfFormat.internal, w, h, 0, sdfFormat.format, gl.UNSIGNED_BYTE, data || new Uint8Array(w * h));
+    });
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    textureSizes.set(texture, { pixels: [w, h] });
+    return texture;
+  };
+  const updateSdfTexture = (texture, sdfWidth, sdfHeight, data) => {
+    if (!texture) return;
+    const [w, h] = sdfDims(sdfWidth, sdfHeight);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    withSdfStore(() => {
+      gl.texImage2D(gl.TEXTURE_2D, 0, sdfFormat.internal, w, h, 0, sdfFormat.format, gl.UNSIGNED_BYTE, data || new Uint8Array(w * h));
+    });
+    textureSizes.set(texture, { pixels: [w, h] });
+  };
+  const updateSdfTextureRegion = (texture, sdfWidth, sdfHeight, data, rect) => {
+    if (!texture || !data || !rect || !(rect[2] > 0) || !(rect[3] > 0)) return;
+    const [w, h] = sdfDims(sdfWidth, sdfHeight);
+    const meta = textureSizes.get(texture);
+    if (!meta || meta.pixels[0] !== w || meta.pixels[1] !== h) {
+      updateSdfTexture(texture, w, h, data);
+      return;
+    }
+    const x = Math.max(0, Math.floor(rect[0]));
+    const y = Math.max(0, Math.floor(rect[1]));
+    const rw = Math.min(w, Math.ceil(rect[0] + rect[2])) - x;
+    const rh = Math.min(h, Math.ceil(rect[1] + rect[3])) - y;
+    if (!(rw > 0 && rh > 0)) return;
+    let pixels;
+    if (x === 0 && rw === w) {
+      pixels = data.subarray(y * w, (y + rh) * w);
+    } else {
+      const need = rw * rh;
+      if (!sdfRegionScratch || sdfRegionScratch.length < need) sdfRegionScratch = new Uint8Array(need);
+      for (let row = 0; row < rh; row += 1) {
+        const src = (y + row) * w + x;
+        sdfRegionScratch.set(data.subarray(src, src + rw), row * rw);
+      }
+      pixels = sdfRegionScratch.subarray(0, need);
+    }
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    withSdfStore(() => {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, rw, rh, sdfFormat.format, gl.UNSIGNED_BYTE, pixels);
+    });
+  };
+
   // natural：源图的逻辑尺寸；clampRect：允许采样的源区间 [x0, y0, x1, y1]（边界，非中心）。
   // SVG 纹理按更高倍率光栅化后，纹素坐标要同比放大，crop 的语义仍保持逻辑尺寸。
   const fillTexture = (rect, texture, uv, options) => {
@@ -2110,7 +2204,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       gl.uniform4f(state.tint, sdfTint[0], sdfTint[1], sdfTint[2], sdfTint.length > 3 ? sdfTint[3] : 1);
       gl.uniform1f(state.opacity, currentOpacity);
       gl.uniform1f(state.edge, params.edge);
-      gl.uniform1f(state.aa, params.aa);
+      gl.uniform1f(state.aa, gl2Context ? params.aa : params.fixedAA);
       gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.uniform1i(state.sampler, TEX_BASE);
@@ -2189,7 +2283,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     return glyphBatchState;
   };
 
-  // SDF 字形批次（仅原型开启后有 sdf quad 时才惰性编译）。
+  // SDF 字形批次（仅出现 sdf quad 时惰性编译）。
   let glyphSdfBatchState = null;
   let glyphSdfBatchUnavailable = false;
   const ensureGlyphSdfBatch = () => {
@@ -2199,7 +2293,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       glyphSdfBatchUnavailable = true;
       return null;
     }
-    const glyphProgram = program(gl, GLYPH_BATCH_VERTEX, GLYPH_SDF_BATCH_FRAGMENT);
+    const glyphProgram = program(gl, GLYPH_BATCH_VERTEX, GLYPH_SDF_BATCH_FRAGMENT, sdfGL1Fragment(GLYPH_SDF_BATCH_FRAGMENT));
     const posLoc = gl.getAttribLocation(glyphProgram, "a_pos");
     const rectLoc = gl.getAttribLocation(glyphProgram, "a_rect");
     const uvLoc = gl.getAttribLocation(glyphProgram, "a_uvRect");
@@ -2264,7 +2358,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const drawFallback = () => {
       for (const quad of quads) {
         if (quad.sdf === true) {
-          fillTexture(quad.rect, texture, quad.uv, { tint: quad.color, sdf: true, sdfBias: quad.sdfBias, sdfRange: quad.sdfRange });
+          fillTexture(quad.rect, texture, quad.uv, { tint: quad.color, sdf: true, sdfBias: quad.sdfBias, sdfRange: quad.sdfRange, sdfScale: quad.sdfScale });
         } else {
           fillTexture(quad.rect, texture, quad.uv, { tint: quad.color });
         }
@@ -2337,9 +2431,17 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(state.sampler, TEX_BASE);
     if (sdf) {
-      const params = sdfShaderParams(quads[0]);
+      let batchScale = null;
+      if (!gl2Context) {
+        batchScale = 1;
+        for (const quad of quads) {
+          const s = Number(quad.sdfScale);
+          if (Number.isFinite(s) && s > batchScale) batchScale = s;
+        }
+      }
+      const params = sdfShaderParams(quads[0], batchScale);
       gl.uniform1f(state.edge, params.edge);
-      gl.uniform1f(state.aa, params.aa);
+      gl.uniform1f(state.aa, gl2Context ? params.aa : params.fixedAA);
     }
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, quads.length);
     gl.bindVertexArray(vao);
@@ -3942,6 +4044,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
     dispose() { return disposeGlObjects(gl); },
     updateTexture,
     updateTextureRegion,
+    createSdfTexture,
+    updateSdfTexture,
+    updateSdfTextureRegion,
     setBackgroundImages,
     createTexture,
     // options.skipBox / skipText：分阶段绘制用（块背景一遍、行内层含文字一遍）。

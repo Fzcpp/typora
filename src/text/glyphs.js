@@ -19,16 +19,34 @@ import { variantOf, applyVariantToCanvas, applyVariantToContext, NORMAL_VARIANT 
 export { variantOf, variantKeyOf } from "./measure.js";
 
 /**
- * SDF 原型开关（默认关闭）：globalThis.__typoraGlyphSDF。
- * - 真值/对象开启；对象可覆盖 { rasterScale, halo, range, threshold, bias, aa, sizeBias }。
- * - 关闭时 createGlyphAtlas/prepare/lineQuads 走原 RGBA 路径，输出逐字节不变。
+ * SDF 混合开关：globalThis.__typoraGlyphSDF（S1 生产语义默认混合自动）。
+ * - 未设置 = 混合自动：fontSize >= 24px 或世界矩阵轴向缩放 > 1 的普通文本走 SDF，
+ *   其余（小字、描边、阴影、background-clip:text、含 emoji 的整行）保持现行位图路径。
+ * - true/1/"on"/"all" = 强制全部可 SDF 文本（A/B 调试）；false/0/"off"/null = 强制关闭，
+ *   位图路径与现行输出逐字节一致。
+ * - 对象可覆盖 mode("hybrid"|"all"|"off")/enabled 及参数 { rasterScale, halo, range,
+ *   threshold, bias, alphaCut, aa, scaleBias, fontMinPx, scaleThreshold, sdfPage }。
  * - range 是距离场编码范围（逻辑 px），halo 是 cell 在字形四周额外预留的逻辑 px；
  *   threshold/aa/bias 由 renderer 端消费，bias 为正表示向外扩阈值（补细笔画）。
  */
 export function glyphSdfConfig() {
   const raw = globalThis.__typoraGlyphSDF;
-  if (!raw) return null;
-  return typeof raw === "object" ? raw : {};
+  // 生产语义：未设置 = 混合自动（fontSize>=24 或 transform scale>1 才走 SDF）；
+  // true/1 = 强制全部可 SDF 文本（原型/A-B 模式）；false/0/"off"/null = 强制关闭（现行位图路径）；
+  // 对象 = 参数覆盖（mode:"hybrid"|"all"|"off"；enabled:false 等价 off；enabled:true 等价 all）。
+  if (raw === undefined) return { mode: "hybrid" };
+  if (raw === false || raw === 0 || raw === null || raw === "0" || raw === "false" || raw === "off") return null;
+  if (raw === true || raw === 1 || raw === "1" || raw === "true" || raw === "on" || raw === "all") return { mode: "all" };
+  if (raw === "hybrid" || raw === "auto") return { mode: "hybrid" };
+  if (typeof raw === "object") {
+    if (raw.enabled === false || raw.mode === false || raw.mode === "off") return null;
+    let mode = "hybrid";
+    if (raw.mode === "all" || raw.mode === "force" || raw.mode === true) mode = "all";
+    else if (raw.mode === "hybrid" || raw.mode === "auto") mode = "hybrid";
+    else if (raw.enabled === true) mode = "all";
+    return { ...raw, mode };
+  }
+  return null;
 }
 
 /** 彩色 emoji 不能用单通道 SDF（否则会被染成单色剪影），整段回退位图路径。 */
@@ -41,12 +59,39 @@ export function glyphSdfTextEligible(text) {
   return true;
 }
 
+const fontSizePxOfStyle = (style) => {
+  const raw = style && style.fontSize;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  const text = String(raw == null ? "" : raw).trim();
+  const px = /^([\d.]+)px$/i.exec(text);
+  if (px) return Number(px[1]);
+  const value = Number.parseFloat(text);
+  return Number.isFinite(value) && value > 0 ? value : 16;
+};
+
+/** 2D CSS 矩阵 [a,b,c,d,e,f] 的轴向最大缩放（旋转/平移不影响，scale(4)=4）。 */
+export function glyphSdfScaleOf(matrix) {
+  if (!matrix || typeof matrix.length !== "number" || matrix.length < 4) return 1;
+  const sx = Math.hypot(Number(matrix[0]) || 0, Number(matrix[1]) || 0);
+  const sy = Math.hypot(Number(matrix[2]) || 0, Number(matrix[3]) || 0);
+  const scale = Math.max(sx, sy);
+  return Number.isFinite(scale) && scale > 0 ? scale : 1;
+}
+
 /** 某段文字是否走 SDF 主路径：描边/阴影/background-clip:text 等特殊路径保持原位图图集。 */
-export function glyphSdfEligible(style, stroke, shadow) {
-  if (!glyphSdfConfig()) return false;
+export function glyphSdfEligible(style, stroke, shadow, context = {}) {
+  const cfg = glyphSdfConfig();
+  if (!cfg) return false;
   if (stroke || shadow) return false;
   if (String((style && style.backgroundClip) || "").includes("text")) return false;
-  return true;
+  if (cfg.mode === "all") return true;
+  const fontPx = Number.isFinite(Number(context.fontPx)) ? Number(context.fontPx) : fontSizePxOfStyle(style);
+  const minPx = cfg.fontMinPx != null && Number.isFinite(Number(cfg.fontMinPx)) ? Number(cfg.fontMinPx) : 24;
+  if (fontPx >= minPx) return true;
+  const scale = context.matrix ? glyphSdfScaleOf(context.matrix)
+    : (Number.isFinite(Number(context.scale)) ? Number(context.scale) : 1);
+  const minScale = cfg.scaleThreshold != null && Number.isFinite(Number(cfg.scaleThreshold)) ? Number(cfg.scaleThreshold) : 1.001;
+  return scale > minScale;
 }
 
 const fontPxOf = (font) => {
@@ -66,7 +111,7 @@ const nowMs = () => (typeof performance !== "undefined" && performance && typeof
   ? performance.now()
   : Date.now();
 
-// Felzenszwalb-Huttenlocher 1D 平方距离变换（SDF 原型用；只在开启 SDF 时执行）。
+// Felzenszwalb-Huttenlocher 1D 平方距离变换（只在 SDF 路径执行）。
 const edt1d = (f, n, d, v, z) => {
   let k = 0;
   v[0] = 0;
@@ -94,15 +139,14 @@ const edt1d = (f, n, d, v, z) => {
   }
 };
 
-const edt2d = (seeds, w, h) => {
+// 可复用工作区的 2D 平方距离变换：由 alpha 直接取种，避免每 cell 分配多个 typed array。
+const edt2dFromAlpha = (data, w, h, seedInside, alphaCut, grid, f, d, v, z) => {
   const INF = 1000000000;
-  const grid = new Int32Array(w * h);
-  for (let i = 0; i < w * h; i += 1) grid[i] = seeds[i] ? 0 : INF;
-  const maxN = Math.max(w, h);
-  const f = new Int32Array(maxN);
-  const d = new Int32Array(maxN);
-  const v = new Int32Array(maxN);
-  const z = new Float64Array(maxN + 1);
+  const n = w * h;
+  for (let i = 0; i < n; i += 1) {
+    const inside = data[i * 4 + 3] >= alphaCut;
+    grid[i] = inside === seedInside ? 0 : INF;
+  }
   for (let x = 0; x < w; x += 1) {
     for (let y = 0; y < h; y += 1) f[y] = grid[y * w + x];
     edt1d(f, h, d, v, z);
@@ -114,33 +158,38 @@ const edt2d = (seeds, w, h) => {
     edt1d(f, w, d, v, z);
     for (let x = 0; x < w; x += 1) grid[off + x] = d[x];
   }
-  return grid;
 };
 
-/** 把 RGBA 字形 alpha 变成单通道有符号距离（编码进 R；G/B 同值便于肉眼查看，A=255）。 */
-const encodeSdfImage = (image, w, h, rasterScale, range, alphaCut = 128) => {
+/** 把字形 alpha 变成单通道有符号距离，直接写入 R8 图集缓冲（每 texel 1 字节）。 */
+const encodeSdfInto = (image, w, h, rasterScale, range, alphaCut, target, targetWidth, ox, oy, work) => {
   const n = w * h;
-  const data = image.data;
-  const insideSeeds = new Uint8Array(n);
-  const outsideSeeds = new Uint8Array(n);
-  for (let i = 0; i < n; i += 1) {
-    if (data[i * 4 + 3] >= alphaCut) insideSeeds[i] = 1;
-    else outsideSeeds[i] = 1;
+  const maxN = Math.max(w, h);
+  if (work.gridLen < n || work.maxN < maxN) {
+    work.gridLen = n;
+    work.maxN = maxN;
+    work.gridOut = new Int32Array(n);
+    work.gridIn = new Int32Array(n);
+    work.f = new Int32Array(maxN);
+    work.d = new Int32Array(maxN);
+    work.v = new Int32Array(maxN);
+    work.z = new Float64Array(maxN + 1);
   }
-  const dIn = edt2d(insideSeeds, w, h);
-  const dOut = edt2d(outsideSeeds, w, h);
+  const data = image.data;
+  const { gridOut, gridIn, f, d, v, z } = work;
+  edt2dFromAlpha(data, w, h, false, alphaCut, gridOut, f, d, v, z);
+  edt2dFromAlpha(data, w, h, true, alphaCut, gridIn, f, d, v, z);
   const denom = 2 * range;
-  for (let i = 0; i < n; i += 1) {
-    const inside = insideSeeds[i] === 1;
-    const dBacking = inside ? Math.sqrt(dOut[i]) - 0.5 : 0.5 - Math.sqrt(dIn[i]);
-    let norm = 0.5 + (dBacking / rasterScale) / denom;
-    if (norm < 0) norm = 0;
-    else if (norm > 1) norm = 1;
-    const byte = Math.round(norm * 255);
-    data[i * 4] = byte;
-    data[i * 4 + 1] = byte;
-    data[i * 4 + 2] = byte;
-    data[i * 4 + 3] = 255;
+  for (let y = 0; y < h; y += 1) {
+    const row = (oy + y) * targetWidth + ox;
+    for (let x = 0; x < w; x += 1) {
+      const i = y * w + x;
+      const inside = data[i * 4 + 3] >= alphaCut;
+      const dBacking = inside ? Math.sqrt(gridOut[i]) - 0.5 : 0.5 - Math.sqrt(gridIn[i]);
+      let norm = 0.5 + (dBacking / rasterScale) / denom;
+      if (norm < 0) norm = 0;
+      else if (norm > 1) norm = 1;
+      target[row + x] = Math.round(norm * 255);
+    }
   }
 };
 
@@ -483,14 +532,14 @@ export function clipPaintColor(style = {}) {
   return "#ffffff";
 }
 
-export function createGlyphAtlas(options = {}) {
-  let page = Math.max(256, options.page || DEFAULT_PAGE);
-  // SDF 原型开关只影响开启后的图集；关闭时 RAS/SDF_* 全不参与现有路径。
-  const sdf = glyphSdfConfig();
-  const SDF = !!sdf;
+function createGlyphAtlasCore(options = {}, kind = "bitmap") {
+  const isSdf = kind === "sdf";
+  const sdfSettings = glyphSdfConfig();
+  const sdf = isSdf ? (sdfSettings || { mode: "hybrid" }) : null;
   const SDF_RANGE = Math.max(1, Number(sdf && sdf.range) || 4);
   const SDF_HALO = Math.max(2, Number(sdf && sdf.halo) || 4);
   const SDF_PAD = PAD + SDF_HALO;
+  let page = Math.max(256, options.page || (isSdf ? 512 : DEFAULT_PAGE));
   // 二值化取种阈值：过高会丢 10px 小字细笔画（brick-breaker 的 Cascadia Code 曾断笔）；过低会把抗锯齿边算进字面。
   const sdfAlphaCutFor = (font) => {
     if (sdf && sdf.alphaCut != null && Number.isFinite(Number(sdf.alphaCut))) {
@@ -498,15 +547,19 @@ export function createGlyphAtlas(options = {}) {
     }
     return fontPxOf(font) <= 11 ? 64 : 128;
   };
-  // 栅格超采样：逻辑度量不变，画布后备按倍率放大并用 transform 缩放绘制坐标——
-  // 字形在图集里以 RAS 倍分辨率光栅化，UV 仍按逻辑页归一，渲染端放大到物理帧缓冲不再糊。
+  // 位图核心沿用现行 RAS（scene 传 renderScale）；SDF 核心独立取 2x 光栅并在单通道缓冲存距离。
   const baseRAS = Math.min(2, Math.max(1, Number(options.rasterScale) || 1));
-  const RAS = SDF ? Math.min(2, Math.max(baseRAS, Number(sdf.rasterScale) || 2)) : baseRAS;
+  const RAS = isSdf ? Math.min(2, Math.max(1, Number(sdf && sdf.rasterScale) || 2)) : baseRAS;
   const backingFor = (p) => Math.min(4096, Math.max(1, Math.round(p * RAS)));
+  let byteWidth = isSdf ? backingFor(page) : 0;
+  let byteHeight = byteWidth;
+  let bytes = isSdf ? new Uint8Array(byteWidth * byteHeight) : null;
+  let work = isSdf ? { gridLen: 0, maxN: 0, gridOut: null, gridIn: null, f: null, d: null, v: null, z: null } : null;
+  let lastVariantKey = null;
   const canvas = document.createElement("canvas");
-  canvas.width = backingFor(page);
-  canvas.height = backingFor(page);
-  // 图集画布必须挂进文档：脱离文档的 canvas 不吃元素上的 font-variant-numeric /
+  canvas.width = isSdf ? 1 : backingFor(page);
+  canvas.height = isSdf ? 1 : backingFor(page);
+  // 图集/草稿画布必须挂进文档：脱离文档的 canvas 不吃元素上的 font-variant-numeric /
   // font-feature-settings（实测「111」恒为比例宽），挂上并藏起来后 tabular 等字形才真。
   // 挂 <html> 而不是 body：从真 DOM 建树的判定链路只走 body 子树，不会把画布排进版式。
   try {
@@ -522,9 +575,10 @@ export function createGlyphAtlas(options = {}) {
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#ffffff";
+    if (isSdf) { lastVariantKey = null; return; }
     try { const s = backingFor(page) / page; ctx.setTransform(s, 0, 0, s, 0, 0); } catch { /* 无 transform 时按 1x 光栅 */ }
   };
-  resetContext();
+  if (!isSdf) resetContext();
 
   const cells = new Map();
   const metricCache = new Map();
@@ -549,7 +603,6 @@ export function createGlyphAtlas(options = {}) {
   let rowHeight = 0;
   let overflow = 0;
 
-  let lastVariantKey = null;
   const useFont = (font, letterSpacing, variant = NORMAL_VARIANT) => {
     const v = variant || NORMAL_VARIANT;
     // variant 变了要重设 ctx.font（元素样式只在设 font 时生效；同串直设实测也会重新应用）。
@@ -604,7 +657,7 @@ export function createGlyphAtlas(options = {}) {
 
   const cellFor = (font, letterSpacing, ch, bucket, fillRaw, strokeRaw, variant = NORMAL_VARIANT, wantSdf = false) => {
     const v = variant || NORMAL_VARIANT;
-    const useSdf = wantSdf === true && SDF && !strokeRaw;
+    const useSdf = isSdf && !strokeRaw;
     const fill = useSdf ? "#ffffff" : fillOf(fillRaw);
     const stroke = !useSdf && strokeRaw ? { width: Number(strokeRaw.width), color: fillOf(strokeRaw.color) } : null;
     // 描边以字形轮廓为中线向外扩 width/2：cell 要留出这一圈，否则会被裁掉半条边。
@@ -646,21 +699,29 @@ export function createGlyphAtlas(options = {}) {
     const offset = bucket / BUCKETS;
     const atX = penX + pad + offset;
     const atY = penY + pad + charAscent;
-    const scaleX = canvas.width / page;
-    const scaleY = canvas.height / page;
+    const scaleX = isSdf ? RAS : canvas.width / page;
+    const scaleY = isSdf ? RAS : canvas.height / page;
     if (useSdf) {
-      // SDF 原型：固定白字取样（不烘入文字色），把 alpha 光栅转成有符号距离写入 R 通道。
+      // SDF 核心：白字画进小尺寸草稿画布（不烘入文字色），EDT 写入 R8 距离缓冲。
       const sx = Math.round(penX * scaleX);
       const sy = Math.round(penY * scaleY);
       const sw = Math.round(width * scaleX);
       const sh = Math.round(height * scaleY);
-      ctx.clearRect(penX, penY, width, height);
+      if (canvas.width < sw || canvas.height < sh) {
+        canvas.width = Math.max(sw, 256);
+        canvas.height = Math.max(sh, 256);
+        lastVariantKey = null;
+        resetContext();
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, sw, sh);
+      ctx.setTransform(RAS, 0, 0, RAS, 0, 0);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(ch, atX, atY);
-      const image = ctx.getImageData(sx, sy, sw, sh);
+      useFont(font, letterSpacing, v);
+      ctx.fillText(ch, pad + offset, pad + charAscent);
+      const image = ctx.getImageData(0, 0, sw, sh);
       const sdfStart = probe ? nowMs() : 0;
-      encodeSdfImage(image, sw, sh, scaleX, SDF_RANGE, sdfAlphaCutFor(font));
-      ctx.putImageData(image, sx, sy);
+      encodeSdfInto(image, sw, sh, RAS, SDF_RANGE, sdfAlphaCutFor(font), bytes, byteWidth, sx, sy, work);
       if (probe) probe.sdfMs = (probe.sdfMs || 0) + (nowMs() - sdfStart);
     } else {
       // 顺序：先填充、后描边。Chrome 的 -webkit-text-stroke 把描边画在填充**之上**
@@ -688,23 +749,35 @@ export function createGlyphAtlas(options = {}) {
       cell.sdf = true;
       cell.range = SDF_RANGE;
     }
+    const backingW = isSdf ? byteWidth : canvas.width;
+    const backingH = isSdf ? byteHeight : canvas.height;
     markDirtyRect(
       Math.max(0, Math.floor(penX * scaleX)),
       Math.max(0, Math.floor(penY * scaleY)),
-      Math.min(canvas.width, Math.ceil((penX + width) * scaleX)),
-      Math.min(canvas.height, Math.ceil((penY + height) * scaleY))
+      Math.min(backingW, Math.ceil((penX + width) * scaleX)),
+      Math.min(backingH, Math.ceil((penY + height) * scaleY))
     );
     cells.set(key, cell);
     version += 1;
     penX += width;
     rowHeight = Math.max(rowHeight, height);
     if (probe) {
-      probe.cells = (probe.cells || 0) + 1;
-      probe.rasterMs = (probe.rasterMs || 0) + (nowMs() - cellStart);
-      probe.page = page;
-      probe.canvas = [canvas.width, canvas.height];
-      probe.usedHeight = penY + rowHeight;
-      probe.size = cells.size;
+      if (isSdf) {
+        probe.sdfCells = (probe.sdfCells || 0) + 1;
+        probe.sdfRasterMs = (probe.sdfRasterMs || 0) + (nowMs() - cellStart);
+        probe.sdfPage = page;
+        probe.sdfCanvas = [byteWidth, byteHeight];
+        probe.sdfUsedHeight = penY + rowHeight;
+        probe.sdfSize = cells.size;
+        probe.sdfBytes = byteWidth * byteHeight;
+      } else {
+        probe.cells = (probe.cells || 0) + 1;
+        probe.rasterMs = (probe.rasterMs || 0) + (nowMs() - cellStart);
+        probe.page = page;
+        probe.canvas = [canvas.width, canvas.height];
+        probe.usedHeight = penY + rowHeight;
+        probe.size = cells.size;
+      }
     }
     return cell;
   };
@@ -714,7 +787,7 @@ export function createGlyphAtlas(options = {}) {
   const prepared = new Set();
   const prepare = (font, letterSpacing, text, fill, stroke, variant = NORMAL_VARIANT, options = null) => {
     const v = variant || NORMAL_VARIANT;
-    const useSdf = !!(options && options.sdf) && SDF && !stroke;
+    const useSdf = isSdf && !stroke;
     const key = useSdf
       ? "sdf|" + font + "|" + (letterSpacing || "") + "|" + v.key + "|" + text
       : font + "|" + (letterSpacing || "") + "|" + v.key + "|" + fill + "|"
@@ -738,7 +811,7 @@ export function createGlyphAtlas(options = {}) {
    */
   const lineQuads = (font, letterSpacing, line, fill, stroke, variant = NORMAL_VARIANT, options = null) => {
     const v = variant || NORMAL_VARIANT;
-    const useSdf = !!(options && options.sdf) && SDF && !stroke;
+    const useSdf = isSdf && !stroke;
     const sdfCfg = useSdf ? (glyphSdfConfig() || {}) : null;
     const sdfBias = useSdf ? sdfBiasOfFont(font, sdfCfg) : 0;
     let sdfTint = null;
@@ -862,6 +935,7 @@ export function createGlyphAtlas(options = {}) {
             quad.sdf = true;
             quad.sdfRange = cell.range;
             quad.sdfBias = sdfBias;
+            quad.sdfScale = Math.max(glyphScale, glyphScaleY);
           }
           quads.push(quad);
         }
@@ -888,8 +962,27 @@ export function createGlyphAtlas(options = {}) {
 
   /** 清空图集重来：颜色进缓存键后 cell 数会成倍增长，溢出后要有一次重新光栅化的机会。 */
   const reset = () => {
-    // 上次真的溢出过、且还有增长空间：先把画布翻倍，否则清空后下一帧还会溢出，
+    // 上次真的溢出过、且还有增长空间：先把画布/缓冲翻倍，否则清空后下一帧还会溢出，
     // 变成每帧重新光栅化（图集越大越贵）。
+    if (isSdf) {
+      if (overflow > 0 && page < MAX_PAGE) {
+        page = Math.min(MAX_PAGE, page * 2);
+        byteWidth = backingFor(page);
+        byteHeight = byteWidth;
+        bytes = new Uint8Array(byteWidth * byteHeight);
+      }
+      cells.clear();
+      prepared.clear();
+      lastVariantKey = null;
+      penX = 0;
+      penY = 0;
+      rowHeight = 0;
+      overflow = 0;
+      version += 1;
+      dirtyRect = null;
+      fullDirty = true;
+      return;
+    }
     if (overflow > 0 && page < MAX_PAGE) {
       page = Math.min(MAX_PAGE, page * 2);
       canvas.width = backingFor(page);
@@ -911,6 +1004,9 @@ export function createGlyphAtlas(options = {}) {
 
   return {
     canvas,
+    get width() { return isSdf ? byteWidth : canvas.width; },
+    get height() { return isSdf ? byteHeight : canvas.height; },
+    get data() { return isSdf ? bytes : null; },
     get page() { return page; },
     metrics,
     prepare,
@@ -928,8 +1024,8 @@ export function createGlyphAtlas(options = {}) {
       const upload = {
         version,
         full: fullDirty,
-        width: canvas.width,
-        height: canvas.height,
+        width: isSdf ? byteWidth : canvas.width,
+        height: isSdf ? byteHeight : canvas.height,
         rect: dirtyRect ? [dirtyRect[0], dirtyRect[1], dirtyRect[2] - dirtyRect[0], dirtyRect[3] - dirtyRect[1]] : null
       };
       dirtyRect = null;
@@ -938,17 +1034,79 @@ export function createGlyphAtlas(options = {}) {
     },
     /** 已用区域（像素）：用来判断 2048² 是否过大、能否缩到 1024²。 */
     get usage() {
-      const value = { page, usedHeight: penY + rowHeight, penX, rowHeight };
+      const value = isSdf
+        ? { page, usedHeight: penY + rowHeight, penX, rowHeight, width: byteWidth, height: byteHeight, bytes: byteWidth * byteHeight }
+        : { page, usedHeight: penY + rowHeight, penX, rowHeight };
       const probe = globalThis.__typoraGlyphAtlasProbe;
       if (probe) {
-        probe.page = page;
-        probe.canvas = [canvas.width, canvas.height];
-        probe.usedHeight = value.usedHeight;
-        probe.penX = penX;
-        probe.size = cells.size;
+        if (isSdf) {
+          probe.sdfPage = page;
+          probe.sdfCanvas = [byteWidth, byteHeight];
+          probe.sdfUsedHeight = value.usedHeight;
+          probe.sdfPenX = penX;
+          probe.sdfSize = cells.size;
+          probe.sdfBytes = byteWidth * byteHeight;
+        } else {
+          probe.page = page;
+          probe.canvas = [canvas.width, canvas.height];
+          probe.usedHeight = value.usedHeight;
+          probe.penX = penX;
+          probe.size = cells.size;
+        }
       }
       return value;
     },
     get version() { return version; }
+  };
+}
+
+/**
+ * 生产图集管理器：位图核心始终按现行路径工作；SDF 核心只在首次 prepare SDF 文本时惰性创建，
+ * 整体是 R8/LUMINANCE 单通道缓冲（不再分配 RGBA 画布），大幅降低混合模式的碎片内存。
+ */
+export function createGlyphAtlas(options = {}) {
+  const bitmap = createGlyphAtlasCore(options, "bitmap");
+  let sdfAtlas = null;
+  const ensureSdf = () => {
+    if (sdfAtlas) return sdfAtlas;
+    const cfg = glyphSdfConfig() || {};
+    // 1024 逻辑页（RAS=2 → 2048² R8，单通道 4MB/份）：混合页几次 ≥24px 换行就可能超过
+    // 512 逻辑页（1024²，1MB/份）容量；512 页会在首屏溢出并丢掉后半字形，重置翻倍又要重光栅。
+    // 单通道 2048² 的 CPU+GPU 合计 8MB，仍是原型 RGBA 2048²（16MB×2）的 1/4；溢出再翻到 2048 页。
+    const sdfPage = Number(cfg.sdfPage) > 0 ? Number(cfg.sdfPage)
+      : (Number(options.sdfPage) > 0 ? Number(options.sdfPage) : 1024);
+    sdfAtlas = createGlyphAtlasCore({ ...options, page: sdfPage }, "sdf");
+    return sdfAtlas;
+  };
+  const useSdf = (opts) => !!(opts && opts.sdf) && glyphSdfConfig() !== null;
+  return {
+    bitmap,
+    get sdf() { return sdfAtlas; },
+    get canvas() { return bitmap.canvas; },
+    get page() { return bitmap.page; },
+    metrics: (...args) => bitmap.metrics(...args),
+    measure: (...args) => bitmap.measure(...args),
+    fit: (...args) => bitmap.fit(...args),
+    prepare(font, letterSpacing, text, fill, stroke, variant = NORMAL_VARIANT, opts = null) {
+      if (useSdf(opts) && !stroke) ensureSdf().prepare(font, letterSpacing, text, fill, stroke, variant, opts);
+      else bitmap.prepare(font, letterSpacing, text, fill, stroke, variant);
+    },
+    lineQuads(font, letterSpacing, line, fill, stroke, variant = NORMAL_VARIANT, opts = null) {
+      if (useSdf(opts) && !stroke) return ensureSdf().lineQuads(font, letterSpacing, line, fill, stroke, variant, opts);
+      return bitmap.lineQuads(font, letterSpacing, line, fill, stroke, variant);
+    },
+    reset() {
+      bitmap.reset();
+      if (sdfAtlas) sdfAtlas.reset();
+    },
+    get overflow() { return bitmap.overflow + (sdfAtlas ? sdfAtlas.overflow : 0); },
+    get size() { return bitmap.size + (sdfAtlas ? sdfAtlas.size : 0); },
+    get version() { return bitmap.version * 1000003 + (sdfAtlas ? sdfAtlas.version : 0); },
+    takeUpload() { return bitmap.takeUpload(); },
+    get usage() {
+      const base = bitmap.usage;
+      const sdf = sdfAtlas ? sdfAtlas.usage : null;
+      return { ...base, bitmap: base, sdf };
+    }
   };
 }

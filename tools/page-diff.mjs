@@ -48,13 +48,19 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ?
 const shots = {};
 // --baseline：两边都取原版，量「同一页面两次加载」的噪声（3D 场景在动的话这里会给出下限）。
 const baseline = argv.includes("--baseline");
-// SDF 原型 A/B（默认关闭）：TYPORA_GLYPH_SDF=1 或 JSON 配置，只注入 typora 侧页面。
-const sdfRaw = process.env.TYPORA_GLYPH_SDF;
-const sdfValue = (() => {
-  if (!sdfRaw) return null;
-  if (sdfRaw === "1") return true;
-  try { return JSON.parse(sdfRaw); } catch { return true; }
-})();
+// SDF 开关（默认不注入 = 混合自动）：0/off/false 强制关闭，1/true/on/all 强制全量，
+// hybrid/auto 显式混合，其余按 JSON（对象可覆盖阈值等参数）。
+const parseSdfSwitch = (raw) => {
+  if (raw == null || String(raw).trim() === "") return null;
+  const text = String(raw).trim();
+  const lower = text.toLowerCase();
+  if (lower === "0" || lower === "off" || lower === "false") return false;
+  if (lower === "1" || lower === "true" || lower === "on" || lower === "all" || lower === "force") return true;
+  if (lower === "hybrid" || lower === "auto") return "hybrid";
+  try { return JSON.parse(text); } catch { return text; }
+};
+// SDF 开关：只注入 typora 侧页面；默认不注入 = 引擎的混合自动策略。
+const sdfValue = parseSdfSwitch(process.env.TYPORA_GLYPH_SDF);
 const initTyporaPage = async (page, label) => {
   if (label !== "typora") return;
   if (argv.includes("--skip-text")) {

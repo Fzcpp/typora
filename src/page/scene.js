@@ -137,6 +137,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   const atlas = createGlyphAtlas({ rasterScale: Math.min(2, Math.max(1, Number(rasterScale) || 1)) });
   let textTexture = null;
   let textTextureVersion = -1;
+  let sdfTexture = null;
+  let sdfTextureVersion = -1;
   const imageCache = new Map();
   const canvasTextures = new Map();
   // 静态 UI 的绘制清单跨帧复用：只有树里出现脏标记时才重新收集样式/文字/变换。
@@ -542,7 +544,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           const shadow = textShadowOf(style);
           const shadowStroke = null;
           const variant = variantOf(style);
-          let sdf = glyphSdfEligible(style, stroke, shadow);
+          let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: world });
           const planned = [];
           for (const line of lines) {
             // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
@@ -781,10 +783,16 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const shadow = textShadowOf(style);
       const shadowStroke = null;
       const variant = variantOf(style);
-      let sdf = glyphSdfEligible(style, stroke, shadow);
+      let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: item.transform && item.transform.matrix });
       const own = ownTextOf(node);
+      if (sdf) {
+        for (const line of node.lines || []) {
+          const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
+          if (!glyphSdfTextEligible(applyTextTransform(raw, style.textTransform))) { sdf = false; break; }
+        }
+      }
       const key = textKeyOf(style, node);
-      if (entry.key === key) return; // 文字、样式与行盒都没变，字形计划直接复用
+      if (entry.key === key && entry.sdf === sdf) return; // 文字、样式与行盒都没变，字形计划直接复用
       const planned = [];
       for (const line of node.lines || []) {
         const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
@@ -999,32 +1007,72 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 单这一项就能吃掉几毫秒，而绝大多数帧的图集没有任何变化。
     if (textPlan.length) {
       const uploadProbe = globalThis.__typoraGlyphUploadProbe;
+      const bitmapAtlas = atlas.bitmap;
       if (!textTexture) {
-        textTexture = renderer.createTexture(atlas.canvas);
-        textTextureVersion = atlas.version;
-        if (typeof atlas.takeUpload === "function") atlas.takeUpload();
-        if (uploadProbe && typeof uploadProbe === "object") {
-          uploadProbe.full = (uploadProbe.full || 0) + 1;
-          uploadProbe.bytes = (uploadProbe.bytes || 0) + atlas.canvas.width * atlas.canvas.height * 4;
-        }
-      } else if (textTextureVersion !== atlas.version) {
-        const upload = typeof atlas.takeUpload === "function" ? atlas.takeUpload() : null;
-        const forceFull = globalThis.__typoraDisableGlyphAtlasPartialUpload === true;
-        if (!upload || upload.full || !upload.rect || forceFull) {
-          renderer.updateTexture(textTexture, atlas.canvas);
+        if (bitmapAtlas.size > 0 || !atlas.sdf) {
+          textTexture = renderer.createTexture(bitmapAtlas.canvas);
+          textTextureVersion = bitmapAtlas.version;
+          bitmapAtlas.takeUpload();
           if (uploadProbe && typeof uploadProbe === "object") {
             uploadProbe.full = (uploadProbe.full || 0) + 1;
-            uploadProbe.bytes = (uploadProbe.bytes || 0) + atlas.canvas.width * atlas.canvas.height * 4;
+            uploadProbe.bytes = (uploadProbe.bytes || 0) + bitmapAtlas.canvas.width * bitmapAtlas.canvas.height * 4;
+          }
+        }
+      } else if (textTextureVersion !== bitmapAtlas.version) {
+        const upload = bitmapAtlas.takeUpload();
+        const forceFull = globalThis.__typoraDisableGlyphAtlasPartialUpload === true;
+        if (!upload || upload.full || !upload.rect || forceFull) {
+          renderer.updateTexture(textTexture, bitmapAtlas.canvas);
+          if (uploadProbe && typeof uploadProbe === "object") {
+            uploadProbe.full = (uploadProbe.full || 0) + 1;
+            uploadProbe.bytes = (uploadProbe.bytes || 0) + bitmapAtlas.canvas.width * bitmapAtlas.canvas.height * 4;
           }
         } else {
-          renderer.updateTextureRegion(textTexture, atlas.canvas, upload.rect);
+          renderer.updateTextureRegion(textTexture, bitmapAtlas.canvas, upload.rect);
           if (uploadProbe && typeof uploadProbe === "object") {
             uploadProbe.region = (uploadProbe.region || 0) + 1;
             uploadProbe.regionPixels = (uploadProbe.regionPixels || 0) + upload.rect[2] * upload.rect[3];
             uploadProbe.bytes = (uploadProbe.bytes || 0) + upload.rect[2] * upload.rect[3] * 4;
           }
         }
-        textTextureVersion = atlas.version;
+        textTextureVersion = bitmapAtlas.version;
+      }
+      const sdfAtlas = atlas.sdf;
+      if (sdfAtlas && sdfAtlas.size > 0) {
+        if (!sdfTexture) {
+          sdfTexture = renderer.createSdfTexture(sdfAtlas.width, sdfAtlas.height, sdfAtlas.data);
+          sdfTextureVersion = sdfAtlas.version;
+          sdfAtlas.takeUpload();
+          if (uploadProbe && typeof uploadProbe === "object") {
+            uploadProbe.full = (uploadProbe.full || 0) + 1;
+            uploadProbe.bytes = (uploadProbe.bytes || 0) + sdfAtlas.width * sdfAtlas.height;
+            uploadProbe.sdfFull = (uploadProbe.sdfFull || 0) + 1;
+            uploadProbe.sdfBytes = (uploadProbe.sdfBytes || 0) + sdfAtlas.width * sdfAtlas.height;
+          }
+        } else if (sdfTextureVersion !== sdfAtlas.version) {
+          const upload = sdfAtlas.takeUpload();
+          const forceFull = globalThis.__typoraDisableGlyphAtlasPartialUpload === true;
+          if (!upload || upload.full || !upload.rect || forceFull) {
+            renderer.updateSdfTexture(sdfTexture, sdfAtlas.width, sdfAtlas.height, sdfAtlas.data);
+            if (uploadProbe && typeof uploadProbe === "object") {
+              uploadProbe.full = (uploadProbe.full || 0) + 1;
+              uploadProbe.bytes = (uploadProbe.bytes || 0) + sdfAtlas.width * sdfAtlas.height;
+              uploadProbe.sdfFull = (uploadProbe.sdfFull || 0) + 1;
+              uploadProbe.sdfBytes = (uploadProbe.sdfBytes || 0) + sdfAtlas.width * sdfAtlas.height;
+            }
+          } else {
+            renderer.updateSdfTextureRegion(sdfTexture, sdfAtlas.width, sdfAtlas.height, sdfAtlas.data, upload.rect);
+            if (uploadProbe && typeof uploadProbe === "object") {
+              uploadProbe.region = (uploadProbe.region || 0) + 1;
+              uploadProbe.regionPixels = (uploadProbe.regionPixels || 0) + upload.rect[2] * upload.rect[3];
+              uploadProbe.bytes = (uploadProbe.bytes || 0) + upload.rect[2] * upload.rect[3];
+              uploadProbe.sdfRegion = (uploadProbe.sdfRegion || 0) + 1;
+              uploadProbe.sdfRegionPixels = (uploadProbe.sdfRegionPixels || 0) + upload.rect[2] * upload.rect[3];
+              uploadProbe.sdfBytes = (uploadProbe.sdfBytes || 0) + upload.rect[2] * upload.rect[3];
+            }
+          }
+          sdfTextureVersion = sdfAtlas.version;
+        }
       }
     }
     // 外部驱动的画布（three.js 的 #stage）：它的内容每帧都在变，但我们收不到 DOM 改动，
@@ -1060,7 +1108,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
       }
       const decorations = textDecorationsOf(style, entry.lines);
-      item._glyphs = { texture: textTexture, quads, shadows, decorations, clips: item.clipChain };
+      const texture = entry.sdf ? sdfTexture : textTexture;
+      item._glyphs = { texture, quads, shadows, decorations, clips: item.clipChain };
       return item._glyphs;
     };
 

@@ -87,6 +87,44 @@ for (const node of golden.nodes) {
   }
 }
 
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+const compose = (a, b) => [
+  a[0] * b[0] + a[2] * b[1],
+  a[1] * b[0] + a[3] * b[1],
+  a[0] * b[2] + a[2] * b[3],
+  a[1] * b[2] + a[3] * b[3],
+  a[0] * b[4] + a[2] * b[5] + a[4],
+  a[1] * b[4] + a[3] * b[5] + a[5]
+];
+const aboutOrigin = (matrix, origin, layout) => {
+  const ox = layout[0] + origin[0];
+  const oy = layout[1] + origin[1];
+  return [
+    matrix[0], matrix[1], matrix[2], matrix[3],
+    matrix[4] + ox - matrix[0] * ox - matrix[2] * oy,
+    matrix[5] + oy - matrix[1] * ox - matrix[3] * oy
+  ];
+};
+// 文字计划的混合判定需要节点世界矩阵（祖先 transform 合成，含旋转/缩放）；
+// 与下方 paint() 的 world 计算同源同序。
+const nodesByPath = new Map(golden.nodes.map((node) => [node.path, node]));
+const worldCache = new Map();
+const worldOfNode = (node) => {
+  const cached = worldCache.get(node.path);
+  if (cached) return cached;
+  const pseudoAt = node.path.indexOf("::");
+  const parentPath = pseudoAt >= 0
+    ? node.path.slice(0, pseudoAt)
+    : (node.path.includes("/") ? node.path.slice(0, node.path.lastIndexOf("/")) : null);
+  const parent = parentPath ? nodesByPath.get(parentPath) : null;
+  const parentWorld = parent ? worldOfNode(parent) : IDENTITY;
+  const geometry = node.layout || node.rect || [0, 0, 0, 0];
+  const own = node.matrix ? aboutOrigin(node.matrix, node.origin || [0, 0], geometry) : IDENTITY;
+  const world = compose(parentWorld, own);
+  worldCache.set(node.path, world);
+  return world;
+};
+
 // 文字：先按所有行把字形光栅化进图集、一次上传，再逐行算贴块。
 // 贴块坐标是页面坐标，画的时候叠在节点的 world matrix 里，所以变换/裁剪/opacity 都自动生效。
 const atlas = createGlyphAtlas();
@@ -147,6 +185,8 @@ for (const node of golden.nodes) {
   } else {
     groups.push({ style: baseStyle, lines: node.lines });
   }
+  const world = worldOfNode(node);
+  const plans = [];
   for (const group of groups) {
     const style = group.style;
     const font = fontOf(style);
@@ -159,16 +199,28 @@ for (const node of golden.nodes) {
     const shadow = textShadowOf(style);
     const shadowStroke = null;
     const variant = variantOf(style);
-    const sdf = glyphSdfEligible(style, stroke, shadow) && lines.every((line) => glyphSdfTextEligible(line.text));
-    textPlan.push({ node, style, font, spacing, variant, fill, stroke, shadow, shadowStroke, sdf, lines });
-    for (const line of lines) {
-      if (sdf) atlas.prepare(font, spacing, line.text, fill, stroke, variant, { sdf: true });
-      else atlas.prepare(font, spacing, line.text, fill, stroke, variant);
-      if (shadow) atlas.prepare(font, spacing, line.text, shadow.fill, shadowStroke, variant);
+    const eligible = lines.length > 0
+      && glyphSdfEligible(style, stroke, shadow, { matrix: world })
+      && lines.every((line) => glyphSdfTextEligible(line.text));
+    plans.push({ style, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines, eligible });
+  }
+  // 同一节点（含 ::first-line 分组）共用一条纹理：任一分组不能走 SDF 时整节点回退位图。
+  const nodeSdf = plans.length > 0 && plans.every((plan) => plan.eligible);
+  for (const plan of plans) {
+    for (const line of plan.lines) {
+      if (nodeSdf) atlas.prepare(plan.font, plan.spacing, line.text, plan.fill, plan.stroke, plan.variant, { sdf: true });
+      else atlas.prepare(plan.font, plan.spacing, line.text, plan.fill, plan.stroke, plan.variant);
+      if (plan.shadow) atlas.prepare(plan.font, plan.spacing, line.text, plan.shadow.fill, plan.shadowStroke, plan.variant);
     }
+    textPlan.push({ node, ...plan, sdf: nodeSdf });
   }
 }
-const textTexture = textPlan.length ? renderer.createTexture(atlas.canvas) : null;
+const bitmapAtlas = atlas.bitmap;
+const sdfAtlas = atlas.sdf;
+const bitmapTexture = bitmapAtlas.size > 0 ? renderer.createTexture(bitmapAtlas.canvas) : null;
+const sdfTexture = sdfAtlas && sdfAtlas.size > 0
+  ? renderer.createSdfTexture(sdfAtlas.width, sdfAtlas.height, sdfAtlas.data)
+  : null;
 const shape = [];
 for (const entry of textPlan) {
   const quads = [];
@@ -194,7 +246,7 @@ for (const entry of textPlan) {
     existing.shadows.push(...shadows);
     existing.decorations.push(...decorations);
   } else {
-    textQuads.set(entry.node.path, { texture: textTexture, quads, shadows, decorations });
+    textQuads.set(entry.node.path, { texture: entry.sdf ? sdfTexture : bitmapTexture, quads, shadows, decorations });
   }
 }
 if (atlas.overflow) console.warn("[typora] 字形图集溢出 " + atlas.overflow + " 块");
@@ -301,24 +353,6 @@ const backdropRadiusOf = (item) => {
   return Number.isFinite(radius) && radius > 0 ? radius : 0;
 };
 
-const IDENTITY = [1, 0, 0, 1, 0, 0];
-const compose = (a, b) => [
-  a[0] * b[0] + a[2] * b[1],
-  a[1] * b[0] + a[3] * b[1],
-  a[0] * b[2] + a[2] * b[3],
-  a[1] * b[2] + a[3] * b[3],
-  a[0] * b[4] + a[2] * b[5] + a[4],
-  a[1] * b[4] + a[3] * b[5] + a[5]
-];
-const aboutOrigin = (matrix, origin, layout) => {
-  const ox = layout[0] + origin[0];
-  const oy = layout[1] + origin[1];
-  return [
-    matrix[0], matrix[1], matrix[2], matrix[3],
-    matrix[4] + ox - matrix[0] * ox - matrix[2] * oy,
-    matrix[5] + oy - matrix[1] * ox - matrix[3] * oy
-  ];
-};
 const isPositioned = (node) => {
   const position = String((node.style || {}).position || "static");
   return position === "relative" || position === "absolute" || position === "fixed" || position === "sticky";
