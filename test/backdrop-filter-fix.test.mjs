@@ -51,6 +51,9 @@ function createFakeGl() {
       events.push({ type: "bindFramebuffer", kind, fb });
     },
     clear(mask) { events.push({ type: "clear", mask, fb: state.drawFb }); },
+    copyTexSubImage2D(...args) {
+      events.push({ type: "copyTexSubImage2D", args, fb: state.readFb || state.drawFb });
+    },
     drawArrays(mode, first, count) {
       events.push({ type: "drawArrays", mode, first, count, program: state.program, fb: state.drawFb });
     }
@@ -149,6 +152,57 @@ test("backdrop 在 opacity 组内、按片元屏幕坐标取样，并先于背�
   renderer.present();
   const alphaUniforms = gl.__events.filter((event) => event.type === "uniform" && event.name === "u_opacity");
   assert.ok(alphaUniforms.some((event) => Math.abs(event.args[0] - 0.32) < 1e-6), "组合成应乘 0.32");
+});
+
+test("连续 backdrop 元素各自刷新快照，不再复用首块之前的旧画面", () => {
+  const gl = createFakeGl();
+  const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+  renderer.clear([0, 0, 0, 1]);
+  gl.__events.length = 0;
+  const panelStyle = { backgroundColor: "rgb(45, 108, 223)" };
+  const glassStyle = { backgroundColor: "rgba(255, 255, 255, 0.22)", backdropFilter: "blur(8px)" };
+  const opts = { skipOwnOpacity: true, groupChain: [] };
+  renderer.draw([10, 10, 30, 20], panelStyle, null, null, identityTransform, null, opts);
+  renderer.draw([14, 14, 22, 12], glassStyle, null, null, identityTransform, null, { ...opts, backdrop: 8 });
+  renderer.draw([60, 40, 30, 20], panelStyle, null, null, identityTransform, null, opts);
+  renderer.draw([64, 44, 22, 12], glassStyle, null, null, identityTransform, null, { ...opts, backdrop: 8 });
+  const copies = gl.__events.filter((event) => event.type === "copyTexSubImage2D");
+  assert.equal(copies.length, 2, "每个 backdrop 绘制都应基于当下画面重新取快照");
+});
+
+test("祖先 opacity 组内 backdrop 从组目标取快照，而不是主缓冲", () => {
+  const gl = createFakeGl();
+  const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+  renderer.clear([0, 0, 0, 1]);
+  const mainFb = gl.__state.drawFb;
+  const chain = [{ kind: "opacity", key: "wrap", value: 0.55 }];
+  const panelStyle = { backgroundColor: "rgb(45, 108, 223)" };
+  const glassStyle = { backgroundColor: "rgba(255, 255, 255, 0.22)", backdropFilter: "blur(8px)" };
+  renderer.draw([10, 10, 60, 40], panelStyle, null, null, identityTransform, null, { skipOwnOpacity: true, groupChain: chain });
+  const groupFb = gl.__state.drawFb;
+  assert.ok(groupFb && groupFb !== mainFb, "祖先 opacity 应切进组目标");
+  gl.__events.length = 0;
+  renderer.draw([14, 24, 48, 20], glassStyle, null, null, identityTransform, null, { skipOwnOpacity: true, groupChain: chain, backdrop: 8 });
+  const copy = gl.__events.find((event) => event.type === "copyTexSubImage2D");
+  assert.ok(copy, "backdrop 应拷贝当前组目标画面");
+  assert.equal(copy.fb, groupFb, "opacity 组的 backdrop root 只含组内已绘内容，应从组目标取快照");
+  const blitProgram = shadowBlitProgramOf(gl);
+  assert.equal(lastBlitDraw(gl, blitProgram).fb, groupFb, "模糊层仍贴回组目标");
+});
+
+test("元素自身 opacity 的 ownGroup 使用外层 baseTarget 取快照，避免采到空的 ownGroup", () => {
+  const gl = createFakeGl();
+  const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+  renderer.clear([0, 0, 0, 1]);
+  const mainFb = gl.__state.drawFb;
+  gl.__events.length = 0;
+  renderer.draw(slotRect, slotStyle, null, null, identityTransform, null, { backdrop: 8 });
+  const copy = gl.__events.find((event) => event.type === "copyTexSubImage2D");
+  assert.ok(copy, "backdrop 应取快照");
+  assert.equal(copy.fb, mainFb, "自身 opacity 的 backdrop 应采样外层 baseTarget");
+  const blitProgram = shadowBlitProgramOf(gl);
+  const blitDraw = lastBlitDraw(gl, blitProgram);
+  assert.ok(blitDraw && blitDraw.fb !== mainFb, "模糊层应画进元素 ownGroup，再整体乘 opacity");
 });
 
 test("backdrop 遵循元素世界变换：translateX(-50%) 不再把模糊贴到未变换布局坐标", () => {
