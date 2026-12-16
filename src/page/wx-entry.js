@@ -14,6 +14,12 @@ import { startTypora } from "./boot.js";
 export async function startWxGame(options = {}) {
   const wx = options.wx || globalThis.wx;
   if (!wx) throw new Error("[wx-entry] 没有 wx 对象（不在小游戏环境？）");
+  // 微信真机 WebGL 不兑现 UNPACK_SKIP_PIXELS/UNPACK_SKIP_ROWS（传了被忽略），
+  // 字形图集按脏矩形 texSubImage2D 时会把 glyph 写到错误偏移，表现为整页文字糊/串字
+  // （桌面模拟器正常、真机必现）。小游戏端退回整图上传；网页端继续用局部上传优化。
+  if (globalThis.__typoraDisableGlyphAtlasPartialUpload === undefined) {
+    globalThis.__typoraDisableGlyphAtlasPartialUpload = true;
+  }
   // 同进程切换的代次令牌：平台、全局定时器包装、boot 三方共用同一对象；
   // boot.stop() 置 stopped 后本代一切回调失效。单游戏构建也会拿到自己的令牌（永不触发）。
   const bootToken = options.bootToken || { stopped: false };

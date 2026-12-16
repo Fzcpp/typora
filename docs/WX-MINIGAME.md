@@ -1,12 +1,12 @@
 # 微信小游戏适配手册（2026-12-16 更新）
 
-> **当前状态（2026-12-16）**：最新完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**，三款 wx-smoke PASS。`minigame-1` 已同步 Typora `7b29000` 运行时与当前内核；微信开发者工具模拟器完成 lobby → 皇室战争标题 → 卡组 → 对战冒烟（console error 为空）。WechatIDE：client `dsh`、`versionRelation=equal`、`loginExpired=false`。临时诊断与纹理上传实验均已撤除；游戏源码未改。
+> **当前状态（2026-12-16）**：最新完整门 `full-2026-12-16T05-12-06-820Z.json` **27/27（830.9s）**，三款 wx-smoke PASS（均 `glyph full-atlas=true`）。`minigame-1` 已同步最新 Typora 运行时（SHA-256 `D8B313C45EADD3C2…`）与当前内核；微信开发者工具模拟器完成 lobby → 皇室战争标题 → 战斗卡组 → 返回大厅冒烟（标题 UI/内联 SVG/卡面恢复，console 无 TypeError/RET_NOT_EXISTS）。WechatIDE：client `dsh`、`versionRelation=equal`、`loginExpired=false`。临时诊断与纹理上传实验均已撤除；游戏源码未改。
 > **直绘真机图标丢失已定位并修复：不可信的 null 索引缓冲不得回写 VAO。完整记录见 `WX-DIRECT-ICON-ISSUE.md`。**
 > 本文记录打包管线、浏览器 mock 与真实 wx 的关键差异、逐项踩坑根因和真机冒烟清单；真机性能与最新模拟器读数见 `WX-PERFORMANCE.md`，同步步骤见 `MINIGAME-1-SYNC.md`。
 > **改 wx 入口（`src/page/boot.js`、`wx-globals.js`、`compat/src/platform/wx.js`）、
 > `tools/build-wx.mjs` / `tools/build-collection.mjs` 或 compat 的 canvas/GL 补丁前先读一遍，改完按第 5 节清单验证。**
 
-> **交接状态（2026-12-16）**：最新完整门 `verify-output/performance/full-2026-12-15T15-27-54-565Z.json`（26/26）；WechatIDE `loginExpired=false`，本轮已用它验证新同步的 `minigame-1` 皇室战争模拟器主路径（console error 为空）。同步细节、哈希、回滚和后续步骤见 `MINIGAME-1-SYNC.md`；最新改动与未决项见 `PERF-HANDOFF-2026-12-15.md` 与 `RENDER-PERF-GOAL.md`。
+> **交接状态（2026-12-16）**：最新完整门 `verify-output/performance/full-2026-12-16T05-12-06-820Z.json`（27/27，830.9s）；WechatIDE `loginExpired=false`，本轮已用它验证新同步的 `minigame-1` 皇室战争模拟器主路径并返回大厅（console 无 TypeError/RET_NOT_EXISTS 图片错误；用户真机 3.18.2 / 360×803 仍待重新预览确认）。同步细节、哈希、回滚和后续步骤见 `MINIGAME-1-SYNC.md`；最新改动与未决项见 `PERF-HANDOFF-2026-12-15.md` 与 `RENDER-PERF-GOAL.md`。
 
 ## 1. 结论与边界
 
@@ -377,10 +377,25 @@ startWxGame({ wasmUrl, compiledUrl, scriptUrl, runGame: __typoraRunGame });
   静态图层被二次放大 3 倍、真机呈现为"很大超出屏幕"，曾被误判为 wx 按后备缓冲 1:1 呈现
   而整体回退——实为 uniform 配对 bug，修正后满 DPR 比例与 1× 基线逐像素一致（模拟器实测）。`__typora_perf` 行内含 `[buildWho]` 标明
   正在重建的段（头元素+尺寸+项数），`[typora-perf-spike]` 为单帧 ≥40ms 尖峰行（含是否段重建）。
+- 子包图片与内联 SVG 的真机加载（2026-12-16 真机复核）：Image shim 的 FS 读取只有在能拦截到
+  `src` setter 时才生效；真机日志仍会出现裸 `assets/models/icons/*.png` 与
+  `data:image/svg+xml;charset=utf-8,...` 的 `RET_NOT_EXISTS`。现在 scene 的 `<img>` 与
+  background-image 注册表统一通过 `__typoraResolveImageSrc`（wx-globals）按 `packageRoot` 多候选
+  + `.gz` 回退读包内文件，转 base64 data URL 后再赋给 Image；Image shim 也复用同一解析器并保留
+  src getter 兜底（个别环境只有 setter 或 getter 回读为空）。内联 SVG 一律输出 base64
+  `data:image/svg+xml;base64,...`（wx Image 文档只承诺 base64 Data URI，基础库 2.11+；URL 编码
+  SVG data URI 会被当路径）。渲染器 `createTexture` 用调用方传入的 known src 判断是否 SVG 并
+  先重画到 canvas 再 `texImage2D`：否则 `image.src` 回读为空时 SVG 图片会直接进 `texImage2D`
+  抛 `TypeError`，整次 paint 中断，模拟器上表现为标题页 UI 完全消失。新增单测
+  `compat/test/wx-image-resolve.test.js`（5 项）。
+- 真机文字糊/串字：微信真机 WebGL 不兑现 `UNPACK_SKIP_PIXELS` / `UNPACK_SKIP_ROWS`，字形图集只传
+  脏矩形 `texSubImage2D` 会把字形写到错误偏移；支持像素跳过的桌面/模拟器看不出来，真机截图是整页
+  文字错位/碎片。`src/page/wx-entry.js` 在小游戏端默认 `__typoraDisableGlyphAtlasPartialUpload=true`
+  （整图上传），网页端继续保留局部上传优化；三款 wx-smoke 均断言该开关为 `true`。
 
 ## 5. 真机模拟器冒烟清单（建议门）
 
-工具链：微信开发者工具模拟器 + wechatide-skill（MCP 已连时优先用 MCP 工具；skill stub 的门禁/场景以其根入口为准，业务 scene 从 `skillPath` 读）。以下以 MCP 工具名记述。截至 2026-12-16 的最新完整门为 `full-2026-12-15T15-27-54-565Z.json`（26/26）；本轮已用该清单完成新同步 `minigame-1` 的皇室战争模拟器路径冒烟（非全矩阵）。
+工具链：微信开发者工具模拟器 + wechatide-skill（MCP 已连时优先用 MCP 工具；skill stub 的门禁/场景以其根入口为准，业务 scene 从 `skillPath` 读）。以下以 MCP 工具名记述。截至 2026-12-16 的最新完整门为 `full-2026-12-16T05-12-06-820Z.json`（27/27，830.9s）；本轮已用该清单完成新同步 `minigame-1` 的皇室战争模拟器路径冒烟（lobby → 标题 → 战斗卡组 → 返回大厅，标题 UI、内联 SVG、卡组预览图标与卡面恢复，console 无 TypeError / RET_NOT_EXISTS 图片错误；非全矩阵，用户真机 3.18.2 / 360×803 仍需重新预览确认）。
 
 1. **门禁**：`check_wechatide_status --skill-version <stub 版本>`，确认 `versionRelation: equal`（或按 stub §3 处理落后）、`loginExpired: false`，记下 `skillPath`。
 2. **开窗与刷新**：`project_list` 确认工程已导入 → `open_project_window` → `simulator_refresh`。窗口已开时 open 返回 reuse，不重复开窗。

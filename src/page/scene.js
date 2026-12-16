@@ -10,6 +10,7 @@ import { parseColorAlpha } from "../background.js";
 import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
 import { svgMarkupOf } from "./svg-markup.js";
+import { utf8ToBase64 } from "./base64.js";
 import { maskLayersOf, maskCompositeOf, maskModeOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient, compositeMaskCanvases } from "./mask.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
@@ -182,8 +183,15 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // （下一帧 clearRuns 重建含图段），与背景图的 onTextureReady 同一条链。
     const notifyReady = () => { try { if (typeof onImageReady === 'function') onImageReady(); } catch { /* 通知失败下一帧自然重绘 */ } };
     try { image.onload = notifyReady; image.onerror = notifyReady; } catch { /* 无 onload 时靠后续帧自然命中 */ }
-    image.src = cacheKey;
-    const entry = { image, texture: null, natural: [0, 0] };
+    // wx 真机对分包相对路径返回 RET_NOT_EXISTS、只认 base64 Data URI；统一让平台级
+    // 解析器先把包内图片读成 data URL（运行时的 <img> 与 SVG 都走这里）。
+    const resolveImageSrc = globalThis.__typoraResolveImageSrc;
+    const loadSrc = typeof resolveImageSrc === "function" ? resolveImageSrc(cacheKey) : cacheKey;
+    image.src = loadSrc;
+    // resolved src 在 entry 上留一份：wx 的图片对象可能没有可用的 src getter（只有 setter），
+    // renderer 判断“要不要按 SVG 重光栅化”不能依赖回读 image.src；否则会把解码好的
+    // SVG 图片直接传给 texImage2D，首屏任何带内联 SVG 的界面都会抛错整屏消失。
+    const entry = { image, texture: null, natural: [0, 0], src: loadSrc };
     imageCache.set(cacheKey, entry);
     return entry;
   };
@@ -214,7 +222,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     const entry = textureForImage(src);
     if (!entry || !entry.image.complete || !entry.image.naturalWidth) return null;
     if (!entry.texture) {
-      entry.texture = renderer.createTexture(entry.image);
+      entry.texture = renderer.createTexture(entry.image, { src: entry.src });
       entry.natural = [entry.image.naturalWidth, entry.image.naturalHeight];
     }
     return { texture: entry.texture, natural: entry.natural };
@@ -322,10 +330,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     const h = Math.max(1, Math.min(2048, Math.round((geometry[3] || 0) * svgRasterScale) || 1));
     const markup = svgMarkupOf(node, style, styleOfNode, { width: w, height: h, styleText: svgStyleText });
     if (!markup) return null;
-    const entry = textureForImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(markup));
+    // wx.createImage 的原生加载链路明确支持 base64 Data URI；URL 编码的 SVG data URL
+    // 会被当成文件路径（RET_NOT_EXISTS），真机上所有内联 SVG 图标因此消失。
+    const entry = textureForImage("data:image/svg+xml;base64," + utf8ToBase64(markup));
     if (!entry || !entry.image.complete || !entry.image.naturalWidth) return null;
     if (!entry.texture) {
-      entry.texture = renderer.createTexture(entry.image);
+      entry.texture = renderer.createTexture(entry.image, { src: entry.src });
       entry.natural = [entry.image.naturalWidth, entry.image.naturalHeight];
     }
     return { texture: entry.texture, natural: entry.natural };

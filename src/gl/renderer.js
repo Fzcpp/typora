@@ -1476,12 +1476,15 @@ export function createRectRenderer(gl, width, height, options = {}) {
     if (image._source) return image._source;
     return image;
   };
-  const createTexture = (image) => {
+  const createTexture = (image, options = {}) => {
     let source = image;
+    // callers 知道解码前的 URL（scene 的 entry.src / background registry 的已解析 URL）时
+    // 优先用它的副本；wx 图片对象常只有 src setter、回读为空，不能拿 image.src 判定 SVG。
+    const knownSrc = options && options.src != null ? String(options.src) : '';
     // SVG 只按固有 40x40 解码，cover 放大 5 倍后 Chrome 是按目标尺寸重画矢量的；
     // 直接放大 40x40 位图会把 1px 抗锯齿边糊成 5px 渐变。提前按 5 倍光栅化，
     // 色带与圆边就落在和原版一致的整像素上。
-    if (/^data:image\/svg\+xml/i.test(String(image && image.src || "")) && image.naturalWidth) {
+    if (/^data:image\/svg\+xml/i.test(knownSrc || String(image && image.src || "")) && image.naturalWidth) {
       const canvas = document.createElement("canvas");
       canvas.width = image.naturalWidth * SVG_RASTER_SCALE;
       canvas.height = image.naturalHeight * SVG_RASTER_SCALE;

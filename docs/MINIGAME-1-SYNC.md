@@ -14,6 +14,21 @@
 - 本轮同步覆盖的引擎修复：负 z-index 伪元素绘制层序（按钮填充不再盖住文字）、kernel `<button>` 居中不再覆盖 flex 布局、`innerHTML` 片段解析的 void 标签/嵌套标签、CSS motion 简写里的 `var()` 归类。
 - 范围说明：浏览器完整门 **27/27**、判定集 **140/140**、运行时布局 **140/140**、单测 **174/174**；这些仅覆盖网页/兼容层，不等同于真机与九款游戏全矩阵验证。
 
+## 0.1 2026-12-16 追加同步：真机文字/图片渲染修复（最新）
+
+- 目标工程：`C:\Users\ScottMeyers\WeChatProjects\minigame-1`。只替换 `shared/typora.js` 与 `layout_kernel.wasm.br`；游戏 wrapper / `compiled.json.gz` / assets / 4 个自定义文件未动。
+- 触发证据（用户真机）：WeChat Lib **3.18.2**、视口 `360×803`；截图显示标题页与战斗卡组页文字呈错位/碎片状、卡面图标与内联 SVG 缺失。console 大量 `wxClient: ... 未加载到该图片资源 ... RET_NOT_EXISTS`，失败地址包括 `data:image/svg+xml;charset=utf-8,...` 与 `assets/models/icons/unit_knight.png` 等卡面 PNG。
+- 写入：`shared/typora.js` 409,982 B，SHA-256 `D8B313C45EADD3C25FD841B17F7A58D0DEFF98AA4E7218E5C9592E9297C9D858`；`layout_kernel.wasm.br` 仍为 141,531 B，SHA-256 `8F0C20D8F5C2787E7DFB8F8D009AED6762392F7F15F9EF54C922D500B1D15521`（Brotli 解压 495,544 B，`11ac141ed4c8b03a…`）。内核本轮未改。
+- 备份：`typora/out/minigame-1-backup-wxfix-20261216-1300`（同步前 runtime 为 `8921B41E39B776C6…`）。
+- 本轮修复：
+  1. **文字糊/串字**：微信真机 WebGL 不兑现 `UNPACK_SKIP_PIXELS` / `UNPACK_SKIP_ROWS`，字形图集只传脏矩形会把 glyph 写到错误偏移（桌面模拟器正常、真机必现）。`src/page/wx-entry.js` 在小游戏端把 `__typoraDisableGlyphAtlasPartialUpload` 默认置 `true`，整图上传；网页端继续局部上传优化。三款 wx-smoke 均断言该开关为 `true`。
+  2. **卡面 PNG 找不到**：`src/page/wx-globals.js` 新增并导出 `resolveLocalImageSrc`，运行时通过 `__typoraResolveImageSrc` 先按 `packageRoot` 多候选 + `.gz` 回退读包内文件，转 base64 data URL 再交给图片；`scene` 的 `<img>` 与 `background-images` 注册表都把已解析地址传给 `Image`，不再依赖全局 Image 一定被替换成功。Image shim 同时保留 src getter 兜底（部分运行环境只有 setter / getter 回读为空）。
+  3. **内联 SVG 全部失败**：`wx.createImage` 文档承诺的是 base64 Data URI；URL 编码的 `data:image/svg+xml;charset=utf-8,` 会被 wxClient 当文件路径报 `RET_NOT_EXISTS`。`scene` 的内联 SVG 改为 base64，`resolveLocalImageSrc` 也会把游戏 CSS 里的 URL 编码 SVG data URI 归一为 base64。
+  4. **渲染器 SVG 重光栅化**：`createTexture` 现在拿调用方传入的 known src 判断 SVG，并在 `texImage2D` 前重画进 canvas。此前若 `image.src` 回读为空，SVG 图片会直接进 `texImage2D`，抛 `TypeError: The provided value is not of type ...`，整次 paint 中断，模拟器上表现为**标题页 UI 完全消失**；这是本轮修 SVG 时暴露并一并修掉的次生问题。
+- 新增单测：`compat/test/wx-image-resolve.test.js`（包内路径、`.gz`、SVG data URI 归一、透传与兜底，共 5 项），`npm test` 现为 **179/179**。
+- 真机模拟器复核（WeChat DevTools，iPhone 12/13 Pro，DPR 3，SDK 3.18.1）：`simulator_refresh` 后 lobby → 皇室战争标题，徽章/品牌皇冠/标题/开始对战/8 张卡组预览/底栏按钮全部出现；再入战斗卡组，文字与 22 张卡面图标正常；退出回大厅，9 款游戏 tile 图标正常；`get_simulator_console` 对 `TypeError` / `RET_NOT_EXISTS` / `wxClient` 图片错误无命中。`wx-smoke` 羊/砖/果三款 PASS，均显示 `glyph full-atlas=true`。
+- 范围与未验证项：完整门 `full-2026-12-16T05-12-06-820Z.json` **27/27**（830.9s），其中单测 **179/179**、判定集 **140/140**、运行时布局 **140/140**、像素探针 **69/69**、羊了个羊页面对拍 0.38%/0.32%，三款 wx-smoke PASS 且均 `glyph full-atlas=true`；动态 render 门 **21/21**（单独）。**用户真机（3.18.2 / 360×803）本轮无法从其设备直接复测**，仍需用户在重新编译/预览 `minigame-1` 后确认真机文字、卡面与 SVG 图标恢复；九款全矩阵与 iOS 真机仍待复验。
+
 ## 1. 本次同步结果
 
 | 项 | 值 |

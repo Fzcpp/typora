@@ -232,7 +232,9 @@ try {
   info = await page.evaluate(() => {
     const app = globalThis.__typora;
     return { version: typeof app.gl.blitFramebuffer === 'function' ? 2 : 1,
-      items: app.lastFrame.items, layer: app.lastFrame.layer, layouts: app.stats.layouts, paints: app.stats.paints };
+      items: app.lastFrame.items, layer: app.lastFrame.layer, layouts: app.stats.layouts, paints: app.stats.paints,
+      // 真机不兑现 UNPACK_SKIP_PIXELS/ROWS，小游戏端必须走整图上传；这个开关是那条修复的回归位。
+      glyphAtlasFull: globalThis.__typoraDisableGlyphAtlasPartialUpload === true };
   });
   frames = await sampleWindow();
 } finally {
@@ -243,11 +245,12 @@ try {
 console.log("[wx-smoke] " + game);
 console.log("  context   WebGL" + info.version);
 console.log("  frame     items=" + info.items + " layer=" + info.layer + " layouts=" + info.layouts + " paints=" + info.paints);
+console.log("  glyph     full-atlas=" + info.glyphAtlasFull);
 for (const [label, sample] of Object.entries({ transition, steady: frames })) {
   console.log(`  ${label} n=${sample.n} p50/p90/p99/max ${sample.p50}/${sample.p90}/${sample.p99}/${sample.max}ms ≥60ms=${sample.deltas.filter(ms => ms >= 60).length}`);
 }
 if (errors.length) console.log("  errors    " + errors.slice(0, 3).join(" | "));
-const ok = info.version === 2 && info.items > 0 && errors.length === 0
+const ok = info.version === 2 && info.items > 0 && errors.length === 0 && info.glyphAtlasFull === true
   && transition.n === 180 && transition.paints.length > 0
   && frames.n === 180 && frames.p99 < 60 && frames.paints.length > 0;
 const reportDir = path.join(root, 'verify-output', 'performance');

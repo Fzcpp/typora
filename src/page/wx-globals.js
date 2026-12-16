@@ -12,6 +12,7 @@
  *     这样 compiled.json / wasm / 游戏 bundle 都能从代码包里直接读。
  */
 import { inflateGzip } from "./inflate.js";
+import { bytesToBase64, utf8ToBase64 } from "./base64.js";
 
 // 原生定时器在首次安装时捕获一次：同进程多代 boot 时每代包装都直接套原生函数，
 // 不形成 A→B→C 的叠链（否则旧代 stopped 会连带杀死新代的定时器）。
@@ -28,6 +29,83 @@ function captureNativeTimers() {
     cancelAnimationFrame: typeof g.cancelAnimationFrame === 'function' ? g.cancelAnimationFrame.bind(g) : null
   };
   return capturedNativeTimers;
+}
+
+function readPackagedImageBytes(fs, file) {
+  try {
+    const raw = fs.readFileSync(file);
+    if (!raw || typeof raw === 'string') return null;
+    if (raw instanceof Uint8Array) return raw;
+    if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+    if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    return new Uint8Array(raw);
+  } catch {
+    return null;
+  }
+}
+
+function imageMimeOf(path) {
+  const lower = String(path || '').toLowerCase();
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return 'image/png';
+}
+
+/**
+ * Resolve an image URL inside a WeChat code package.
+ *
+ * wx.createImage() accepts base64 Data URIs, but its native loader cannot find
+ * relative subpackage paths (it returns RET_NOT_EXISTS) and URL-encoded SVG data
+ * URIs are treated as paths too. Read the packaged bytes through the FS (same
+ * packageRoot/.gz candidates as fetch) and hand the loader a base64 Data URI.
+ * Non-local/data URLs pass through; URL-encoded SVG data URIs are normalized to
+ * base64. Export so runtime call sites and tests can use the same rule.
+ */
+export function resolveLocalImageSrc(wx, source, packageRoot = "") {
+  const original = String(source == null ? '' : source);
+  if (!original) return original;
+  if (/^data:image\/svg\+xml/i.test(original) && !/;base64,/i.test(original)) {
+    const comma = original.indexOf(',');
+    if (comma >= 0) {
+      let markup = original.slice(comma + 1);
+      try { markup = decodeURIComponent(markup); } catch { /* keep raw */ }
+      return 'data:image/svg+xml;base64,' + utf8ToBase64(markup);
+    }
+  }
+  if (/^(https?:|data:|wxfile:)/i.test(original)) return original;
+  const fs = wx && typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
+  if (!fs) return original;
+  const clean = original.split(/[?#]/)[0];
+  const bare = clean.replace(/^\.\//, '').replace(/^\/+/, '');
+  const prefix = String(packageRoot || '').replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+  const alreadyPrefixed = !!prefix && (bare === prefix || bare.startsWith(prefix + '/'));
+  const candidates = [];
+  if (prefix && !alreadyPrefixed) candidates.push(prefix + '/' + bare);
+  candidates.push(bare);
+  if (prefix && !alreadyPrefixed) candidates.push('./' + prefix + '/' + bare);
+  candidates.push('./' + bare);
+  for (const file of candidates) {
+    const bytes = readPackagedImageBytes(fs, file);
+    if (!bytes) continue;
+    if (bytes.byteLength > 0 && bytes.byteLength < 524288) {
+      return 'data:' + imageMimeOf(clean) + ';base64,' + bytesToBase64(bytes);
+    }
+    return file;
+  }
+  // 资产压缩工作流：图片走原生直读通常不 gz，但 .svg 等资产可能压缩入包。
+  for (const file of candidates) {
+    const packed = readPackagedImageBytes(fs, file + '.gz');
+    if (!packed) continue;
+    try {
+      const inflated = inflateGzip(packed);
+      if (inflated.byteLength > 0 && inflated.byteLength < 524288) {
+        return 'data:' + imageMimeOf(clean) + ';base64,' + bytesToBase64(inflated);
+      }
+    } catch { /* 换下一个候选 */ }
+  }
+  return prefix && !alreadyPrefixed ? prefix + '/' + bare : bare;
 }
 
 export function installWxGlobals(wx, options = {}) {
@@ -614,61 +692,34 @@ export function installWxGlobals(wx, options = {}) {
     Path2D: Path2DShim,
     Image: function ImageShim() {
       const img = wx.createImage();
-      // 分包内相对路径（assets/models/icons/x.png）：wx.createImage 按代码包相对路径
-      // 解析不带分包前缀时找不到文件（NW 与真机一致地空白）。包装 src setter：
-      // 相对路径先按 packageRoot 用文件系统读出字节转 data URL（绕开解析差异），
+      // wx.createImage 对分包相对路径返回 RET_NOT_EXISTS，且原生加载链路只承诺支持
+      // base64 Data URI（URL 编码的 SVG data URL 也会被当成路径）。包装 src setter，
+      // 统一走 resolveLocalImageSrc：包内读取（含 packageRoot / .gz）、SVG 转 base64；
       // 读不到/过大时退回带前缀路径。data:/网络/wxfile 路径原样透传。
       try {
-        const pkgRoot = typeof options.packageRoot === 'string' ? options.packageRoot.replace(/\/+$/, '') : '';
-        if (pkgRoot) {
-          let proto = img;
-          let desc = null;
-          while (proto && !desc) { desc = Object.getOwnPropertyDescriptor(proto, 'src'); proto = Object.getPrototypeOf(proto); }
-          const origGet = desc && desc.get;
-          const origSet = desc && desc.set;
-          if (origSet) {
-            const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-            const toBase64 = (bytes) => {
-              let out = '';
-              for (let i = 0; i < bytes.length; i += 3) {
-                const a = bytes[i]; const b = i + 1 < bytes.length ? bytes[i + 1] : 0; const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-                out += B64[(a >> 2) & 63] + B64[(((a & 3) << 4) | (b >> 4)) & 63]
-                  + (i + 1 < bytes.length ? B64[(((b & 15) << 2) | (c >> 6)) & 63] : '=')
-                  + (i + 2 < bytes.length ? B64[c & 63] : '=');
+        let proto = img;
+        let desc = null;
+        while (proto && !desc) { desc = Object.getOwnPropertyDescriptor(proto, 'src'); proto = Object.getPrototypeOf(proto); }
+        const origGet = desc && desc.get;
+        const origSet = desc && desc.set;
+        if (origSet) {
+          // 个别真机/真机模拟器的图片对象只有 src setter 没有 getter（或 getter 返回空），
+          // 必须保留自己记的已解析地址；renderer 的 SVG 判定要读 image.src，读空会把
+          // 解码好的 SVG 图片直接交给 texImage2D，整次 paint 抛 TypeError、首屏 UI 全灭。
+          let current = '';
+          Object.defineProperty(img, 'src', {
+            configurable: true, enumerable: true,
+            get() {
+              if (origGet) {
+                try { const value = origGet.call(img); if (value) return value; } catch { /* 用 current */ }
               }
-              return out;
-            };
-            const mimeOf = (p) => {
-              const lower = p.toLowerCase();
-              if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-              if (lower.endsWith('.webp')) return 'image/webp';
-              if (lower.endsWith('.gif')) return 'image/gif';
-              if (lower.endsWith('.svg')) return 'image/svg+xml';
-              return 'image/png';
-            };
-            let current = '';
-            Object.defineProperty(img, 'src', {
-              configurable: true, enumerable: true,
-              get() { return origGet ? origGet.call(img) : current; },
-              set(v) {
-                current = String(v || '');
-                let resolved = current;
-                if (current && !/^(https?:|data:|wxfile:)/i.test(current)) {
-                  const cand = pkgRoot + '/' + current.replace(/^\.\//, '');
-                  try {
-                    const raw = wx.getFileSystemManager().readFileSync(cand);
-                    const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-                    if (u8.byteLength > 0 && u8.byteLength < 524288) {
-                      resolved = 'data:' + mimeOf(current) + ';base64,' + toBase64(u8);
-                    } else {
-                      resolved = cand;
-                    }
-                  } catch { /* 保持原路径 */ }
-                }
-                origSet.call(img, resolved);
-              }
-            });
-          }
+              return current;
+            },
+            set(v) {
+              current = resolveLocalImageSrc(wx, v, options.packageRoot);
+              origSet.call(img, current);
+            }
+          });
         }
       } catch { /* 包装失败保持原生 Image 行为 */ }
       return img;
@@ -731,6 +782,11 @@ export function installWxGlobals(wx, options = {}) {
   try { globalThis.setInterval = wrappedSetInterval; } catch { /* 只读全局时退化 */ }
   try { globalThis.clearInterval = (id) => rawTimers.clearInterval(id); } catch { /* 只读全局时退化 */ }
   globalThis.Image = win.Image;
+  // 运行时自身创建的图片（scene 的 <img>/SVG 纹理、background-image 注册表）也走同一解析规则；
+  // 不只依赖全局 Image 被换成 shim（个别真机 realm 全局 Image 可能只读/不可替换）。
+  try {
+    globalThis.__typoraResolveImageSrc = (src) => resolveLocalImageSrc(wx, src, options.packageRoot);
+  } catch { /* 全局不可写时运行时仍可用 shim 构造器 */ }
   globalThis.Audio = win.Audio;
   globalThis.localStorage = storage;
   win.Headers = HeadersShim;

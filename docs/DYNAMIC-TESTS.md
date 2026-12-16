@@ -93,7 +93,7 @@ node tools/touch-scroll-check.mjs
 负 z-index 填充伪元素不能盖住 label，并覆盖 `--fill` 变量切换；render 门 **20→21**。
 
 当前门：动态 layout **29/29**、render **21/21**、input **7/7**、touch-scroll **3/3**；
-conformance **140/140**、runtime-layout **140/140**、单测 **174/174**（2026-12-16）。
+conformance **140/140**、runtime-layout **140/140**、单测 **179/179**（2026-12-16）。
 touch-scroll 已并入 `verify:perf:full`；layout/render/input 三个动态门仍单独运行。
 
 早期曾把 clip 误报为失败，复核时是输入夹具里 `.clicked` 视觉样式本身的点击重绘问题；

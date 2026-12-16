@@ -57,9 +57,9 @@ export function createBackgroundImageRegistry({ renderer, readStyle = () => ({})
   const pending = new Set();
   const failed = new Set();
 
-  const ready = (url, image) => {
+  const ready = (url, image, knownSrc) => {
     const natural = [image.naturalWidth, image.naturalHeight];
-    images.set(url, { texture: currentRenderer.createTexture(image), natural });
+    images.set(url, { texture: currentRenderer.createTexture(image, { src: knownSrc }), natural });
     // setBackgroundImages 是整表替换：把合并后的同一张 Map 整表回填，旧条目不会丢。
     currentRenderer.setBackgroundImages(images);
     if (typeof onTextureReady === "function") onTextureReady(url);
@@ -70,11 +70,14 @@ export function createBackgroundImageRegistry({ renderer, readStyle = () => ({})
     if (!url || images.has(url) || pending.has(url) || failed.has(url)) return false;
     pending.add(url);
     const image = new Image();
-    image.src = url;
+    // wx 相对路径先解析成 base64 data URL（含 SVG data URL 归一化）。
+    const resolveImageSrc = globalThis.__typoraResolveImageSrc;
+    const loadSrc = typeof resolveImageSrc === "function" ? resolveImageSrc(url) : url;
+    image.src = loadSrc;
     const finish = (ok) => {
       pending.delete(url);
       if (!ok || !image.naturalWidth) { failed.add(url); return; }
-      try { ready(url, image); } catch { failed.add(url); }
+      try { ready(url, image, loadSrc); } catch { failed.add(url); }
     };
     if (typeof image.decode === "function") {
       image.decode().then(() => finish(true), () => finish(false));
