@@ -194,7 +194,31 @@ export function createBrowserPlatform(options = {}) {
   win.addEventListener('pointermove', start);
   win.addEventListener('pointerup', start);
   win.addEventListener('pointercancel', start);
-  win.addEventListener('keydown', (event) => emit('keydown', event));
+  // Native KeyboardEvent exposes key/code/keyCode/which/location/modifiers as
+  // prototype getters, so handing the raw event to the shim and spreading it
+  // loses every field (PAT-01: window/document listeners saw ''/0). Read the
+  // fields here into a plain object before emitting.
+  const keyboardEventPayload = (event) => {
+    const keyCode = Number(event.keyCode ?? event.which ?? 0);
+    const which = Number(event.which ?? event.keyCode ?? 0);
+    return {
+      type: event.type || 'keydown',
+      key: event.key ?? event.keyName ?? '',
+      code: event.code ?? '',
+      location: Number(event.location) || 0,
+      keyCode: Number.isFinite(keyCode) ? keyCode : 0,
+      which: Number.isFinite(which) ? which : 0,
+      charCode: Number(event.charCode) || 0,
+      repeat: !!event.repeat,
+      isComposing: !!event.isComposing,
+      altKey: !!event.altKey,
+      ctrlKey: !!event.ctrlKey,
+      metaKey: !!event.metaKey,
+      shiftKey: !!event.shiftKey,
+      timeStamp: event.timeStamp
+    };
+  };
+  win.addEventListener('keydown', (event) => emit('keydown', keyboardEventPayload(event)));
   win.addEventListener('wheel', (event) => {
     emit('wheel', event);
     event.preventDefault();

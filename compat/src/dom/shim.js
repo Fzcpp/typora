@@ -399,15 +399,24 @@ export function installDomShim(platform, root, options = {}) {
   class ShimKeyboardEvent extends ShimEvent {
     constructor(type, init = {}) {
       super(type, init);
+      const keyCode = Number(init.keyCode ?? init.which ?? 0);
+      const which = Number(init.which ?? init.keyCode ?? 0);
       this.key = init.key || '';
       this.code = init.code || '';
-      this.keyCode = Number(init.keyCode) || 0;
-      this.which = this.keyCode;
+      this.location = Number(init.location) || 0;
+      this.keyCode = Number.isFinite(keyCode) ? keyCode : 0;
+      this.which = Number.isFinite(which) ? which : 0;
+      this.charCode = Number(init.charCode) || 0;
       this.repeat = !!init.repeat;
+      this.isComposing = !!init.isComposing;
       this.ctrlKey = !!init.ctrlKey;
       this.shiftKey = !!init.shiftKey;
       this.altKey = !!init.altKey;
       this.metaKey = !!init.metaKey;
+    }
+    getModifierState(name) {
+      const key = { Alt: 'altKey', Control: 'ctrlKey', Meta: 'metaKey', Shift: 'shiftKey' }[String(name || '')];
+      return key ? !!this[key] : false;
     }
   }
   class ShimTouchEvent extends ShimEvent {
@@ -861,37 +870,49 @@ export function installDomShim(platform, root, options = {}) {
 
   setActiveElementHook((node) => { activeElement = node || root; });
 
-  const normalizeKeyEvent = (raw = {}) => {
-    const code = raw.code ?? raw.keyCode ?? raw.which ?? 0;
+  const normalizeKeyEvent = (raw = {}, fallbackType = 'keydown') => {
+    // Read fields directly (no object spread): a native KeyboardEvent keeps
+    // key/code/keyCode/which/location/modifiers on prototype getters, and
+    // {...raw} would drop all of them (PAT-01).
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const keyCodeRaw = source.keyCode ?? source.which ?? (typeof source.code === 'number' ? source.code : 0);
+    const whichRaw = source.which ?? source.keyCode ?? (typeof source.code === 'number' ? source.code : 0);
+    const keyCode = Number(keyCodeRaw);
+    const which = Number(whichRaw);
     const event = {
-      type: raw.type || 'keydown',
-      key: raw.key ?? raw.keyName ?? '',
-      code: typeof code === 'string' ? code : '',
-      keyCode: typeof code === 'number' ? code : 0,
-      which: typeof code === 'number' ? code : 0,
-      altKey: !!raw.altKey,
-      ctrlKey: !!raw.ctrlKey,
-      metaKey: !!raw.metaKey,
-      shiftKey: !!raw.shiftKey,
-      repeat: !!raw.repeat,
-      isComposing: false,
+      type: source.type || fallbackType,
+      key: source.key ?? source.keyName ?? '',
+      code: typeof source.code === 'string' ? source.code : '',
+      location: Number(source.location) || 0,
+      keyCode: Number.isFinite(keyCode) ? keyCode : 0,
+      which: Number.isFinite(which) ? which : 0,
+      charCode: Number(source.charCode) || 0,
+      altKey: !!source.altKey,
+      ctrlKey: !!source.ctrlKey,
+      metaKey: !!source.metaKey,
+      shiftKey: !!source.shiftKey,
+      repeat: !!source.repeat,
+      isComposing: !!source.isComposing,
       defaultPrevented: false,
       propagationStopped: false,
       target: activeElement || documentObject,
       currentTarget: documentObject,
-      timeStamp: raw.timeStamp ?? Date.now(),
+      timeStamp: source.timeStamp ?? Date.now(),
       get isTrusted() { return true; },
       preventDefault() { this.defaultPrevented = true; },
       stopPropagation() { this.propagationStopped = true; },
       stopImmediatePropagation() { this.propagationStopped = true; },
-      getModifierState() { return false; }
+      getModifierState(name) {
+        const key = { Alt: 'altKey', Control: 'ctrlKey', Meta: 'metaKey', Shift: 'shiftKey' }[String(name || '')];
+        return key ? !!this[key] : false;
+      }
     };
     return event;
   };
 
   platform.onKeyDown?.((raw) => {
     noteKeyboardInput();
-    const event = normalizeKeyEvent({ ...raw, type: 'keydown' });
+    const event = normalizeKeyEvent(raw, 'keydown');
     dispatchTo(documentListeners, event);
     if (!event.propagationStopped) dispatchTo(windowListeners, event);
   });
