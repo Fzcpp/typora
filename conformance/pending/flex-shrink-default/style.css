@@ -1,0 +1,8 @@
+/* flex 容器 padding 内定宽子项不写 flex-shrink（默认 1）：panel 640 宽、padding 34、border 4，
+   内容盒 564；子项 width:960 不写 flex-shrink。Chrome 收缩到内容盒 564，Typora 若保持 960 则溢出。
+   第二张 shrink:0 对照（两边都应保持 960）；第三张 auto 对照（按内容宽）。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 16px/24px sans-serif; }
+.panel { display: flex; box-sizing: border-box; width: 640px; margin: 16px; padding: 34px; border: 4px solid #e6edf3; background: #123a3a; }
+.inner { width: 960px; height: 64px; background: #2d6cdf; }
+.inner.shrink0 { flex-shrink: 0; background: #ff9f43; }
+.panel.ctl .inner { width: auto; }
