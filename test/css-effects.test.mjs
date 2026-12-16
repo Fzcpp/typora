@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseCssFilterChain, parseCssClipPath, createRectRenderer } from "../src/gl/renderer.js";
+import { parseCssFilterChain, parseCssClipPath, createRectRenderer, clipStencilShapes } from "../src/gl/renderer.js";
 import { boot } from "../compat/src/boot.js";
 import { compileCSS } from "../compat/src/css/compile.js";
 import { layoutStyleOf, syncPseudoElements } from "../compat/src/ui/tree.js";
@@ -277,4 +277,36 @@ test("真实页面路径：编译 .btn 的 polygon + ::before inherit + 边框�
     assert.deepEqual(edges.slice(0, 8), [8, 0, 100, 0, 100, 0, 100, 32]);
     assert.deepEqual(edges.slice(20, 24), [0, 8, 8, 0]);
   }
+});
+
+test("clip-path 复合裁剪：overflow 条目与 clip-path inset(round) 展开为两形状交集", () => {
+  const style = { borderRadius: "48px", clipPath: "inset(24px 32px round 40px)" };
+  const clips = [{ rect: [16, 16, 208, 220], style, world: [1, 0, 0, 1, 0, 0] }];
+  const shapes = clipStencilShapes(clips);
+  assert.equal(shapes.length, 2);
+  assert.deepEqual(shapes[0].rect, [16, 16, 208, 220]);
+  assert.deepEqual(shapes[0].radii.map((radius) => radius[0]), [48, 48, 48, 48]);
+  assert.deepEqual(shapes[1].rect, [48, 40, 144, 172]);
+  assert.deepEqual(shapes[1].radii.map((radius) => radius[0]), [40, 40, 40, 40]);
+  assert.deepEqual(shapes[1].world, [1, 0, 0, 1, 0, 0]);
+
+  // 无 clipPath 的 overflow 条目仍单形状；非 inset 形状不额外进链；自身样式不重复进链。
+  assert.equal(clipStencilShapes([{ rect: [0, 0, 10, 10], style: { borderRadius: "4px" } }]).length, 1);
+  assert.equal(clipStencilShapes([{ rect: [0, 0, 100, 100], style: { clipPath: "circle(50%)" } }]).length, 1);
+  assert.equal(clipStencilShapes(clips, style).length, 1);
+  assert.deepEqual(clipStencilShapes([]), []);
+});
+
+test("clip-path 复合裁剪：回退开关恢复旧 stencil（仅 overflow 圆角）", () => {
+  const style = { borderRadius: "48px", clipPath: "inset(24px 32px round 40px)" };
+  const clips = [{ rect: [16, 16, 208, 220], style }];
+  for (const flag of ["__typoraDisableClipPathChain", "__typoraDisableCssEffects"]) {
+    globalThis[flag] = true;
+    try {
+      assert.equal(clipStencilShapes(clips).length, 1, flag);
+    } finally {
+      delete globalThis[flag];
+    }
+  }
+  assert.equal(clipStencilShapes(clips).length, 2);
 });
