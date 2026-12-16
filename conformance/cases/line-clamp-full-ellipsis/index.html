@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · line-clamp-full-ellipsis</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<div class="stack">
+  <p class="clamp">这个故事的开头一丁点儿心里藏着不想说出口的小秘密</p>
+  <p class="clamp">第二段同样写满两行并且最后一行没有多余空位检查省略号是否会挤掉最后一个字</p>
+  <p class="clamp">第三段文字稍长一些用于确认截断后保留的字符数量与位置在不同文本下都保持稳定</p>
+  <p class="clamp">第四段继续测试中文连续排满整行时多行截断与省略号的交互行为是否一致</p>
+  <p class="clamp">第五段内容再换一种长度让第二行末尾落在不同的字符位置上以覆盖更多断行情形</p>
+  <p class="clamp">第六段文字用来复核省略号宽度是否参与末行排满判断以及被丢弃字符的数量</p>
+  <p class="clamp">第七段最后一条检查所有段落高度保持一致且被截掉的后续文字没有溢出来</p>
+</div>
+</body>
+</html>

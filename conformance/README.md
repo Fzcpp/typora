@@ -1,4 +1,4 @@
-> **当前状态（2026-12-16）**：**141/141** 用例通过；新增用例从 `next = 148` 开始编号。运行时表 141/141，单测 182/182，完整性能门 27/27；动态门（layout 29/29、render 21/21、input 7/7、touch-scroll 3/3）单独运行。
+> **当前状态（2026-12-16）**：基线 **141/141** 用例通过；探针官 E1 新增 #149 `line-clamp-full-ellipsis` 单例 PASS（未复跑全量）；已登记 142 例，新增用例从 `next = 150` 开始编号（#148 预留给待修的 `float-inline-wrap`，见 `conformance/pending/float-inline-wrap/`）。运行时表 141/141，单测 182/182，完整性能门 27/27；动态门（layout 29/29、render 21/21、input 7/7、touch-scroll 3/3）单独运行。
 > 新增 #147 `elixir-bar-charge`：皇战圣水条逐格充能进度。首跑红（paint 1.25% / blob 1054px）；配套修了 `compat/src/css/compile.js` 的两个根因（无 `content` 的后继伪元素规则伪造 `content:none` 冲掉前一条、样式表未声明的运行时自定义属性带兜底时被编译期烘焙）、`compat/src/css/transform.js` 把合法 `scaleX(0)` 兜成 1，以及 `tools/golden.mjs` / `tools/runtime-layout.mjs` 对伪元素 transform 矩阵的漏采；单测增至 182 项。
 > 本轮把 5 个机制缺口里的 4 个补齐并转正：`grid-auto-fill`（span 起点的网格跨度）、`text-decorations`（GL 装饰线 + text-shadow + stroke）、`opacity-group-transform`（组透明度隔离）、`inline-text-align-element`（block 容器里的裸 inline 元素居中）。`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察，不登记。
 > 另外，判定集读的是 Chrome 展开后的 computedStyle，覆盖不到 authored 网格语法；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 `repeat(auto-fill/auto-fit)`、`grid-template-areas`、`grid-auto-flow`、`justify-self` 等 authored CSS。
@@ -12,6 +12,7 @@
 > 新增 #138 `anonymous-inline-block`（pending 转正）、#139 `mask`（判定路径补 mask 组链）、#140 `table-spans`（border-spacing/collapse、fixed 列宽、colspan/rowspan、caption）。
 > 新增 #143 `glyph-mixed-tint`；#144 `line-height-edge-probe` 与 #145 `mixed-font-linebox` 从 pending 转正（运行时布局与出图均通过），配套修复 `line-height:0`、`line-height:normal` 的主字体 strut、混排行内盒/空格行高与 `<br>` 基线；`flex-column-text-ink` 仍留在 pending 作为 LCD 次像素 AA 观察。
 > 新增 #146 `flex-button-zfill`：负 z-index 填充伪元素必须落在本元素背景之后、自身文字/内联内容之前；`src/page/scene.js` 与 `src/render-golden.js` 都把这类元素的文字拆成独立文字趟，kernel `<button>` 的垂直居中兜底不再覆盖 flex/inline-flex 布局。顺带修 `compat` 的 `innerHTML` 片段解析：void 标签（`img`/`br` 等）与嵌套标签此前会被后一个关闭标签吞掉（`<img src><i>` 变成带 img 属性的 `<I>`），皇战标题页卡组预览图标因此缺失。
+> 新增 #149 `line-clamp-full-ellipsis`（探针官 E1）：宽 180px / 24px、`-webkit-line-clamp: 2` 且末行排满——Chrome 先丢掉末行最后一字再补 `…`。渲染路径 `src/text/glyphs.js` 的 `fit()` 已实现「最长前缀 + …」截断，本例单例 PASS（paint 0.00% / 连通块 0px / 墨重 4.4% / 盒 0/9）；原先「还没做」里的 line-clamp 条目已过时并移除。
 >
 
 # 机制判定集（conformance suite）
@@ -187,12 +188,10 @@ CSS 用例靠几何和像素直接说话，DOM/事件这类接口没有「形状
 
 还没做、但已知会影响真实页面的：
 
-- 浮动的**行盒环绕**：浮动盒会让后续块的行盒避开它，这一版只做了浮动盒并排与 `clear`；
+- 浮动的**行盒环绕**：浮动盒会让后续块的行盒避开它，这一版只做了浮动盒并排与 `clear`；#148 `float-inline-wrap`（2026-12-16，探针官 E1）已在 `conformance/pending/float-inline-wrap/` 复现：前 5 行不避让 float，段落盒高 224→160、色条上移 64px（paint 3.73% / 盒 4/5 Δ64 / text 1）；
 - `colspan`/`rowspan`、`border-collapse`、`table-layout: fixed`、`caption`；
 - 静态父级里的绝对定位盒不会被提升到最近的层叠上下文（见绘制阶段边界）；
 - `::marker`、`::placeholder`、`::first-line` 这类改写内容的伪元素；
-- `-webkit-line-clamp` 的省略号不删字符：Chrome 在末行排满时会先丢掉末尾字符再补 `…`，
-  这一版直接补（末行还有余量时结果一致，排满时点会被 `overflow: hidden` 裁掉）；
 - `direction: rtl` 只翻转行盒对齐，不做 bidi 重排（英文与数字夹在 RTL 文本里的顺序）；
 - 列表标记只校准了 `disc` 的圆心与直径，`decimal` 仍按 0.4em 右对齐的旧锚点，且没有用例覆盖。
 

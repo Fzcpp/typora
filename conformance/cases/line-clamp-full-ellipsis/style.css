@@ -1,0 +1,9 @@
+/* 宽 180px、24px/32px 的段落，-webkit-line-clamp: 2；连续中文每行排满 7 个字（168px，余 12px），
+   两行截断时末行也是排满的：Chrome 必须丢掉末尾字符给省略号腾位置再画 …，
+   不能把全部字符保留、只把省略号补到 content 边之外（会被 overflow: hidden 裁掉）。
+   第一段第二行排满「一丁点儿心里藏」：前半笔画轻、末字「藏」重，若退回不删字符直接补省略号，
+   该行的墨重比会被推到 ~1.25×（>15% 门），保证旧行为一定判红。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 24px/32px sans-serif; }
+.stack { width: 180px; margin: 12px 0 0 16px; }
+.clamp { width: 180px; margin: 0 0 12px; display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2; overflow: hidden; }

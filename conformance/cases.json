@@ -1,6 +1,6 @@
 {
   "_about": "机制判定集的编号表：一例一号，永不重排。加用例时在末尾追加并递增 next，runner 会拒绝没有编号的用例目录。",
-  "next": 148,
+  "next": 150,
   "cases": [
     {
       "number": 1,
@@ -735,6 +735,11 @@
     {
       "number": 147,
       "id": "elixir-bar-charge",
+      "added": "2026-12-16"
+    },
+    {
+      "number": 149,
+      "id": "line-clamp-full-ellipsis",
       "added": "2026-12-16"
     }
   ]
