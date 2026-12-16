@@ -1819,11 +1819,14 @@ export function clipStencilShapes(clips, activeStyle = null) {
     || globalThis.__typoraDisableClipPathChain === true;
   for (const clip of clips) {
     if (!clip || !clip.rect) continue;
-    shapes.push({
-      rect: clip.rect,
-      radii: radiusOf(clip.style || {}, clip.rect),
-      world: clip.world
-    });
+    // clipPathOnly 条目来自无 overflow 的祖先：只展开 clipPath 形状，不引入圆角裁剪。
+    if (!clip.clipPathOnly) {
+      shapes.push({
+        rect: clip.rect,
+        radii: radiusOf(clip.style || {}, clip.rect),
+        world: clip.world
+      });
+    }
     if (effectsDisabled || !clip.style) continue;
     if (activeStyle && clip.style === activeStyle) continue;
     const raw = clip.style.clipPath;

@@ -310,3 +310,27 @@ test("clip-path 复合裁剪：回退开关恢复旧 stencil（仅 overflow 圆�
   }
   assert.equal(clipStencilShapes(clips).length, 2);
 });
+
+test("clip-path 进链：无 overflow 的祖先 clipPathOnly 只展开 inset 形状，不夹带圆角", () => {
+  const style = { borderRadius: "48px", clipPath: "inset(24px 32px round 40px)" };
+  const clips = [{ rect: [16, 16, 320, 220], style, world: [1, 0, 0, 1, 0, 0], clipPathOnly: true }];
+  const shapes = clipStencilShapes(clips);
+  assert.equal(shapes.length, 1);
+  assert.deepEqual(shapes[0].rect, [48, 40, 256, 172]);
+  assert.deepEqual(shapes[0].radii.map((radius) => radius[0]), [40, 40, 40, 40]);
+  // 自身样式不重复进链（元素级 effect shader 已应用）；不支持形状保持旧行为（无额外形状）。
+  assert.equal(clipStencilShapes(clips, style).length, 0);
+  assert.equal(clipStencilShapes([{ rect: [0, 0, 100, 100], style: { clipPath: "circle(50%)" }, clipPathOnly: true }]).length, 0);
+});
+
+test("clip-path 进链：DisableClipPathChain 一并回退 clipPathOnly 形状", () => {
+  const style = { clipPath: "inset(24px 32px round 40px)" };
+  const clips = [{ rect: [16, 16, 320, 220], style, clipPathOnly: true }];
+  globalThis.__typoraDisableClipPathChain = true;
+  try {
+    assert.equal(clipStencilShapes(clips).length, 0);
+  } finally {
+    delete globalThis.__typoraDisableClipPathChain;
+  }
+  assert.equal(clipStencilShapes(clips).length, 1);
+});

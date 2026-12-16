@@ -486,8 +486,14 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const clipY = String(style.overflowY || style.overflow || "visible").trim().toLowerCase();
       const clipsOverflow = /^(hidden|clip|auto|scroll|overlay)$/.test(clipX)
         || /^(hidden|clip|auto|scroll|overlay)$/.test(clipY);
+      // 祖先 clip-path 对子树无条件生效（不依赖 overflow）；无 overflow 时用 clipPathOnly
+      // 条目，避免把 border-radius 误当子项裁剪。回退开关：__typoraDisableClipPathChain=true。
+      const clipPathChain = !!style.clipPath && style.clipPath !== "none"
+        && globalThis.__typoraDisableClipPathChain !== true
+        && globalThis.__typoraDisableCssEffects !== true;
       const ownClip = clipsOverflow
-        ? { rect: geometry, style, world } : null;
+        ? { rect: geometry, style, world }
+        : (clipPathChain ? { rect: geometry, style, world, clipPathOnly: true } : null);
       const next = ownClip ? clips.concat([ownClip]) : clips;
       const contentBox = node.contentLayout
         ? [node.contentLayout.x, node.contentLayout.y, node.contentLayout.w, node.contentLayout.h]

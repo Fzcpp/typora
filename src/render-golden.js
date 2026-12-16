@@ -391,7 +391,13 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
   renderer.setClip(clips);
   // 元素自己的 overflow 也裁自己的文字与图片（子节点继承同一份裁剪），但背景与边框不受影响。
   const overflow = String(style.overflow || "visible");
-  const ownClip = /^(hidden|clip|auto|scroll)$/.test(overflow) ? { rect: geometry, style, world } : null;
+  // 祖先 clip-path 对子树无条件生效（不依赖 overflow）；无 overflow 时带 clipPathOnly。
+  const clipPathChain = !!style.clipPath && style.clipPath !== "none"
+    && globalThis.__typoraDisableClipPathChain !== true
+    && globalThis.__typoraDisableCssEffects !== true;
+  const ownClip = /^(hidden|clip|auto|scroll)$/.test(overflow)
+    ? { rect: geometry, style, world }
+    : (clipPathChain ? { rect: geometry, style, world, clipPathOnly: true } : null);
   const next = ownClip ? clips.concat([ownClip]) : clips;
   // Classify children before emitting this element's item: negative-z child
   // stacking contexts paint after this box but before its own inline content.
