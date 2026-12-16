@@ -1,0 +1,12 @@
+/* 嵌套层叠合成顺序：条纹底 + 玻璃(backdrop blur) + 内层亮色块(filter brightness) 三层，
+   对比祖先 opacity 组有无（见 README）。玻璃 rgba(255,255,255,.22)，亮色块纯蓝 #2d6cdf + filter: brightness(1.8)。 */
+body { margin: 0; background: #0b0f14; }
+.board { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; }
+.col { width: 280px; }
+.col-wide { width: 480px; }
+.band { width: 280px; height: 24px; background: #123a3a; }
+.panel { box-sizing: border-box; width: 280px; height: 180px; background: repeating-linear-gradient(90deg, #2d6cdf 0 28px, #ff9f43 28px 56px); }
+.glass { width: 240px; height: 96px; margin: 12px 0 0 12px; background: rgba(255,255,255,.22); backdrop-filter: blur(8px); }
+.bright { width: 120px; height: 48px; margin: 12px 0 0 12px; background: #2d6cdf; filter: brightness(1.8); }
+.wrap-opacity { opacity: .55; }
+.p3 { width: 480px; height: 180px; }
