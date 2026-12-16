@@ -860,7 +860,9 @@ function applyDeclaration(style, key, value, ctx, warn) {
     const shrink = parts[1] != null ? coerceNumber(parts[1]) : 1;
     // One or two numbers mean a 0% basis; only an explicit third value overrides it
     // (`flex: 0` used to fall back to auto, which is `flex: none`'s basis).
-    const basis = parts[2] != null ? coerceLength(parts[2], ctx) : 0;
+    // Keep the percentage as a string: a bare numeric 0 becomes "0px" downstream,
+    // which collapses flex:1 items in an indefinite-height column (PAT-06/PAT-08).
+    const basis = parts[2] != null ? coerceLength(parts[2], ctx) : '0%';
     style.flex = typeof grow === 'number' ? grow : coerceLength(value, ctx);
     style.flexGrow = grow;
     style.flexShrink = shrink;

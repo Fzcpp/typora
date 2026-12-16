@@ -1566,7 +1566,9 @@ function applyRuntimeShorthand(computed, key, text) {
     const parts = splitTopLevel(whole, ' ').filter(Boolean);
     const grow = parts[0] != null ? coerceNumber(parts[0]) : 0;
     const shrink = parts[1] != null ? coerceNumber(parts[1]) : 1;
-    const basis = parts[2] != null ? coerceLength(parts[2], {}) : 0;
+    // Omitted basis in the flex shorthand is 0% per CSS Flexbox 7.1.1; numeric 0
+    // turns into "0px" in styleFor and collapses auto-height column items (PAT-06).
+    const basis = parts[2] != null ? coerceLength(parts[2], {}) : '0%';
     set('flex', typeof grow === 'number' ? grow : coerceLength(whole, {}));
     set('flexGrow', grow);
     set('flexShrink', shrink);
