@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { prepareSvgMarkup, svgIntrinsicOf, svgMarkupOf, svgStyleTextOf } from '../src/page/svg-markup.js';
-import { buildRequest } from '../src/layout/rust-backend.js';
+import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
 
 test('prepareSvgMarkup：补 xmlns 并改写 width/height', () => {
   const out = prepareSvgMarkup('<svg viewBox="0 0 24 24"><rect width="24" height="24"/></svg>', { width: 48, height: 48, color: '#000' });
@@ -120,3 +123,78 @@ test('buildRequest：svg 子树被修剪且带固有尺寸', () => {
   const entry = request.nodes.find((n) => n.path === 'body/svg[1]');
   assert.deepEqual(entry.intrinsic, [48, 48]);
 });
+
+const layoutRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const wasmBytes = readFileSync(path.join(layoutRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
+const { instance: layoutInstance } = await WebAssembly.instantiate(wasmBytes, {});
+const layoutApi = layoutInstance.exports;
+function runLayoutKernel(request) {
+  const input = new TextEncoder().encode(JSON.stringify(request));
+  const pointer = layoutApi.alloc(input.length);
+  new Uint8Array(layoutApi.memory.buffer, pointer, input.length).set(input);
+  const length = layoutApi.layout_len(pointer, input.length);
+  return JSON.parse(new TextDecoder().decode(new Uint8Array(layoutApi.memory.buffer, layoutApi.result_ptr(), length)));
+}
+const FONT_14_21 = { width: 0, ascent: 14, descent: 5, strutAscent: 16, normalLineHeight: 21, lineAscent: 16, lineBoxHeight: 21, spaceWidth: 4, trimWidth: 0 };
+const near = (actual, expected) => Math.abs(actual - expected) < 0.01;
+
+test('PAT-23/#162：无 width/height 属性的 inline SVG 按容器宽 100% + viewBox 比例排版，子图形回填几何盒', () => {
+  const pathNode = fakeNode('path', { d: 'M8 46h48l-2.4-27-10 10-4.6-21-7 17-7-17-4.6 21-10-10L8 46Z', fill: '#f4c44d' });
+  const rectNode = fakeNode('rect', { x: '7', y: '48', width: '50', height: '8', rx: '2', fill: '#a87223' });
+  const svg = fakeNode('svg', { viewBox: '0 0 64 64', fill: 'none' }, [pathNode, rectNode]);
+  const crown = fakeNode('div', {}, [svg]);
+  const body = fakeNode('body', {}, [crown]);
+  const styles = new Map([
+    [body, { display: 'block', width: '800px', marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px', fontSize: '14px', lineHeight: '21px' }],
+    [crown, { display: 'block', width: '50px', height: 'auto', marginTop: '0px', marginRight: '0px', marginBottom: '10px', marginLeft: '0px', fontSize: '14px', lineHeight: '21px' }],
+    [svg, { display: 'inline', width: 'auto', height: 'auto', fontSize: '14px', lineHeight: '21px', verticalAlign: 'baseline' }],
+    [pathNode, { display: 'inline' }],
+    [rectNode, { display: 'inline', width: '50px', height: '8px' }]
+  ]);
+  const request = buildRequest(body, { width: 800, height: 600 }, { styleOf: (node) => styles.get(node) || {}, measure: () => FONT_14_21 });
+  const entry = request.nodes.find((n) => n.path === 'body/div[1]/svg[1]');
+  assert.equal(entry.style.width, '100%', '无尺寸 inline SVG 根元素按包含块 100% 宽排版');
+  assert.deepEqual(entry.intrinsic, [64, 64]);
+  const response = runLayoutKernel(request);
+  assert.ok(!response.error, response.error);
+  applyBoxes(body, response);
+  assert.deepEqual(svg.layout, { x: 0, y: 0, w: 50, h: 50 });
+  assert.deepEqual(crown.layout, { x: 0, y: 0, w: 50, h: 55 }, '.crown 行盒 = SVG 50 + 基线组下沿 5');
+  assert.ok(near(pathNode.layout.x, 6.25) && near(pathNode.layout.y, 6.25) && near(pathNode.layout.w, 37.5) && near(pathNode.layout.h, 29.6875), JSON.stringify(pathNode.layout));
+  assert.ok(near(rectNode.layout.x, 5.46875) && near(rectNode.layout.y, 37.5) && near(rectNode.layout.w, 39.0625) && near(rectNode.layout.h, 6.25), JSON.stringify(rectNode.layout));
+});
+
+test('PAT-23/#162：显式属性或 CSS 尺寸的 SVG 不被强制 100%；非方形 viewBox 按比例缩放', () => {
+  const buildCase = (svgAttrs, svgStyle, children) => {
+    const svg = fakeNode('svg', svgAttrs, children);
+    const wrap = fakeNode('div', {}, [svg]);
+    const body = fakeNode('body', {}, [wrap]);
+    const styles = new Map([
+      [body, { display: 'block', width: '800px', marginTop: '0px', marginLeft: '0px', fontSize: '14px', lineHeight: '21px' }],
+      [wrap, { display: 'block', width: '50px', fontSize: '14px', lineHeight: '21px' }],
+      [svg, svgStyle]
+    ]);
+    const request = buildRequest(body, { width: 800, height: 600 }, { styleOf: (node) => styles.get(node) || {}, measure: () => FONT_14_21 });
+    const entry = request.nodes.find((n) => n.path === 'body/div[1]/svg[1]');
+    applyBoxes(body, runLayoutKernel(request));
+    return { svg, entry };
+  };
+  const rectOf = (x, y, w, h) => fakeNode('rect', { x: String(x), y: String(y), width: String(w), height: String(h) });
+
+  // 显式 width/height 属性：保持固有尺寸（不被注入 width:100%）
+  const fixed = buildCase({ width: '64', height: '64', viewBox: '0 0 64 64' }, { display: 'inline', width: 'auto', height: 'auto', fontSize: '14px', lineHeight: '21px' }, [rectOf(0, 0, 64, 64)]);
+  assert.notEqual(fixed.entry.style.width, '100%');
+  assert.deepEqual(fixed.svg.layout, { x: 0, y: 0, w: 64, h: 64 });
+
+  // CSS 指定宽高（.crown svg { width:22px; height:22px } 场景）：按 CSS 尺寸
+  const cssSized = buildCase({ viewBox: '0 0 64 64' }, { display: 'inline', width: '22px', height: '22px', fontSize: '14px', lineHeight: '21px' }, [rectOf(0, 0, 64, 64)]);
+  assert.equal(cssSized.entry.style.width, '22px');
+  assert.deepEqual(cssSized.svg.layout, { x: 0, y: 0, w: 22, h: 22 });
+
+  // 非方形 viewBox 64×32 无尺寸：宽 50、高按比例 25；子 rect 经 viewBox 映射
+  const wideRect = rectOf(8, 8, 48, 16);
+  const wide = buildCase({ viewBox: '0 0 64 32' }, { display: 'inline', width: 'auto', height: 'auto', fontSize: '14px', lineHeight: '21px' }, [wideRect]);
+  assert.deepEqual(wide.svg.layout, { x: 0, y: 0, w: 50, h: 25 });
+  assert.ok(near(wideRect.layout.x, 6.25) && near(wideRect.layout.y, 6.25) && near(wideRect.layout.w, 37.5) && near(wideRect.layout.h, 12.5), JSON.stringify(wideRect.layout));
+});
+

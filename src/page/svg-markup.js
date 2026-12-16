@@ -211,4 +211,265 @@ export function svgStyleTextOf(rules = []) {
   return parts.join("");
 }
 
+// ---------------------------------------------------------------------------
+// 内联 SVG 子元素的几何盒（判定/布局回填用）
+//
+// Chrome 里 <svg> 是替换元素，内部 path/rect 等图形元素仍有 getBoundingClientRect
+// （几何包围盒经 viewBox 变换到 CSS 像素）。版式请求把 <svg> 整棵当叶子发送，子元素
+// 不进内核；这里在盒子落定后按 SVG 几何属性回填它们的 layout，供判定表逐节点对照。
+// 支持 path/rect/circle/ellipse/line/polyline/polygon；cubic/quadratic 取精确极值，
+// 弧线暂按端点近似，暂不处理 transform 属性（当前全站仅直线 path/rect 需要）。
+// ---------------------------------------------------------------------------
+const SVG_CHILD_GEOMETRY = new Set(["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]);
+
+const svgAttrOf = (node, name) => {
+  const attrs = (node && node.attrs) || {};
+  if (attrs[name] != null) return attrs[name];
+  const lower = String(name).toLowerCase();
+  for (const key of Object.keys(attrs)) {
+    if (key.toLowerCase() === lower) return attrs[key];
+  }
+  return undefined;
+};
+
+const svgNumOf = (node, name, fallback = 0) => {
+  const raw = svgAttrOf(node, name);
+  if (raw == null || raw === "") return fallback;
+  const value = Number.parseFloat(String(raw));
+  return Number.isFinite(value) ? value : fallback;
+};
+
+function parseSvgViewBox(raw) {
+  if (raw == null) return null;
+  const parts = String(raw).trim().split(/[\s,]+/).map(Number);
+  if (parts.length !== 4 || !parts.every(Number.isFinite) || !(parts[2] > 0) || !(parts[3] > 0)) return null;
+  return { x: parts[0], y: parts[1], w: parts[2], h: parts[3] };
+}
+
+function svgViewBoxTransform(vb, box, preserveRaw) {
+  const tokens = String(preserveRaw == null ? "xMidYMid meet" : preserveRaw).trim().split(/\s+/).filter(Boolean);
+  let align = tokens[0] || "xMidYMid";
+  let mode = (tokens[1] || "meet").toLowerCase();
+  if (align.toLowerCase() === "defer") { align = tokens[1] || "xMidYMid"; mode = (tokens[2] || "meet").toLowerCase(); }
+  if (/^none$/i.test(align)) {
+    const sx = box.w / vb.w;
+    const sy = box.h / vb.h;
+    return { sx, sy, tx: box.x - vb.x * sx, ty: box.y - vb.y * sy };
+  }
+  const scale = mode === "slice" ? Math.max(box.w / vb.w, box.h / vb.h) : Math.min(box.w / vb.w, box.h / vb.h);
+  const extraX = box.w - vb.w * scale;
+  const extraY = box.h - vb.h * scale;
+  const ax = /xMin/i.test(align) ? 0 : (/xMax/i.test(align) ? 1 : 0.5);
+  const ay = /YMin/i.test(align) ? 0 : (/YMax/i.test(align) ? 1 : 0.5);
+  return {
+    sx: scale, sy: scale,
+    tx: box.x + extraX * ax - vb.x * scale,
+    ty: box.y + extraY * ay - vb.y * scale
+  };
+}
+
+function svgPathBox(d) {
+  const tokens = String(d || "").match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g);
+  if (!tokens || !tokens.length) return null;
+  let idx = 0;
+  let cmd = "";
+  let cx = 0, cy = 0, sx = 0, sy = 0;
+  let prevCmd = "";
+  let cubicCpx = null, cubicCpy = null, quadCpx = null, quadCpy = null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const add = (px, py) => {
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  };
+  const next = () => {
+    const tok = tokens[idx++];
+    return tok == null || /^[a-zA-Z]$/.test(tok) ? NaN : Number(tok);
+  };
+  const cubicAt = (p0, p1, p2, p3, t) => {
+    const u = 1 - t;
+    return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
+  };
+  const quadAt = (p0, p1, p2, t) => {
+    const u = 1 - t;
+    return u * u * p0 + 2 * u * t * p1 + t * t * p2;
+  };
+  const addCubic = (x0, y0, x1, y1, x2, y2, x3, y3) => {
+    add(x3, y3);
+    const roots = (p0, p1, p2, p3) => {
+      const a = -p0 + 3 * p1 - 3 * p2 + p3;
+      const b = 3 * (p0 - 2 * p1 + p2);
+      const c = 3 * (p1 - p0);
+      const A = 3 * a, B = 2 * b, C = c;
+      if (Math.abs(A) < 1e-9) return Math.abs(B) > 1e-9 ? [-C / B] : [];
+      const disc = B * B - 4 * A * C;
+      if (disc < 0) return [];
+      const sq = Math.sqrt(disc);
+      return [(-B + sq) / (2 * A), (-B - sq) / (2 * A)];
+    };
+    for (const t of roots(x0, x1, x2, x3)) {
+      if (t > 0 && t < 1) add(cubicAt(x0, x1, x2, x3, t), cubicAt(y0, y1, y2, y3, t));
+    }
+    for (const t of roots(y0, y1, y2, y3)) {
+      if (t > 0 && t < 1) add(cubicAt(x0, x1, x2, x3, t), cubicAt(y0, y1, y2, y3, t));
+    }
+  };
+  const addQuad = (x0, y0, x1, y1, x2, y2) => {
+    add(x2, y2);
+    const axisExtrema = (p0, p1, p2) => {
+      const den = p0 - 2 * p1 + p2;
+      if (Math.abs(den) < 1e-9) return;
+      const t = (p0 - p1) / den;
+      if (t > 0 && t < 1) add(quadAt(x0, x1, x2, t), quadAt(y0, y1, y2, t));
+    };
+    axisExtrema(x0, x1, x2);
+    axisExtrema(y0, y1, y2);
+  };
+  while (idx < tokens.length) {
+    if (/^[a-zA-Z]$/.test(tokens[idx])) cmd = tokens[idx++];
+    if (!cmd) break;
+    const up = cmd.toUpperCase();
+    const rel = cmd !== up;
+    if (up === "Z") { cx = sx; cy = sy; prevCmd = "Z"; cubicCpx = cubicCpy = quadCpx = quadCpy = null; cmd = ""; continue; }
+    const ox = rel ? cx : 0;
+    const oy = rel ? cy : 0;
+    if (up === "M") {
+      const nx = next() + ox, ny = next() + oy;
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) break;
+      cx = sx = nx; cy = sy = ny; add(cx, cy);
+      prevCmd = "M"; cubicCpx = cubicCpy = quadCpx = quadCpy = null;
+      cmd = rel ? "l" : "L";
+      continue;
+    }
+    if (up === "L") {
+      const nx = next() + ox, ny = next() + oy;
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) break;
+      cx = nx; cy = ny; add(cx, cy); prevCmd = "L"; cubicCpx = cubicCpy = quadCpx = quadCpy = null; continue;
+    }
+    if (up === "H") {
+      const nx = next() + ox;
+      if (!Number.isFinite(nx)) break;
+      cx = nx; add(cx, cy); prevCmd = "H"; cubicCpx = cubicCpy = quadCpx = quadCpy = null; continue;
+    }
+    if (up === "V") {
+      const ny = next() + oy;
+      if (!Number.isFinite(ny)) break;
+      cy = ny; add(cx, cy); prevCmd = "V"; cubicCpx = cubicCpy = quadCpx = quadCpy = null; continue;
+    }
+    if (up === "C" || up === "S") {
+      let x1, y1, x2, y2, nx, ny;
+      if (up === "C") {
+        x1 = next(); y1 = next(); x2 = next(); y2 = next(); nx = next(); ny = next();
+        if (![x1, y1, x2, y2, nx, ny].every(Number.isFinite)) break;
+        if (rel) { x1 += cx; y1 += cy; x2 += cx; y2 += cy; nx += cx; ny += cy; }
+      } else {
+        x2 = next(); y2 = next(); nx = next(); ny = next();
+        if (![x2, y2, nx, ny].every(Number.isFinite)) break;
+        if (rel) { x2 += cx; y2 += cy; nx += cx; ny += cy; }
+        const smooth = (prevCmd === "C" || prevCmd === "S") && cubicCpx != null;
+        x1 = smooth ? 2 * cx - cubicCpx : cx;
+        y1 = smooth ? 2 * cy - cubicCpy : cy;
+      }
+      addCubic(cx, cy, x1, y1, x2, y2, nx, ny);
+      cubicCpx = x2; cubicCpy = y2; quadCpx = quadCpy = null; cx = nx; cy = ny; prevCmd = up; continue;
+    }
+    if (up === "Q" || up === "T") {
+      let x1, y1, nx, ny;
+      if (up === "Q") {
+        x1 = next(); y1 = next(); nx = next(); ny = next();
+        if (![x1, y1, nx, ny].every(Number.isFinite)) break;
+        if (rel) { x1 += cx; y1 += cy; nx += cx; ny += cy; }
+      } else {
+        nx = next(); ny = next();
+        if (![nx, ny].every(Number.isFinite)) break;
+        if (rel) { nx += cx; ny += cy; }
+        const smooth = (prevCmd === "Q" || prevCmd === "T") && quadCpx != null;
+        x1 = smooth ? 2 * cx - quadCpx : cx;
+        y1 = smooth ? 2 * cy - quadCpy : cy;
+      }
+      addQuad(cx, cy, x1, y1, nx, ny);
+      quadCpx = x1; quadCpy = y1; cubicCpx = cubicCpy = null; cx = nx; cy = ny; prevCmd = up; continue;
+    }
+    if (up === "A") {
+      const rx = next(), ry = next(), rot = next(), large = next(), sweep = next(), nx = next(), ny = next();
+      if (![rx, ry, rot, large, sweep, nx, ny].every(Number.isFinite)) break;
+      const tx = nx + ox, ty = ny + oy;
+      add(tx, ty); cx = tx; cy = ty; prevCmd = "A"; cubicCpx = cubicCpy = quadCpx = quadCpy = null; continue;
+    }
+    break;
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  return [minX, minY, maxX - minX, maxY - minY];
+}
+
+function svgShapeBox(tag, node) {
+  if (tag === "rect") {
+    const w = svgNumOf(node, "width"), h = svgNumOf(node, "height");
+    if (!(w > 0) || !(h > 0)) return null;
+    return [svgNumOf(node, "x"), svgNumOf(node, "y"), w, h];
+  }
+  if (tag === "circle") {
+    const r = svgNumOf(node, "r");
+    if (!(r > 0)) return null;
+    const cx = svgNumOf(node, "cx"), cy = svgNumOf(node, "cy");
+    return [cx - r, cy - r, r * 2, r * 2];
+  }
+  if (tag === "ellipse") {
+    const rx = svgNumOf(node, "rx"), ry = svgNumOf(node, "ry");
+    if (!(rx > 0) || !(ry > 0)) return null;
+    const cx = svgNumOf(node, "cx"), cy = svgNumOf(node, "cy");
+    return [cx - rx, cy - ry, rx * 2, ry * 2];
+  }
+  if (tag === "line") {
+    const x1 = svgNumOf(node, "x1"), y1 = svgNumOf(node, "y1"), x2 = svgNumOf(node, "x2"), y2 = svgNumOf(node, "y2");
+    return [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)];
+  }
+  if (tag === "polyline" || tag === "polygon") {
+    const nums = (String(svgAttrOf(node, "points") || "").match(/[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) || []).map(Number);
+    if (nums.length < 2) return null;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i + 1 < nums.length; i += 2) {
+      x0 = Math.min(x0, nums[i]); x1 = Math.max(x1, nums[i]);
+      y0 = Math.min(y0, nums[i + 1]); y1 = Math.max(y1, nums[i + 1]);
+    }
+    return [x0, y0, x1 - x0, y1 - y0];
+  }
+  if (tag === "path") return svgPathBox(svgAttrOf(node, "d"));
+  return null;
+}
+
+/**
+ * 给已落定的 <svg> 子图形元素回填 layout/contentLayout（经 viewBox/preserveAspectRatio
+ * 映射到 CSS 像素）。只处理支持的几何标签；未知标签/无 viewBox 时保持原样。
+ */
+export function layoutSvgChildBoxes(svg, box) {
+  if (!svg || !box || !(box.w > 0) || !(box.h > 0)) return;
+  const kidsOf = (node) => (node && (node._children || node.children || node.childNodes)) || [];
+  if (!kidsOf(svg).length) return;
+  const vb = parseSvgViewBox(svgAttrOf(svg, "viewBox"));
+  if (!vb) return;
+  const content = svg.contentLayout && svg.contentLayout.w > 0 && svg.contentLayout.h > 0 ? svg.contentLayout : box;
+  const tf = svgViewBoxTransform(vb, content, svgAttrOf(svg, "preserveAspectRatio"));
+  const visit = (node) => {
+    if (!node || (node.nodeType != null && node.nodeType !== 1)) return;
+    const tag = String(node.tagName || node.tag || "").toLowerCase();
+    if (tag === "g") {
+      for (const kid of kidsOf(node)) visit(kid);
+      return;
+    }
+    if (!SVG_CHILD_GEOMETRY.has(tag)) return;
+    const bbox = svgShapeBox(tag, node);
+    if (!bbox) return;
+    const x = tf.tx + bbox[0] * tf.sx;
+    const y = tf.ty + bbox[1] * tf.sy;
+    const w = bbox[2] * tf.sx;
+    const h = bbox[3] * tf.sy;
+    node.layout = { x, y, w, h };
+    node.contentLayout = { x, y, w, h };
+    if (!Array.isArray(node.lines)) node.lines = [];
+  };
+  for (const kid of kidsOf(svg)) visit(kid);
+}
+
 export default svgMarkupOf;
