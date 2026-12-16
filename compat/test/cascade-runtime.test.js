@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boot } from '../src/boot.js';
 import { layoutStyleOf, matches } from '../src/ui/tree.js';
+import { compileCSS } from '../src/css/compile.js';
 import { createInput } from '../src/ui/events.js';
 
 function fakePlatform() {
@@ -519,5 +520,29 @@ test('回退开关 __typoraDisableRuntimeVarRestructure 保留旧 raw 字符串�
   } finally {
     delete globalThis.__typoraDisableRuntimeVarRestructure;
   }
+});
+
+test('运行时 border 简写含 var()+color-mix()：先展开 color-mix 再拆边（.card.slot-card 边框色）', () => {
+  const css = compileCSS('\r\n    .card { --rarity: #7fa8c9; border-radius: 10px; border: 2px solid color-mix(in srgb, var(--rarity) 72%, #0b111a); }\r\n    .card.rarity-common { --rarity: #8cb4d4; }\r\n  ');
+  const compiled = {
+    ...fixture(),
+    rules: css.rules,
+    pseudoRules: css.pseudoRules,
+    root: {
+      tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [
+        { tag: 'div', id: 'card', classes: ['card', 'slot-card', 'rarity-common'], attrs: {}, text: null, style: {}, children: [] }
+      ]
+    }
+  };
+  const { root } = boot({ platform: fakePlatform(), compiled, installGlobals: false });
+  const style = layoutStyleOf(root.querySelector('#card'));
+  // color-mix(in srgb, #8cb4d4 72%, #0b111a) = rgb(104, 134, 160)；修复前 parseBorderShorthand
+  // 从原串里抓第一个 #hex，得到 #8cb4d4（typora 亮蓝边框 [140,180,212] vs 原版 [104,134,160]）。
+  assert.equal(style.borderTopColor, 'rgba(104, 134, 160, 1)');
+  assert.equal(style.borderColor, 'rgba(104, 134, 160, 1)');
+  for (const side of ['Right', 'Bottom', 'Left']) {
+    assert.equal(style['border' + side + 'Color'], 'rgba(104, 134, 160, 1)', 'border' + side + 'Color');
+  }
+  assert.equal(style.borderTopWidth, 2);
 });
 
