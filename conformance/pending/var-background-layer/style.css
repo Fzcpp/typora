@@ -1,0 +1,11 @@
+/* 多层 background 含 var() 底色：① radial(100% 80% at 0 0, rgba(255,255,255,.75)→transparent) + var(--cream)；
+   ② radial(110% 80% at 8% 0%, rgba(255,255,255,.9)→transparent) + linear-gradient(160deg,#fffaf0,#ffefd1)；
+   ③ 对照：同尺寸 var(--cream) 纯色（无渐变层）。测 var 底色层与渐变层是否都恢复绘制。
+   注意 E3b 残差（径向 at 0 0/显式椭圆尺寸）——见 pending README。 */
+body { margin: 0; background: #0b0f14; }
+:root { --cream: #f2e7c9; }
+.stack { padding: 16px; }
+.card-a, .card-b, .plain { width: 280px; height: 140px; margin-bottom: 16px; }
+.card-a { background: radial-gradient(100% 80% at 0 0, rgba(255,255,255,.75), transparent 55%), var(--cream); }
+.card-b { background: radial-gradient(110% 80% at 8% 0%, rgba(255,255,255,.9), transparent 55%), linear-gradient(160deg, #fffaf0, #ffefd1); }
+.plain { background: var(--cream); }
