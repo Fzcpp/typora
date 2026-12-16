@@ -159,9 +159,15 @@ for (const id of cases) {
 
       const build = (element, nodePath) => {
         const golden = byPath.get(nodePath);
+        // 属性同生产 UINode：SVG 的 viewBox/path d/rect 尺寸等判定盒要读它们。
+        const attrs = {};
+        if (element.attributes) {
+          for (const attr of element.attributes) attrs[attr.name] = attr.value;
+        }
         const node = {
           tag: element.tagName.toLowerCase(),
           tagName: element.tagName.toLowerCase(),
+          attrs,
           style: golden ? { ...golden.style } : {},
           ...(golden && golden.firstLineStyle ? { firstLineStyle: golden.firstLineStyle } : {}),
           children: []

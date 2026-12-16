@@ -15,7 +15,7 @@
  */
 
 import { resolveLength } from '../../runtime/values.js';
-import { svgIntrinsicOf } from '../page/svg-markup.js';
+import { svgIntrinsicOf, layoutSvgChildBoxes } from '../page/svg-markup.js';
 
 const TEXT_TAGS = new Set(['#text']);
 
@@ -231,6 +231,14 @@ function compactStyle(source, viewport, parentFontPx) {
   return value;
 }
 
+const svgAttrValue = (attrs, name) => {
+  if (!attrs) return undefined;
+  if (attrs[name] != null) return attrs[name];
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(attrs)) if (key.toLowerCase() === lower) return attrs[key];
+  return undefined;
+};
+
 const hasTransformContainingBlock = (style, node) => {
   // runtime-layout / golden 节点带已解析 matrix；生产兼容层计算样式是原始 transform 串。
   if (node && Array.isArray(node.matrix) && node.matrix.length >= 6) return true;
@@ -377,7 +385,11 @@ export function buildRequest(root, viewport, options = {}) {
         spanKey: entry.colSpan + "," + entry.rowSpan,
         transformKey: transformContainingBlock ? "1" : "",
         svgKey: entry.tag === 'svg'
-          ? JSON.stringify([node.attrs?.width || "", node.attrs?.height || "", node.attrs?.viewBox || ""])
+          ? JSON.stringify([
+            svgAttrValue(node.attrs, 'width') || "",
+            svgAttrValue(node.attrs, 'height') || "",
+            svgAttrValue(node.attrs, 'viewBox') || ""
+          ])
           : ""
       };
       const cached = delta.cache.get(path);
@@ -437,9 +449,28 @@ export function buildRequest(root, viewport, options = {}) {
     // <svg> 是替换元素：内部图形不进 CSS 版式（Chrome 里 circle/path 也没有 CSS 盒），
     // 整棵留给绘制端当一张图序列化。固有尺寸按 width/height 属性 → viewBox → 300×150。
     if (entry.tag === 'svg') {
+      const attrs = node.attrs || {};
       if (!entry.intrinsic) {
-        const size = svgIntrinsicOf(node.attrs || {});
+        const size = svgIntrinsicOf(attrs);
         entry.intrinsic = [size.width, size.height];
+      }
+      // 无 width/height 属性（或百分比）的内联 <svg> 根元素：Chrome 的默认宽度是
+      // 包含块宽（100%），高度按 viewBox 宽高比；此前按 viewBox 固有尺寸（64×64）
+      // 或 300×150 排版，溢出容器并撑高父盒（PAT-23/#162）。只在 CSS 宽高都是
+      // auto 时补 width:100%；显式属性或 CSS 尺寸仍走 replaced 固有尺寸路径。
+      const numericAttr = (raw) => {
+        const text = String(raw == null ? '' : raw).trim();
+        if (!text || text.endsWith('%') || text.toLowerCase() === 'auto') return null;
+        const num = Number.parseFloat(text);
+        return Number.isFinite(num) && num > 0 ? num : null;
+      };
+      const cssAuto = (value) => value == null || value === '' || String(value).trim().toLowerCase() === 'auto';
+      const hasViewBox = svgAttrValue(attrs, 'viewBox') != null;
+      if (hasViewBox
+        && numericAttr(svgAttrValue(attrs, 'width')) == null
+        && numericAttr(svgAttrValue(attrs, 'height')) == null
+        && cssAuto(style.width) && cssAuto(style.height)) {
+        entry.style = { ...style, width: '100%' };
       }
       emit(entry, sig || SKELETON_SIG);
       return;
@@ -592,8 +623,10 @@ export function applyBoxes(root, response) {
   };
   reset(root);
   const byPath = new Map();
+  const svgNodes = [];
   const walk = (node, path) => {
     byPath.set(path, node);
+    if (String(node.tag || node.tagName || '').toLowerCase() === 'svg') svgNodes.push(node);
     const counters = new Map();
     for (const child of childrenOf(node)) {
       const tag = String(child.tagName || child.tag || '').toLowerCase();
@@ -617,6 +650,11 @@ export function applyBoxes(root, response) {
     // 文字行：绘制端按 start/end 切 node.text，按 x/baseline 落点。
     node.lines = Array.isArray(box.lines) ? box.lines : [];
     applied += 1;
+  }
+  // <svg> 子图形元素不进内核（整棵当替换元素）；盒子落定后按 viewBox 几何回填
+  // path/rect 等子元素的判定盒（#162 inline-svg-container-size）。
+  for (const svg of svgNodes) {
+    if (svg.layout && svg.layout.w > 0 && svg.layout.h > 0) layoutSvgChildBoxes(svg, svg.layout);
   }
   return applied;
 }
