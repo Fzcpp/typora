@@ -1469,7 +1469,7 @@ const RUNTIME_BORDER_SIDES = { borderTop: 'Top', borderRight: 'Right', borderBot
 const RUNTIME_BORDER_SIDE_NAMES = ['Top', 'Right', 'Bottom', 'Left'];
 
 const RUNTIME_SHORTHAND_KEYS = new Set([
-  'border', ...Object.keys(RUNTIME_BORDER_SIDES),
+  'border', ...Object.keys(RUNTIME_BORDER_SIDES), 'borderWidth', 'borderColor', 'borderStyle',
   'padding', 'margin', 'inset', 'gap', 'gridGap',
   'placeItems', 'placeContent', 'placeSelf',
   'flex', 'flexFlow', 'gridColumn', 'gridRow', 'gridArea', 'font'
@@ -1509,6 +1509,20 @@ function applyRuntimeShorthand(computed, key, text) {
   if (key === 'border' || RUNTIME_BORDER_SIDES[key]) return applyRuntimeBorder(computed, key, whole);
   const keys = [];
   const set = (name, value) => { computed[name] = value; keys.push(name); };
+  if (key === 'borderColor' || key === 'borderWidth' || key === 'borderStyle') {
+    // CSS border-color/width/style 的 1–4 值按上右下左展开到四条边（与编译期
+    // applyDeclaration 对齐）。只写 computed[key] 会让后出现的 var() 长写压不过
+    // 早先 border 简写展开出的边属性：.help-card 的 border-color 因此仍读旧 --line。
+    const suffix = key.slice('border'.length);
+    const raw = splitTopLevel(whole, ' ').filter(Boolean);
+    const values = raw.length ? raw : [whole];
+    const mapped = [values[0], values[1] ?? values[0], values[2] ?? values[0], values[3] ?? values[1] ?? values[0]];
+    const sides = ['Top', 'Right', 'Bottom', 'Left'];
+    const pick = suffix === 'Width' ? (part) => coerceLength(part, {}) : (part) => part;
+    for (let i = 0; i < sides.length; i += 1) set('border' + sides[i] + suffix, pick(mapped[i]));
+    set(key, pick(mapped[0]));
+    return keys;
+  }
   if (key === 'padding' || key === 'margin') {
     const box = parseBox(whole, coerceLength, {});
     if (!box) return null;
