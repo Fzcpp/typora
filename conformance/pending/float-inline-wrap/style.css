@@ -1,0 +1,8 @@
+/* 左侧 float 140×140（margin-right/bottom 16 → 外盒 156×156）旁边放 24px/32px 大字段落：
+   行盒必须避让浮动盒（前 5 行缩短到 324px），行盒完全越过浮动盒底边后恢复整宽 480px；
+   段落后的色条停在段落真正的底边，段落高度变化会把它整体推移。 */
+body { margin: 0; background: #0b0f14; }
+.wrap { width: 480px; margin: 16px; }
+.thumb { float: left; width: 140px; height: 140px; margin: 0 16px 16px 0; background: #2d6cdf; }
+.copy { margin: 0; font: 24px/32px sans-serif; color: #e6edf3; }
+.tail { height: 20px; background: #ff9f43; }
