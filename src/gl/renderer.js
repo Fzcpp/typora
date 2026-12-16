@@ -1401,6 +1401,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
    */
   const backdropBlur = (rect, radius, style) => {
     if (!(radius > 0) || !rect || rect[2] <= 0 || rect[3] <= 0) return false;
+    // 上一项可能留下未闭合的 opacity/mask 组；backdrop 需要在已合回的主目标上取快照。
+    flushGroups();
     // CSS Filter Effects 的 blur(<length>) 里那个长度就是**标准差**（box-shadow 的 blur 才是 r/2）。
     // 用 r/2 时实测模糊只有 Chrome 的一半：场景带高频能量 1.34 对 0.92，左边沿 4.48 对 1.98
     // （原版自己关掉 backdrop-filter 是 2.37 / 10.57，作为「完全没模糊」的基准）。
@@ -2493,6 +2495,13 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const sealAllOwnGroups = () => {
     for (const group of [...ownGroupOrder]) sealOwnGroup(group);
   };
+  // 把仍开着的 ownGroup 与组栈冲刷回各自 baseTarget，恢复 drawTarget。
+  // 图层/backdrop 切换绘制目标前必须调用：否则组内残留项会被带到图层 FBO，
+  // 或图层内容被画进还开着的组里（打砖块 hover 的 .mode-card::after opacity 组）。
+  const flushGroups = () => {
+    sealAllOwnGroups();
+    while (groups.length) popLevel();
+  };
 
   const composite = (texture) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
@@ -2780,6 +2789,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
   let layerTarget = null;
   let layerBaseTarget = null;
   const beginLayer = (slot = 0) => {
+    // 先闭合上一项遗留的组并回到主目标，再记录 layerBaseTarget，避免把组目标当基线。
+    flushGroups();
     layerTarget = layerPools[slot] || (layerPools[slot] = makeGroupTarget());
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
     gl.viewport(0, 0, PW, PH);
@@ -2814,8 +2825,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     if (!layerTarget) return null;
     // 捕获前先把组栈/ownGroup 冲刷进图层：段尾若还有开着的 opacity/mask 组，
     // 内容还留在组 FBO 里，直接拷图层会把段尾元素吞掉（mask 最后一行整行消失）。
-    sealAllOwnGroups();
-    while (groups.length) popLevel();
+    flushGroups();
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
     const [x, y, w, h] = region;
     if (!(w > 0 && h > 0)) return null;
@@ -2847,6 +2857,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
 
   const drawLayer = (texture, region) => {
     if (!texture) return;
+    // 缓存段命中的帧前面可能紧跟一个带 opacity/mask 的 live 项（组仍开着）：
+    // 先合回主目标，段纹理才能贴到屏幕而不是贴进组 FBO。
+    flushGroups();
     clipStencilReady = false;
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
@@ -3129,8 +3142,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       // backdrop 同帧缓存到此失效（下一帧的快照/模糊重新计算）
       backdropGen += 1;
       // 帧末还没闭合的 opacity 组在这里一次性合回主缓冲。
-      sealAllOwnGroups();
-      while (groups.length) popLevel();
+      flushGroups();
       // 主缓冲与默认帧缓冲采样数相同，直接 blit：省掉「解析到纹理 + 全屏四边形」这一遍
       // 整帧 pass（headless/hardware 实测每帧约 20ms）。backdrop 快照仍走 resolveScene()。
       gl.disable(gl.BLEND);

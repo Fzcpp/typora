@@ -171,6 +171,21 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
     runBytes = Math.max(0, runBytes - (entry.bytes || 0));
   };
+  // 刷新过外观的 item 仍保留同一个对象身份；静态段缓存按 item 身份序列命中，
+  // 所以必须把含有它们的旧段变体全部丢弃——否则 live 帧画完新样式后，下一帧全静态
+  // 会命中刷新前烘焙的旧纹理（hover 只亮一帧就回退），或旧纹理被后续重建帧误用。
+  const dropRunsContaining = (changed) => {
+    if (!changed || !changed.size) return;
+    for (const [head, variants] of [...runCache.entries()]) {
+      const kept = [];
+      for (const entry of variants) {
+        if (entry.items && entry.items.some((item) => changed.has(item))) dropRun(entry);
+        else kept.push(entry);
+      }
+      if (kept.length) runCache.set(head, kept);
+      else runCache.delete(head);
+    }
+  };
 
   const textureForImage = (src) => {
     if (!src) return null;
@@ -688,17 +703,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (added.length) items.splice(start, 0, ...added);
       }
       // 只丢掉包含被替换 item 的静态段，其他段继续复用。
-      if (removed.size) {
-        for (const [head, variants] of [...runCache.entries()]) {
-          const kept = [];
-          for (const entry of variants) {
-            if (entry.items && entry.items.some((item) => removed.has(item))) dropRun(entry);
-            else kept.push(entry);
-          }
-          if (kept.length) runCache.set(head, kept);
-          else runCache.delete(head);
-        }
-      }
+      dropRunsContaining(removed);
       cachedItems = items;
       cachedTextPlan = textPlan;
     };
@@ -971,6 +976,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           if (textOnly.has(item) && !fullRefresh.has(item)) refreshTextPlan(item, item.style || styleOfNode(item.node));
           else refreshItem(item);
         }
+        // 这些 item 的样式/变换/字形已在原地更新；旧静态段纹理不再代表它们。
+        if (live.size) dropRunsContaining(live);
         liveItemsThisFrame = live;
       }
     }
