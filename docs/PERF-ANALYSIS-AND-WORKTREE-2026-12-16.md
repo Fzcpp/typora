@@ -2,7 +2,7 @@
 
 > 用途：本文件同时承担「当前性能瓶颈分析报告」与「独立性能工作树交接记录」。
 > 下个会话继续优化前请先读本文件，再读 [PERFORMANCE.md](PERFORMANCE.md)、[RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md)。
-> 本文件位于独立工作树分支 `perf/engine-perf-20261216`（未合并主分支，未 push）。
+> 本文件位于独立工作树（`typora-perf`）：§1–§4 为第 1 轮（T1，分支 `perf/engine-perf-20261216`，已由 PR #1 合入 main `d7549c1`）；§5 为 T13 轮（分支 `perf/next-round-20261216`，基于 `dccb58d`，未合入 main）。
 
 ## 0. 工作树与当前提交状态
 
@@ -118,3 +118,47 @@
    - 改布局/渲染前先读 `docs/PERFORMANCE.md`、`docs/RENDER-PERF-GOAL.md`、`docs/WX-PERFORMANCE.md`；不要改游戏源码；不要降 DPR/分辨率/阴影/后处理/纹理/采样。
    - 任何优化：先基线、单假设、默认开关可回退、同页/同 seed A/B、硬门全绿、文档与截图核对；临时诊断用后撤除（`out/` 不提交）。
    - 主工作树 `typora/` 是同事并行工作区，不要覆盖或清理其中未提交改动（以及 `games/random-dice` 的他处修改）。
+
+## 5. T13 轮：Style 同值写空操作（2026-12-16，分支 `perf/next-round-20261216`，基于 `dccb58d`）
+
+### 5.1 基线、定位与假设
+
+- 环境：本机 Chrome headless / SwiftShader（Windows），皇战 390×844，固定 seed 1592594996，标题→卡组→对战，warmup 4.5s 后采 180 帧（约 3.6s），每臂新开页；脚本 `out/t13-profile.mjs`（`out/` 已忽略，不提交），CDP Profiler 200µs 采样与 `lastFrame` 分段同步记录。
+- 修改前基线 `out/t13-profile-clash-baseline.json`：`frameMs` p50/p90/p99/max **3.3/4.3/9.7/9.9ms**（均值 3.61ms）；`collectMs` p50/p90/p99/max **2.0/2.5/3.2/3.6ms**（均值 2.05ms，占帧均值 57%）；`drawMs` p50/p90/p99/max 1.2/1.7/4.4/4.9ms（均值 1.38ms）；`layoutMs` 均值 0.06ms（180 帧中仅 5 帧 `scoped`：battle-clock 4、elixir-row 1）；`gpuMs` p50 3.06ms。CDP 自耗时 Typora 侧首位为 `resolveComputedStyle`（37.4ms / 采样窗口总自耗时 1735ms、2.16%），其后 `cssStyleOf` 19.2ms、`sceneStyleOf` 13.4ms、`paint` 8.8ms。
+- 定位：175/180 帧 `layoutKind=none`、未触发 fullCollect；但每帧 `liveCount=20`、静态段 32。游戏 `demo/game.js` 的 rAF 循环在 battle 每帧调用 `updateHud()`，对 10 段圣水条 `seg.style.setProperty('--p', String(p))` 无条件写入（只有正在充能的一段值在变，其余 9 段值相同）；`compat/src/ui/tree.js` 的 `Style` Proxy setter 无同值空操作判断，每次写入都 `_values[key]=value`、`markDirty`、`invalidateComputed`（整棵子树 `_computed=null`），10 段 `i` 及其 `::after` 伪元素每帧进入 `PAINT_SOURCES` → 场景 `treeDirty` 分支对 10 个源共 20 个 item 走 fullRefresh（`refreshItem`：`ancestryOf`、`worldOf`、`refreshTextPlan` 等），且这 20 个 live item 每帧直接 `drawItem`、把静态段切碎。
+- 假设：让 Style setter 对「同键已有相同原始值」的写入成为空操作（与浏览器一致），可消除每帧 9 个假脏源及其 18 个 item 的重收与静态段切碎，且不改变计算样式与像素。
+
+### 5.2 改动
+
+- `compat/src/ui/tree.js` `Style` Proxy setter：当 `__typoraDisableStyleNoopSkip !== true`、`!TRANSITION_ANIMATABLE.has(key)`、`key in target._values && target._values[key] === value`、且该键不在 `node._bootRuleKeys` 时直接返回，不写 `_values`、不标脏、不失效计算样式、不触发 transition 重启。`TRANSITION_ANIMATABLE` 键（opacity/transform/color/backgroundColor/borderColor/boxShadow 等）保持旧路径（避免重启或抑制进行中的 CSS transition，旧路径在同值写时也可能从当前动画值重启 transition）；`_bootRuleKeys` 命中时仍按旧路径把 boot 规则拍平键转为真内联（与浏览器内联覆盖一致）；`_inlineBackground` 标记更新提前到跳过判断之前，保证同值重写 `background/backgroundImage` 时标记不丢。
+- 回退开关：`globalThis.__typoraDisableStyleNoopSkip = true`（写前设置，等价旧行为）。
+- 单测：新增 `compat/test/style-noop-skip.test.js` 6 条并接入 `package.json` 的 `test` 脚本：自定义属性同值不标脏/不丢 `_computed` 且值变后失效；普通非过渡键同值不标脏、值变仍 layout；boot 规则拍平键写同值仍转真内联（`.active` 规则压不过）；`background/backgroundImage` 同值重写仍刷新 `_inlineBackground`；过渡键（opacity）同值仍走旧路径标脏；开关回退旧行为。
+- 未改游戏源码、未改 `src/gl/renderer.js`、未改布局内核；无临时探针写入源码（CDP/分段统计全部在 `out/t13-profile.mjs`）。
+
+### 5.3 A/B 读数（交替臂，同 seed、同构建、新开页）
+
+- 臂定义：`new` = 默认（同值跳过开启）；`old` = 页面加载前置 `__typoraDisableStyleNoopSkip=true`（旧行为）。顺序 `old,new` × 3 对，每臂 180 帧。报告：`out/t13-ab-old-{1,2,3}.json`、`out/t13-ab-new-{1,2,3}.json`。
+- `collectMs` p50：old **2.1 / 2.2 / 2.1ms** → new **0.7 / 0.7 / 0.8ms**；均值 old 2.18 / 2.36 / 2.23ms → new 0.74 / 0.77 / 0.80ms（约 −65%）；p90 old 2.7–2.9 → new 0.9–1.0ms；180 帧 sum old 393–425ms → new 134–144ms。
+- `frameMs` p50：old **3.8 / 4.1 / 3.9ms** → new **1.8 / 1.9 / 2.0ms**；均值 old 4.08 / 4.37 / 4.21ms → new 2.17 / 2.28 / 2.32ms（约 −48%）；sum old 735–787ms → new 391–418ms；p99 old 9.8 / 10.5 / 11.4ms → new 10.2 / 11.7 / 10.0ms（两臂均被每秒 1 次的 timer/elixir scoped layout 帧主导，无回归）。
+- `drawMs` p50：old 1.6 / 1.7 / 1.6ms → new 1.0 / 1.0 / 1.1ms（均值 1.71–1.83 → 1.23–1.31ms）：live item 20→2 后不再每帧直接绘制那 9 段伪元素、静态段回归缓存。
+- 结构计数：`liveCount` old 175/180 帧=20、5 帧=0 → new 175/180 帧=2、5 帧=0；`segCount` old 32（175 帧）/11（5 帧）→ new 14（175 帧）/11（5 帧）；两臂 `items=97`、`texts=22`、`layoutKinds={scoped:5}`、`layoutWho={battle-clock:4, elixir-row:1}`、`layoutSources={b#timer:4, b#elixir-count:1}` 完全一致；`pageErrors=[]`。
+- 局限：该 A/B 为对战稳态窗口（warmup 4.5s 后），不含标题→卡组→对局切屏尖峰；切屏与正确性由完整门覆盖。
+
+### 5.4 门禁（本分支，2026-12-16）
+
+- `npm test`：**205/205**（199 原有 + 6 新增）。
+- `node tools/dynamic-render-check.mjs`：**21 passed, 0 failed**；`dynamic-input-check.mjs`：**7 passed, 0 failed**；`dynamic-layout-check.mjs`：**29 passed, 0 failed**。
+- 完整门 `verify-performance.mjs full`（`$env:CHROME=…\chrome.exe`，持 `chrome.lock` 独占）：`verify-output/performance/full-2026-12-16T12-11-37-753Z.json` **27/27 PASS，613.1s，0 failed**，前后 fixture 源核对 41 files 一致：
+  - unit **205/205**；runtime layout **143/143（节点 1020）**；conformance **143/143**（含 `elixir-bar-charge`、`float-inline-wrap`）；pixel probes **69/69**；layer cache 差异 **0 / 714,400**（最大通道差 0）；page-diff 羊了个羊 800×997 **0.38%**（平均通道差 1.3）、1440×900 **0.31%**（平均 1.2）。
+  - frame-budget（羊了个羊）**PASS**：空闲重排 0/s、空闲重绘 50/s、空闲帧中位 1.2ms / p90 2.2ms、点击重绘 8/8、点击中位 13.4ms / p90 16.9ms。
+  - 皇战六轮 A/B（`verify-output/performance/clash-frame-2026-12-16T12-16-39-794Z.json`，seed 1592594996，style cache 关/开两臂均含本轮改动）：collect 中位 **1.1 → 0.7ms（−36.4%）**、frame 中位 **2.4 → 1.9ms（−20.8%）**、pooled frame p99 **19.6 → 11.7ms（−40.3%）**、layout build 中位 1.3 → 1.2ms、style cache hits 23,256；`geometryEquivalent=true`、`layoutGeometryEquivalent=true`、`cardStateEquivalent=true`、`noFullLayouts=true`、6 轮 5 个 HUD 区域像素门 PASS、`perfPass=true`。
+  - stress（n=400，1440×900，anim/backdrop/text，rounds 2）**PASS**：typora p99 20.2ms ≤ 25.23ms、>30ms 0/360；original p99 20.2ms、>30ms 0/360。
+  - 三款 wx-smoke（浏览器 mock）**PASS**，steady p99 羊 20.1 / 砖 20.2 / 果 20.2ms（≥60ms 0；transition p99 59.9 / 280 / 320ms 仅诊断）；报告 `wx-sheep-sheep-2026-12-16T12-21-21-099Z.json`、`wx-brick-breaker-2026-12-16T12-21-36-272Z.json`、`wx-fruit-ninja-2026-12-16T12-21-50-734Z.json`。
+  - hover / fly / screen / viewport / scroll / touch-scroll / font / SVG / mask / container / multicol 全部 PASS。
+
+### 5.5 未验证 / 风险与下一假设
+
+- 未验证：微信开发者工具模拟器与真机、九款全矩阵、iOS JSVM；wx-smoke 仅为浏览器 mock。
+- 风险：`TRANSITION_ANIMATABLE` 键维持旧路径，其他键的同值跳过已由 6 条单测与完整门覆盖；`_bootRuleKeys` 命中与 `_inlineBackground` 的边角语义按旧行为保留并各有单测。
+- 下一假设（已有基线数据）：每秒 1 次的 timer/圣水计数 scoped layout 帧（5/180 帧）仍是 frame p99 ~10ms 的来源——`scene.js` `recollectScopes(scopes)` 对 scope 内所有已有 item 逐个 `refreshItem` 并把它们加入 `removed`，从而丢弃包含这些 item 的静态段并重建（慢帧 `runBuilds=3`、`buildRunMs≈3.8ms`、`collectMs≈3.0–3.3ms`）。可做「scoped 布局帧只刷新几何/样式真正变化的 item，未变 item 保留原对象与静态段」，预期把帧 p99 从 ~10ms 压到 ~4–5ms，但需先保护 refreshItem 对文本/组链/裁剪等副作用并加开关。
+

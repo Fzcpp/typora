@@ -1,6 +1,6 @@
 # Typora 文档导航（2026-12-16 更新）
 
-本目录是 Typora 适配引擎的文档入口。引擎代码基线为 `7b29000`；`c336d0a` 与后续文档提交只记录 minigame-1 同步和文档整理，不改引擎代码。（2026-12-16 独立性能工作树分支 `perf/engine-perf-20261216` 在此基础上含第 1 轮渲染优化，见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。）
+本目录是 Typora 适配引擎的文档入口。引擎代码基线为 `7b29000`；`c336d0a` 与后续文档提交只记录 minigame-1 同步和文档整理，不改引擎代码。（2026-12-16 独立性能工作树：`perf/engine-perf-20261216` 的 T1 渲染优化已并入 main（PR #1 → `d7549c1`）；新分支 `perf/next-round-20261216` 基于 `dccb58d` 含 T13 Style 同值写空操作优化，见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。）
 
 > **当前结论**：浏览器完整门 **27/27**（`full-2026-12-16T07-20-33-026Z.json`，766.9s）；九份同事分析报告的目标**仍未全部完成**，目标保持 active。已同步 `minigame-1` 的最新 runtime 与皇战 `compiled.json.gz`（含真机字形图集整图上传、包内图片解析（含 .gz）、base64 内联 SVG/渲染器 knownSrc，以及本轮圣水条伪元素/`scaleX(0)` 修复），并在微信开发者工具模拟器验证 lobby → 皇室战争标题 → 战斗卡组 → 对战（圣水条 6/10、10/10 按格充能正常；console 无 TypeError / RET_NOT_EXISTS 图片错误）；**用户真机（WeChat Lib 3.18.2 / 360×803）仍需重新预览确认**。最新细节见 [PERFORMANCE.md](PERFORMANCE.md)、[RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) 与 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | [README.md](README.md) | 本索引、当前快照、阅读顺序 | 2026-12-16 |
 | [PERFORMANCE.md](PERFORMANCE.md) | 浏览器/运行时性能手册：基线、量具、已落地优化、下一步 | 主性能文档，持续更新 |
-| [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md) | 性能瓶颈深入分析、第 1 轮渲染优化 A/B 与独立性能工作树交接 | 2026-12-16 新增（分支 `perf/engine-perf-20261216`；完整门 27/27 通过，基于 `3c33dce`） |
+| [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md) | 性能瓶颈分析、第 1 轮（T1）与 T13 轮 A/B 及独立性能工作树交接 | 2026-12-16 更新（`perf/engine-perf-20261216` 已合并为 #1；T13 `perf/next-round-20261216` 基于 `dccb58d`，完整门 27/27） |
 | [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) | 性能目标、硬约束、量化目标、每轮循环与路线图 | 活跃目标；含 Phase 0–24 日志 |
 | [ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) | 九份同事分析报告的已落地项与未完成项对照 | 2026-12-16 盘点 |
 | [WX-PERFORMANCE.md](WX-PERFORMANCE.md) | 微信真机/模拟器测量方法、HUD、切屏、点击与直绘复盘 | 2026-12-16 更新 |
@@ -24,7 +24,7 @@
 
 ## 2. 当前硬门与读数
 
-最新完整门：`verify-output/performance/full-2026-12-16T07-20-33-026Z.json`（27/27，766.9s）。独立性能工作树第 1 轮（`typora-perf`，分支 `perf/engine-perf-20261216`，已 rebase 到 `3c33dce`）自身完整门 **27/27**（`full-2026-12-16T08-17-17-128Z.json`，735.2s）与三轮 `anim-all` PASS（`out/stress-post3.json`）；微信模拟器/真机/九款全矩阵未在该分支复验。验证状态、A/B 读数与交接见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。
+最新完整门：`verify-output/performance/full-2026-12-16T07-20-33-026Z.json`（27/27，766.9s）。独立性能工作树 T13（`typora-perf`，分支 `perf/next-round-20261216`，基于 `dccb58d`）自身完整门 **27/27**（`full-2026-12-16T12-11-37-753Z.json`，613.1s：unit 205/205、runtime 143/143、conformance 143/143、pixel probes 69/69、page-diff 羊 0.38%/0.31%、皇战六轮 A/B collect 中位 1.1→0.7ms / frame 2.4→1.9ms / p99 19.6→11.7ms、stress n=400 2 轮与三款 wx-smoke PASS）；交替臂 A/B（180 帧 × 3 对）collect 中位 2.1→0.7ms、frame 中位 3.9→1.9ms。微信模拟器/真机/九款全矩阵未在该分支复验。验证状态、A/B 读数与交接见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。
 
 | 项 | 结果 |
 | --- | --- |
