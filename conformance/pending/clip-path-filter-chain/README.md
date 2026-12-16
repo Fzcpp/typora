@@ -29,7 +29,7 @@ node tools\conformance-typora.mjs --only=clip-path-filter-chain --out verify-out
 
 - 运行时表：**PASS**（clip-path / filter 不影响布局，盒 0/6）。
 - 判定：**FAIL** · `paint 16.97%` · `连通块 30972px` · `墨迹 0px` · `墨重 0.0%` · `盒 0/6` · 原因 `paint+blob`。
-- 证据：`verify-output\conformance\clip-path-filter-chain\reference.png`、`verify-output\conformance-explore\clip-path-filter-chain\{adapted,diff}.png`、`verify-output\conformance-explore\report-e2-150-151.json`。
+- 证据：`verify-output\conformance\clip-path-filter-chain\reference.png`、`verify-output\conformance-explore\clip-path-filter-chain\{adapted,diff}.png`、`verify-output\conformance-explore\report-e2-150-clip-path-filter-chain.json`（从 report-e2-150-151.json 提取 150 行）。
 
 ## 怀疑层与优先级
 - **怀疑层**：渲染（GL/判定路径）+ 兼容采集。

@@ -1,8 +1,0 @@
-/* ::first-line 只改写段落第一行（字号/行高/字重/颜色）：首行字号变大既改断行点也改行盒高度；
-   ::marker 的自定义颜色作用在列表圆点上（disc 标记走 golden 的 markerColor 采集）。 */
-body { margin: 0; background: #0b0f14; color: #e6edf3; font: 22px/32px sans-serif; }
-.lead { width: 640px; margin: 24px 24px 16px; font: 22px/32px sans-serif; color: #8fa3b8; }
-.lead::first-line { color: #ff9f43; font-size: 36px; line-height: 46px; font-weight: 700; }
-.tags { margin: 0 24px; padding-left: 96px; font: 56px/1.2 sans-serif; color: #e6edf3; }
-.tags li { padding: 4px 0; }
-.tags li::marker { color: #2fbf71; }
