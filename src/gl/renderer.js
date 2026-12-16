@@ -639,6 +639,8 @@ const EFFECT_FRAGMENT = [
   "uniform int u_clipType;",
   "uniform vec4 u_clipA;",
   "uniform vec4 u_clipB;",
+  "uniform vec4 u_clipEdges[16];",
+  "uniform int u_clipEdgeCount;",
   "uniform int u_opCount;",
   "uniform float u_filterAlpha;",
   "uniform vec4 u_op0[8];",
@@ -683,6 +685,25 @@ const EFFECT_FRAGMENT = [
   "      vec2 q = (local - u_clipA.xy) / max(u_clipA.zw, vec2(0.0001));",
   "      float d = (length(q) - 1.0) * min(u_clipA.z, u_clipA.w);",
   "      cover = clamp(0.5 - d, 0.0, 1.0);",
+  "    } else if (u_clipType == 4) {",
+  "      bool inside = false;",
+  "      float nearest = 1e9;",
+  "      for (int i = 0; i < 16; i++) {",
+  "        if (i < u_clipEdgeCount) {",
+  "          vec2 a = u_clipEdges[i].xy;",
+  "          vec2 b = u_clipEdges[i].zw;",
+  "          vec2 pa = local - a;",
+  "          vec2 ba = b - a;",
+  "          float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);",
+  "          nearest = min(nearest, length(pa - ba * h));",
+  "          if ((a.y > local.y) != (b.y > local.y)) {",
+  "            float crossX = (b.x - a.x) * (local.y - a.y) / (b.y - a.y) + a.x;",
+  "            if (local.x < crossX) inside = !inside;",
+  "          }",
+  "        }",
+  "      }",
+  "      float signedDist = inside ? nearest : -nearest;",
+  "      cover = clamp(0.5 + signedDist, 0.0, 1.0);",
   "    }",
   "  }",
   "  float finalAlpha = alpha * u_filterAlpha * cover;",
@@ -1594,6 +1615,54 @@ const resolveClipLength = (token, size) => {
   return text.endsWith("%") ? (value / 100) * size : value;
 };
 
+const CLIP_MAX_EDGES = 16;
+
+// polygon() 的坐标 token：空白/逗号在顶层分隔，calc(...) 内部的空格保留。
+const splitClipTokens = (text) => {
+  const tokens = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of String(text || "")) {
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    if (depth === 0 && (ch === "," || /\s/.test(ch))) {
+      if (current) { tokens.push(current); current = ""; }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+};
+
+// clip-path 坐标：px / % / calc(百分比 ± 长度) 的线性组合，无法解析返回 null。
+const resolveClipCoordinate = (token, size) => {
+  const text = String(token == null ? "" : token).trim().toLowerCase();
+  if (!text) return null;
+  if (!text.startsWith("calc(") || !text.endsWith(")")) {
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(%|px)?$/.test(text)) return null;
+    return resolveClipLength(text, size);
+  }
+  const inner = text.slice(5, -1).trim();
+  if (!inner) return null;
+  const re = /([+-]?)\s*((?:\d+\.?\d*|\.\d+))(%|px)?\s*/g;
+  let total = 0;
+  let cursor = 0;
+  let match;
+  while ((match = re.exec(inner))) {
+    if (match.index !== cursor) return null;
+    const value = Number.parseFloat(match[2]);
+    if (!Number.isFinite(value)) return null;
+    const unit = match[3] || "px";
+    if (unit !== "%" && unit !== "px") return null;
+    const resolved = unit === "%" ? (value / 100) * size : value;
+    total += match[1] === "-" ? -resolved : resolved;
+    cursor = re.lastIndex;
+  }
+  if (cursor !== inner.length) return null;
+  return total;
+};
+
 const clipPosition = (text, w, h) => {
   const tokens = String(text || "").trim().split(/\s+/).filter(Boolean);
   if (!tokens.length) return [w * 0.5, h * 0.5];
@@ -1659,8 +1728,8 @@ const ellipseRadii = (raw, cx, cy, w, h) => {
 };
 
 /**
- * 解析 clip-path 基础形状（circle/inset(+round)/ellipse）为 shader 参数。
- * 返回 { type: 1|2|3, a, b }；none 返回 null；不支持的形状返回 { type: 0, unsupported }。
+ * 解析 clip-path 基础形状（circle/inset(+round)/ellipse/polygon）为 shader 参数。
+ * 返回 { type: 1|2|3, a, b } 或 { type: 4, edges, edgeCount }；none 返回 null；不支持的形状返回 { type: 0, unsupported }。
  */
 export function parseCssClipPath(value, width, height) {
   const text = String(value == null ? "" : value).trim();
@@ -1707,7 +1776,30 @@ export function parseCssClipPath(value, width, height) {
     const [rx, ry] = ellipseRadii(radiusPart, cx, cy, w, h);
     return { type: 3, a: [cx, cy, rx, ry], b: [0, 0, 0, 0] };
   }
-  if (name === "polygon" || name === "path" || name === "url" || name === "rect" || name === "xywh") {
+  if (name === "polygon") {
+    let body = fn[2].trim();
+    const rule = /^(nonzero|evenodd)\s*,/i.exec(body);
+    if (rule) body = body.slice(rule[0].length).trim();
+    const tokens = splitClipTokens(body);
+    if (tokens.length < 6 || tokens.length % 2 !== 0) return { type: 0, unsupported: "polygon-invalid" };
+    const count = tokens.length / 2;
+    if (count > CLIP_MAX_EDGES) return { type: 0, unsupported: "polygon>16" };
+    const points = [];
+    for (let index = 0; index < tokens.length; index += 2) {
+      const x = resolveClipCoordinate(tokens[index], w);
+      const y = resolveClipCoordinate(tokens[index + 1], h);
+      if (x == null || y == null) return { type: 0, unsupported: "polygon-length" };
+      points.push([x, y]);
+    }
+    const edges = [];
+    for (let index = 0; index < count; index += 1) {
+      const a = points[index];
+      const b = points[(index + 1) % count];
+      edges.push(a[0], a[1], b[0], b[1]);
+    }
+    return { type: 4, edges, edgeCount: count };
+  }
+  if (name === "path" || name === "url" || name === "rect" || name === "xywh") {
     return { type: 0, unsupported: name };
   }
   return { type: 0, unsupported: name };
@@ -3303,6 +3395,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
       clipType: gl.getUniformLocation(programHandle, "u_clipType"),
       clipA: gl.getUniformLocation(programHandle, "u_clipA"),
       clipB: gl.getUniformLocation(programHandle, "u_clipB"),
+      clipEdgeCount: gl.getUniformLocation(programHandle, "u_clipEdgeCount"),
+      clipEdges: opLoc("u_clipEdges"),
       opCount: gl.getUniformLocation(programHandle, "u_opCount"),
       filterAlpha: gl.getUniformLocation(programHandle, "u_filterAlpha"),
       op0: opLoc("u_op0"),
@@ -3317,6 +3411,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     op1: new Float32Array(FILTER_MAX_OPS * 4),
     op2: new Float32Array(FILTER_MAX_OPS * 4)
   };
+  const effectEdgesScratch = new Float32Array(CLIP_MAX_EDGES * 4);
   const ensureEffectTarget = () => {
     if (!effectTarget) effectTarget = makeGroupTarget();
     return effectTarget;
@@ -3355,10 +3450,14 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.uniformMatrix3fv(state.inv, false, affineInverse3(currentTransform));
     gl.uniform4f(state.rect, rect[0], rect[1], rect[2], rect[3]);
     gl.uniform1i(state.clipType, clip ? clip.type : 0);
-    const clipA = clip ? clip.a : [0, 0, 0, 0];
-    const clipB = clip ? clip.b : [0, 0, 0, 0];
+    const clipA = (clip && clip.a) || [0, 0, 0, 0];
+    const clipB = (clip && clip.b) || [0, 0, 0, 0];
     gl.uniform4f(state.clipA, clipA[0], clipA[1], clipA[2], clipA[3]);
     gl.uniform4f(state.clipB, clipB[0], clipB[1], clipB[2], clipB[3]);
+    const polyEdges = clip && clip.type === 4 ? clip.edges : null;
+    if (polyEdges) effectEdgesScratch.set(polyEdges);
+    gl.uniform4fv(state.clipEdges, effectEdgesScratch);
+    gl.uniform1i(state.clipEdgeCount, polyEdges ? clip.edgeCount : 0);
     gl.uniform1i(state.opCount, Math.min(steps.length, FILTER_MAX_OPS));
     gl.uniform1f(state.filterAlpha, filter ? filter.alpha : 1);
     gl.uniform4fv(state.op0, scratch.op0);

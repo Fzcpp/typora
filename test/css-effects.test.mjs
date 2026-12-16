@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseCssFilterChain, parseCssClipPath } from "../src/gl/renderer.js";
+import { parseCssFilterChain, parseCssClipPath, createRectRenderer } from "../src/gl/renderer.js";
+import { boot } from "../compat/src/boot.js";
+import { compileCSS } from "../compat/src/css/compile.js";
+import { layoutStyleOf, syncPseudoElements } from "../compat/src/ui/tree.js";
+import { cssStyleOf } from "../src/page/css.js";
 
 const applySteps = (rgb, steps) => {
   let color = [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255];
@@ -72,5 +76,205 @@ test("clip-path：circle/inset/ellipse 解析与默认值", () => {
   const keyword = parseCssClipPath("circle(closest-side at left top)", 176, 180);
   assert.deepEqual(keyword.a, [0, 0, 0, 0]);
   assert.equal(parseCssClipPath("none", 100, 100), null);
-  assert.deepEqual(parseCssClipPath("polygon(0 0, 100% 0, 50% 100%)", 100, 100), { type: 0, unsupported: "polygon" });
+  assert.deepEqual(parseCssClipPath("path(\"M0 0 L10 10\")", 100, 100), { type: 0, unsupported: "path" });
+});
+function createFakeGl() {
+  const events = [];
+  const state = { program: null, drawFb: null };
+  let sequence = 0x1000;
+  const target = {
+    __events: events,
+    __state: state,
+    SRC_ALPHA: 0x0302,
+    ONE: 1,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    ZERO: 0,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d,
+    SAMPLES: 0x80a9,
+    MAX_SAMPLES: 0x8d57,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    drawingBufferWidth: 120,
+    drawingBufferHeight: 80,
+    getShaderParameter() { return true; },
+    getProgramParameter() { return true; },
+    getShaderInfoLog() { return ""; },
+    getProgramInfoLog() { return ""; },
+    getAttribLocation() { return 0; },
+    getUniformLocation(program, name) { return { program, name }; },
+    getExtension() { return null; },
+    getContextAttributes() { return { alpha: true, antialias: true, depth: true, stencil: true }; },
+    isContextLost() { return false; },
+    getError() { return 0; },
+    checkFramebufferStatus() { return target.FRAMEBUFFER_COMPLETE; },
+    getParameter(pname) {
+      if (pname === target.MAX_COMBINED_TEXTURE_IMAGE_UNITS) return 16;
+      if (pname === target.SAMPLES || pname === target.MAX_SAMPLES) return 1;
+      if (pname === target.MAX_TEXTURE_SIZE) return 4096;
+      return 1;
+    },
+    useProgram(program) { state.program = program; events.push({ type: "useProgram", program }); },
+    bindFramebuffer(kind, fb) {
+      if (kind === target.FRAMEBUFFER) state.drawFb = fb;
+      events.push({ type: "bindFramebuffer", kind, fb });
+    }
+  };
+  return new Proxy(target, {
+    get(obj, prop) {
+      if (prop in obj) return obj[prop];
+      if (typeof prop === "string" && /^[A-Z][A-Z0-9_]*$/.test(prop)) {
+        sequence += 1;
+        obj[prop] = sequence;
+        return obj[prop];
+      }
+      if (typeof prop === "string" && prop.startsWith("create")) {
+        let created = 0;
+        obj[prop] = () => ({ __kind: prop, id: (created += 1) });
+        return obj[prop];
+      }
+      if (typeof prop === "string" && prop.startsWith("uniform")) {
+        obj[prop] = (loc, ...args) => {
+          events.push({
+            type: "uniform", fn: prop, name: loc && loc.name, program: loc && loc.program,
+            args: args.map((arg) => (arg && typeof arg === "object" && typeof arg.length === "number" ? Array.from(arg) : arg))
+          });
+        };
+        return obj[prop];
+      }
+      if (typeof prop === "string") {
+        obj[prop] = () => undefined;
+        return obj[prop];
+      }
+      return undefined;
+    }
+  });
+}
+
+test("clip-path polygon：进入元素级效果合成并上传边表 uniform", () => {
+  const gl = createFakeGl();
+  const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+  renderer.clear([0, 0, 0, 1]);
+  gl.__events.length = 0;
+  const style = {
+    backgroundColor: "#123",
+    color: "#fff",
+    clipPath: "polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px)"
+  };
+  const painted = renderer.draw([10, 10, 100, 50], style, null, null, { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] }, null, { groupChain: [], ancestorOpacity: 1, skipOwnOpacity: true });
+  assert.equal(painted, true);
+  // 修复前 polygon 解析返回 type 0，cssEffectOf 为 null，整条效果路径不启用。
+  const typeEvent = gl.__events.find((event) => event.type === "uniform" && event.name === "u_clipType");
+  assert.ok(typeEvent, "polygon clip-path 应触发元素级 FBO 效果合成");
+  assert.equal(typeEvent.args[0], 4);
+  const effectEvents = gl.__events.filter((event) => event.type === "uniform" && event.program === typeEvent.program);
+  const edgeCount = effectEvents.filter((event) => event.name === "u_clipEdgeCount").pop();
+  assert.equal(edgeCount.args[0], 6);
+  const edges = effectEvents.filter((event) => event.name === "u_clipEdges[0]").pop();
+  assert.deepEqual(edges.args[0].slice(0, 24), [
+    8, 0, 100, 0,
+    100, 0, 100, 42,
+    100, 42, 92, 50,
+    92, 50, 0, 50,
+    0, 50, 0, 8,
+    0, 8, 8, 0
+  ]);
+});
+
+
+test("clip-path：polygon 解析（px/%/calc/填充规则/上限）", () => {
+  // clash-royale .btn：8px 切角 + 右下 calc() 切角（100x50 盒）
+  const poly = parseCssClipPath("polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px)", 100, 50);
+  assert.equal(poly.type, 4);
+  assert.equal(poly.edgeCount, 6);
+  assert.deepEqual(poly.edges, [
+    8, 0, 100, 0,
+    100, 0, 100, 42,
+    100, 42, 92, 50,
+    92, 50, 0, 50,
+    0, 50, 0, 8,
+    0, 8, 8, 0
+  ]);
+  const evenodd = parseCssClipPath("polygon(evenodd, 0 0, 100% 0, 50% 100%)", 100, 100);
+  assert.equal(evenodd.type, 4);
+  assert.deepEqual(evenodd.edges, [0, 0, 100, 0, 100, 0, 50, 100, 50, 100, 0, 0]);
+  const nonzero = parseCssClipPath("polygon(nonzero, 0 0, 100% 0, 100% 100%)", 40, 20);
+  assert.equal(nonzero.edgeCount, 3);
+  assert.deepEqual(nonzero.edges, [0, 0, 40, 0, 40, 0, 40, 20, 40, 20, 0, 0]);
+  const calcPlus = parseCssClipPath("polygon(0 0, calc(50% + 4px) 0, 100% 100%)", 100, 100);
+  assert.deepEqual(calcPlus.edges.slice(2, 4), [54, 0]);
+  // 不支持的形态保留 type 0，不静默画错
+  assert.deepEqual(parseCssClipPath("polygon(0 0, 1em 0, 0 1em)", 100, 100), { type: 0, unsupported: "polygon-length" });
+  assert.deepEqual(parseCssClipPath("polygon(0 0, 100% 0)", 100, 100), { type: 0, unsupported: "polygon-invalid" });
+  const many = "polygon(" + Array.from({ length: 17 }, (_, i) => i + "px 0").join(", ") + ")";
+  assert.deepEqual(parseCssClipPath(many, 100, 100), { type: 0, unsupported: "polygon>16" });
+});
+
+function fakePlatform() {
+  const noop = () => {};
+  return {
+    name: "fake",
+    strict: false,
+    createCanvas: () => ({ width: 1, height: 1, getContext: () => ({}) }),
+    getSystemInfoSync: () => ({ windowWidth: 800, windowHeight: 600, pixelRatio: 1 }),
+    getLaunchQuery: () => ({}),
+    getStorageSync: () => "",
+    setStorageSync: noop,
+    removeStorageSync: noop,
+    onTouchStart: noop,
+    onTouchMove: noop,
+    onTouchEnd: noop,
+    onShow: noop,
+    onHide: noop,
+    now: () => 0,
+    raf: () => 1,
+    caf: noop
+  };
+}
+
+test("真实页面路径：编译 .btn 的 polygon + ::before inherit + 边框进入效果裁剪", () => {
+  // 走真实链路：compileCSS → boot 计算样式 → cssStyleOf → renderer.draw，
+  // 不再是手写 style 对象。修复前 polygon 解析返回 type 0，effect 被跳过。
+  const css = compileCSS([
+    ".btn { display: block; width: 100px; height: 40px; border: 1px solid rgba(244, 196, 77, .16); background: #f4c44d;",
+    "  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px); }",
+    ".btn::before { content: \"\"; position: absolute; inset: 1px; clip-path: inherit; background: #123456; }"
+  ].join(" "));
+  const compiled = {
+    version: 1, game: "clip-path-page", viewport: { width: 800, height: 600 },
+    html: { lang: "zh-CN", title: "Fixture", bodyClass: "" },
+    root: {
+      tag: "body", id: "", classes: [], attrs: {}, text: null, style: {}, children: [
+        { tag: "div", id: "btn", classes: ["btn"], attrs: {}, text: null, style: {}, children: [] }
+      ]
+    },
+    rules: css.rules, pseudoRules: css.pseudoRules,
+    variables: {}, dynamicVariables: {}, keyframes: {},
+    unsupported: [], scripts: [], assets: []
+  };
+  const { root } = boot({ platform: fakePlatform(), compiled, installGlobals: false });
+  syncPseudoElements(root);
+  const btn = root.querySelector("#btn");
+  const before = (btn._children || []).find((child) => child._pseudo === "::before");
+  assert.ok(before, "::before 生成盒应已物化");
+  const btnStyle = cssStyleOf(layoutStyleOf(btn));
+  const beforeStyle = cssStyleOf(layoutStyleOf(before));
+  assert.equal(btnStyle.clipPath, "polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px)");
+  assert.equal(beforeStyle.clipPath, btnStyle.clipPath, "::before 的 clip-path: inherit 应解析为宿主 polygon");
+  assert.ok(btnStyle.borderTopColor && btnStyle.borderTopWidth, "边框字段应随样式进入绘制");
+
+  for (const [label, style] of [["btn", btnStyle], ["before", beforeStyle]]) {
+    const gl = createFakeGl();
+    const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+    renderer.clear([0, 0, 0, 1]);
+    gl.__events.length = 0;
+    renderer.draw([10, 10, 100, 40], style, null, null, { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] }, null, { groupChain: [], ancestorOpacity: 1, skipOwnOpacity: true });
+    const typeEvent = gl.__events.find((event) => event.type === "uniform" && event.name === "u_clipType");
+    assert.ok(typeEvent, label + " 应进入元素级效果合成");
+    assert.equal(typeEvent.args[0], 4);
+    const effectEvents = gl.__events.filter((event) => event.type === "uniform" && event.program === typeEvent.program);
+    assert.equal(effectEvents.filter((event) => event.name === "u_clipEdgeCount").pop().args[0], 6);
+    const edges = effectEvents.filter((event) => event.name === "u_clipEdges[0]").pop().args[0];
+    assert.deepEqual(edges.slice(0, 8), [8, 0, 100, 0, 100, 0, 100, 32]);
+    assert.deepEqual(edges.slice(20, 24), [0, 8, 8, 0]);
+  }
 });
