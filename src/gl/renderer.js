@@ -406,6 +406,7 @@ const GRADIENT_FRAGMENT = [
   "uniform int u_kind;",
   "uniform vec2 u_dir;",
   "uniform vec2 u_tOrigin;",
+  "uniform vec2 u_gradBox;",
   "uniform float u_len;",
   "uniform vec2 u_center;",
   "uniform vec2 u_radii;",
@@ -462,7 +463,9 @@ const GRADIENT_FRAGMENT = [
   "void main() {",
   "  float t;",
   "  if (u_kind == 2) {",
-  "    vec2 local = v_pos + u_size * 0.5;",
+  // radial 的参考盒是 background-origin（默认 padding box）：v_pos 相对绘制盒中心，
+  // u_tOrigin 是 origin 盒中心相对绘制盒中心的偏移，u_gradBox 是 origin 盒尺寸。
+  "    vec2 local = v_pos + u_tOrigin + u_gradBox * 0.5;",
   "    vec2 d = (local - u_center) / max(u_radii, vec2(0.001));",
   "    t = length(d);",
   "  } else {",
@@ -1006,7 +1009,72 @@ function parseLinear(parts, w, h, repeating) {
   return { kind: repeating ? 1 : 0, dir, len, center: [0, 0], radii: [1, 1], repeat, stops };
 }
 
-function parseRadial(parts, w, h) {
+function radialLength(token, size) {
+  const text = String(token == null ? "" : token).trim().toLowerCase();
+  if (!text) return null;
+  const match = /^(-?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(text);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  return match[2] === "%" ? (value / 100) * size : value;
+}
+
+function radialPosition(text, w, h) {
+  const tokens = String(text || "").trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [w * 0.5, h * 0.5];
+  const resolveX = (token) => {
+    const key = token.toLowerCase();
+    if (key === "left") return 0;
+    if (key === "right") return w;
+    if (key === "center") return w * 0.5;
+    return radialLength(token, w);
+  };
+  const resolveY = (token) => {
+    const key = token.toLowerCase();
+    if (key === "top") return 0;
+    if (key === "bottom") return h;
+    if (key === "center") return h * 0.5;
+    return radialLength(token, h);
+  };
+  const isVertical = (token) => /^(top|bottom)$/i.test(token);
+  const isHorizontal = (token) => /^(left|right)$/i.test(token);
+  if (tokens.length === 1) {
+    const key = tokens[0].toLowerCase();
+    if (isVertical(key)) return [w * 0.5, resolveY(key)];
+    const x = resolveX(key);
+    return [x == null ? w * 0.5 : x, h * 0.5];
+  }
+  let first = tokens[0];
+  let second = tokens[1];
+  if (isVertical(first) && (isHorizontal(second) || second.toLowerCase() === "center")) {
+    [first, second] = [second, first];
+  }
+  let x = resolveX(first);
+  let y = resolveY(second);
+  if (x == null && isHorizontal(second)) {
+    x = resolveX(second);
+    y = resolveY(first);
+  }
+  return [x == null ? w * 0.5 : x, y == null ? h * 0.5 : y];
+}
+
+function radialCornerRadii(cx, cy, w, h, circle, farthest) {
+  let best = farthest ? -Infinity : Infinity;
+  let chosen = [w, h];
+  for (const corner of [[0, 0], [w, 0], [0, h], [w, h]]) {
+    const distance = Math.hypot(corner[0] - cx, corner[1] - cy);
+    if (farthest ? distance > best : distance < best) { best = distance; chosen = corner; }
+  }
+  if (circle) return [(best === -Infinity ? 0 : Math.max(0, best)), (best === -Infinity ? 0 : Math.max(0, best))];
+  // farthest-corner/closest-corner：椭圆必须穿过目标角。Chrome 用 rx = √2·|dx|、ry = √2·|dy|，
+  // 不是按盒子宽高比缩放；按宽高比算会在渐变中段偏亮。
+  const dx = Math.abs(chosen[0] - cx);
+  const dy = Math.abs(chosen[1] - cy);
+  const fallback = best === -Infinity ? 0 : Math.max(0, best);
+  return [dx > 0 ? dx * Math.SQRT2 : fallback, dy > 0 ? dy * Math.SQRT2 : fallback];
+}
+
+function parseRadialLegacy(parts, w, h) {
   const copy = parts.slice();
   const descriptor = /at\s|circle|ellipse/.test(copy[0]) ? copy.shift() : "";
   const at = /at\s+([\d.]+)%\s+([\d.]+)%/.exec(descriptor);
@@ -1022,8 +1090,6 @@ function parseRadial(parts, w, h) {
     }
     ry = rx;
   } else {
-    // farthest-corner：椭圆必须穿过最远角。Chrome 用 rx = √2·|dx|、ry = √2·|dy|，
-    // 不是按盒子宽高比缩放；按宽高比算会在渐变中段偏亮。
     let farthest = [w, h];
     let best = -1;
     for (const corner of [[0, 0], [w, 0], [0, h], [w, h]]) {
@@ -1038,6 +1104,82 @@ function parseRadial(parts, w, h) {
   const stops = parseGradientStops(copy, 1, true);
   if (stops.length < 2 || rx <= 0 || ry <= 0) return null;
   return { kind: 2, dir: [0, 1], len: 1, center: [cx, cy], radii: [rx, ry], repeat: 0, stops };
+}
+
+function parseRadial(parts, w, h) {
+  if (globalThis.__typoraDisableRadialGradientSizePosition === true) return parseRadialLegacy(parts, w, h);
+  const copy = parts.slice();
+  const first = String(copy[0] == null ? "" : copy[0]).trim();
+  // 描述符可以只含位置（at ...）、形状、尺寸关键字或显式长度/百分比；颜色停止点以颜色开头。
+  const descriptorLike = /\bat\s/i.test(first)
+    || /^(?:circle|ellipse|closest-side|closest-corner|farthest-side|farthest-corner)(?:\s|$)/i.test(first)
+    || /^-?(?:\d+\.?\d*|\.\d+)(?:px|%)?(?:\s+-?(?:\d+\.?\d*|\.\d+)(?:px|%)?)?(?:\s+at\s|$)/i.test(first);
+  const descriptor = descriptorLike ? copy.shift() : "";
+  let shape = null;
+  let sizeText = descriptor.trim();
+  const atMatch = /\bat\s+([\s\S]+)$/i.exec(sizeText);
+  let positionText = "";
+  if (atMatch) {
+    positionText = atMatch[1].trim();
+    sizeText = sizeText.slice(0, atMatch.index).trim();
+  }
+  const sizeTokens = [];
+  let sizeKeyword = null;
+  for (const token of sizeText.split(/\s+/).filter(Boolean)) {
+    const key = token.toLowerCase();
+    if (key === "circle" || key === "ellipse") { shape = key; continue; }
+    if (key === "closest-side" || key === "closest-corner" || key === "farthest-side" || key === "farthest-corner") {
+      sizeKeyword = key;
+      continue;
+    }
+    sizeTokens.push(token);
+  }
+  const [cx, cy] = radialPosition(positionText, w, h);
+  let circle = shape === "circle";
+  let rx;
+  let ry;
+  if (sizeKeyword) {
+    if (sizeKeyword === "closest-side" || sizeKeyword === "farthest-side") {
+      const pick = sizeKeyword === "closest-side" ? Math.min : Math.max;
+      if (circle) {
+        const radius = Math.max(0, pick(cx, w - cx, cy, h - cy));
+        rx = radius; ry = radius;
+      } else {
+        rx = Math.max(0, pick(cx, w - cx));
+        ry = Math.max(0, pick(cy, h - cy));
+      }
+    } else {
+      const corner = radialCornerRadii(cx, cy, w, h, circle, sizeKeyword === "farthest-corner");
+      rx = corner[0]; ry = corner[1];
+    }
+  } else {
+    const parsed = sizeTokens.map((token, index) => radialLength(token, index === 0 ? w : h));
+    const valid = sizeTokens.length > 0 && parsed.every((value) => value != null);
+    if (valid && parsed.length >= 2) {
+      circle = false;
+      rx = Math.max(0, parsed[0]);
+      ry = Math.max(0, parsed[1]);
+    } else if (valid && parsed.length === 1) {
+      circle = true;
+      rx = Math.max(0, parsed[0]);
+      ry = rx;
+    } else {
+      const corner = radialCornerRadii(cx, cy, w, h, circle, true);
+      rx = corner[0]; ry = corner[1];
+    }
+  }
+  const stops = parseGradientStops(copy, 1, true);
+  if (stops.length < 2 || !(rx > 0) || !(ry > 0)) return null;
+  return { kind: 2, dir: [0, 1], len: 1, center: [cx, cy], radii: [rx, ry], box: [w, h], repeat: 0, stops };
+}
+
+/** 供单测/诊断：解析单个 radial-gradient(...) 为渲染 spec（中心/半径/参考盒/停靠点）。 */
+export function parseRadialGradient(value, width, height) {
+  const match = /^radial-gradient\(([\s\S]*)\)$/i.exec(String(value == null ? "" : value).trim());
+  if (!match) return null;
+  const parts = splitTopLevel(match[1]);
+  if (parts.length < 2) return null;
+  return parseRadial(parts, Number(width) || 0, Number(height) || 0);
 }
 
 function parseGradients(value, rect) {
@@ -2454,6 +2596,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   };
   const gradRect = gl.getUniformLocation(gradProgram, "u_rect");
   const gradSize = gl.getUniformLocation(gradProgram, "u_size");
+  const gradBox = gl.getUniformLocation(gradProgram, "u_gradBox");
   const gradKind = gl.getUniformLocation(gradProgram, "u_kind");
   const gradDir = gl.getUniformLocation(gradProgram, "u_dir");
   const gradOriginOffset = gl.getUniformLocation(gradProgram, "u_tOrigin");
@@ -2485,6 +2628,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.uniform2f(gradCanvas, width, height);
     applyMatrix(gradMatrix, gradOrigin);
     gl.uniform2f(gradSize, rect[2], rect[3]);
+    const gradBoxSize = spec.box || [rect[2], rect[3]];
+    gl.uniform2f(gradBox, gradBoxSize[0], gradBoxSize[1]);
     gl.uniform1i(gradKind, spec.kind);
     gl.uniform2f(gradDir, spec.dir[0], spec.dir[1]);
     const offset = originOffset || spec.offset || [0, 0];
