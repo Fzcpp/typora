@@ -3,8 +3,22 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { prepareSvgMarkup, svgIntrinsicOf, svgMarkupOf, svgStyleTextOf } from '../src/page/svg-markup.js';
+import { prepareSvgMarkup, svgIntrinsicOf, svgMarkupOf, svgStyleTextOf, svgRasterMarkup } from '../src/page/svg-markup.js';
 import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+
+test('svgRasterMarkup：runtime 表 svg outerHTML 按布局框 2× 栅格并保留子图形 fill', () => {
+  const raw = '<svg viewBox="0 0 64 64"><path d="M8 46h48l-2.4-27-10 10-4.6-21-7 17-7-17-4.6 21-10-10L8 46Z" fill="#f4c44d"/><rect x="7" y="48" width="50" height="8" rx="2" fill="#a87223"/></svg>';
+  const out = svgRasterMarkup(raw, { color: 'rgb(232, 238, 246)' }, [40, 40, 50, 50], 2);
+  assert.equal(out.width, 100);
+  assert.equal(out.height, 100);
+  assert.match(out.markup, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  assert.match(out.markup, /width="100"/);
+  assert.match(out.markup, /height="100"/);
+  assert.match(out.markup, /viewBox="0 0 64 64"/);
+  assert.match(out.markup, /fill="#f4c44d"/);
+  assert.match(out.markup, /fill="#a87223"/);
+  assert.equal(svgRasterMarkup('', {}, [0, 0, 50, 50]), null);
+});
 
 test('prepareSvgMarkup：补 xmlns 并改写 width/height', () => {
   const out = prepareSvgMarkup('<svg viewBox="0 0 24 24"><rect width="24" height="24"/></svg>', { width: 48, height: 48, color: '#000' });

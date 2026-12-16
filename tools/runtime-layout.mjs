@@ -157,6 +157,7 @@ for (const id of cases) {
         "textAlign", "verticalAlign", "whiteSpace", "textTransform", "opacity", "zIndex",
         "transform", "transformOrigin", "float", "clear", "overflow", "visibility", "listStyleType"];
 
+      const svgMarkupByPath = new Map();
       const build = (element, nodePath) => {
         const golden = byPath.get(nodePath);
         // 属性同生产 UINode：SVG 的 viewBox/path d/rect 尺寸等判定盒要读它们。
@@ -180,6 +181,8 @@ for (const id of cases) {
         if (element.rowSpan > 1) node.rowSpan = element.rowSpan;
         // replaced 元素的固有尺寸由平台层给（生产里是 dom/canvas.js 维护 intrinsicSize）。
         const tag = node.tag;
+        // 判定出图（render-golden）缺生产 scene 的 inline SVG 光栅：把 svg outerHTML 随 emit 带出。
+        if (tag === "svg") svgMarkupByPath.set(nodePath, element.outerHTML);
         // 变换：矩阵与原点（生产里由兼容层的 css/transform.js 从 style 算，这里先取计算值）。
         const cs = getComputedStyle(element);
         const setTransform = (target, style) => {
@@ -305,6 +308,7 @@ for (const id of cases) {
           painted: style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity ?? 1) > 0 && box.w * box.h > 0,
           ...(node.firstLineStyle ? { firstLineStyle: node.firstLineStyle } : {}),
           ...(node.bitmap ? { bitmap: node.bitmap, natural: node.natural } : {}),
+          ...(svgMarkupByPath.has(nodePath) ? { svgMarkup: svgMarkupByPath.get(nodePath) } : {}),
           ...(node.matrix ? { matrix: node.matrix, origin: node.origin } : {})
         });
         const counters = new Map();

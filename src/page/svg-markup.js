@@ -125,6 +125,22 @@ export function prepareSvgMarkup(markup, { width, height, color, styleText } = {
   return out;
 }
 
+/**
+ * 判定出图（render-golden）用：把 runtime 表采集的 svg outerHTML 变成独立 SVG 文档，
+ * 按布局框 × rasterScale 生成位图尺寸（同生产 scene 的 2× 栅格口径，保 viewBox 缩放）。
+ */
+export function svgRasterMarkup(markup, style = {}, box = [0, 0, 0, 0], rasterScale = 2) {
+  const scale = Number(rasterScale) > 0 ? Number(rasterScale) : 2;
+  const width = Math.max(1, Math.min(2048, Math.round((Number(box && box[2]) || 0) * scale) || 1));
+  const height = Math.max(1, Math.min(2048, Math.round((Number(box && box[3]) || 0) * scale) || 1));
+  const doc = prepareSvgMarkup(markup, {
+    width,
+    height,
+    color: style && style.color
+  });
+  return doc ? { markup: doc, width, height } : null;
+}
+
 const serializeNode = (node, styleOf, isRoot) => {
   if (!node) return "";
   const tag = tagNameOf(node);
