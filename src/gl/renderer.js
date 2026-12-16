@@ -3157,7 +3157,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         }
         return;
       }
-      fillPoly(points, parseColor(colors[index]));
+      fillPoly(points, parseColorAlpha(colors[index]));
     };
 
     // CSS 2.1：每条边是梯形，角上沿内外角点的连线斜接。
@@ -3590,7 +3590,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     }
     gl.uniform2f(polyCanvas, width, height);
     applyMatrix(polyMatrix, polyOrigin);
-    gl.uniform4f(polyColor, color[0], color[1], color[2], 1);
+    // parseColorAlpha 返回 4 元组（含量化 alpha）；固定写 1 会把 rgba() 边框画成不透明
+    gl.uniform4f(polyColor, color[0], color[1], color[2], color[3] ?? 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
