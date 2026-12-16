@@ -48,6 +48,28 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ?
 const shots = {};
 // --baseline：两边都取原版，量「同一页面两次加载」的噪声（3D 场景在动的话这里会给出下限）。
 const baseline = argv.includes("--baseline");
+// SDF 开关（默认不注入 = 混合自动）：0/off/false 强制关闭，1/true/on/all 强制全量，
+// hybrid/auto 显式混合，其余按 JSON（对象可覆盖阈值等参数）。
+const parseSdfSwitch = (raw) => {
+  if (raw == null || String(raw).trim() === "") return null;
+  const text = String(raw).trim();
+  const lower = text.toLowerCase();
+  if (lower === "0" || lower === "off" || lower === "false") return false;
+  if (lower === "1" || lower === "true" || lower === "on" || lower === "all" || lower === "force") return true;
+  if (lower === "hybrid" || lower === "auto") return "hybrid";
+  try { return JSON.parse(text); } catch { return text; }
+};
+// SDF 开关：只注入 typora 侧页面；默认不注入 = 引擎的混合自动策略。
+const sdfValue = parseSdfSwitch(process.env.TYPORA_GLYPH_SDF);
+const initTyporaPage = async (page, label) => {
+  if (label !== "typora") return;
+  if (argv.includes("--skip-text")) {
+    await page.addInitScript(() => { globalThis.__typoraPaintFlags = { skipText: true }; });
+  }
+  if (sdfValue !== null) {
+    await page.addInitScript((value) => { globalThis.__typoraGlyphSDF = value; }, sdfValue);
+  }
+};
 // 原版入口不是固定的：羊了个羊是 game.html，其余是 index.html（lowpoly.json 的 entry）。
 // 写死会让「入口不同」的游戏把原版取成 404 白页，像素差直接 100% 并把人引向错误方向。
 const entryOf = (id) => {
@@ -63,9 +85,7 @@ const pages = baseline
 for (const [label, url] of pages) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
   // --skip-text：只关掉 typora 侧的文字绘制，用来量「文字占多少差异」。
-  if (label === "typora" && argv.includes("--skip-text")) {
-    await page.addInitScript(() => { globalThis.__typoraPaintFlags = { skipText: true }; });
-  }
+  await initTyporaPage(page, label);
   await page.goto("http://127.0.0.1:" + port + url, { waitUntil: "load" });
   // 适配页是 404 字节的加载页：compiled.json / wasm / 字体的到位时间随机器波动，
   // 固定超时会让「有没有画出第一帧」变成随机数（同一份代码量出过 0.00% 与 13.90%）。
@@ -141,9 +161,7 @@ if (argv.includes("--play")) {
   const playShots = {};
   for (const [label, url] of pages) {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
-    if (label === "typora" && argv.includes("--skip-text")) {
-      await page.addInitScript(() => { globalThis.__typoraPaintFlags = { skipText: true }; });
-    }
+    await initTyporaPage(page, label);
     await page.goto("http://127.0.0.1:" + port + url, { waitUntil: "load" });
     if (url.indexOf("/typora/") >= 0) {
       await page.waitForFunction(() => globalThis.__typora && globalThis.__typora.lastFrame, null, { timeout: 60000 });

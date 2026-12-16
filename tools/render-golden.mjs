@@ -94,6 +94,21 @@ const page = await browser.newPage({ viewport: goldenViewport || { width: 800, h
 if (process.env.TYPORA_GL1 === "1") {
   await page.addInitScript(() => { globalThis.__typoraForceWebGL1 = true; });
 }
+// SDF 开关（默认不注入 = 混合自动）：0/off/false 强制关闭，1/true/on/all 强制全量，
+// hybrid/auto 显式混合，其余按 JSON（对象可覆盖阈值等参数）。
+const parseSdfSwitch = (raw) => {
+  if (raw == null || String(raw).trim() === "") return null;
+  const text = String(raw).trim();
+  const lower = text.toLowerCase();
+  if (lower === "0" || lower === "off" || lower === "false") return false;
+  if (lower === "1" || lower === "true" || lower === "on" || lower === "all" || lower === "force") return true;
+  if (lower === "hybrid" || lower === "auto") return "hybrid";
+  try { return JSON.parse(text); } catch { return text; }
+};
+const sdfValue = parseSdfSwitch(process.env.TYPORA_GLYPH_SDF);
+if (sdfValue !== null) {
+  await page.addInitScript((value) => { globalThis.__typoraGlyphSDF = value; }, sdfValue);
+}
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });
