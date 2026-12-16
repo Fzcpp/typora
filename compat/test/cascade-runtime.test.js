@@ -133,6 +133,52 @@ test('var() 的 border 简写在运行时展开，且按规则顺序被长属性
   assert.equal(style.borderTopColor, 'rgb(5, 6, 7)');
 });
 
+test('var() 的 border-color 长写展开到四条边，压过先前 border 简写（PAT-15）', () => {
+  const compiled = {
+    version: 1,
+    game: 'border-longhand-var',
+    viewport: { width: 800, height: 600 },
+    html: { lang: 'zh-CN', title: 'Fixture', bodyClass: '' },
+    root: {
+      tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [
+        { tag: 'div', id: 'card', classes: ['help-card'], attrs: {}, text: null, style: {}, children: [] }
+      ]
+    },
+    rules: [
+      { selector: '.help-card', specificity: [0, 1, 0], order: 1, style: { border: '1px solid var(--line)' } },
+      { selector: '.help-card', specificity: [0, 1, 0], order: 2, style: { borderColor: 'var(--royal-line-soft)' } },
+      { selector: '.help-card', specificity: [0, 1, 0], order: 3, style: { borderWidth: 'var(--bw)' } },
+      { selector: '.help-card', specificity: [0, 1, 0], order: 4, style: { borderStyle: 'var(--bs)' } }
+    ],
+    variables: {
+      '--line': 'rgba(174, 208, 235, .14)',
+      '--royal-line-soft': 'rgba(244, 196, 77, .16)',
+      '--bw': '2px 4px',
+      '--bs': 'dashed'
+    },
+    unsupported: [], scripts: [], assets: []
+  };
+  const { root } = boot({ platform: fakePlatform(), compiled, installGlobals: false });
+  const el = root.querySelector('#card');
+  const style = layoutStyleOf(el);
+  assert.equal(style.borderColor, 'rgba(244, 196, 77, .16)');
+  assert.equal(style.borderTopColor, 'rgba(244, 196, 77, .16)');
+  assert.equal(style.borderRightColor, 'rgba(244, 196, 77, .16)');
+  assert.equal(style.borderBottomColor, 'rgba(244, 196, 77, .16)');
+  assert.equal(style.borderLeftColor, 'rgba(244, 196, 77, .16)');
+  assert.equal(style.borderTopWidth, 2);
+  assert.equal(style.borderRightWidth, 4);
+  assert.equal(style.borderBottomWidth, 2);
+  assert.equal(style.borderLeftWidth, 4);
+  assert.equal(style.borderTopStyle, 'dashed');
+  assert.equal(style.borderLeftStyle, 'dashed');
+  // 运行时改元素变量：新颜色仍需覆盖四条边
+  el.style.setProperty('--royal-line-soft', 'rgba(1, 2, 3, .5)');
+  const updated = layoutStyleOf(el);
+  assert.equal(updated.borderTopColor, 'rgba(1, 2, 3, .5)');
+  assert.equal(updated.borderLeftColor, 'rgba(1, 2, 3, .5)');
+});
+
 test('var() 的 box / gap / font 简写在运行时展开', () => {
   const { root } = booted();
   const el = root.querySelector('#shorthand');
