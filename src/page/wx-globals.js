@@ -769,42 +769,51 @@ export function installWxGlobals(wx, options = {}) {
     removeEventListener() {}
   };
 
-  globalThis.window = win;
-  globalThis.document = doc;
-  globalThis.fetch = fetchImpl;
-  globalThis.performance = win.performance;
-  globalThis.requestAnimationFrame = requestAnimationFrameImpl;
-  globalThis.cancelAnimationFrame = cancelAnimationFrameImpl;
+  // 宿主 realm 的 globalThis 可能就是原型带 getter-only 访问器的 Window（微信开发者
+  // 工具模拟器实测：`Cannot set property window of #<Window> which has only a getter`）。
+  // ESM 严格模式下裸赋值直接抛 TypeError，整次安装中断、合集大厅与回退同栈失败。
+  // 所有全局安装统一走 setGlobal：写不进就静默退化保留宿主原值（返回值/入口仍显式
+  // 把 shim 形状交给 boot，真机与浏览器行为不变）。
+  const setGlobal = (key, value) => {
+    try { globalThis[key] = value; } catch { /* 只读全局时退化 */ }
+  };
+
+  setGlobal('window', win);
+  setGlobal('document', doc);
+  setGlobal('fetch', fetchImpl);
+  setGlobal('performance', win.performance);
+  setGlobal('requestAnimationFrame', requestAnimationFrameImpl);
+  setGlobal('cancelAnimationFrame', cancelAnimationFrameImpl);
   // 代次守卫的咽喉点：本代游戏裸定时器经此进入原生队列，拆除后回调不再执行。
   // 赋值失败（个别 realm 全局只读）时静默退化，boot 侧 stopped 仍挡主循环。
-  try { globalThis.setTimeout = wrappedSetTimeout; } catch { /* 只读全局时退化 */ }
-  try { globalThis.clearTimeout = (id) => rawTimers.clearTimeout(id); } catch { /* 只读全局时退化 */ }
-  try { globalThis.setInterval = wrappedSetInterval; } catch { /* 只读全局时退化 */ }
-  try { globalThis.clearInterval = (id) => rawTimers.clearInterval(id); } catch { /* 只读全局时退化 */ }
-  globalThis.Image = win.Image;
+  setGlobal('setTimeout', wrappedSetTimeout);
+  setGlobal('clearTimeout', (id) => rawTimers.clearTimeout(id));
+  setGlobal('setInterval', wrappedSetInterval);
+  setGlobal('clearInterval', (id) => rawTimers.clearInterval(id));
+  setGlobal('Image', win.Image);
   // 运行时自身创建的图片（scene 的 <img>/SVG 纹理、background-image 注册表）也走同一解析规则；
   // 不只依赖全局 Image 被换成 shim（个别真机 realm 全局 Image 可能只读/不可替换）。
   try {
     globalThis.__typoraResolveImageSrc = (src) => resolveLocalImageSrc(wx, src, options.packageRoot);
   } catch { /* 全局不可写时运行时仍可用 shim 构造器 */ }
-  globalThis.Audio = win.Audio;
-  globalThis.localStorage = storage;
+  setGlobal('Audio', win.Audio);
+  setGlobal('localStorage', storage);
   win.Headers = HeadersShim;
   win.Request = RequestShim;
   win.Response = ResponseShim;
-  if (typeof globalThis.Headers === 'undefined') globalThis.Headers = HeadersShim;
-  if (typeof globalThis.Request === 'undefined') globalThis.Request = RequestShim;
-  if (typeof globalThis.Response === 'undefined') globalThis.Response = ResponseShim;
-  if (typeof globalThis.AbortSignal === 'undefined') globalThis.AbortSignal = AbortSignalShim;
-  if (typeof globalThis.AbortController === 'undefined') globalThis.AbortController = AbortControllerShim;
-  if (typeof globalThis.Path2D === 'undefined') globalThis.Path2D = Path2DShim;
+  if (typeof globalThis.Headers === 'undefined') setGlobal('Headers', HeadersShim);
+  if (typeof globalThis.Request === 'undefined') setGlobal('Request', RequestShim);
+  if (typeof globalThis.Response === 'undefined') setGlobal('Response', ResponseShim);
+  if (typeof globalThis.AbortSignal === 'undefined') setGlobal('AbortSignal', AbortSignalShim);
+  if (typeof globalThis.AbortController === 'undefined') setGlobal('AbortController', AbortControllerShim);
+  if (typeof globalThis.Path2D === 'undefined') setGlobal('Path2D', Path2DShim);
   win.TextEncoder = TextEncoderShim;
   win.TextDecoder = TextDecoderShim;
-  if (typeof globalThis.TextEncoder === 'undefined') globalThis.TextEncoder = TextEncoderShim;
-  if (typeof globalThis.TextDecoder === 'undefined') globalThis.TextDecoder = TextDecoderShim;
+  if (typeof globalThis.TextEncoder === 'undefined') setGlobal('TextEncoder', TextEncoderShim);
+  if (typeof globalThis.TextDecoder === 'undefined') setGlobal('TextDecoder', TextDecoderShim);
   // 小游戏里 wasm 走 WXWebAssembly；新版基础库也可能直接提供 WebAssembly。
   if (typeof globalThis.WebAssembly === 'undefined' && typeof globalThis.WXWebAssembly !== 'undefined') {
-    globalThis.WebAssembly = globalThis.WXWebAssembly;
+    setGlobal('WebAssembly', globalThis.WXWebAssembly);
   }
   return {
     window: win,
