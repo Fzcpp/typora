@@ -1,0 +1,14 @@
+/* backdrop-filter 组合四面板（高对比蓝/橙条纹底 + 半透明玻璃层）：
+   ① baseline：单元素 backdrop-filter: blur(8px)，面板圆角 0、父透明；
+   ② wrap-opacity：祖先 opacity .55 包住面板+玻璃（opacity 组内绘制顺序）；
+   ③ rounded：面板圆角 48px + 子元素 overflow:hidden 的 backdrop 圆角裁剪；
+   ④ wrap-transform：祖先 transform: translate(48px,32px)（含 transform 面板内的 backdrop 采样/UV）。
+   玻璃层背景 rgba(255,255,255,.22)，条纹底使「未模糊」与「已模糊」肉眼可判。 */
+body { margin: 0; background: #0b0f14; }
+.board { display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; }
+.panel { box-sizing: border-box; width: 280px; height: 180px; background: repeating-linear-gradient(90deg, #2d6cdf 0 28px, #ff9f43 28px 56px); }
+.glass { width: 240px; height: 132px; margin: 12px 0 0 12px; background: rgba(255,255,255,.22); backdrop-filter: blur(8px); }
+.wrap-opacity { opacity: .55; }
+.rounded { border-radius: 48px; overflow: hidden; }
+.rounded-glass { border-radius: 32px; }
+.wrap-transform { transform: translate(48px, 32px); }

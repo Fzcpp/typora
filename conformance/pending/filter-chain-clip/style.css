@@ -1,0 +1,11 @@
+/* filter 函数链与 clip-path 同元素叠加（纯色/渐变，不带图片）：四个 176×180 方块
+   ① filter: brightness(1.8) 纯蓝 #2d6cdf；② filter: contrast(1.8) 纯绿 #2fbf71；
+   ③ filter: hue-rotate(120deg) 纯红 #e04343；④ clip-path: circle(42% at 50% 50%) +
+   filter: saturate(2.2) brightness(0.65) 纯绿 #2fbf71。考裁剪形状与改色是否都生效。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 12px; padding: 16px; }
+.tile { width: 176px; height: 180px; }
+.bright { background: #2d6cdf; filter: brightness(1.8); }
+.contrast { background: #2fbf71; filter: contrast(1.8); }
+.hue { background: #e04343; filter: hue-rotate(120deg); }
+.clipfilter { background: #2fbf71; clip-path: circle(42% at 50% 50%); filter: saturate(2.2) brightness(0.65); }
