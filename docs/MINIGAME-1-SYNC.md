@@ -2,7 +2,7 @@
 
 目标工程：`C:\Users\ScottMeyers\WeChatProjects\minigame-1`（微信小游戏 N 合 1 合集；本身不是 Git 仓库）。
 
-本文记录把 Typora 最新运行时与布局内核同步进 `minigame-1` 的操作、校验和结果。游戏源码、游戏编译产物（`compiled.json.gz`、assets、游戏 wrapper）本次**没有升级**；实际只有 Typora runtime 与 kernel 变化。
+本文记录把 Typora 最新运行时与布局内核同步进 `minigame-1` 的操作、校验和结果。游戏源码始终未改；每次同步实际替换了哪些文件见对应小节。
 
 ## 0. 2026-12-16 本轮再次同步（runtime/kernel 热修复）
 
@@ -14,7 +14,7 @@
 - 本轮同步覆盖的引擎修复：负 z-index 伪元素绘制层序（按钮填充不再盖住文字）、kernel `<button>` 居中不再覆盖 flex 布局、`innerHTML` 片段解析的 void 标签/嵌套标签、CSS motion 简写里的 `var()` 归类。
 - 范围说明：浏览器完整门 **27/27**、判定集 **140/140**、运行时布局 **140/140**、单测 **174/174**；这些仅覆盖网页/兼容层，不等同于真机与九款游戏全矩阵验证。
 
-## 0.1 2026-12-16 追加同步：真机文字/图片渲染修复（最新）
+## 0.1 2026-12-16 追加同步：真机文字/图片渲染修复（当轮）
 
 - 目标工程：`C:\Users\ScottMeyers\WeChatProjects\minigame-1`。只替换 `shared/typora.js` 与 `layout_kernel.wasm.br`；游戏 wrapper / `compiled.json.gz` / assets / 4 个自定义文件未动。
 - 触发证据（用户真机）：WeChat Lib **3.18.2**、视口 `360×803`；截图显示标题页与战斗卡组页文字呈错位/碎片状、卡面图标与内联 SVG 缺失。console 大量 `wxClient: ... 未加载到该图片资源 ... RET_NOT_EXISTS`，失败地址包括 `data:image/svg+xml;charset=utf-8,...` 与 `assets/models/icons/unit_knight.png` 等卡面 PNG。
@@ -28,6 +28,21 @@
 - 新增单测：`compat/test/wx-image-resolve.test.js`（包内路径、`.gz`、SVG data URI 归一、透传与兜底，共 5 项），`npm test` 现为 **179/179**。
 - 真机模拟器复核（WeChat DevTools，iPhone 12/13 Pro，DPR 3，SDK 3.18.1）：`simulator_refresh` 后 lobby → 皇室战争标题，徽章/品牌皇冠/标题/开始对战/8 张卡组预览/底栏按钮全部出现；再入战斗卡组，文字与 22 张卡面图标正常；退出回大厅，9 款游戏 tile 图标正常；`get_simulator_console` 对 `TypeError` / `RET_NOT_EXISTS` / `wxClient` 图片错误无命中。`wx-smoke` 羊/砖/果三款 PASS，均显示 `glyph full-atlas=true`。
 - 范围与未验证项：完整门 `full-2026-12-16T05-12-06-820Z.json` **27/27**（830.9s），其中单测 **179/179**、判定集 **140/140**、运行时布局 **140/140**、像素探针 **69/69**、羊了个羊页面对拍 0.38%/0.32%，三款 wx-smoke PASS 且均 `glyph full-atlas=true`；动态 render 门 **21/21**（单独）。**用户真机（3.18.2 / 360×803）本轮无法从其设备直接复测**，仍需用户在重新编译/预览 `minigame-1` 后确认真机文字、卡面与 SVG 图标恢复；九款全矩阵与 iOS 真机仍待复验。
+
+## 0.2 2026-12-16 追加：皇战圣水条充能修复（最新）
+
+- 触发：用户截图显示皇战对局 HUD 的圣水条 10 格全部未充能；要求补 switch-lab 判定用例、复现并修掉。
+- 本轮替换：`shared/typora.js` 与 `games/clash-royale/compiled.json.gz`；`layout_kernel.wasm.br` 未改（仍 141,531 B，SHA-256 `8F0C20D8F5C2787E7DFB8F8D009AED6762392F7F15F9EF54C922D500B1D15521`），游戏 wrapper / 其他游戏 `compiled.json.gz` / assets / 4 个自定义文件未动。
+- 写入：`shared/typora.js` 410,026 B，SHA-256 `2B1CC204DDB69B06F87D9188CAE433BC781130FC4AC151924C4750C36D6DC858`（旧 `D8B313C45EADD3C2…`）；皇战 `compiled.json.gz` 26,575 B，SHA-256 `8392A906550916B2DC0C6046476C386327E29976D6D70435719D83FDF97B47E3`（旧 26,982 B / `368F323356543450…`）。
+- 备份：`typora/out/minigame-1-backup-elixir-20261216-1535`（同步前 runtime/kernel 与皇战 compiled）。4 个自定义文件哈希与此前一致（`project.config.json` ec5a…、`project.private.config.json` b52e…、`README.md` 0df4…、`.eslintrc.js` ade4…）。
+- 根因与修复：
+  1. `compat/src/css/compile.js` 为没写 `content` 的后继伪元素规则生成了 `content:none`，把前一条 `.elixir-bar i::after { content:""; ... }` 冲掉，伪元素根本不生成；改为只有源规则真的声明 `content` 才发射该字段。
+  2. 同一文件里，`--p` 这类只由 JS 运行时 `style.setProperty` 写入、样式表里从未声明的自定义属性，带兜底的 `var(--p, 0)` 会在编译期被替换成 0；现在未声明的运行时变量继续保留 `var()` 到元素解析。
+  3. `compat/src/css/transform.js` 用 `parseFloat(...) || 1`，把合法的 `scaleX(0)`/`scale(0)` 兜成 1，导致 0 格仍画满；改为有限数判断，保留 0。
+  4. 判定链路：`tools/golden.mjs` 与 `tools/runtime-layout.mjs` 的伪元素节点漏采 transform 矩阵；补 matrix/origin 后 #147 才能真实对拍。新增判定集 #147 `elixir-bar-charge`（首跑红：paint 1.25% / blob 1054px，修后 PASS）；switch-lab 看板数据已刷新到 141/141（switch-lab 提交 `1c6c084`）。
+- 单测：新增编译回归 2 项（伪元素 content 合并 + 运行时变量带兜底保留）和 transform 0 缩放 1 项；`npm test` 182/182。
+- 模拟器验证（WeChat DevTools，iPhone 12/13 Pro，DPR 3，SDK 3.18.1）：刷新后 lobby → 皇战标题 → 战斗卡组 → 对战；圣水 6 时进度条 6/10、圣水 10 时 10/10，逐格按比例充能；标题/卡组 UI 与图标均正常，console 无 `TypeError` / `RET_NOT_EXISTS`。
+- 范围：完整门 `full-2026-12-16T07-20-33-026Z.json` **27/27（766.9s）**，单测 182/182、判定集 141/141、运行时布局 141/141、像素探针 69/69、页面对拍 0.38%/0.32%、三款 wx-smoke PASS（均 `glyph full-atlas=true`）；动态 render 门 21/21（单独）。本轮只重建了皇战 compiled；编译器修复要在其他 8 款游戏/大厅生效，需要按同样流程重编它们的 Typora 网页产物并同步 `compiled.json.gz`。用户真机（3.18.2 / 360×803）仍需重新预览确认。
 
 ## 1. 本次同步结果
 

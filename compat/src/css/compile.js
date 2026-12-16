@@ -396,6 +396,14 @@ export function compileCSS(source, options = {}) {
   // keep all var() references so per-element resolution sees live values.
   const dynamic = new Set();
   for (const name of collected.counts.keys()) dynamic.add(name);
+  // JS 还能在运行时用 style.setProperty('--p', ...) 写入样式表里从未声明的自定义属性
+  // （皇战圣水条每格就是 --p）。这类名字不在 variables 里，带兜底的 var(--p, 0)
+  // 会在编译期被兜底值替换，运行时再写 --p 也看不到；必须同样保留 var() 到运行时。
+  const referenced = /var\(\s*(--[\w-]+)/g;
+  let ref;
+  while ((ref = referenced.exec(css))) {
+    if (!(ref[1] in variables)) dynamic.add(ref[1]);
+  }
   // The :root value becomes the runtime default for a scoped variable.
   const rootDefaults = {};
   // Resolve custom-property chains once so var() consumers see final values.
@@ -554,16 +562,22 @@ export function compileCSS(source, options = {}) {
           return;
         }
         const pseudoStyle = { ...sourceStyle };
-        const content = pseudoStyle.content && typeof pseudoStyle.content === 'object'
-          ? pseudoStyle.content
-          : parseContent(pseudoStyle.content);
+        // 只有本规则真的声明了 content 才写进 entry。伪造 content:none 会在
+        // syncPseudo 里把先前规则的 content:"" 覆盖掉——皇战圣水条的基础规则
+        // 声明 content:""、后续规则只换背景，后者曾让整条进度伪元素不生成。
+        const hasContent = Object.prototype.hasOwnProperty.call(pseudoStyle, 'content');
+        const content = hasContent
+          ? (pseudoStyle.content && typeof pseudoStyle.content === 'object'
+            ? pseudoStyle.content
+            : parseContent(pseudoStyle.content))
+          : undefined;
         const entry = {
           selector: split.selector,
           pseudo: split.pseudo,
           specificity: specificityOf(split.selector),
           order: entryOrder,
           style: pseudoStyle,
-          content,
+          ...(hasContent ? { content } : {}),
           counters: { increment: [...counters.increment], reset: [...counters.reset] },
           important: importantRule,
           ...(containerContext ? { container: containerContext } : {}),

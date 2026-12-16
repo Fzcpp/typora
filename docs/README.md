@@ -2,7 +2,7 @@
 
 本目录是 Typora 适配引擎的文档入口。引擎代码基线为 `7b29000`；`c336d0a` 与后续文档提交只记录 minigame-1 同步和文档整理，不改引擎代码。
 
-> **当前结论**：浏览器完整门 **27/27**（`full-2026-12-16T05-12-06-820Z.json`，830.9s）；九份同事分析报告的目标**仍未全部完成**，目标保持 active。已同步 `minigame-1` 的最新 runtime/kernel（含真机字形图集整图上传、包内图片解析（含 .gz）与 base64 内联 SVG/渲染器 knownSrc 修复），并在微信开发者工具模拟器完成 lobby → 皇室战争标题 → 战斗卡组 → 返回大厅冒烟（console 无 TypeError / RET_NOT_EXISTS 图片错误）；**用户真机（WeChat Lib 3.18.2 / 360×803）仍需重新预览确认**。最新细节见 [PERFORMANCE.md](PERFORMANCE.md)、[RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) 与 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
+> **当前结论**：浏览器完整门 **27/27**（`full-2026-12-16T07-20-33-026Z.json`，766.9s）；九份同事分析报告的目标**仍未全部完成**，目标保持 active。已同步 `minigame-1` 的最新 runtime 与皇战 `compiled.json.gz`（含真机字形图集整图上传、包内图片解析（含 .gz）、base64 内联 SVG/渲染器 knownSrc，以及本轮圣水条伪元素/`scaleX(0)` 修复），并在微信开发者工具模拟器验证 lobby → 皇室战争标题 → 战斗卡组 → 对战（圣水条 6/10、10/10 按格充能正常；console 无 TypeError / RET_NOT_EXISTS 图片错误）；**用户真机（WeChat Lib 3.18.2 / 360×803）仍需重新预览确认**。最新细节见 [PERFORMANCE.md](PERFORMANCE.md)、[RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) 与 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
 
 ## 1. 文档地图
 
@@ -23,22 +23,22 @@
 
 ## 2. 当前硬门与读数
 
-最新完整门：`verify-output/performance/full-2026-12-16T05-12-06-820Z.json`（27/27，830.9s）。
+最新完整门：`verify-output/performance/full-2026-12-16T07-20-33-026Z.json`（27/27，766.9s）。
 
 | 项 | 结果 |
 | --- | --- |
-| unit | **179/179** |
-| runtime layout | **140/140** |
-| conformance | **140/140** |
+| unit | **182/182** |
+| runtime layout | **141/141** |
+| conformance | **141/141** |
 | pixel probes | **69/69** |
 | layer cache | 0 差异 |
 | page-diff 羊了个羊 | **0.38% / 0.32%**（800×997 / 1440×900） |
 | 专项门 | frame-budget、viewport、hover、fly、screen、scroll、font、svg、mask、container、multicol、stress 全 PASS |
 | wx-smoke | 羊/砖/果 PASS |
-| wx-smoke transition p50/p90/p99/max | 羊 20/20.1/60.1/860.1ms；砖 20/80/320/420.1ms；果 20/20.1/259.9/1039.9ms |
-| wx-smoke steady p99 | 20.2/20.1/20.2ms（各 180 帧、0 个 ≥60ms；三款均 glyph full-atlas=true） |
+| wx-smoke transition p50/p90/p99/max | 羊 20/20.2/79.9/1480ms；砖 20/80/420/619.9ms；果 20/20.1/419.9/1580ms |
+| wx-smoke steady p99 | 20.2/20.2/20.2ms（各 180 帧、0 个 ≥60ms；三款均 glyph full-atlas=true） |
 
-最新皇战六轮 A/B：`clash-frame-2026-12-16T05-20-17-678Z.json` —— frame 中位 **5.7→3.3ms**、frame p99 **25.8→13.7ms**、collect 中位 **3.6→1.7ms**（此次全门运行时同机还有模拟器进程，绝对数偏高；A/B 方向与门槛均通过）；几何、布局几何、牌态、无 full layout 与 HUD 像素门全 PASS。
+最新皇战六轮 A/B：`clash-frame-2026-12-16T07-27-21-014Z.json` —— frame 中位 **8.8→5.2ms**、frame p99 **24.3→18.3ms**、collect 中位 **6.6→3.1ms**（圣水条恢复逐格充能后的真实 HUD 工作量；A/B 方向与门槛均通过）；几何、布局几何、牌态、无 full layout 与 HUD 像素门全 PASS。
 
 最新一轮关键 A/B：
 

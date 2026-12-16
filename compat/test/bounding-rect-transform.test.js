@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { UINode } from '../src/ui/tree.js';
+import { transformMatrix } from '../src/css/transform.js';
 
 /**
  * getBoundingClientRect() is the geometry games use to aim effects. Layout
@@ -71,4 +72,15 @@ test('无 transform 时 getBoundingClientRect 保持布局盒', () => {
     x: 100, y: 120, left: 100, top: 120,
     width: 80, height: 40, right: 180, bottom: 160
   });
+});
+
+test('transformMatrix 保留合法的 0 缩放（scaleX(0)/scale(0) 不能退化成 1）', () => {
+  const sx = transformMatrix({ transform: 'scaleX(0)' }, 30, 13, {});
+  assert.equal(sx.a, 0);
+  assert.equal(sx.d, 1);
+  const all = transformMatrix({ transform: 'scale(0)' }, 30, 13, {});
+  assert.equal(all.a, 0);
+  assert.equal(all.d, 0);
+  const half = transformMatrix({ transform: 'scaleX(0.5)' }, 30, 13, {});
+  assert.equal(half.a, 0.5);
 });

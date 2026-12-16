@@ -94,8 +94,12 @@ export function transformMatrix(style, width, height, context = {}) {
     } else if (name === 'scale3d' || name === 'scale' || name === 'scaleX' || name === 'scaleY') {
       const sxValue = args[0] == null || args[0] === '' ? '1' : args[0];
       const syValue = args[1] == null || args[1] === '' ? sxValue : args[1];
-      const sx = name === 'scaleY' ? 1 : (parseFloat(sxValue) || 1);
-      const sy = name === 'scaleX' ? 1 : (parseFloat(syValue) || 1);
+      // 不能用 `parseFloat(...) || 1`：scaleX(0) 是合法的收起状态（圣水条充能格），
+      // 0 是 falsy 会被兜成 1，整条进度永远画满。
+      const parsedX = parseFloat(sxValue);
+      const parsedY = parseFloat(syValue);
+      const sx = name === 'scaleY' ? 1 : (Number.isFinite(parsedX) ? parsedX : 1);
+      const sy = name === 'scaleX' ? 1 : (Number.isFinite(parsedY) ? parsedY : 1);
       step = { a: sx, b: 0, c: 0, d: sy, e: 0, f: 0 };
     } else if (name === 'rotate') {
       const radians = transformAngle(args[0]);

@@ -175,15 +175,17 @@ for (const id of cases) {
         const tag = node.tag;
         // 变换：矩阵与原点（生产里由兼容层的 css/transform.js 从 style 算，这里先取计算值）。
         const cs = getComputedStyle(element);
-        const transform = String(cs.transform || "none");
-        if (transform !== "none" && transform.indexOf("(") > 0) {
+        const setTransform = (target, style) => {
+          const transform = String(style.transform || "none");
+          if (transform === "none" || transform.indexOf("(") <= 0) return;
           const inside = transform.slice(transform.indexOf("(") + 1, transform.lastIndexOf(")"));
           const nums = inside.split(",").map(Number);
-          if (transform.indexOf("matrix3d") === 0) node.matrix = [nums[0], nums[1], nums[4], nums[5], nums[12], nums[13]];
-          else node.matrix = nums;
-          const parts = String(cs.transformOrigin || "").split(" ").map(Number.parseFloat);
-          node.origin = [Number.isFinite(parts[0]) ? parts[0] : 0, Number.isFinite(parts[1]) ? parts[1] : 0];
-        }
+          if (transform.indexOf("matrix3d") === 0) target.matrix = [nums[0], nums[1], nums[4], nums[5], nums[12], nums[13]];
+          else target.matrix = nums;
+          const parts = String(style.transformOrigin || "").split(" ").map(Number.parseFloat);
+          target.origin = [Number.isFinite(parts[0]) ? parts[0] : 0, Number.isFinite(parts[1]) ? parts[1] : 0];
+        };
+        setTransform(node, cs);
         // 纹理来源：canvas 的绘制缓冲、img 的位图。生产里这是平台层的纹理上传。
         if (tag === "canvas") {
           try { node.bitmap = element.toDataURL(); node.natural = [element.width, element.height]; } catch { /* 跨源或空缓冲 */ }
@@ -220,6 +222,9 @@ for (const id of cases) {
           for (const key of PSEUDO_STYLE_KEYS) style[key] = pcs[key];
           const node = { tag: "#pseudo", tagName: "#pseudo", pseudo: which, style, children: [] };
           node.host = element;
+          // 伪元素也可能带 transform（皇战圣水条 ::after 用 scaleX(var(--p)) 充能）；
+          // 漏掉矩阵会让判定渲染器按未变换尺寸整条画满。
+          setTransform(node, pcs);
           if (text) node.children.push({ tag: "#text", tagName: "#text", text, children: [] });
           return node;
         };

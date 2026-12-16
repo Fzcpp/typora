@@ -131,6 +131,24 @@ function collect() {
     return Number.isFinite(n) ? n : 0;
   };
   const rectOf = (r) => [r.left, r.top, r.width, r.height].map((n) => Math.round(n * 100) / 100);
+  // 把 computed transform 摘成 render-golden 需要的 2D matrix + 相对原点的 origin。
+  // 伪元素同样可能带 transform（如圣水条 ::after 的 scaleX(var(--p))），不能只给真元素。
+  const transformOf = (cs) => {
+    const transform = String(cs.transform || "none");
+    if (transform === "none") return null;
+    let matrix = null;
+    const matrix2d = /^matrix\(([^)]+)\)$/.exec(transform);
+    const matrix3d = /^matrix3d\(([^)]+)\)$/.exec(transform);
+    if (matrix2d) matrix = matrix2d[1].split(",").map(Number);
+    else if (matrix3d) {
+      const v = matrix3d[1].split(",").map(Number);
+      matrix = [v[0], v[1], v[4], v[5], v[12], v[13]];
+    }
+    if (!matrix) return null;
+    const originMatch = /^([\d.-]+)px\s+([\d.-]+)px$/.exec(String(cs.transformOrigin || ""));
+    const origin = originMatch ? [Number(originMatch[1]), Number(originMatch[2])] : [0, 0];
+    return { matrix, origin };
+  };
   // replaced 元素的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸（canvas 的 width/height 属性、
   // img 的 natural 尺寸、iframe 的默认 300x150）。少了它，内核只能把 canvas 当普通块。
   const intrinsicOf = (el) => {
@@ -513,7 +531,6 @@ function collect() {
       Math.max(0, rect.height - border.top - border.bottom - pad.top - pad.bottom)
     ];
     const area = rect.width * rect.height;
-    const transform = String(cs.transform || "none");
     // 所有节点都量一份未变换布局盒：祖先的 transform 也临时摘掉，children 才能拿到根坐标。
     // 动画/过渡已被全局禁用，临时摘掉祖先链的 transform 就能得到真正的未变换布局盒。
     const chain = [];
@@ -533,19 +550,7 @@ function collect() {
       Math.max(0, plain.width - border.left - border.right - pad.left - pad.right),
       Math.max(0, plain.height - border.top - border.bottom - pad.top - pad.bottom)
     ];
-    let matrix = null;
-    let origin = null;
-    if (transform !== "none") {
-      const matrix2d = /^matrix\(([^)]+)\)$/.exec(transform);
-      const matrix3d = /^matrix3d\(([^)]+)\)$/.exec(transform);
-      if (matrix2d) matrix = matrix2d[1].split(",").map(Number);
-      else if (matrix3d) {
-        const v = matrix3d[1].split(",").map(Number);
-        matrix = [v[0], v[1], v[4], v[5], v[12], v[13]];
-      }
-      const originMatch = /^([\d.]+)px\s+([\d.]+)px$/.exec(String(cs.transformOrigin || ""));
-      origin = originMatch ? [Number(originMatch[1]), Number(originMatch[2])] : [0, 0];
-    }
+    const transformInfo = transformOf(cs);
     const tagName = String(el.tagName || "").toLowerCase();
     if (tagName === "li") {
       style.markerColor = getComputedStyle(el, "::marker").color;
@@ -732,7 +737,7 @@ function collect() {
       painted: cs.display !== "none" && cs.visibility !== "hidden" && num(cs.opacity) > 0 && area > 0,
       ...(bitmap ? { bitmap, natural } : {}),
       layout, contentLayout,
-      ...(matrix ? { matrix, origin } : {}),
+      ...(transformInfo || {}),
       style
     });
     // ::before / ::after：绝对定位按父盒算矩形；带文字的临时插 span 量行内盒。
@@ -760,6 +765,7 @@ function collect() {
           path: nodePath + pseudo, tag: pseudo, id: "", classes: [],
           rect: [px, py, width, height], content: [px, py, width, height],
           text: "", textRects: [], painted: visible && width > 0 && height > 0,
+          ...(transformOf(pcs) || {}),
           pseudo: true, style: snapshot(pcs)
         });
       } else if (content !== "\"\"" && content !== "''") {
@@ -797,6 +803,7 @@ function collect() {
           content: [sr.left, sr.top, sr.width, sr.height],
           text, textRects: [[sr.left, sr.top, sr.width, sr.height]], painted: true,
           lines: text ? [{ text, x: Math.round(sr.left * 100) / 100, width: Math.round(sr.width * 100) / 100, baseline: Math.round(baseline * 100) / 100 }] : [],
+          ...(transformOf(pcs) || {}),
           pseudo: true, style: snapshot(pcs)
         });
       }
