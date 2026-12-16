@@ -1,0 +1,10 @@
+/* fixed 包含块语义两面板：
+   a) fixed 在 position:relative 祖先内，应相对视口定位（紫块贴视口右下）；
+   b) fixed 在 static + transform:translate 祖先内，应以祖先 padding box 为包含块并随变换平移
+      （蓝块贴在已平移的内框右下，内框原位在 body 流里）。两枚 120×64 纯色块，无文字依赖。
+   每个面板带青色边框/底色锚（card-b 内底 #f2f7ef），让包含块位置可肉眼核对。 */
+body { margin: 0; background: #0b0f14; }
+.card-a { position: relative; margin: 24px; width: 300px; height: 160px; background: #123a3a; }
+.pin-a { position: fixed; right: 20px; bottom: 20px; width: 120px; height: 64px; background: #b18cff; }
+.card-b { position: static; margin: 24px; width: 360px; height: 200px; background: #162820; transform: translate(60px, 40px); }
+.pin-b { position: fixed; right: 24px; bottom: 24px; width: 120px; height: 64px; background: #2d6cdf; }
