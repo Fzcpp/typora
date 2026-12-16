@@ -254,6 +254,8 @@ export function buildRequest(root, viewport, options = {}) {
   };
   // 逐字符步进：断行只用它。宿主没给就退回「整段原子」的旧路径。
   const advances = options.advances || null;
+  // ::first-line 的计算样式：没有首行规则时返回 null，走无首行的原路径。
+  const firstLineStyleOf = options.firstLineStyleOf || null;
   const nodes = [];
 
   const delta = options.delta || null;
@@ -316,6 +318,10 @@ export function buildRequest(root, viewport, options = {}) {
     // 相对字号先折算成 px（见 relativeFontPx）：度量与内核必须看到同一个数。
     const rawStyle = styleOf(node) || {};
     const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx);
+    const rawFirst = firstLineStyleOf ? firstLineStyleOf(node) : (node.firstLineStyle || null);
+    const firstStyle = rawFirst
+      ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx)
+      : null;
     const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
     // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
     const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
@@ -347,6 +353,7 @@ export function buildRequest(root, viewport, options = {}) {
       delta.visited.add(path);
       sig = {
         rawStyle,
+        firstStyle: rawFirst || null,
         parentFontPx,
         vw: viewport.width,
         vh: viewport.height,
@@ -360,6 +367,7 @@ export function buildRequest(root, viewport, options = {}) {
       const cached = delta.cache.get(path);
       if (cached
         && cached.rawStyle === sig.rawStyle
+        && (cached.firstStyle ?? null) === sig.firstStyle
         && cached.parentFontPx === sig.parentFontPx
         && cached.vw === sig.vw
         && cached.vh === sig.vh
@@ -438,6 +446,8 @@ export function buildRequest(root, viewport, options = {}) {
         textOffset += text.length;
         texts.push(text);
         const metrics = measure(style, text, node);
+        const firstMetrics = firstStyle ? measure(firstStyle, text, node, { styleProbe: true }) : null;
+        const firstAdvances = firstStyle && advances ? advances(firstStyle, text, node, { styleProbe: true }) : null;
         if (text.trim() && metrics) {
           inline.push({
             type: 'text',
@@ -452,10 +462,28 @@ export function buildRequest(root, viewport, options = {}) {
             ...(metrics.lineBoxHeight ? { lineAscent: metrics.lineAscent, lineBoxHeight: metrics.lineBoxHeight } : {}),
             text,
             textOffset: ownOffset,
-            ...(advances ? { advances: advances(style, text, node) } : {})
+            ...(advances ? { advances: advances(style, text, node) } : {}),
+            ...(firstStyle && firstMetrics ? {
+              firstLine: {
+                width: firstMetrics.width,
+                ascent: firstMetrics.ascent,
+                descent: firstMetrics.descent,
+                strutAscent: firstMetrics.strutAscent || 0,
+                ...(firstMetrics.normalLineHeight ? { normalLineHeight: firstMetrics.normalLineHeight } : {}),
+                ...(firstMetrics.normalLineHeight ? { naturalLineHeight: firstMetrics.normalLineHeight } : {}),
+                trimWidth: firstMetrics.trimWidth == null ? firstMetrics.width : firstMetrics.trimWidth,
+                ...(firstMetrics.lineBoxHeight ? { lineAscent: firstMetrics.lineAscent, lineBoxHeight: firstMetrics.lineBoxHeight } : {}),
+                ...(firstAdvances ? { advances: firstAdvances } : {})
+              }
+            } : {})
           });
         } else if (!text.trim()) {
-          inline.push({ type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: ownOffset });
+          inline.push({
+            type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: ownOffset,
+            ...(firstStyle && firstMetrics ? {
+              firstLine: { width: firstMetrics.spaceWidth || 0, trimWidth: 0, ascent: 0, descent: 0 }
+            } : {})
+          });
         }
         continue;
       }
@@ -501,6 +529,31 @@ export function buildRequest(root, viewport, options = {}) {
           primaryLineAscent: primary.lineAscent
         } : {})
       };
+    }
+    if (firstStyle) {
+      const firstFont = measure(firstStyle, entry.text.trim() ? entry.text : null, node, { styleProbe: true });
+      if (firstFont) {
+        const rawFirstLineHeight = firstStyle && firstStyle.lineHeight;
+        const firstNormalLineHeight = rawFirstLineHeight == null || rawFirstLineHeight === ''
+          || String(rawFirstLineHeight).trim().toLowerCase() === 'normal';
+        const firstPrimary = firstNormalLineHeight ? measure(firstStyle, null, node, { sample: 'Hg', styleProbe: true }) : null;
+        entry.firstLine = {
+          style: firstStyle,
+          fontMetrics: {
+            ascent: firstFont.ascent,
+            descent: firstFont.descent,
+            strutAscent: firstFont.strutAscent || 0,
+            ...(firstFont.normalLineHeight ? { normalLineHeight: firstFont.normalLineHeight } : {}),
+            ...(firstFont.lineBoxHeight ? { lineAscent: firstFont.lineAscent, lineBoxHeight: firstFont.lineBoxHeight } : {}),
+            ...(firstPrimary && firstPrimary.normalLineHeight ? {
+              primaryNormalLineHeight: firstPrimary.normalLineHeight,
+              primaryLineAscent: firstPrimary.lineAscent
+            } : {})
+          }
+        };
+      } else {
+        entry.firstLine = { style: firstStyle };
+      }
     }
     emit(entry, sig || SKELETON_SIG);
     for (const [child, [childPath, childOrder]] of childPaths) walk(child, childPath, ownFontPx, childOrder);

@@ -126,6 +126,16 @@ function collect() {
     for (const key of STYLE_KEYS) style[key] = cs[key];
     return style;
   };
+  // 只有文本/字体类属性与宿主不同才认为该节点有 ::first-line 样式：
+  // getComputedStyle(el, '::first-line') 对没有规则的节点也会返回 display:inline、
+  // width/height:auto、backgroundColor 透明等伪盒差异，不能拿整份样式比。
+  const FIRST_LINE_TEXT_KEYS = [
+    "color", "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "lineHeight",
+    "letterSpacing", "wordSpacing", "textTransform", "textDecorationLine", "textDecorationColor",
+    "textDecorationThickness", "textUnderlineOffset", "textShadow", "fontVariantNumeric",
+    "fontFeatureSettings", "fontKerning", "webkitTextFillColor", "webkitTextStrokeWidth",
+    "webkitTextStrokeColor", "verticalAlign"
+  ];
   const num = (value) => {
     const n = Number.parseFloat(String(value || "0"));
     return Number.isFinite(n) ? n : 0;
@@ -334,6 +344,38 @@ function collect() {
     probe.remove();
     return rect.height === 0 ? rect.top : null;
   };
+  // 指定字符偏移处的真实基线：把零高 marker 插进文本节点边界，量完合并回原文本节点。
+  // 混合字号/行高时 range 片段顶的间距不再等于行盒高，锚点公式失效；首行必须直接量。
+  const probeBaselineAt = (node, offset) => {
+    const parent = node.parentNode;
+    if (!parent) return null;
+    const marker = document.createElement("span");
+    marker.style.cssText = "display:inline-block;width:0;height:0;margin:0;padding:0;border:0;line-height:0;font-size:0;vertical-align:baseline";
+    let right = null;
+    try {
+      const value = String(node.nodeValue || "");
+      if (offset >= value.length) {
+        parent.insertBefore(marker, node.nextSibling);
+      } else {
+        const range = document.createRange();
+        range.setStart(node, Math.max(0, offset));
+        range.collapse(true);
+        range.insertNode(marker);
+        if (marker.nextSibling && marker.nextSibling.nodeType === 3) right = marker.nextSibling;
+      }
+      const rect = marker.getBoundingClientRect();
+      const top = rect.height === 0 ? rect.top : null;
+      marker.remove();
+      if (right && right.parentNode === parent && node.nextSibling === right) {
+        node.nodeValue = String(node.nodeValue || "") + String(right.nodeValue || "");
+        right.remove();
+      }
+      return top;
+    } catch {
+      try { marker.remove(); } catch { /* 清理失败忽略 */ }
+      return null;
+    }
+  };
   // 平台度量：内核不碰字体，文本宽度与「normal 行高」这类数字只能从这里给。
   // 字体与行高都由同一个 Chrome 算，和片段矩形同源，避免两套度量互相打架。
   const metricsOf = (cs, text, el) => {
@@ -427,9 +469,11 @@ function collect() {
       lineBoxHeight
     };
   };
-  const textLines = (el, cs) => {
+  const textLines = (el, cs, firstLineStyle = null) => {
     const out = [];
     const ascent = ascentOf(cs);
+    const firstAscent = firstLineStyle ? ascentOf(firstLineStyle) : ascent;
+    let firstLinePending = !!firstLineStyle;
     for (const node of Array.from(el.childNodes)) {
       if (node.nodeType !== 3) continue;
       const value = String(node.nodeValue || "");
@@ -476,7 +520,15 @@ function collect() {
         if (!inside.length) continue;
         const first = inside[0];
         const last = inside[inside.length - 1];
-        const baseline = anchor == null ? lineRect.top + ascent : probeTop + (lineRect.top - anchor);
+        let baseline;
+        if (firstLinePending) {
+          // 首行混用 ::first-line 的字号/行高：在首行末尾边界插 marker 直接量基线。
+          const probeFirst = probeBaselineAt(node, last.end);
+          baseline = probeFirst != null ? probeFirst : lineRect.top + firstAscent;
+          firstLinePending = false;
+        } else {
+          baseline = anchor == null ? lineRect.top + ascent : probeTop + (lineRect.top - anchor);
+        }
         pending.push({
           order: first.start,
           entry: {
@@ -509,6 +561,16 @@ function collect() {
   const nodes = [];
   const walk = (el, nodePath) => {
     const cs = getComputedStyle(el);
+    let firstLineStyle = null;
+    {
+      const firstCs = getComputedStyle(el, "::first-line");
+      for (const key of FIRST_LINE_TEXT_KEYS) {
+        if (String(firstCs[key] == null ? "" : firstCs[key]) !== String(cs[key] == null ? "" : cs[key])) {
+          firstLineStyle = snapshot(firstCs);
+          break;
+        }
+      }
+    }
     const rect = el.getBoundingClientRect();
     const style = {};
     for (const key of STYLE_KEYS) style[key] = SIZING_KEYS[key] ? specifiedOf(el, key) : cs[key];
@@ -541,7 +603,7 @@ function collect() {
     const plain = el.getBoundingClientRect();
     // 文字行也在这个「摘掉祖先 transform」的窗口里量：渲染器会自己叠 world matrix，
     // 这里给视觉坐标会被变换两次。
-    const lines = textLines(el, cs);
+    const lines = textLines(el, cs, firstLineStyle);
     chain.forEach((node, index) => { node.style.transform = savedTransforms[index]; });
     const layout = [plain.left, plain.top, plain.width, plain.height];
     const contentLayout = [
@@ -738,6 +800,7 @@ function collect() {
       ...(bitmap ? { bitmap, natural } : {}),
       layout, contentLayout,
       ...(transformInfo || {}),
+      ...(firstLineStyle ? { firstLineStyle } : {}),
       style
     });
     // ::before / ::after：绝对定位按父盒算矩形；带文字的临时插 span 量行内盒。

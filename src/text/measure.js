@@ -146,7 +146,23 @@ export function createTextMeasure(options = {}) {
     return "@" + id;
   };
   const METRIC_LONGHANDS = ["fontSize", "fontFamily", "fontWeight", "fontStyle", "fontStretch", "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontKerning"];
-  const probeHost = (font, host) => {
+  const probeStyleValue = (probeStyle, key) => {
+    const raw = probeStyle[key];
+    if (raw == null || raw === "") return "";
+    if (typeof raw === "number" && (key === "fontSize" || key === "letterSpacing" || key === "wordSpacing")) return raw + "px";
+    return String(raw);
+  };
+  // 探针样式进缓存键：同一宿主上基础样式与 ::first-line 样式必须分开量。
+  const probeStyleKey = (probeStyle) => {
+    if (!probeStyle) return "";
+    let key = "";
+    for (const name of METRIC_LONGHANDS) {
+      const value = probeStyleValue(probeStyle, name);
+      if (value) key += "|" + name + "=" + value;
+    }
+    return key;
+  };
+  const probeHost = (font, host, probeStyle = null) => {
     const diag = globalThis.__typoraMeasureProbe;
     if (diag) diag.probeWrappers = (diag.probeWrappers || 0) + 1;
     let inherited = !!(host && host.parentElement && typeof getComputedStyle === "function");
@@ -160,26 +176,39 @@ export function createTextMeasure(options = {}) {
     const wrapper = document.createElement("div");
     wrapper.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none";
     if (inherited) {
-      const cs = getComputedStyle(host);
       const pcs = getComputedStyle(container);
-      for (const key of METRIC_LONGHANDS) {
-        const value = String(cs[key] == null ? "" : cs[key]);
-        if (value && value !== String(pcs[key])) wrapper.style[key] = value;
+      if (probeStyle) {
+        for (const key of METRIC_LONGHANDS) {
+          const value = probeStyleValue(probeStyle, key);
+          if (value && value !== String(pcs[key])) wrapper.style[key] = value;
+        }
+      } else {
+        const cs = getComputedStyle(host);
+        for (const key of METRIC_LONGHANDS) {
+          const value = String(cs[key] == null ? "" : cs[key]);
+          if (value && value !== String(pcs[key])) wrapper.style[key] = value;
+        }
       }
     } else {
       wrapper.style.font = font;
+      if (probeStyle) {
+        for (const key of METRIC_LONGHANDS) {
+          const value = probeStyleValue(probeStyle, key);
+          if (value) wrapper.style[key] = value;
+        }
+      }
     }
     container.appendChild(wrapper);
     return wrapper;
   };
   // DOM 探针：返回 { strutAscent, natural }，用给定文本量布局真正用的行盒。
   // 无 DOM 宿主（小游戏运行时不带 document）没有探针：返回 0，调用方退回 canvas 度量。
-  const probe = (font, text, host, variant = NORMAL_VARIANT) => {
+  const probe = (font, text, host, variant = NORMAL_VARIANT, probeStyle = null) => {
     if (!domProbes || typeof document === "undefined" || !document.body) return { strutAscent: 0, natural: 0 };
-    const key = "p|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
+    const key = "p|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
-    const wrapper = probeHost(font, host);
+    const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     // 探针只量**一行**：pre 文本里的换行会把探针撑成多行（12px 的 3 行给出 45/48）。
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
@@ -200,7 +229,7 @@ export function createTextMeasure(options = {}) {
   // 同一宿主/文本上，normal 与显式 line-height 只换一行样式：复用同一个 wrapper 与文本节点。
   // 旧路径会建两个 wrapper、两次插入文本；但行盒计算里的字体 shaping 只有一次真正
   // 变化（line-height 不改文字），合并后正常/显式行盒读数与旧路径逐位一致。
-  const probePair = (font, lineHeight, text, host, variant = NORMAL_VARIANT) => {
+  const probePair = (font, lineHeight, text, host, variant = NORMAL_VARIANT, probeStyle = null) => {
     // 无 DOM/小游戏探针关闭：不要为了取缓存键先做两次字符串拼接和 Map 查找。
     if (!domProbes || typeof document === "undefined" || !document.body) {
       return {
@@ -208,14 +237,15 @@ export function createTextMeasure(options = {}) {
         line: { ascent: 0, box: 0 }
       };
     }
-    const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
-    const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + lineHeight + "|" + text;
+    const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
+    const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + text;
+    const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + lineHeight + "|" + text;
     const normalCached = probes.get(normalKey);
     const lineCached = probes.get(lineKey);
     if (normalCached && lineCached) return { normal: normalCached, line: lineCached };
-    if (normalCached) return { normal: normalCached, line: probeLine(font, lineHeight, text, host, variant) };
-    if (lineCached) return { normal: probe(font, text, host, variant), line: lineCached };
-    const wrapper = probeHost(font, host);
+    if (normalCached) return { normal: normalCached, line: probeLine(font, lineHeight, text, host, variant, probeStyle) };
+    if (lineCached) return { normal: probe(font, text, host, variant, probeStyle), line: lineCached };
+    const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
     const marker = document.createElement("span");
@@ -239,12 +269,12 @@ export function createTextMeasure(options = {}) {
   };
 
   // 按**实际 line-height** 量行盒：半行距由平台分，内核直用这两个数。
-  const probeLine = (font, lineHeight, text, host, variant = NORMAL_VARIANT) => {
+  const probeLine = (font, lineHeight, text, host, variant = NORMAL_VARIANT, probeStyle = null) => {
     if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
-    const key = "line|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + lineHeight + "|" + text;
+    const key = "line|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + lineHeight + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
-    const wrapper = probeHost(font, host);
+    const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = lineHeight || "normal";
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
     // 先把宿主盒量下来，再插标记：marker 会参与行盒计算，先插会把盒撑高、
@@ -265,12 +295,12 @@ export function createTextMeasure(options = {}) {
   // span 元素矩形则恒为字体盒（两个案例实测吻合两边）。
   // canvas 的 fontBoundingBox 在**显式字体串**下解析字面，与布局里继承来的泛型族可能不是
   // 同一张脸（grid-row-span：继承 serif 的 9px 元素矩形高 12，显式 "Times New Roman" 量出 10）。
-  const probeFontBox = (font, text, host, variant = NORMAL_VARIANT, canvasAscent = 0, canvasDescent = 0) => {
+  const probeFontBox = (font, text, host, variant = NORMAL_VARIANT, canvasAscent = 0, canvasDescent = 0, probeStyle = null) => {
     if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, descent: 0 };
-    const key = "fontbox|" + font + "|" + variant.key + "|" + hostKey(host) + "|" + text;
+    const key = "fontbox|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + text;
     const cached = probes.get(key);
     if (cached) return cached;
-    const wrapper = probeHost(font, host);
+    const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     const span = document.createElement("span");
     span.textContent = String(text).replace(/[\r\n]+/g, " ");
@@ -294,6 +324,8 @@ export function createTextMeasure(options = {}) {
    */
   const measure = (style, text, node, options = {}) => {
     const host = node && node.host ? node.host : null;
+    const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
+    const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
     const font = fontOf(style || {});
     const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
     const variant = variantOf(style || {});
@@ -304,7 +336,7 @@ export function createTextMeasure(options = {}) {
     const lineHeight = (style && style.lineHeight) || "normal";
     const textTransform = style && style.textTransform ? String(style.textTransform) : "none";
     const wordSpacing = style && style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
-    const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value + "|" + sampleFallback
+    const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
       + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + wordSpacing;
     const cached = cache.get(key);
     if (cached) return cached;
@@ -314,10 +346,10 @@ export function createTextMeasure(options = {}) {
     const m = ctx.measureText(layoutText || sampleFallback);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    const fontKey = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|ws|" + wordSpacing;
+    const fontKey = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|ws|" + wordSpacing;
     let fontMetrics = fontMetricsCache.get(fontKey);
     if (!fontMetrics) {
-      const runSpace = layoutRun(font, spacing, host, " ", variant, wordSpacing);
+      const runSpace = layoutRun(font, spacing, host, " ", variant, wordSpacing, probeStyle);
       fontMetrics = {
         xHeight: Number(ctx.measureText("x").actualBoundingBoxAscent) || 0,
         spaceWidth: (runSpace || { width: ctx.measureText(" ").width }).width
@@ -329,11 +361,11 @@ export function createTextMeasure(options = {}) {
     let layoutProbe;
     let lineProbe;
     if (globalThis.__typoraDisableCombinedMeasureProbe === true) {
-      layoutProbe = probe(font, sample, host, variant);
+      layoutProbe = probe(font, sample, host, variant, probeStyle);
       // 行盒上下沿：按该样式自己的 line-height 量（style.lineHeight 可能缺省为 normal）。
-      lineProbe = probeLine(font, lineHeight, sample, host, variant);
+      lineProbe = probeLine(font, lineHeight, sample, host, variant, probeStyle);
     } else {
-      const paired = probePair(font, lineHeight, sample, host, variant);
+      const paired = probePair(font, lineHeight, sample, host, variant, probeStyle);
       layoutProbe = paired.normal;
       lineProbe = paired.line;
     }
@@ -341,7 +373,7 @@ export function createTextMeasure(options = {}) {
     let boxAscent = ascent;
     let boxDescent = descent;
     if (host) {
-      const fontBox = probeFontBox(font, sample, host, variant, ascent, descent);
+      const fontBox = probeFontBox(font, sample, host, variant, ascent, descent, probeStyle);
       if (fontBox.ascent > 0 && fontBox.ascent + fontBox.descent > 0) {
         boxAscent = fontBox.ascent;
         boxDescent = fontBox.descent;
@@ -351,10 +383,10 @@ export function createTextMeasure(options = {}) {
     const trimmed = value.trim();
     // 宽度也按**布局**量（有元素上下文时）：canvas 只吃显式字体串，与布局不同源
     // （默认族段落整行 177.67 对 185.11；inline-flex-trim 的行宽差 0.74px）。
-    const run = value ? layoutRun(font, spacing, host, layoutText, variant, wordSpacing) : null;
+    const run = value ? layoutRun(font, spacing, host, layoutText, variant, wordSpacing, probeStyle) : null;
     const layoutWidth = run ? run.width : 0;
     const trimRun = trimmed && trimmed !== value
-      ? layoutRun(font, spacing, host, transformText(trimmed, style && style.textTransform), variant, wordSpacing)
+      ? layoutRun(font, spacing, host, transformText(trimmed, style && style.textTransform), variant, wordSpacing, probeStyle)
       : null;
     const trimWidth = trimRun ? trimRun.width : (layoutWidth > 0 ? layoutWidth : m.width);
     const result = {
@@ -379,9 +411,10 @@ export function createTextMeasure(options = {}) {
    * 按布局量一段文字：宽度 + 逐字符步进（同一宿主、同一字体上下文）。
    * 没有元素上下文（或容器放不进可布局块）时返回 null，调用方退回 canvas。
    */
-  const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT, wordSpacing = "0px") => {
+  const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT, wordSpacing = "0px", probeStyle = null) => {
     const value = text == null ? "" : String(text);
-    const key = "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value + "|ws|" + wordSpacing;
+    const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
+    const key = "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|ws|" + wordSpacing;
     if (cache.has(key)) return cache.get(key);
     if (!domProbes) return null;
     if (typeof document === "undefined" || !document.body || typeof document.createRange !== "function"
@@ -394,7 +427,7 @@ export function createTextMeasure(options = {}) {
     // 不再重复抛错。
     let wrapper = null;
     try {
-      wrapper = probeHost(font, host);
+      wrapper = probeHost(font, host, probeStyle);
       wrapper.style.lineHeight = "normal";
       wrapper.textContent = value;
       const lefts = [];
@@ -434,15 +467,17 @@ export function createTextMeasure(options = {}) {
    * 逐字符步进（每个码点一个数）：断行只要它，内核不碰字体。
    * 按码点算前缀宽再取差，各行加回去就是整段宽，不会一路上累积误差。
    */
-  const advances = (style, text, node) => {
+  const advances = (style, text, node, options = {}) => {
     const host = node && node.host ? node.host : null;
+    const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
+    const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
     const font = fontOf(style || {});
     const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
     const variant = variantOf(style || {});
     const value = text == null ? "" : String(text);
     const textTransform = style && style.textTransform ? String(style.textTransform) : "none";
     const wordSpacing = style && style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
-    const key = "adv|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + "|" + value
+    const key = "adv|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value
       + "|tt|" + textTransform + "|ws|" + wordSpacing;
     const cached = cache.get(key);
     if (cached) return cached;
@@ -450,7 +485,7 @@ export function createTextMeasure(options = {}) {
     // text-transform 改的是真正排版的文本：advances 必须量变换后的字符
     // （text-mechanics 的 .upper 漏了这一步，整行宽 164.83 而非 202.22，字形被压到 0.815 倍）。
     const drawn = transformText(value, style && style.textTransform);
-    const run = layoutRun(font, spacing, host, drawn, variant, wordSpacing);
+    const run = layoutRun(font, spacing, host, drawn, variant, wordSpacing, probeStyle);
     if (run) {
       cache.set(key, run.advances);
       return run.advances;

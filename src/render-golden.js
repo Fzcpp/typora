@@ -121,23 +121,49 @@ const planLines = (node, style, font, spacing, lines) => {
   return out;
 };
 
+// ::first-line 只覆盖文本/字体类属性；backgroundColor、backgroundClip 等盒属性仍取宿主基础样式。
+const FIRST_LINE_STYLE_KEYS = [
+  "color", "fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "lineHeight",
+  "letterSpacing", "wordSpacing", "textTransform", "textDecorationLine", "textDecorationColor",
+  "textDecorationThickness", "textUnderlineOffset", "textShadow", "fontVariantNumeric",
+  "fontFeatureSettings", "fontKerning", "webkitTextFillColor", "webkitTextStrokeWidth",
+  "webkitTextStrokeColor"
+];
+const firstLineTextStyle = (base, first) => {
+  const out = { ...base };
+  for (const key of FIRST_LINE_STYLE_KEYS) {
+    if (first[key] != null && first[key] !== "") out[key] = first[key];
+  }
+  return out;
+};
 for (const node of golden.nodes) {
   if (!node.painted || !node.lines || !node.lines.length) continue;
-  const style = node.style || {};
-  const font = fontOf(style);
-  const spacing = letterSpacingOf(style);
-  // text-transform 改的是真正排版的文本，不是源文本。
-  const transformed = node.lines.map((line) => ({ ...line, text: applyTextTransform(line.text, style.textTransform) }));
-  const lines = planLines(node, style, font, spacing, transformed);
-  const fill = textFillOf(style);
-  const stroke = textStrokeOf(style);
-  const shadow = textShadowOf(style);
-  const shadowStroke = null;
-  const variant = variantOf(style);
-  textPlan.push({ node, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines });
-  for (const line of lines) {
-    atlas.prepare(font, spacing, line.text, fill, stroke, variant);
-    if (shadow) atlas.prepare(font, spacing, line.text, shadow.fill, shadowStroke, variant);
+  const baseStyle = node.style || {};
+  const firstStyle = node.firstLineStyle ? firstLineTextStyle(baseStyle, node.firstLineStyle) : null;
+  const groups = [];
+  if (firstStyle) {
+    groups.push({ style: firstStyle, lines: node.lines.slice(0, 1) });
+    if (node.lines.length > 1) groups.push({ style: baseStyle, lines: node.lines.slice(1) });
+  } else {
+    groups.push({ style: baseStyle, lines: node.lines });
+  }
+  for (const group of groups) {
+    const style = group.style;
+    const font = fontOf(style);
+    const spacing = letterSpacingOf(style);
+    // text-transform 改的是真正排版的文本，不是源文本。
+    const transformed = group.lines.map((line) => ({ ...line, text: applyTextTransform(line.text, style.textTransform) }));
+    const lines = planLines(node, style, font, spacing, transformed);
+    const fill = textFillOf(style);
+    const stroke = textStrokeOf(style);
+    const shadow = textShadowOf(style);
+    const shadowStroke = null;
+    const variant = variantOf(style);
+    textPlan.push({ node, style, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines });
+    for (const line of lines) {
+      atlas.prepare(font, spacing, line.text, fill, stroke, variant);
+      if (shadow) atlas.prepare(font, spacing, line.text, shadow.fill, shadowStroke, variant);
+    }
   }
 }
 const textTexture = textPlan.length ? renderer.createTexture(atlas.canvas) : null;
@@ -157,7 +183,15 @@ for (const entry of textPlan) {
     // 量出来的整行宽 vs Chrome 的整行宽：这是 shaping 的偏差，也是差距归因的第三级（行）。
     if (Number(line.width) > 0) shape.push({ path: entry.node.path, text: line.text, want: line.width, got: Math.round(run.measured * 100) / 100, scale: Math.round(run.scale * 1000) / 1000 });
   }
-  textQuads.set(entry.node.path, { texture: textTexture, quads, shadows, decorations: textDecorationsOf(entry.node.style || {}, entry.lines) });
+  const decorations = textDecorationsOf(entry.style || entry.node.style || {}, entry.lines);
+  const existing = textQuads.get(entry.node.path);
+  if (existing) {
+    existing.quads.push(...quads);
+    existing.shadows.push(...shadows);
+    existing.decorations.push(...decorations);
+  } else {
+    textQuads.set(entry.node.path, { texture: textTexture, quads, shadows, decorations });
+  }
 }
 if (atlas.overflow) console.warn("[typora] 字形图集溢出 " + atlas.overflow + " 块");
 const body = golden.nodes.find((node) => node.path === "body");

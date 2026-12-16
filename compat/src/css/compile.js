@@ -567,7 +567,9 @@ export function compileCSS(source, options = {}) {
         animations.push(entry);
       };
       if (split.pseudo) {
-        if (!allowPseudo || (split.pseudo !== '::before' && split.pseudo !== '::after')) {
+        const painted = split.pseudo === '::before' || split.pseudo === '::after';
+        const firstLine = split.pseudo === '::first-line';
+        if (!allowPseudo || (!painted && !firstLine)) {
           report(normalizeSelector(rawSelector), '@pseudo', `${split.pseudo} rules are not painted`, 'at-rule');
           return;
         }
@@ -575,7 +577,7 @@ export function compileCSS(source, options = {}) {
         // 只有本规则真的声明了 content 才写进 entry。伪造 content:none 会在
         // syncPseudo 里把先前规则的 content:"" 覆盖掉——皇战圣水条的基础规则
         // 声明 content:""、后续规则只换背景，后者曾让整条进度伪元素不生成。
-        const hasContent = Object.prototype.hasOwnProperty.call(pseudoStyle, 'content');
+        const hasContent = !firstLine && Object.prototype.hasOwnProperty.call(pseudoStyle, 'content');
         const content = hasContent
           ? (pseudoStyle.content && typeof pseudoStyle.content === 'object'
             ? pseudoStyle.content
@@ -585,7 +587,8 @@ export function compileCSS(source, options = {}) {
         const entry = {
           selector: split.selector,
           pseudo: split.pseudo,
-          specificity: specificityOf(split.selector),
+          // ::first-line 的伪元素本身也计入标签级优先级（两条同基选择器规则仍按源序）。
+          specificity: specificityOf(firstLine ? rawSelector : split.selector),
           order: entryOrder,
           style: pseudoStyle,
           ...(hasContent ? { content } : {}),

@@ -73,8 +73,45 @@ pub enum InlineEntry {
         /// 半行距 = (line-height − 它) / 2，所以它必须按真实文本量，不能拿 "Hg" 顶替。
         #[serde(default, rename = "naturalLineHeight")]
         natural_line_height: Option<f32>,
+        /// ::first-line 样式下的同一段文本度量；只作用于所在块的第一行。
+        #[serde(default, rename = "firstLine")]
+        first_line: Option<FirstLineText>,
     },
     Element { path: String },
+}
+
+/// ::first-line 下的文本度量（宽度、逐字符步进、行盒上下沿）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct FirstLineText {
+    #[serde(default)]
+    pub width: f32,
+    #[serde(default)]
+    pub ascent: f32,
+    #[serde(default)]
+    pub descent: f32,
+    #[serde(default, rename = "normalLineHeight")]
+    pub normal_line_height: Option<f32>,
+    #[serde(default, rename = "trimWidth")]
+    pub trim_width: Option<f32>,
+    #[serde(default, rename = "strutAscent")]
+    pub strut_ascent: f32,
+    #[serde(default, rename = "naturalLineHeight")]
+    pub natural_line_height: Option<f32>,
+    #[serde(default, rename = "lineAscent")]
+    pub line_ascent: f32,
+    #[serde(default, rename = "lineBoxHeight")]
+    pub line_box_height: f32,
+    #[serde(default)]
+    pub advances: Option<Vec<f32>>,
+}
+
+/// 节点的 ::first-line 样式与字体度量：首行行盒的 strut 取它。
+#[derive(Debug, Clone, Deserialize)]
+pub struct FirstLineNode {
+    #[serde(default)]
+    pub style: serde_json::Value,
+    #[serde(default, rename = "fontMetrics")]
+    pub font_metrics: Option<FontMetrics>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +135,9 @@ pub struct Node {
     /// 节点字体的度量（每个节点都有）：strut 行盒与半行距都用它。
     #[serde(default, rename = "fontMetrics")]
     pub font_metrics: Option<FontMetrics>,
+    /// ::first-line 的样式与字体度量（没有首行规则时为 None）。
+    #[serde(default, rename = "firstLine")]
+    pub first_line: Option<FirstLineNode>,
     /// replaced 元素的固有尺寸（canvas 的 width/height 属性、img 的 natural 尺寸）：
     /// CSS 没给尺寸时它就是内容盒尺寸，只给一个轴时按宽高比缩放另一个轴。
     #[serde(default)]

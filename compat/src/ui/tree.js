@@ -1711,12 +1711,50 @@ export function setActiveRules(rules) {
   refreshActiveRuleIndex();
 }
 
-/** `::before` / `::after` rules, produced by the same compile pass as the cascade. */
+/** `::before` / `::after` / `::first-line` rules, produced by the same compile pass as the cascade. */
 let ACTIVE_PSEUDO_RULES = [];
+let ACTIVE_FIRST_LINE_RULES = [];
+let FIRST_LINE_RULES_VERSION = 0;
 
 export function setActivePseudoRules(rules) {
   ACTIVE_PSEUDO_RULES = Array.isArray(rules) ? rules : [];
+  ACTIVE_FIRST_LINE_RULES = ACTIVE_PSEUDO_RULES.filter((rule) => rule && rule.pseudo === '::first-line');
+  FIRST_LINE_RULES_VERSION += 1;
   refreshStructuralInvalidation();
+}
+
+/**
+ * ::first-line 的计算样式：基础计算样式 + 命中的首行规则（按级联排序合并）。
+ * 没有任何首行规则命中时返回 null，调用方据此走无首行样式的快路径。
+ */
+export function firstLineStyleOf(node) {
+  if (!node || node.nodeType === 3 || !ACTIVE_FIRST_LINE_RULES.length) return null;
+  const base = baseLayoutStyleOf(node);
+  if (node._firstLineBase === base
+    && node._firstLineVersion === FIRST_LINE_RULES_VERSION
+    && node._firstLineComputed !== undefined) {
+    return node._firstLineComputed;
+  }
+  const matched = [];
+  for (const rule of ACTIVE_FIRST_LINE_RULES) {
+    if (rule.media && !ruleMediaMatches(rule)) continue;
+    if (rule.container && !containerRuleMatches(node, rule.container, ACTIVE_RULES, {})) continue;
+    if (!matches(node, rule.selector)) continue;
+    matched.push(cascadeOrder(rule));
+  }
+  let computed = null;
+  if (matched.length) {
+    matched.sort(compareCascade);
+    computed = { ...base };
+    for (const rule of matched) {
+      if (!rule.style) continue;
+      for (const key of Object.keys(rule.style)) computed[key] = rule.style[key];
+    }
+  }
+  node._firstLineBase = base;
+  node._firstLineVersion = FIRST_LINE_RULES_VERSION;
+  node._firstLineComputed = computed;
+  return computed;
 }
 
 /**
