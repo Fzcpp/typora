@@ -23,8 +23,15 @@ export async function startWxGame(options = {}) {
   // 同进程切换的代次令牌：平台、全局定时器包装、boot 三方共用同一对象；
   // boot.stop() 置 stopped 后本代一切回调失效。单游戏构建也会拿到自己的令牌（永不触发）。
   const bootToken = options.bootToken || { stopped: false };
-  const globals = installWxGlobals(wx, { ...options, bootToken });
-  const platform = createWxPlatform({
+  let platform = null;
+  const globals = installWxGlobals(wx, {
+    ...options,
+    bootToken,
+    // wx-globals 的 win.parent 桥委托平台 postMessage（hooks → 大厅切换 / 单包重启回退），
+    // 与 compat 窗口的 parentObject 同一出口，合集内 lowpoly:exit 才能回到大厅（PAT-29-WX）。
+    hostPostMessage: (message, targetOrigin) => (platform ? platform.postMessage(message, targetOrigin) : false)
+  });
+  platform = createWxPlatform({
     wx,
     bootToken,
     hooks: options.platformHooks || null,

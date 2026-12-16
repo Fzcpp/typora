@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installWxGlobals } from '../../src/page/wx-globals.js';
+import { startWxCollection } from '../../src/page/wx-entry.js';
+import { createWxPlatform } from '../src/platform/wx.js';
+import { boot } from '../src/boot.js';
 
 // installWxGlobals 会改写一批全局；每个用例先拍下描述符，结束后原样还原，
 // 避免污染同进程的其他用例与测试框架自身（timer、fetch、performance 等）。
@@ -97,3 +100,96 @@ test('getter-only Window 宿主 + 合集同进程页面切换：连续两代安�
     restoreGlobals(saved);
   }
 });
+
+test('PAT-29-WX：wx-globals 的 win.parent 是宿主父窗口桥（postMessage 委托平台/hooks，不再等于 window）', () => {
+  const saved = snapshotGlobals();
+  try {
+    const delegated = [];
+    const out = installWxGlobals(fakeWx(), {
+      hostPostMessage: (message, targetOrigin) => { delegated.push([message, targetOrigin]); return true; }
+    });
+    assert.notEqual(out.window.parent, out.window, 'win.parent 不得等于 win（否则游戏走顶层 toast 分支）');
+    assert.equal(out.window.parent.top, out.window.parent);
+    assert.equal(out.window.parent.window, out.window.parent);
+    assert.equal(out.window.parent.parent, out.window.parent);
+    assert.equal(out.window.window, out.window);
+    assert.equal(out.window.parent.postMessage({ type: 'lowpoly:exit' }, '*'), true);
+    assert.equal(delegated.length, 1);
+    assert.equal(delegated[0][0].type, 'lowpoly:exit');
+    assert.equal(delegated[0][1], '*');
+
+    // wx-entry 未注入 hostPostMessage 时：直接接 platformHooks 的退回大厅/进房入口
+    const events = [];
+    const hooked = installWxGlobals(fakeWx(), {
+      platformHooks: {
+        onExitToLobby: () => events.push('exit'),
+        onLaunchGame: (id) => events.push('launch:' + id)
+      }
+    });
+    assert.equal(hooked.window.parent.postMessage({ type: 'lowpoly:exit' }, '*'), true);
+    assert.equal(hooked.window.parent.postMessage({ type: 'typora:launch-game', game: 'brick-breaker' }, '*'), true);
+    assert.equal(hooked.window.parent.postMessage({ type: 'unknown' }, '*'), false);
+    assert.deepEqual(events, ['exit', 'launch:brick-breaker']);
+  } finally {
+    restoreGlobals(saved);
+  }
+});
+
+test('PAT-29-WX：wx 合集同进程切换 大厅→游戏→游戏内 window.parent.postMessage(lowpoly:exit)→回大厅', async () => {
+  const nativeSetImmediate = setImmediate;
+  const savedTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = () => 0;
+  const events = [];
+  const wx = {
+    getSystemInfoSync: () => ({ windowWidth: 390, windowHeight: 844, pixelRatio: 3, platform: 'devtools' }),
+    getStorageSync: () => '', setStorageSync() {}, removeStorageSync() {},
+    createCanvas: () => ({ width: 1, height: 1, getContext: () => ({}) }),
+    createImage: () => ({ addEventListener() {}, src: '' }),
+    createInnerAudioContext: () => ({ play() {}, pause() {}, stop() {}, destroy() {} }),
+    loadSubpackage: ({ success }) => { if (success) success(); },
+    request() {}, onTouchStart() {}, onTouchMove() {}, onTouchEnd() {}, onTouchCancel() {},
+    onShow() {}, onHide() {}, getLaunchOptionsSync: () => ({ query: {} })
+  };
+  const fixture = {
+    version: 1, game: 'fixture', viewport: { width: 390, height: 844 },
+    html: { lang: 'zh-CN', title: 'fixture', bodyClass: '' },
+    root: { tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [] },
+    rules: [], variables: {}, unsupported: [], scripts: [], assets: []
+  };
+  const scopes = [];
+  try {
+    const collection = startWxCollection({
+      wx,
+      games: [{ id: 'brick-breaker', title: '打砖块' }],
+      initial: { kind: 'lobby' },
+      loadStarter: (kind, id) => (opts) => {
+        const platform = createWxPlatform({ wx, bootToken: opts.bootToken, hooks: opts.platformHooks, registerWxListeners: false });
+        const { dom } = boot({ platform, compiled: fixture, installGlobals: false });
+        events.push('boot:' + kind + (kind === 'game' ? ':' + id : ''));
+        scopes.push({ kind, id, window: dom.window, platform });
+        return { stop() { events.push('stop:' + kind); }, platform, showBootLoading() {}, hideBootLoading() {} };
+      }
+    });
+    const waitFor = async (predicate) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (predicate()) return true;
+        await new Promise((resolve) => nativeSetImmediate(resolve));
+      }
+      return false;
+    };
+    assert.equal(await waitFor(() => collection.getCurrent() && collection.getCurrent().kind === 'lobby'), true);
+    await collection.switchTo('game', 'brick-breaker');
+    assert.equal(collection.getCurrent() && collection.getCurrent().kind, 'game');
+    assert.equal(collection.getCurrent().id, 'brick-breaker');
+    const gameWindow = scopes[scopes.length - 1].window;
+    assert.notEqual(gameWindow.parent, gameWindow, '合集内游戏 window.parent 必须不同于 window');
+    // 模拟 brick-breaker exitGame()：window.parent !== window → postMessage lowpoly:exit
+    assert.equal(gameWindow.parent.postMessage({ type: 'lowpoly:exit' }, '*'), true);
+    assert.equal(await waitFor(() => collection.getCurrent() && collection.getCurrent().kind === 'lobby'), true, 'lowpoly:exit 应切回大厅');
+    assert.ok(events.includes('stop:game'), events.join(','));
+    assert.equal(scopes[scopes.length - 1].kind, 'lobby');
+  } finally {
+    globalThis.setTimeout = savedTimeout;
+  }
+});
+
