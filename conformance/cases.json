@@ -788,6 +788,11 @@
       "added": "2026-12-17"
     },
     {
+      "number": 162,
+      "id": "inline-svg-container-size",
+      "added": "2026-12-17"
+    },
+    {
       "number": 163,
       "id": "inline-block-strut-align",
       "added": "2026-12-17"
