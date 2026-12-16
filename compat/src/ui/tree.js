@@ -988,6 +988,75 @@ function matchHas(node, args) {
   return false;
 }
 
+// 焦点输入模态：指针/触摸聚焦不应匹配 :focus-visible（按钮/链接/卡牌），
+// 键盘输入后的聚焦才匹配；文本输入类控件按 Chrome 规则始终匹配 :focus-visible。
+// 开关 __typoraDisableFocusVisibleModality=true 可恢复旧的「聚焦即 focus-visible」映射。
+let focusedNode = null;
+let focusInputModality = 'keyboard';
+let FOCUS_AFFECTS_ANCESTORS = false;
+let FOCUS_AFFECTS_LAYOUT = false;
+const FOCUS_ANCESTOR_SELECTOR_RE = /:focus-within|:has\([^)]*:(?:focus|focus-visible)/;
+const FOCUS_SELECTOR_RE = /:focus(?:-visible|-within)?(?![\w-])/;
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'color', 'file', 'hidden', 'image'
+]);
+
+export function notePointerInput() { focusInputModality = 'pointer'; }
+export function noteKeyboardInput() { focusInputModality = 'keyboard'; }
+
+function focusModalityDisabled() {
+  return globalThis.__typoraDisableFocusVisibleModality === true;
+}
+
+function isKeyboardTextEntry(node) {
+  if (!node || node.nodeType !== 1) return false;
+  const tag = String(node.tagName || '').toLowerCase();
+  if (tag === 'textarea' || tag === 'select') return true;
+  if (tag === 'input') {
+    const raw = node.attrs && node.attrs.type != null ? node.attrs.type : node.type;
+    const type = String(raw == null ? 'text' : raw).trim().toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  const attrs = node.attrs || {};
+  const editable = attrs.contenteditable != null ? attrs.contenteditable : attrs.contentEditable;
+  if (editable != null && String(editable).toLowerCase() !== 'false') return true;
+  return String(node.role || '').trim().toLowerCase() === 'textbox';
+}
+
+function hasFocusWithin(node) {
+  if (!node) return false;
+  if (node._focused) return true;
+  for (let cursor = focusedNode; cursor; cursor = cursor.parentElement) {
+    if (cursor === node) return true;
+  }
+  if (focusedNode) return false;
+  for (const child of node._children || []) {
+    if (child && child.nodeType === 1 && hasFocusWithin(child)) return true;
+  }
+  return false;
+}
+
+function invalidateFocusStyles(node) {
+  if (!node) return;
+  node.markDirty('style');
+  // 只有焦点伪类规则确实改了布局属性（如 width/z-index）才需要重排；只改 outline、
+  // box-shadow 等绘制属性时保持 paint-only，避免每次点击都触发整树重排猜测。
+  if (FOCUS_AFFECTS_LAYOUT) node.markDirty('layout');
+  if (!FOCUS_AFFECTS_ANCESTORS) return;
+  // :focus-within/:has(:focus) 让祖先/后代样式随焦点变化：整树清一次计算样式缓存并
+  // 把祖先登记为绘制源，场景增量刷新才会重收这些盒子（焦点切换频率低，成本可控）。
+  let top = node;
+  while (top.parentElement) top = top.parentElement;
+  top._computedTouched = true;
+  top.invalidateComputed();
+  for (let ancestor = node.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    ancestor._styleSource = true;
+    ancestor._styleAffectedSource = true;
+    ancestor._paintSource = true;
+    PAINT_SOURCES.add(ancestor);
+  }
+}
+
 function matchPseudo(node, pseudo) {
   const name = pseudo.name;
   if (name === 'hover') return node._classes.has('hover');
@@ -995,7 +1064,8 @@ function matchPseudo(node, pseudo) {
   // to the game's own selected-state class and must never be toggled by input.
   if (name === 'active') return node._classes.has('pressed');
   if (name === 'focus') return !!node._focused;
-  if (name === 'focus-visible' || name === 'focus-within') return !!node._focused;
+  if (name === 'focus-visible') return !!node._focused && (focusModalityDisabled() || !!node._focusVisible);
+  if (name === 'focus-within') return hasFocusWithin(node);
   if (name === 'first-child') return elementIndex(node) === 1;
   if (name === 'last-child') {
     const parent = node.parentElement;
@@ -1549,6 +1619,12 @@ function refreshStructuralInvalidation() {
   APPEND_INVALIDATES_COMPUTED = broad;
   FIRST_CHILD_ONLY_STRUCTURE = !broad && first;
   STYLE_CHANGE_INVALIDATES_ANCESTORS = selectors.some((selector) => STYLE_CHANGE_ANCESTOR_SELECTOR_RE.test(selector));
+  FOCUS_AFFECTS_ANCESTORS = selectors.some((selector) => FOCUS_ANCESTOR_SELECTOR_RE.test(selector));
+  FOCUS_AFFECTS_LAYOUT = [...ACTIVE_RULES, ...ACTIVE_PSEUDO_RULES].some((rule) => {
+    if (!rule || !rule.style) return false;
+    if (!FOCUS_SELECTOR_RE.test(String(rule.selector || ''))) return false;
+    return Object.keys(rule.style).some((key) => ACTIVE_LAYOUT_PROPS.has(stylePropKey(key)));
+  });
   TEXT_CONTENT_INVALIDATES_COMPUTED = selectors.some((selector) => /:empty|:has\(|::first-letter|::first-line/.test(selector));
 }
 function firstElementChildOfElement(node) {
@@ -2472,6 +2548,7 @@ export class UINode {
     this._listeners = new Map();
     this._clip = false;
     this._focused = false;
+    this._focusVisible = false;
     this._computed = null;
     this._computedTouched = false;
     // boot 期由规则派生、拍平进 style 的键；resolveComputedStyle 不把它们当内联。
@@ -3174,6 +3251,7 @@ export class UINode {
   dispatchEvent(event) {
     const evt = event && typeof event === 'object' ? event : { type: String(event) };
     if (!evt.type) return true;
+    if (evt.type === 'keydown') noteKeyboardInput();
     if (evt.target == null) defineEventField(evt, 'target', this);
     // 合成事件（平台触摸转 pointer、focus 等）是没有 preventDefault/stopPropagation 的
     // 纯对象，游戏处理器里一句 e.preventDefault() 就会 TypeError 中断其余派发——
@@ -3228,14 +3306,27 @@ export class UINode {
     return !evt.defaultPrevented;
   }
 
-  focus() {
+  focus(options) {
     if (activeElementHook) activeElementHook(this);
+    // 同一文档只有一个活动焦点：聚焦新元素时先 blur 旧元素，与浏览器一致。
+    if (focusedNode && focusedNode !== this) focusedNode.blur();
+    const explicit = options && typeof options === 'object' && typeof options.focusVisible === 'boolean'
+      ? options.focusVisible : null;
+    const visible = focusModalityDisabled()
+      || (explicit != null ? explicit : (focusInputModality === 'keyboard' || isKeyboardTextEntry(this)));
+    const changed = !this._focused || !!this._focusVisible !== !!visible;
     this._focused = true;
+    this._focusVisible = visible;
+    focusedNode = this;
+    if (changed) invalidateFocusStyles(this);
     this.dispatchEvent({ type: 'focus', bubbles: false });
   }
   blur() {
     if (this._focused) {
       this._focused = false;
+      this._focusVisible = false;
+      if (focusedNode === this) focusedNode = null;
+      invalidateFocusStyles(this);
       this.dispatchEvent({ type: 'blur', bubbles: false });
     }
   }
