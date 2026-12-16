@@ -1,0 +1,17 @@
+/* #161 PAT-22: fixed-height grid, three auto rows, align-content:center.
+   Original Chrome packs the auto tracks and centers the whole group;
+   the adapted layout stretched the auto rows to fill the container,
+   so the first row stuck to the top (clash .title-shell @390x844:
+   lobby-badge y=18 vs original y=175). Distinct from grid-center-stretch
+   (single auto track + align-content:normal stretch). */
+body { margin: 0; background: #0b0f14; color: #e8eef6; font: 700 16px/1.4 sans-serif; }
+.shell {
+  position: fixed; inset: 0;
+  display: grid; grid-template-columns: 1fr; grid-template-rows: auto auto auto;
+  align-content: center; row-gap: 8px; padding: 18px;
+  box-sizing: border-box;
+}
+.row-a, .row-b, .row-c { display: grid; place-items: center; border-radius: 8px; }
+.row-a { height: 60px; background: #24406b; }
+.row-b { height: 150px; background: #1a2430; }
+.row-c { height: 220px; background: #2d5a3d; }
