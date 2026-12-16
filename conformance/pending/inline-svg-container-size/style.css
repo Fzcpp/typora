@@ -1,0 +1,9 @@
+/* #162 PAT-23: container has a fixed width (50px); the inline SVG has
+   no width/height attributes and no CSS size. Original Chrome lays the
+   SVG out at the container width (50x50); the adapted layout used the
+   viewBox intrinsic size (64x64), overflowing the container and
+   inflating the parent height (clash .brand-crown > svg). */
+body { margin: 0; background: #0b0f14; color: #e8eef6; font: 14px/1.5 sans-serif; }
+.card { width: 300px; margin: 24px; padding: 16px; background: #1a2430; border-radius: 12px; }
+.crown { width: 50px; margin-bottom: 10px; }
+.card p { margin: 0; }
