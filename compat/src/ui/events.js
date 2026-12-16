@@ -323,6 +323,8 @@ export function createInput(platform, getRoot, getCanvas) {
     cancelFling();
     lastPoint = point;
     startPoint = point;
+    // 指针/触摸按下代表输入模态是 pointer：随后 target.focus() 不应置 :focus-visible。
+    if (typeof tree.notePointerInput === 'function') tree.notePointerInput();
     const hitNode = hitTest(getRoot(), point.x, point.y);
     const target = nearestInteractive(hitNode);
     pressed = target;

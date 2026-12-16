@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, resolveComputedStyle, INITIAL_STYLE, defaultDisplay
+  UINode, setActiveElementHook, noteKeyboardInput, resolveComputedStyle, INITIAL_STYLE, defaultDisplay
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -876,6 +876,7 @@ export function installDomShim(platform, root, options = {}) {
   };
 
   platform.onKeyDown?.((raw) => {
+    noteKeyboardInput();
     const event = normalizeKeyEvent({ ...raw, type: 'keydown' });
     dispatchTo(documentListeners, event);
     if (!event.propagationStopped) dispatchTo(windowListeners, event);

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boot } from '../src/boot.js';
-import { layoutStyleOf } from '../src/ui/tree.js';
+import { layoutStyleOf, matches } from '../src/ui/tree.js';
+import { createInput } from '../src/ui/events.js';
 
 function fakePlatform() {
   const noop = () => {};
@@ -167,3 +168,224 @@ test('!important 规则压过内联', () => {
 
   assert.equal(layoutStyleOf(el).color, 'rgb(3, 3, 3)');
 });
+
+// ---- :focus-visible 输入模态 / :focus-within / 卡牌取消选中回归 ----
+
+const FOCUS_BASE_TRANSFORM = 'translateY(2px) rotate(-3deg) scale(1)';
+const FOCUS_SELECTED_TRANSFORM = 'translateY(-16px) rotate(0deg) scale(1.05)';
+const FOCUS_VISIBLE_TRANSFORM = 'translateY(-8px) rotate(0deg) scale(1.035)';
+
+function focusPlatform(options = {}) {
+  const noop = () => {};
+  const handlers = { touchstart: [], touchmove: [], touchend: [], keydown: [] };
+  const pointerCoarse = options.pointerCoarse !== false;
+  return {
+    platform: {
+      name: 'fake-focus',
+      strict: false,
+      createCanvas: () => ({ width: 1, height: 1, getContext: () => ({}) }),
+      getSystemInfoSync: () => ({ windowWidth: 800, windowHeight: 600, pixelRatio: 1, pointerCoarse }),
+      getLaunchQuery: () => ({}),
+      getStorageSync: () => '',
+      setStorageSync: noop,
+      removeStorageSync: noop,
+      onTouchStart: (cb) => handlers.touchstart.push(cb),
+      onTouchMove: (cb) => handlers.touchmove.push(cb),
+      onTouchEnd: (cb) => handlers.touchend.push(cb),
+      onKeyDown: (cb) => handlers.keydown.push(cb),
+      onShow: noop,
+      onHide: noop,
+      now: () => 0,
+      raf: () => 1,
+      caf: noop
+    },
+    handlers
+  };
+}
+
+function focusFixture() {
+  return {
+    version: 1,
+    game: 'focus-visible',
+    viewport: { width: 800, height: 600 },
+    html: { lang: 'zh-CN', title: 'Fixture', bodyClass: '' },
+    root: {
+      tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [
+        {
+          tag: 'div', id: 'hand', classes: ['hand'], attrs: {}, text: null, style: {}, children: [
+            {
+              tag: 'div', id: 'panel', classes: ['panel'], attrs: {}, text: null, style: {}, children: [
+                { tag: 'button', id: 'card1', classes: ['card'], attrs: {}, text: null, style: {}, children: [] },
+                { tag: 'button', id: 'card2', classes: ['card'], attrs: {}, text: null, style: {}, children: [] }
+              ]
+            },
+            {
+              tag: 'div', id: 'panel2', classes: ['panel'], attrs: {}, text: null, style: {}, children: [
+                { tag: 'button', id: 'card3', classes: ['card'], attrs: {}, text: null, style: {}, children: [] }
+              ]
+            }
+          ]
+        },
+        { tag: 'button', id: 'outside', classes: ['outside'], attrs: {}, text: null, style: {}, children: [] },
+        { tag: 'input', id: 'name', classes: [], attrs: { type: 'text' }, text: null, style: {}, children: [] }
+      ]
+    },
+    rules: [
+      { selector: '.hand .card', specificity: [0, 2, 0], order: 1, style: { transform: FOCUS_BASE_TRANSFORM, zIndex: '1', boxShadow: 'card-base' } },
+      { selector: '.hand .card:focus-visible', specificity: [0, 3, 0], order: 2, style: { transform: FOCUS_VISIBLE_TRANSFORM, zIndex: '4', boxShadow: 'card-focus-visible' } },
+      { selector: '.hand .card.hover', specificity: [0, 3, 0], order: 3, style: { transform: FOCUS_VISIBLE_TRANSFORM, zIndex: '4', boxShadow: 'card-hover' } },
+      { selector: '.hand .card.is-selected', specificity: [0, 3, 0], order: 4, style: { transform: FOCUS_SELECTED_TRANSFORM, zIndex: '2', boxShadow: 'card-selected' } },
+      { selector: '.hand .card:focus', specificity: [0, 3, 0], order: 5, style: { outline: '2px solid rgb(53, 224, 255)' } },
+      { selector: '.panel', specificity: [0, 1, 0], order: 1, style: { boxShadow: 'panel-base' } },
+      { selector: '.panel:focus-within', specificity: [0, 2, 0], order: 2, style: { boxShadow: 'panel-focus-within' } }
+    ],
+    unsupported: [], scripts: [], assets: []
+  };
+}
+
+function focusHarness(options = {}) {
+  const { platform, handlers } = focusPlatform(options);
+  const { root, dom } = boot({ platform, compiled: focusFixture(), installGlobals: false });
+  const select = (id) => root.querySelector('#' + id);
+  const setBox = (id, x, y, w, h) => { select(id).layout = { x, y, w, h }; };
+  root.layout = { x: 0, y: 0, w: 800, h: 600 };
+  setBox('hand', 0, 0, 800, 400);
+  setBox('panel', 0, 0, 400, 200);
+  setBox('card1', 20, 20, 120, 160);
+  setBox('card2', 160, 20, 120, 160);
+  setBox('panel2', 400, 0, 300, 200);
+  setBox('card3', 420, 20, 120, 160);
+  setBox('outside', 600, 450, 120, 60);
+  setBox('name', 0, 500, 200, 40);
+  const canvas = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  const input = createInput(platform, () => root, () => canvas);
+  const touch = (type, x, y) => {
+    const event = { touches: [{ x, y }], changedTouches: [{ x, y }] };
+    for (const cb of handlers[type]) cb(event);
+  };
+  const tap = (x, y) => { touch('touchstart', x, y); touch('touchend', x, y); };
+  const keydown = (key = 'Tab', code = 9) => {
+    for (const cb of handlers.keydown) cb({ key, code, keyCode: code });
+  };
+  return { root, dom, platform, input, tap, touch, keydown, select };
+}
+
+test('触摸点击卡牌后 :focus-visible 不匹配；取消选中回到初始样式且 :focus 保留', () => {
+  const { select, tap } = focusHarness({ pointerCoarse: true });
+  const card = select('card1');
+  let selected = false;
+  let pressedDuringDown = false;
+  let clicks = 0;
+  card.addEventListener('pointerdown', () => { pressedDuringDown = card.classList.contains('pressed'); });
+  card.addEventListener('click', () => {
+    clicks += 1;
+    selected = !selected;
+    card.classList.toggle('is-selected', selected);
+  });
+
+  tap(80, 100);
+  assert.equal(clicks, 1);
+  assert.equal(pressedDuringDown, true, 'pointerdown 时 .pressed（:active）生效');
+  assert.equal(card.classList.contains('pressed'), false, '松手后 .pressed 移除');
+  assert.equal(card.classList.contains('hover'), false, '粗指针不残留 .hover');
+  assert.equal(card.classList.contains('is-selected'), true);
+  assert.equal(matches(card, '.card:focus'), true, ':focus 仍命中');
+  assert.equal(matches(card, '.card:focus-visible'), false, '触摸聚焦不应命中 :focus-visible');
+  assert.equal(layoutStyleOf(card).transform, FOCUS_SELECTED_TRANSFORM);
+
+  tap(80, 100);
+  assert.equal(clicks, 2);
+  assert.equal(card.classList.contains('is-selected'), false, '再次点击取消选中');
+  assert.equal(matches(card, '.card:focus'), true, ':focus 在取消选中后仍保留');
+  assert.equal(matches(card, '.card:focus-visible'), false, '取消选中后仍不匹配 :focus-visible');
+  const style = layoutStyleOf(card);
+  assert.equal(style.transform, FOCUS_BASE_TRANSFORM, '取消选中后回到初始倾斜/下沉位置');
+  assert.equal(style.boxShadow, 'card-base');
+  assert.equal(style.zIndex, '1');
+  assert.equal(style.outline, '2px solid rgb(53, 224, 255)', ':focus 焦点环不退化');
+});
+
+test('键盘输入后聚焦按钮命中 :focus-visible；焦点切换 blur 前一个元素', () => {
+  const { select, keydown } = focusHarness({ pointerCoarse: true });
+  const card1 = select('card1');
+  const card2 = select('card2');
+  let blurred = 0;
+  card1.addEventListener('blur', () => { blurred += 1; });
+
+  keydown('Tab', 9);
+  card1.focus();
+  assert.equal(matches(card1, '.card:focus'), true);
+  assert.equal(matches(card1, '.card:focus-visible'), true);
+  assert.equal(layoutStyleOf(card1).transform, FOCUS_VISIBLE_TRANSFORM);
+  assert.equal(layoutStyleOf(card1).zIndex, '4');
+
+  card2.focus();
+  assert.equal(blurred, 1, '聚焦新元素应 blur 旧焦点');
+  assert.equal(matches(card1, '.card:focus'), false);
+  assert.equal(matches(card1, '.card:focus-visible'), false);
+  assert.equal(layoutStyleOf(card1).transform, FOCUS_BASE_TRANSFORM);
+  assert.equal(layoutStyleOf(card1).zIndex, '1');
+  assert.equal(matches(card2, '.card:focus'), true);
+  assert.equal(matches(card2, '.card:focus-visible'), true);
+  assert.equal(layoutStyleOf(card2).transform, FOCUS_VISIBLE_TRANSFORM);
+});
+
+test('键盘聚焦后指针点击同一卡牌，:focus-visible 立即退出', () => {
+  const { select, keydown, tap } = focusHarness({ pointerCoarse: true });
+  const card = select('card1');
+  keydown('Tab', 9);
+  card.focus();
+  assert.equal(matches(card, '.card:focus-visible'), true);
+  tap(80, 100);
+  assert.equal(matches(card, '.card:focus'), true);
+  assert.equal(matches(card, '.card:focus-visible'), false);
+  assert.equal(layoutStyleOf(card).transform, FOCUS_BASE_TRANSFORM);
+});
+
+test(':focus-within 匹配聚焦后代的祖先，失焦后回退', () => {
+  const { select } = focusHarness({ pointerCoarse: true });
+  const panel = select('panel');
+  const panel2 = select('panel2');
+  const card1 = select('card1');
+  const outside = select('outside');
+  assert.equal(matches(panel, '.panel:focus-within'), false);
+  assert.equal(layoutStyleOf(panel).boxShadow, 'panel-base');
+
+  card1.focus();
+  assert.equal(matches(panel, '.panel:focus-within'), true, '祖先应命中 :focus-within');
+  assert.equal(matches(card1, '.card:focus-within'), true, '聚焦元素自身也命中 :focus-within');
+  assert.equal(matches(panel2, '.panel:focus-within'), false, '兄弟容器不命中');
+  assert.equal(layoutStyleOf(panel).boxShadow, 'panel-focus-within');
+  assert.equal(layoutStyleOf(panel2).boxShadow, 'panel-base');
+
+  outside.focus();
+  assert.equal(matches(panel, '.panel:focus-within'), false);
+  assert.equal(layoutStyleOf(panel).boxShadow, 'panel-base');
+});
+
+test('文本输入控件被指针聚焦仍命中 :focus-visible；按钮不命中', () => {
+  const { select, tap } = focusHarness({ pointerCoarse: true });
+  const card = select('card1');
+  const input = select('name');
+  tap(80, 100);
+  input.focus();
+  assert.equal(matches(input, '#name:focus'), true);
+  assert.equal(matches(input, '#name:focus-visible'), true, '文本输入控件按 Chrome 规则始终匹配 :focus-visible');
+  card.focus();
+  assert.equal(matches(card, '.card:focus'), true);
+  assert.equal(matches(card, '.card:focus-visible'), false);
+});
+
+test('回退开关 __typoraDisableFocusVisibleModality 恢复旧映射', () => {
+  const { select, tap } = focusHarness({ pointerCoarse: true });
+  const card = select('card1');
+  globalThis.__typoraDisableFocusVisibleModality = true;
+  try {
+    tap(80, 100);
+    assert.equal(matches(card, '.card:focus'), true);
+    assert.equal(matches(card, '.card:focus-visible'), true);
+  } finally {
+    delete globalThis.__typoraDisableFocusVisibleModality;
+  }
+});
+
