@@ -378,13 +378,65 @@ fn grid_content_keyword(value: &str) -> &'static str {
     }
 }
 
+/// 主轴内容 min-content 宽：flex 自动最小尺寸的 content size suggestion。
+/// 固定宽子盒按 border-box 外宽计入；块容器取各在流子盒最大贡献；文字取整段宽（保守上界）。
+fn flex_content_min_width(engine: &Engine, index: usize, containing_width: f32, font: f32) -> f32 {
+    let font_size = engine.font_size_of(index, font);
+    let mut widest = 0.0f32;
+    if !engine.nodes[index].text.trim().is_empty() {
+        if let Some(metrics) = &engine.nodes[index].text_metrics {
+            widest = widest.max(metrics.width);
+        }
+        if let Some(entries) = &engine.nodes[index].inline {
+            let mut inline_w = 0.0f32;
+            for entry in entries {
+                if let InlineEntry::Text { width, trim_width, .. } = entry {
+                    inline_w += trim_width.unwrap_or(*width).max(0.0);
+                }
+            }
+            widest = widest.max(inline_w);
+        }
+    }
+    for kid in engine.kids_of(index) {
+        if engine.is_display_none(kid) || engine.is_out_of_flow(kid) { continue; }
+        let kid_style = engine.style_of(kid);
+        let kid_font = engine.font_size_of(kid, font_size);
+        let kid_margin = engine.margin_edges(kid, &kid_style, containing_width, kid_font);
+        let kid_padding = engine.padding_edges(kid, &kid_style, containing_width, kid_font);
+        let kid_border = engine.border_edges(kid, &kid_style, containing_width, kid_font);
+        let chrome = kid_padding.horizontal() + kid_border.horizontal();
+        let border_box = engine.keyword(kid, "boxSizing", "content-box") == "border-box";
+        let outer = match engine.length_key(kid, "width", containing_width, kid_font) {
+            Some(value) => if border_box { value.max(0.0) } else { value.max(0.0) + chrome },
+            None => {
+                let inner = if engine.is_flex_container(kid) || engine.is_grid_container(kid) {
+                    engine.intrinsic_width(kid, containing_width, kid_font)
+                } else {
+                    flex_content_min_width(engine, kid, containing_width, kid_font)
+                };
+                inner + chrome
+            }
+        };
+        widest = widest.max(outer + kid_margin.horizontal());
+    }
+    widest
+}
+
+/// flex item 主轴的有效最小值：显式 min-width/min-height 优先，缺省（auto）回落到自动最小值。
+fn flex_min_main(engine: &Engine, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, auto_min: f32) -> f32 {
+    let border_box = engine.keyword(index, "boxSizing", "content-box") == "border-box";
+    let (min_key, _) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
+    let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
+    shrink(engine.length_key(index, min_key, basis, font)).unwrap_or(auto_min)
+}
+
 /// flex item 的主轴尺寸按 min/max 夹一遍（box-sizing 语义与 layout_box 一致：
 /// border-box 时 min/max 含 padding+border）。
-fn clamp_main_size(engine: &Engine, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32) -> f32 {
+fn clamp_main_size(engine: &Engine, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32, auto_min: f32) -> f32 {
     let border_box = engine.keyword(index, "boxSizing", "content-box") == "border-box";
-    let (min_key, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
+    let (_, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
     let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
-    let min = shrink(engine.length_key(index, min_key, basis, font));
+    let min = Some(flex_min_main(engine, index, row_axis, chrome_main, basis, font, auto_min));
     let max = shrink(engine.length_key(index, max_key, basis, font));
     clamp_to(main, min, max)
 }
@@ -4325,6 +4377,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             grow: f32,
             shrink: f32,
             main: f32,
+            /// CSS Flexbox §4.5 自动最小主轴尺寸（内容盒；overflow 非 visible 时为 0）。
+            auto_min: f32,
             main_lead: f32,
             main_trail: f32,
             cross_lead: f32,
@@ -4425,6 +4479,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         grow: 0.0,
                         shrink: 0.0,
                         main: entry.width,
+                        auto_min: 0.0,
                         main_lead: 0.0,
                         main_trail: 0.0,
                         margin_auto_lead: false,
@@ -4497,11 +4552,30 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             if main >= 0.0 && box_sizing == "border-box" {
                 main = (main - chrome_main).max(0.0);
             }
+            // CSS Flexbox §4.5 自动最小主轴尺寸：
+            // - 主轴 overflow 非 visible（hidden/clip/auto/scroll）→ 0，可被压到 min-content 以下（PAT-156 ①②③）；
+            // - overflow visible 且有确定主轴尺寸 → min(specified size, content min-content)，
+            //   360 溢出的子块把 min-content 顶到 360、再被 width:320 夹回 320，于是拒收缩。
+            let mut auto_min = 0.0f32;
+            if row_axis {
+                let overflow_x = style::text_of(&kid_style, "overflowX");
+                let overflow_main = if overflow_x.trim().is_empty() { style::text_of(&kid_style, "overflow") } else { overflow_x };
+                let overflow_token = overflow_main.split_whitespace().next().unwrap_or("visible");
+                let overflow_visible = overflow_token.is_empty() || overflow_token == "visible";
+                if overflow_visible {
+                    if let Some(spec_css) = size_css {
+                        let spec_content = if box_sizing == "border-box" { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
+                        let content_min = flex_content_min_width(self, kid, cw, kid_font);
+                        auto_min = spec_content.min(content_min).max(0.0);
+                    }
+                }
+            }
             items.push(Item {
                 node: Some(kid),
                 grow,
                 shrink,
                 main,
+                auto_min,
                 main_lead: if row_axis { kid_margin.left } else { kid_margin.top },
                 main_trail: if row_axis { kid_margin.right } else { kid_margin.bottom },
                 cross_lead: if row_axis { kid_margin.top } else { kid_margin.left },
@@ -4551,7 +4625,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 kid_padding.vertical() + kid_border.vertical()
             };
             let basis = if row_axis { cw } else { ch };
-            items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main);
+            items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main, items[slot].auto_min);
         }
 
         // 分行。
@@ -4585,16 +4659,57 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             // 拿无穷大当 limit 会把 flex:1 子项撑成 Inf 并污染出 NaN（弹窗 sheet 塌陷实测）。
             let free = if main_extent > 0.0 { limit - total } else { 0.0 };
             let grow_sum: f32 = line.iter().map(|slot| items[*slot].grow).sum();
-            let shrink_sum: f32 = line.iter().map(|slot| items[*slot].shrink * items[*slot].main).sum();
             if free > 0.01 && grow_sum > 0.0 {
                 for slot in line {
                     let share = items[*slot].grow / grow_sum;
                     items[*slot].main += free * share;
                 }
-            } else if free < -0.01 && shrink_sum > 0.0 {
+            } else if free < -0.01 {
+                // CSS Flexbox §9.7：先按 flex-shrink×主轴尺寸分摊负空间；撞到 min（含自动
+                // 最小尺寸）的项冻结在该 min，剩余负空间在其它可收缩项间重新分配（PAT-156）。
+                let mut frozen = vec![false; items.len()];
                 for slot in line {
-                    let weight = items[*slot].shrink * items[*slot].main;
-                    items[*slot].main = (items[*slot].main - (-free) * weight / shrink_sum).max(0.0);
+                    if items[*slot].shrink <= 0.0 { frozen[*slot] = true; }
+                }
+                loop {
+                    let mut total_now = 0.0f32;
+                    for slot in line {
+                        total_now += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
+                    }
+                    if line.len() > 1 { total_now += gap_main * (line.len() as f32 - 1.0); }
+                    let free_now = if main_extent > 0.0 { limit - total_now } else { 0.0 };
+                    if free_now >= -0.01 { break; }
+                    let mut shrink_sum = 0.0f32;
+                    for slot in line {
+                        if !frozen[*slot] { shrink_sum += items[*slot].shrink * items[*slot].main; }
+                    }
+                    if shrink_sum <= 0.0 { break; }
+                    let mut violations: Vec<(usize, f32)> = Vec::new();
+                    for slot in line {
+                        if frozen[*slot] { continue; }
+                        let weight = items[*slot].shrink * items[*slot].main;
+                        let tentative = items[*slot].main - (-free_now) * weight / shrink_sum;
+                        let kid = match items[*slot].node { Some(value) => value, None => continue };
+                        let kid_font = self.font_size_of(kid, font_size);
+                        let basis = if row_axis { cw } else { ch };
+                        let min_main = flex_min_main(self, kid, row_axis, items[*slot].chrome_main, basis, kid_font, items[*slot].auto_min);
+                        if tentative < min_main - 0.001 {
+                            violations.push((*slot, min_main));
+                        }
+                    }
+                    if !violations.is_empty() {
+                        for (slot, min_main) in violations {
+                            items[slot].main = min_main.max(0.0);
+                            frozen[slot] = true;
+                        }
+                        continue;
+                    }
+                    for slot in line {
+                        if frozen[*slot] { continue; }
+                        let weight = items[*slot].shrink * items[*slot].main;
+                        items[*slot].main = (items[*slot].main - (-free_now) * weight / shrink_sum).max(0.0);
+                    }
+                    break;
                 }
             }
         }
@@ -4612,7 +4727,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 kid_padding.vertical() + kid_border.vertical()
             };
             let basis = if row_axis { cw } else { ch };
-            items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main);
+            items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main, items[slot].auto_min);
         }
 
         // 交叉轴游标：row 从 cy 往下排，column 从 cx 往右排（多行时换的是这一轴）。
