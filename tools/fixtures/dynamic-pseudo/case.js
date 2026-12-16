@@ -1,0 +1,1 @@
+// dynamic-pseudo 无需脚本；场景步骤由 dynamic-render-check.mjs 驱动。

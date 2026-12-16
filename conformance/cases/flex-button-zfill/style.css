@@ -1,0 +1,19 @@
+/* flex 按钮 / 静态块 + 负 z-index 填充伪元素：
+   伪元素必须画在本元素背景之后、自身直接文本和内联子内容之前；
+   按钮自身的 label 居中由 flex 对齐决定，不能再被 kernel 的 button 行内兜底覆盖。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 14px/20px monospace; }
+.stage { display: flex; flex-direction: column; align-items: flex-start; gap: 16px; padding: 20px; width: 400px; }
+.fbtn, .card, .ubtn {
+  position: relative; box-sizing: border-box; width: 260px; height: 52px; padding: 0 18px;
+  border: 1px solid #41556e; border-radius: 10px; background: #16212e; color: #281a05;
+  font: 700 15px/20px monospace;
+  isolation: isolate;
+}
+.fbtn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.card { display: flex; align-items: center; justify-content: center; color: #281a05; }
+.fbtn::before, .card::before {
+  content: ""; position: absolute; inset: 2px; z-index: -1; border-radius: 8px;
+  background: linear-gradient(180deg, #ffe9a3, #d99b2f);
+}
+.fbtn .glyph { display: inline-block; color: #6b3d00; }
+.ubtn { display: block; height: 52px; border: 0; background: #224466; color: #e6edf3; font: 700 15px/20px monospace; }

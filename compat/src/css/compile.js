@@ -88,24 +88,34 @@ function isTimingFunction(token) {
  * classified by shape, not by position). splitTopLevel keeps the commas inside
  * cubic-bezier()/steps() and keeps a function token in one piece.
  */
-function parseAnimationItem(item) {
+function parseAnimationItem(item, variables) {
   const fields = {};
   let times = 0;
   let hasName = false;
   for (const token of splitTopLevel(String(item).trim(), ' ')) {
     if (!token) continue;
-    const lower = token.toLowerCase();
-    if (TIME_TOKEN_RE.test(token)) {
+    // A var() token must stay in the longhand so the runtime can substitute the
+    // element's own custom property, but its role has to be known now: otherwise
+    // `animation: slideIn .45s var(--ease) forwards` names the animation
+    // "var(--ease)" and it never matches a keyframe. Classify by the resolved
+    // build-time value and keep the original token.
+    const isVar = /^var\(/i.test(token);
+    const probe = isVar
+      ? String(resolveVars(token, variables || {}, 0, null) || '').trim()
+      : token;
+    if (isVar && (!probe || probe.includes('var('))) continue;
+    const lower = probe.toLowerCase();
+    if (TIME_TOKEN_RE.test(probe)) {
       if (times === 0) fields.animationDuration = token;
       else fields.animationDelay = token;
       times += 1;
       continue;
     }
-    if (isTimingFunction(token)) { fields.animationTimingFunction = token; continue; }
+    if (isTimingFunction(probe)) { fields.animationTimingFunction = token; continue; }
     if (DIRECTION_KEYWORDS.has(lower)) { fields.animationDirection = token; continue; }
     if (FILL_KEYWORDS.has(lower) && hasName) { fields.animationFillMode = token; continue; }
     if (PLAY_KEYWORDS.has(lower)) { fields.animationPlayState = token; continue; }
-    if (lower === 'infinite' || /^\d+(?:\.\d+)?$/.test(token)) {
+    if (lower === 'infinite' || /^\d+(?:\.\d+)?$/.test(probe)) {
       fields.animationIterationCount = token;
       continue;
     }
@@ -124,14 +134,14 @@ function parseAnimationItem(item) {
  * omissions with CSS initial values so the runtime can pair them by index
  * (see splitCssList in ui/animation.js).
  */
-export function animationShorthand(value) {
+export function animationShorthand(value, variables) {
   const raw = String(value);
   const fields = { animation: raw };
   const items = splitTopLevel(raw, ',').filter((item) => item.trim());
   if (items.length <= 1) {
-    return Object.assign(fields, parseAnimationItem(items[0] || ''));
+    return Object.assign(fields, parseAnimationItem(items[0] || '', variables));
   }
-  const parsed = items.map(parseAnimationItem);
+  const parsed = items.map((item) => parseAnimationItem(item, variables));
   for (const name of ANIMATION_LONGHANDS) {
     fields[name] = parsed.map((item) => item[name] ?? ANIMATION_INITIAL_VALUES[name]).join(', ');
   }
@@ -139,18 +149,23 @@ export function animationShorthand(value) {
 }
 
 /** Parse one comma item of a `transition` shorthand. */
-function parseTransitionItem(item) {
+function parseTransitionItem(item, variables) {
   const fields = {};
   let times = 0;
   for (const token of splitTopLevel(String(item).trim(), ' ')) {
     if (!token) continue;
-    if (TIME_TOKEN_RE.test(token)) {
+    const isVar = /^var\(/i.test(token);
+    const probe = isVar
+      ? String(resolveVars(token, variables || {}, 0, null) || '').trim()
+      : token;
+    if (isVar && (!probe || probe.includes('var('))) continue;
+    if (TIME_TOKEN_RE.test(probe)) {
       if (times === 0) fields.transitionDuration = token;
       else fields.transitionDelay = token;
       times += 1;
       continue;
     }
-    if (isTimingFunction(token)) { fields.transitionTimingFunction = token; continue; }
+    if (isTimingFunction(probe)) { fields.transitionTimingFunction = token; continue; }
     fields.transitionProperty = token;
   }
   return fields;
@@ -161,14 +176,14 @@ function parseTransitionItem(item) {
  * transitions are emitted as aligned top-level comma lists, exactly like
  * `animation`; a single transition keeps the original minimal shape.
  */
-export function transitionShorthand(value) {
+export function transitionShorthand(value, variables) {
   const raw = String(value);
   const fields = { transition: raw };
   const items = splitTopLevel(raw, ',').filter((item) => item.trim());
   if (items.length <= 1) {
-    return Object.assign(fields, parseTransitionItem(items[0] || ''));
+    return Object.assign(fields, parseTransitionItem(items[0] || '', variables));
   }
-  const parsed = items.map(parseTransitionItem);
+  const parsed = items.map((item) => parseTransitionItem(item, variables));
   for (const name of TRANSITION_LONGHANDS) {
     fields[name] = parsed.map((item) => item[name] ?? TRANSITION_INITIAL_VALUES[name]).join(', ');
   }
@@ -176,9 +191,9 @@ export function transitionShorthand(value) {
 }
 
 /** Motion declaration -> raw-string metadata fields. Never coerced. */
-export function motionDeclaration(key, value) {
-  if (key === 'animation') return animationShorthand(value);
-  if (key === 'transition') return transitionShorthand(value);
+export function motionDeclaration(key, value, variables) {
+  if (key === 'animation') return animationShorthand(value, variables);
+  if (key === 'transition') return transitionShorthand(value, variables);
   if (MOTION_PROPS.has(key)) return { [key]: String(value) };
   return {};
 }
@@ -469,7 +484,11 @@ export function compileCSS(source, options = {}) {
         // strings let the existing cascade expose them through
         // resolveComputedStyle without changing any geometry key.
         if (declaration.important) importantRule = true;
-        const fields = motionDeclaration(key, value);
+        // Motion shorthands cannot be expanded at runtime: the longhands feed
+        // syncCssAnimations/transitionSpecFor directly. Keep var() tokens in the
+        // emitted longhands (the runtime cascades them per element) but classify
+        // each token now using the stylesheet's variables.
+        const fields = motionDeclaration(key, value, variables);
         Object.assign(ruleMotion, fields);
         for (const [name, raw] of Object.entries(fields)) style[name] = raw;
         continue;

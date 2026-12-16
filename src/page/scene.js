@@ -455,6 +455,19 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         : geometry;
       const position = String(style.position || "").trim().toLowerCase();
       const ownFixed = position === "fixed";
+      // Child boxes are needed before this element's own item is registered: a
+      // negative-z-index positioned child (the usual `.btn::before { z-index:-1 }`
+      // fill) must paint after this box but before this element's own inline text
+      // and the rest of its in-flow content. Classifying up front lets the text
+      // plan be split into a separate pass item.
+      const kids = (node._children || node.children || []).filter(isElement);
+      const kidStyles = new Map();
+      for (const kid of kids) kidStyles.set(kid, styleOfNode(kid));
+      const flow = kids.filter((kid) => !isPositioned(kidStyles.get(kid)));
+      const positioned = kids.filter((kid) => isPositioned(kidStyles.get(kid)));
+      positioned.sort((left, right) => (zValue(kidStyles.get(left)) - zValue(kidStyles.get(right))));
+      const negativeZ = positioned.filter((kid) => zValue(kidStyles.get(kid)) < 0);
+      const normalZ = positioned.filter((kid) => zValue(kidStyles.get(kid)) >= 0);
       // 绝对定位 + transform 的子树是一个独立合成单元：卡槽面板用
       // translateX(-50%) 居中，每次点牌只改一个格子；和工具栏同段时，
       // 首张牌要连带重建 30 个 item。只对有多层子树的“大块”切段：
@@ -464,6 +477,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         && style.transform != null && String(style.transform).trim() !== "" && String(style.transform).trim() !== "none"
         && childElements >= 2;
       const group = ownFixed || ownComposite ? node : fixedGroup;
+      let textPass = null;
       if (visible) {
         const item = {
           node, geometry, content: contentBox, style, clipChain: clips,
@@ -508,14 +522,25 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             textByItem.set(item, entry);
           }
         }
+        // CSS paint order inside a stacking context: its own background/border,
+        // then negative-z child stacking contexts, then its own inline content.
+        // Keep the element's text in a second pass when negative-z children
+        // exist, otherwise the fill pseudo paints over the label (the standard
+        // `.btn::before { z-index:-1 }` pattern would lose its text).
+        const ownText = textByItem.get(item);
+        if (negativeZ.length && ownText) {
+          textPass = { ...item, _textPassOnly: true };
+          item._textPass = textPass;
+          ownText.item = textPass;
+          textByItem.delete(item);
+          textByItem.set(textPass, ownText);
+        }
       }
-      const kids = (node._children || node.children || []).filter(isElement);
-      const flow = kids.filter((kid) => !isPositioned(styleOfNode(kid)));
-      const positioned = kids.filter((kid) => isPositioned(styleOfNode(kid)));
       const scrollParent = scrollWorld(world, node, style);
+      for (const kid of negativeZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
+      if (textPass) items.push(textPass);
       for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, scrollParent, group, chain);
-      positioned.sort((left, right) => (zValue(styleOfNode(left)) - zValue(styleOfNode(right))));
-      for (const kid of positioned) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
+      for (const kid of normalZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
@@ -589,6 +614,13 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
               : item.geometry;
             refreshItem(item);
             removed.add(item);
+            const pass = item._textPass;
+            if (pass) {
+              pass.geometry = item.geometry;
+              pass.content = item.content;
+              refreshItem(pass);
+              removed.add(pass);
+            }
           }
           continue;
         }
@@ -879,8 +911,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
         // textContent 同宽快路径：样式与几何未变，只重算文字计划，不重算 ancestry/world/opacity。
         if (node._paintTextSource && textOnlyEnabled && !(node.dirty && node.dirty.layout)) {
-          live.add(item);
-          textOnly.add(item);
+          // When the label was split off the box, only that pass needs a new
+          // text plan; the box itself did not change.
+          const textItem = item._textPass || item;
+          live.add(textItem);
+          textOnly.add(textItem);
           continue;
         }
         // 结构变化（新增节点/改 display/position）会带 layout 标记，必须全量重收。
@@ -892,12 +927,17 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (!item.positioned && positioned) { needsCollect = true; break; }
         live.add(item);
         fullRefresh.add(item);
+        if (item._textPass) { live.add(item._textPass); fullRefresh.add(item._textPass); }
         const walk = [node];
         while (walk.length) {
           const cur = walk.pop();
           for (const kid of cur._children || cur.children || []) {
             const kidItem = itemByNode.get(kid);
-            if (kidItem) { live.add(kidItem); fullRefresh.add(kidItem); }
+            if (kidItem) {
+              live.add(kidItem);
+              fullRefresh.add(kidItem);
+              if (kidItem._textPass) { live.add(kidItem._textPass); fullRefresh.add(kidItem._textPass); }
+            }
             walk.push(kid);
           }
         }
@@ -994,8 +1034,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const glyphsT0 = performance.now();
       const glyphs = glyphsFor(item);
       diag.glyphsMs += performance.now() - glyphsT0;
+      // Synthetic second pass for an element whose own text must paint above
+      // its negative-z children: box, border, bitmap and backdrop were already
+      // painted by the first pass.
+      const textPassOnly = item._textPassOnly === true;
       // backdrop-filter：先把背后的画面模糊贴回来，再画自己的背景（CSS 的合成语义）。
-      const backdrop = item.style.backdropFilter || item.style.WebkitBackdropFilter;
+      const backdrop = textPassOnly ? null : (item.style.backdropFilter || item.style.WebkitBackdropFilter);
       if (backdrop && /blur\(/i.test(backdrop)) {
         const radius = Number.parseFloat(backdrop.replace(/^[^(]*\(/, ""));
         if (Number.isFinite(radius) && radius > 0) {
@@ -1010,14 +1054,14 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       renderer.setClip(item.clipChain);
       // UINode 的 tagName 是大写（"CANVAS"）：不忽略大小写，游戏自己的画面会被当成无纹理节点。
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
-      const bitmap = tag === "canvas"
+      const bitmap = textPassOnly ? null : (tag === "canvas"
         ? bitmapForCanvas(item.node)
         : (tag === "img" ? bitmapForImage(item.node, item.style)
-          : (tag === "svg" ? bitmapForSvg(item.node, item.style, item.geometry) : null));
+          : (tag === "svg" ? bitmapForSvg(item.node, item.style, item.geometry) : null)));
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
       // 直绘合成（transparentClear）时根元素盒子不参与：three 画面就是背景，
       // 根背景色若以不透明填充进 UI FBO，会在混合合成时盖住整个场景。
-      const extra = { skipBox: skipBoxes || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain) };
+      const extra = { skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain) };
       const rdT0 = performance.now();
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
       diag.rendererDrawMs += performance.now() - rdT0;

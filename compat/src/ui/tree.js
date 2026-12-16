@@ -664,41 +664,113 @@ export class Style {
   toJSON() { return { ...this._values }; }
 }
 
-/** Tiny fragment parser for `innerHTML = '<span>..</span>'` patterns. */
+/**
+ * Tiny HTML fragment parser for runtime `innerHTML`.
+ *
+ * The previous regex paired the first opening tag with any later closing tag of
+ * the same letter prefix (backtracking `[\w-]*`), so `img` followed by `i` became
+ * an `<I>` carrying the img's attributes: `<img src=x><i>3</i>` never produced an
+ * IMG node. A small tokenizer with a tag stack and the HTML void-element list
+ * keeps those self-contained tags as siblings while still accepting shorthand
+ * fragments. This only needs to cover markup games assign with innerHTML; full
+ * HTML5 error recovery is intentionally out of scope.
+ */
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link',
+  'meta', 'param', 'source', 'track', 'wbr'
+]);
+
+function parseHtmlAttributes(raw) {
+  const out = {};
+  const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = re.exec(raw || ''))) {
+    const name = match[1];
+    if (!name) continue;
+    out[name] = match[2] ?? match[3] ?? match[4] ?? '';
+  }
+  return out;
+}
+
 export function parseFragment(html) {
   /** @type {UINode[]} */
   const nodes = [];
+  const stack = [];
   const source = String(html ?? '');
-  const pattern = /<([a-zA-Z][\w-]*)([^>]*)>([\s\S]*?)<\/\1>|<([a-zA-Z][\w-]*)([^>]*)\/?>/g;
-  let last = 0;
-  let match;
+  const append = (node) => {
+    if (stack.length) stack[stack.length - 1].appendChild(node);
+    else nodes.push(node);
+  };
   const pushText = (text) => {
     if (!text) return;
     const node = new UINode('#text');
     node.textContent = text;
-    nodes.push(node);
+    append(node);
   };
-  const attrs = (raw) => {
-    const out = {};
-    const re = /([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
-    let m;
-    while ((m = re.exec(raw || ''))) out[m[1]] = m[2] ?? m[3] ?? m[4];
-    return out;
-  };
-  while ((match = pattern.exec(source))) {
-    pushText(source.slice(last, match.index));
-    last = pattern.lastIndex;
-    const tag = match[1] || match[4];
-    const rawAttrs = match[2] || match[5] || '';
-    const inner = match[3] || '';
+  let index = 0;
+  while (index < source.length) {
+    const lt = source.indexOf('<', index);
+    if (lt < 0) { pushText(source.slice(index)); break; }
+    if (lt > index) pushText(source.slice(index, lt));
+    if (source.startsWith('<!--', lt)) {
+      const end = source.indexOf('-->', lt + 4);
+      index = end < 0 ? source.length : end + 3;
+      continue;
+    }
+    if (source.startsWith('<!', lt) || source.startsWith('<?', lt)) {
+      const end = source.indexOf('>', lt + 2);
+      index = end < 0 ? source.length : end + 1;
+      continue;
+    }
+    if (source[lt + 1] === '/') {
+      const end = source.indexOf('>', lt + 2);
+      if (end < 0) { pushText(source.slice(lt)); break; }
+      const name = source.slice(lt + 2, end).trim().toLowerCase();
+      for (let at = stack.length - 1; at >= 0; at -= 1) {
+        if (String(stack[at].tagName || '').toLowerCase() === name) {
+          stack.length = at;
+          break;
+        }
+      }
+      index = end + 1;
+      continue;
+    }
+    // Find the tag end, respecting quoted attribute values (a `>` may appear in them).
+    let cursor = lt + 1;
+    let quote = '';
+    while (cursor < source.length) {
+      const char = source[cursor];
+      if (quote) { if (char === quote) quote = ''; }
+      else if (char === '"' || char === "'") quote = char;
+      else if (char === '>') break;
+      cursor += 1;
+    }
+    if (cursor >= source.length) { pushText(source.slice(lt)); break; }
+    let inner = source.slice(lt + 1, cursor);
+    let selfClosing = false;
+    if (/\/\s*$/.test(inner)) {
+      selfClosing = true;
+      inner = inner.slice(0, inner.lastIndexOf('/'));
+    }
+    const nameMatch = /^\s*([A-Za-z][\w:-]*)/.exec(inner);
+    if (!nameMatch) {
+      // A bare less-than in text is not markup: keep it verbatim.
+      pushText(source.slice(lt, cursor + 1));
+      index = cursor + 1;
+      continue;
+    }
+    const tag = nameMatch[1];
+    const parsed = parseHtmlAttributes(inner.slice(nameMatch[0].length));
     const node = new UINode(tag);
-    const parsed = attrs(rawAttrs);
     if (parsed.id) node.id = parsed.id;
     if (parsed.class) node.className = parsed.class;
     if (parsed.style) {
-      for (const decl of parsed.style.split(';')) {
-        const [key, value] = decl.split(':');
-        if (key && value) node.style[stylePropKey(key.trim())] = value.trim();
+      for (const decl of String(parsed.style).split(';')) {
+        const colon = decl.indexOf(':');
+        if (colon < 0) continue;
+        const key = decl.slice(0, colon).trim();
+        const value = decl.slice(colon + 1).trim();
+        if (key && value) node.style[stylePropKey(key)] = value;
       }
     }
     if (parsed.src) node.attrs.src = parsed.src;
@@ -706,16 +778,10 @@ export function parseFragment(html) {
       if (key === 'id' || key === 'class' || key === 'style' || key === 'src') continue;
       node.setAttribute(key, value);
     }
-    if (inner) {
-      if (/<[a-zA-Z]/.test(inner)) {
-        for (const child of parseFragment(inner)) node.appendChild(child);
-      } else {
-        node.textContent = inner;
-      }
-    }
-    nodes.push(node);
+    append(node);
+    if (!selfClosing && !VOID_TAGS.has(tag.toLowerCase())) stack.push(node);
+    index = cursor + 1;
   }
-  pushText(source.slice(last));
   return nodes;
 }
 

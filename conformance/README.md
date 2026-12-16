@@ -1,4 +1,4 @@
-> **当前状态（2026-12-16）**：**139/139** 用例通过；新增用例从 `next = 146` 开始编号。运行时表 139/139，单测 163/163，完整性能门 26/26；动态门（layout 29/29、render 20/20、input 7/7）单独运行。
+> **当前状态（2026-12-16）**：**140/140** 用例通过；新增用例从 `next = 147` 开始编号。运行时表 140/140，单测 174/174，完整性能门 27/27；动态门（layout 29/29、render 21/21、input 7/7、touch-scroll 3/3）单独运行。
 > 本轮把 5 个机制缺口里的 4 个补齐并转正：`grid-auto-fill`（span 起点的网格跨度）、`text-decorations`（GL 装饰线 + text-shadow + stroke）、`opacity-group-transform`（组透明度隔离）、`inline-text-align-element`（block 容器里的裸 inline 元素居中）。`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察，不登记。
 > 另外，判定集读的是 Chrome 展开后的 computedStyle，覆盖不到 authored 网格语法；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 `repeat(auto-fill/auto-fit)`、`grid-template-areas`、`grid-auto-flow`、`justify-self` 等 authored CSS。
 > 新增 #131 `font-variant-numeric`：tabular/oldstyle/slashed-zero 与 kerning 开关进判定集。canvas 没有 fontVariantNumeric setter，靠「画布元素挂进文档 + 元素样式 + 重设 ctx.font」让 Skia 真整形（脱离画布恒为比例宽）；判定真值表的逐字符步进按 variant 分键，同一串文本在不同 variant 下不再互相覆盖。
@@ -10,6 +10,7 @@
 > 修复 #104/#128/#132 三份分析报告：#134 转绿（133/133）；#128 判定路径改走节点组链 + 组目标 MSAA；#132 kernLike 判定含空格/看中位数且高度不缩放；pixel-probes 新增 6 条定点断言（69/69）。
 > 新增 #138 `anonymous-inline-block`（pending 转正）、#139 `mask`（判定路径补 mask 组链）、#140 `table-spans`（border-spacing/collapse、fixed 列宽、colspan/rowspan、caption）。
 > 新增 #143 `glyph-mixed-tint`；#144 `line-height-edge-probe` 与 #145 `mixed-font-linebox` 从 pending 转正（运行时布局与出图均通过），配套修复 `line-height:0`、`line-height:normal` 的主字体 strut、混排行内盒/空格行高与 `<br>` 基线；`flex-column-text-ink` 仍留在 pending 作为 LCD 次像素 AA 观察。
+> 新增 #146 `flex-button-zfill`：负 z-index 填充伪元素必须落在本元素背景之后、自身文字/内联内容之前；`src/page/scene.js` 与 `src/render-golden.js` 都把这类元素的文字拆成独立文字趟，kernel `<button>` 的垂直居中兜底不再覆盖 flex/inline-flex 布局。顺带修 `compat` 的 `innerHTML` 片段解析：void 标签（`img`/`br` 等）与嵌套标签此前会被后一个关闭标签吞掉（`<img src><i>` 变成带 img 属性的 `<I>`），皇战标题页卡组预览图标因此缺失。
 >
 
 # 机制判定集（conformance suite）

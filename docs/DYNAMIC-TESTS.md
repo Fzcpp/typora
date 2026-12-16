@@ -89,8 +89,11 @@ node tools/touch-scroll-check.mjs
   新增单测 `compat/test/touch-scroll.test.js`（8 项）与动态门
   `tools/touch-scroll-check.mjs`（夹具 `touch-scroll`，3 场景，`--break` 可复现失败）。
 
-当前门：动态 layout **29/29**、render **20/20**、input **7/7**、touch-scroll **3/3**；
-conformance **139/139**、runtime-layout **139/139**、单测 **171/171**（2026-12-16）。
+本轮新增 render 场景 `pseudo-negative-z-controls`（夹具 `dynamic-pseudo`）：flex 按钮/静态块的
+负 z-index 填充伪元素不能盖住 label，并覆盖 `--fill` 变量切换；render 门 **20→21**。
+
+当前门：动态 layout **29/29**、render **21/21**、input **7/7**、touch-scroll **3/3**；
+conformance **140/140**、runtime-layout **140/140**、单测 **174/174**（2026-12-16）。
 touch-scroll 已并入 `verify:perf:full`；layout/render/input 三个动态门仍单独运行。
 
 早期曾把 clip 误报为失败，复核时是输入夹具里 `.clicked` 视觉样式本身的点击重绘问题；

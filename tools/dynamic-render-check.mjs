@@ -187,6 +187,18 @@ const scenarios = [
     ],
     steps: [],
   },
+  {
+    id: 'pseudo-negative-z-controls',
+    fixture: 'dynamic-pseudo',
+    regions: ['#direct', '#nested', '#panel'],
+    rects: ['#direct', '#nested', '#panel'],
+    maxRegionRatio: 0.05,
+    arms: [{ name: 'fast' }],
+    steps: [
+      { name: 'toggle-alt', run: async ({ page }) => { await toggleClass(page, '#nested', 'alt', true); } },
+      { name: 'toggle-back', run: async ({ page }) => { await toggleClass(page, '#nested', 'alt', false); } }
+    ],
+  },
 ];
 
 const failed = await runDynamicSuite({ toolName: 'dynamic-render', scenarios, only, verbose });

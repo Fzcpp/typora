@@ -1,0 +1,15 @@
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0f14; color: #e6edf3; font: 14px/20px Arial, sans-serif; }
+/* 负 z-index 填充伪元素 + flex 按钮标签：真实页面路径（scene.js）的回归。 */
+.fbtn, .card {
+  position: absolute; left: 40px; box-sizing: border-box; width: 260px; height: 52px; padding: 0 18px;
+  --fill: linear-gradient(180deg, #ffe9a3, #d99b2f);
+  border: 1px solid #41556e; border-radius: 10px; background: #16212e; color: #281a05;
+  font: 700 15px/20px Arial, sans-serif; isolation: isolate;
+}
+.fbtn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.fbtn::before, .card::before { content: ""; position: absolute; inset: 2px; z-index: -1; border-radius: 8px; background: var(--fill); }
+#direct { top: 40px; }
+#nested { top: 104px; }
+#panel { top: 168px; display: flex; align-items: center; justify-content: center; color: #281a05; }
+.fbtn .glyph { display: inline-block; color: #6b3d00; }
+#nested.alt { --fill: linear-gradient(180deg, #a7f3d0, #10b981); }

@@ -80,6 +80,48 @@ test('textContent / innerHTML 清除或替换元素后代时缓存失效', () =>
   assert.equal(holder.querySelector('.inner').tagName, 'I');
 });
 
+test('innerHTML：void 标签（img/br）不会被后一个关闭标签吞掉', () => {
+  // 回归：`<img src=...><i>3</i>` 曾整体解析成一个带 img 属性的 `<I>`，
+  // 标题页卡组预览的卡图随之全部消失（游戏源码里的 innerHTML 写法）。
+  const holder = node('div');
+  holder.innerHTML = '<img src="assets/models/icons/unit_knight.png" alt="" draggable="false"><i>3</i>';
+  assert.equal(holder.children.length, 2);
+  assert.equal(holder.children[0].tagName, 'IMG');
+  assert.equal(holder.children[0].attrs.src, 'assets/models/icons/unit_knight.png');
+  assert.equal(holder.children[1].tagName, 'I');
+  assert.equal(holder.children[1].textContent, '3');
+
+  holder.innerHTML = '<span class="a">x<br>y</span><b>z</b>';
+  assert.equal(holder.children.length, 2);
+  assert.equal(holder.children[0].tagName, 'SPAN');
+  assert.equal(holder.children[0].children.length, 1);
+  assert.equal(holder.children[0].children[0].tagName, 'BR');
+  assert.equal(holder.children[1].tagName, 'B');
+  assert.equal(holder.children[1].textContent, 'z');
+});
+
+test('innerHTML：自闭合 SVG 标签、嵌套同名标签与属性解析', () => {
+  const holder = node('div');
+  holder.innerHTML = '<svg viewBox="0 0 1 1"><path d="M0 0"/><rect width="2"/></svg><div><div>nested</div>tail</div>';
+  assert.equal(holder.children.length, 2);
+  const svg = holder.children[0];
+  assert.equal(svg.tagName, 'SVG');
+  assert.equal(svg.children.length, 2);
+  assert.equal(svg.children[0].tagName, 'PATH');
+  assert.equal(svg.children[1].tagName, 'RECT');
+  const outer = holder.children[1];
+  assert.equal(outer.tagName, 'DIV');
+  assert.equal(outer.children.length, 1);
+  assert.equal(outer.children[0].textContent, 'nested');
+  assert.equal(outer.textContent, 'nestedtail');
+
+  holder.innerHTML = '<button class="x" disabled style="color:red;background:url(http://a/b:c)">go</button>';
+  const button = holder.children[0];
+  assert.equal(button.tagName, 'BUTTON');
+  assert.equal(button.attrs.disabled, '');
+  assert.equal(button.style.color, 'red');
+});
+
 test('detached scope 内的查询与缓存保持正确', () => {
   const holder = node('div');
   const child = node('span', { class: 'a' });

@@ -4,6 +4,16 @@
 
 本文记录把 Typora 最新运行时与布局内核同步进 `minigame-1` 的操作、校验和结果。游戏源码、游戏编译产物（`compiled.json.gz`、assets、游戏 wrapper）本次**没有升级**；实际只有 Typora runtime 与 kernel 变化。
 
+## 0. 2026-12-16 本轮再次同步（runtime/kernel 热修复）
+
+- 目标工程：`C:\Users\ScottMeyers\WeChatProjects\minigame-1`。只替换 `shared/typora.js` 与 `layout_kernel.wasm.br`；游戏 wrapper / `compiled.json.gz` / assets 与 4 个自定义文件未动。
+- 构建：当前 Typora 源码下 `node tools/build-collection.mjs --games sheep-sheep,brick-breaker,fruit-ninja --dist out/wx-runtime-tmp` 取共享 runtime 与 wasm。`site/typora/layout_kernel.wasm` 与 `layout-kernel/dist/layout_kernel.wasm` 已一致（SHA-256 `9D77AB9BF3A606E6…`），没有历史同步里的“站点内核滞后”问题。
+- 写入：`shared/typora.js` 408,315 B，SHA-256 `8921B41E39B776C6…`；`layout_kernel.wasm.br` 141,531 B，SHA-256 `8F0C20D8F5C2787E…`（Brotli 解压 495,544 B，SHA-256 `11ac141ed4c8b03a…`）。
+- 备份：`typora/out/minigame-1-backup-preyield-20261216-1219`（内含同步前可回滚的 runtime/kernel）；4 个自定义文件哈希与第 1 节一致。
+- 模拟器验证：`simulator_refresh` 后 lobby → 皇室战争标题（卡组预览图标恢复）→ 战斗卡组（返回/开始对战文字恢复）；`get_simulator_console --command "grep -i error"` 为空。
+- 本轮同步覆盖的引擎修复：负 z-index 伪元素绘制层序（按钮填充不再盖住文字）、kernel `<button>` 居中不再覆盖 flex 布局、`innerHTML` 片段解析的 void 标签/嵌套标签、CSS motion 简写里的 `var()` 归类。
+- 范围说明：浏览器完整门 **27/27**、判定集 **140/140**、运行时布局 **140/140**、单测 **174/174**；这些仅覆盖网页/兼容层，不等同于真机与九款游戏全矩阵验证。
+
 ## 1. 本次同步结果
 
 | 项 | 值 |

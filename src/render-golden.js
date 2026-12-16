@@ -320,6 +320,18 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
   const overflow = String(style.overflow || "visible");
   const ownClip = /^(hidden|clip|auto|scroll)$/.test(overflow) ? { rect: geometry, style, world } : null;
   const next = ownClip ? clips.concat([ownClip]) : clips;
+  // Classify children before emitting this element's item: negative-z child
+  // stacking contexts paint after this box but before its own inline content.
+  // `.btn::before { z-index:-1 }` is the common fill pattern and must not cover
+  // the label, so collect those children first and split direct text into a
+  // second pass item when needed.
+  const kids = children.get(node.path) || [];
+  const flow = kids.filter((child) => !isPositioned(child));
+  const positioned = kids.filter((child) => isPositioned(child));
+  positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
+  const negativeZ = positioned.filter((child) => zValue(child) < 0);
+  const normalZ = positioned.filter((child) => zValue(child) >= 0);
+  let textPass = null;
   if (node.painted && groupOpacity > 0) {
     const content = node.contentLayout || node.content;
     const [x, y, w, h] = geometry || [];
@@ -327,28 +339,41 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
     const text = textQuads.get(node.path);
     const glyphs = text ? { ...text, clips: next } : null;
     if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) {
-      items.push({
+      const itemPositioned = insidePositioned || isPositioned(node);
+      const atomic = String(style.backgroundClip || "").includes("text") || groupOpacity < 1 - 1e-6 || fullChain.some((level) => level.kind === "mask");
+      // Positioned items are drawn as one box+text pass; a negative-z child
+      // between them needs the text hoisted into its own later item.
+      const splitText = !!glyphs && itemPositioned && !atomic && negativeZ.length > 0;
+      const item = {
         geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips,
         ancestorOpacity: groupOpacity,
         groupChain: fullChain,
         // 行内层 = display 含 inline（inline / inline-block / inline-flex / inline-table）
         inlineLevel: ownInline || insideInline,
         // 定位盒（及它内部的一切）属于阶段 8，压在普通流与文字之上。
-        positioned: insidePositioned || isPositioned(node),
+        positioned: itemPositioned,
         // background-clip:text 需要「背景 + 字形」在同一趟里合成，不拆。
         // opacity 组同理：判定出图分阶段绘制，若把组根的背景和文字拆到不同阶段，
         // 祖先组会在阶段之间被合成掉，子元素再乘一次 alpha（#65 的 98,117,147）。
-        atomic: String(style.backgroundClip || "").includes("text") || groupOpacity < 1 - 1e-6 || fullChain.some((level) => level.kind === "mask")
-      });
+        atomic
+      };
+      if (splitText) {
+        item.glyphs = null;
+        textPass = {
+          geometry, style, content, transform, glyphs, bitmap: null, clipChain: clips,
+          ancestorOpacity: groupOpacity, groupChain: fullChain,
+          inlineLevel: ownInline || insideInline, positioned: true, atomic: false, textOnly: true
+        };
+      }
+      items.push(item);
     }
   }
-  const kids = children.get(node.path) || [];
-  const flow = kids.filter((child) => !isPositioned(child));
-  const positioned = kids.filter((child) => isPositioned(child));
+  // CSS 2.1 附录 E：负 z-index 子层叠上下文在本盒背景之后、普通流内容之前；
+  // 其余定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
+  for (const child of negativeZ) paint(child, next, world, insideInline, true, groupOpacity, fullChain);
+  if (textPass) items.push(textPass);
   for (const child of flow) paint(child, next, world, insideInline || ownInline, insidePositioned, groupOpacity, fullChain);
-  // CSS 2.1 附录 E：定位盒在普通流之后，按 z-index 升序（auto 视作 0，同值保持 DOM 顺序）。
-  positioned.sort((left, right) => (zValue(left) - zValue(right)) || (order.get(left.path) - order.get(right.path)));
-  for (const child of positioned) paint(child, next, world, insideInline, true, groupOpacity, fullChain);
+  for (const child of normalZ) paint(child, next, world, insideInline, true, groupOpacity, fullChain);
 };
 paint(golden.nodes.find((node) => node.path === "body") || golden.nodes[0], []);
 // mask 纹理在开画前解析（渐变同步光栅、url 已预解码）。
@@ -379,9 +404,9 @@ for (const item of items) {
 // 阶段 8：定位盒（含它内部的普通流内容），背景 + 文字一起画，压在文字之上。
 for (const item of items) {
   if (!item.positioned) continue;
-  paintBackdrop(item);
+  if (!item.textOnly) paintBackdrop(item);
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { skipBox: item.textOnly === true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true })) drawn += 1;
 }
 
 // 整帧在离屏 FBO 里，截图前贴到屏幕。

@@ -1414,6 +1414,14 @@ impl<'a> Engine<'a> {
         // align-items: center。高度被外面定住（flex stretch 或固定高）时，内容上下各留一半。
         // ui-controls 的 .btn：内容盒 18、行盒 16，基线因此比内容盒顶低 1+12。
         if self.nodes[index].tag == "button"
+            // Flex/grid/table buttons already center their contents through their
+            // own layout algorithm and the CSS align-items/justify-content. Running
+            // the inline fallback here would overwrite that layout with an inline
+            // flow (e.g. .btn { display:inline-flex; align-items:center } loses both
+            // axes and its label lands at the content-box's left/top edge).
+            && !self.is_flex_container(index)
+            && !self.is_grid_container(index)
+            && !self.is_table_container(index)
             && (forced_h.is_some() || height_css.is_some())
             && content_h > used_h + 0.01
         {

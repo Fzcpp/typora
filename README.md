@@ -102,8 +102,8 @@ $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 npm ci
 
 # 判定集 + 运行时回路
-node tools/conformance-typora.mjs                            # 139/139
-node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 139/139
+node tools/conformance-typora.mjs                            # 140/140
+node tools/runtime-layout.mjs --all --emit-dir out/runtime    # 140/140
 
 # 视觉门
 node tools/pixel-probes.mjs                                  # 69/69 定点像素
@@ -132,7 +132,7 @@ node tools/wx-smoke.mjs brick-breaker
 node tools/wx-smoke.mjs fruit-ninja
 
 # 单测
-npm test                                                     # 163/163
+npm test                                                     # 174/174
 ```
 
 `page-diff` 会等适配页真的出了第一帧（`__typora.lastFrame`）再截图——
@@ -144,12 +144,12 @@ npm test                                                     # 163/163
 
 | 游戏 | 800×997 | 1440×900 | 说明 |
 | --- | --- | --- | --- |
-| 羊了个羊 | **0.29%** | **0.26%** | 飞牌、卡槽、HUD、拖尾 |
+| 羊了个羊 | **0.39%** | **0.30%** | 飞牌、卡槽、HUD、拖尾 |
 | 打砖块 | **1.38%** | 在默认 2% 门内 | 2D canvas 游戏 |
 | 水果忍者 | 3–4% | 3–4% | 已知基线漂移（画布动画噪声，非本轮改动） |
 
-门的状态：最后一份完整报告 `full-2026-12-15T20-39-02-015Z.json` 为 **26/26**（463.0s，包含新 wx-smoke 启动前采样器、启动期布局优化、CSS 规则索引、Rust session 热路径、Engine 样式/长度/热样式缓存与热长度预解析、flex clamp 缓存、长度表达系数缓存、lineHeight 预分类、渲染器模糊 shader 惰性化、组目标 FBO 校验去除、批量并行 shader 链接、动画 overlay 渲染样式快路径、纯平移阴影缓存复用、布局 trace 分项、渐变解析缓存、textContent 同宽快路径缓存、文字专用 scene 刷新、字形图集局部上传、文本替换失效收敛、局部子树布局与底栏圣水行局部化、字形实例化合批、增量请求隐藏后代剪枝、输入命中热路径复用、粗指针拖动零命中、空闲帧脏检查 O(1)、事件派发快路径、场景脏帧绘制源集合与源集合清除、背景图 dirty 扫描源集合化、布局清源走源列表、切屏文字探针合并、动态样式布局属性分类补全、启动期 shader 提前 kick + gl.flush / renderer 延迟创建、布局源发现走帧级源集合、无副作用点击复用 hover 命中、简单选择器结果缓存，以及 2026-12-16 的伪元素、动态变量简写、命中顺序与行盒测量修复），包含判定集 **139/139**、单测 **163/163**、运行时布局 **139/139**、像素探针 **69/69**、图层门 **0 差异**、页面对拍羊了个羊 **0.38%/0.30%**、
-`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS；皇战六轮 A/B 的 frame 中位 **3.7→2.3ms**、collect 中位 **2.3→1.0ms**、frame p99 **6.6→5.3ms**。动态门（layout **29/29**、render **20/20**、input **7/7**）单独运行，尚未并入 `verify:perf:full`。
+门的状态：最后一份完整报告 `full-2026-12-16T04-02-51-558Z.json` 为 **27/27**（549.1s，包含新 wx-smoke 启动前采样器、启动期布局优化、CSS 规则索引、Rust session 热路径、Engine 样式/长度/热样式缓存与热长度预解析、flex clamp 缓存、长度表达系数缓存、lineHeight 预分类、渲染器模糊 shader 惰性化、组目标 FBO 校验去除、批量并行 shader 链接、动画 overlay 渲染样式快路径、纯平移阴影缓存复用、布局 trace 分项、渐变解析缓存、textContent 同宽快路径缓存、文字专用 scene 刷新、字形图集局部上传、文本替换失效收敛、局部子树布局与底栏圣水行局部化、字形实例化合批、增量请求隐藏后代剪枝、输入命中热路径复用、粗指针拖动零命中、空闲帧脏检查 O(1)、事件派发快路径、场景脏帧绘制源集合与源集合清除、背景图 dirty 扫描源集合化、布局清源走源列表、切屏文字探针合并、动态样式布局属性分类补全、启动期 shader 提前 kick + gl.flush / renderer 延迟创建、布局源发现走帧级源集合、无副作用点击复用 hover 命中、简单选择器结果缓存、2026-12-16 的伪元素、动态变量简写、命中顺序与行盒测量修复，以及本轮 flex 按钮负 z 层叠、motion var 简写与 innerHTML void 标签修复），包含判定集 **140/140**、单测 **174/174**、运行时布局 **140/140**、像素探针 **69/69**、图层门 **0 差异**、页面对拍羊了个羊 **0.39%/0.30%**、
+`frame-budget`/`viewport-adapt`/`hover-check`/`check:fly`/`check:screens`/`scroll-check`/`touch-scroll-check`/`check:font`/`check:svg`/`check:mask`/`check:container`/`check:multicol`/`stress-check` 全 PASS、三款 `wx-smoke` PASS；皇战六轮 A/B 的 frame 中位 **3.7→2.3ms**、collect 中位 **2.3→1.0ms**、frame p99 **6.6→5.3ms**。动态门（layout **29/29**、render **21/21**、input **7/7**）单独运行，touch-scroll **3/3** 已并入 `verify:perf:full`。
 
 ## 目录
 

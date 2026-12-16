@@ -114,6 +114,28 @@ test('transition 多属性列表同理由顶层逗号对齐（含 cubic-bezier�
   ]);
 });
 
+test('motion 简写里的 var() 仍按长写归类，变量留在运行时替换', () => {
+  // 自定义属性现在全部保留成动态 var()，不能让它们被当成 animation 名 / transition 属性，
+  // 否则 animationName 变成 "var(--ease)"，菜单入场动画永远匹配不到 keyframes（按钮停在 opacity:0）。
+  const css = `
+    :root { --ease: cubic-bezier(.2, .8, .2, 1); }
+    .btn {
+      animation: slideIn .45s var(--ease) forwards;
+      transition: transform .12s var(--ease), filter .12s;
+    }
+  `;
+  const { compiled, rule } = ruleOf(css, '.btn');
+  assert.equal(rule.style.animationName, 'slideIn');
+  assert.equal(rule.style.animationDuration, '.45s');
+  assert.equal(rule.style.animationTimingFunction, 'var(--ease)');
+  assert.equal(rule.style.animationFillMode, 'forwards');
+  assert.deepEqual(compiled.animations[0].names, ['slideIn']);
+  assert.equal(rule.style.transitionProperty, 'transform, filter');
+  assert.equal(rule.style.transitionDuration, '.12s, .12s');
+  assert.equal(rule.style.transitionTimingFunction, 'var(--ease), ease');
+  assert.equal(rule.style.transitionDelay, '0s, 0s');
+});
+
 const LAYOUT_CSS = `
   .multi {
     display: flex;
