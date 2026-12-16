@@ -1420,8 +1420,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
    */
   const backdropBlur = (rect, radius, style, elementTransform = null) => {
     if (!(radius > 0) || !rect || rect[2] <= 0 || rect[3] <= 0) return false;
-    // backdrop snapshot needs flushed groups on main target (U6 flushGroups)
-    flushGroups();
+    // 前一项遗留的未闭合组需先合回主目标，否则快照会采到组内未合成内容；
+    // 但本元素正打开的组链在 draw() 同步后才建立（U7），此处 flushGroups 会关掉它——
+    // 故只在 legacy 直接调用路径（组外预贴）且调用方未进入组链同步时安全，正常路径由
+    // syncChain 维护组链、U6 的 flushGroups 在 beginLayer/captureLayer 等切换点负责清残留。
     const startedAt = nowMs();
     // CSS Filter Effects 的 blur(<length>) 里那个长度就是**标准差**（box-shadow 的 blur 才是 r/2）。
     // 用 r/2 时实测模糊只有 Chrome 的一半：场景带高频能量 1.34 对 0.92，左边沿 4.48 对 1.98
