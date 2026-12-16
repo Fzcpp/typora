@@ -2574,7 +2574,10 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
       const value = source[key];
       if (typeof value === 'string' && (key === 'border' || RUNTIME_BORDER_SIDES[key]
         || (value.includes('var(') && RUNTIME_SHORTHAND_KEYS.has(key)))) {
-        const keys = applyRuntimeShorthand(computed, key, substituteVars(value, vars));
+        // var() 替换后才完整的 color-mix() 必须在解析简写之前展开：parseBorderShorthand
+        // 的颜色提取只看第一个 #hex，会把 color-mix(in srgb, #8cb4d4 72%, #0b111a)
+        // 读成 #8cb4d4（.card.slot-card 的亮蓝边框）。
+        const keys = applyRuntimeShorthand(computed, key, resolveColorMix(substituteVars(value, vars)));
         if (keys) {
           if (trackImportant) for (const name of keys) important.add(name);
           continue;
