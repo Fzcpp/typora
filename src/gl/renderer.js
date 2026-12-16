@@ -2371,6 +2371,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     return whiteFallback;
   };
   const compositeGroup = (texture, alpha, region) => {
+    clipStencilReady = false;
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
     if (region) {
@@ -2403,6 +2404,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.viewport(0, 0, PW, PH);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    clipStencilReady = false;
     const level = { ...entry, target, baseTarget: drawTarget };
     if (entry.kind === "opacity") {
       let parent = 1;
@@ -2415,6 +2417,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     drawTarget = target;
   };
   const compositeMask = (level) => {
+    clipStencilReady = false;
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
     bindDrawTarget();
@@ -2650,6 +2653,34 @@ export function createRectRenderer(gl, width, height, options = {}) {
       }
     }
     if (!entry) {
+      // 支撑集在视口边缘被裁掉的平移阴影以前无法写入 T 缓存（每帧重跑 6 趟模糊）。
+      // 把渲染坐标系整体平移到支撑集左上角（整数 px，保持与像素网格对齐），在
+      // targetA 内完整渲染后再贴回原屏幕区域；仅在 PS 整数时启用，避免分数像素缩放
+      // 改变抗锯齿结果。
+      let shadowShift = null;
+      let savedShadowTransform = null;
+      if (translationOnly
+        && globalThis.__typoraDisableShadowLocalCapture !== true
+        && Number.isInteger(PS)) {
+        const preReach = shadow.blur > 0 ? shadowReach(shadow.blur / 2) : 0;
+        const preBounds = screenBounds(srect);
+        const rx0 = Math.floor(preBounds[0] - preReach - 1);
+        const ry0 = Math.floor(preBounds[1] - preReach - 1);
+        const rx1 = Math.ceil(preBounds[2] + preReach + 1);
+        const ry1 = Math.ceil(preBounds[3] + preReach + 1);
+        const sw = rx1 - rx0;
+        const sh = ry1 - ry0;
+        const clipped = rx0 < 0 || ry0 < 0 || rx1 > width || ry1 > height;
+        if (clipped && sw > 0 && sh > 0 && sw <= width && sh <= height) {
+          savedShadowTransform = currentTransform;
+          const baseMatrix = currentTransform.matrix;
+          currentTransform = {
+            matrix: [baseMatrix[0], baseMatrix[1], baseMatrix[2], baseMatrix[3], baseMatrix[4] - rx0, baseMatrix[5] - ry0],
+            origin: currentTransform.origin
+          };
+          shadowShift = [rx0, ry0];
+        }
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
       gl.viewport(0, 0, PW, PH);
       gl.disable(gl.BLEND);
@@ -2715,7 +2746,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
       // copyTexSubImage2D 用 GL 的左下原点：屏幕 y0..y1 对应 GL 行 (height-y1)..(height-y0)。
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetA.framebuffer);
       gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x0 * PS, PH - y1 * PS, rw * PS, rh * PS);
-      entry = { texture, region: [x0, y0, rw, rh] };
+      if (savedShadowTransform) currentTransform = savedShadowTransform;
+      entry = { texture, region: shadowShift ? [shadowShift[0], shadowShift[1], rw, rh] : [x0, y0, rw, rh] };
       if (translationOnly && unclipped) {
         // 记录生成时的平移量；后续纯平移帧只做 GPU 纹理平移，不再走模糊链。
         entry.tx = m[4];
@@ -2807,6 +2839,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
 
   const drawLayer = (texture, region) => {
     if (!texture) return;
+    clipStencilReady = false;
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
     bindDrawTarget();
@@ -2846,10 +2879,14 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 新目标的 stencil 是空的，需要用同一份裁剪链重放一次。
   let lastClips = null;
   let lastClipTarget = null;
+  // 仅当 drawTarget 的 stencil 里确实装着 lastClips 且 STENCIL_TEST 已开启时为 true；
+  // 清 stencil、切目标、合成组关闭 STENCIL_TEST 时置回 false。
+  let clipStencilReady = false;
   const setClip = (clips) => {
     lastClips = clips && clips.length ? clips : null;
     lastClipTarget = drawTarget;
     if (!clips || clips.length === 0) {
+      clipStencilReady = false;
       gl.disable(gl.STENCIL_TEST);
       return;
     }
@@ -2872,6 +2909,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.stencilFunc(gl.EQUAL, clips.length, 0xff);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
     currentTransform = savedTransform;
+    clipStencilReady = true;
   };
 
   // background-image: url(...) 的纹理。图片必须由调用方预解码（渲染是同步的），
@@ -3054,6 +3092,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
       ownGroups.clear();
       ownGroupOrder.length = 0;
       drawTarget = mainTarget;
+      lastClips = null;
+      lastClipTarget = null;
+      clipStencilReady = false;
       gl.bindFramebuffer(gl.FRAMEBUFFER, mainTarget.framebuffer);
       gl.viewport(0, 0, PW, PH);
       // 基线状态重置：直绘共用上下文时 three 帧末可能留下 colorMask 关闭 /
@@ -3191,6 +3232,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
           gl.scissor(region[0] * PS, PH - region[3] * PS, (region[2] - region[0]) * PS, (region[3] - region[1]) * PS);
         }
         gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+        clipStencilReady = false;
         if (region) gl.disable(gl.SCISSOR_TEST);
         ownGroup = { key: ownKey, target, baseTarget, absolute: ancestor * own, baseAbsolute: ancestor, region };
         ownGroups.set(ownKey, ownGroup);
@@ -3200,7 +3242,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       else drawTarget = baseTarget;
       bindDrawTarget();
       currentOpacity = 1;
-      if (drawTarget !== targetBeforeSync && lastClips && lastClipTarget !== drawTarget) setClip(lastClips);
+      if (drawTarget !== targetBeforeSync && lastClips && (lastClipTarget !== drawTarget || !clipStencilReady)) setClip(lastClips);
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow, style.color);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
@@ -3301,7 +3343,11 @@ export function createRectRenderer(gl, width, height, options = {}) {
       // 文字是内容层，画在背景与边框之上。字形块已由平台光栅化，这里只贴并着色。
       if (!options.skipText && glyphs && glyphs.quads && glyphs.quads.length) {
         // 文字属于内容层：要受本元素的 overflow 裁剪，背景与边框不受。
-        if (glyphs.clips) setClip(glyphs.clips);
+        // 场景在 drawItem 开头刚用同一裁剪链设过 stencil 时直接复用：重复 setClip 会
+        // clear stencil + 逐层重画圆角遮罩，大量动态文本项每帧白付两遍。
+        const glyphClipReusable = globalThis.__typoraDisableGlyphClipReuse !== true
+          && clipStencilReady && lastClips === glyphs.clips && lastClipTarget === drawTarget;
+        if (glyphs.clips && !glyphClipReusable) setClip(glyphs.clips);
         let paintTexture = null;
         if (clipText) {
           // 先把背景（颜色 + 渐变图层）画进离屏目标，再让字形按屏空间取色。

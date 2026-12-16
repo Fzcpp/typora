@@ -4,6 +4,8 @@
 
 > **最新状态（2026-12-16，后续会话请先读本节）**：Typora 引擎代码止于 `7b29000`；`c336d0a` 与本次文档整理只改 docs/同步记录。最新完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**；皇战最新 A/B `clash-frame-2026-12-15T15-33-01-753Z.json` frame 中位 3.7→2.3ms、p99 6.6→5.3ms、collect 2.3→1.0ms。九份同事报告目标**未完成**，Phase 1 目标轮已完成到 Round 24/24；`minigame-1` 已按用户明确要求同步 runtime/kernel（[MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)），并完成皇室战争一条模拟器主路径（console error 为空）。下方第 1–8 节是第一周期交接原文，其中“未提交/下一步/微信未登录”等说法已被后续轮次覆盖；第 9 节是滚动日志，末尾为最新。当前优先级以 [ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) 与 [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) §4/§6 为准。
 
+> **独立性能工作树（2026-12-16）**：新会话继续性能优化请先读 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)（工作树 `typora-perf`、分支 `perf/engine-perf-20261216`，已 rebase 到 `3c33dce`；第 1 轮改动、A/B、完整门 27/27 与三轮 anim-all PASS 结果）。
+
 ## 1. 任务边界与工作区状态
 
 - 工作目录：`D:\Projects2027\lowpoly-game\typora`

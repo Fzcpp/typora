@@ -4,6 +4,8 @@
 >
 > **2026-12-16 更新**：最新完整门 `full-2026-12-16T07-20-33-026Z.json` **27/27（766.9s）**；三款 wx-smoke steady p99 为 20.2/20.2/20.2ms，transition p99 羊/砖/果为 79.9/420/419.9ms（均 `glyph full-atlas=true`）。`minigame-1` 已同步最新 Typora 运行时与当前内核（修复真机字形图集整图上传、包内图片解析（含 .gz）、base64 内联 SVG 与渲染器 knownSrc），并替换皇战 `compiled.json.gz`（圣水条伪元素/`scaleX(0)` 修复）；微信开发者工具模拟器完成 lobby → 皇室战争标题 → 战斗卡组 → 对战冒烟（圣水条 6/10、10/10 按格充能；console 无 TypeError/RET_NOT_EXISTS 图片错误）；同步细节、哈希与回滚见 `MINIGAME-1-SYNC.md`。用户真机 3.18.2 / 360×803 仍需重新预览确认；此验证仅覆盖一条模拟器路径，不替代真机/全矩阵结论。
 
+> **独立工作树第 1 轮（2026-12-16）**：共享渲染器 `src/gl/renderer.js` 落地字形裁剪链复用（`__typoraDisableGlyphClipReuse`）与视口边缘平移阴影本地完整缓存（`__typoraDisableShadowLocalCapture`）；rebase 到 `3c33dce` 后完整门 **27/27**（`full-2026-12-16T08-17-17-128Z.json`）通过，三款 `wx-smoke` 均 PASS（steady p99 20.1/20.2/20.2ms，transition p99 59.9/339.9/280ms，均 `glyph full-atlas=true`）；微信开发者工具模拟器/真机与九款全矩阵尚未在本分支复验，详见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。
+
 ## 1. 测量方法（真机）
 
 真机断点不在 JS 侧单步，只能靠游戏自己的日志对齐时间戳。历史使用的 `[typora-diag-input/fly/layout/text/flight]` 与 `[typora-diag-direct]` **已全部撤除，源码 grep 为零**；后续若新增短探针，仍须按标签用后清除。保留的常驻量具是 `__typora.lastFrame`（frame/layout/sync/collect/draw/paint/gpuMs）、模拟器截图区域取色和浏览器/真机 A/B 帧间隔。
