@@ -1067,18 +1067,25 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       // its negative-z children: box, border, bitmap and backdrop were already
       // painted by the first pass.
       const textPassOnly = item._textPassOnly === true;
-      // backdrop-filter：先把背后的画面模糊贴回来，再画自己的背景（CSS 的合成语义）。
+      // backdrop-filter：把背后的画面模糊贴回来再画自己的背景（CSS 合成语义）。
+      // 默认交给 renderer.draw 在元素/祖先 opacity 组内、背景之前画（options.backdrop）；
+      // 回退开关 __typoraDisableBackdropGroupOrder=true 时保留旧的组外预调用。
+      const legacyBackdrop = globalThis.__typoraDisableBackdropGroupOrder === true;
       const backdrop = textPassOnly ? null : (item.style.backdropFilter || item.style.WebkitBackdropFilter);
+      let backdropRadius = 0;
       if (backdrop && /blur\(/i.test(backdrop)) {
         const radius = Number.parseFloat(backdrop.replace(/^[^(]*\(/, ""));
         if (Number.isFinite(radius) && radius > 0) {
-          const bt0 = performance.now();
-          renderer.backdropBlur(item.geometry, radius, item.style);
-          diag.backdropMs += performance.now() - bt0;
+          backdropRadius = radius;
           diag.backdropN += 1;
           const who = String(item.node.tagName || item.node.tag || "?") + "." + String(item.node.className || "").trim().replace(/\s+/g, ",");
           if (diag.backdropWho.length < 6 && !diag.backdropWho.includes(who)) diag.backdropWho.push(who + "@" + Math.round(item.geometry[2]) + "x" + Math.round(item.geometry[3]));
         }
+      }
+      if (backdropRadius > 0 && legacyBackdrop) {
+        const bt0 = performance.now();
+        renderer.backdropBlur(item.geometry, backdropRadius, item.style, item.transform);
+        diag.backdropMs += performance.now() - bt0;
       }
       renderer.setClip(item.clipChain);
       // UINode 的 tagName 是大写（"CANVAS"）：不忽略大小写，游戏自己的画面会被当成无纹理节点。
@@ -1090,9 +1097,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
       // 直绘合成（transparentClear）时根元素盒子不参与：three 画面就是背景，
       // 根背景色若以不透明填充进 UI FBO，会在混合合成时盖住整个场景。
-      const extra = { skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain) };
+      const extra = { skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain), backdrop: legacyBackdrop ? 0 : backdropRadius };
+      const backdropMsBefore = backdropRadius > 0 && !legacyBackdrop && typeof renderer.backdropMs === "number" ? renderer.backdropMs : 0;
       const rdT0 = performance.now();
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
+      if (backdropRadius > 0 && !legacyBackdrop && typeof renderer.backdropMs === "number") diag.backdropMs += renderer.backdropMs - backdropMsBefore;
       diag.rendererDrawMs += performance.now() - rdT0;
       if (tag === "canvas") diag.canvasMs += performance.now() - diagT0;
       diag.drawItemMs += performance.now() - diagT0;

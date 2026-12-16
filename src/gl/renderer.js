@@ -428,16 +428,27 @@ const GRADIENT_FRAGMENT = [
 
 // 阴影缓存贴回：屏幕空间 1:1 拷贝一块已模糊好的阴影区域。
 // FBO 纹理行 0 在 GL 底部，而这里按屏幕 y 向下的矩形贴，所以 v 要翻转。
+// u_uv 是 a_pos 到纹理的归一化映射（默认 [0,1,1,0] 即整张纹理上下翻转；阴影缓存/图层
+// 纹理都只对应自己的 region）。backdrop 整屏快照用 u_screenUv=1 按片元屏幕坐标取样，
+// 配合 u_matrix/u_origin 把目标矩形按元素世界变换摆放，避免整屏压进矩形（缩略图）与
+// 父级 translateX(-50%) 时贴错位置。
 // 不走 fillTexture：那条路径会按 crop 做纹素钳位，负的 v 跨度会被夹成一条线。
 const SHADOW_BLIT_VERTEX = [
   "#version 300 es",
   "in vec2 a_pos;",
   "uniform vec4 u_rect;",
   "uniform vec2 u_canvas;",
+  "uniform mat3 u_matrix;",
+  "uniform vec2 u_origin;",
   "out vec2 v_uv;",
+  "vec2 applyTransform(vec2 p) {",
+  "  vec2 q = p - u_origin;",
+  "  return u_origin + (u_matrix * vec3(q, 1.0)).xy;",
+  "}",
   "void main() {",
   "  v_uv = a_pos;",
   "  vec2 p = mix(u_rect.xy, u_rect.zw, a_pos);",
+  "  p = applyTransform(p);",
   "  gl_Position = vec4(p.x / u_canvas.x * 2.0 - 1.0, 1.0 - p.y / u_canvas.y * 2.0, 0.0, 1.0);",
   "}"
 ].join("\n");
@@ -446,11 +457,18 @@ const SHADOW_BLIT_FRAGMENT = [
   "#version 300 es",
   "precision highp float;",
   "uniform sampler2D u_tex;",
+  "uniform vec4 u_uv;",
   "uniform float u_opacity;",
+  "uniform float u_screenUv;",
+  "uniform vec2 u_canvas;",
   "in vec2 v_uv;",
   "out vec4 outColor;",
   "void main() {",
-  "  vec4 sampled = texture(u_tex, vec2(v_uv.x, 1.0 - v_uv.y));",
+  // 阴影缓存/图层纹理贴回：按 u_uv 在 a_pos 里取（默认 [0,1,1,0] 即整张纹理上下翻转）。
+  // backdrop 快照覆盖整屏：按片元屏幕位置（gl_FragCoord / u_canvas，GL 行序）取样，
+  // 变换后的元素也能取到自己背后的像素；整屏压进元素矩形会变成“缩略图”。
+  "  vec2 uv = mix(mix(u_uv.xy, u_uv.zw, v_uv), gl_FragCoord.xy / u_canvas, u_screenUv);",
+  "  vec4 sampled = texture(u_tex, uv);",
   "  if (sampled.a <= 0.0) discard;",
   "  outColor = vec4(sampled.rgb, sampled.a * u_opacity);",
   "}"
@@ -1347,6 +1365,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
   let backdropGen = 0;
   let backdropSnapGen = -1;
   let backdropCache = null; // { gen, key, source }
+  let backdropTotalMs = 0; // 累计 backdropBlur 耗时（诊断；scene 取帧内差值）
 
   const backdropPass = (source, target, stepX, stepY, sigma) => {
     const { backdropProgram, backdropTexLoc, backdropStepLoc, backdropSigmaLoc, backdropPos } = ensureBackdropProgram();
@@ -1399,10 +1418,11 @@ export function createRectRenderer(gl, width, height, options = {}) {
    * @param {number} radius CSS blur(r)，sigma = r / 2
    * @param {object} style 用于圆角裁剪
    */
-  const backdropBlur = (rect, radius, style) => {
+  const backdropBlur = (rect, radius, style, elementTransform = null) => {
     if (!(radius > 0) || !rect || rect[2] <= 0 || rect[3] <= 0) return false;
-    // 上一项可能留下未闭合的 opacity/mask 组；backdrop 需要在已合回的主目标上取快照。
+    // backdrop snapshot needs flushed groups on main target (U6 flushGroups)
     flushGroups();
+    const startedAt = nowMs();
     // CSS Filter Effects 的 blur(<length>) 里那个长度就是**标准差**（box-shadow 的 blur 才是 r/2）。
     // 用 r/2 时实测模糊只有 Chrome 的一半：场景带高频能量 1.34 对 0.92，左边沿 4.48 对 1.98
     // （原版自己关掉 backdrop-filter 是 2.37 / 10.57，作为「完全没模糊」的基准）。
@@ -1446,15 +1466,43 @@ export function createRectRenderer(gl, width, height, options = {}) {
       source = chainSource;
       backdropCache = { gen: backdropGen, key: cacheKey, source };
     }
-    // 合成：blitShadow 按屏幕矩形贴、内部翻转 v（快照行序是上下颠倒的），
-    // 且不做 fillTexture 的纹素钳位——那条路径对负的 v 跨度会把采样夹成一条线。
+    // 合成：快照纹理覆盖整屏（0..1），backdrop 贴回用片元屏幕坐标取快照（screenUv），
+    // 并按元素世界变换定位/裁剪——否则父级 translateX(-50%) 会把模糊图贴到未变换的
+    // 布局坐标（空技能槽右侧多出一排缩略图），整屏压进元素矩形又是“缩略图”。
+    // 不做 fillTexture 的纹素钳位——那条路径对负的 v 跨度会把采样夹成一条线。
     // 上面最后一趟 boxPass 把 backdropFbo 留在绑定状态，这里必须先切回绘制目标。
     bindDrawTarget();
     gl.enable(gl.BLEND);
     applyBlend();
-    setClip(style ? [{ rect, style }] : null);
-    blitShadow(rect, source, 1);
-    setClip(null);
+    // 裁剪：保留调用方已有的祖先裁剪链，再叠加元素自己的圆角；结束后恢复，
+    // 否则 draw() 里后续的背景/边框/文字会丢失裁剪或清掉模板状态。
+    const savedClips = lastClips;
+    // 回退开关：
+    // - __typoraDisableBackdropTransform=true：忽略元素变换，按未变换布局矩形贴回（旧错位）。
+    // - __typoraDisableBackdropRectUv=true：恢复整张纹理 a_pos 映射（整屏压进矩形）。
+    const activeTransform = globalThis.__typoraDisableBackdropTransform === true
+      ? null
+      : (elementTransform || currentTransform);
+    let clipWorld = null;
+    if (activeTransform) {
+      const m = activeTransform.matrix;
+      const o = activeTransform.origin || [0, 0];
+      clipWorld = [
+        m[0], m[1], m[2], m[3],
+        m[4] + o[0] - m[0] * o[0] - m[2] * o[1],
+        m[5] + o[1] - m[1] * o[0] - m[3] * o[1]
+      ];
+    }
+    const ownClip = activeTransform ? { rect, style, world: clipWorld } : { rect, style };
+    setClip(savedClips ? savedClips.concat([ownClip]) : [ownClip]);
+    blitShadow(rect, source, 1, {
+      uvRect: [0, 1, 1, 0],
+      screenUv: globalThis.__typoraDisableBackdropRectUv !== true,
+      transform: activeTransform
+    });
+    if (savedClips) setClip(savedClips);
+    else setClip(null);
+    backdropTotalMs += nowMs() - startedAt;
     return true;
   };
   const texRect = gl.getUniformLocation(texProgram, "u_rect");
@@ -2594,8 +2642,13 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const shadowBlitRect = gl.getUniformLocation(shadowBlitProgram, "u_rect");
   const shadowBlitCanvas = gl.getUniformLocation(shadowBlitProgram, "u_canvas");
   const shadowBlitTex = gl.getUniformLocation(shadowBlitProgram, "u_tex");
+  const shadowBlitUv = gl.getUniformLocation(shadowBlitProgram, "u_uv");
   const shadowBlitOpacity = gl.getUniformLocation(shadowBlitProgram, "u_opacity");
+  const shadowBlitMatrix = gl.getUniformLocation(shadowBlitProgram, "u_matrix");
+  const shadowBlitOrigin = gl.getUniformLocation(shadowBlitProgram, "u_origin");
+  const shadowBlitScreenUv = gl.getUniformLocation(shadowBlitProgram, "u_screenUv");
   const shadowBlitPos = gl.getAttribLocation(shadowBlitProgram, "a_pos");
+  const blitMatrixScratch = new Float32Array(9);
   const shadowCache = new Map();
   const SHADOW_CACHE_MAX = 512;
   const dropShadowEntry = (key) => {
@@ -2610,7 +2663,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
     shadowCache.set(key, entry);
   };
 
-  const blitShadow = (region, texture, opacity) => {
+  // options（仅 backdrop 传）：{ uvRect, screenUv, transform }
+  // - 默认（阴影缓存/图层）：identity 变换 + u_uv 的 a_pos 映射（默认整张纹理上下翻转）。
+  // - screenUv=true：片元按屏幕坐标取快照；transform=元素世界变换（内部换成物理像素矩阵）。
+  const blitShadow = (region, texture, opacity, options = null) => {
     const savedTransform = currentTransform;
     // 缓存纹理是**屏幕空间**的：贴回时不能再乘元素变换。
     currentTransform = IDENTITY_TRANSFORM;
@@ -2621,6 +2677,25 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.uniform4f(shadowBlitRect, region[0] * PS, region[1] * PS, (region[0] + region[2]) * PS, (region[1] + region[3]) * PS);
     // u_rect 已按物理像素放大（region * PS），u_canvas 必须同步为物理尺寸，否则贴图被二次放大。
     gl.uniform2f(shadowBlitCanvas, PW, PH);
+    const transform = options && options.transform ? options.transform : null;
+    if (transform) {
+      const m = transform.matrix;
+      const o = transform.origin || [0, 0];
+      blitMatrixScratch[0] = m[0]; blitMatrixScratch[1] = m[1]; blitMatrixScratch[2] = 0;
+      blitMatrixScratch[3] = m[2]; blitMatrixScratch[4] = m[3]; blitMatrixScratch[5] = 0;
+      blitMatrixScratch[6] = m[4] * PS; blitMatrixScratch[7] = m[5] * PS; blitMatrixScratch[8] = 1;
+      gl.uniformMatrix3fv(shadowBlitMatrix, false, blitMatrixScratch);
+      gl.uniform2f(shadowBlitOrigin, o[0] * PS, o[1] * PS);
+    } else {
+      blitMatrixScratch[0] = 1; blitMatrixScratch[1] = 0; blitMatrixScratch[2] = 0;
+      blitMatrixScratch[3] = 0; blitMatrixScratch[4] = 1; blitMatrixScratch[5] = 0;
+      blitMatrixScratch[6] = 0; blitMatrixScratch[7] = 0; blitMatrixScratch[8] = 1;
+      gl.uniformMatrix3fv(shadowBlitMatrix, false, blitMatrixScratch);
+      gl.uniform2f(shadowBlitOrigin, 0, 0);
+    }
+    gl.uniform1f(shadowBlitScreenUv, options && options.screenUv ? 1 : 0);
+    const uvRect = (options && options.uvRect) || [0, 1, 1, 0];
+    gl.uniform4f(shadowBlitUv, uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
     gl.uniform1f(shadowBlitOpacity, opacity);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -3198,6 +3273,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gpuBegin,
     gpuEnd,
     get gpuMs() { return lastGpuMs; },
+    get backdropMs() { return backdropTotalMs; },
     texBase: TEX_BASE,
     setDirectPresent(value) { directPresent = !!value; },
     deleteTexture(texture) { if (texture) gl.deleteTexture(texture); },
@@ -3211,9 +3287,16 @@ export function createRectRenderer(gl, width, height, options = {}) {
     draw(rect, style, bitmap, content, transform, glyphs, options = {}) {
       const skipBox = options.skipBox === true;
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
+      // backdrop-filter 半径：由 draw 在组链同步之后、背景之前绘制（CSS 合成顺序），
+      // 模糊结果因此受元素自身/祖先 opacity 组与裁剪链约束。
+      // 回退开关：__typoraDisableBackdropGroupOrder=true 恢复旧路径（组外、同步前先贴）。
+      const backdropOption = Number(options.backdrop);
+      const backdropRadius = Number.isFinite(backdropOption) && backdropOption > 0 ? backdropOption : 0;
+      const legacyBackdrop = globalThis.__typoraDisableBackdropGroupOrder === true;
       const savedTransform = currentTransform;
       const savedOpacity = currentOpacity;
       currentTransform = transform && transform.matrix ? transform : IDENTITY_TRANSFORM;
+      if (legacyBackdrop && backdropRadius > 0) backdropBlur(rect, backdropRadius, style);
       // ancestorOpacity 是**整组**：切到组 FBO 后组内图元不再乘 alpha，
       // 组的 alpha 在 compositeGroup 里一次性乘（自身 opacity 也一样，#65）。
       const ancestor = clampOpacity(options.ancestorOpacity === undefined ? 1 : options.ancestorOpacity);
@@ -3263,6 +3346,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
       bindDrawTarget();
       currentOpacity = 1;
       if (drawTarget !== targetBeforeSync && lastClips && (lastClipTarget !== drawTarget || !clipStencilReady)) setClip(lastClips);
+      let painted = false;
+      if (!legacyBackdrop && backdropRadius > 0) {
+        if (backdropBlur(rect, backdropRadius, style)) painted = true;
+      }
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow, style.color);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
@@ -3271,7 +3358,6 @@ export function createRectRenderer(gl, width, height, options = {}) {
           if (!shadows[index].inset) drawShadow(rect, radii, shadows[index]);
         }
       }
-      let painted = false;
       // background-clip:text：背景不直接上屏，改画进 FBO 由字形遮罩取色。
       const clipText = Boolean(glyphs && glyphs.quads && glyphs.quads.length && String(style.backgroundClip || "").includes("text"));
       const paintRect = backgroundBox(rect, style);
