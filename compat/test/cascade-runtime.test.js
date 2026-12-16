@@ -389,3 +389,89 @@ test('回退开关 __typoraDisableFocusVisibleModality 恢复旧映射', () => {
   }
 });
 
+// ---- E3/E4：var() 替换后重新结构化 background / box-shadow ----
+
+function varPaintFixture() {
+  return {
+    version: 1,
+    game: 'var-paint',
+    viewport: { width: 800, height: 600 },
+    html: { lang: 'zh-CN', title: 'Fixture', bodyClass: '' },
+    root: {
+      tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [
+        { tag: 'div', id: 'card', classes: ['card'], attrs: {}, text: null, style: {}, children: [] },
+        { tag: 'div', id: 'plain', classes: ['plain'], attrs: {}, text: null, style: {}, children: [] },
+        { tag: 'div', id: 'die', classes: ['die'], attrs: {}, text: null, style: {}, children: [] },
+        { tag: 'div', id: 'dot', classes: ['dot'], attrs: {}, text: null, style: {}, children: [] }
+      ]
+    },
+    rules: [
+      {
+        selector: '.card', specificity: [0, 1, 0], order: 1,
+        style: { background: 'radial-gradient(100% 80% at 0 0, rgba(255,255,255,.75), transparent 55%), var(--cream)' }
+      },
+      { selector: '.plain', specificity: [0, 1, 0], order: 2, style: { background: 'var(--cream)' } },
+      {
+        selector: '.die', specificity: [0, 1, 0], order: 3,
+        style: { boxShadow: '0 0 18px color-mix(in srgb, var(--cyan) 35%, transparent), 0 12px 26px rgba(0,0,0,.65)' }
+      },
+      { selector: '.dot', specificity: [0, 1, 0], order: 4, style: { boxShadow: '0 0 8px color-mix(in srgb, var(--cyan) 80%, transparent)' } }
+    ],
+    variables: { '--cream': '#fff3dc', '--cyan': '#3ce6ff' },
+    unsupported: [], scripts: [], assets: []
+  };
+}
+
+test('var() 替换后重新结构化 background / box-shadow（E3/E4）', () => {
+  const { root } = boot({ platform: fakePlatform(), compiled: varPaintFixture(), installGlobals: false });
+
+  const cardStyle = layoutStyleOf(root.querySelector('#card'));
+  assert.equal(typeof cardStyle.background, 'object');
+  assert.equal(cardStyle.background.color, '#fff3dc', '颜色层必须拆回 backgroundColor，渲染器才能画米色底');
+  assert.equal(cardStyle.background.layers.length, 1);
+  assert.equal(cardStyle.background.layers[0].type, 'radial');
+  assert.equal(
+    cardStyle.background.raw,
+    'radial-gradient(100% 80% at 0 0, rgba(255,255,255,.75), transparent 55%), #fff3dc'
+  );
+
+  const plainStyle = layoutStyleOf(root.querySelector('#plain'));
+  assert.equal(plainStyle.background.color, '#fff3dc');
+  assert.deepEqual(plainStyle.background.layers, []);
+
+  const dieStyle = layoutStyleOf(root.querySelector('#die'));
+  assert.equal(dieStyle.boxShadow.color, 'rgba(60, 230, 255, 0.35)', 'color-mix 必须解析成带 alpha 的颜色');
+  assert.equal(dieStyle.boxShadow.x, 0);
+  assert.equal(dieStyle.boxShadow.y, 0);
+  assert.equal(dieStyle.boxShadow.blur, 18);
+  assert.equal(dieStyle.boxShadow.spread, 0, '权重 35% 不能落进 spread');
+  assert.equal(dieStyle.boxShadowLayers.length, 2);
+  assert.equal(dieStyle.boxShadowLayers[1].color, 'rgba(0,0,0,.65)');
+  assert.equal(dieStyle.boxShadowLayers[1].y, 12);
+  assert.equal(dieStyle.boxShadowLayers[1].blur, 26);
+
+  const dotStyle = layoutStyleOf(root.querySelector('#dot'));
+  assert.equal(dotStyle.boxShadow.color, 'rgba(60, 230, 255, 0.8)');
+  assert.equal(dotStyle.boxShadow.blur, 8);
+  assert.equal(dotStyle.boxShadow.spread, 0);
+});
+
+test('回退开关 __typoraDisableRuntimeVarRestructure 保留旧 raw 字符串行为', () => {
+  globalThis.__typoraDisableRuntimeVarRestructure = true;
+  try {
+    const { root } = boot({ platform: fakePlatform(), compiled: varPaintFixture(), installGlobals: false });
+    const cardStyle = layoutStyleOf(root.querySelector('#card'));
+    assert.equal(
+      cardStyle.background,
+      'radial-gradient(100% 80% at 0 0, rgba(255,255,255,.75), transparent 55%), #fff3dc'
+    );
+    const dieStyle = layoutStyleOf(root.querySelector('#die'));
+    assert.equal(
+      dieStyle.boxShadow,
+      '0 0 18px color-mix(in srgb, #3ce6ff 35%, transparent), 0 12px 26px rgba(0,0,0,.65)'
+    );
+  } finally {
+    delete globalThis.__typoraDisableRuntimeVarRestructure;
+  }
+});
+

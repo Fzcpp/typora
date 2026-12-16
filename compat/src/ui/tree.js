@@ -12,7 +12,7 @@
 
 import { specificityOf, compareCascade } from '../css/selector.js';
 import { mediaMatches } from '../css/media.js';
-import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel } from '../css/values.js';
+import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel, resolveColorMix, parseBackground, parseShadowLayers, parseShadow } from '../css/values.js';
 import { parseFontShorthand } from './text.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
@@ -1601,18 +1601,56 @@ function applyRuntimeShorthand(computed, key, text) {
   return null;
 }
 
+/**
+ * Re-apply the build-time value structure after runtime var() substitution.
+ *
+ * A var()-bearing declaration is stored raw so the element's variables win at
+ * runtime, which also skips compile-time resolveColorMix / parseBackground /
+ * parseShadowLayers. Substituting alone leaves paint tokens like
+ * "radial-gradient(...), #fff3dc" or "0 0 18px color-mix(...)" as opaque
+ * strings, so the painter drops the colour layer or reads weighting numbers as
+ * shadow lengths. Mirror applyDeclaration once the variables are known.
+ * Rollback switch: globalThis.__typoraDisableRuntimeVarRestructure = true
+ * restores the legacy raw-string behaviour without a rebuild.
+ */
+function restructureRuntimeValue(computed, key, text) {
+  if (key === 'background' || key === 'backgroundImage') {
+    const parsed = parseBackground(text);
+    computed[key] = parsed || text;
+    return;
+  }
+  if (key === 'boxShadow') {
+    const layers = parseShadowLayers(text);
+    computed.boxShadow = layers[0] || parseShadow('none');
+    computed.boxShadowLayers = layers;
+    return;
+  }
+  if (key === 'textShadow') {
+    computed.textShadow = parseShadow(text);
+    return;
+  }
+  computed[key] = text;
+}
+
 /** Every value of a computed style, with var() resolved for this element. */
 function applyElementVariables(computed, vars) {
+  const legacyRaw = typeof globalThis !== 'undefined' && globalThis.__typoraDisableRuntimeVarRestructure === true;
   for (const key of Object.keys(computed)) {
     const value = computed[key];
     if (typeof value === 'string') {
-      if (value.includes('var(')) computed[key] = substituteVars(value, vars);
+      if (!value.includes('var(')) continue;
+      const next = substituteVars(value, vars);
+      if (legacyRaw) computed[key] = next;
+      else restructureRuntimeValue(computed, key, resolveColorMix(next));
       continue;
     }
     if (value && typeof value === 'object' && !Array.isArray(value)) {
       for (const inner of Object.keys(value)) {
         const nested = value[inner];
-        if (typeof nested === 'string' && nested.includes('var(')) value[inner] = substituteVars(nested, vars);
+        if (typeof nested === 'string' && nested.includes('var(')) {
+          const next = substituteVars(nested, vars);
+          value[inner] = legacyRaw ? next : resolveColorMix(next);
+        }
       }
     }
   }
