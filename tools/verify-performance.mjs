@@ -76,6 +76,7 @@ const full = [
   runNode('screen cycle', ['tools/screen-cycle.mjs']),
   runNode('viewport adapt', ['tools/viewport-adapt.mjs']),
   runNode('scroll', ['tools/scroll-check.mjs']),
+  runNode('touch scroll', ['tools/touch-scroll-check.mjs']),
   runNode('font variants', ['tools/font-variant-check.mjs']),
   runNode('SVG', ['tools/svg-check.mjs']),
   runNode('mask', ['tools/mask-check.mjs']),

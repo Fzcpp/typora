@@ -287,6 +287,9 @@ export async function startTypora(options = {}) {
   canvas.style.width = viewport.width + "px";
   canvas.style.height = viewport.height + "px";
   canvas.style.display = "block";
+  // 画布自己处理触摸（滚动容器由兼容层接管）：告诉浏览器不要把它当成页面滚动/
+  // 缩放手势，否则 Chrome 会在拖动开始后发 pointercancel 抢走后续 pointermove。
+  canvas.style.touchAction = "none";
   if (!viaPlatform) document.body.appendChild(canvas);
   // WebGL2 优先；微信小游戏等只有 WebGL1 的环境自动降级（MSAA/blit 由渲染器按能力关闭）。
   const { gl } = createGLContext(canvas, { forceGL1: wantsGL1(), depth: directIntent });

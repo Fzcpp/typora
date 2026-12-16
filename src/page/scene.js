@@ -441,7 +441,13 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         && geometry[2] > 0 && geometry[3] > 0
         && onScreen;
       const ownInline = String(style.display || "").includes("inline");
-      const ownClip = /^(hidden|clip|auto|scroll)$/.test(String(style.overflow || "visible"))
+      // overflow 简写和 overflow-x/y 长写都算裁剪：`.list{overflow-y:auto}` 的
+      // 计算样式可能只有 overflowY，没有 overflow 简写字段。
+      const clipX = String(style.overflowX || style.overflow || "visible").trim().toLowerCase();
+      const clipY = String(style.overflowY || style.overflow || "visible").trim().toLowerCase();
+      const clipsOverflow = /^(hidden|clip|auto|scroll|overlay)$/.test(clipX)
+        || /^(hidden|clip|auto|scroll|overlay)$/.test(clipY);
+      const ownClip = clipsOverflow
         ? { rect: geometry, style, world } : null;
       const next = ownClip ? clips.concat([ownClip]) : clips;
       const contentBox = node.contentLayout

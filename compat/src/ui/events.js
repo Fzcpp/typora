@@ -164,6 +164,16 @@ export function createInput(platform, getRoot, getCanvas) {
   let pressedClass = null;
   let startPoint = null;
   let lastPoint = null;
+  // 触摸拖动滚动：原生网页的滚动由浏览器合成器接手，画布适配页没有真正的 DOM
+  // 滚动，需要兼容层把手指位移写进最近滚动容器的 scrollTop/scrollLeft。阈值对齐
+  // Chrome 的触摸 slop：位移超过 15px 才进入滚动，且这段 slop 不计入滚动距离。
+  const TOUCH_SCROLL_SLOP = 15;
+  const FLING_MIN_VELOCITY = 0.15; // px/ms
+  const FLING_STOP_VELOCITY = 0.02;
+  const FLING_FRICTION_PER_FRAME = 0.95; // 每 16.67ms ×0.95（约 14 帧速度减半）
+  const SAMPLE_MAX_AGE = 100; // 只取松手前 100ms 的轨迹算速度
+  let scrollGesture = null;
+  let fling = null;
   // Touch-only devices must not keep a sticky hover after a tap: there is no
   // cursor to move away, so Chrome would not leave the control hovered either.
   const coarsePointer = Boolean(platform.getSystemInfoSync?.().pointerCoarse)
@@ -196,6 +206,91 @@ export function createInput(platform, getRoot, getCanvas) {
     if (hovered) hovered.classList.add('hover');
   };
 
+  const cancelFling = () => {
+    if (!fling) return;
+    if (fling.rafId != null && typeof platform.caf === 'function') platform.caf(fling.rafId);
+    fling = null;
+  };
+
+  const scrollAncestorsOf = (node) => {
+    const chain = [];
+    for (let current = node; current; current = current.parentElement) {
+      if (tree.isScrollContainer(tree.layoutStyleOf(current))) chain.push(current);
+    }
+    return chain;
+  };
+
+  const scrollAxisOf = (node, axis) => {
+    const viewport = axis === 'y' ? node.clientHeight : node.clientWidth;
+    const content = axis === 'y' ? node.scrollHeight : node.scrollWidth;
+    return Math.max(0, content - viewport);
+  };
+
+  // 手指移动 delta（屏幕坐标，向下为正）对应滚动量的增量是 -delta。
+  const canScrollToward = (node, axis, fingerDelta) => {
+    const max = scrollAxisOf(node, axis);
+    if (max <= 0.01) return false;
+    const current = axis === 'y' ? node.scrollTop : node.scrollLeft;
+    return fingerDelta < 0 ? current < max - 0.01 : current > 0.01;
+  };
+
+  // 增量应用手指位移：首段扣掉触摸 slop，之后按上一触摸点增量滚动，滚到边界被
+  // 钳住后再反向拖动会立刻从边界回滚（与原生一致）。
+  const applyDragScroll = (gesture, point) => {
+    const { axis, scroller } = gesture;
+    const coord = axis === 'y' ? point.y : point.x;
+    const last = axis === 'y' ? gesture.lastY : gesture.lastX;
+    let delta = coord - last;
+    if (gesture.applySlop) {
+      delta -= Math.sign(delta) * TOUCH_SCROLL_SLOP;
+      gesture.applySlop = false;
+    }
+    gesture.lastX = point.x;
+    gesture.lastY = point.y;
+    if (!delta) return;
+    if (axis === 'y') scroller.scrollTop = scroller.scrollTop - delta;
+    else scroller.scrollLeft = scroller.scrollLeft - delta;
+  };
+
+  const recordSample = (gesture, point) => {
+    const time = typeof platform.now === 'function' ? platform.now() : Date.now();
+    gesture.samples.push({ x: point.x, y: point.y, t: time });
+    const cutoff = time - SAMPLE_MAX_AGE;
+    while (gesture.samples.length > 2 && gesture.samples[0].t < cutoff) gesture.samples.shift();
+  };
+
+  const startFling = (scroller, axis, velocity) => {
+    cancelFling();
+    if (!(Math.abs(velocity) > FLING_MIN_VELOCITY)) return;
+    const probe = globalThis.__typoraDragScrollProbe;
+    if (probe) probe.flings = (probe.flings || 0) + 1;
+    const root = getRoot();
+    if (!root || (root !== scroller && !root.contains(scroller))) return;
+    const state = { scroller, axis, velocity, rafId: null };
+    let lastTime = typeof platform.now === 'function' ? platform.now() : Date.now();
+    const step = () => {
+      if (fling !== state) return;
+      const now = typeof platform.now === 'function' ? platform.now() : Date.now();
+      let dt = now - lastTime;
+      lastTime = now;
+      if (!(dt > 0) || dt > 100) dt = 16.67;
+      const before = axis === 'y' ? state.scroller.scrollTop : state.scroller.scrollLeft;
+      const next = before + state.velocity * dt;
+      if (axis === 'y') state.scroller.scrollTop = next;
+      else state.scroller.scrollLeft = next;
+      const after = axis === 'y' ? state.scroller.scrollTop : state.scroller.scrollLeft;
+      state.velocity *= Math.pow(FLING_FRICTION_PER_FRAME, dt / 16.67);
+      // 撞到滚动边界（值被钳住）或速度衰减到阈值以下就停，不再空转 rAF。
+      if (Math.abs(after - before) < 0.001 || Math.abs(state.velocity) < FLING_STOP_VELOCITY) {
+        fling = null;
+        return;
+      }
+      state.rafId = platform.raf(step);
+    };
+    fling = state;
+    state.rafId = platform.raf(step);
+  };
+
   /**
    * Re-evaluate `:hover` against the tree that exists *now*, at the last known
    * pointer position. A click handler may rebuild the subtree (`innerHTML=''`),
@@ -225,11 +320,32 @@ export function createInput(platform, getRoot, getCanvas) {
 
   platform.onTouchStart((event) => {
     const point = toLocal(event);
+    cancelFling();
     lastPoint = point;
     startPoint = point;
-    const target = nearestInteractive(hitTest(getRoot(), point.x, point.y));
+    const hitNode = hitTest(getRoot(), point.x, point.y);
+    const target = nearestInteractive(hitNode);
     pressed = target;
     setPressed(target);
+    scrollGesture = null;
+    if (globalThis.__typoraDisableTouchDragScroll !== true && hitNode) {
+      const scrollers = scrollAncestorsOf(hitNode);
+      if (scrollers.length) {
+        scrollGesture = {
+          scrollers,
+          locked: false,
+          axis: null,
+          scroller: null,
+          startX: point.x,
+          startY: point.y,
+          lastX: point.x,
+          lastY: point.y,
+          applySlop: false,
+          samples: []
+        };
+        recordSample(scrollGesture, point);
+      }
+    }
     // Focus follows a press, so `:focus` rules (focus rings) reach the same
     // element the browser would focus.
     if (target && typeof target.focus === 'function') target.focus();
@@ -254,6 +370,49 @@ export function createInput(platform, getRoot, getCanvas) {
   platform.onTouchMove((event) => {
     const point = toLocal(event);
     lastPoint = point;
+    if (scrollGesture && globalThis.__typoraDisableTouchDragScroll !== true) {
+      const gesture = scrollGesture;
+      recordSample(gesture, point);
+      if (!gesture.locked && !gesture.dismissed) {
+        const dx = point.x - gesture.startX;
+        const dy = point.y - gesture.startY;
+        if (Math.abs(dx) >= TOUCH_SCROLL_SLOP || Math.abs(dy) >= TOUCH_SCROLL_SLOP) {
+          const horizontal = Math.abs(dx) > Math.abs(dy);
+          const axis = horizontal ? 'x' : 'y';
+          const fingerDelta = horizontal ? dx : dy;
+          const axisScrollers = gesture.scrollers.filter((node) => scrollAxisOf(node, axis) > 0.01);
+          const scroller = axisScrollers.find((node) => canScrollToward(node, axis, fingerDelta))
+            || axisScrollers[0] || null;
+          if (!scroller) {
+            // 该方向没有可滚容器：与原生一致，不当成滚动手势，继续派发 pointermove。
+            gesture.dismissed = true;
+          } else {
+            gesture.locked = true;
+            gesture.axis = axis;
+            gesture.scroller = scroller;
+            gesture.lastX = gesture.startX;
+            gesture.lastY = gesture.startY;
+            gesture.applySlop = true;
+            const probe = globalThis.__typoraDragScrollProbe;
+            if (probe) probe.drags = (probe.drags || 0) + 1;
+            // 浏览器在开始接管滚动时会取消当前指针：不会再有 pointerup/click，
+            // 游戏侧也据此停掉按下态（如相机/摇杆拖动）。
+            if (pressed) {
+              pressed.dispatchEvent({
+                type: 'pointercancel', clientX: point.x, clientY: point.y,
+                touches: event.touches, changedTouches: event.changedTouches, bubbles: true
+              });
+            }
+            pressed = null;
+            setPressed(null);
+          }
+        }
+      }
+      if (gesture.locked && gesture.scroller) {
+        applyDragScroll(gesture, point);
+        return;
+      }
+    }
     // 粗指针（触摸）没有 hover：旧路径仍为 hover 做一次命中并切 .hover class；
     // 拖动时 pressed 已确定，这等于每次触摸移动都白跑一整棵树的 hitTest。
     const coarseSkipHover = coarsePointer && globalThis.__typoraDisableCoarseHoverSkip !== true;
@@ -279,6 +438,31 @@ export function createInput(platform, getRoot, getCanvas) {
   platform.onTouchEnd((event) => {
     const point = toLocal(event);
     lastPoint = point;
+    if (scrollGesture && scrollGesture.locked && scrollGesture.scroller) {
+      const gesture = scrollGesture;
+      scrollGesture = null;
+      const samples = gesture.samples;
+      let velocity = 0;
+      if (samples.length >= 2) {
+        const last = samples[samples.length - 1];
+        const now = typeof platform.now === 'function' ? platform.now() : Date.now();
+        // 松手前停住超过 100ms 不应再触发惯性（原生也是如此）。
+        if (now - last.t <= SAMPLE_MAX_AGE) {
+          const first = samples[0];
+          const dt = last.t - first.t;
+          if (dt > 0) {
+            velocity = (gesture.axis === 'y' ? first.y - last.y : first.x - last.x) / dt;
+          }
+        }
+      }
+      startFling(gesture.scroller, gesture.axis, velocity);
+      refreshHover(undefined, false);
+      setPressed(null);
+      pressed = null;
+      startPoint = null;
+      return;
+    }
+    scrollGesture = null;
     const hit = nearestInteractive(hitTest(getRoot(), point.x, point.y));
     const target = pressed || hit;
     const epochBefore = typeof tree.mutationEpoch === 'function' ? tree.mutationEpoch() : null;

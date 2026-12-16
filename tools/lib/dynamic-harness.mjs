@@ -98,8 +98,8 @@ async function waitSettled(page, ms = 140) {
   await page.waitForTimeout(50);
 }
 
-async function openPage(browser, { url, adapted, arm, viewport, readyWaitMs }) {
-  const page = await browser.newPage({ viewport, deviceScaleFactor: 1 });
+async function openPage(browser, { url, adapted, arm, viewport, readyWaitMs, contextOptions }) {
+  const page = await browser.newPage({ viewport, deviceScaleFactor: 1, ...(contextOptions || {}) });
   page._dynErrors = [];
   page.on('pageerror', (error) => page._dynErrors.push(String(error && error.message ? error.message : error)));
   for (const flag of arm.flags || []) {
@@ -172,9 +172,9 @@ async function captureAt(page, scenario, { rectSelectors, regionSelectors, state
   return { png, rects, regionRects, state };
 }
 
-async function runCapture({ browser, base, viewport, scenario, arm, adapted, readyWaitMs, evidenceDir }) {
+async function runCapture({ browser, base, viewport, scenario, arm, adapted, readyWaitMs, evidenceDir, contextOptions }) {
   const url = base + (adapted ? '/out/' + scenario.fixture + '/index.html' : '/tools/fixtures/' + scenario.fixture + '/index.html');
-  const page = await openPage(browser, { url, adapted, arm, viewport, readyWaitMs });
+  const page = await openPage(browser, { url, adapted, arm, viewport, readyWaitMs, contextOptions });
   const rectSelectors = scenario.rects || [];
   const regionSelectors = scenario.regions || [];
   const stateFn = scenario.state ? (p => scenario.state({ page: p, adapted })) : null;
@@ -216,7 +216,7 @@ function compareRect(original, got) {
   return delta;
 }
 
-export async function runDynamicSuite({ toolName, fixture = null, viewport = { width: 800, height: 600 }, scenarios, only = null, verbose = false }) {
+export async function runDynamicSuite({ toolName, fixture = null, viewport = { width: 800, height: 600 }, contextOptions = null, scenarios, only = null, verbose = false }) {
   const selected = scenarios.filter((s) => !only || only.includes(s.id));
   if (!selected.length) { console.error('[' + toolName + '] 没有匹配的场景'); return 1; }
   for (const scenario of selected) if (!scenario.fixture) scenario.fixture = fixture;
@@ -236,7 +236,7 @@ export async function runDynamicSuite({ toolName, fixture = null, viewport = { w
       const record = { id: scenario.id, arms: [], errors: [] };
       let reference = null;
       try {
-        reference = await runCapture({ browser, base, viewport, scenario, arm: { name: 'reference' }, adapted: false, readyWaitMs: scenario.readyWaitMs });
+        reference = await runCapture({ browser, base, viewport, scenario, arm: { name: 'reference' }, adapted: false, readyWaitMs: scenario.readyWaitMs, contextOptions });
         if (reference.errors.length) record.errors.push(...reference.errors);
       } catch (error) { record.errors.push('reference: ' + (error && error.stack || error)); }
       if (reference) {
@@ -244,7 +244,7 @@ export async function runDynamicSuite({ toolName, fixture = null, viewport = { w
           const armRecord = { name: arm.name, steps: [], errors: [] };
           let captured = null;
           try {
-            captured = await runCapture({ browser, base, viewport, scenario, arm, adapted: true, readyWaitMs: scenario.readyWaitMs, evidenceDir });
+            captured = await runCapture({ browser, base, viewport, scenario, arm, adapted: true, readyWaitMs: scenario.readyWaitMs, evidenceDir, contextOptions });
             armRecord.errors.push(...captured.errors);
           } catch (error) { armRecord.errors.push('arm: ' + (error && error.stack || error)); }
           if (captured) {
