@@ -839,6 +839,38 @@ struct InlineItem {
     force_break: bool,
 }
 
+/// 浮动盒的 margin box（绝对坐标，已经含四边 margin）：行盒需要避让的区域。
+#[derive(Clone, Copy)]
+struct FloatBox {
+    left: bool,
+    top: f32,
+    bottom: f32,
+    x: f32,
+    w: f32,
+}
+
+/// 给定行盒纵向区间 [top, bottom]，返回相对包含块内容宽度 cw 的左右内缩。
+/// 与 float 外盒纵向相交才避让：左浮动累加最大右边界，右浮动取最小左边界。
+fn float_line_insets(floats: &[FloatBox], cx: f32, cw: f32, top: f32, bottom: f32) -> (f32, f32) {
+    if floats.is_empty() || bottom <= top {
+        return (0.0, 0.0);
+    }
+    let mut left_edge = cx;
+    let mut right_edge = cx + cw;
+    for item in floats {
+        if top < item.bottom - 0.01 && bottom > item.top + 0.01 {
+            if item.left {
+                left_edge = left_edge.max(item.x + item.w);
+            } else {
+                right_edge = right_edge.min(item.x);
+            }
+        }
+    }
+    let left = (left_edge - cx).clamp(0.0, cw.max(0.0));
+    let right = ((cx + cw) - right_edge).clamp(0.0, cw.max(0.0));
+    (left, right)
+}
+
 /// CJK 与全角标点：这些字符之间可以逐字断行。
 fn is_cjk(ch: char) -> bool {
     matches!(ch as u32,
@@ -1208,6 +1240,8 @@ impl<'a> Engine<'a> {
         font: f32,
         base: Option<[f32; 4]>,
         forced: Forced,
+        // 同一块级格式化上下文中、当前仍可能影响行盒的浮动排除区（绝对坐标）。
+        floats: &[FloatBox],
     ) -> Laid {
         if self.is_display_none(index) {
             return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
@@ -1406,9 +1440,9 @@ impl<'a> Engine<'a> {
         } else if self.multicol_params(index, content_w, font_size).is_some() {
             self.multicol_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
         } else if inline_content {
-            (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base, false), 0.0)
+            (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base, false, floats), 0.0)
         } else {
-            self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base)
+            self.block_fill(index, content_x, content_y, content_w, content_h, font_size, child_base, floats)
         };
         // 控件（button）的内容在内容盒里垂直居中：Chrome 的 UA 样式给按钮内部块
         // align-items: center。高度被外面定住（flex stretch 或固定高）时，内容上下各留一半。
@@ -1427,9 +1461,9 @@ impl<'a> Engine<'a> {
         {
             let shifted = content_y + (content_h - used_h) / 2.0;
             if inline_content {
-                used_h = self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, false);
+                used_h = self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, false, floats);
             } else {
-                let (height, escaped) = self.block_fill(index, content_x, shifted, content_w, content_h, font_size, child_base);
+                let (height, escaped) = self.block_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, floats);
                 used_h = height;
                 escaped_bottom = escaped;
             }
@@ -1662,7 +1696,7 @@ impl<'a> Engine<'a> {
         let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
         let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
         let content_w = self.intrinsic_width(kid, cw, kid_font);
-        let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)));
+        let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)), &[]);
         let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
         // 平台实测的「行盒顶到基线」距离：有它就直用（已含半行距，且用的是这段文本
         // 真正解析到的字体）。它挂在 fontMetrics 上（每个节点都有），textMetrics 只兜底。
@@ -1898,6 +1932,8 @@ impl<'a> Engine<'a> {
         base: Option<[f32; 4]>,
         // 只排容器自己的文本段：grid 的匿名网格项用（元素子盒另有自己的格子）。
         text_only: bool,
+        // 同一 BFC 内当前可能影响本块行盒的浮动排除区。
+        floats: &[FloatBox],
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
@@ -1922,6 +1958,11 @@ impl<'a> Engine<'a> {
             other => other.to_string(),
         };
         let indent = self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0);
+        let x_height = match &self.nodes[index].text_metrics {
+            Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
+            _ => font_size * 0.5,
+        };
+        let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
 
         let mut items: Vec<InlineItem> = Vec::new();
         let entries = self.inline_of(index);
@@ -2030,18 +2071,44 @@ impl<'a> Engine<'a> {
         }
 
         // 装行：单元级贪心。空白单元不参与「这一行是否超宽」，行首行尾的空白要裁掉。
+        // group_line_top/group_ascent/group_descent 维护当前行的纵向区间，用来判断当前行
+        // 是否与同一 BFC 的 float 外盒相交（float 行盒避让，CSS 2.1 §9.5）。
         let mut lines: Vec<Vec<usize>> = Vec::new();
         let mut current: Vec<usize> = Vec::new();
         let mut used = 0.0f32;
         let mut pending_gap = 0.0f32;
         let mut first_line = true;
+        let mut group_line_top = cy;
+        let mut group_ascent = strut_ascent;
+        let mut group_descent = strut_descent;
+        let note_vertical = |item: &InlineItem, ascent: &mut f32, descent: &mut f32| {
+            let (item_ascent, item_descent) = item.line_metrics.unwrap_or((item.ascent, item.descent));
+            let height = item_ascent + item_descent;
+            match item.valign.as_str() {
+                "middle" => {
+                    let above = height / 2.0 + x_height / 2.0;
+                    *ascent = ascent.max(above);
+                    *descent = descent.max(height - above);
+                }
+                "top" | "text-top" | "bottom" | "text-bottom" => {}
+                _ => {
+                    *ascent = ascent.max(item_ascent);
+                    *descent = descent.max(item_descent);
+                }
+            }
+        };
         for (slot, item) in items.iter().enumerate() {
             let extra = item.margin_left + item.width + item.margin_right;
             if item.force_break {
                 // <br> 自己的盒子落在**本行行尾**（宽 0、高为字体盒）：先把它挂进本行再封行，
                 // 否则它的 rect 停在 (0,0,0,0)，盒对拍恒差一个。
                 if item.index.is_some() && !current.is_empty() { current.push(slot); }
-                if !current.is_empty() { lines.push(std::mem::take(&mut current)); }
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                    group_line_top += group_ascent + group_descent;
+                    group_ascent = strut_ascent;
+                    group_descent = strut_descent;
+                }
                 used = 0.0;
                 pending_gap = 0.0;
                 first_line = false;
@@ -2053,13 +2120,19 @@ impl<'a> Engine<'a> {
                 if preserve {
                     used += extra;
                     current.push(slot);
+                    note_vertical(item, &mut group_ascent, &mut group_descent);
                     continue;
                 }
                 pending_gap += extra;
                 current.push(slot);
+                note_vertical(item, &mut group_ascent, &mut group_descent);
                 continue;
             }
-            let limit = if nowrap { f32::INFINITY } else if first_line { (cw - indent).max(0.0) } else { cw };
+            let (inset_left, inset_right) = float_line_insets(
+                floats, cx, cw, group_line_top, group_line_top + group_ascent + group_descent,
+            );
+            let available = (cw - inset_left - inset_right).max(0.0);
+            let limit = if nowrap { f32::INFINITY } else if first_line { (available - indent).max(0.0) } else { available };
             let need = used + pending_gap + extra;
             // 容差 0.25px：逐字符步进是 2 位小数的量，累加后会比强制宽度多出零点几像素，
             // 不放这点余量，一个 fit-content 的 inline 元素自己会「多换一行」。
@@ -2069,6 +2142,9 @@ impl<'a> Engine<'a> {
                     if items[*last].space { current.pop(); } else { break; }
                 }
                 if !current.is_empty() { lines.push(std::mem::take(&mut current)); }
+                group_line_top += group_ascent + group_descent;
+                group_ascent = strut_ascent;
+                group_descent = strut_descent;
                 used = extra;
                 pending_gap = 0.0;
                 first_line = false;
@@ -2077,17 +2153,13 @@ impl<'a> Engine<'a> {
                 pending_gap = 0.0;
             }
             current.push(slot);
+            note_vertical(item, &mut group_ascent, &mut group_descent);
         }
         if !current.is_empty() {
             lines.push(current);
         }
 
         // 行盒：先按基线组与 middle 求上下沿，再让 top/bottom 贴到行盒边缘。
-        let x_height = match &self.nodes[index].text_metrics {
-            Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
-            _ => font_size * 0.5,
-        };
-        let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
         let mut line_top = cy;
         let mut emitted: Vec<LineBox> = Vec::new();
         let mut is_first_line = true;
@@ -2126,7 +2198,9 @@ impl<'a> Engine<'a> {
                 }
             }
             let line_height = ascent + descent;
-            let line_limit = if nowrap { cw } else if is_first_line { (cw - indent).max(0.0) } else { cw };
+            let (inset_left, inset_right) = float_line_insets(floats, cx, cw, line_top, line_top + line_height);
+            let line_avail = (cw - inset_left - inset_right).max(0.0);
+            let line_limit = if nowrap { line_avail } else if is_first_line { (line_avail - indent).max(0.0) } else { line_avail };
             // 可见宽度：首尾空白之后的区间，对齐只用它。
             let first_vis = line.iter().position(|slot| !items[*slot].space).unwrap_or(line.len());
             let last_vis = line.iter().rposition(|slot| !items[*slot].space).map(|value| value + 1).unwrap_or(first_vis);
@@ -2141,7 +2215,7 @@ impl<'a> Engine<'a> {
                 "right" | "end" => (line_limit - visible).max(0.0),
                 _ => 0.0,
             };
-            let mut cursor = cx + if is_first_line { indent } else { 0.0 } + aligned;
+            let mut cursor = cx + inset_left + if is_first_line { indent } else { 0.0 } + aligned;
             // 同一文本段在同一行里的连续单元合并成一个行盒（Chrome 也是按文本节点报）。
             let mut open: Option<(usize, usize, usize, f32, f32)> = None;
             let mut spanned: Option<(usize, f32)> = None;
@@ -2165,7 +2239,7 @@ impl<'a> Engine<'a> {
                     };
                     let y = line_top + offset;
                     let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
-                    self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)));
+                    self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)), &[]);
                     // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
                     // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
                     // 行盒，不决定这个盒自己的高度（gradient-text 的 .tag 因此差 4px）。
@@ -2722,7 +2796,7 @@ impl<'a> Engine<'a> {
                 match self.length_key(cell.index, "height", 0.0, kid_font) {
                     Some(value) => value,
                     None => {
-                        let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None);
+                        let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None, &[]);
                         laid.rect[3]
                     }
                 }
@@ -2745,7 +2819,7 @@ impl<'a> Engine<'a> {
                         let col_last = (cell.col + cell.col_span).min(column_sizes.len());
                         let mut col_w = column_gap * (col_last.saturating_sub(cell.col).saturating_sub(1) as f32);
                         for col in cell.col..col_last { col_w += column_sizes[col]; }
-                        let laid = self.layout_box(cell.index, 0.0, 0.0, col_w.max(0.0), ch, kid_font, base, None);
+                        let laid = self.layout_box(cell.index, 0.0, 0.0, col_w.max(0.0), ch, kid_font, base, None, &[]);
                         laid.rect[3]
                     }
                 }
@@ -2904,7 +2978,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                     "end" => height - item_h,
                     _ => 0.0,
                 };
-                self.inline_fill(container, item_x, item_y, item_w, item_h, font_size, base, true);
+                self.inline_fill(container, item_x, item_y, item_w, item_h, font_size, base, true, &[]);
                 continue;
             }
 
@@ -2947,7 +3021,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 None => None,
             };
             let forced = Some((content_w, content_h));
-            let laid = self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, avail_w, ch, kid_font, base, forced);
+            let laid = self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, avail_w, ch, kid_font, base, forced, &[]);
             let used_w = laid.rect[2] + kid_margin.horizontal();
             let used_h = laid.rect[3] + kid_margin.vertical();
             let dx = match cell_justify {
@@ -2961,7 +3035,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 _ => 0.0,
             };
             if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                self.layout_box(cell.index, x + kid_margin.left + dx, y + kid_margin.top + dy, avail_w, ch, kid_font, base, forced);
+                self.layout_box(cell.index, x + kid_margin.left + dx, y + kid_margin.top + dy, avail_w, ch, kid_font, base, forced, &[]);
             }
         }
     }
@@ -3296,9 +3370,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             }
             // 单元格自身文本走 inline_fill（block_fill 只堆元素子盒，纯文本格会量成 0）。
             let used = if engine.has_inline_content(cell.node) {
-                engine.inline_fill(cell.node, 0.0, 0.0, inner_w, 0.0, cell_font, base, false)
+                engine.inline_fill(cell.node, 0.0, 0.0, inner_w, 0.0, cell_font, base, false, &[])
             } else {
-                engine.block_fill(cell.node, 0.0, 0.0, inner_w, 0.0, cell_font, base).0
+                engine.block_fill(cell.node, 0.0, 0.0, inner_w, 0.0, cell_font, base, &[]).0
             };
             used + padding.vertical() + effective_border_v(&border, collapse)
         };
@@ -3349,11 +3423,11 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let cap_border = engine.border_edges(cap, &cap_style, cw, cap_font);
             let inner_w = (cw - cap_padding.horizontal() - cap_border.horizontal()).max(0.0);
             let used = if engine.has_inline_content(cap) {
-                engine.inline_fill(cap, cx, cap_y, inner_w, 0.0, cap_font, base, false)
+                engine.inline_fill(cap, cx, cap_y, inner_w, 0.0, cap_font, base, false, &[])
             } else {
-                engine.block_fill(cap, cx, cap_y, inner_w, 0.0, cap_font, base).0
+                engine.block_fill(cap, cx, cap_y, inner_w, 0.0, cap_font, base, &[]).0
             };
-            engine.layout_box(cap, cx, cap_y, cw, ch, cap_font, base, Some((inner_w, None)));
+            engine.layout_box(cap, cx, cap_y, cw, ch, cap_font, base, Some((inner_w, None)), &[]);
             used + cap_padding.vertical() + cap_border.vertical()
         };
         for cap in &grid.caps_top {
@@ -3423,9 +3497,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let content_y = y_cell + inset_t + padding.top;
             if cell.real {
                 let used = if self.has_inline_content(cell.node) {
-                    self.inline_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base, false)
+                    self.inline_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base, false, &[])
                 } else {
-                    self.block_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base).0
+                    self.block_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base, &[]).0
                 };
                 let align = style::keyword(&style_value, "verticalAlign", "baseline");
                 let has_text = !self.nodes[cell.node].text.trim().is_empty();
@@ -3435,7 +3509,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                     "baseline" => if has_text { 0.0 } else { inner_h - used },
                     _ => 0.0,
                 };
-                self.layout_box(cell.node, x + margin.left, y_cell + margin.top + offset, cw, ch, cell_font, base, Some((inner_w, Some(inner_h))));
+                self.layout_box(cell.node, x + margin.left, y_cell + margin.top + offset, cw, ch, cell_font, base, Some((inner_w, Some(inner_h))), &[]);
                 self.record_keep_lines(cell.node, [x, y_cell, w, h], [content_x, content_y + offset, inner_w, inner_h]);
                 if collapse && (inset_l != border.left || inset_t != border.top) {
                     // 塌陷边框居中于格线：内容按半边框内缩，layout_box 按全边框排了，
@@ -3450,7 +3524,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 }
             } else {
                 let kid_width = self.intrinsic_width(cell.node, cw, font_size);
-                self.layout_box(cell.node, x + margin.left, y_cell + margin.top, cw, ch, font_size, base, Some((kid_width, None)));
+                self.layout_box(cell.node, x + margin.left, y_cell + margin.top, cw, ch, font_size, base, Some((kid_width, None)), &[]);
             }
         }
 
@@ -3565,9 +3639,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         };
         let inline_content = self.has_inline_content(index);
         let (probe_h, escaped) = if inline_content {
-            (self.inline_fill(index, cx, cy, col_w, ch, font_size, base, false), 0.0)
+            (self.inline_fill(index, cx, cy, col_w, ch, font_size, base, false, &[]), 0.0)
         } else {
-            self.block_fill(index, cx, cy, col_w, ch, font_size, base)
+            self.block_fill(index, cx, cy, col_w, ch, font_size, base, &[])
         };
         if probe_h <= 0.0 {
             return (probe_h, escaped);
@@ -3741,6 +3815,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         ch: f32,
         font: f32,
         base: Option<[std::primitive::f32; 4]>,
+        inherited_floats: &[FloatBox],
     ) -> (std::primitive::f32, std::primitive::f32) {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
@@ -3749,14 +3824,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty() && !self.is_bfc_root(index);
 
         // 浮动：贴在当前流位置，按左/右并排；浮动不推进 cursor、也不撑高父盒。
-        struct FloatBox {
-            left: bool,
-            top: f32,
-            bottom: f32,
-            x: f32,
-            w: f32,
-        }
-        let mut floats: Vec<FloatBox> = Vec::new();
+        // 继承同一 BFC 祖先块已登记的浮动盒；后续普通块子盒的行盒也要按它们避让。
+        let mut floats: Vec<FloatBox> = inherited_floats.to_vec();
         let float_bottom = |floats: &Vec<FloatBox>, clear_left: bool, clear_right: bool, from: f32| -> f32 {
             let mut bottom = from;
             for item in floats {
@@ -3810,7 +3879,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                     if item.left { used_left += item.w; } else { used_right += item.w; }
                 }
                 let x = if is_left { cx + used_left } else { cx + cw - used_right - width };
-                let laid = self.layout_box(kid, x + kid_margin.left, y + kid_margin.top, cw, ch, kid_font, base, None);
+                let laid = self.layout_box(kid, x + kid_margin.left, y + kid_margin.top, cw, ch, kid_font, base, None, &[]);
                 floats.push(FloatBox {
                     left: is_left,
                     top: y,
@@ -3841,7 +3910,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             if kid_display.starts_with("inline") && kid_display != "inline" {
                 let fit = self.intrinsic_width(kid, cw, kid_font).min((cw - kid_margin.horizontal()).max(0.0));
                 let top0 = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
-                let probe = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((fit, None)));
+                let probe = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((fit, None)), &[]);
                 let base_off = match self.kids_of(kid).into_iter().find(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k)) {
                     Some(first_kid) => self.out.get(first_kid).and_then(|slot| slot.as_ref())
                         .map(|entry| entry.rect[1] + entry.rect[3] - probe.rect[1])
@@ -3852,7 +3921,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 let lead = (strut_ascent - base_off).max(0.0);
                 let outer = probe.rect[3] + kid_margin.top + kid_margin.bottom;
                 let line_box = self.line_height_of(index, font_size).max(lead + outer);
-                let laid = self.layout_box(kid, cx + kid_margin.left, top0 + lead + kid_margin.top, cw, ch, kid_font, base, Some((fit, None)));
+                let laid = self.layout_box(kid, cx + kid_margin.left, top0 + lead + kid_margin.top, cw, ch, kid_font, base, Some((fit, None)), &[]);
                 cursor = top0 + line_box.max(lead + laid.rect[3] + kid_margin.top + kid_margin.bottom);
                 pending = 0.0;
                 first = false;
@@ -3880,7 +3949,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                     _ => 0.0,
                 };
                 let x = cx + aligned + kid_margin.left;
-                let laid = self.layout_box(kid, x, top, cw, ch, kid_font, base, Some((fit, None)));
+                let laid = self.layout_box(kid, x, top, cw, ch, kid_font, base, Some((fit, None)), &[]);
                 match self.nodes[kid].text_metrics.clone() {
                     Some(metrics) => {
                         let box_h = metrics.ascent + metrics.descent;
@@ -3910,7 +3979,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             }
             let escape = self.escaping_top(kid, cw, font_size);
             let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
-            let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, ch, font_size, base, None);
+            // 普通块子盒不建立新 BFC 时，同一 BFC 的 float 会侵入它的行盒；把当前浮动列表传下去。
+            let child_floats: &[FloatBox] = if self.is_bfc_root(kid) { &[] } else { &floats };
+            let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, ch, font_size, base, None, child_floats);
             cursor = laid.rect[1] + laid.rect[3];
             pending = laid.bottom_margin;
             first = false;
@@ -4163,7 +4234,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 items[slot].main = if main_extent > 0.0 { max_content.min(main_extent) } else { max_content };
             } else {
                 // 主轴是高度：按内容量一遍（含子盒堆叠与换行）。
-                let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, None);
+                let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, None, &[]);
                 items[slot].main = (laid.content[3]).max(0.0);
             }
         }
@@ -4263,12 +4334,12 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                         let kid = match item.node { Some(value) => value, None => continue };
                         if row_axis {
                             // 交叉轴是高度：主轴宽度定下来后量内容高。
-                            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, None)));
+                            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, None)), &[]);
                             laid.content[3]
                         } else {
                             // 交叉轴是宽度：非 stretch 时取 fit-content，不是填满容器。
                             let max_content = self.intrinsic_width(kid, cw, font_size);
-                            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((max_content, Some(item.main))));
+                            let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((max_content, Some(item.main))), &[]);
                             laid.content[2]
                         }
                     }
@@ -4369,7 +4440,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                     }
                 }
                 if let Some(kid) = item.node {
-                    self.layout_box(kid, bx, by, cw, ch, font_size, base, forced);
+                    self.layout_box(kid, bx, by, cw, ch, font_size, base, forced, &[]);
                 }
                 // 游标按**落位后的实际外框**走：layout_box 里的 min/max、控件 shrink-to-fit、
                 // 固有尺寸都可能让实际尺寸与度量时的 item.main 不同。
@@ -4473,10 +4544,10 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         // 元素顶到 bottom 位置，实际盒高再往下长出去（羊了个羊工具栏/卡槽下移、被截断）。
         // 先在临时 y 上跑一遍拿到真实高度，再按底边对齐重排一次。
         if top.is_none() && bottom.is_some() && forced_h.is_none() {
-            let probe = self.layout_box(index, border_x, 0.0, base[2], base[3], font, Some(base), Some((content_w, forced_h)));
+            let probe = self.layout_box(index, border_x, 0.0, base[2], base[3], font, Some(base), Some((content_w, forced_h)), &[]);
             border_y = base[1] + base[3] - bottom.unwrap() - margin.bottom - probe.rect[3];
         }
-        self.layout_box(index, border_x, border_y, base[2], base[3], font, Some(base), Some((content_w, forced_h)))
+        self.layout_box(index, border_x, border_y, base[2], base[3], font, Some(base), Some((content_w, forced_h)), &[])
     }
 }
 
@@ -4571,7 +4642,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         // 根节点没有定位祖先：绝对定位的包含块是**初始包含块**（视口大小的盒），
         // 不是根元素自己的 padding box（body 高度为 0 时会把 top+bottom 解成 0）。
         let initial = [0.0, 0.0, viewport.width, viewport.height];
-        engine.layout_box(root, root_margin.left, root_y, viewport.width, viewport.height, 16.0, Some(initial), None);
+        engine.layout_box(root, root_margin.left, root_y, viewport.width, viewport.height, 16.0, Some(initial), None, &[]);
     }
     // 兜底：没被任何容器排到的节点补零盒（Chrome 对它们也给 0 盒），
     // 否则判定会把「路径没产出」算成「缺节点」。
@@ -4590,4 +4661,24 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         })
         .collect();
     Response { version: 0, engine: "typora-layout-rust".to_string(), nodes: nodes_out }
+}
+
+#[cfg(test)]
+mod float_inline_tests {
+    use super::{float_line_insets, FloatBox};
+
+    #[test]
+    fn float_line_insets_respects_side_margins_and_vertical_overlap() {
+        let left = FloatBox { left: true, top: 16.0, bottom: 172.0, x: 16.0, w: 156.0 };
+        let right = FloatBox { left: false, top: 16.0, bottom: 100.0, x: 356.0, w: 140.0 };
+        // 行盒 16..48 与两个浮动都纵向相交：左内缩 156（外盒 16..172），右内缩 140（496-356）。
+        assert_eq!(float_line_insets(&[left, right], 16.0, 480.0, 16.0, 48.0), (156.0, 140.0));
+        // 行盒 144..176 仍与左浮动底边 172 相交（第 5 行），右浮动已结束。
+        assert_eq!(float_line_insets(&[left, right], 16.0, 480.0, 144.0, 176.0), (156.0, 0.0));
+        // 行盒 176..208 完全不与左浮动相交（底边 172），恢复整宽。
+        assert_eq!(float_line_insets(&[left, right], 16.0, 480.0, 176.0, 208.0), (0.0, 0.0));
+        // 无 float 快速返回 0；行盒恰好贴着浮动上沿不算相交。
+        assert_eq!(float_line_insets(&[], 16.0, 480.0, 0.0, 32.0), (0.0, 0.0));
+        assert_eq!(float_line_insets(&[left], 16.0, 480.0, 0.0, 16.0), (0.0, 0.0));
+    }
 }
