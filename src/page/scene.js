@@ -383,6 +383,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
      * 文本行（`lines=[]`），显示恢复后 `lines` 又回来；只按字体/原文算 key
      * 会让局部刷新早退，字形计划一直停在空数组，文字从此不画。
      */
+    // 键必须覆盖影响字形计划与装饰线的全部输入：refreshTextPlan 在同键时直接复用
+    // entry.lines 与 item._glyphs；漏项会让行坐标/基线/宽度或 text-decoration 变化后
+    // 仍贴旧字块与旧装饰线（scoped recollect、样式源刷新都会走到这里）。
     const textKeyOf = (style, node) => {
       const font = fontOf(style);
       const spacing = letterSpacingOf(style);
@@ -390,11 +393,20 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const stroke = textStrokeOf(style);
       const own = ownTextOf(node);
       const lines = (node.lines || [])
-        .map((line) => `${line.start}:${line.end}:${line.text == null ? "" : line.text}`)
+        .map((line) => `${line.start}:${line.end}:${line.text == null ? "" : line.text}`
+          + `:${line.x}:${line.baseline}:${line.width}`
+          + `:${line.trueBaseline == null ? "" : line.trueBaseline}`
+          + `:${line.baselineIsHalf == null ? "" : line.baselineIsHalf}`
+          + `:${line.quantizedBaseline == null ? "" : line.quantizedBaseline}`
+          + `:${Array.isArray(line.starts) ? line.starts.join(",") : ""}`)
         .join("|");
+      const decoration = String(style.textDecorationLine || style.textDecoration || "none")
+        + "|" + (style.textDecorationColor || style.color || "#000")
+        + "|" + (style.textDecorationThickness || "")
+        + "|" + (style.textUnderlineOffset || "");
       return font + "|" + spacing + "|" + variantOf(style).key + "|" + fill + "|"
         + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own + "|"
-        + String(style.textShadow || "none") + "|" + lines;
+        + String(style.textShadow || "none") + "|" + decoration + "|" + lines;
     };
 
     const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN) => {
