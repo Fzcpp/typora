@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, INITIAL_STYLE, defaultDisplay
+  UINode, setActiveElementHook, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -470,12 +470,18 @@ export function installDomShim(platform, root, options = {}) {
     let computed;
     if (pseudoElement) {
       const base = String(pseudoElement).startsWith('::') ? pseudoElement : '::' + pseudoElement;
-      computed = { ...INITIAL_STYLE };
-      for (const rule of pseudoRules) {
-        if (rule.pseudo !== base) continue;
-        if (rule.media && !ruleMediaMatches(rule)) continue;
-        if (!target.matches?.(rule.selector)) continue;
-        Object.assign(computed, rule.style);
+      if (base === '::first-line') {
+        // ::first-line 继承宿主计算样式，再叠命中的首行规则；没有规则命中时与宿主一致。
+        const first = firstLineStyleOf(target);
+        computed = first || resolveComputedStyle(target, rules, variables);
+      } else {
+        computed = { ...INITIAL_STYLE };
+        for (const rule of pseudoRules) {
+          if (rule.pseudo !== base) continue;
+          if (rule.media && !ruleMediaMatches(rule)) continue;
+          if (!target.matches?.(rule.selector)) continue;
+          Object.assign(computed, rule.style);
+        }
       }
     } else {
       computed = resolveComputedStyle(target, rules, variables);
