@@ -9,7 +9,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
-use crate::input::{Box0, InlineEntry, LineBox, Node, Request, Response};
+use crate::input::{Box0, FirstLineText, InlineEntry, LineBox, Node, Request, Response};
 use crate::style;
 
 #[derive(Clone, Copy, Default)]
@@ -811,9 +811,20 @@ fn add_area_names(lines: &mut Vec<Vec<String>>, areas: &HashMap<String, (usize, 
     }
 }
 
+/// ::first-line 下的同一单元的宽度与垂直度量。
+#[derive(Clone)]
+struct FirstLineMetrics {
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    line_metrics: Option<(f32, f32)>,
+}
+
 /// 行内项：文本单元（index 为 None）或 inline 级子盒。
 #[derive(Clone)]
 struct InlineItem {
+    /// ::first-line 样式下的宽度与行盒度量（没有首行样式时为 None）。
+    first: Option<FirstLineMetrics>,
     index: Option<usize>,
     /// 纯空白（折叠空格）：行首行尾要裁掉。
     is_space: bool,
@@ -899,6 +910,7 @@ fn push_unit(
     start: usize,
     end: usize,
     width: f32,
+    first_width: f32,
     space: bool,
     strut: f32,
 ) {
@@ -907,6 +919,9 @@ fn push_unit(
     unit.start = offset + start;
     unit.end = offset + end;
     unit.width = width;
+    if let Some(first) = unit.first.as_mut() {
+        first.width = first_width;
+    }
     unit.space = space;
     unit.is_space = space;
     // 纯空白段没有墨迹，但它的行内盒照样参与行盒增长：按 line-height（strut）算。
@@ -917,6 +932,9 @@ fn push_unit(
         // the container strut here made whitespace carry the parent's half-leading
         // instead of the run's (normal line-height mixed-size rows grew 3px).
         unit.line_metrics = Some((unit.ascent, unit.descent));
+        if let Some(first) = unit.first.as_mut() {
+            first.line_metrics = Some((first.ascent, first.descent));
+        }
     }
     items.push(unit);
 }
@@ -1204,6 +1222,58 @@ impl<'a> Engine<'a> {
         };
         // 下沿不夹到 0：line-height 小于字身时它是负的，夹了行盒就会高出来。
         (ascent.max(0.0), descent)
+    }
+
+    /// 首行行盒：按节点的 ::first-line 样式与字体度量算 (line-height, 上沿, 下沿)。
+    /// 无首行样式时返回 None，首行沿用基础 strut。
+    fn first_line_strut(&self, index: usize, fallback_font: f32) -> Option<(f32, f32, f32)> {
+        let first = self.nodes[index].first_line.as_ref()?;
+        let font_size = style::resolved_px(&first.style, "fontSize", 16.0, fallback_font);
+        let raw = style::text_of(&first.style, "lineHeight");
+        let kind = line_height_kind(raw);
+        let normal = matches!(kind, LineHeightKind::Normal);
+        let metrics = first.font_metrics.as_ref();
+        let mut line_height = match kind {
+            LineHeightKind::Normal => metrics
+                .and_then(|m| m.normal_line_height)
+                .filter(|value| *value > 0.0)
+                .unwrap_or(font_size * 1.2),
+            LineHeightKind::Factor(factor) => factor * font_size,
+            LineHeightKind::Absolute(value) => value,
+            LineHeightKind::Dynamic => {
+                let value = style::resolved_px(&first.style, "lineHeight", font_size * 1.2, font_size);
+                if value > 0.0 { value } else { font_size * 1.2 }
+            }
+        };
+        let mut measured_ascent: Option<f32> = None;
+        if normal {
+            if let Some(metrics) = metrics {
+                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
+                    line_height = natural;
+                    let ascent = metrics.primary_line_ascent.unwrap_or(metrics.ascent);
+                    if ascent > 0.0 { measured_ascent = Some(ascent); }
+                }
+            }
+        }
+        let ascent = if let Some(ascent) = measured_ascent {
+            ascent
+        } else if let Some(metrics) = metrics {
+            if metrics.line_ascent > 0.0 {
+                metrics.line_ascent
+            } else if metrics.strut_ascent > 0.0 || metrics.ascent > 0.0 || metrics.descent > 0.0 {
+                let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                let natural = metrics.normal_line_height.unwrap_or(base_ascent + metrics.descent);
+                let line_box = if raw == "normal" || raw.is_empty() { natural } else { line_height };
+                let half = (line_box - natural) / 2.0;
+                half + base_ascent
+            } else {
+                line_height * 0.8
+            }
+        } else {
+            line_height * 0.8
+        };
+        let ascent = ascent.max(0.0);
+        Some((line_height, ascent, line_height - ascent))
     }
 
     fn line_height_of(&self, index: usize, font: f32) -> f32 {
@@ -1672,6 +1742,7 @@ impl<'a> Engine<'a> {
         let natural = normal.unwrap_or(ascent + descent);
         let half = (strut - natural) / 2.0;
         InlineItem {
+            first: None,
             index: None,
             is_space: false,
             width,
@@ -1806,6 +1877,7 @@ impl<'a> Engine<'a> {
             }
         }
         InlineItem {
+            first: None,
             index: Some(kid),
             is_space: false,
             width: content_w + kid_padding.horizontal() + kid_border.horizontal(),
@@ -1823,6 +1895,17 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// ::first-line 文本项的模板：按首行样式量出的上沿/下沿与自然行高。
+    fn first_text_item(&self, first: &FirstLineText, strut: f32) -> InlineItem {
+        let natural = first.natural_line_height.or(first.normal_line_height);
+        let mut item = self.inline_text_item(first.width, first.ascent, first.descent, strut, natural, first.strut_ascent);
+        if first.line_ascent > 0.0 {
+            item.ascent = first.line_ascent;
+            item.descent = (if first.line_box_height > 0.0 { first.line_box_height } else { strut }) - first.line_ascent;
+        }
+        item
+    }
+
     /// 把一段文本按断行规则切成单元。
     ///
     /// `advances` 是逐字符步进（按字符边界切）：断行只用它，内核不碰字体。
@@ -1834,6 +1917,8 @@ impl<'a> Engine<'a> {
         run: usize,
         text: &str,
         advances: &[f32],
+        first_line: Option<&FirstLineText>,
+        first_strut: f32,
         offset: usize,
         ascent: f32,
         descent: f32,
@@ -1852,40 +1937,56 @@ impl<'a> Engine<'a> {
             // container strut inflated mixed-size lines by the difference.
             template.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
         }
+        if let Some(first) = first_line {
+            let first_item = self.first_text_item(first, first_strut);
+            template.first = Some(FirstLineMetrics {
+                width: first_item.width,
+                ascent: first_item.ascent,
+                descent: first_item.descent,
+                line_metrics: first_item.line_metrics,
+            });
+        }
+        let first_advances = first_line.and_then(|first| first.advances.as_deref());
         let total = text.chars().count();
-        // (字符, 步进, 原文本里的字符序号)
-        let mut chars: Vec<(char, f32, usize)> = Vec::new();
+        // (字符, 步进, 首行步进, 原文本里的字符序号)
+        let mut chars: Vec<(char, f32, f32, usize)> = Vec::new();
         for (index, ch) in text.chars().enumerate() {
             if ch == '\r' { continue; }
             let advance = *advances.get(index).unwrap_or(&0.0);
+            let first_advance = first_advances
+                .and_then(|list| list.get(index).copied())
+                .unwrap_or(advance);
             if ch.is_whitespace() && !preserve {
-                if let Some((prev, _, _)) = chars.last() {
+                if let Some((prev, _, _, _)) = chars.last() {
                     if prev.is_whitespace() { continue; }
                 }
-                chars.push((' ', advance, index));
+                chars.push((' ', advance, first_advance, index));
                 continue;
             }
-            chars.push((ch, advance, index));
+            chars.push((ch, advance, first_advance, index));
         }
-        let mut start_original = chars.first().map(|entry| entry.2).unwrap_or(0);
+        let mut start_original = chars.first().map(|entry| entry.3).unwrap_or(0);
         let mut unit_space = chars.first().map(|entry| entry.0.is_whitespace()).unwrap_or(false);
         let mut width = 0.0f32;
+        let mut first_width = 0.0f32;
         let mut open = false;
         let mut prev: Option<char> = None;
-        for (ch, advance, original) in &chars {
+        for (ch, advance, first_advance, original) in &chars {
             if *ch == '\n' && preserve {
                 if open && *original > start_original {
-                    push_unit(items, &template, run, offset, start_original, *original, width, unit_space, strut);
+                    push_unit(items, &template, run, offset, start_original, *original, width, first_width, unit_space, strut);
                 }
                 let mut forced = template.clone();
                 forced.run = Some(run);
                 forced.start = offset + *original;
                 forced.end = offset + *original;
                 forced.width = 0.0;
+                if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
                 forced.force_break = true;
                 items.push(forced);
                 open = false;
                 width = 0.0;
+                first_width = 0.0;
                 prev = None;
                 start_original = original + 1;
                 unit_space = false;
@@ -1897,21 +1998,24 @@ impl<'a> Engine<'a> {
                 None => false,
             };
             if open && breakable {
-                push_unit(items, &template, run, offset, start_original, *original, width, unit_space, strut);
+                push_unit(items, &template, run, offset, start_original, *original, width, first_width, unit_space, strut);
                 start_original = *original;
                 unit_space = space;
                 width = 0.0;
+                first_width = 0.0;
             } else if !open {
                 start_original = *original;
                 unit_space = space;
                 width = 0.0;
+                first_width = 0.0;
             }
             open = true;
             width += *advance;
+            first_width += *first_advance;
             prev = Some(*ch);
         }
         if open {
-            push_unit(items, &template, run, offset, start_original, total, width, unit_space, strut);
+            push_unit(items, &template, run, offset, start_original, total, width, first_width, unit_space, strut);
         }
     }
 
@@ -1963,6 +2067,12 @@ impl<'a> Engine<'a> {
             _ => font_size * 0.5,
         };
         let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
+        // ::first-line 的行盒 strut（没有首行样式时为 None，沿用基础 strut）。
+        let first_strut = self.first_line_strut(index, font_size);
+        let first_strut_line = first_strut.map(|(height, _, _)| height).unwrap_or(strut);
+        let (first_ascent, first_descent) = first_strut
+            .map(|(_, ascent, descent)| (ascent, descent))
+            .unwrap_or((strut_ascent, strut_descent));
 
         let mut items: Vec<InlineItem> = Vec::new();
         let entries = self.inline_of(index);
@@ -1970,7 +2080,7 @@ impl<'a> Engine<'a> {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only } => {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only, first_line: first_line_opt } => {
                         let offset = (*text_offset).unwrap_or(0);
                         if *advance_only {
                             // 生成内容占位：只推进游标，不发行盒（伪元素盒由判定口径侧直接量）。
@@ -1990,7 +2100,7 @@ impl<'a> Engine<'a> {
                         let natural = natural_line_height.or(*normal_line_height);
                         match (text.as_deref(), units) {
                             (Some(value), Some(list)) if !value.is_empty() => {
-                                self.push_text_units(&mut items, run, value, list, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height);
+                                self.push_text_units(&mut items, run, value, list, first_line_opt.as_ref(), first_strut_line, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height);
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
@@ -2012,6 +2122,20 @@ impl<'a> Engine<'a> {
                                     item.ascent = if sa > 0.0 { sa } else { strut * 0.8 };
                                     item.descent = strut - item.ascent;
                                     item.line_metrics = Some((item.ascent, item.descent));
+                                }
+                                if let Some(first) = first_line_opt.as_ref() {
+                                    let first_item = self.first_text_item(first, first_strut_line);
+                                    let space = item.is_space;
+                                    item.first = Some(FirstLineMetrics {
+                                        width: first.width,
+                                        ascent: if space { first_ascent } else { first_item.ascent },
+                                        descent: if space { first_descent } else { first_item.descent },
+                                        line_metrics: if space {
+                                            Some((first_ascent, first_descent))
+                                        } else {
+                                            first_item.line_metrics
+                                        },
+                                    });
                                 }
                                 item.run = Some(run);
                                 item.start = offset;
@@ -2073,16 +2197,39 @@ impl<'a> Engine<'a> {
         // 装行：单元级贪心。空白单元不参与「这一行是否超宽」，行首行尾的空白要裁掉。
         // group_line_top/group_ascent/group_descent 维护当前行的纵向区间，用来判断当前行
         // 是否与同一 BFC 的 float 外盒相交（float 行盒避让，CSS 2.1 §9.5）。
+        let width_for = |item: &InlineItem, on_first: bool| -> f32 {
+            if on_first {
+                if let Some(first) = &item.first {
+                    return first.width;
+                }
+            }
+            item.width
+        };
+        let line_metrics_for = |item: &InlineItem, on_first: bool| -> (f32, f32) {
+            if on_first {
+                if let Some(first) = &item.first {
+                    return first.line_metrics.unwrap_or((first.ascent, first.descent));
+                }
+            }
+            item.line_metrics.unwrap_or((item.ascent, item.descent))
+        };
+        let ascent_descent_for = |item: &InlineItem, on_first: bool| -> (f32, f32) {
+            if on_first {
+                if let Some(first) = &item.first {
+                    return (first.ascent, first.descent);
+                }
+            }
+            (item.ascent, item.descent)
+        };
         let mut lines: Vec<Vec<usize>> = Vec::new();
         let mut current: Vec<usize> = Vec::new();
         let mut used = 0.0f32;
         let mut pending_gap = 0.0f32;
         let mut first_line = true;
         let mut group_line_top = cy;
-        let mut group_ascent = strut_ascent;
-        let mut group_descent = strut_descent;
-        let note_vertical = |item: &InlineItem, ascent: &mut f32, descent: &mut f32| {
-            let (item_ascent, item_descent) = item.line_metrics.unwrap_or((item.ascent, item.descent));
+        let mut group_ascent = first_ascent;
+        let mut group_descent = first_descent;
+        let note_vertical = |item: &InlineItem, item_ascent: f32, item_descent: f32, ascent: &mut f32, descent: &mut f32| {
             let height = item_ascent + item_descent;
             match item.valign.as_str() {
                 "middle" => {
@@ -2098,7 +2245,9 @@ impl<'a> Engine<'a> {
             }
         };
         for (slot, item) in items.iter().enumerate() {
-            let extra = item.margin_left + item.width + item.margin_right;
+            let base_extra = item.margin_left + item.width + item.margin_right;
+            let first_extra = item.margin_left + width_for(item, true) + item.margin_right;
+            let extra = if first_line { first_extra } else { base_extra };
             if item.force_break {
                 // <br> 自己的盒子落在**本行行尾**（宽 0、高为字体盒）：先把它挂进本行再封行，
                 // 否则它的 rect 停在 (0,0,0,0)，盒对拍恒差一个。
@@ -2106,9 +2255,9 @@ impl<'a> Engine<'a> {
                 if !current.is_empty() {
                     lines.push(std::mem::take(&mut current));
                     group_line_top += group_ascent + group_descent;
-                    group_ascent = strut_ascent;
-                    group_descent = strut_descent;
                 }
+                group_ascent = strut_ascent;
+                group_descent = strut_descent;
                 used = 0.0;
                 pending_gap = 0.0;
                 first_line = false;
@@ -2117,15 +2266,16 @@ impl<'a> Engine<'a> {
             if item.space {
                 // 行首空白：折叠模式下裁掉；pre 模式下它是真实宽度，要保留（影响 x）。
                 if current.is_empty() && !preserve { continue; }
+                let (item_ascent, item_descent) = line_metrics_for(item, first_line);
                 if preserve {
                     used += extra;
                     current.push(slot);
-                    note_vertical(item, &mut group_ascent, &mut group_descent);
+                    note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
                     continue;
                 }
                 pending_gap += extra;
                 current.push(slot);
-                note_vertical(item, &mut group_ascent, &mut group_descent);
+                note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
                 continue;
             }
             let (inset_left, inset_right) = float_line_insets(
@@ -2145,7 +2295,7 @@ impl<'a> Engine<'a> {
                 group_line_top += group_ascent + group_descent;
                 group_ascent = strut_ascent;
                 group_descent = strut_descent;
-                used = extra;
+                used = base_extra;
                 pending_gap = 0.0;
                 first_line = false;
             } else {
@@ -2153,7 +2303,8 @@ impl<'a> Engine<'a> {
                 pending_gap = 0.0;
             }
             current.push(slot);
-            note_vertical(item, &mut group_ascent, &mut group_descent);
+            let (item_ascent, item_descent) = line_metrics_for(item, first_line);
+            note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
         }
         if !current.is_empty() {
             lines.push(current);
@@ -2164,11 +2315,11 @@ impl<'a> Engine<'a> {
         let mut emitted: Vec<LineBox> = Vec::new();
         let mut is_first_line = true;
         for line in &lines {
-            let mut ascent = strut_ascent;
-            let mut descent = strut_descent;
+            let mut ascent = if is_first_line { first_ascent } else { strut_ascent };
+            let mut descent = if is_first_line { first_descent } else { strut_descent };
             for slot in line {
                 let item = &items[*slot];
-                let (item_ascent, item_descent) = item.line_metrics.unwrap_or((item.ascent, item.descent));
+                let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
                 let height = item_ascent + item_descent;
                 match item.valign.as_str() {
                     "middle" => {
@@ -2186,7 +2337,8 @@ impl<'a> Engine<'a> {
             // top/bottom 只贴行盒边缘：行盒本来就够高就不动它，只有装不下才往上/往下长。
             for slot in line {
                 let item = &items[*slot];
-                let height = item.ascent + item.descent;
+                let (item_ascent, item_descent) = ascent_descent_for(item, is_first_line);
+                let height = item_ascent + item_descent;
                 let line_height = ascent + descent;
                 if height <= line_height + 0.01 {
                     continue;
@@ -2207,7 +2359,8 @@ impl<'a> Engine<'a> {
             let mut visible = 0.0f32;
             if first_vis < last_vis {
                 for slot in &line[first_vis..last_vis] {
-                    visible += items[*slot].margin_left + items[*slot].width + items[*slot].margin_right;
+                    let item = &items[*slot];
+                    visible += item.margin_left + width_for(item, is_first_line) + item.margin_right;
                 }
             }
             let aligned = match align.as_str() {
@@ -2290,8 +2443,9 @@ impl<'a> Engine<'a> {
                     cursor += item.width + item.margin_right;
                     continue;
                 }
+                let selected_width = width_for(item, is_first_line);
                 let Some(run_index) = item.run else {
-                    cursor += item.width + item.margin_right;
+                    cursor += selected_width + item.margin_right;
                     continue;
                 };
                 if item.space {
@@ -2301,24 +2455,24 @@ impl<'a> Engine<'a> {
                             // 连续多个空白要**累加**：从 open 的 end 重算会把前面几个空白覆盖掉，
                             // pre-wrap 里连续三个空格只有第一个算进行宽（行也少切两个字）。
                             let (base_end, base_width) = spanned.unwrap_or((end, width));
-                            spanned = Some((base_end + (item.end - item.start), base_width + item.width));
+                            spanned = Some((base_end + (item.end - item.start), base_width + selected_width));
                         }
                     }
-                    cursor += item.width + item.margin_right;
+                    cursor += selected_width + item.margin_right;
                     continue;
                 }
                 match open {
                     Some((run_now, start, end, x, width)) if run_now == run_index => {
                         let (end, width) = spanned.take().unwrap_or((end, width));
-                        open = Some((run_now, start, end + (item.end - item.start), x, width + item.width));
+                        open = Some((run_now, start, end + (item.end - item.start), x, width + selected_width));
                     }
                     _ => {
                         flush(&mut open, &mut emitted, line_top + ascent);
                         spanned = None;
-                        open = Some((run_index, item.start, item.end, cursor, item.width));
+                        open = Some((run_index, item.start, item.end, cursor, selected_width));
                     }
                 }
-                cursor += item.width + item.margin_right;
+                cursor += selected_width + item.margin_right;
             }
             flush(&mut open, &mut emitted, line_top + ascent);
             line_top += line_height;

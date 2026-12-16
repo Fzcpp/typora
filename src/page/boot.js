@@ -87,6 +87,7 @@ async function loadCompat(base, bundle) {
       isDirty: m.isDirty,
       layoutStyleOf: m.layoutStyleOf,
       baseLayoutStyleOf: m.baseLayoutStyleOf,
+      firstLineStyleOf: m.firstLineStyleOf,
       setContainerSize: m.setContainerSize,
       setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
@@ -123,6 +124,7 @@ async function loadCompat(base, bundle) {
     isDirty: dirtyModule.isDirty,
     layoutStyleOf: treeModule.layoutStyleOf,
     baseLayoutStyleOf: treeModule.baseLayoutStyleOf,
+    firstLineStyleOf: treeModule.firstLineStyleOf,
     setContainerSize: treeModule.setContainerSize,
     setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
@@ -478,8 +480,9 @@ export async function startTypora(options = {}) {
     kernel,
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
     measure: (style, text, node, options) => measure.measure(cssStyleOf(style), text, node, options),
-    advances: (style, text, node) => measure.advances(cssStyleOf(style), text, node),
+    advances: (style, text, node, options) => measure.advances(cssStyleOf(style), text, node, options),
     styleOf: styleOfNode,
+    ...(typeof compat.firstLineStyleOf === "function" ? { firstLineStyleOf: compat.firstLineStyleOf } : {}),
     // 容器尺寸回授：登记本趟量到的容器尺寸，变了就失效全树计算样式（后端会重排一趟）。
     ...(hasContainerQueries ? { afterLayout: (layoutRoot) => {
       if (typeof compat.setContainerSize !== "function") return false;

@@ -163,6 +163,7 @@ for (const id of cases) {
           tag: element.tagName.toLowerCase(),
           tagName: element.tagName.toLowerCase(),
           style: golden ? { ...golden.style } : {},
+          ...(golden && golden.firstLineStyle ? { firstLineStyle: golden.firstLineStyle } : {}),
           children: []
         };
         // 度量上下文：文字度量要在这个真实元素的字体上下文里量
@@ -250,7 +251,7 @@ for (const id of cases) {
       const rootNode = build(document.body, "body");
       const request = buildRequest(rootNode, viewport, {
         measure: (style, text, node, options) => measure.measure(style, text, node, options),
-        advances: (style, text, node) => measure.advances(style, text, node)
+        advances: (style, text, node, options) => measure.advances(style, text, node, options)
       });
       const response = kernel.layout(request);
       applyBoxes(rootNode, response);
@@ -296,6 +297,7 @@ for (const id of cases) {
           content: [content.x, content.y, content.w, content.h],
           lines,
           painted: style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity ?? 1) > 0 && box.w * box.h > 0,
+          ...(node.firstLineStyle ? { firstLineStyle: node.firstLineStyle } : {}),
           ...(node.bitmap ? { bitmap: node.bitmap, natural: node.natural } : {}),
           ...(node.matrix ? { matrix: node.matrix, origin: node.origin } : {})
         });
