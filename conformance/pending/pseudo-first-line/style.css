@@ -1,0 +1,5 @@
+/* ::first-line 只改写段落第一行（字号/行高/字重/颜色）：首行字号变大既改断行点也改行盒高度，
+   后续行位置随之变化。单一面板只考 ::first-line，不混 marker。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 22px/32px sans-serif; }
+.lead { width: 640px; margin: 24px; font: 22px/32px sans-serif; color: #8fa3b8; }
+.lead::first-line { color: #ff9f43; font-size: 36px; line-height: 46px; font-weight: 700; }
