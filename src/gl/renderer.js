@@ -1179,8 +1179,16 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 图层的 alpha 会被再乘一次 srcA（.72 变成 .52，贴回后整片偏亮）。
   let layerMode = false;
   const applyBlend = () => {
-    if (layerMode) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    // 图层与直绘（directPresent）目标都会被当预乘纹理再合成：RGB 按 SRC_ALPHA 预乘的同时，
+    // alpha 必须累加真实覆盖率（ONE, ONE_MINUS_SRC_ALPHA）。普通 blendFunc 会把 alpha 算成
+    // srcA² + dstA(1-srcA)：直绘模式下 live 图元（如皇战 .elixir-bar 的 i 半透明底）alpha 偏低、
+    // 场景透出过多，而 scoped 布局帧全静态走段图层却是正确 alpha——半透明底框因此每秒闪一次。
+    // 回退开关：__typoraDisableDirectPremultBlend=true 恢复旧混合。
+    if (layerMode || (directPresent && globalThis.__typoraDisableDirectPremultBlend !== true)) {
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
   };
   // 纹理单元分配：typora 最多同时用 2 个单元。直绘共用上下文时避开 three
   // 当前材质/阴影使用的低单元；设备 GL 层可能把绑定对象读成 null，快照恢复
