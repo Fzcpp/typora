@@ -1,0 +1,9 @@
+/* clip-path 形状裁剪与 CSS filter 函数链：① circle 裁掉四角；② inset(... round) 裁出圆角内框；
+   ③ filter 链改色（grayscale + brightness）；④ 同元素叠 clip-path + filter。纯色块/渐变块，不依赖文字度量。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 12px; padding: 16px; }
+.tile { width: 176px; height: 180px; }
+.clip-circle { background: linear-gradient(135deg, #2d6cdf, #56ccf2); clip-path: circle(50% at 50% 50%); }
+.clip-inset { background: linear-gradient(135deg, #ff9f43, #e04343); clip-path: inset(20px 28px round 36px); }
+.filter-chain { background: #ff9f43; filter: grayscale(1) brightness(1.25); }
+.clip-filter { background: #2fbf71; clip-path: circle(42% at 50% 50%); filter: hue-rotate(120deg) saturate(1.5); }
