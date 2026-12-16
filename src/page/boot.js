@@ -20,6 +20,7 @@ import { resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
 import { createBackgroundImageRegistry } from "./background-images.js";
 import { inflateGzip } from "./inflate.js";
+import { createGameScriptRunner } from "./script-runner.js";
 
 /**
  * 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。
@@ -1403,11 +1404,13 @@ export async function startTypora(options = {}) {
     if (runGame) {
       runPromise = runGame(scope);
     } else {
-      // 网页版兜底：普通 Function（不用 AsyncFunction，SWC 转译后取不到真 AsyncFunction；
-      // 构造不用 spread-new，转译 _construct 在小游戏 JSVM 返回对象）。游戏 bundle
-      // 是 IIFE、无顶层 await，同步构造等价。小游戏真机走上面的 runGame 静态入口。
-      const run = new Function(names.join(","), source);
-      runPromise = run(...names.map((name) => scope[name]));
+      // 网页版：普通 bundle 继续用 Function 同步执行（参数遮蔽 compat 全局）；含顶层 await
+      // 的 ESM 风格 bundle（metro-dash）Classic Function 解析失败时回退 AsyncFunction，
+      // 仍在同一参数作用域内运行且保留 await 前的同步时序（见 script-runner.js）。
+      // 小游戏真机走上面的 runGame 静态入口，不经过这里。
+      const runner = createGameScriptRunner(source, names);
+      if (runner.mode === "async") console.log("[typora] 游戏脚本含顶层 await：改用 AsyncFunction 作用域执行");
+      runPromise = runner.run(...names.map((name) => scope[name]));
     }
   } catch (error) {
     globalThis.__typoraError = error;
