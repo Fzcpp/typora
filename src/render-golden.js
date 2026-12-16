@@ -255,11 +255,12 @@ const resolveMaskTexture = (descriptor) => {
   return descriptor.texture;
 };
 
-const paintBackdrop = (item) => {
+// backdrop-filter 半径（0=无）：交给 renderer.draw 在元素组内、背景之前绘制。
+const backdropRadiusOf = (item) => {
   const raw = item.style.backdropFilter || item.style.WebkitBackdropFilter;
-  if (!raw || !/blur\(/i.test(String(raw))) return;
+  if (!raw || !/blur\(/i.test(String(raw))) return 0;
   const radius = Number.parseFloat(String(raw).replace(/^[^(]*\(/, ""));
-  if (Number.isFinite(radius) && radius > 0) renderer.backdropBlur(item.geometry, radius, item.style);
+  return Number.isFinite(radius) && radius > 0 ? radius : 0;
 };
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
@@ -385,18 +386,16 @@ for (const item of items) {
 // 阶段 3/4：**非定位**块级后代的背景与边框（含图片、阴影），不含文字。
 for (const item of items) {
   if (item.positioned || item.inlineLevel || item.atomic) continue;
-  paintBackdrop(item);
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: backdropRadiusOf(item) })) drawn += 1;
 }
 // 阶段 5：非定位的行内层背景/边框 + 所有非定位文字，按树序。
 for (const item of items) {
   if (item.positioned) continue;
   const bitmap = item.bitmap;
-  paintBackdrop(item);
   renderer.setClip(item.clipChain);
   if (item.inlineLevel || item.atomic) {
-    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true })) drawn += 1;
+    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: backdropRadiusOf(item) })) drawn += 1;
   } else if (item.glyphs) {
     renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true });
   }
@@ -404,9 +403,8 @@ for (const item of items) {
 // 阶段 8：定位盒（含它内部的普通流内容），背景 + 文字一起画，压在文字之上。
 for (const item of items) {
   if (!item.positioned) continue;
-  if (!item.textOnly) paintBackdrop(item);
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { skipBox: item.textOnly === true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { skipBox: item.textOnly === true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: item.textOnly ? 0 : backdropRadiusOf(item) })) drawn += 1;
 }
 
 // 整帧在离屏 FBO 里，截图前贴到屏幕。
