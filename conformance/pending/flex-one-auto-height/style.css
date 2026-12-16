@@ -1,0 +1,12 @@
+* { box-sizing: border-box; }
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 14px/20px Arial, sans-serif; }
+.modal { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; gap: 40px; }
+.sheet { display: flex; flex-direction: column; width: 360px; max-height: 90vh; background: #e8eef5; border: 1px solid #334155; }
+.sheet-head { padding: 14px 18px 10px; border-bottom: 1px solid #8899aa; color: #12324a; font: 700 16px/24px Arial, sans-serif; }
+.sheet-body { flex: 1; min-height: 0; padding: 12px 18px 16px; overflow: auto; background: #d6e2ee; }
+.set-row { height: 32px; padding-left: 10px; background: #f5f8fb; color: #12324a; font: 13px/32px Arial, sans-serif; }
+.set-row + .set-row { margin-top: 8px; }
+.sheet-foot { padding: 10px 18px 12px; border-top: 1px solid #8899aa; color: #12324a; font: 13px/20px Arial, sans-serif; }
+.panel { display: flex; flex-direction: column; width: 200px; background: #1d2733; }
+.panel-actions { display: flex; flex-direction: column; gap: 8px; }
+.btn { flex: 1; min-width: 130px; padding: 10px 14px; border-radius: 8px; background: #3b82f6; color: #fff; font: 700 14px/20px Arial, sans-serif; text-align: center; }
