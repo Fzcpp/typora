@@ -1283,11 +1283,18 @@ function backgroundTiles(rect, size, position, repeat) {
   return tiles;
 }
 
-function parseShadow(text, currentColor) {
+const SHADOW_COLOR_RE = /(rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8}|\bcurrentcolor\b)/i;
+// 判定路径（runtime 表）吃 Chrome 计算值：color-mix() 展开成 color(srgb r g b / a)。
+// 不识别 color() 时颜色退回不透明黑，颜色里的数字还会被当成长度（#160）。
+const SHADOW_COLOR_FUNCTION_RE = /(color\([^)]*\)|rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8}|\bcurrentcolor\b)/i;
+
+export function parseShadow(text, currentColor) {
   const source = String(text || "");
   // currentColor 在这里兜底：编译器/兼容层若原样烘出字面量，也要用本节点的 color
   // 解析，而不是退回不透明黑（#67 的真黑点是黑色阴影盖住绿色核心）。
-  const colorMatch = /(rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8}|\bcurrentcolor\b)/i.exec(source);
+  // 回退开关：__typoraDisableShadowColorFunction=true 恢复旧解析（不认 color()）。
+  const colorPattern = globalThis.__typoraDisableShadowColorFunction === true ? SHADOW_COLOR_RE : SHADOW_COLOR_FUNCTION_RE;
+  const colorMatch = colorPattern.exec(source);
   let color = colorMatch ? colorMatch[1] : "rgb(0, 0, 0)";
   if (/^currentcolor$/i.test(color)) color = currentColor || "rgb(0, 0, 0)";
   const inset = /\binset\b/.test(source);
@@ -1297,7 +1304,7 @@ function parseShadow(text, currentColor) {
   return { color, ox, oy, blur, spread, inset };
 }
 
-function parseShadows(value, currentColor) {
+export function parseShadows(value, currentColor) {
   const text = String(value || "").trim();
   if (!text || text === "none") return [];
   return splitTopLevel(text).map((part) => parseShadow(part, currentColor));
