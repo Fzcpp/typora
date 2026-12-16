@@ -1,0 +1,8 @@
+/* box-shadow 颜色含 color-mix(var(--c))：① .die 176×176 亮青块 + 大模糊光晕；
+   ② .dot 14×10 小圆角点（brick 图鉴形态）+ 45% 混色光晕；③ .ctl 纯色对照（同阴影形状 rgba 直写）。
+   试点 diff 约 1.32%，实跑确认阈值。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 48px; padding: 32px; align-items: flex-start; }
+.die { --c: #22d3ee; width: 176px; height: 176px; background: var(--c); box-shadow: 0 0 32px color-mix(in srgb, var(--c) 45%, transparent); }
+.dot { --c: #ff9f43; width: 14px; height: 10px; background: var(--c); box-shadow: 0 0 10px color-mix(in srgb, var(--c) 45%, transparent); }
+.ctl { width: 176px; height: 176px; background: #22d3ee; box-shadow: 0 0 32px rgba(34,211,238,.45); }
