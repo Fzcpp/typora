@@ -4390,7 +4390,9 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
             let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
             let grow = self.resolved_px_key(kid, "flexGrow", 0.0, kid_font);
-            let shrink = self.resolved_px_key(kid, "flexShrink", 1.0, kid_font);
+            // 缺省 flex-shrink 是 CSS 初值 1（resolved_px_key 的 1.0 只是百分比 basis，
+            // 属性缺省时会落到 unwrap_or(0.0)，定宽 flex 子项因此不收缩）。
+            let shrink = self.length_key(kid, "flexShrink", 1.0, kid_font).unwrap_or(1.0);
             let basis_raw = self.raw(kid, "flexBasis");
             let basis = if main_extent > 0.0 { style::resolved(&basis_raw, main_extent, kid_font) } else { style::length(&basis_raw) };
             let size_css = if row_axis {
