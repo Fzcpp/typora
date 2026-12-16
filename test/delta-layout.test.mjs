@@ -206,3 +206,54 @@ test('持久 session：删节点与加节点后增量结果与全量一致', () 
   freshLayout(fresh.body);
   assert.deepEqual(collectBoxes(t.body), collectBoxes(fresh.body));
 });
+
+test('浮动行盒避让：左/右 float 旁文本逐行缩进，越过底边后恢复整宽', () => {
+  // 与 conformance/pending/float-inline-wrap 同几何：480px 容器、24px/32px 文本、
+  // 140px 浮动块 + 16px 下/侧 margin（外盒 156×156）。
+  const measure24 = (style, text) => {
+    const value = text == null ? '' : String(text);
+    const width = Array.from(value).length * 24;
+    return {
+      width, ascent: 24, descent: 8, strutAscent: 24, normalLineHeight: 32, xHeight: 12,
+      trimWidth: width, spaceWidth: 12, lineAscent: 24, lineBoxHeight: 32
+    };
+  };
+  const advances24 = (style, text) => Array.from(String(text || '')).map(() => 24);
+  const layoutWith = (root) => {
+    const response = kernel.layout(buildRequest(root, { width: 800, height: 600 }, { measure: measure24, advances: advances24 }));
+    applyBoxes(root, response);
+  };
+  const text = '字'.repeat(100);
+  for (const side of ['left', 'right']) {
+    const para = node('p', { display: 'block', fontSize: '24px', lineHeight: '32px' }, [], textOf(text));
+    const thumb = node('div', {
+      display: 'block', float: side, width: '140px', height: '140px',
+      marginTop: '0px',
+      marginRight: side === 'left' ? '16px' : '0px',
+      marginBottom: '16px',
+      marginLeft: side === 'left' ? '0px' : '16px'
+    });
+    const tail = node('div', { display: 'block', height: '20px' });
+    const wrap = node('div', {
+      display: 'block', width: '480px',
+      marginTop: '16px', marginRight: '16px', marginBottom: '16px', marginLeft: '16px'
+    }, [thumb, para, tail]);
+    const body = node('body', {
+      display: 'block', marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px', fontSize: '16px'
+    }, [wrap]);
+    layoutWith(body);
+    assert.deepEqual([para.layout.x, para.layout.y, para.layout.w, para.layout.h], [16, 16, 480, 224], side + ' float：段落应为 7 行高 224');
+    assert.equal(para.lines.length, 7, side + ' float：应有 7 个行盒');
+    const lineX = side === 'left' ? 172 : 16;
+    for (let index = 0; index < 5; index += 1) {
+      assert.equal(para.lines[index].x, lineX, side + ' float：第 ' + (index + 1) + ' 行起点应避让');
+      assert.equal(para.lines[index].width, 312, side + ' float：第 ' + (index + 1) + ' 行宽应为 13 字');
+    }
+    assert.equal(para.lines[5].x, 16, side + ' float：第 6 行恢复整宽起点');
+    assert.equal(para.lines[5].width, 480, side + ' float：第 6 行恢复整宽');
+    assert.equal(para.lines[6].x, 16);
+    assert.equal(para.lines[6].width, 360);
+    assert.deepEqual([tail.layout.x, tail.layout.y], [16, 240], side + ' float：色条应停在段落真实底边之后');
+  }
+});
+
