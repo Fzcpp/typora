@@ -1,4 +1,4 @@
-> **当前状态（2026-12-16）**：基线 **141/141** 用例通过；探针官 E1 新增 #149 `line-clamp-full-ellipsis` 单例 PASS（未复跑全量）；已登记 142 例，新增用例从 `next = 150` 开始编号（#148 预留给待修的 `float-inline-wrap`，见 `conformance/pending/float-inline-wrap/`）。运行时表 141/141，单测 182/182，完整性能门 27/27；动态门（layout 29/29、render 21/21、input 7/7、touch-scroll 3/3）单独运行。
+> **当前状态（2026-12-16）**：基线 **141/141** 用例通过；探针官 E1 新增 #149 `line-clamp-full-ellipsis` 单例 PASS（未复跑全量）；#148 `float-inline-wrap` 由布局内核修复（行盒避让 float）后从 pending 转正，`conformance-typora --only=float-inline-wrap,float-wrap` **2/2 PASS**（#148 paint 0.00% / 连通块 0px / 墨重 3.9% / 盒 0/5；#33 `float-wrap` 无回归 0.00% / 0px / 0.0% / 盒 0/5，均未复跑全量），`runtime-layout` 两例各 1/1 通过。已登记 **143** 例，新增用例从 `next = 150` 开始编号。本轮 `npm test` 199/199、`cargo test` 2 passed；完整性能门 27/27 为历史快照；动态门（layout 29/29、render 21/21、input 7/7、touch-scroll 3/3）单独运行。
 > 新增 #147 `elixir-bar-charge`：皇战圣水条逐格充能进度。首跑红（paint 1.25% / blob 1054px）；配套修了 `compat/src/css/compile.js` 的两个根因（无 `content` 的后继伪元素规则伪造 `content:none` 冲掉前一条、样式表未声明的运行时自定义属性带兜底时被编译期烘焙）、`compat/src/css/transform.js` 把合法 `scaleX(0)` 兜成 1，以及 `tools/golden.mjs` / `tools/runtime-layout.mjs` 对伪元素 transform 矩阵的漏采；单测增至 182 项。
 > 本轮把 5 个机制缺口里的 4 个补齐并转正：`grid-auto-fill`（span 起点的网格跨度）、`text-decorations`（GL 装饰线 + text-shadow + stroke）、`opacity-group-transform`（组透明度隔离）、`inline-text-align-element`（block 容器里的裸 inline 元素居中）。`flex-column-text-ink` 复核为 LCD 次像素 AA 的判定口径盲区，留在 `pending/` 作为观察，不登记。
 > 另外，判定集读的是 Chrome 展开后的 computedStyle，覆盖不到 authored 网格语法；`test/grid-authored.test.mjs` 与 `test/grid-named-flow.test.mjs` 直接喂 `repeat(auto-fill/auto-fit)`、`grid-template-areas`、`grid-auto-flow`、`justify-self` 等 authored CSS。
@@ -13,6 +13,7 @@
 > 新增 #143 `glyph-mixed-tint`；#144 `line-height-edge-probe` 与 #145 `mixed-font-linebox` 从 pending 转正（运行时布局与出图均通过），配套修复 `line-height:0`、`line-height:normal` 的主字体 strut、混排行内盒/空格行高与 `<br>` 基线；`flex-column-text-ink` 仍留在 pending 作为 LCD 次像素 AA 观察。
 > 新增 #146 `flex-button-zfill`：负 z-index 填充伪元素必须落在本元素背景之后、自身文字/内联内容之前；`src/page/scene.js` 与 `src/render-golden.js` 都把这类元素的文字拆成独立文字趟，kernel `<button>` 的垂直居中兜底不再覆盖 flex/inline-flex 布局。顺带修 `compat` 的 `innerHTML` 片段解析：void 标签（`img`/`br` 等）与嵌套标签此前会被后一个关闭标签吞掉（`<img src><i>` 变成带 img 属性的 `<I>`），皇战标题页卡组预览图标因此缺失。
 > 新增 #149 `line-clamp-full-ellipsis`（探针官 E1）：宽 180px / 24px、`-webkit-line-clamp: 2` 且末行排满——Chrome 先丢掉末行最后一字再补 `…`。渲染路径 `src/text/glyphs.js` 的 `fit()` 已实现「最长前缀 + …」截断，本例单例 PASS（paint 0.00% / 连通块 0px / 墨重 4.4% / 盒 0/9）；原先「还没做」里的 line-clamp 条目已过时并移除。
+> 新增 #148 `float-inline-wrap`（原 `conformance/pending/float-inline-wrap` 转正，布局官 2026-12-16）：左 float 140×140 + margin-right/bottom 16 旁的 24px/32px 文本行盒按行避让（前 5 行 x=172 / 宽 312，第 6 行恢复整宽 480，段落高 224、色条 y=240）；内核 `layout-kernel/src/layout.rs` 增加 float exclusion 行盒避让并重建 wasm；`conformance-typora --only=float-inline-wrap,float-wrap` 2/2 PASS（#148 paint 0.00% / 连通块 0px / 墨重 3.9% / 盒 0/5；#33 无回归）。
 >
 
 # 机制判定集（conformance suite）
@@ -188,7 +189,6 @@ CSS 用例靠几何和像素直接说话，DOM/事件这类接口没有「形状
 
 还没做、但已知会影响真实页面的：
 
-- 浮动的**行盒环绕**：浮动盒会让后续块的行盒避开它，这一版只做了浮动盒并排与 `clear`；#148 `float-inline-wrap`（2026-12-16，探针官 E1）已在 `conformance/pending/float-inline-wrap/` 复现：前 5 行不避让 float，段落盒高 224→160、色条上移 64px（paint 3.73% / 盒 4/5 Δ64 / text 1）；
 - `colspan`/`rowspan`、`border-collapse`、`table-layout: fixed`、`caption`；
 - 静态父级里的绝对定位盒不会被提升到最近的层叠上下文（见绘制阶段边界）；
 - `::marker`、`::placeholder`、`::first-line` 这类改写内容的伪元素；

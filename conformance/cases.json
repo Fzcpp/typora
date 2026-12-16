@@ -738,6 +738,11 @@
       "added": "2026-12-16"
     },
     {
+      "number": 148,
+      "id": "float-inline-wrap",
+      "added": "2026-12-16"
+    },
+    {
       "number": 149,
       "id": "line-clamp-full-ellipsis",
       "added": "2026-12-16"
