@@ -11,6 +11,7 @@
  */
 
 import { specificityOf, compareCascade } from '../css/selector.js';
+import { mediaMatches } from '../css/media.js';
 import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel } from '../css/values.js';
 import { parseFontShorthand } from './text.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
@@ -1241,6 +1242,62 @@ let ACTIVE_RULES = [];
 // 而不是每个节点都遍历整份样式表。只对 ACTIVE_RULES 生效，传入自定义规则数组时仍走全量扫描。
 let ACTIVE_RULE_INDEX = { universal: [], byId: new Map(), byClass: new Map(), byTag: new Map() };
 const ACTIVE_RULE_POSITIONS = new WeakMap();
+
+// 实时媒体环境：@media 规则带条件元数据进产物，级联按这里的环境过滤；
+// 视口/环境变化时清空查询缓存，并由调用方（boot/shim）失效整树计算样式。
+let MEDIA_VIEWPORT = { width: null, height: null };
+let MEDIA_ENV = { reducedMotion: false, colorScheme: 'light', pointerCoarse: false, devicePixelRatio: 1 };
+let MEDIA_QUERY_CACHE = new Map();
+const mediaDimension = (value, fallback) => {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
+};
+
+/** 更新运行时媒体环境（视口尺寸 + 媒体特性）；返回是否发生变化。 */
+export function setMediaEnvironment(viewport = {}, env = {}) {
+  const width = mediaDimension(viewport.width ?? viewport.windowWidth ?? viewport.screenWidth, MEDIA_VIEWPORT.width);
+  const height = mediaDimension(viewport.height ?? viewport.windowHeight ?? viewport.screenHeight, MEDIA_VIEWPORT.height);
+  const pointerCoarse = env.pointerCoarse == null ? MEDIA_ENV.pointerCoarse : env.pointerCoarse === true;
+  const reducedMotion = env.reducedMotion == null ? MEDIA_ENV.reducedMotion : env.reducedMotion === true;
+  const colorScheme = env.colorScheme == null ? MEDIA_ENV.colorScheme : String(env.colorScheme);
+  const ratio = Number(env.devicePixelRatio);
+  const devicePixelRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : MEDIA_ENV.devicePixelRatio;
+  const changed = width !== MEDIA_VIEWPORT.width
+    || height !== MEDIA_VIEWPORT.height
+    || pointerCoarse !== MEDIA_ENV.pointerCoarse
+    || reducedMotion !== MEDIA_ENV.reducedMotion
+    || colorScheme !== MEDIA_ENV.colorScheme
+    || Math.abs(devicePixelRatio - MEDIA_ENV.devicePixelRatio) > 1e-6;
+  if (!changed) return false;
+  MEDIA_VIEWPORT = { width, height };
+  MEDIA_ENV = { reducedMotion, colorScheme, pointerCoarse, devicePixelRatio };
+  MEDIA_QUERY_CACHE = new Map();
+  return true;
+}
+
+/** 当前规则是否命中实时媒体环境；没有 media 元数据的规则恒真。 */
+export function ruleMediaMatches(rule) {
+  const media = rule && rule.media;
+  if (!media) return true;
+  const queries = Array.isArray(media) ? media : [media];
+  if (!queries.length) return true;
+  const key = queries.join('\u0001');
+  if (MEDIA_QUERY_CACHE.has(key)) return MEDIA_QUERY_CACHE.get(key);
+  const options = {
+    viewport: MEDIA_VIEWPORT,
+    reducedMotion: MEDIA_ENV.reducedMotion,
+    colorScheme: MEDIA_ENV.colorScheme,
+    pointerCoarse: MEDIA_ENV.pointerCoarse,
+    devicePixelRatio: MEDIA_ENV.devicePixelRatio
+  };
+  let matched = true;
+  for (const query of queries) {
+    if (!mediaMatches(query, options)) { matched = false; break; }
+  }
+  MEDIA_QUERY_CACHE.set(key, matched);
+  return matched;
+}
+
 function addRuleToIndexBucket(bucket, key, rule) {
   let list = bucket.get(key);
   if (!list) { list = []; bucket.set(key, list); }
@@ -1360,6 +1417,7 @@ export function declaresProperty(node, property) {
   const own = node.style ? node.style[property] : undefined;
   if (own != null && own !== '') return true;
   for (const rule of ACTIVE_RULES) {
+    if (rule.media && !ruleMediaMatches(rule)) continue;
     if (!rule.style || rule.style[property] == null || rule.style[property] === '') continue;
     if (matches(node, rule.selector)) return true;
   }
@@ -1719,6 +1777,7 @@ function syncPseudo(host, which) {
   const matched = [];
   for (const rule of ACTIVE_PSEUDO_RULES) {
     if (rule.pseudo !== which) continue;
+    if (rule.media && !ruleMediaMatches(rule)) continue;
     if (!matches(host, rule.selector)) continue;
     matched.push(cascadeOrder(rule));
   }
@@ -2374,6 +2433,7 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   const matched = [];
   const candidates = rules === ACTIVE_RULES ? candidateRulesForNode(node) : rules;
   for (const rule of candidates) {
+    if (rule.media && !ruleMediaMatches(rule)) continue;
     if (rule.container && !containerRuleMatches(node, rule.container, rules, variables)) continue;
     if (!matches(node, rule.selector)) continue;
     matched.push(cascadeOrder(rule));

@@ -27,7 +27,6 @@ import {
   classify
 } from './properties.js';
 import { normalizeSelector, splitPseudoElement, specificityOf, compareCascade } from './selector.js';
-import { mediaMatches } from './media.js';
 import {
   splitTopLevel, coerceLength, coerceNumber, parseBox, parseBorderShorthand,
   parseShadow, parseShadowLayers, parseBackground, parseContent, isMathExpression, evaluateMath,
@@ -417,20 +416,30 @@ export function compileCSS(source, options = {}) {
   };
 
   let containerContext = null;
+  // @media 条件按源序堆栈保留（嵌套即同时满足）；不按构建视口求值丢弃。
+  const mediaStack = [];
+  const currentMedia = () => (mediaStack.length
+    ? (mediaStack.length === 1 ? mediaStack[0] : mediaStack.slice())
+    : null);
   const handleBlock = (selectorText, body, media) => {
     const trimmed = selectorText.trim();
     if (!trimmed) return;
     if (trimmed.startsWith('@')) {
       const name = /^@([\w-]+)/.exec(trimmed)?.[1]?.toLowerCase() || 'rule';
-      report(trimmed.split('{')[0].trim(), '@rule', `@${name} rules are not compiled`, 'at-rule');
       if (name === 'keyframes') {
+        report(trimmed.split('{')[0].trim(), '@rule', `@${name} rules are not compiled`, 'at-rule');
         const label = trimmed.replace(/^@keyframes\s+/i, '').trim();
         keyframes[label] = parseKeyframes(body);
         return;
       }
       if (name === 'media') {
-        if (mediaMatches(trimmed.replace(/^@media\s+/i, ''), options)) {
+        // 媒体条件运行时才知道（实时视口/窗口尺寸）：规则带条件元数据进产物，
+        // 运行时级联按实时环境过滤，视口变化时失效重算（见 tree.js）。
+        const query = trimmed.replace(/^@media\s+/i, '').trim();
+        if (query) {
+          mediaStack.push(query);
           walkBlocks(body, { block: handleBlock, statement: () => {} });
+          mediaStack.pop();
         }
         return;
       }
@@ -453,6 +462,7 @@ export function compileCSS(source, options = {}) {
         }
         return;
       }
+      report(trimmed.split('{')[0].trim(), '@rule', `@${name} rules are not compiled`, 'at-rule');
       return; // font-face, page, layer ... intentionally skipped
     }
 
@@ -571,6 +581,7 @@ export function compileCSS(source, options = {}) {
             ? pseudoStyle.content
             : parseContent(pseudoStyle.content))
           : undefined;
+        const mediaCondition = currentMedia();
         const entry = {
           selector: split.selector,
           pseudo: split.pseudo,
@@ -580,6 +591,7 @@ export function compileCSS(source, options = {}) {
           ...(hasContent ? { content } : {}),
           counters: { increment: [...counters.increment], reset: [...counters.reset] },
           important: importantRule,
+          ...(mediaCondition ? { media: mediaCondition } : {}),
           ...(containerContext ? { container: containerContext } : {}),
           ...(motion ? { motion } : {}),
           ...(Object.keys(ruleVars).length ? { vars: ruleVars } : {})
@@ -590,12 +602,14 @@ export function compileCSS(source, options = {}) {
         return;
       }
       const selector = normalizeSelector(rawSelector);
+      const mediaCondition = currentMedia();
       rules.push({
         selector,
         specificity: specificityOf(rawSelector),
         order: entryOrder,
         style: sourceStyle,
         important: importantRule,
+        ...(mediaCondition ? { media: mediaCondition } : {}),
         ...(containerContext ? { container: containerContext } : {}),
         // Motion is metadata, never a coerced geometry/paint value.
         ...(motion ? { motion } : {}),

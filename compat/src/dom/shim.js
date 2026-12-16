@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, noteKeyboardInput, resolveComputedStyle, INITIAL_STYLE, defaultDisplay
+  UINode, setActiveElementHook, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, INITIAL_STYLE, defaultDisplay
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -323,6 +323,13 @@ export function installDomShim(platform, root, options = {}) {
   const rules = options.rules || root.styleRules || [];
   const variables = options.variables || {};
   const pseudoRules = options.pseudoRules || [];
+  const mediaEnv = {
+    reducedMotion: options.reducedMotion === true,
+    colorScheme: options.colorScheme || 'light',
+    pointerCoarse: info.pointerCoarse === true,
+    devicePixelRatio: live.pixelRatio
+  };
+  setMediaEnvironment({ width: live.width, height: live.height }, mediaEnv);
 
   const windowListeners = new Map();
   const documentListeners = new Map();
@@ -466,6 +473,7 @@ export function installDomShim(platform, root, options = {}) {
       computed = { ...INITIAL_STYLE };
       for (const rule of pseudoRules) {
         if (rule.pseudo !== base) continue;
+        if (rule.media && !ruleMediaMatches(rule)) continue;
         if (!target.matches?.(rule.selector)) continue;
         Object.assign(computed, rule.style);
       }
@@ -501,9 +509,9 @@ export function installDomShim(platform, root, options = {}) {
     const listeners = new Set();
     const evaluate = () => mediaMatches(query, {
       viewport: { width: live.width, height: live.height },
-      reducedMotion: options.reducedMotion,
-      colorScheme: options.colorScheme,
-      pointerCoarse: info.pointerCoarse,
+      reducedMotion: mediaEnv.reducedMotion,
+      colorScheme: mediaEnv.colorScheme,
+      pointerCoarse: mediaEnv.pointerCoarse,
       devicePixelRatio: live.pixelRatio
     });
     const list = {
@@ -969,6 +977,20 @@ export function installDomShim(platform, root, options = {}) {
     if (viewport.width != null) live.width = viewport.width;
     if (viewport.height != null) live.height = viewport.height;
     if (viewport.pixelRatio != null) live.pixelRatio = viewport.pixelRatio;
+    if (viewport.reducedMotion != null) mediaEnv.reducedMotion = viewport.reducedMotion === true;
+    if (viewport.colorScheme != null) mediaEnv.colorScheme = String(viewport.colorScheme);
+    const mediaChanged = setMediaEnvironment({ width: live.width, height: live.height }, mediaEnv);
+    if (mediaChanged && root) {
+      // @media 命中集合变了：清整树计算样式缓存（含 html 祖先）并标布局源，下一帧按新环境重算/重排。
+      try {
+        let top = root;
+        while (top && top.parentElement && typeof top.parentElement.invalidateComputed === 'function') top = top.parentElement;
+        top._computed = null;
+        top._computedTouched = true;
+        if (typeof top.invalidateComputed === 'function') top.invalidateComputed();
+        if (typeof root.markDirty === 'function') root.markDirty('layout');
+      } catch { /* 自定义根可能缺失效接口 */ }
+    }
     windowObject.dispatchEvent({ type: 'resize', width: live.width, height: live.height });
   };
 
