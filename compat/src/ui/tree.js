@@ -597,6 +597,23 @@ export class Style {
         if (typeof prop === 'symbol') { target[prop] = value; return true; }
         const key = stylePropKey(prop);
         if (globalThis.__styleTrace && (key === 'width' || key === 'height') && String(value) === '10') { globalThis.__styleTrace.push(target.node.tagName + '#' + (target.node.id || '') + '.' + key + '=' + value + ' :: ' + String(new Error().stack).split('\n').slice(1, 5).join(' | ')); }
+        // 运行时背景图扫描只需要知道「这个节点内联写过 url(...)」；把判断放在
+        // setter 里，扫描时就不必为 185 个节点逐个走 style Proxy（首帧冷路径 ~6ms）。
+        if (key === 'backgroundImage' || key === 'background') {
+          target.node._inlineBackground = String(value == null ? '' : value).includes('url(');
+        }
+        // 同名内联样式重复写同一个值在浏览器里是空操作：不重建声明、不触发样式失效，
+        // 也不重启 transition。游戏 HUD 往往每帧无条件 setProperty('--p', 相同值)
+        // （如皇战 10 段圣水条只有正在充能的一段在变）：旧实现每次都 markDirty +
+        // invalidateComputed，导致每帧多出 9 个源 / 18 个 item 的重收。
+        // 例外：boot 期由规则拍平进 style 的键仍要转成真内联（与浏览器一致）；
+        // TRANSITION_ANIMATABLE 键维持旧路径，避免重启或抑制进行中的 CSS transition。
+        if (globalThis.__typoraDisableStyleNoopSkip !== true
+          && !TRANSITION_ANIMATABLE.has(key)
+          && key in target._values && target._values[key] === value
+          && !(target.node._bootRuleKeys && target.node._bootRuleKeys.has(key))) {
+          return true;
+        }
         // A transition starts from the *computed* value before the change, not
         // from the old inline declaration. Only runtime writes (after the first
         // cascade resolution) can transition; boot's baseline is static.
@@ -605,11 +622,6 @@ export class Style {
           : null;
         const from = spec ? layoutStyleOf(target.node)[key] : undefined;
         target._values[key] = value;
-        // 运行时背景图扫描只需要知道「这个节点内联写过 url(...)」；把判断放在
-        // setter 里，扫描时就不必为 185 个节点逐个走 style Proxy（首帧冷路径 ~6ms）。
-        if (key === 'backgroundImage' || key === 'background') {
-          target.node._inlineBackground = String(value == null ? '' : value).includes('url(');
-        }
         // 运行时写入就是真内联：boot 期由规则派生出来的同一个键，从此按内联算。
         target.node._bootRuleKeys?.delete(key);
         target.node.markDirty(ACTIVE_LAYOUT_PROPS.has(key) ? 'layout' : 'paint');

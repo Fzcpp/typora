@@ -24,7 +24,7 @@
 
 ## 4. 动态样式、文本、类名更新路径
 
-- **已落地**：B-P1-3 布局属性分类补全（`LAYOUT_PROPS` 对齐内核读取键）、`Style.removeProperty`/`removeAttribute` 与 setter 分类一致；结构选择器按能力收敛失效；textContent 同宽/文本替换失效收敛；CSS 右端复合选择器规则索引；简单选择器缓存随 id/class/结构/伪元素变化失效。
+- **已落地**：B-P1-3 布局属性分类补全（`LAYOUT_PROPS` 对齐内核读取键）、`Style.removeProperty`/`removeAttribute` 与 setter 分类一致；结构选择器按能力收敛失效；textContent 同宽/文本替换失效收敛；CSS 右端复合选择器规则索引；简单选择器缓存随 id/class/结构/伪元素变化失效；同名内联样式同值重复写为空操作（`Style` Proxy setter 跳过标脏/失效，回退开关 `__typoraDisableStyleNoopSkip`；皇战对战 collect 中位 2.1→0.7ms，见 PERFORMANCE.md T13 轮）。
 - **仍未完成**：报告 B-P1 系列中仍有未逐条闭环/未重新对照的失效路径；动态样式缓存的更广覆盖、运行时真实页面的属性分类核对仍需继续。
 - **证据**：Round 1、Round 5、Round 19–20、Round 24 日志；完整门 unit 140/140。
 
