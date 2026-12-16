@@ -1,0 +1,11 @@
+/* clip-path 与 overflow+border-radius 复合裁剪：frame 320×220，子块 360×240 溢出。
+   ① both：clip-path: inset(24px 32px round 40px) + overflow:hidden + border-radius:48px；
+   ② cliponly：仅 clip-path；③ radiusonly：仅 overflow+圆角。双裁剪是否叠加生效。 */
+body { margin: 0; background: #0b0f14; }
+.row { display: flex; gap: 16px; padding: 16px; }
+.frame { box-sizing: border-box; width: 320px; height: 220px; margin: 0; background: #123a3a; }
+.kid { width: 360px; height: 240px; background: linear-gradient(135deg, #2d6cdf, #ff9f43); }
+.note { margin-top: -120px; padding-left: 16px; font: 700 28px sans-serif; color: #ffffff; }
+.both { clip-path: inset(24px 32px round 40px); overflow: hidden; border-radius: 48px; }
+.cliponly { clip-path: inset(24px 32px round 40px); }
+.radiusonly { overflow: hidden; border-radius: 48px; }
