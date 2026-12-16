@@ -109,6 +109,28 @@ const scenarios = [
       { name: 'click-stamp', run: async ({ page }) => { await clickPoint(page, 110, 270); } }
     ],
   },
+  {
+    id: 'document-delegation-bubble',
+    fixture: 'dynamic-input',
+    regions: ['#result'],
+    state: readInputState,
+    steps: [
+      { name: 'install-doc-delegation', run: async ({ page }) => {
+        await page.evaluate(() => {
+          const doc = globalThis.__typora ? globalThis.__typora.dom.document : document;
+          const target = doc.getElementById('on-prop');
+          if (target) target.setAttribute('data-doc-close', '');
+          doc.addEventListener('click', (event) => {
+            const hit = event.target && event.target.closest ? event.target.closest('[data-doc-close]') : null;
+            if (!hit) return;
+            const result = doc.getElementById('result');
+            if (result) result.textContent = 'doc-close:' + hit.id;
+          });
+        });
+      } },
+      { name: 'click-child-with-doc-delegation', run: async ({ page }) => { await clickPoint(page, 390, 270); } }
+    ],
+  },
 ];
 
 const failed = await runDynamicSuite({ toolName: 'dynamic-input', scenarios, only, verbose });
