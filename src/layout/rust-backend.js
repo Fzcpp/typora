@@ -72,7 +72,7 @@ export function styleFor(style = {}) {
     'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
     // 内核读、但原来没映射的四条：漏了它们运行时等于永远走默认值。
     'textIndent', 'direction', 'aspectRatio', 'webkitLineClamp',
-    'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignItems', 'alignSelf', 'justifySelf',
+    'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignContent', 'alignItems', 'alignSelf', 'justifySelf',
     'flexGrow', 'flexShrink', 'flexBasis', 'order',
     'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd',
     'gridAutoRows', 'gridAutoColumns', 'gridTemplateAreas', 'gridArea', 'gridAutoFlow',

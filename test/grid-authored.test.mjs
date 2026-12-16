@@ -72,3 +72,20 @@ test('grid-auto-rows 决定隐式行高', () => {
   assert.equal(boxes[2].y, 56, "第二行应 56px");
   assert.equal(boxes[2].h, 56);
 });
+
+test('align-content:center 让定高 grid 的三条 auto 轨道整体居中，而不是拉伸填满', () => {
+  const cells = [0, 1, 2].map(() => node('div', { width: 'auto', height: '60px' }));
+  const body = node('body', { width: '300px', height: '300px', margin: '0px' }, [
+    node('div', {
+      display: 'grid', width: '300px', height: '300px',
+      gridTemplateRows: 'auto auto auto', rowGap: '8px', alignContent: 'center'
+    }, cells)
+  ]);
+  const response = kernel.layout(buildRequest(body, { width: 300, height: 300 }));
+  applyBoxes(body, response);
+  // 内容 3×60 + 2×8 = 196，容器 300 → 剩余 104，居中偏移 52（PAT-22：原实现丢了 alignContent 按 stretch 拉伸）
+  assert.equal(cells[0].layout.y, 52);
+  assert.equal(cells[1].layout.y, 120);
+  assert.equal(cells[2].layout.y, 188);
+  assert.equal(cells[0].layout.h, 60);
+});
