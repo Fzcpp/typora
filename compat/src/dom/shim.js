@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay
+  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -922,6 +922,31 @@ export function installDomShim(platform, root, options = {}) {
   // window.document / document.defaultView must be the same object the game sees.
   windowObject.document = documentValue;
   documentObject.defaultView = windowValue;
+
+  // PAT-02 / #158: an element event that bubbles out of the UINode chain must
+  // continue to the document and window listener stores, mirroring the browser
+  // bubble path (element → … → document → window). Only nodes still connected
+  // to the document enter the tail; a detached subtree stops at its own root.
+  const setBubbleField = (event, name, value) => {
+    try { event[name] = value; return; } catch { /* native Event read-only fields */ }
+    try { Object.defineProperty(event, name, { value, configurable: true, writable: true, enumerable: true }); } catch { /* frozen event */ }
+  };
+  const dispatchBubblePhase = (store, event, currentTarget) => {
+    const listeners = store.get(event.type);
+    if (!listeners || listeners.size === 0) return;
+    setBubbleField(event, 'currentTarget', currentTarget);
+    for (const handler of [...listeners]) {
+      if (typeof handler === 'function') handler.call(currentTarget, event);
+      else if (handler && typeof handler.handleEvent === 'function') handler.handleEvent(event);
+    }
+  };
+  setEventBubbleTail((event, top) => {
+    if (top !== documentObject.documentElement && top !== documentObject.head) return;
+    if (event.cancelBubble || event.propagationStopped) return;
+    dispatchBubblePhase(documentListeners, event, documentValue);
+    if (event.cancelBubble || event.propagationStopped) return;
+    dispatchBubblePhase(windowListeners, event, windowValue);
+  });
 
   // Games branch on window.parent !== window to detect an embedded host (the
   // hub iframe). Reporting the real state keeps behaviour identical to the

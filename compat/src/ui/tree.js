@@ -2399,6 +2399,14 @@ export function layoutVersion() { return LAYOUT_VERSION; }
 
 export function setActiveElementHook(hook) { activeElementHook = hook; }
 
+/**
+ * Bubble tail after the UINode ancestor chain runs out: continues into the
+ * document and window listener stores (browser path: element → … → document →
+ * window). Installed by the DOM shim, which owns those stores.
+ */
+let eventBubbleTail = null;
+export function setEventBubbleTail(hook) { eventBubbleTail = typeof hook === 'function' ? hook : null; }
+
 function cascadeOrder(rule) {
   return rule.specificity ? rule : { ...rule, specificity: specificityOf(rule.selector), order: rule.order ?? 0 };
 }
@@ -3430,8 +3438,10 @@ export class UINode {
     const bubbles = evt.bubbles !== false;
     const fastDispatch = globalThis.__typoraDisableDispatchFastPath !== true;
     let node = this;
+    let lastNode = node;
     let stopped = false;
     while (node && !stopped) {
+      lastNode = node;
       const listenerSet = node._listeners.get(evt.type);
       // 无监听者的祖先：旧路径仍逐层定 currentTarget、复制空数组（每层一次分配）。
       // 只在该层确实有监听者或 on* 处理器时才设置/派发，语义不变。
@@ -3466,6 +3476,12 @@ export class UINode {
       if (stopped) break;
       if (!bubbles) break;
       node = node.parentElement;
+    }
+    // Element bubbling ends at the topmost connected node (html / head); hand
+    // the event to the shim's document → window stores unless propagation was
+    // stopped or a detached subtree ended the walk early (PAT-02 / #158).
+    if (!stopped && bubbles && eventBubbleTail && globalThis.__typoraDisableDocumentDelegation !== true) {
+      eventBubbleTail(evt, lastNode);
     }
     defineEventField(evt, 'currentTarget', null);
     return !evt.defaultPrevented;
