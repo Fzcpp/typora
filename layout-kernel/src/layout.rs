@@ -1192,6 +1192,21 @@ impl<'a> Engine<'a> {
         self.out[index] = Some(Box0 { path: self.nodes[index].path.clone(), rect, content, lines });
     }
 
+    /// flex/grid item 建立独立格式化上下文（Flexbox §3 / Grid §4）：其自身与子盒的
+    /// margin 不能穿出到容器外。匿名文本项不在这里（它们没有节点）。
+    fn is_flex_or_grid_item(&self, index: usize) -> bool {
+        if self.is_out_of_flow(index) {
+            return false;
+        }
+        let Some(parent_path) = self.nodes[index].parent.as_deref() else {
+            return false;
+        };
+        let Some(parent) = self.path_index.get(parent_path).copied() else {
+            return false;
+        };
+        self.is_flex_container(parent) || self.is_grid_container(parent)
+    }
+
     /// 建 BFC 的盒不会和自己的子盒合并外边距（CSS 2.1 §8.3.1）。
     /// 少了这一条：`overflow:hidden` 的面板会把子元素的 12px 边距顶到 body 外面。
     fn is_bfc_root(&self, index: usize) -> bool {
@@ -1211,6 +1226,7 @@ impl<'a> Engine<'a> {
             || display == "table-cell"
             || display == "flex"
             || display == "grid"
+            || self.is_flex_or_grid_item(index)
     }
 
     /// 可穿透到父级外面的顶边距（自身没有上边框/内边距/文本、且不建 BFC 时）。
