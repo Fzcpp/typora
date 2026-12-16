@@ -466,6 +466,7 @@ export async function buildGame(config = {}) {
     important: rule.important === true,
     // Element-scoped custom properties travel with the rule.
     ...(rule.vars ? { vars: rule.vars } : {}),
+    ...(rule.media ? { media: rule.media } : {}),
     ...(rule.container ? { container: rule.container } : {}),
     ...(rule.motion ? { motion: rule.motion } : {})
   }));

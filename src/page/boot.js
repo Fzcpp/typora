@@ -309,7 +309,12 @@ export async function startTypora(options = {}) {
 
   // 2) 平台 + 兼容层启动：DOM shim、级联、canvas 节点。
   const platform = providedPlatform || compat.createBrowserPlatform({ win: window, doc: document });
-  const booted = compat.boot({ platform, compiled, installGlobals });
+  const booted = compat.boot({
+    platform,
+    compiled,
+    installGlobals,
+    viewport: { width: viewport.width, height: viewport.height }
+  });
   const root = booted.root;
 
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
@@ -864,6 +869,10 @@ export async function startTypora(options = {}) {
     if (next.width === viewport.width && next.height === viewport.height) return;
     viewport.width = next.width;
     viewport.height = next.height;
+    // 同步兼容层实时视口与 @media 环境：命中变化会清计算样式缓存；随后强制全量重排。
+    try {
+      booted.dom.setViewport?.({ width: next.width, height: next.height });
+    } catch { /* 自定义平台缺少 shim 接口时仅依赖下方强制重排 */ }
     renderScale = computeRenderScale();
     canvas.width = Math.max(1, Math.round(next.width * renderScale));
     canvas.height = Math.max(1, Math.round(next.height * renderScale));
