@@ -771,6 +771,11 @@
       "number": 159,
       "id": "var-background-layer",
       "added": "2026-12-17"
+    },
+    {
+      "number": 160,
+      "id": "box-shadow-color-mix-var",
+      "added": "2026-12-17"
     }
   ]
 }
