@@ -310,6 +310,12 @@ struct Engine<'a> {
     font_sizes: Vec<Option<f32>>,
     display_none: Vec<bool>,
     out_of_flow: Vec<bool>,
+    /// transform 非 none 的元素：fixed 后代的包含块来源。
+    transform_containers: Vec<bool>,
+    /// 每个已排盒最终的 padding box（绝对坐标）：transform 祖先作为 fixed 包含块时取它。
+    padding_boxes: Vec<Option<[f32; 4]>>,
+    /// 每个已排节点解析后的字号：延后布局的 fixed 子盒继承父级字号。
+    effective_fonts: Vec<Option<f32>>,
     flex_containers: Vec<bool>,
     grid_containers: Vec<bool>,
     /// 热样式原文缓存（每节点只查一次 serde_json Map）。
@@ -992,6 +998,53 @@ impl<'a> Engine<'a> {
         self.out_of_flow[index]
     }
 
+    fn is_fixed(&self, index: usize) -> bool {
+        self.positions[index] == "fixed"
+    }
+
+    /// 固定定位元素向上找最近的 transform 祖先（元素自身不算）。
+    fn nearest_transform_ancestor(&self, index: usize) -> Option<usize> {
+        let mut parent = self.nodes[index].parent.as_deref();
+        while let Some(path) = parent {
+            let ancestor = *self.path_index.get(path)?;
+            if self.transform_containers[ancestor] {
+                return Some(ancestor);
+            }
+            parent = self.nodes[ancestor].parent.as_deref();
+        }
+        None
+    }
+
+    fn has_display_none_ancestor(&self, index: usize) -> bool {
+        let mut parent = self.nodes[index].parent.as_deref();
+        while let Some(path) = parent {
+            let ancestor = match self.path_index.get(path) {
+                Some(value) => *value,
+                None => break,
+            };
+            if self.is_display_none(ancestor) {
+                return true;
+            }
+            parent = self.nodes[ancestor].parent.as_deref();
+        }
+        false
+    }
+
+    /// 祖先链深度：fixed 延后布局时按深度升序，保证 fixed 父级的 padding box 先落定。
+    fn depth_of(&self, index: usize) -> usize {
+        let mut depth = 0usize;
+        let mut parent = self.nodes[index].parent.as_deref();
+        while let Some(path) = parent {
+            let ancestor = match self.path_index.get(path) {
+                Some(value) => *value,
+                None => break,
+            };
+            depth += 1;
+            parent = self.nodes[ancestor].parent.as_deref();
+        }
+        depth
+    }
+
     fn is_flex_container(&self, index: usize) -> bool {
         self.flex_containers[index]
     }
@@ -1498,6 +1551,8 @@ impl<'a> Engine<'a> {
             content_w + padding.horizontal(),
             content_h + padding.vertical(),
         ];
+        self.padding_boxes[index] = Some(abs_base);
+        self.effective_fonts[index] = Some(font_size);
         let child_base = if positioned { Some(abs_base) } else { base };
 
         let inline_content = self.has_inline_content(index);
@@ -1571,6 +1626,8 @@ impl<'a> Engine<'a> {
         let base_for_abs = if positioned { abs_base } else { base.unwrap_or(abs_base) };
         for kid in self.kids_of(index) {
             if self.is_out_of_flow(kid) && !self.is_display_none(kid) {
+                // fixed 一律延后到主流程结束后按包含块规则统一布局（相对视口或最近 transform 祖先）。
+                if self.is_fixed(kid) { continue; }
                 self.layout_absolute(kid, base_for_abs, font_size);
             }
         }
@@ -4730,6 +4787,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         .collect();
     let display_none = displays.iter().map(|value| *value == "none").collect();
     let out_of_flow = positions.iter().map(|value| matches!(*value, "absolute" | "fixed")).collect();
+    let transform_containers = nodes.iter().map(|node| node.transform_containing_block).collect();
     let flex_containers = displays.iter().map(|value| value.contains("flex")).collect();
     let grid_containers = displays.iter().map(|value| value.contains("grid")).collect();
     let texts: Vec<StyleText> = nodes.iter().map(|node| StyleText::new(&node.style)).collect();
@@ -4766,6 +4824,9 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         font_sizes,
         display_none,
         out_of_flow,
+        transform_containers,
+        padding_boxes: (0..nodes.len()).map(|_| None).collect(),
+        effective_fonts: (0..nodes.len()).map(|_| None).collect(),
         flex_containers,
         grid_containers,
         texts,
@@ -4785,7 +4846,12 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
     }
     let viewport_base = [0.0, 0.0, viewport.width, viewport.height];
     let roots: Vec<usize> = engine.children.get(&None).cloned().unwrap_or_default();
-    for root in roots {
+    for root in &roots {
+        let root = *root;
+        if engine.is_fixed(root) {
+            // fixed 根不参与普通流；主流程结束后按 ICB 布局。
+            continue;
+        }
         if engine.is_out_of_flow(root) {
             engine.layout_absolute(root, viewport_base, 16.0);
             continue;
@@ -4797,6 +4863,33 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         // 不是根元素自己的 padding box（body 高度为 0 时会把 top+bottom 解成 0）。
         let initial = [0.0, 0.0, viewport.width, viewport.height];
         engine.layout_box(root, root_margin.left, root_y, viewport.width, viewport.height, 16.0, Some(initial), None, &[]);
+    }
+    // position:fixed 统一后置布局：无 transform 祖先时包含块是初始包含块（视口），
+    // 不受 positioned 祖先/根边距穿透影响；有 transform 祖先时取最近 transform 祖先的
+    // padding box，随其 world matrix 绘制。按祖先深度排序，支持 fixed 嵌套。
+    let mut fixed_nodes: Vec<(usize, usize)> = engine
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(_, position)| **position == "fixed")
+        .map(|(index, _)| (engine.depth_of(index), index))
+        .collect();
+    fixed_nodes.sort_by_key(|(depth, index)| (*depth, *index));
+    for (_, index) in fixed_nodes {
+        if engine.is_display_none(index) || engine.has_display_none_ancestor(index) {
+            continue;
+        }
+        let base = engine
+            .nearest_transform_ancestor(index)
+            .and_then(|ancestor| engine.padding_boxes[ancestor])
+            .unwrap_or(viewport_base);
+        let parent_font = engine.nodes[index]
+            .parent
+            .as_deref()
+            .and_then(|path| engine.path_index.get(path))
+            .and_then(|parent| engine.effective_fonts[*parent])
+            .unwrap_or(16.0);
+        engine.layout_absolute(index, base, parent_font);
     }
     // 兜底：没被任何容器排到的节点补零盒（Chrome 对它们也给 0 盒），
     // 否则判定会把「路径没产出」算成「缺节点」。

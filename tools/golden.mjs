@@ -593,18 +593,25 @@ function collect() {
       Math.max(0, rect.height - border.top - border.bottom - pad.top - pad.bottom)
     ];
     const area = rect.width * rect.height;
-    // 所有节点都量一份未变换布局盒：祖先的 transform 也临时摘掉，children 才能拿到根坐标。
-    // 动画/过渡已被全局禁用，临时摘掉祖先链的 transform 就能得到真正的未变换布局盒。
+    // 所有节点都量一份未变换布局盒：把祖先链与自身的 transform 临时换成**恒等变换**，
+    // 而不是 `none`。`none` 会同时取消 transform 建立的包含块，fixed 后代被迫退回 ICB，
+    // 采到错误的未变换坐标；恒等变换保留包含块（fixed 仍以最近 transform 祖先的 padding box
+    // 定位）又去掉视觉平移/旋转/缩放，得到渲染器叠 world matrix 前的真实 layout。
     const chain = [];
     let cursor = el;
     while (cursor && cursor !== document.documentElement) { chain.push(cursor); cursor = cursor.parentElement; }
-    const savedTransforms = chain.map((node) => node.style.transform);
-    chain.forEach((node) => { node.style.transform = "none"; });
+    const chainTransforms = chain.map((node) => {
+      const computed = getComputedStyle(node).transform;
+      return { node, saved: node.style.transform, hadTransform: !!computed && computed !== "none" };
+    });
+    for (const entry of chainTransforms) {
+      if (entry.hadTransform) entry.node.style.transform = "translate(0px, 0px)";
+    }
     const plain = el.getBoundingClientRect();
-    // 文字行也在这个「摘掉祖先 transform」的窗口里量：渲染器会自己叠 world matrix，
+    // 文字行也在这个「恒等 transform」窗口里量：渲染器会自己叠 world matrix，
     // 这里给视觉坐标会被变换两次。
     const lines = textLines(el, cs, firstLineStyle);
-    chain.forEach((node, index) => { node.style.transform = savedTransforms[index]; });
+    for (const entry of chainTransforms) entry.node.style.transform = entry.saved;
     const layout = [plain.left, plain.top, plain.width, plain.height];
     const contentLayout = [
       plain.left + border.left + pad.left,
