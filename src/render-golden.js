@@ -8,6 +8,7 @@ import { parseColor, parseColorAlpha } from "./background.js";
 import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc, variantOf, glyphSdfEligible, glyphSdfTextEligible } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
+import { svgRasterMarkup } from "./page/svg-markup.js";
 // mask 描述符口径与 scene.js 一致（helpers 定义一次），组链让判定路径开始覆盖 mask。
 import { maskLayersOf, maskCompositeOf, maskModeOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient, compositeMaskCanvases } from "./page/mask.js";
 
@@ -39,15 +40,35 @@ if (!gl) throw new Error("[typora] WebGL 不可用");
 
 const renderer = createRectRenderer(gl, viewport.width, viewport.height);
 
-// 图片 / canvas：先把 data URL 解码成纹理，再按节点路径索引。
+// 图片 / canvas / inline SVG：先把位图来源解码成纹理，再按节点路径索引。
+// 回退开关：__typoraDisableInlineSvgRaster=true 恢复旧行为（判定路径不绘制 SVG 子图形）。
 const bitmaps = new Map();
+const inlineSvgRasterDisabled = globalThis.__typoraDisableInlineSvgRaster === true;
+const textToBase64 = (text) => {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
+  }
+  return btoa(binary);
+};
 for (const node of golden.nodes) {
-  if (!node.bitmap) continue;
+  let source = node.bitmap || "";
+  let natural = node.natural && node.natural[0] ? node.natural : null;
+  // 判定出图缺生产 scene 的 SVG 光栅化：runtime 表带 svgMarkup 时按布局框 2× 栅格成纹理。
+  if (!source && !inlineSvgRasterDisabled && node.tag === "svg" && node.svgMarkup) {
+    const raster = svgRasterMarkup(node.svgMarkup, node.style || {}, node.layout || node.rect, 2);
+    if (raster) {
+      source = "data:image/svg+xml;base64," + textToBase64(raster.markup);
+      natural = [raster.width, raster.height];
+    }
+  }
+  if (!source) continue;
   const image = new Image();
-  image.src = node.bitmap;
+  image.src = source;
   try { await image.decode(); } catch { /* 解码失败就跳过，diff 会暴露 */ }
   if (!image.naturalWidth) continue;
-  const natural = node.natural && node.natural[0] ? node.natural : [image.naturalWidth, image.naturalHeight];
+  natural = natural || [image.naturalWidth, image.naturalHeight];
   bitmaps.set(node.path, {
     texture: renderer.createTexture(image),
     natural
