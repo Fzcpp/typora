@@ -2995,6 +2995,27 @@ impl<'a> Engine<'a> {
                 if let TrackSpec::Fr(value) = spec { column_sizes[col] = leftover * value / fr_sum; }
             }
         }
+        // auto 列先按 justify-content（normal≈stretch）吃掉剩余宽度，再量 auto 行高：
+        // 行高预量必须用最终列宽，否则单一 auto 列按 max-content 窄宽换行算出的行高
+        // 会在列拉伸后留下幻影空白（PAT-23 菜单行 +60 / PAT-24 教程步 +34）。
+        let gaps_w = column_gap * (column_count as f32 - 1.0).max(0.0);
+        let used_w: f32 = column_sizes.iter().sum::<f32>() + gaps_w;
+        let mut offset_x = 0.0f32;
+        let free_w = if cw > 0.0 { (cw - used_w).max(0.0) } else { 0.0 };
+        if free_w > 0.5 {
+            match grid_content_keyword(&self.keyword(index, "justifyContent", "normal")) {
+                "stretch" => {
+                    let autos: Vec<usize> = columns.iter().enumerate().filter(|(_, spec)| matches!(spec, TrackSpec::Auto)).map(|(index, _)| index).collect();
+                    if !autos.is_empty() {
+                        let share = free_w / autos.len() as f32;
+                        for index in autos { column_sizes[index] += share; }
+                    }
+                }
+                "center" => offset_x = free_w / 2.0,
+                "end" => offset_x = free_w,
+                _ => {}
+            }
+        }
 
         // 把本层网格信息压栈，供 subgrid 子容器切片（列尺寸此刻已定；行尺寸先给固定值，
         // 定尺寸结束后在 place_grid 前刷新为最终值）。
@@ -3065,28 +3086,10 @@ impl<'a> Engine<'a> {
         // 默认值 normal 在 grid 里等价 stretch：**auto 轨道**吃掉剩余空间。少这一步，
         // 单一 auto 轨道就永远等于内容尺寸，`place-items:center` 因此没有着力点——
         // 羊了个羊的菜单卡会贴在容器左上角，而不是居中。
-        let gaps_w = column_gap * (column_count as f32 - 1.0).max(0.0);
         let gaps_h = row_gap * (row_count as f32 - 1.0).max(0.0);
-        let used_w: f32 = column_sizes.iter().sum::<f32>() + gaps_w;
         let used_h: f32 = row_sizes.iter().take(row_count).sum::<f32>() + gaps_h;
-        let mut offset_x = 0.0f32;
         let mut offset_y = 0.0f32;
-        let free_w = if cw > 0.0 { (cw - used_w).max(0.0) } else { 0.0 };
         let free_h = if ch > 0.0 { (ch - used_h).max(0.0) } else { 0.0 };
-        if free_w > 0.5 {
-            match grid_content_keyword(&self.keyword(index, "justifyContent", "normal")) {
-                "stretch" => {
-                    let autos: Vec<usize> = columns.iter().enumerate().filter(|(_, spec)| matches!(spec, TrackSpec::Auto)).map(|(index, _)| index).collect();
-                    if !autos.is_empty() {
-                        let share = free_w / autos.len() as f32;
-                        for index in autos { column_sizes[index] += share; }
-                    }
-                }
-                "center" => offset_x = free_w / 2.0,
-                "end" => offset_x = free_w,
-                _ => {}
-            }
-        }
         if free_h > 0.5 {
             match grid_content_keyword(&self.keyword(index, "alignContent", "normal")) {
                 "stretch" => {
