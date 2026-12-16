@@ -1805,6 +1805,44 @@ export function parseCssClipPath(value, width, height) {
   return { type: 0, unsupported: name };
 }
 
+/**
+ * 把 renderer 裁剪链展开成 stencil 形状：每个祖先 overflow 圆角条目占一级；
+ * 若该条目同时带 clip-path: inset(... round ...)，再追加一级内缩圆角矩形，
+ * 多级 stencil 等值测试即求两者交集（#156 both 帧 .kid 漏裁 inset 环带）。
+ * 自身元素不重复进链：clip-path 已由元素级 effect shader 合成。
+ */
+export function clipStencilShapes(clips, activeStyle = null) {
+  const shapes = [];
+  if (!clips || !clips.length) return shapes;
+  // 回退开关：__typoraDisableClipPathChain=true 恢复旧行为（只按 overflow 圆角裁）。
+  const effectsDisabled = globalThis.__typoraDisableCssEffects === true
+    || globalThis.__typoraDisableClipPathChain === true;
+  for (const clip of clips) {
+    if (!clip || !clip.rect) continue;
+    shapes.push({
+      rect: clip.rect,
+      radii: radiusOf(clip.style || {}, clip.rect),
+      world: clip.world
+    });
+    if (effectsDisabled || !clip.style) continue;
+    if (activeStyle && clip.style === activeStyle) continue;
+    const raw = clip.style.clipPath;
+    if (!raw || raw === "none") continue;
+    const parsed = parseCssClipPath(raw, clip.rect[2], clip.rect[3]);
+    if (!parsed || parsed.type !== 2) continue;
+    const [left, top, right, bottom] = parsed.a;
+    const width = clip.rect[2] - left - right;
+    const height = clip.rect[3] - top - bottom;
+    const radius = Math.max(0, parsed.b[0] || 0);
+    shapes.push({
+      rect: [clip.rect[0] + left, clip.rect[1] + top, width, height],
+      radii: [[radius, radius], [radius, radius], [radius, radius], [radius, radius]],
+      world: clip.world
+    });
+  }
+  return shapes;
+}
+
 const cssEffectOf = (style, rect) => {
   if (globalThis.__typoraDisableCssEffects === true) return null;
   if (!style || !rect) return null;
@@ -3989,6 +4027,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 记住最近一次调用方设的裁剪链：draw() 里可能因为 opacity 组切换 FBO，
   // 新目标的 stencil 是空的，需要用同一份裁剪链重放一次。
   let lastClips = null;
+  // 当前 draw() 正在绘制的元素样式：自身 clip-path 由效果 shader 统一应用，
+  // 避免在自身文字趟的 stencil 里重复乘一次覆盖率。
+  let activeDrawStyle = null;
   let lastClipTarget = null;
   // 仅当 drawTarget 的 stencil 里确实装着 lastClips 且 STENCIL_TEST 已开启时为 true；
   // 清 stencil、切目标、合成组关闭 STENCIL_TEST 时置回 false。
@@ -4008,16 +4049,17 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.clear(gl.STENCIL_BUFFER_BIT);
     gl.colorMask(false, false, false, false);
     gl.disable(gl.BLEND);
-    for (let index = 0; index < clips.length; index += 1) {
+    const shapes = clipStencilShapes(clips, activeDrawStyle);
+    for (let index = 0; index < shapes.length; index += 1) {
       gl.stencilFunc(gl.EQUAL, index, 0xff);
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
-      const clip = clips[index];
-      currentTransform = clip.world ? { matrix: clip.world, origin: [0, 0] } : IDENTITY_TRANSFORM;
-      fill(clip.rect, [1, 1, 1], radiusOf(clip.style, clip.rect), 1);
+      const shape = shapes[index];
+      currentTransform = shape.world ? { matrix: shape.world, origin: [0, 0] } : IDENTITY_TRANSFORM;
+      fill(shape.rect, [1, 1, 1], shape.radii, 1);
     }
     gl.colorMask(true, true, true, true);
     gl.enable(gl.BLEND);
-    gl.stencilFunc(gl.EQUAL, clips.length, 0xff);
+    gl.stencilFunc(gl.EQUAL, shapes.length, 0xff);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
     currentTransform = savedTransform;
     clipStencilReady = true;
@@ -4305,6 +4347,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     draw(rect, style, bitmap, content, transform, glyphs, options = {}) {
       const skipBox = options.skipBox === true;
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
+      const savedActiveStyle = activeDrawStyle;
+      activeDrawStyle = style;
       const effect = cssEffectOf(style, rect);
       const savedLayerMode = layerMode;
       // 每次元素绘制都会改变后续 backdrop 可采样的画面（背景、组合成、前一个玻璃层），
@@ -4541,6 +4585,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       if (drawTarget !== baseTarget) { drawTarget = baseTarget; bindDrawTarget(); }
       currentTransform = savedTransform;
       currentOpacity = savedOpacity;
+      activeDrawStyle = savedActiveStyle;
       return painted;
     }
   };
