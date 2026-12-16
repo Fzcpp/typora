@@ -1,4 +1,4 @@
-import { UINode, matches, uaStyleFor, setActiveRules, setActivePseudoRules, setActiveVariables, layoutStyleOf } from './ui/tree.js';
+import { UINode, matches, uaStyleFor, setActiveRules, setActivePseudoRules, setActiveVariables, setMediaEnvironment, ruleMediaMatches, layoutStyleOf } from './ui/tree.js';
 import { installDomShim } from './dom/shim.js';
 import { setFontLineHeightProvider } from './layout/js.js';
 import { setActiveKeyframes } from './ui/animation.js';
@@ -93,6 +93,7 @@ function applyBaselineStyle(node, data, context) {
   };
   for (const rule of context.rules) {
     if (!rule.style) continue;
+    if (rule.media && !ruleMediaMatches(rule)) continue;
     if (!matches(node, rule.selector)) continue;
     if (rule.important) { lateImportant.push(rule); continue; }
     writeRuleStyle(rule);
@@ -233,6 +234,33 @@ export function boot(options = {}) {
       : null
   );
 
+  // 媒体查询按**实时视口**求值：初始环境取调用方传入的视口（页面启动时是实时窗口），
+  // 否则取平台系统信息，最后退回编译产物里的 viewport（无 window 的小游戏兜底）。
+  const platformInfo = typeof platform.getSystemInfoSync === 'function' ? (platform.getSystemInfoSync() || {}) : {};
+  const suppliedViewport = options.viewport || null;
+  const viewport = {
+    width: Number(suppliedViewport && suppliedViewport.width != null ? suppliedViewport.width
+      : (platformInfo.windowWidth ?? platformInfo.screenWidth ?? (compiled.viewport && compiled.viewport.width))) || 0,
+    height: Number(suppliedViewport && suppliedViewport.height != null ? suppliedViewport.height
+      : (platformInfo.windowHeight ?? platformInfo.screenHeight ?? (compiled.viewport && compiled.viewport.height))) || 0
+  };
+  let reducedMotion = typeof options.reducedMotion === 'boolean' ? options.reducedMotion : null;
+  let colorScheme = options.colorScheme || null;
+  try {
+    const matchMedia = typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null;
+    if (matchMedia) {
+      if (reducedMotion == null) reducedMotion = !!matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (colorScheme == null) colorScheme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+  } catch { /* 无 matchMedia 的宿主按默认值 */ }
+  const mediaEnv = {
+    reducedMotion: reducedMotion === true,
+    colorScheme: colorScheme || 'light',
+    pointerCoarse: platformInfo.pointerCoarse === true,
+    devicePixelRatio: Number(platformInfo.pixelRatio) || 1
+  };
+  setMediaEnvironment(viewport, mediaEnv);
+
   const rules = sortRules(compiled.rules || []);
   // Layout resolves computed styles against this cascade; runtime-created nodes
   // need it just as much as the ones booted here.
@@ -257,7 +285,10 @@ export function boot(options = {}) {
     installGlobals: options.installGlobals !== false,
     rules,
     variables: compiled.variables || {},
-    pseudoRules: compiled.pseudoRules || []
+    pseudoRules: compiled.pseudoRules || [],
+    viewport,
+    reducedMotion: mediaEnv.reducedMotion,
+    colorScheme: mediaEnv.colorScheme
   });
 
   return {
