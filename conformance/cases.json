@@ -766,6 +766,11 @@
       "number": 154,
       "id": "filter-chain-clip",
       "added": "2026-12-17"
+    },
+    {
+      "number": 159,
+      "id": "var-background-layer",
+      "added": "2026-12-17"
     }
   ]
 }
