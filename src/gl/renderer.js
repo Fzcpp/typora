@@ -567,6 +567,70 @@ const MASK_FRAGMENT = [
   "}"
 ].join("\n");
 
+// CSS filter 颜色函数链 + clip-path 基础形状合成：元素先画进独立 FBO（预乘 RGBA），
+// 这里逐像素反预乘 → 按链顺序应用 3x3+offset 颜色矩阵（函数间 clamp）→ 乘形状覆盖率 → 预乘写回。
+// clip-path 覆盖率在元素世界变换逆矩阵回到布局坐标后求值，circle/inset-round/ellipse 用解析 SDF。
+const EFFECT_FRAGMENT = [
+  "#version 300 es",
+  "precision highp float;",
+  "uniform sampler2D u_tex;",
+  "uniform vec2 u_canvas;",
+  "uniform mat3 u_inv;",
+  "uniform vec4 u_rect;",
+  "uniform int u_clipType;",
+  "uniform vec4 u_clipA;",
+  "uniform vec4 u_clipB;",
+  "uniform int u_opCount;",
+  "uniform float u_filterAlpha;",
+  "uniform vec4 u_op0[8];",
+  "uniform vec4 u_op1[8];",
+  "uniform vec4 u_op2[8];",
+  "in vec2 v_uv;",
+  "out vec4 outColor;",
+  "float roundedCoverage(vec2 p, vec2 size, float radius) {",
+  "  vec2 halfSize = size * 0.5;",
+  "  float r = min(max(radius, 0.0), min(halfSize.x, halfSize.y));",
+  "  vec2 e = abs(p - halfSize) - halfSize;",
+  "  if (e.x <= -r || e.y <= -r) return clamp(0.5 - max(e.x, e.y), 0.0, 1.0);",
+  "  vec2 q = e + vec2(r);",
+  "  float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;",
+  "  return clamp(0.5 - d, 0.0, 1.0);",
+  "}",
+  "void main() {",
+  "  vec4 src = texture(u_tex, v_uv);",
+  "  float alpha = src.a;",
+  "  vec3 color = alpha > 0.0001 ? src.rgb / alpha : vec3(0.0);",
+  "  for (int i = 0; i < 8; i++) {",
+  "    if (i < u_opCount) {",
+  "      vec4 r0 = u_op0[i];",
+  "      vec4 r1 = u_op1[i];",
+  "      vec4 r2 = u_op2[i];",
+  "      vec3 next = vec3(dot(r0.xyz, color) + r0.w, dot(r1.xyz, color) + r1.w, dot(r2.xyz, color) + r2.w);",
+  "      color = clamp(next, vec3(0.0), vec3(1.0));",
+  "    }",
+  "  }",
+  "  float cover = 1.0;",
+  "  if (u_clipType > 0) {",
+  "    vec2 css = vec2(v_uv.x * u_canvas.x, (1.0 - v_uv.y) * u_canvas.y);",
+  "    vec2 local = (u_inv * vec3(css, 1.0)).xy - u_rect.xy;",
+  "    if (u_clipType == 1) {",
+  "      float d = length(local - u_clipA.xy) - u_clipA.z;",
+  "      cover = clamp(0.5 - d, 0.0, 1.0);",
+  "    } else if (u_clipType == 2) {",
+  "      vec2 size = vec2(u_rect.z - u_clipA.x - u_clipA.z, u_rect.w - u_clipA.y - u_clipA.w);",
+  "      if (size.x <= 0.0 || size.y <= 0.0) cover = 0.0;",
+  "      else cover = roundedCoverage(local - u_clipA.xy, size, u_clipB.x);",
+  "    } else if (u_clipType == 3) {",
+  "      vec2 q = (local - u_clipA.xy) / max(u_clipA.zw, vec2(0.0001));",
+  "      float d = (length(q) - 1.0) * min(u_clipA.z, u_clipA.w);",
+  "      cover = clamp(0.5 - d, 0.0, 1.0);",
+  "    }",
+  "  }",
+  "  float finalAlpha = alpha * u_filterAlpha * cover;",
+  "  outColor = vec4(color * finalAlpha, finalAlpha);",
+  "}"
+].join("\n");
+
 function compile(gl, type, source) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
@@ -1180,6 +1244,305 @@ export function createDeferredRectRenderer(gl, width, height, options = {}) {
     }
   });
 }
+
+// ---- CSS filter / clip-path（GL 路径） -----------------------------------------
+// 颜色滤镜函数在 sRGB 空间按仿射矩阵顺序作用，函数之间要 clamp（hue-rotate 后 saturate 的中间值
+// 会超过 1）；JS 侧只编译每步独立的 3x3+offset，shader 逐级应用。
+const FILTER_MAX_OPS = 8;
+const CSS_LUMA = [0.213, 0.715, 0.072];
+
+const clampUnit = (value) => Math.min(1, Math.max(0, value));
+
+const parseFilterAmount = (raw, fallback = 1) => {
+  const text = String(raw == null ? "" : raw).trim();
+  if (!text) return fallback;
+  const value = Number.parseFloat(text);
+  if (!Number.isFinite(value)) return fallback;
+  return text.endsWith("%") ? value / 100 : value;
+};
+
+const parseFilterAngle = (raw) => {
+  const text = String(raw == null ? "" : raw).trim().toLowerCase();
+  const match = /^(-?[\d.]+)\s*(deg|rad|grad|turn)?$/.exec(text);
+  if (!match) return 0;
+  const value = Number(match[1]) || 0;
+  const unit = match[2] || "deg";
+  if (unit === "rad") return value * 180 / Math.PI;
+  if (unit === "grad") return value * 0.9;
+  if (unit === "turn") return value * 360;
+  return value;
+};
+
+const filterMatrixFor = (name, raw) => {
+  const zero = [0, 0, 0];
+  if (name === "brightness") {
+    const a = Math.max(0, parseFilterAmount(raw, 1));
+    return { matrix: [[a, 0, 0], [0, a, 0], [0, 0, a]], offset: zero };
+  }
+  if (name === "contrast") {
+    const a = Math.max(0, parseFilterAmount(raw, 1));
+    const b = 0.5 - 0.5 * a;
+    return { matrix: [[a, 0, 0], [0, a, 0], [0, 0, a]], offset: [b, b, b] };
+  }
+  if (name === "grayscale") {
+    const a = clampUnit(parseFilterAmount(raw, 1));
+    const l = CSS_LUMA;
+    return {
+      matrix: [
+        [l[0] * a + (1 - a), l[1] * a, l[2] * a],
+        [l[0] * a, l[1] * a + (1 - a), l[2] * a],
+        [l[0] * a, l[1] * a, l[2] * a + (1 - a)]
+      ],
+      offset: zero
+    };
+  }
+  if (name === "sepia") {
+    const a = clampUnit(parseFilterAmount(raw, 1));
+    const s = [[0.393, 0.769, 0.189], [0.349, 0.686, 0.168], [0.272, 0.534, 0.131]];
+    return {
+      matrix: s.map((row, r) => row.map((value, c) => value * a + (r === c ? 1 - a : 0))),
+      offset: zero
+    };
+  }
+  if (name === "saturate") {
+    const s = Math.max(0, parseFilterAmount(raw, 1));
+    const l = CSS_LUMA;
+    return {
+      matrix: [
+        [l[0] + 0.787 * s, l[1] - 0.715 * s, l[2] - 0.072 * s],
+        [l[0] - 0.213 * s, l[1] + 0.285 * s, l[2] - 0.072 * s],
+        [l[0] - 0.213 * s, l[1] - 0.715 * s, l[2] + 0.928 * s]
+      ],
+      offset: zero
+    };
+  }
+  if (name === "hue-rotate") {
+    const angle = parseFilterAngle(raw) * Math.PI / 180;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    return {
+      matrix: [
+        [0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928],
+        [0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.140, 0.072 - cos * 0.072 - sin * 0.283],
+        [0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072]
+      ],
+      offset: zero
+    };
+  }
+  if (name === "invert") {
+    const a = clampUnit(parseFilterAmount(raw, 1));
+    const diag = 1 - a;
+    return { matrix: [[diag, 0, 0], [0, diag, 0], [0, 0, diag]], offset: [a, a, a] };
+  }
+  return null;
+};
+
+/** 解析 CSS filter 链（颜色函数 + opacity；blur/drop-shadow/url 暂不实现，记入 unsupported）。 */
+export function parseCssFilterChain(value) {
+  const text = String(value == null ? "" : value).trim();
+  if (!text || text === "none") return null;
+  const items = [];
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /[\s,]/.test(text[index])) index += 1;
+    const match = /^([a-zA-Z-]+)\(/.exec(text.slice(index));
+    if (!match) break;
+    const name = match[1].toLowerCase();
+    let depth = 1;
+    let cursor = index + match[0].length;
+    const start = cursor;
+    while (cursor < text.length && depth > 0) {
+      if (text[cursor] === "(") depth += 1;
+      else if (text[cursor] === ")") depth -= 1;
+      if (depth > 0) cursor += 1;
+    }
+    if (depth !== 0) break;
+    items.push({ name, raw: text.slice(start, cursor).trim() });
+    index = cursor + 1;
+  }
+  if (!items.length) return null;
+  const steps = [];
+  const unsupported = [];
+  let alpha = 1;
+  for (const item of items) {
+    if (item.name === "opacity") {
+      alpha *= clampUnit(parseFilterAmount(item.raw, 1));
+      continue;
+    }
+    if (item.name === "blur" || item.name === "drop-shadow" || item.name === "url" || item.name === "backdrop-filter") {
+      unsupported.push(item.name);
+      continue;
+    }
+    const step = filterMatrixFor(item.name, item.raw);
+    if (!step) { unsupported.push(item.name); continue; }
+    if (steps.length >= FILTER_MAX_OPS) { unsupported.push("chain>8"); continue; }
+    steps.push(step);
+  }
+  return { steps, alpha, unsupported, active: steps.length > 0 || Math.abs(alpha - 1) > 1e-9 };
+}
+
+const resolveClipLength = (token, size) => {
+  const text = String(token == null ? "" : token).trim().toLowerCase();
+  if (!text) return 0;
+  const value = Number.parseFloat(text);
+  if (!Number.isFinite(value)) return 0;
+  return text.endsWith("%") ? (value / 100) * size : value;
+};
+
+const clipPosition = (text, w, h) => {
+  const tokens = String(text || "").trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [w * 0.5, h * 0.5];
+  const keyword = (token, axis) => {
+    const key = token.toLowerCase();
+    if (key === "center") return (axis === "x" ? w : h) * 0.5;
+    if (axis === "x" && key === "left") return 0;
+    if (axis === "x" && key === "right") return w;
+    if (axis === "y" && key === "top") return 0;
+    if (axis === "y" && key === "bottom") return h;
+    return null;
+  };
+  let x = null;
+  let y = null;
+  for (const token of tokens.slice(0, 2)) {
+    if (x == null) {
+      const vx = keyword(token, "x");
+      if (vx != null) { x = vx; continue; }
+    }
+    if (y == null && /^(top|bottom)$/i.test(token)) { y = keyword(token, "y"); continue; }
+    if (x == null) x = resolveClipLength(token, w);
+    else if (y == null) y = resolveClipLength(token, h);
+  }
+  return [x == null ? w * 0.5 : x, y == null ? h * 0.5 : y];
+};
+
+const circleRadius = (token, cx, cy, w, h) => {
+  const text = String(token == null ? "" : token).trim().toLowerCase();
+  const closest = Math.min(cx, cy, w - cx, h - cy);
+  const farthest = Math.max(cx, cy, w - cx, h - cy);
+  if (!text || text === "closest-side") return Math.max(0, closest);
+  if (text === "farthest-side") return Math.max(0, farthest);
+  if (text.endsWith("%")) {
+    const pct = Number.parseFloat(text);
+    return Math.max(0, (Number.isFinite(pct) ? pct : 50) / 100 * Math.hypot(w, h) / Math.SQRT2);
+  }
+  const value = Number.parseFloat(text);
+  return Number.isFinite(value) ? Math.max(0, value) : Math.max(0, closest);
+};
+
+const ellipseRadii = (raw, cx, cy, w, h) => {
+  const tokens = String(raw == null ? "" : raw).trim().split(/\s+/).filter(Boolean);
+  const resolve = (token, size, near, far) => {
+    const text = String(token == null ? "" : token).trim().toLowerCase();
+    if (!text || text === "closest-side") return Math.max(0, near);
+    if (text === "farthest-side") return Math.max(0, far);
+    if (text.endsWith("%")) {
+      const pct = Number.parseFloat(text);
+      return Math.max(0, (Number.isFinite(pct) ? pct : 50) / 100 * size);
+    }
+    const value = Number.parseFloat(text);
+    return Number.isFinite(value) ? Math.max(0, value) : Math.max(0, near);
+  };
+  const nearX = Math.min(cx, w - cx);
+  const farX = Math.max(cx, w - cx);
+  const nearY = Math.min(cy, h - cy);
+  const farY = Math.max(cy, h - cy);
+  if (!tokens.length) return [resolve("", w, nearX, farX), resolve("", h, nearY, farY)];
+  return [
+    resolve(tokens[0], w, nearX, farX),
+    resolve(tokens[1] != null ? tokens[1] : tokens[0], h, nearY, farY)
+  ];
+};
+
+/**
+ * 解析 clip-path 基础形状（circle/inset(+round)/ellipse）为 shader 参数。
+ * 返回 { type: 1|2|3, a, b }；none 返回 null；不支持的形状返回 { type: 0, unsupported }。
+ */
+export function parseCssClipPath(value, width, height) {
+  const text = String(value == null ? "" : value).trim();
+  if (!text || text === "none") return null;
+  const w = Math.max(0, Number(width) || 0);
+  const h = Math.max(0, Number(height) || 0);
+  const fn = /^([a-z-]+)\(([\s\S]*)\)$/i.exec(text);
+  if (!fn) return { type: 0, unsupported: "invalid" };
+  const name = fn[1].toLowerCase();
+  let body = fn[2].trim();
+  if (name === "inset") {
+    const roundAt = body.search(/\s+round\s+/i);
+    let roundRaw = "";
+    if (roundAt >= 0) {
+      roundRaw = body.slice(roundAt).replace(/^\s+round\s+/i, "").trim();
+      body = body.slice(0, roundAt).trim();
+    }
+    const tokens = body.split(/\s+/).filter(Boolean);
+    const top = tokens[0] != null ? tokens[0] : "0";
+    const right = tokens[1] != null ? tokens[1] : top;
+    const bottom = tokens[2] != null ? tokens[2] : top;
+    const left = tokens[3] != null ? tokens[3] : right;
+    let radius = 0;
+    if (roundRaw) {
+      if (roundRaw.includes("/")) return { type: 0, unsupported: "inset-elliptical-round" };
+      const first = roundRaw.split(/\s+/)[0];
+      radius = Math.max(0, resolveClipLength(first, Math.min(w, h)));
+    }
+    return {
+      type: 2,
+      a: [resolveClipLength(left, w), resolveClipLength(top, h), resolveClipLength(right, w), resolveClipLength(bottom, h)],
+      b: [radius, 0, 0, 0]
+    };
+  }
+  if (name === "circle" || name === "ellipse") {
+    const atMatch = /\s+at\s+/i.exec(body);
+    const radiusPart = atMatch ? body.slice(0, atMatch.index).trim() : body;
+    const positionPart = atMatch ? body.slice(atMatch.index + atMatch[0].length).trim() : "";
+    const [cx, cy] = clipPosition(positionPart, w, h);
+    if (name === "circle") {
+      const radius = circleRadius(radiusPart || "closest-side", cx, cy, w, h);
+      return { type: 1, a: [cx, cy, radius, 0], b: [0, 0, 0, 0] };
+    }
+    const [rx, ry] = ellipseRadii(radiusPart, cx, cy, w, h);
+    return { type: 3, a: [cx, cy, rx, ry], b: [0, 0, 0, 0] };
+  }
+  if (name === "polygon" || name === "path" || name === "url" || name === "rect" || name === "xywh") {
+    return { type: 0, unsupported: name };
+  }
+  return { type: 0, unsupported: name };
+}
+
+const cssEffectOf = (style, rect) => {
+  if (globalThis.__typoraDisableCssEffects === true) return null;
+  if (!style || !rect) return null;
+  const filter = style.filter && style.filter !== "none" ? parseCssFilterChain(style.filter) : null;
+  const clip = style.clipPath && style.clipPath !== "none" ? parseCssClipPath(style.clipPath, rect[2], rect[3]) : null;
+  const filterActive = !!(filter && filter.active);
+  const clipActive = !!(clip && clip.type > 0);
+  if (!filterActive && !clipActive) return null;
+  return {
+    filter: filterActive ? filter : null,
+    clip: clipActive ? clip : null
+  };
+};
+
+const affineInverse3 = (transform) => {
+  const matrix = (transform && transform.matrix) || [1, 0, 0, 1, 0, 0];
+  const origin = (transform && transform.origin) || [0, 0];
+  const a = Number(matrix[0]) || 0;
+  const b = Number(matrix[1]) || 0;
+  const c = Number(matrix[2]) || 0;
+  const d = Number(matrix[3]) || 0;
+  const ox = Number(origin[0]) || 0;
+  const oy = Number(origin[1]) || 0;
+  const e = (Number(matrix[4]) || 0) + ox - (a * ox + c * oy);
+  const f = (Number(matrix[5]) || 0) + oy - (b * ox + d * oy);
+  const det = a * d - b * c;
+  if (!det || !Number.isFinite(det)) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const ia = d / det;
+  const ib = -b / det;
+  const ic = -c / det;
+  const id = a / det;
+  const ie = -(ia * e + ic * f);
+  const iff = -(ib * e + id * f);
+  return [ia, ib, 0, ic, id, 0, ie, iff, 1];
+};
 
 export function createRectRenderer(gl, width, height, options = {}) {
   trackGlObjects(gl);
@@ -2468,6 +2831,88 @@ export function createRectRenderer(gl, width, height, options = {}) {
     applyBlend();
     if (region) gl.disable(gl.SCISSOR_TEST);
   };
+  // ---- CSS filter / clip-path：元素级离屏 FBO 包装 --------------------------------
+  // 只对带效果的少数元素启用：元素照常画进独立 FBO，再用 EFFECT_FRAGMENT 按链应用颜色矩阵 +
+  // 形状覆盖率合回原目标。惰性编译；无 filter/clipPath 时零成本。
+  let effectProgram = null;
+  let effectTarget = null;
+  const ensureEffectProgram = () => {
+    if (effectProgram) return effectProgram;
+    const programHandle = program(gl, FULLSCREEN_VERTEX, EFFECT_FRAGMENT);
+    const opLoc = (name) => gl.getUniformLocation(programHandle, name + "[0]");
+    effectProgram = {
+      program: programHandle,
+      tex: gl.getUniformLocation(programHandle, "u_tex"),
+      canvas: gl.getUniformLocation(programHandle, "u_canvas"),
+      inv: gl.getUniformLocation(programHandle, "u_inv"),
+      rect: gl.getUniformLocation(programHandle, "u_rect"),
+      clipType: gl.getUniformLocation(programHandle, "u_clipType"),
+      clipA: gl.getUniformLocation(programHandle, "u_clipA"),
+      clipB: gl.getUniformLocation(programHandle, "u_clipB"),
+      opCount: gl.getUniformLocation(programHandle, "u_opCount"),
+      filterAlpha: gl.getUniformLocation(programHandle, "u_filterAlpha"),
+      op0: opLoc("u_op0"),
+      op1: opLoc("u_op1"),
+      op2: opLoc("u_op2"),
+      pos: gl.getAttribLocation(programHandle, "a_pos")
+    };
+    return effectProgram;
+  };
+  const effectOpsScratch = {
+    op0: new Float32Array(FILTER_MAX_OPS * 4),
+    op1: new Float32Array(FILTER_MAX_OPS * 4),
+    op2: new Float32Array(FILTER_MAX_OPS * 4)
+  };
+  const ensureEffectTarget = () => {
+    if (!effectTarget) effectTarget = makeGroupTarget();
+    return effectTarget;
+  };
+  const compositeEffect = (effect, rect, target, dest) => {
+    resolveGroupTarget(target);
+    const state = ensureEffectProgram();
+    const filter = effect.filter;
+    const steps = filter ? filter.steps : [];
+    const scratch = effectOpsScratch;
+    scratch.op0.fill(0);
+    scratch.op1.fill(0);
+    scratch.op2.fill(0);
+    for (let index = 0; index < steps.length && index < FILTER_MAX_OPS; index += 1) {
+      const step = steps[index];
+      const at = index * 4;
+      scratch.op0[at] = step.matrix[0][0]; scratch.op0[at + 1] = step.matrix[0][1]; scratch.op0[at + 2] = step.matrix[0][2]; scratch.op0[at + 3] = step.offset[0];
+      scratch.op1[at] = step.matrix[1][0]; scratch.op1[at + 1] = step.matrix[1][1]; scratch.op1[at + 2] = step.matrix[1][2]; scratch.op1[at + 3] = step.offset[1];
+      scratch.op2[at] = step.matrix[2][0]; scratch.op2[at + 1] = step.matrix[2][1]; scratch.op2[at + 2] = step.matrix[2][2]; scratch.op2[at + 3] = step.offset[2];
+    }
+    const clip = effect.clip;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.framebuffer);
+    gl.viewport(0, 0, PW, PH);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(state.program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fullscreen);
+    gl.enableVertexAttribArray(state.pos);
+    gl.vertexAttribPointer(state.pos, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+    gl.bindTexture(gl.TEXTURE_2D, target.texture);
+    gl.uniform1i(state.tex, TEX_BASE);
+    gl.uniform2f(state.canvas, width, height);
+    gl.uniformMatrix3fv(state.inv, false, affineInverse3(currentTransform));
+    gl.uniform4f(state.rect, rect[0], rect[1], rect[2], rect[3]);
+    gl.uniform1i(state.clipType, clip ? clip.type : 0);
+    const clipA = clip ? clip.a : [0, 0, 0, 0];
+    const clipB = clip ? clip.b : [0, 0, 0, 0];
+    gl.uniform4f(state.clipA, clipA[0], clipA[1], clipA[2], clipA[3]);
+    gl.uniform4f(state.clipB, clipB[0], clipB[1], clipB[2], clipB[3]);
+    gl.uniform1i(state.opCount, Math.min(steps.length, FILTER_MAX_OPS));
+    gl.uniform1f(state.filterAlpha, filter ? filter.alpha : 1);
+    gl.uniform4fv(state.op0, scratch.op0);
+    gl.uniform4fv(state.op1, scratch.op1);
+    gl.uniform4fv(state.op2, scratch.op2);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    clipStencilReady = false;
+  };
   // 统一组栈：opacity 级别与 mask 级别同栈，按场景侧给的链（节点身份）同步开合。
   // opacity 级别的 alpha 按「绝对值 / 最近的 opacity 父级绝对值」算，mask 级别不参与该除法；
   // 两者都是乘法合成，嵌套顺序由栈的先入后出天然保证。
@@ -3303,6 +3748,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     draw(rect, style, bitmap, content, transform, glyphs, options = {}) {
       const skipBox = options.skipBox === true;
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
+      const effect = cssEffectOf(style, rect);
+      const savedLayerMode = layerMode;
       // 每次元素绘制都会改变后续 backdrop 可采样的画面（背景、组合成、前一个玻璃层），
       // 帧内快照/模糊缓存必须按绘制推进失效；否则后续 backdrop 会采到首块之前的旧帧。
       backdropGen += 1;
@@ -3365,6 +3812,24 @@ export function createRectRenderer(gl, width, height, options = {}) {
       bindDrawTarget();
       currentOpacity = 1;
       if (drawTarget !== targetBeforeSync && lastClips && (lastClipTarget !== drawTarget || !clipStencilReady)) setClip(lastClips);
+      let effectFramebuffer = null;
+      let effectDest = null;
+      if (effect) {
+        effectDest = drawTarget;
+        effectFramebuffer = ensureEffectTarget();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, effectFramebuffer.framebuffer);
+        gl.viewport(0, 0, PW, PH);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.disable(gl.STENCIL_TEST);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+        drawTarget = effectFramebuffer;
+        bindDrawTarget();
+        clipStencilReady = false;
+        if (lastClips) setClip(lastClips);
+        layerMode = true;
+        applyBlend();
+      }
       let painted = false;
       if (!legacyBackdrop && backdropRadius > 0) {
         if (backdropBlur(rect, backdropRadius, style, null, baseTarget)) painted = true;
@@ -3504,6 +3969,13 @@ export function createRectRenderer(gl, width, height, options = {}) {
           }
         }
         painted = true;
+      }
+      if (effect) {
+        compositeEffect(effect, rect, effectFramebuffer, effectDest);
+        drawTarget = effectDest;
+        layerMode = savedLayerMode;
+        bindDrawTarget();
+        applyBlend();
       }
       if (ownGroup && (options.skipBox === true || (!options.skipBox && !options.skipText))) {
         sealOwnGroup(ownGroup);
