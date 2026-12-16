@@ -2,7 +2,7 @@
 
 本文记录 typora 当前的性能基线、测量入口、已落地优化和下一步空间。**改渲染/布局/启动路径前先读一遍，改完按这里的门验证。** 持续自主打磨的目标、约束与验收见 `docs/RENDER-PERF-GOAL.md`；文档地图与最新快照见 `docs/README.md`。
 
-> **当前状态（2026-12-16）**：最新完整门 `full-2026-12-16T07-20-33-026Z.json` **27/27（766.9s）**，unit 182/182、runtime layout 141/141、conformance 141/141、pixel probes 69/69、page-diff 羊 0.38%/0.32%、三款 wx-smoke PASS（均 `glyph full-atlas=true`）。皇战最新六轮 A/B 为 `clash-frame-2026-12-16T07-27-21-014Z.json`：frame 中位 **8.8→5.2ms**、frame p99 **24.3→18.3ms**、collect 中位 **6.6→3.1ms**（圣水条恢复逐格充能后的真实 HUD 工作量，A/B 门槛通过）。九份分析报告目标**未全部完成**；`minigame-1` 已同步最新 runtime 与皇战 compiled（圣水条修复），详见 `docs/MINIGAME-1-SYNC.md`。
+> **当前状态（2026-12-16）**：最新完整门 `full-2026-12-16T07-20-33-026Z.json` **27/27（766.9s）**，unit 182/182、runtime layout 141/141、conformance 141/141、pixel probes 69/69、page-diff 羊 0.38%/0.32%、三款 wx-smoke PASS（均 `glyph full-atlas=true`）。皇战最新六轮 A/B 为 `clash-frame-2026-12-16T07-27-21-014Z.json`：frame 中位 **8.8→5.2ms**、frame p99 **24.3→18.3ms**、collect 中位 **6.6→3.1ms**（圣水条恢复逐格充能后的真实 HUD 工作量，A/B 门槛通过）。九份分析报告目标**未全部完成**；`minigame-1` 已同步最新 runtime 与皇战 compiled（圣水条修复），详见 `docs/MINIGAME-1-SYNC.md`。**独立性能工作树第 1 轮（`typora-perf`，分支 `perf/engine-perf-20261216`，已 rebase 到 `3c33dce`）已完成渲染热路径两处优化（字形裁剪链复用、视口边缘平移阴影本地缓存）；补跑完整门 `full-2026-12-16T08-17-17-128Z.json` **27/27（735.2s）**（unit 182/182、runtime 141/141、conformance 141/141、pixel probes 69/69、layer 0 差异、page-diff 羊 0.38%/0.32%、三款 wx-smoke PASS），三轮 `anim-all` 压力门 PASS（typora p99 40.1ms ≤ 48.11ms、>30ms 34/540）；微信模拟器/真机/九款全矩阵未在本分支复验，分析、A/B 与交接见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。**
 
 ## 1. 当前基线
 
@@ -59,10 +59,10 @@
 - 分层门禁（串行执行，避免多个 Chromium/SwiftShader 实例争抢资源污染帧耗时）：
   - `npm run verify:perf:fast`：全量单测、16 个覆盖布局/绘制/字体/合成机制的 conformance 样例、frame-budget，适合每个优化小步后运行。
   - `npm run verify:perf:render`：69 个 pixel probes、layer cache、800×997 与 1440×900 页面像素差。
-  - `npm run verify:perf:full`：刷新 runtime-layout 快照后依序跑单测、完整 136 例 conformance、frame-budget、render 项，再跑 hover/fly/screen/viewport/scroll/font/SVG/mask/container/multicol、400 节点压力测试及三款 wx-smoke。
+  - `npm run verify:perf:full`：刷新 runtime-layout 快照后依序跑单测、完整 141 例 conformance、frame-budget、render 项，再跑 hover/fly/screen/viewport/scroll/font/SVG/mask/container/multicol、400 节点压力测试及三款 wx-smoke。
   - 每档逐项打印运行时间、失败项与退出码，并保留时间戳结果与 `verify-output/performance/latest-<tier>.json`；完整门禁较慢，采用里程碑验收时运行。
   - 开始前自动把当前 `src/`、`compat/`、WASM 同步到忽略的 `site/typora/` 测试夹具并重建相关页面，避免对着旧网页包测当前源码；这部分准备时间也单独计时。
-  - 完整 Conformance 覆盖 136 例；独立像素渲染默认用 2 个有界 worker 并行，`TYPORA_CONFORMANCE_JOBS=1..8` 可调整。按渲染源码、运行时表、黄金图与 Chrome 版本哈希缓存不变用例；改动绘制依赖时自动失效。帧预算和其它计时门仍严格串行。
+  - 完整 Conformance 覆盖 141 例；独立像素渲染默认用 2 个有界 worker 并行，`TYPORA_CONFORMANCE_JOBS=1..8` 可调整。按渲染源码、运行时表、黄金图与 Chrome 版本哈希缓存不变用例；改动绘制依赖时自动失效。帧预算和其它计时门仍严格串行。
   - 浏览器门缺 Playwright 自带 Chromium 时设置 `CHROME` 为本机 Chrome 路径；整套严格串行，勿并行启动以免测量互扰。
 - 皇战真帧基准：`npm run bench:game-frame` 自动构建隔离的皇战浏览器夹具，完成 title→deck→battle 路径并预热后采 180 帧；默认 A/B 各两次，可用 `TYPORA_FRAME_TRIALS=2..6` 和固定 `TYPORA_FRAME_SEED` 控制。检查场景状态、同组 HUD 截图/像素、视觉矩形、布局范围及 frame/collect p50/p90/p99；报告和截图分别写入 `verify-output/performance/clash-frame-*.json` 与同名目录。样式缓存比较通过 `__typoraDisableSceneStyleCache` 关闭 viewport-resolved scene-style cache。
 - Rust 布局回放：`npm run bench:layout-replay -- --compare <before.wasm>` 捕获固定种子皇战的真实 delta 请求，交替回放当前/旧 WASM，逐请求比较输出字节并报告分位耗时；`--input <payloads.json>` 可复用上次捕获，不依赖实时页面。
@@ -81,7 +81,7 @@
   - `node tools/stress-check.mjs --count 300 --anim-all --text --rounds 2`：大量 UI 同屏动画专项（`--anim-all` 让所有卡片跑 transform + color CSS 动画；当前 Typora 回合 p99 80.1ms vs 原版 20.2ms，作为新目标基线）。
   - `node tools/layer-check.mjs`：段纹理与直接绘制逐像素。
   - `node tools/page-diff.mjs --game sheep-sheep`：两个尺寸。
-- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新完整门报告 `full-2026-12-15T15-27-54-565Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/140/699.9ms**、砖 **20/39.9/320/399.9ms**、果 **20/20.1/279.9/1000ms**；steady p50/p90/p99 为 **20/20.1/20.2ms、20/20.1/20.2ms、20/20.1/20.2ms**。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
+- `node tools/wx-smoke.mjs <game>`：小游戏包浏览器 mock 冒烟；当前版本在 bundle 执行前装 rAF sampler，记录包含最早启动阶段的 180 个过渡间隔，再等待 3.5s 后记录 180 个稳定帧间隔，分位索引为 `floor((n - 1) * q)`；只有稳定帧执行 p99 < 60ms 门，过渡数据保留在报告中用于定位一次性排版/编译。最新本分支完整门报告 `full-2026-12-16T08-17-17-128Z.json` 中三款均 PASS：transition p50/p90/p99/max 为羊 **20/20.1/59.9/959.8ms**、砖 **20/40.1/339.9/539.9ms**、果 **20/20.1/280/1120ms**；steady p50/p90/p99/max 为羊 **20/20.1/20.1/20.2ms**、砖 **20/20.1/20.2/20.2ms**、果 **20/20.1/20.2/20.2ms**（均无 ≥60ms 帧）。单次复跑 transition 数值会波动（只作定位用）；它不替代微信开发者工具模拟器或真机测量。
 - 临时 `[typora-diag-*]` / `__diagDirect*` 已全部撤除；后续真机短探针口径与使用纪律见 `docs/WX-PERFORMANCE.md` 第 1 节。
 
 ## 3. 已落地优化
@@ -225,6 +225,8 @@
 
 - **新总周期第 24 轮（2026-12-15）**：简单选择器结果缓存（battle `querySelector` 热路径）：`compat/src/ui/tree.js` 对 tag/#id/.class + 后代/子组合器（无属性/伪类/兄弟选择器）的查询按 scope 缓存 `querySelector`/`querySelectorAll` 结果；输出数组对调用方复制，不让外部改动污染缓存。元素结构、id/class、`textContent` 清除元素子节点及伪元素创建/移除时整体失效（新增 id accessor；`invalidateSelectorCache` 版本号）；开关 `__typoraDisableSimpleSelectorCache`，探针 `__typoraQueryProbe`。皇战 battle 5s A/B（每臂 1757 次查询）：legacy **scanCalls 1757 / scanNodes 2,705,780**；fast **cacheHits 1708 / cacheMisses 49 / scanCalls 49 / scanNodes 75,460**（节点遍历下降约 **97.2%**）；`lastFrame` frameMs legacy 2.3/2.1 vs fast 1.6/1.9ms（宿主噪声内，方向一致）。新增 2 个缓存失效/数组隔离单测，unit **140/140**。完整门 `full-2026-12-15T15-27-54-565Z.json` **26/26（608.6s）**。
 - **排除项（未提交）**：Rust session 惰性 path→index 在 `layout-replay` 19 个真实 delta×100 轮上输出等价但无收益（t1 313 个 in-place upsert p50 1.683→1.802ms、steady pooled p50 0.261→0.3ms）；DOM 探针 marker 全程存在在 lineHeight 0px 等边界改变显式行盒（912 组中 171 组差异），未采用。
+
+- **独立性能工作树第 1 轮（2026-12-16，worktree `typora-perf` / 分支 `perf/engine-perf-20261216`）**：`src/gl/renderer.js` 两处渲染热路径优化（各自带默认关闭开关的语义是「关掉回退旧行为」：`__typoraDisableGlyphClipReuse` / `__typoraDisableShadowLocalCapture`）：(1) **字形裁剪链复用**：新增 `clipStencilReady` 追踪 drawTarget 上 stencil 是否装着 lastClips；`scene.drawItem()` 刚设过同一裁剪链时 `draw()` 不再重复 `setClip`（旧路径每项重复 clear stencil + 逐层 fill 圆角遮罩），并在帧 clear/组栈切换/ownGroup 清目标/组合成/图层切换时失效状态；(2) **视口边缘平移阴影本地完整缓存**：`translationOnly` 且支撑集被视口裁切的阴影，把渲染坐标系平移整数 px 后在 targetA 内完整生成并写入 T 缓存（仅整数 PS；支撑集超视口/分数 PS 走旧路径），避免边缘卡片阴影每帧重跑 6 趟模糊与纹理新建/淘汰。同页/同夹具 A/B（300 卡片 `anim-all+text`，1440×900，Chrome headless/SwiftShader，Steady 12–60 帧均值）：每帧 GL 调用从 `clear 99.5 / useProgram 420 / drawArrays 385 / bindFramebuffer 332.5 / uniform 4049` 降到 `44 / 221 / 186 / 148 / 2692`（单开裁剪复用已降到 `64.5 / 385 / 350 / 332.5 / 3594`）。`stress-check --count 300 --anim-all --text --rounds 1`：Typora frame p50/p90/p99/max **20/20.1/20.1/20.1ms**、>30ms **0/180**，rAF 回调 p50/p90/p99 **10.7/12.5/15.2ms**，PASS（原版 p99 39.9ms；修改前本机三轮基线 p50/p90/p99 20.1/40/60ms、回调 21.8/30.4ms、FAIL）。rebase 到 `3c33dce` 后已通过完整门 `full-2026-12-16T08-17-17-128Z.json` **27/27（735.2s）**：unit 182/182、runtime 141/141（节点 1006）、conformance 141/141（含 elixir-bar-charge）、pixel probes 69/69、layer 0 差异、page-diff 羊 0.38%/0.32%、frame-budget、皇战六轮 A/B（collect 中位 8.1→4.0ms、frame 中位 10.8→6.9ms、frame p99 34.8→24.8ms，几何/像素门 PASS）、fly/screen/viewport/scroll/touch-scroll/font/SVG/mask/container/multicol、stress n=400 2 轮与三款 wx-smoke（steady p99 20.1/20.2/20.2ms，均 glyph full-atlas=true）全部 PASS；三轮 `anim-all` 压力门 PASS（`out/stress-post3.json`，typora p99 40.1ms ≤ 48.11ms、>30ms 34/540，原版 p99 40.1ms、>30ms 81/540；相对修改前三轮 p99 60ms/>30ms 197/540 改善，但 p99 仍与本机原版持平，不宣称稳定到 20ms）。**未验证**：微信开发者工具模拟器/真机、九款全矩阵、iOS JSVM；本分支未 push/未合并，验收由 Chief 统一执行。详细 A/B 与瓶颈分析见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。
 
 ## 4. 下一步空间（2026-12-16）
 
