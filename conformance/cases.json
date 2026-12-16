@@ -773,6 +773,11 @@
       "added": "2026-12-17"
     },
     {
+      "number": 157,
+      "id": "keyboard-event-fields",
+      "added": "2026-12-17"
+    },
+    {
       "number": 159,
       "id": "var-background-layer",
       "added": "2026-12-17"
