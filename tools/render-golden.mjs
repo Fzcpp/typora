@@ -94,6 +94,15 @@ const page = await browser.newPage({ viewport: goldenViewport || { width: 800, h
 if (process.env.TYPORA_GL1 === "1") {
   await page.addInitScript(() => { globalThis.__typoraForceWebGL1 = true; });
 }
+// SDF 原型 A/B（默认关闭）：TYPORA_GLYPH_SDF=1 或 JSON 配置。
+const sdfRaw = process.env.TYPORA_GLYPH_SDF;
+if (sdfRaw) {
+  let sdfValue = true;
+  if (sdfRaw !== "1") {
+    try { sdfValue = JSON.parse(sdfRaw); } catch { sdfValue = true; }
+  }
+  await page.addInitScript((value) => { globalThis.__typoraGlyphSDF = value; }, sdfValue);
+}
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });

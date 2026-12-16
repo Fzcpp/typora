@@ -5,7 +5,7 @@
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
 import { createGLContext, wantsGL1 } from "./gl/context.js";
 import { parseColor, parseColorAlpha } from "./background.js";
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc, variantOf } from "./text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc, variantOf, glyphSdfEligible, glyphSdfTextEligible } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
 // mask 描述符口径与 scene.js 一致（helpers 定义一次），组链让判定路径开始覆盖 mask。
@@ -159,9 +159,11 @@ for (const node of golden.nodes) {
     const shadow = textShadowOf(style);
     const shadowStroke = null;
     const variant = variantOf(style);
-    textPlan.push({ node, style, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines });
+    const sdf = glyphSdfEligible(style, stroke, shadow) && lines.every((line) => glyphSdfTextEligible(line.text));
+    textPlan.push({ node, style, font, spacing, variant, fill, stroke, shadow, shadowStroke, sdf, lines });
     for (const line of lines) {
-      atlas.prepare(font, spacing, line.text, fill, stroke, variant);
+      if (sdf) atlas.prepare(font, spacing, line.text, fill, stroke, variant, { sdf: true });
+      else atlas.prepare(font, spacing, line.text, fill, stroke, variant);
       if (shadow) atlas.prepare(font, spacing, line.text, shadow.fill, shadowStroke, variant);
     }
   }
@@ -172,7 +174,9 @@ for (const entry of textPlan) {
   const quads = [];
   const shadows = [];
   for (const line of entry.lines) {
-    const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant);
+    const run = entry.sdf
+      ? atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant, { sdf: true })
+      : atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant);
     for (const quad of run.quads) quads.push(quad);
     if (entry.shadow) {
       const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke, entry.variant);
