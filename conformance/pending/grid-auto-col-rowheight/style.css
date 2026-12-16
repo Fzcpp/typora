@@ -1,0 +1,13 @@
+/* 单一 auto 列：先按 max-content 窄宽预量行高、子项最终单行/单排的幻影行高。
+   卡 A（menu-row 形态）：.card 单列 grid（auto 列），.menu-row 为 flex wrap，按钮 flex:1 1 130px；
+   卡 B（tutorial-step 形态）：单列 grid，.step 为 flex 行（序号圆 + 两行说明文字）。
+   考 auto 列宽在预量时是否被 max-content 压窄、行高是否被幻影两行抬高。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 16px/24px sans-serif; }
+.board { display: flex; gap: 16px; padding: 16px; align-items: flex-start; }
+.card { display: grid; width: 510px; padding: 20px 24px; background: #123a3a; }
+.menu-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.menu-row > .btn { flex: 1 1 130px; padding: 10px; font-size: 13px; background: #2d6cdf; color: #fff; border: 0; }
+.steps-card { width: 600px; }
+.step { display: flex; align-items: flex-start; gap: 12px; padding: 11px 12px; margin-bottom: 9px; background: #162820; }
+.step span { width: 28px; height: 28px; border-radius: 50%; background: #ff9f43; color: #111; display: grid; place-items: center; font-weight: 700; }
+.step p { margin: 0; }

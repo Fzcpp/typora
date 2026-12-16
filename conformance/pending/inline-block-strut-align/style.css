@@ -1,0 +1,10 @@
+/* 块流 text-align:center 内 inline-block + margin-bottom/字号 strut。
+   ① .center：容器字号 16px/24px，inline-block 120×64 带 margin-bottom:12px（line-height 64）；
+   ② .tall：容器字号 32px/40px 再叠 inline-block（句柄 strut 更高）；
+   ③ .left 左对齐对照。考居中对齐与行盒 strut 是否同时生效（原版居中且多 4px 行盒，Typora 贴左矮 4px）。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 16px/24px sans-serif; }
+.board { padding: 16px; }
+.center { text-align: center; width: 480px; height: 96px; margin-bottom: 16px; background: #123a3a; }
+.center.tall { font-size: 32px; line-height: 40px; height: 112px; }
+.left { width: 480px; height: 96px; background: #162820; }
+.ib { display: inline-block; width: 120px; height: 64px; line-height: 64px; text-align: center; margin-bottom: 12px; background: #2d6cdf; color: #fff; font-size: 24px; }
