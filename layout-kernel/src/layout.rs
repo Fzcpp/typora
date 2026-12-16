@@ -4141,18 +4141,76 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 let fit = self.intrinsic_width(kid, cw, kid_font).min((cw - kid_margin.horizontal()).max(0.0));
                 let top0 = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
                 let probe = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((fit, None)), &[]);
-                let base_off = match self.kids_of(kid).into_iter().find(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k)) {
+                let kid_style = self.style_of(kid);
+                let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+                let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
+                let first_child = self.kids_of(kid).into_iter().find(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k));
+                // 有元素子盒（inline-flex/inline-grid/含元素 inline-block）沿用首子盒底边的合成基线；
+                // 纯文本 inline-block 的基线是最后行盒的文本基线，不是底边框（PAT-22）。
+                let mut text_baseline = false;
+                let base_off = match first_child {
                     Some(first_kid) => self.out.get(first_kid).and_then(|slot| slot.as_ref())
                         .map(|entry| entry.rect[1] + entry.rect[3] - probe.rect[1])
                         .unwrap_or(probe.rect[3]),
-                    None => probe.rect[3],
+                    None => match &self.nodes[kid].text_metrics {
+                        Some(metrics) => {
+                            text_baseline = true;
+                            let measured_line_ascent = self.nodes[kid].font_metrics.as_ref()
+                                .map(|font| font.line_ascent).unwrap_or(0.0)
+                                .max(metrics.line_ascent);
+                            let base_ascent = if measured_line_ascent > 0.0 {
+                                measured_line_ascent
+                            } else {
+                                let font_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                                let natural = metrics.normal_line_height.unwrap_or(font_ascent + metrics.descent);
+                                let line_box = self.line_height_of(kid, kid_font);
+                                (line_box - natural) / 2.0 + font_ascent
+                            };
+                            kid_border.top + kid_padding.top + base_ascent
+                        }
+                        None => probe.rect[3],
+                    },
                 };
-                let (strut_ascent, _) = self.strut_of(index, font_size);
+                let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
                 let lead = (strut_ascent - base_off).max(0.0);
                 let outer = probe.rect[3] + kid_margin.top + kid_margin.bottom;
-                let line_box = self.line_height_of(index, font_size).max(lead + outer);
-                let laid = self.layout_box(kid, cx + kid_margin.left, top0 + lead + kid_margin.top, cw, ch, kid_font, base, Some((fit, None)), &[]);
-                cursor = top0 + line_box.max(lead + laid.rect[3] + kid_margin.top + kid_margin.bottom);
+                // 行内块原子行盒：上沿取 max(strut 上沿, 项上沿+上外边距)，下沿取
+                // max(strut 下沿, 项下沿+下外边距)；纯文本基线的行高由两侧共同撑起。
+                let line_box = if text_baseline {
+                    let item_ascent = base_off + kid_margin.top;
+                    let item_descent = (probe.rect[3] - base_off).max(0.0) + kid_margin.bottom;
+                    strut_ascent.max(item_ascent) + strut_descent.max(item_descent)
+                } else {
+                    self.line_height_of(index, font_size).max(lead + outer)
+                };
+                let top_offset = if text_baseline {
+                    let item_ascent = base_off + kid_margin.top;
+                    strut_ascent.max(item_ascent) - base_off
+                } else {
+                    lead + kid_margin.top
+                };
+                // 块容器里的行内级子盒同受 text-align/direction 影响（原实现一律贴左）。
+                let rtl = self.keyword(index, "direction", "ltr") == "rtl";
+                let align = match self.keyword(index, "textAlign", "start") {
+                    "start" => if rtl { "right" } else { "left" },
+                    "end" => if rtl { "left" } else { "right" },
+                    "-webkit-center" => "center",
+                    other => other,
+                };
+                let line_width = fit + kid_padding.horizontal() + kid_border.horizontal() + kid_margin.horizontal();
+                let aligned = match align {
+                    "center" => ((cw - line_width) / 2.0).max(0.0),
+                    "right" | "end" => (cw - line_width).max(0.0),
+                    _ => 0.0,
+                };
+                let x = cx + aligned + kid_margin.left;
+                let laid = self.layout_box(kid, x, top0 + top_offset, cw, ch, kid_font, base, Some((fit, None)), &[]);
+                let used = if text_baseline {
+                    top_offset + laid.rect[3]
+                } else {
+                    lead + laid.rect[3] + kid_margin.top + kid_margin.bottom
+                };
+                cursor = top0 + line_box.max(used);
                 pending = 0.0;
                 first = false;
                 continue;
