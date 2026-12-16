@@ -77,6 +77,8 @@ function collect() {
     "backgroundClip", "backgroundOrigin", "backgroundSize", "backgroundPosition", "backgroundRepeat",
     // 判定路径的 backdropRadiusOf 依赖该键；漏采会让 backdrop-filter 在判定出图里恒为 0（#153 缺陷 A）。
     "backdropFilter",
+    // CSS filter 函数链与 clip-path 基础形状（GL 路径渲染消费；golden 只能由原版 Chrome 生成）。
+    "filter", "clipPath",
     "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight",
     "color", "backgroundColor", "backgroundImage", "borderRadius",
     "transform", "transformOrigin", "flexDirection", "flexWrap", "justifyContent",
