@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { installWxGlobals } from '../../src/page/wx-globals.js';
+
+// installWxGlobals 会改写一批全局；每个用例先拍下描述符，结束后原样还原，
+// 避免污染同进程的其他用例与测试框架自身（timer、fetch、performance 等）。
+const TOUCHED_GLOBALS = [
+  'window', 'document', 'fetch', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame',
+  'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Image', 'Audio', 'localStorage',
+  'Headers', 'Request', 'Response', 'AbortSignal', 'AbortController', 'Path2D',
+  'TextEncoder', 'TextDecoder', 'WebAssembly', '__typoraResolveImageSrc',
+  '__typoraDisableGlyphAtlasPartialUpload'
+];
+
+function snapshotGlobals() {
+  const saved = new Map();
+  for (const key of TOUCHED_GLOBALS) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  return saved;
+}
+
+function restoreGlobals(saved) {
+  for (const key of TOUCHED_GLOBALS) {
+    const desc = saved.get(key);
+    try {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete globalThis[key];
+    } catch { /* 宿主非可配置属性保持原样 */ }
+  }
+}
+
+const fakeWx = () => ({
+  getSystemInfoSync: () => ({ windowWidth: 390, windowHeight: 844, pixelRatio: 3 })
+});
+
+// 复刻微信开发者工具模拟器（NW 宿主）的 globalThis：window / document 是 getter-only
+// 访问器，ESM 严格模式下赋值抛
+// "Cannot set property window of #<Window> which has only a getter"。
+// configurable 仅为了让用例能在结束后清理，赋值抛错的语义与真实宿主一致。
+function armHostWindowGlobals() {
+  const hostWindow = { __host: 'window' };
+  const hostDocument = { __host: 'document' };
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true, enumerable: false, get() { return hostWindow; }
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true, enumerable: false, get() { return hostDocument; }
+  });
+  return { hostWindow, hostDocument };
+}
+
+test('getter-only window/document 宿主下安装不抛错：保留宿主原值并返回完整 shim 形状', () => {
+  const saved = snapshotGlobals();
+  try {
+    const { hostWindow, hostDocument } = armHostWindowGlobals();
+    let out;
+    assert.doesNotThrow(() => { out = installWxGlobals(fakeWx()); });
+    assert.equal(out.window.innerWidth, 390);
+    assert.equal(out.window.innerHeight, 844);
+    assert.equal(out.window.devicePixelRatio, 3);
+    assert.equal(typeof out.window.fetch, 'function');
+    assert.equal(typeof out.window.addEventListener, 'function');
+    assert.equal(typeof out.document.createElement, 'function');
+    assert.equal(typeof out.Path2D, 'function');
+    // 写不进的宿主全局静默退化：保持原值，不因异常中断安装
+    assert.equal(globalThis.window, hostWindow);
+    assert.equal(globalThis.document, hostDocument);
+    assert.equal(typeof globalThis.__typoraResolveImageSrc, 'function');
+    assert.equal(typeof globalThis.setTimeout, 'function');
+  } finally {
+    restoreGlobals(saved);
+  }
+});
+
+test('getter-only Window 宿主 + 合集同进程页面切换：连续两代安装都成功，旧代停用不误伤新代', async () => {
+  const saved = snapshotGlobals();
+  try {
+    const { hostWindow } = armHostWindowGlobals();
+    // 第一代：大厅启动
+    const gen1Token = { stopped: false };
+    const gen1 = installWxGlobals(fakeWx(), { bootToken: gen1Token });
+    assert.equal(typeof gen1.window.setTimeout, 'function');
+    // 页面切换：拆除第一代（令牌置停），第一代的包装定时器不再受理
+    gen1Token.stopped = true;
+    assert.equal(gen1.window.setTimeout(() => { throw new Error('stopped gen must not run'); }, 0), 0);
+    // 第二代：在同一 getter-only 宿主上进入游戏/返回大厅，再次安装不抛错
+    const gen2Token = { stopped: false };
+    let gen2;
+    assert.doesNotThrow(() => { gen2 = installWxGlobals(fakeWx(), { bootToken: gen2Token }); });
+    assert.notEqual(gen2.window, gen1.window);
+    assert.equal(gen2.window.innerWidth, 390);
+    assert.equal(globalThis.window, hostWindow, '两代安装后宿主 window 仍保持原值');
+    // 新代定时器仍可用：安排的回调真的会执行（不被旧代 stopped 连带杀死）
+    let fired = false;
+    await new Promise((resolve) => { gen2.window.setTimeout(() => { fired = true; resolve(); }, 0); });
+    assert.equal(fired, true);
+  } finally {
+    restoreGlobals(saved);
+  }
+});
