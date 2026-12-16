@@ -1418,7 +1418,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
    * @param {number} radius CSS blur(r)，sigma = r / 2
    * @param {object} style 用于圆角裁剪
    */
-  const backdropBlur = (rect, radius, style, elementTransform = null) => {
+  const backdropBlur = (rect, radius, style, elementTransform = null, snapshotTarget = null) => {
     if (!(radius > 0) || !rect || rect[2] <= 0 || rect[3] <= 0) return false;
     // 前一项遗留的未闭合组需先合回主目标，否则快照会采到组内未合成内容；
     // 但本元素正打开的组链在 draw() 同步后才建立（U7），此处 flushGroups 会关掉它——
@@ -1441,8 +1441,22 @@ export function createRectRenderer(gl, width, height, options = {}) {
       // 快照只能从单采样纹理取：多重采样 FBO 上 copyTexSubImage2D 是 INVALID_OPERATION。
       // 先解析当前帧，取完再切回主目标继续画。
       if (backdropSnapGen !== backdropGen) {
-        resolveScene();
-        gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.framebuffer);
+        // backdrop 采样的是「当前绘制目标中已经画好的画面」：
+        // - 主目标：MSAA 先 resolve 到 sceneTarget 再拷；
+        // - 组/图层目标：不能读主缓冲，opacity 组的 backdrop root 只包含组内已绘内容；
+        // - 元素自身 opacity 走 ownGroup 时，backdrop 仍应采样其外层 baseTarget，不能采空的 ownGroup。
+        const snapTarget = snapshotTarget || mainTarget;
+        let snapFramebuffer = sceneTarget.framebuffer;
+        if (snapTarget === mainTarget) {
+          resolveScene();
+          snapFramebuffer = sceneTarget.framebuffer;
+        } else if (snapTarget && snapTarget.resolveFramebuffer) {
+          resolveGroupTarget(snapTarget);
+          snapFramebuffer = snapTarget.resolveFramebuffer;
+        } else {
+          snapFramebuffer = snapTarget.framebuffer;
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, snapFramebuffer);
         gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
         gl.bindTexture(gl.TEXTURE_2D, snapTexture);
         gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, PW, PH);
@@ -3289,6 +3303,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
     draw(rect, style, bitmap, content, transform, glyphs, options = {}) {
       const skipBox = options.skipBox === true;
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
+      // 每次元素绘制都会改变后续 backdrop 可采样的画面（背景、组合成、前一个玻璃层），
+      // 帧内快照/模糊缓存必须按绘制推进失效；否则后续 backdrop 会采到首块之前的旧帧。
+      backdropGen += 1;
       // backdrop-filter 半径：由 draw 在组链同步之后、背景之前绘制（CSS 合成顺序），
       // 模糊结果因此受元素自身/祖先 opacity 组与裁剪链约束。
       // 回退开关：__typoraDisableBackdropGroupOrder=true 恢复旧路径（组外、同步前先贴）。
@@ -3350,7 +3367,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       if (drawTarget !== targetBeforeSync && lastClips && (lastClipTarget !== drawTarget || !clipStencilReady)) setClip(lastClips);
       let painted = false;
       if (!legacyBackdrop && backdropRadius > 0) {
-        if (backdropBlur(rect, backdropRadius, style)) painted = true;
+        if (backdropBlur(rect, backdropRadius, style, null, baseTarget)) painted = true;
       }
       const radii = radiusOf(style, rect);
       const shadows = parseShadows(style.boxShadow, style.color);

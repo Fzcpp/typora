@@ -75,6 +75,8 @@ function collect() {
     // 空心描边字（color: transparent）在判定链路里就是整段消失。
     "webkitTextStrokeWidth", "webkitTextStrokeColor",
     "backgroundClip", "backgroundOrigin", "backgroundSize", "backgroundPosition", "backgroundRepeat",
+    // 判定路径的 backdropRadiusOf 依赖该键；漏采会让 backdrop-filter 在判定出图里恒为 0（#153 缺陷 A）。
+    "backdropFilter",
     "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight",
     "color", "backgroundColor", "backgroundImage", "borderRadius",
     "transform", "transformOrigin", "flexDirection", "flexWrap", "justifyContent",
