@@ -738,7 +738,41 @@ export function installWxGlobals(wx, options = {}) {
     setInterval: wrappedSetInterval,
     clearInterval: (id) => rawTimers.clearInterval(id)
   };
-  win.parent = win;
+  // 宿主父窗口桥：小游戏合集是同进程切换器、不是 iframe，但游戏（如 brick-breaker）用
+  // `window.parent !== window` 判断是否有宿主，并向 parent.postMessage 发
+  // lowpoly:exit / typora:launch-game。原先 `win.parent = win` 会把任何经 wx-globals
+  // 窗口读取 parent 的代码短路成顶层页（PAT-29-WX）。这里给 wx-globals 的 win 一个与
+  // compat shim parentObject 同形状的父级宿主：postMessage 委托平台（wx-entry 注入
+  // hostPostMessage → platform.postMessage，含 hooks 大厅切换/重启回退）；未注入时至少
+  // 接上 platformHooks 的退出口/进房口，其余消息返回 false。
+  const hostHooks = options.platformHooks || null;
+  const hostPostMessage = typeof options.hostPostMessage === 'function' ? options.hostPostMessage : null;
+  const hostParent = {
+    postMessage(message, targetOrigin = '*') {
+      if (hostPostMessage) {
+        try { return hostPostMessage(message, targetOrigin); } catch { return false; }
+      }
+      if (message && hostHooks) {
+        if (message.type === 'lowpoly:exit' && typeof hostHooks.onExitToLobby === 'function') {
+          try { hostHooks.onExitToLobby(); return true; } catch { return false; }
+        }
+        if (message.type === 'typora:launch-game' && typeof hostHooks.onLaunchGame === 'function') {
+          try { hostHooks.onLaunchGame(message.game); return true; } catch { return false; }
+        }
+      }
+      return false;
+    },
+    closed: false,
+    opener: null,
+    length: 0
+  };
+  hostParent.self = hostParent;
+  hostParent.parent = hostParent;
+  hostParent.top = hostParent;
+  hostParent.window = hostParent;
+  hostParent.frames = hostParent;
+  win.parent = hostParent;
+  win.top = hostParent;
   win.window = win;
 
   const noopElement = () => ({
