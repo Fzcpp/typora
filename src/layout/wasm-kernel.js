@@ -1,0 +1,1454 @@
+/**
+ * B18 Step2a：wasm 布局内核的唯一 ABI 边界（v1 JSON 回退 + v2 LK2/LKO2 二进制帧）。
+ *
+ * 过渡开关（§11.2 I11）：
+ *   - 默认 v1：__typoraKernelV2 未置 true 时全部走旧 JSON ABI（layout_len/layout_delta_len），行为与主线一致。
+ *   - A2 臂：globalThis.__typoraKernelV2 === true 且 api.kernel_step 存在时走 v2 二进制帧。
+ *   - 回退优先级：globalThis.__typoraDisableKernelV2 === true 强制 v1（高于 __typoraKernelV2）。
+ *   - 状态 1(resync_needed)/2(protocol_error) 或输出不合法：同 tree_key/NodeId 自动发一次 Full 帧自愈；
+ *     再次失败且 v1 可用则回退 v1 并记录（每实例经 console.warn 一次）。
+ *
+ * 探针（默认关，开启时每帧 O(1) 自增，目标开销 <2%）：
+ *   globalThis.__typoraKernelV2Probe = true 或 {frames,full,delta,resync,protocol_error}
+ *   frames=发出的 LK2 帧数（含重试 Full）；full/delta=按输入帧 kind 计数；
+ *   resync=因错误/自愈/不支持增量触发的 Full 自愈次数；protocol_error=收到 status=2 或输出畸形次数。
+ *
+ * LK2 wire（小端，varint=无符号 LEB128，f32=IEEE-754 bits，str=varint 长+UTF-8，opt=u8 0/1+值）：
+ *   Header: "LK2\0"(4) | version u16=2 | kind u8(0 Full,1 Delta) | flags u8 | frame_id u32 |
+ *           viewport w,h,dpr f32 | tree_key str
+ *   Full: root_count,root_ids[]; style_count,(style_id,StyleRecord)...;
+ *         text_count,(text_id,TextBundle)...; node_count,NodeRecord...
+ *   Delta: ops_count,op...; ops:
+ *     0x01 SetViewport(w,h,dpr); 0x02 InsertNode(NodeRecord); 0x03 RemoveSubtree(node_id);
+ *     0x04 MoveNode(node_id,new_parent,new_order); 0x05 SetStyle(node_id,style_id);
+ *     0x06 SetText(node_id,text_ref); 0x07 SetChildrenOrder(parent_id,count,ids[]);
+ *     0x08 Invalidate(kind,has_node,[node_id]); 0x09 UpsertStyle(style_id,StyleRecord);
+ *     0x0A UpsertText(text_id,TextBundle); 0x0B Reset（仅可为唯一 op）
+ * LKO2 wire：见 layout-kernel/src/v2.rs 顶部注释；Step2a 输出固定 full_snapshot。
+ */
+const ROOT_SENTINEL = 0xFFFFFFFF;
+const MAX_NODE_ID = 0xFFFFFFFE;
+const LK2_MAGIC = [0x4c, 0x4b, 0x32, 0x00];
+const LKO2_MAGIC = [0x4c, 0x4b, 0x4f, 0x32];
+const LK2_VERSION = 2;
+const OP_SET_VIEWPORT = 0x01;
+const OP_INSERT_NODE = 0x02;
+const OP_REMOVE_SUBTREE = 0x03;
+const OP_MOVE_NODE = 0x04;
+const OP_SET_STYLE = 0x05;
+const OP_SET_TEXT = 0x06;
+const OP_SET_CHILDREN_ORDER = 0x07;
+const OP_INVALIDATE = 0x08;
+const OP_UPSERT_STYLE = 0x09;
+const OP_UPSERT_TEXT = 0x0A;
+const OP_RESET = 0x0B;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+const textDecoderFatal = new TextDecoder("utf-8", { fatal: true });
+const f32Scratch = new Float32Array(1);
+const u32Scratch = new Uint32Array(f32Scratch.buffer);
+const f64Scratch = new Float64Array(1);
+const f64Bytes = new Uint8Array(f64Scratch.buffer);
+const f32Bytes = new Uint8Array(f32Scratch.buffer);
+
+function now() {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+export function isKernelV2Enabled(scope = globalThis) {
+  if (scope.__typoraDisableKernelV2 === true) return false;
+  return scope.__typoraKernelV2 === true;
+}
+
+function probeForBump() {
+  if (typeof globalThis === "undefined") return null;
+  let probe = globalThis.__typoraKernelV2Probe;
+  if (!probe) return null;
+  if (probe === true) {
+    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0 };
+    globalThis.__typoraKernelV2Probe = probe;
+    return probe;
+  }
+  if (typeof probe === "object") {
+    if (!("frames" in probe) && !("full" in probe) && !("delta" in probe) && !("resync" in probe) && !("protocol_error" in probe)) {
+      probe.frames = 0;
+      probe.full = 0;
+      probe.delta = 0;
+      probe.resync = 0;
+      probe.protocol_error = 0;
+    }
+    return probe;
+  }
+  return null;
+}
+
+function probeBump(name) {
+  const probe = probeForBump();
+  if (!probe) return;
+  probe[name] = (Number(probe[name]) || 0) + 1;
+}
+
+class ByteWriter {
+  constructor() {
+    this.buf = new Uint8Array(256);
+    this.len = 0;
+  }
+  ensure(n) {
+    if (this.len + n <= this.buf.length) return;
+    let cap = this.buf.length;
+    while (cap < this.len + n) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(0, this.len));
+    this.buf = next;
+  }
+  u8(v) {
+    this.ensure(1);
+    this.buf[this.len++] = v & 0xFF;
+  }
+  bool(v) {
+    this.u8(v ? 1 : 0);
+  }
+  u16le(v) {
+    this.ensure(2);
+    this.buf[this.len++] = v & 0xFF;
+    this.buf[this.len++] = (v >>> 8) & 0xFF;
+  }
+  u32le(v) {
+    this.ensure(4);
+    const value = v >>> 0;
+    this.buf[this.len++] = value & 0xFF;
+    this.buf[this.len++] = (value >>> 8) & 0xFF;
+    this.buf[this.len++] = (value >>> 16) & 0xFF;
+    this.buf[this.len++] = (value >>> 24) & 0xFF;
+  }
+  f32(v) {
+    f32Scratch[0] = Number(v);
+    this.ensure(4);
+    for (let i = 0; i < 4; i += 1) this.buf[this.len++] = f32Bytes[i];
+  }
+  f64(v) {
+    f64Scratch[0] = Number(v);
+    this.ensure(8);
+    for (let i = 0; i < 8; i += 1) this.buf[this.len++] = f64Bytes[i];
+  }
+  varint(value) {
+    let v = Number(value);
+    if (!Number.isInteger(v) || v < 0 || v > 0xFFFFFFFF) {
+      throw new Error("[typora-kernel-v2] varint out of range: " + String(value));
+    }
+    while (v >= 128) {
+      this.u8((v % 128) | 0x80);
+      v = Math.floor(v / 128);
+    }
+    this.u8(v);
+  }
+  str(value) {
+    const bytes = textEncoder.encode(String(value));
+    this.varint(bytes.length);
+    this.ensure(bytes.length);
+    this.buf.set(bytes, this.len);
+    this.len += bytes.length;
+  }
+  optVarint(v) {
+    if (v == null) {
+      this.u8(0);
+    } else {
+      this.u8(1);
+      this.varint(v);
+    }
+  }
+  optF32(v) {
+    if (v == null) {
+      this.u8(0);
+    } else {
+      this.u8(1);
+      this.f32(v);
+    }
+  }
+  optStr(v) {
+    if (v == null) {
+      this.u8(0);
+    } else {
+      this.u8(1);
+      this.str(v);
+    }
+  }
+  optF32Array(values) {
+    if (!Array.isArray(values)) {
+      this.u8(0);
+      return;
+    }
+    this.u8(1);
+    this.varint(values.length);
+    for (const v of values) this.f32(v);
+  }
+  finish() {
+    return this.buf.slice(0, this.len);
+  }
+}
+
+class ByteReader {
+  constructor(bytes) {
+    this.data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this.pos = 0;
+    this.view = new DataView(this.data.buffer, this.data.byteOffset, this.data.byteLength);
+  }
+  remaining() {
+    return this.data.length - this.pos;
+  }
+  take(n) {
+    if (n < 0 || n > this.remaining()) throw new Error("truncated");
+    const out = this.data.subarray(this.pos, this.pos + n);
+    this.pos += n;
+    return out;
+  }
+  u8() {
+    if (this.pos >= this.data.length) throw new Error("truncated");
+    return this.data[this.pos++];
+  }
+  bool() {
+    const b = this.u8();
+    if (b === 0) return false;
+    if (b === 1) return true;
+    throw new Error("bad bool");
+  }
+  u16le() {
+    if (this.pos + 2 > this.data.length) throw new Error("truncated");
+    const value = this.data[this.pos] | (this.data[this.pos + 1] << 8);
+    this.pos += 2;
+    return value;
+  }
+  u32le() {
+    if (this.pos + 4 > this.data.length) throw new Error("truncated");
+    const p = this.pos;
+    const value = (this.data[p] | (this.data[p + 1] << 8) | (this.data[p + 2] << 16) | (this.data[p + 3] << 24)) >>> 0;
+    this.pos += 4;
+    return value;
+  }
+  f32() {
+    if (this.pos + 4 > this.data.length) throw new Error("truncated");
+    const value = this.view.getFloat32(this.pos, true);
+    this.pos += 4;
+    return value;
+  }
+  varint() {
+    let value = 0;
+    for (let index = 0; index < 5; index += 1) {
+      const byte = this.u8();
+      if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+      value += (byte & 0x7F) * (2 ** (index * 7));
+      if ((byte & 0x80) === 0) return value;
+    }
+    throw new Error("unterminated varint");
+  }
+}
+
+function f32Of(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.fround(number) : 0;
+}
+
+function intOf(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.trunc(number);
+}
+
+function uintOf(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) return 0;
+  return Math.trunc(number);
+}
+
+function styleSignature(style) {
+  const source = style && typeof style === "object" ? style : {};
+  const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
+  const pairs = [];
+  for (const key of keys) {
+    const value = source[key];
+    let encoded;
+    if (value === null) encoded = "null";
+    else if (typeof value === "string") encoded = "s:" + value;
+    else if (typeof value === "number") encoded = "n:" + (Number.isFinite(value) ? String(value) : "null");
+    else if (typeof value === "boolean") encoded = "b:" + (value ? "1" : "0");
+    else encoded = "other:" + String(value);
+    pairs.push([key, encoded]);
+  }
+  return JSON.stringify(pairs);
+}
+
+function normalizeFirstLineText(firstLine) {
+  const source = firstLine || {};
+  return {
+    width: f32Of(source.width),
+    ascent: f32Of(source.ascent),
+    descent: f32Of(source.descent),
+    normalLineHeight: source.normalLineHeight == null ? null : f32Of(source.normalLineHeight),
+    trimWidth: source.trimWidth == null ? null : f32Of(source.trimWidth),
+    strutAscent: f32Of(source.strutAscent),
+    naturalLineHeight: source.naturalLineHeight == null ? null : f32Of(source.naturalLineHeight),
+    lineAscent: f32Of(source.lineAscent),
+    lineBoxHeight: f32Of(source.lineBoxHeight),
+    advances: Array.isArray(source.advances) ? source.advances.map(f32Of) : null,
+  };
+}
+
+function normalizeTextMetrics(metrics) {
+  const source = metrics || {};
+  return {
+    width: f32Of(source.width),
+    ascent: f32Of(source.ascent),
+    descent: f32Of(source.descent),
+    normalLineHeight: source.normalLineHeight == null ? null : f32Of(source.normalLineHeight),
+    xHeight: f32Of(source.xHeight),
+    strutAscent: f32Of(source.strutAscent),
+    lineAscent: f32Of(source.lineAscent),
+    lineBoxHeight: f32Of(source.lineBoxHeight),
+  };
+}
+
+function normalizeFontMetrics(metrics) {
+  const source = metrics || {};
+  return {
+    ascent: f32Of(source.ascent),
+    descent: f32Of(source.descent),
+    strutAscent: f32Of(source.strutAscent),
+    normalLineHeight: source.normalLineHeight == null ? null : f32Of(source.normalLineHeight),
+    lineAscent: f32Of(source.lineAscent),
+    lineBoxHeight: f32Of(source.lineBoxHeight),
+    primaryNormalLineHeight: source.primaryNormalLineHeight == null ? null : f32Of(source.primaryNormalLineHeight),
+    primaryLineAscent: source.primaryLineAscent == null ? null : f32Of(source.primaryLineAscent),
+  };
+}
+
+function encodeFontMetrics(w, metrics) {
+  w.f32(metrics.ascent);
+  w.f32(metrics.descent);
+  w.f32(metrics.strutAscent);
+  w.optF32(metrics.normalLineHeight);
+  w.f32(metrics.lineAscent);
+  w.f32(metrics.lineBoxHeight);
+  w.optF32(metrics.primaryNormalLineHeight);
+  w.optF32(metrics.primaryLineAscent);
+}
+
+function encodeTextMetrics(w, metrics) {
+  w.f32(metrics.width);
+  w.f32(metrics.ascent);
+  w.f32(metrics.descent);
+  w.optF32(metrics.normalLineHeight);
+  w.f32(metrics.xHeight);
+  w.f32(metrics.strutAscent);
+  w.f32(metrics.lineAscent);
+  w.f32(metrics.lineBoxHeight);
+}
+
+function encodeFirstLineText(w, firstLine) {
+  w.f32(firstLine.width);
+  w.f32(firstLine.ascent);
+  w.f32(firstLine.descent);
+  w.optF32(firstLine.normalLineHeight);
+  w.optF32(firstLine.trimWidth);
+  w.f32(firstLine.strutAscent);
+  w.optF32(firstLine.naturalLineHeight);
+  w.f32(firstLine.lineAscent);
+  w.f32(firstLine.lineBoxHeight);
+  w.optF32Array(firstLine.advances);
+}
+
+function encodeInlineEntry(w, entry) {
+  if (entry.kind === "element") {
+    w.u8(1);
+    w.varint(entry.nodeId);
+    return;
+  }
+  w.u8(0);
+  w.f32(entry.width);
+  w.f32(entry.ascent);
+  w.f32(entry.descent);
+  w.optF32(entry.normalLineHeight);
+  w.optF32(entry.trimWidth);
+  w.f32(entry.strutAscent);
+  w.optStr(entry.text);
+  w.optVarint(entry.textOffset);
+  w.optF32Array(entry.advances);
+  w.f32(entry.lineAscent);
+  w.f32(entry.lineBoxHeight);
+  w.bool(entry.advanceOnly);
+  w.optF32(entry.naturalLineHeight);
+  if (entry.firstLine == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    encodeFirstLineText(w, entry.firstLine);
+  }
+}
+
+function encodeTextBundle(w, bundle) {
+  w.str(bundle.text);
+  if (bundle.inline == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    w.varint(bundle.inline.length);
+    for (const entry of bundle.inline) encodeInlineEntry(w, entry);
+  }
+  if (bundle.textMetrics == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    encodeTextMetrics(w, bundle.textMetrics);
+  }
+  if (bundle.fontMetrics == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    encodeFontMetrics(w, bundle.fontMetrics);
+  }
+}
+
+function buildTextBundle(node, resolveNodeId) {
+  const source = node || {};
+  let inline = null;
+  if (Array.isArray(source.inline)) {
+    inline = source.inline.map((entry) => {
+      if (entry && entry.type === "element") {
+        const id = resolveNodeId(entry.path);
+        if (!Number.isInteger(id) || id <= 0 || id > MAX_NODE_ID) {
+          throw new Error("[typora-kernel-v2] inline element path missing node id: " + String(entry.path));
+        }
+        return { kind: "element", nodeId: id };
+      }
+      const item = entry || {};
+      return {
+        kind: "text",
+        width: f32Of(item.width),
+        ascent: f32Of(item.ascent),
+        descent: f32Of(item.descent),
+        normalLineHeight: item.normalLineHeight == null ? null : f32Of(item.normalLineHeight),
+        trimWidth: item.trimWidth == null ? null : f32Of(item.trimWidth),
+        strutAscent: f32Of(item.strutAscent),
+        text: item.text == null ? null : String(item.text),
+        textOffset: item.textOffset == null ? null : uintOf(item.textOffset),
+        advances: Array.isArray(item.advances) ? item.advances.map(f32Of) : null,
+        lineAscent: f32Of(item.lineAscent),
+        lineBoxHeight: f32Of(item.lineBoxHeight),
+        advanceOnly: item.advanceOnly === true,
+        naturalLineHeight: item.naturalLineHeight == null ? null : f32Of(item.naturalLineHeight),
+        firstLine: item.firstLine == null ? null : normalizeFirstLineText(item.firstLine),
+      };
+    });
+  }
+  return {
+    text: source.text == null ? "" : String(source.text),
+    inline,
+    textMetrics: source.textMetrics ? normalizeTextMetrics(source.textMetrics) : null,
+    fontMetrics: source.fontMetrics ? normalizeFontMetrics(source.fontMetrics) : null,
+  };
+}
+
+function encodeStyleRecord(w, style) {
+  const source = style && typeof style === "object" ? style : {};
+  const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
+  w.varint(keys.length);
+  for (const key of keys) {
+    w.str(key);
+    const value = source[key];
+    if (value === null) {
+      w.u8(0);
+    } else if (typeof value === "string") {
+      w.u8(1);
+      w.str(value);
+    } else if (typeof value === "number") {
+      if (Number.isFinite(value)) {
+        w.u8(2);
+        w.f64(value);
+      } else {
+        w.u8(0);
+      }
+    } else if (typeof value === "boolean") {
+      w.u8(3);
+      w.bool(value);
+    } else {
+      throw new Error("[typora-kernel-v2] unsupported style value for " + key);
+    }
+  }
+}
+
+function encodeNodeRecord(w, record) {
+  w.varint(record.id);
+  w.varint(record.parentId == null ? ROOT_SENTINEL : record.parentId);
+  w.varint(record.order);
+  w.varint(record.styleId);
+  w.varint(record.textId);
+  w.str(record.tag);
+  w.varint(record.colSpan);
+  w.varint(record.rowSpan);
+  let flags = 0;
+  if (record.intrinsic != null) flags |= 1;
+  if (record.firstLine != null) flags |= 2;
+  if (record.transformContainingBlock === true) flags |= 4;
+  w.u8(flags);
+  if (record.intrinsic != null) {
+    w.f32(record.intrinsic[0]);
+    w.f32(record.intrinsic[1]);
+  }
+  if (record.firstLine != null) {
+    w.varint(record.firstLine.styleId);
+    if (record.firstLine.fontMetrics == null) {
+      w.u8(0);
+    } else {
+      w.u8(1);
+      encodeFontMetrics(w, record.firstLine.fontMetrics);
+    }
+  }
+}
+
+function extraKeyOf(node) {
+  const source = node || {};
+  const first = source.firstLine
+    ? {
+      style: styleSignature(source.firstLine.style || {}),
+      fontMetrics: source.firstLine.fontMetrics ? normalizeFontMetrics(source.firstLine.fontMetrics) : null,
+    }
+    : null;
+  const intrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2
+    ? [f32Of(source.intrinsic[0]), f32Of(source.intrinsic[1])]
+    : null;
+  return JSON.stringify({
+    tag: String(source.tag == null ? "" : source.tag),
+    colSpan: intOf(source.colSpan == null ? 1 : source.colSpan),
+    rowSpan: intOf(source.rowSpan == null ? 1 : source.rowSpan),
+    transformContainingBlock: source.transformContainingBlock === true,
+    intrinsic,
+    firstLine: first,
+  });
+}
+
+function writeHeader(w, kind, flags, frameId, viewport, treeKey) {
+  for (const byte of LK2_MAGIC) w.u8(byte);
+  w.u16le(LK2_VERSION);
+  w.u8(kind);
+  w.u8(flags);
+  w.u32le(frameId);
+  w.f32(viewport.width);
+  w.f32(viewport.height);
+  w.f32(viewport.dpr == null ? 1 : viewport.dpr);
+  w.str(treeKey);
+}
+
+function normalizeViewport(viewport) {
+  const source = viewport || {};
+  const width = f32Of(source.width);
+  const height = f32Of(source.height);
+  const dpr = source.dpr == null ? 1 : f32Of(source.dpr);
+  return { width, height, dpr };
+}
+
+function sameViewport(a, b) {
+  if (!a || !b) return false;
+  return a.width === b.width && a.height === b.height;
+}
+
+function isInSubtree(path, root) {
+  return path === root || path.startsWith(root + "/") || path.startsWith(root + "::");
+}
+
+function decodeOutputFrame(bytes) {
+  const r = new ByteReader(bytes);
+  const magic = r.take(4);
+  if (magic[0] !== LKO2_MAGIC[0] || magic[1] !== LKO2_MAGIC[1] || magic[2] !== LKO2_MAGIC[2] || magic[3] !== LKO2_MAGIC[3]) {
+    throw new Error("bad output magic");
+  }
+  const version = r.u16le();
+  if (version !== LK2_VERSION) throw new Error("bad output version");
+  const status = r.u8();
+  const frameId = r.u32le();
+  const flags = r.u8();
+  if (flags & ~1) throw new Error("bad output flags");
+  const stats = {
+    cacheHits: r.varint(),
+    cacheMisses: r.varint(),
+    invalidatedNodes: r.varint(),
+    reflowNodes: r.varint(),
+    templateHits: r.varint(),
+    templateMisses: r.varint(),
+    templateEntries: r.varint(),
+    templateBytes: r.varint(),
+  };
+  if (!(flags & 1)) throw new Error("Step2a requires full_snapshot output");
+  const boxCount = r.varint();
+  if (boxCount > 1000000) throw new Error("box count too large");
+  const boxes = [];
+  for (let index = 0; index < boxCount; index += 1) {
+    const id = r.varint();
+    const boxFlags = r.u8();
+    if (boxFlags & ~3) throw new Error("bad box flags");
+    const rect = [r.f32(), r.f32(), r.f32(), r.f32()];
+    const content = [r.f32(), r.f32(), r.f32(), r.f32()];
+    boxes.push({ id, flags: boxFlags, rect, content });
+  }
+  const lineCount = r.varint();
+  if (lineCount > 1000000) throw new Error("line entry count too large");
+  const lines = [];
+  for (let index = 0; index < lineCount; index += 1) {
+    const id = r.varint();
+    const rev = r.u32le();
+    const count = r.varint();
+    if (count > 1000000) throw new Error("line count too large");
+    const items = [];
+    for (let item = 0; item < count; item += 1) {
+      const start = r.varint();
+      const end = r.varint();
+      const x = r.f32();
+      const width = r.f32();
+      const baseline = r.f32();
+      items.push({ start, end, x, width, baseline });
+    }
+    lines.push({ id, rev, lines: items });
+  }
+  if (r.remaining() !== 0) throw new Error("trailing output bytes");
+  return { status, frameId, flags, stats, boxes, lines };
+}
+
+export function createWasmKernel(api) {
+  if (!api || typeof api.alloc !== "function" || typeof api.result_ptr !== "function") {
+    throw new Error("[typora-kernel-v2] 需要 wasm exports（alloc/result_ptr）");
+  }
+  const trees = new Map();
+  let frameCounter = 0;
+  let warnedFallback = false;
+
+  function nextFrameId() {
+    frameCounter = (frameCounter + 1) >>> 0;
+    if (frameCounter === 0) frameCounter = 1;
+    return frameCounter;
+  }
+
+  function createTreeState(key) {
+    return {
+      key,
+      highWater: 0,
+      pathToId: new Map(),
+      idToPath: new Map(),
+      liveNodes: new Map(),
+      styles: new Map(),
+      nextStyleId: 1,
+      styleById: new Map(),
+      texts: new Map(),
+      nextTextId: 1,
+      textById: new Map(),
+      sentStyles: new Set(),
+      sentTexts: new Set(),
+      meta: new Map(),
+      lastLineRevs: new Map(),
+      lastLines: new Map(),
+      initialized: false,
+      v2Used: false,
+      v1Synced: false,
+      forceV1: false,
+      needsV2Resync: false,
+      lastViewport: null,
+    };
+  }
+
+  function treeFor(key) {
+    let tree = trees.get(key);
+    if (!tree) {
+      tree = createTreeState(key);
+      trees.set(key, tree);
+    }
+    return tree;
+  }
+
+  function allocateNodeId(tree, path) {
+    let id = tree.pathToId.get(path);
+    if (id !== undefined) return id;
+    const next = tree.highWater + 1;
+    if (next > MAX_NODE_ID) throw new Error("[typora-kernel-v2] NodeId exhausted");
+    tree.highWater = next;
+    tree.pathToId.set(path, next);
+    tree.idToPath.set(next, path);
+    return next;
+  }
+
+  function clearPathState(tree, path) {
+    tree.pathToId.delete(path);
+    tree.meta.delete(path);
+    tree.lastLineRevs.delete(path);
+    tree.lastLines.delete(path);
+  }
+
+  function deleteSubtreeState(tree, rootPath) {
+    for (const livePath of [...tree.liveNodes.keys()]) {
+      if (isInSubtree(livePath, rootPath)) {
+        tree.liveNodes.delete(livePath);
+        const id = tree.pathToId.get(livePath);
+        if (id !== undefined) tree.idToPath.delete(id);
+        clearPathState(tree, livePath);
+      }
+    }
+    for (const knownPath of [...tree.pathToId.keys()]) {
+      if (isInSubtree(knownPath, rootPath)) clearPathState(tree, knownPath);
+    }
+  }
+
+  function removeLivePath(tree, path) {
+    const id = tree.pathToId.get(path);
+    if (id !== undefined) tree.idToPath.delete(id);
+    tree.liveNodes.delete(path);
+    clearPathState(tree, path);
+  }
+
+  function reconcileFullLiveNodes(tree, nodes) {
+    const next = new Map();
+    for (const node of nodes) {
+      if (!node || typeof node.path !== "string") throw new Error("[typora-kernel-v2] invalid node path");
+      next.set(node.path, node);
+    }
+    for (const node of nodes) {
+      if (tree.pathToId.get(node.path) === undefined) allocateNodeId(tree, node.path);
+    }
+    for (const oldPath of [...tree.liveNodes.keys()]) {
+      if (!next.has(oldPath)) removeLivePath(tree, oldPath);
+    }
+    for (const oldPath of [...tree.pathToId.keys()]) {
+      if (!next.has(oldPath)) removeLivePath(tree, oldPath);
+    }
+    tree.liveNodes = next;
+  }
+
+  function applyDeltaToLiveNodes(tree, delta) {
+    const upserts = Array.isArray(delta.upsert) ? delta.upsert : [];
+    if (delta.reset === true) {
+      const next = new Map();
+      for (const node of upserts) next.set(node.path, node);
+      for (const oldPath of [...tree.liveNodes.keys()]) {
+        if (!next.has(oldPath)) removeLivePath(tree, oldPath);
+      }
+      tree.liveNodes = next;
+      return;
+    }
+    const removePaths = Array.isArray(delta.remove) ? delta.remove : [];
+    for (const path of removePaths) {
+      if (tree.liveNodes.has(path) || [...tree.liveNodes.keys()].some((livePath) => isInSubtree(livePath, path))) {
+        deleteSubtreeState(tree, path);
+      } else {
+        clearPathState(tree, path);
+      }
+    }
+    for (const node of upserts) {
+      if (!node || typeof node.path !== "string") continue;
+      tree.liveNodes.set(node.path, node);
+    }
+  }
+
+  function materializeLiveNodes(tree) {
+    const nodes = tree.liveNodes;
+    const roots = [];
+    const children = new Map();
+    for (const node of nodes.values()) {
+      if (node.parent == null) {
+        roots.push(node);
+      } else {
+        if (!children.has(node.parent)) children.set(node.parent, []);
+        children.get(node.parent).push(node);
+      }
+    }
+    const idOf = (node) => tree.pathToId.get(node.path);
+    const compare = (a, b) => {
+      const orderDiff = intOf(a.orderIndex == null ? 0 : a.orderIndex) - intOf(b.orderIndex == null ? 0 : b.orderIndex);
+      if (orderDiff !== 0) return orderDiff;
+      const ai = idOf(a);
+      const bi = idOf(b);
+      if (ai !== undefined && bi !== undefined && ai !== bi) return ai - bi;
+      return String(a.path).localeCompare(String(b.path));
+    };
+    roots.sort(compare);
+    for (const kids of children.values()) kids.sort(compare);
+    const ordered = [];
+    const stack = roots.slice().reverse();
+    const seen = new Set();
+    while (stack.length) {
+      const node = stack.pop();
+      if (seen.has(node.path)) continue;
+      seen.add(node.path);
+      ordered.push(node);
+      const kids = children.get(node.path);
+      if (kids) for (let index = kids.length - 1; index >= 0; index -= 1) stack.push(kids[index]);
+    }
+    if (ordered.length !== nodes.size) {
+      const rest = [...nodes.values()].filter((node) => !seen.has(node.path)).sort((a, b) => String(a.path).localeCompare(String(b.path)));
+      for (const node of rest) ordered.push(node);
+    }
+    return ordered;
+  }
+
+  function getOrCreateStyleId(tree, style) {
+    const key = styleSignature(style);
+    let id = tree.styles.get(key);
+    if (id === undefined) {
+      id = tree.nextStyleId++;
+      tree.styles.set(key, id);
+      tree.styleById.set(id, style || {});
+    }
+    return id;
+  }
+
+  function getOrCreateTextId(tree, bundle) {
+    const key = JSON.stringify(bundle);
+    let id = tree.texts.get(key);
+    if (id === undefined) {
+      id = tree.nextTextId++;
+      tree.texts.set(key, id);
+      tree.textById.set(id, bundle);
+    }
+    return id;
+  }
+
+  function resolveInlineId(tree, path) {
+    const id = tree.pathToId.get(path);
+    if (id === undefined) throw new Error("[typora-kernel-v2] missing node id for inline path " + String(path));
+    return id;
+  }
+
+  function prepareNodePayload(tree, node) {
+    const id = tree.pathToId.get(node.path);
+    if (id === undefined) throw new Error("[typora-kernel-v2] missing node id for " + String(node.path));
+    const styleId = getOrCreateStyleId(tree, node.style || {});
+    let firstLine = null;
+    if (node.firstLine) {
+      const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {});
+      firstLine = {
+        styleId: firstStyleId,
+        fontMetrics: node.firstLine.fontMetrics ? normalizeFontMetrics(node.firstLine.fontMetrics) : null,
+      };
+    }
+    const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path));
+    const bundleKey = JSON.stringify(bundle);
+    const textId = getOrCreateTextId(tree, bundle);
+    const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
+    if (node.parent != null && parentId === undefined) {
+      throw new Error("[typora-kernel-v2] missing parent node id for " + String(node.parent));
+    }
+    const intrinsic = Array.isArray(node.intrinsic) && node.intrinsic.length >= 2
+      ? [f32Of(node.intrinsic[0]), f32Of(node.intrinsic[1])]
+      : null;
+    const record = {
+      id,
+      parentId,
+      order: intOf(node.orderIndex == null ? 0 : node.orderIndex),
+      styleId,
+      textId,
+      tag: String(node.tag == null ? "" : node.tag),
+      colSpan: intOf(node.colSpan == null ? 1 : node.colSpan),
+      rowSpan: intOf(node.rowSpan == null ? 1 : node.rowSpan),
+      intrinsic,
+      transformContainingBlock: node.transformContainingBlock === true,
+      firstLine,
+    };
+    const meta = {
+      styleId,
+      styleSig: styleSignature(node.style || {}),
+      bundleId: textId,
+      bundleKey,
+      extraKey: extraKeyOf(node),
+      order: record.order,
+      parentPath: node.parent == null ? null : node.parent,
+    };
+    return { record, meta };
+  }
+
+  function buildFullFrame(tree, viewport, detail) {
+    const started = detail ? now() : 0;
+    const nodes = materializeLiveNodes(tree);
+    const usedStyles = new Map();
+    const usedTexts = new Map();
+    const records = [];
+    const meta = new Map();
+    const roots = [];
+    for (const node of nodes) {
+      const prepared = prepareNodePayload(tree, node);
+      records.push(prepared.record);
+      meta.set(node.path, prepared.meta);
+      const style = tree.styleById.get(prepared.record.styleId);
+      if (style !== undefined) usedStyles.set(prepared.record.styleId, style);
+      if (prepared.record.firstLine) {
+        const firstStyle = tree.styleById.get(prepared.record.firstLine.styleId);
+        if (firstStyle !== undefined) usedStyles.set(prepared.record.firstLine.styleId, firstStyle);
+      }
+      const bundle = tree.textById.get(prepared.record.textId);
+      if (bundle !== undefined) usedTexts.set(prepared.record.textId, bundle);
+      if (node.parent == null) roots.push(prepared.record.id);
+    }
+    const frameId = nextFrameId();
+    const w = new ByteWriter();
+    writeHeader(w, 0, 0, frameId, viewport, tree.key);
+    w.varint(roots.length);
+    for (const id of roots) w.varint(id);
+    w.varint(usedStyles.size);
+    for (const [styleId, style] of usedStyles) {
+      w.varint(styleId);
+      encodeStyleRecord(w, style);
+    }
+    w.varint(usedTexts.size);
+    for (const [textId, bundle] of usedTexts) {
+      w.varint(textId);
+      encodeTextBundle(w, bundle);
+    }
+    w.varint(records.length);
+    for (const record of records) encodeNodeRecord(w, record);
+    const bytes = w.finish();
+    if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
+    return {
+      bytes,
+      frameId,
+      meta,
+      sentStyles: new Set(usedStyles.keys()),
+      sentTexts: new Set(usedTexts.keys()),
+    };
+  }
+
+  function rawStep(frameBytes, kind, detail) {
+    probeBump("frames");
+    probeBump(kind === "full" ? "full" : "delta");
+    const started = detail ? now() : 0;
+    const pointer = api.alloc(frameBytes.length);
+    new Uint8Array(api.memory.buffer, pointer, frameBytes.length).set(frameBytes);
+    const length = api.kernel_step(pointer, frameBytes.length);
+    const finished = detail ? now() : 0;
+    const output = new Uint8Array(api.memory.buffer, api.result_ptr(), length).slice();
+    if (detail) {
+      detail.wasmCallMs = (detail.wasmCallMs || 0) + (finished - started);
+      detail.responseBytes = (detail.responseBytes || 0) + length;
+      detail.kernelCalls = (detail.kernelCalls || 0) + 1;
+    }
+    return output;
+  }
+
+  function runStep(build, kind, detail) {
+    const built = build();
+    const output = rawStep(built.bytes, kind, detail);
+    const started = detail ? now() : 0;
+    try {
+      const decoded = decodeOutputFrame(output);
+      if (decoded.frameId !== built.frameId) throw new Error("frame_id mismatch");
+      if (detail) detail.jsonParseMs = (detail.jsonParseMs || 0) + (now() - started);
+      return { decoded, malformed: false };
+    } catch (error) {
+      if (detail) detail.jsonParseMs = (detail.jsonParseMs || 0) + (now() - started);
+      return { decoded: null, malformed: true, error };
+    }
+  }
+
+  function logFallback(error) {
+    if (warnedFallback) return;
+    warnedFallback = true;
+    try {
+      console.warn("[typora-kernel-v2] v2 内核连续协议错误，回退 v1: " + String(error && error.message ? error.message : error));
+    } catch { /* ignore */ }
+  }
+
+  function sendV2(tree, options) {
+    const { kind, buildInitial, buildFull, detail, fallback, initialResync } = options;
+    if (initialResync) probeBump("resync");
+    let built = null;
+    const runInitial = () => runStep(() => {
+      built = buildInitial();
+      return built;
+    }, kind, detail);
+    let first = runInitial();
+    if (!first.malformed && first.decoded.status === 0) {
+      return { ok: true, frame: "initial", built, decoded: first.decoded };
+    }
+    if (first.malformed || (first.decoded && first.decoded.status === 2)) probeBump("protocol_error");
+    probeBump("resync");
+    const retry = runStep(() => {
+      built = buildFull();
+      return built;
+    }, "full", detail);
+    if (!retry.malformed && retry.decoded.status === 0) {
+      return { ok: true, frame: "retry", built, decoded: retry.decoded };
+    }
+    if (retry.malformed || (retry.decoded && retry.decoded.status === 2)) probeBump("protocol_error");
+    tree.forceV1 = true;
+    logFallback((retry.error || first.error || (retry.decoded && retry.decoded.status) || (first.decoded && first.decoded.status)));
+    return { ok: false, frame: "fallback", built, response: fallback() };
+  }
+
+  function commitFull(tree, built, viewport) {
+    tree.meta = built.meta;
+    tree.sentStyles = built.sentStyles;
+    tree.sentTexts = built.sentTexts;
+    tree.lastViewport = { width: viewport.width, height: viewport.height };
+    tree.initialized = true;
+    tree.v2Used = true;
+    tree.needsV2Resync = false;
+    tree.v1Synced = false;
+  }
+
+  function decodedToResponse(tree, decoded) {
+    if (decoded.status !== 0) throw new Error("[typora-kernel-v2] unexpected non-ok status in response conversion");
+    const boxes = decoded.boxes;
+    const seenIds = new Set();
+    const nodes = [];
+    const nodeByPath = new Map();
+    if (boxes.length !== tree.liveNodes.size) {
+      throw new Error("[typora-kernel-v2] full_snapshot box count mismatch");
+    }
+    for (const box of boxes) {
+      if (seenIds.has(box.id)) throw new Error("[typora-kernel-v2] duplicate box node id");
+      seenIds.add(box.id);
+      const path = tree.idToPath.get(box.id);
+      if (path === undefined || !tree.liveNodes.has(path)) {
+        throw new Error("[typora-kernel-v2] output box references unknown node id " + box.id);
+      }
+      const node = {
+        path,
+        rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
+        content: [box.content[0], box.content[1], box.content[2], box.content[3]],
+        lines: [],
+      };
+      nodes.push(node);
+      nodeByPath.set(path, node);
+    }
+    const seenLineIds = new Set();
+    if (decoded.lines.length !== tree.liveNodes.size) {
+      throw new Error("[typora-kernel-v2] full_snapshot line entry count mismatch");
+    }
+    for (const entry of decoded.lines) {
+      if (seenLineIds.has(entry.id)) throw new Error("[typora-kernel-v2] duplicate line entry node id");
+      seenLineIds.add(entry.id);
+      const path = tree.idToPath.get(entry.id);
+      if (path === undefined || !nodeByPath.has(path)) {
+        throw new Error("[typora-kernel-v2] line entry references unknown node id " + entry.id);
+      }
+      const previousRev = tree.lastLineRevs.get(path);
+      if (previousRev === undefined || entry.rev > previousRev) {
+        tree.lastLineRevs.set(path, entry.rev);
+        const lines = entry.lines.map((line) => ({
+          start: line.start,
+          end: line.end,
+          x: line.x,
+          width: line.width,
+          baseline: line.baseline,
+        }));
+        tree.lastLines.set(path, lines);
+      }
+      const node = nodeByPath.get(path);
+      node.lines = tree.lastLines.get(path) || [];
+    }
+    return { version: 0, engine: "typora-layout-rust", nodes };
+  }
+
+  function v1JsonStep(fnName, payload, detail) {
+    const encoder = textEncoder;
+    const decoder = textDecoder;
+    let t0 = 0, t1 = 0, t2 = 0;
+    if (detail) t0 = now();
+    const input = encoder.encode(JSON.stringify(payload));
+    if (detail) t1 = now();
+    const pointer = api.alloc(input.length);
+    new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
+    const length = api[fnName](pointer, input.length);
+    if (detail) t2 = now();
+    const text = decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length));
+    const response = JSON.parse(text);
+    if (detail) {
+      const t3 = now();
+      detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (t1 - t0);
+      detail.wasmCallMs = (detail.wasmCallMs || 0) + (t2 - t1);
+      detail.jsonParseMs = (detail.jsonParseMs || 0) + (t3 - t2);
+      detail.responseBytes = (detail.responseBytes || 0) + length;
+      detail.kernelCalls = (detail.kernelCalls || 0) + 1;
+    }
+    return response;
+  }
+
+  function v1FullDeltaResponse(tree, viewport, detail) {
+    const nodes = materializeLiveNodes(tree);
+    return v1JsonStep("layout_delta_len", {
+      tree: tree.key,
+      viewport: { width: viewport.width, height: viewport.height },
+      reset: true,
+      remove: [],
+      upsert: nodes,
+    }, detail);
+  }
+
+  function layoutV2(request, detail) {
+    const treeKey = String(request && request.tree != null && request.tree !== "" ? request.tree : "default");
+    const tree = treeFor(treeKey);
+    tree.v2Used = true;
+    const viewport = normalizeViewport(request && request.viewport);
+    reconcileFullLiveNodes(tree, Array.isArray(request && request.nodes) ? request.nodes : []);
+    const initialResync = false;
+    const result = sendV2(tree, {
+      kind: "full",
+      initialResync,
+      buildInitial: () => buildFullFrame(tree, viewport, detail),
+      buildFull: () => buildFullFrame(tree, viewport, detail),
+      detail,
+      fallback: () => v1JsonStep("layout_len", request, detail),
+    });
+    if (!result.ok) {
+      tree.forceV1 = true;
+      return result.response;
+    }
+    const response = decodedToResponse(tree, result.decoded);
+    commitFull(tree, result.built, viewport);
+    return response;
+  }
+
+  function layoutDeltaV1(delta, detail) {
+    const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
+    const tree = trees.get(treeKey);
+    if (!tree || !tree.v2Used) {
+      return v1JsonStep("layout_delta_len", delta, detail);
+    }
+    // 该 tree 曾走过 v2：保持逻辑 live 树同步，再用 v1 全量 delta（reset）返回完整盒。
+    applyDeltaToLiveNodes(tree, delta);
+    const viewport = normalizeViewport(delta && delta.viewport);
+    tree.needsV2Resync = true;
+    const response = v1FullDeltaResponse(tree, viewport, detail);
+    tree.v1Synced = true;
+    return response;
+  }
+
+  function layoutDeltaV2(delta, detail) {
+    const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
+    const tree = treeFor(treeKey);
+    tree.v2Used = true;
+    const viewport = normalizeViewport(delta && delta.viewport);
+
+    if (delta.reset === true || !tree.initialized || tree.needsV2Resync) {
+      const explicitReset = delta.reset === true;
+      if (explicitReset) {
+        reconcileFullLiveNodes(tree, Array.isArray(delta.upsert) ? delta.upsert : []);
+      } else {
+        applyDeltaToLiveNodes(tree, delta);
+        reconcileFullLiveNodes(tree, [...tree.liveNodes.values()]);
+      }
+      const initialResync = tree.initialized;
+      const result = sendV2(tree, {
+        kind: "full",
+        initialResync,
+        buildInitial: () => buildFullFrame(tree, viewport, detail),
+        buildFull: () => buildFullFrame(tree, viewport, detail),
+        detail,
+        fallback: () => v1FullDeltaResponse(tree, viewport, detail),
+      });
+      if (!result.ok) {
+        tree.forceV1 = true;
+        tree.v1Synced = true;
+        return result.response;
+      }
+      const response = decodedToResponse(tree, result.decoded);
+      commitFull(tree, result.built, viewport);
+        return response;
+    }
+
+    const localSentStyles = new Set(tree.sentStyles);
+    const localSentTexts = new Set(tree.sentTexts);
+    const pendingMeta = new Map(tree.meta);
+    const ops = [];
+    let needFull = false;
+
+    if (!sameViewport(tree.lastViewport, viewport)) {
+      ops.push({ op: OP_SET_VIEWPORT, viewport });
+    }
+
+    const removePaths = new Set(Array.isArray(delta.remove) ? delta.remove : []);
+    const topRemovals = [];
+    for (const path of removePaths) {
+      if (!tree.liveNodes.has(path)) continue;
+      let ancestorRemoved = false;
+      let cursor = tree.liveNodes.get(path) ? tree.liveNodes.get(path).parent : null;
+      while (cursor != null) {
+        if (removePaths.has(cursor) && tree.liveNodes.has(cursor)) {
+          ancestorRemoved = true;
+          break;
+        }
+        const parentNode = tree.liveNodes.get(cursor);
+        cursor = parentNode ? parentNode.parent : null;
+      }
+      if (!ancestorRemoved) topRemovals.push(path);
+    }
+    topRemovals.sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+    for (const path of topRemovals) {
+      const id = tree.pathToId.get(path);
+      if (id === undefined) continue;
+      ops.push({ op: OP_REMOVE_SUBTREE, nodeId: id });
+      deleteSubtreeState(tree, path);
+    }
+    // 兜底：remove 列表里仍残留在 live 的路径（例如祖先不在 live）直接清理。
+    for (const path of removePaths) {
+      if (tree.liveNodes.has(path)) deleteSubtreeState(tree, path);
+    }
+
+    const upserts = Array.isArray(delta.upsert) ? delta.upsert : [];
+    const oldEntries = new Map();
+    const newNodes = [];
+    for (const node of upserts) {
+      if (!node || typeof node.path !== "string") continue;
+      if (tree.liveNodes.has(node.path) && tree.meta.has(node.path)) {
+        oldEntries.set(node.path, tree.liveNodes.get(node.path));
+      } else {
+        newNodes.push(node);
+      }
+    }
+    // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
+    for (const node of newNodes) allocateNodeId(tree, node.path);
+    // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
+    for (const node of upserts) {
+      if (!node || typeof node.path !== "string") continue;
+      if (!tree.pathToId.has(node.path)) allocateNodeId(tree, node.path);
+      tree.liveNodes.set(node.path, node);
+    }
+    // 伪节点/旧 path 清理：删除 upsert 中但 meta 缺失的旧残影（正常不会发生）。
+    for (const path of oldEntries.keys()) pendingMeta.delete(path);
+    for (const node of newNodes) pendingMeta.delete(node.path);
+
+    const ensureStyleOp = (styleId) => {
+      if (localSentStyles.has(styleId)) return;
+      const style = tree.styleById.get(styleId);
+      if (style === undefined) throw new Error("[typora-kernel-v2] missing style id " + styleId);
+      ops.push({ op: OP_UPSERT_STYLE, styleId, style });
+      localSentStyles.add(styleId);
+    };
+    const ensureTextOp = (textId) => {
+      if (localSentTexts.has(textId)) return;
+      const bundle = tree.textById.get(textId);
+      if (bundle === undefined) throw new Error("[typora-kernel-v2] missing text id " + textId);
+      ops.push({ op: OP_UPSERT_TEXT, textId, bundle });
+      localSentTexts.add(textId);
+    };
+
+    // 新节点：按深度顺序 InsertNode（父先于子）；记录完整的 meta。
+    const newNodeSet = new Set(newNodes.map((node) => node.path));
+    const sortedNew = newNodes.slice().sort((a, b) => {
+      const da = String(a.path).split("/").length;
+      const db = String(b.path).split("/").length;
+      if (da !== db) return da - db;
+      return 0;
+    });
+    for (const node of sortedNew) {
+      const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
+      if (node.parent != null && parentId === undefined) {
+        throw new Error("[typora-kernel-v2] new node missing parent " + String(node.parent));
+      }
+      const prepared = prepareNodePayload(tree, node);
+      ensureStyleOp(prepared.record.styleId);
+      if (prepared.record.firstLine) ensureStyleOp(prepared.record.firstLine.styleId);
+      ensureTextOp(prepared.record.textId);
+      ops.push({ op: OP_INSERT_NODE, record: prepared.record });
+      pendingMeta.set(node.path, prepared.meta);
+    }
+
+    // 既有节点：移动/样式/文本/附加字段差异。
+    for (const node of upserts) {
+      if (!node || typeof node.path !== "string") continue;
+      if (newNodeSet.has(node.path)) continue;
+      const oldNode = oldEntries.get(node.path);
+      const oldMeta = pendingMeta.get(node.path) || tree.meta.get(node.path);
+      if (!oldNode || !oldMeta) {
+        // 没有 v2 元数据的旧 live 节点：用 Full 自愈补齐。
+        needFull = true;
+        continue;
+      }
+      const newExtraKey = extraKeyOf(node);
+      if (newExtraKey !== oldMeta.extraKey) {
+        needFull = true;
+        continue;
+      }
+      const oldParentPath = oldNode.parent == null ? null : oldNode.parent;
+      const newParentPath = node.parent == null ? null : node.parent;
+      const oldOrder = intOf(oldNode.orderIndex == null ? 0 : oldNode.orderIndex);
+      const newOrder = intOf(node.orderIndex == null ? 0 : node.orderIndex);
+      if (oldParentPath !== newParentPath || oldOrder !== newOrder) {
+        const parentId = newParentPath == null ? ROOT_SENTINEL : tree.pathToId.get(newParentPath);
+        if (newParentPath != null && parentId === undefined) {
+          needFull = true;
+        } else {
+          ops.push({ op: OP_MOVE_NODE, nodeId: tree.pathToId.get(node.path), parentId, order: newOrder });
+        }
+      }
+      const newStyleSig = styleSignature(node.style || {});
+      let styleId = oldMeta.styleId;
+      if (newStyleSig !== oldMeta.styleSig) {
+        styleId = getOrCreateStyleId(tree, node.style || {});
+        if (styleId !== oldMeta.styleId) {
+          ensureStyleOp(styleId);
+          ops.push({ op: OP_SET_STYLE, nodeId: tree.pathToId.get(node.path), styleId });
+        }
+      }
+      const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path));
+      const bundleKey = JSON.stringify(bundle);
+      let textId = oldMeta.bundleId;
+      if (bundleKey !== oldMeta.bundleKey) {
+        textId = getOrCreateTextId(tree, bundle);
+        if (textId !== oldMeta.bundleId) {
+          ensureTextOp(textId);
+          ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+        }
+      }
+      pendingMeta.set(node.path, {
+        styleId,
+        styleSig: newStyleSig,
+        bundleId: textId,
+        bundleKey,
+        extraKey: newExtraKey,
+        order: newOrder,
+        parentPath: newParentPath,
+      });
+    }
+
+    if (needFull) {
+      const result = sendV2(tree, {
+        kind: "full",
+        initialResync: true,
+        buildInitial: () => buildFullFrame(tree, viewport, detail),
+        buildFull: () => buildFullFrame(tree, viewport, detail),
+        detail,
+        fallback: () => v1FullDeltaResponse(tree, viewport, detail),
+      });
+      if (!result.ok) {
+        tree.forceV1 = true;
+        tree.v1Synced = true;
+        return result.response;
+      }
+      const response = decodedToResponse(tree, result.decoded);
+      commitFull(tree, result.built, viewport);
+        return response;
+    }
+
+    // 编码 Delta 帧。
+    const buildDelta = () => {
+      const started = detail ? now() : 0;
+      const frameId = nextFrameId();
+      const w = new ByteWriter();
+      writeHeader(w, 1, 0, frameId, viewport, tree.key);
+      w.varint(ops.length);
+      for (const op of ops) {
+        w.u8(op.op);
+        if (op.op === OP_SET_VIEWPORT) {
+          w.f32(op.viewport.width);
+          w.f32(op.viewport.height);
+          w.f32(op.viewport.dpr == null ? 1 : op.viewport.dpr);
+        } else if (op.op === OP_REMOVE_SUBTREE) {
+          w.varint(op.nodeId);
+        } else if (op.op === OP_INSERT_NODE) {
+          encodeNodeRecord(w, op.record);
+        } else if (op.op === OP_MOVE_NODE) {
+          w.varint(op.nodeId);
+          w.varint(op.parentId == null ? ROOT_SENTINEL : op.parentId);
+          w.varint(op.order);
+        } else if (op.op === OP_SET_STYLE) {
+          w.varint(op.nodeId);
+          w.varint(op.styleId);
+        } else if (op.op === OP_SET_TEXT) {
+          w.varint(op.nodeId);
+          w.varint(op.textId);
+        } else if (op.op === OP_SET_CHILDREN_ORDER) {
+          w.varint(op.parentId == null ? ROOT_SENTINEL : op.parentId);
+          w.varint(op.childIds.length);
+          for (const id of op.childIds) w.varint(id);
+        } else if (op.op === OP_INVALIDATE) {
+          w.u8(op.kind);
+          if (op.nodeId == null) {
+            w.u8(0);
+          } else {
+            w.u8(1);
+            w.varint(op.nodeId);
+          }
+        } else if (op.op === OP_UPSERT_STYLE) {
+          w.varint(op.styleId);
+          encodeStyleRecord(w, op.style);
+        } else if (op.op === OP_UPSERT_TEXT) {
+          w.varint(op.textId);
+          encodeTextBundle(w, op.bundle);
+        } else {
+          throw new Error("[typora-kernel-v2] unsupported delta op " + op.op);
+        }
+      }
+      const bytes = w.finish();
+      if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
+      return { bytes, frameId };
+    };
+
+    const result = sendV2(tree, {
+      kind: "delta",
+      initialResync: false,
+      buildInitial: buildDelta,
+      buildFull: () => buildFullFrame(tree, viewport, detail),
+      detail,
+      fallback: () => v1FullDeltaResponse(tree, viewport, detail),
+    });
+    if (!result.ok) {
+      tree.forceV1 = true;
+      tree.v1Synced = true;
+      return result.response;
+    }
+    const response = decodedToResponse(tree, result.decoded);
+    if (result.frame === "retry") {
+      commitFull(tree, result.built, viewport);
+    } else {
+      tree.meta = pendingMeta;
+      tree.sentStyles = localSentStyles;
+      tree.sentTexts = localSentTexts;
+      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.initialized = true;
+    }
+    return response;
+  }
+
+  function layout(request, detail) {
+    if (isKernelV2Enabled() && typeof api.kernel_step === "function") {
+      try {
+        return layoutV2(request, detail);
+      } catch (error) {
+        try {
+          console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
+        } catch { /* ignore */ }
+        return v1JsonStep("layout_len", request, detail);
+      }
+    }
+    return v1JsonStep("layout_len", request, detail);
+  }
+
+  function layoutDeltaImpl(delta, detail) {
+    const wanted = isKernelV2Enabled() && typeof api.kernel_step === "function";
+    if (!wanted) return layoutDeltaV1(delta, detail);
+    const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
+    const tree = trees.get(treeKey);
+    if (!tree || !tree.initialized) {
+      if (!(delta && delta.reset === true)) {
+        return layoutDeltaV1(delta, detail);
+      }
+    } else if (tree.forceV1) {
+      return layoutDeltaV1(delta, detail);
+    } else if (!isKernelV2Enabled()) {
+      return layoutDeltaV1(delta, detail);
+    }
+    try {
+      return layoutDeltaV2(delta, detail);
+    } catch (error) {
+      try {
+        console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
+      } catch { /* ignore */ }
+      const t = treeFor(treeKey);
+      t.v2Used = true;
+      applyDeltaToLiveNodes(t, delta);
+      t.needsV2Resync = true;
+      return v1FullDeltaResponse(t, normalizeViewport(delta && delta.viewport), detail);
+    }
+  }
+
+  return {
+    layout,
+    layoutDelta: (typeof api.layout_delta_len === "function" || typeof api.kernel_step === "function") ? layoutDeltaImpl : null,
+  };
+}
+
+export default createWasmKernel;

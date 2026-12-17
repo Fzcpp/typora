@@ -9,7 +9,7 @@ pub struct Viewport {
 }
 
 /// 平台度量：内核不碰字体，文本宽度与 normal 行高只能由外面给。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct TextMetrics {
     pub width: f32,
     #[serde(default)]
@@ -32,7 +32,7 @@ pub struct TextMetrics {
 }
 
 /// 行内内容序列：文本段带平台度量，元素段用 path 指回节点。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum InlineEntry {
     Text {
@@ -81,7 +81,7 @@ pub enum InlineEntry {
 }
 
 /// ::first-line 下的文本度量（宽度、逐字符步进、行盒上下沿）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct FirstLineText {
     #[serde(default)]
     pub width: f32,
@@ -160,7 +160,7 @@ fn one_span() -> usize {
 }
 
 /// 字体度量（与文本无关）：无文本容器的 strut 行盒要用它。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct FontMetrics {
     #[serde(default)]
     pub ascent: f32,
