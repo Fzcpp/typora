@@ -555,6 +555,45 @@ function isInSubtree(path, root) {
   return path === root || path.startsWith(root + "/") || path.startsWith(root + "::");
 }
 
+function decodeOutputBoxes(r, full) {
+  const boxCount = r.varint();
+  if (boxCount > 1000000) throw new Error("box count too large");
+  const boxes = [];
+  for (let index = 0; index < boxCount; index += 1) {
+    const id = r.varint();
+    const boxFlags = r.u8();
+    if (boxFlags & ~3) throw new Error("bad box flags");
+    if (full ? boxFlags !== 3 : boxFlags === 0) throw new Error("bad box flags");
+    const rect = [r.f32(), r.f32(), r.f32(), r.f32()];
+    const content = [r.f32(), r.f32(), r.f32(), r.f32()];
+    boxes.push({ id, flags: boxFlags, rect, content });
+  }
+  return boxes;
+}
+
+function decodeOutputLines(r) {
+  const lineCount = r.varint();
+  if (lineCount > 1000000) throw new Error("line entry count too large");
+  const lines = [];
+  for (let index = 0; index < lineCount; index += 1) {
+    const id = r.varint();
+    const rev = r.u32le();
+    const count = r.varint();
+    if (count > 1000000) throw new Error("line count too large");
+    const items = [];
+    for (let item = 0; item < count; item += 1) {
+      const start = r.varint();
+      const end = r.varint();
+      const x = r.f32();
+      const width = r.f32();
+      const baseline = r.f32();
+      items.push({ start, end, x, width, baseline });
+    }
+    lines.push({ id, rev, lines: items });
+  }
+  return lines;
+}
+
 function decodeOutputFrame(bytes) {
   const r = new ByteReader(bytes);
   const magic = r.take(4);
@@ -577,39 +616,22 @@ function decodeOutputFrame(bytes) {
     templateEntries: r.varint(),
     templateBytes: r.varint(),
   };
-  if (!(flags & 1)) throw new Error("Step2a requires full_snapshot output");
-  const boxCount = r.varint();
-  if (boxCount > 1000000) throw new Error("box count too large");
-  const boxes = [];
-  for (let index = 0; index < boxCount; index += 1) {
-    const id = r.varint();
-    const boxFlags = r.u8();
-    if (boxFlags & ~3) throw new Error("bad box flags");
-    const rect = [r.f32(), r.f32(), r.f32(), r.f32()];
-    const content = [r.f32(), r.f32(), r.f32(), r.f32()];
-    boxes.push({ id, flags: boxFlags, rect, content });
-  }
-  const lineCount = r.varint();
-  if (lineCount > 1000000) throw new Error("line entry count too large");
-  const lines = [];
-  for (let index = 0; index < lineCount; index += 1) {
-    const id = r.varint();
-    const rev = r.u32le();
-    const count = r.varint();
-    if (count > 1000000) throw new Error("line count too large");
-    const items = [];
-    for (let item = 0; item < count; item += 1) {
-      const start = r.varint();
-      const end = r.varint();
-      const x = r.f32();
-      const width = r.f32();
-      const baseline = r.f32();
-      items.push({ start, end, x, width, baseline });
-    }
-    lines.push({ id, rev, lines: items });
+  const full = (flags & 1) === 1;
+  let removedIds = [];
+  let boxes = [];
+  let lines = [];
+  if (full) {
+    boxes = decodeOutputBoxes(r, true);
+    lines = decodeOutputLines(r);
+  } else {
+    const removedCount = r.varint();
+    if (removedCount > 1000000) throw new Error("removed count too large");
+    for (let index = 0; index < removedCount; index += 1) removedIds.push(r.varint());
+    boxes = decodeOutputBoxes(r, false);
+    lines = decodeOutputLines(r);
   }
   if (r.remaining() !== 0) throw new Error("trailing output bytes");
-  return { status, frameId, flags, stats, boxes, lines };
+  return { status, frameId, flags, stats, boxes, lines, removedIds };
 }
 
 export function createWasmKernel(api) {
@@ -642,6 +664,7 @@ export function createWasmKernel(api) {
       sentStyles: new Set(),
       sentTexts: new Set(),
       meta: new Map(),
+      boxStates: new Map(),
       lastLineRevs: new Map(),
       lastLines: new Map(),
       initialized: false,
@@ -674,6 +697,8 @@ export function createWasmKernel(api) {
   }
 
   function clearPathState(tree, path) {
+    const knownId = tree.pathToId.get(path);
+    if (knownId !== undefined) tree.boxStates.delete(knownId);
     tree.pathToId.delete(path);
     tree.meta.delete(path);
     tree.lastLineRevs.delete(path);
@@ -988,56 +1013,96 @@ export function createWasmKernel(api) {
     tree.v1Synced = false;
   }
 
+  function linesCopy(entry) {
+    if (!entry || !Array.isArray(entry.lines)) return [];
+    return entry.lines.map((line) => ({
+      start: line.start,
+      end: line.end,
+      x: line.x,
+      width: line.width,
+      baseline: line.baseline,
+    }));
+  }
+
   function decodedToResponse(tree, decoded) {
     if (decoded.status !== 0) throw new Error("[typora-kernel-v2] unexpected non-ok status in response conversion");
-    const boxes = decoded.boxes;
-    const seenIds = new Set();
-    const nodes = [];
-    const nodeByPath = new Map();
-    if (boxes.length !== tree.liveNodes.size) {
-      throw new Error("[typora-kernel-v2] full_snapshot box count mismatch");
-    }
-    for (const box of boxes) {
-      if (seenIds.has(box.id)) throw new Error("[typora-kernel-v2] duplicate box node id");
-      seenIds.add(box.id);
-      const path = tree.idToPath.get(box.id);
-      if (path === undefined || !tree.liveNodes.has(path)) {
-        throw new Error("[typora-kernel-v2] output box references unknown node id " + box.id);
+    const full = (decoded.flags & 1) === 1;
+    if (full) {
+      tree.boxStates.clear();
+      tree.lastLineRevs.clear();
+      tree.lastLines.clear();
+      if (decoded.boxes.length !== tree.liveNodes.size) {
+        throw new Error("[typora-kernel-v2] full_snapshot box count mismatch");
       }
-      const node = {
+      const seenIds = new Set();
+      for (const box of decoded.boxes) {
+        if (seenIds.has(box.id)) throw new Error("[typora-kernel-v2] duplicate box node id");
+        seenIds.add(box.id);
+        const path = tree.idToPath.get(box.id);
+        if (path === undefined || !tree.liveNodes.has(path)) {
+          throw new Error("[typora-kernel-v2] output box references unknown node id " + box.id);
+        }
+        tree.boxStates.set(box.id, {
+          rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
+          content: [box.content[0], box.content[1], box.content[2], box.content[3]],
+        });
+      }
+      if (decoded.lines.length !== tree.liveNodes.size) {
+        throw new Error("[typora-kernel-v2] full_snapshot line entry count mismatch");
+      }
+      const seenLineIds = new Set();
+      for (const entry of decoded.lines) {
+        if (seenLineIds.has(entry.id)) throw new Error("[typora-kernel-v2] duplicate line entry node id");
+        seenLineIds.add(entry.id);
+        const path = tree.idToPath.get(entry.id);
+        if (path === undefined || !tree.liveNodes.has(path)) {
+          throw new Error("[typora-kernel-v2] line entry references unknown node id " + entry.id);
+        }
+        tree.lastLineRevs.set(path, entry.rev);
+        tree.lastLines.set(path, linesCopy(entry));
+      }
+    } else {
+      for (const id of decoded.removedIds || []) tree.boxStates.delete(id);
+      for (const box of decoded.boxes) {
+        const path = tree.idToPath.get(box.id);
+        if (path === undefined || !tree.liveNodes.has(path)) {
+          throw new Error("[typora-kernel-v2] changed box references unknown node id " + box.id);
+        }
+        tree.boxStates.set(box.id, {
+          rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
+          content: [box.content[0], box.content[1], box.content[2], box.content[3]],
+        });
+      }
+      for (const entry of decoded.lines) {
+        const path = tree.idToPath.get(entry.id);
+        if (path === undefined || !tree.liveNodes.has(path)) {
+          throw new Error("[typora-kernel-v2] changed line entry references unknown node id " + entry.id);
+        }
+        const previousRev = tree.lastLineRevs.get(path);
+        if (previousRev === undefined || entry.rev > previousRev) {
+          tree.lastLineRevs.set(path, entry.rev);
+          tree.lastLines.set(path, linesCopy(entry));
+        }
+      }
+    }
+    const entries = [];
+    for (const path of tree.liveNodes.keys()) {
+      const id = tree.pathToId.get(path);
+      if (id === undefined) throw new Error("[typora-kernel-v2] live node missing id for " + path);
+      entries.push({ path, id });
+    }
+    entries.sort((a, b) => a.id - b.id);
+    const nodes = [];
+    for (const { path, id } of entries) {
+      const box = tree.boxStates.get(id);
+      if (!box) throw new Error("[typora-kernel-v2] missing box state for live node id " + id);
+      const lines = tree.lastLines.get(path) || [];
+      nodes.push({
         path,
         rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
         content: [box.content[0], box.content[1], box.content[2], box.content[3]],
-        lines: [],
-      };
-      nodes.push(node);
-      nodeByPath.set(path, node);
-    }
-    const seenLineIds = new Set();
-    if (decoded.lines.length !== tree.liveNodes.size) {
-      throw new Error("[typora-kernel-v2] full_snapshot line entry count mismatch");
-    }
-    for (const entry of decoded.lines) {
-      if (seenLineIds.has(entry.id)) throw new Error("[typora-kernel-v2] duplicate line entry node id");
-      seenLineIds.add(entry.id);
-      const path = tree.idToPath.get(entry.id);
-      if (path === undefined || !nodeByPath.has(path)) {
-        throw new Error("[typora-kernel-v2] line entry references unknown node id " + entry.id);
-      }
-      const previousRev = tree.lastLineRevs.get(path);
-      if (previousRev === undefined || entry.rev > previousRev) {
-        tree.lastLineRevs.set(path, entry.rev);
-        const lines = entry.lines.map((line) => ({
-          start: line.start,
-          end: line.end,
-          x: line.x,
-          width: line.width,
-          baseline: line.baseline,
-        }));
-        tree.lastLines.set(path, lines);
-      }
-      const node = nodeByPath.get(path);
-      node.lines = tree.lastLines.get(path) || [];
+        lines: lines.map((line) => ({ ...line })),
+      });
     }
     return { version: 0, engine: "typora-layout-rust", nodes };
   }

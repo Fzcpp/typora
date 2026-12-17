@@ -182,7 +182,7 @@ struct BoxOut { id: u32, flags: u8, rect: [f32; 4], content: [f32; 4] }
 struct LineOut { id: u32, rev: u32, lines: Vec<(u32, u32, f32, f32, f32)> }
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
-struct Out { status: u8, frame_id: u32, flags: u8, boxes: Vec<BoxOut>, lines: Vec<LineOut> }
+struct Out { status: u8, frame_id: u32, flags: u8, boxes: Vec<BoxOut>, lines: Vec<LineOut>, removed_ids: Vec<u32> }
 
 struct R<'a> { data: &'a [u8], pos: usize }
 impl<'a> R<'a> {
@@ -208,25 +208,26 @@ impl<'a> R<'a> {
     }
 }
 
-fn decode(out: &[u8]) -> Out {
-    let mut r = R::new(out);
-    assert_eq!(r.take(4), b"LKO2");
-    assert_eq!(r.u16(), 2);
-    let status = r.u8();
-    let frame_id = r.u32le();
-    let flags = r.u8();
-    for _ in 0..8 { r.varint(); }
-    assert_eq!(flags & 1, 1, "Step2a 输出应为 full_snapshot");
+fn read_box_list(r: &mut R, full: bool) -> Vec<BoxOut> {
     let box_count = r.varint() as usize;
     let mut boxes = Vec::with_capacity(box_count);
     for _ in 0..box_count {
         let id = r.varint();
         let bflags = r.u8();
-        assert_eq!(bflags, 3, "BoxDelta flags 必须固定 0x03（rect+content 必发）");
+        assert!(bflags & !3 == 0, "BoxDelta flags 保留位必须为 0");
+        if full {
+            assert_eq!(bflags, 3, "Full 条目 BoxDelta flags 必须为 0x03");
+        } else {
+            assert!(bflags != 0, "Delta changed_boxes flags 必须非零");
+        }
         let rect = [r.f32(), r.f32(), r.f32(), r.f32()];
         let content = [r.f32(), r.f32(), r.f32(), r.f32()];
         boxes.push(BoxOut { id, flags: bflags, rect, content });
     }
+    boxes
+}
+
+fn read_line_list(r: &mut R) -> Vec<LineOut> {
     let line_entries = r.varint() as usize;
     let mut lines = Vec::with_capacity(line_entries);
     for _ in 0..line_entries {
@@ -244,11 +245,53 @@ fn decode(out: &[u8]) -> Out {
         }
         lines.push(LineOut { id, rev, lines: items });
     }
+    lines
+}
+
+fn decode(out: &[u8]) -> Out {
+    let mut r = R::new(out);
+    assert_eq!(r.take(4), b"LKO2");
+    assert_eq!(r.u16(), 2);
+    let status = r.u8();
+    let frame_id = r.u32le();
+    let flags = r.u8();
+    assert!(flags & !1 == 0, "输出 flags 保留位必须为 0");
+    for _ in 0..8 { r.varint(); }
+    let full = flags & 1 == 1;
+    let (removed_ids, boxes, lines) = if full {
+        (Vec::new(), read_box_list(&mut r, true), read_line_list(&mut r))
+    } else {
+        let removed_count = r.varint() as usize;
+        let mut removed_ids = Vec::with_capacity(removed_count);
+        for _ in 0..removed_count { removed_ids.push(r.varint()); }
+        (removed_ids, read_box_list(&mut r, false), read_line_list(&mut r))
+    };
     assert_eq!(r.pos, out.len(), "输出不应有尾随字节");
     if status != 0 {
-        assert!(boxes.is_empty() && lines.is_empty(), "status!=0 时 sections 必须全空");
+        assert!(boxes.is_empty() && lines.is_empty() && removed_ids.is_empty(), "status!=0 时 sections 必须全空");
     }
-    Out { status, frame_id, flags, boxes, lines }
+    Out { status, frame_id, flags, boxes, lines, removed_ids }
+}
+
+fn merge_out(prev: &Out, next: &Out) -> Out {
+    if next.status != 0 {
+        return Out { status: next.status, frame_id: next.frame_id, flags: next.flags, boxes: Vec::new(), lines: Vec::new(), removed_ids: Vec::new() };
+    }
+    if next.flags & 1 == 1 {
+        return Out { status: 0, frame_id: next.frame_id, flags: 1, boxes: next.boxes.clone(), lines: next.lines.clone(), removed_ids: Vec::new() };
+    }
+    let removed = &next.removed_ids;
+    let mut boxes: Vec<BoxOut> = prev.boxes.iter().filter(|b| !removed.contains(&b.id)).cloned().collect();
+    let mut lines: Vec<LineOut> = prev.lines.iter().filter(|l| !removed.contains(&l.id)).cloned().collect();
+    for item in &next.boxes {
+        if let Some(slot) = boxes.iter_mut().find(|b| b.id == item.id) { *slot = item.clone(); } else { boxes.push(item.clone()); }
+    }
+    boxes.sort_by_key(|b| b.id);
+    for item in &next.lines {
+        if let Some(slot) = lines.iter_mut().find(|l| l.id == item.id) { *slot = item.clone(); } else { lines.push(item.clone()); }
+    }
+    lines.sort_by_key(|l| l.id);
+    Out { status: 0, frame_id: next.frame_id, flags: 1, boxes, lines, removed_ids: Vec::new() }
 }
 
 fn style_pairs(key: &str) -> Vec<(&'static str, &'static str)> {
@@ -469,7 +512,8 @@ fn delta_ops_match_full_oracle() {
     let vp480 = (640.0, 480.0);
     let vp640 = (720.0, 480.0);
     let base = full_frame("delta_ops", 1, vp480, &[1], &base_styles(), &base_texts(), &base_nodes());
-    assert_eq!(decode(&step(&base)).status, 0);
+    let base_out = decode(&step(&base));
+    assert_eq!(base_out.status, 0);
 
     let mut styles = base_styles();
     styles.push((5, style_record(&style_pairs("flex"))));
@@ -478,7 +522,7 @@ fn delta_ops_match_full_oracle() {
         upsert_style(5, &style_pairs("flex")),
         set_style(2, 5),
     ]);
-    let out1 = decode(&step(&delta1));
+    let out1 = merge_out(&base_out, &decode(&step(&delta1)));
     let mut nodes1 = base_nodes();
     nodes1[1].style_id = 5;
     let oracle1 = decode(&step(&full_frame("oracle_1", 1, vp640, &[1], &styles, &base_texts(), &nodes1)));
@@ -493,7 +537,7 @@ fn delta_ops_match_full_oracle() {
         set_style(4, 6),
         set_text(4, 3),
     ]);
-    let out2 = decode(&step(&delta2));
+    let out2 = merge_out(&out1, &decode(&step(&delta2)));
     nodes1[3].style_id = 6;
     nodes1[3].text_ref = 3;
     let oracle2 = decode(&step(&full_frame("oracle_2", 1, vp640, &[1], &styles, &texts, &nodes1)));
@@ -501,14 +545,14 @@ fn delta_ops_match_full_oracle() {
 
     let spawn = NodeSpec::plain(5, Some(2), 2, 3, 1);
     let delta3 = delta_frame("delta_ops", 4, vp640, &[insert_node(&spawn)]);
-    let out3 = decode(&step(&delta3));
+    let out3 = merge_out(&out2, &decode(&step(&delta3)));
     let mut nodes2 = nodes1.clone();
     nodes2.push(spawn.clone());
     let oracle3 = decode(&step(&full_frame("oracle_3", 1, vp640, &[1], &styles, &texts, &nodes2)));
     assert_geometry_matches(&out3, &oracle3, "delta step3 insert");
 
     let delta4 = delta_frame("delta_ops", 5, vp640, &[move_node(3, Some(1), 1)]);
-    let out4 = decode(&step(&delta4));
+    let out4 = merge_out(&out3, &decode(&step(&delta4)));
     let mut nodes3 = nodes2.clone();
     nodes3.iter_mut().find(|n| n.id == 3).unwrap().parent = Some(1);
     nodes3.iter_mut().find(|n| n.id == 3).unwrap().order = 1;
@@ -516,7 +560,7 @@ fn delta_ops_match_full_oracle() {
     assert_geometry_matches(&out4, &oracle4, "delta step4 move");
 
     let delta5 = delta_frame("delta_ops", 6, vp640, &[set_children_order(Some(1), &[3, 2])]);
-    let out5 = decode(&step(&delta5));
+    let out5 = merge_out(&out4, &decode(&step(&delta5)));
     let mut nodes4 = nodes3.clone();
     nodes4.iter_mut().find(|n| n.id == 3).unwrap().order = 0;
     nodes4.iter_mut().find(|n| n.id == 2).unwrap().order = 1;
@@ -524,14 +568,14 @@ fn delta_ops_match_full_oracle() {
     assert_geometry_matches(&out5, &oracle5, "delta step5 order");
 
     let delta6 = delta_frame("delta_ops", 7, vp640, &[remove_subtree(5)]);
-    let out6 = decode(&step(&delta6));
+    let out6 = merge_out(&out5, &decode(&step(&delta6)));
     let mut nodes5 = nodes4.clone();
     nodes5.retain(|n| n.id != 5);
     let oracle6 = decode(&step(&full_frame("oracle_6", 1, vp640, &[1], &styles, &texts, &nodes5)));
     assert_geometry_matches(&out6, &oracle6, "delta step6 remove");
 
     let delta7 = delta_frame("delta_ops", 8, vp640, &[]);
-    let out7 = decode(&step(&delta7));
+    let out7 = merge_out(&out6, &decode(&step(&delta7)));
     assert_geometry_matches(&out7, &out6, "delta step7 noop");
 }
 
@@ -556,7 +600,7 @@ fn id_lifecycle_tombstones_and_full_self_heal() {
     assert_eq!(healed.status, 0);
     assert_eq!(healed.boxes.len(), 4);
 
-    let removed = decode(&step(&delta_frame("lifecycle", 5, (640.0, 480.0), &[remove_subtree(3)])));
+    let removed = merge_out(&healed, &decode(&step(&delta_frame("lifecycle", 5, (640.0, 480.0), &[remove_subtree(3)]))));
     assert_eq!(removed.status, 0);
     assert_eq!(removed.boxes.len(), 3);
     let mut node_without3 = nodes.clone();
@@ -670,7 +714,8 @@ fn lines_rev_monotonic_and_noop_stability() {
     assert!(!out0.lines.iter().find(|l| l.id == 4).unwrap().lines.is_empty());
 
     let out1 = decode(&step(&delta_frame("lines_rev", 2, vp, &[])));
-    assert_eq!(out1.lines.iter().find(|l| l.id == 4).unwrap().rev, 0);
+    assert_eq!(out1.status, 0);
+    assert!(out1.boxes.is_empty() && out1.lines.is_empty(), "无变化 delta 不发 changed_boxes/changed_lines");
 
     let changed_bundle = label_bundle("ABCDE", 45.0, &[9.0, 9.0, 9.0, 9.0, 9.0]);
     let out2 = decode(&step(&delta_frame("lines_rev", 3, vp, &[
@@ -678,10 +723,11 @@ fn lines_rev_monotonic_and_noop_stability() {
         set_text(4, 3),
     ])));
     assert_eq!(out2.lines.iter().find(|l| l.id == 4).unwrap().rev, 1, "行盒变化 rev+1");
-    assert_eq!(out2.lines.iter().find(|l| l.id == 1).unwrap().rev, 0);
+    assert!(out2.lines.iter().find(|l| l.id == 1).is_none(), "未变行盒节点不重复发 changed_lines");
 
     let out3 = decode(&step(&delta_frame("lines_rev", 4, vp, &[set_text(4, 3)])));
-    assert_eq!(out3.lines.iter().find(|l| l.id == 4).unwrap().rev, 1);
+    assert_eq!(out3.status, 0);
+    assert!(out3.lines.is_empty(), "送同一文本不递增 lines_rev 且不发 changed_lines");
 
     let wrap_bundle = label_bundle("ABCDEF", 300.0, &[50.0, 50.0, 50.0, 50.0, 50.0, 50.0]);
     let out4 = decode(&step(&delta_frame("lines_rev", 5, vp, &[
