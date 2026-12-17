@@ -3,14 +3,14 @@ use super::*;
 
 /// 主轴内容 min-content 宽：flex 自动最小尺寸的 content size suggestion。
 /// 固定宽子盒按 border-box 外宽计入；块容器取各在流子盒最大贡献；文字取整段宽（保守上界）。
-pub(super) fn flex_content_min_width(engine: &Engine, index: usize, containing_width: f32, font: f32) -> f32 {
+pub(super) fn flex_content_min_width<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, index: usize, containing_width: f32, font: f32) -> f32 {
     let font_size = engine.font_size_of(index, font);
     let mut widest = 0.0f32;
-    if !engine.nodes[index].text.trim().is_empty() {
-        if let Some(metrics) = &engine.nodes[index].text_metrics {
+    if !engine.nodes.text(index).trim().is_empty() {
+        if let Some(metrics) = engine.nodes.text_metrics(index) {
             widest = widest.max(metrics.width);
         }
-        if let Some(entries) = &engine.nodes[index].inline {
+        if let Some(entries) = engine.nodes.inline(index) {
             let mut inline_w = 0.0f32;
             for entry in entries {
                 if let InlineEntry::Text { width, trim_width, .. } = entry {
@@ -46,7 +46,7 @@ pub(super) fn flex_content_min_width(engine: &Engine, index: usize, containing_w
 }
 
 /// flex item 主轴的有效最小值：显式 min-width/min-height 优先，缺省（auto）回落到自动最小值。
-pub(super) fn flex_min_main(engine: &Engine, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, auto_min: f32) -> f32 {
+pub(super) fn flex_min_main<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, auto_min: f32) -> f32 {
     let border_box = engine.keyword(index, "boxSizing", "content-box") == "border-box";
     let (min_key, _) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
     let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
@@ -55,7 +55,7 @@ pub(super) fn flex_min_main(engine: &Engine, index: usize, row_axis: bool, chrom
 
 /// flex item 的主轴尺寸按 min/max 夹一遍（box-sizing 语义与 layout_box 一致：
 /// border-box 时 min/max 含 padding+border）。
-pub(super) fn clamp_main_size(engine: &Engine, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32, auto_min: f32) -> f32 {
+pub(super) fn clamp_main_size<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32, auto_min: f32) -> f32 {
     let border_box = engine.keyword(index, "boxSizing", "content-box") == "border-box";
     let (_, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
     let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
@@ -64,7 +64,7 @@ pub(super) fn clamp_main_size(engine: &Engine, index: usize, row_axis: bool, chr
     clamp_to(main, min, max)
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// flex：主轴分配（basis → grow/shrink）、交叉轴对齐（含 stretch）、wrap、gap、order。
     /// 返回用掉的内容高度。
@@ -79,7 +79,6 @@ impl<'a> Engine<'a> {
         base: Option<[f32; 4]>,
         height_definite: bool,
     ) -> f32 {
-        let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let direction = self.keyword(index, "flexDirection", "row");
         let row_axis = direction.starts_with("row");
@@ -144,7 +143,7 @@ impl<'a> Engine<'a> {
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
-                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, .. } => {
+                    InlineEntry::Text { width, ascent, descent, trim_width, normal_line_height, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, .. } => {
                         let text_w = trim_width.unwrap_or(*width);
                         // 匿名 item 的行盒高按**容器**的 line-height（文本就是容器的内容）：
                         // 拿字身自然高会让 line-height:1 的 26px 字算出 31 的行盒、基线整体下沉。
@@ -173,10 +172,7 @@ impl<'a> Engine<'a> {
                         run_index += 1;
                     }
                     InlineEntry::Element { path } => {
-                        let kid = match self.path_index.get(path.as_str()) {
-                            Some(value) => *value,
-                            None => continue,
-                        };
+                        let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
                         if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                             continue;
                         }
@@ -268,7 +264,7 @@ impl<'a> Engine<'a> {
             let mut align = self.keyword(kid, "alignSelf", "auto");
             if align == "flow-end" { align = "flex-end"; }
             if align == "flow-start" { align = "flex-start"; }
-            if align == "auto" || align == "normal" { align = align_items.clone(); }
+            if align == "auto" || align == "normal" { align = align_items; }
             let box_sizing = self.keyword(kid, "boxSizing", "content-box");
             let chrome_main = if row_axis {
                 kid_padding.horizontal() + kid_border.horizontal()
@@ -290,8 +286,8 @@ impl<'a> Engine<'a> {
             //   360 溢出的子块把 min-content 顶到 360、再被 width:320 夹回 320，于是拒收缩。
             let mut auto_min = 0.0f32;
             if row_axis {
-                let overflow_x = style::text_of(&kid_style, "overflowX");
-                let overflow_main = if overflow_x.trim().is_empty() { style::text_of(&kid_style, "overflow") } else { overflow_x };
+                let overflow_x = kid_style.raw("overflowX");
+                let overflow_main = if overflow_x.trim().is_empty() { kid_style.raw("overflow") } else { overflow_x };
                 let overflow_token = overflow_main.split_whitespace().next().unwrap_or("visible");
                 let overflow_visible = overflow_token.is_empty() || overflow_token == "visible";
                 if overflow_visible {

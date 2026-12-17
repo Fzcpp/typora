@@ -45,7 +45,7 @@ pub(super) struct InlineItem {
     pub(super) force_break: bool,
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 自己带文本，或**所有**在流子盒都是 inline 级 → 走行内格式化。
     ///
     /// 只看第一个子盒不够：.brand 的首个子盒是 p.eyebrow（inline-flex），整块被降级成
@@ -65,7 +65,7 @@ impl<'a> Engine<'a> {
         if saw_inline {
             return true;
         }
-        !self.nodes[index].text.trim().is_empty()
+        !self.nodes.text(index).trim().is_empty()
     }
 
 
@@ -114,12 +114,10 @@ impl<'a> Engine<'a> {
         let margin_bottom = if is_inline_display { 0.0 } else { kid_margin.bottom };
         // 平台实测的「行盒顶到基线」距离：有它就直用（已含半行距，且用的是这段文本
         // 真正解析到的字体）。它挂在 fontMetrics 上（每个节点都有），textMetrics 只兜底。
-        let measured_line_ascent = self.nodes[kid]
-            .font_metrics
-            .as_ref()
+        let measured_line_ascent = self.nodes.font_metrics(kid)
             .map(|font| font.line_ascent)
             .unwrap_or(0.0)
-            .max(self.nodes[kid].text_metrics.as_ref().map(|metrics| metrics.line_ascent).unwrap_or(0.0));
+            .max(self.nodes.text_metrics(kid).map(|metrics| metrics.line_ascent).unwrap_or(0.0));
         let kid_line_box = self.line_height_of(kid, kid_font);
         // 非原子行内盒（display: inline）的垂直内边距与边框只外溢，不撑行盒。
         let line_metrics = if self.display_of(kid) == "inline" && measured_line_ascent > 0.0 && kid_line_box > 0.0 {
@@ -146,10 +144,7 @@ impl<'a> Engine<'a> {
                         break;
                     }
                     InlineEntry::Element { path } => {
-                        let node = match self.path_index.get(path.as_str()).copied() {
-                            Some(value) => value,
-                            None => continue,
-                        };
+                        let Some(node) = self.nodes.lookup_path(path.as_str()) else { continue; };
                         if self.is_display_none(node) || self.is_out_of_flow(node) {
                             continue;
                         }
@@ -167,7 +162,7 @@ impl<'a> Engine<'a> {
                         let node_font = self.font_size_of(node, kid_font);
                         let node_padding = self.padding_edges(node, &node_style, cw, node_font);
                         let node_border = self.border_edges(node, &node_style, cw, node_font);
-                        let inner_baseline = match &self.nodes[node].text_metrics {
+                        let inner_baseline = match self.nodes.text_metrics(node) {
                             Some(metrics) => {
                                 let line_box = metrics.normal_line_height.unwrap_or(node_font * 1.2);
                                 let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
@@ -182,7 +177,7 @@ impl<'a> Engine<'a> {
             }
             item_base
         } else {
-            match &self.nodes[kid].text_metrics {
+            match self.nodes.text_metrics(kid) {
                 Some(metrics) => {
                     // 行内盒的 ascent 直接用平台实测的「行盒顶到基线」距离（line_ascent）：
                     // 它已含半行距，且用的是这段文本真正解析到的字体（CJK 走回退字体，
@@ -203,12 +198,12 @@ impl<'a> Engine<'a> {
             }
         };
         let mut line_metrics = line_metrics;
-        let mut valign = style::keyword(&kid_style, "verticalAlign", "baseline").to_string();
+        let mut valign = kid_style.keyword("verticalAlign", "baseline").to_string();
         // 嵌套行内扁平化（单子情形）：display:inline 包装本身不建行盒（CSS 行内盒扁平化），
         // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
         // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
         // 在这里按 span 自己的小行盒排会整体偏低一截。
-        if self.display_of(kid) == "inline" && self.nodes[kid].text.trim().is_empty() {
+        if self.display_of(kid) == "inline" && self.nodes.text(kid).trim().is_empty() {
             let kids: Vec<usize> = self.kids_of(kid).into_iter()
                 .filter(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k))
                 .collect();
@@ -386,11 +381,10 @@ impl<'a> Engine<'a> {
         // 同一 BFC 内当前可能影响本块行盒的浮动排除区。
         floats: &[FloatBox],
     ) -> f32 {
-        let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let mut strut = self.line_height_of(index, font_size);
-        if matches!(self.lengths[index].line_height_kind, LineHeightKind::Normal) {
-            if let Some(metrics) = &self.nodes[index].font_metrics {
+        if matches!(self.style_of(index).line_height_kind(), LineHeightKind::Normal) {
+            if let Some(metrics) = self.nodes.font_metrics(index) {
                 if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
                     strut = natural;
                 }
@@ -409,7 +403,7 @@ impl<'a> Engine<'a> {
             other => other.to_string(),
         };
         let indent = self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0);
-        let x_height = match &self.nodes[index].text_metrics {
+        let x_height = match self.nodes.text_metrics(index) {
             Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
             _ => font_size * 0.5,
         };
@@ -496,10 +490,7 @@ impl<'a> Engine<'a> {
                         if text_only {
                             continue;
                         }
-                        let kid = match self.path_index.get(path.as_str()) {
-                            Some(value) => *value,
-                            None => continue,
-                        };
+                        let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
                         if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                             continue;
                         }
@@ -509,7 +500,7 @@ impl<'a> Engine<'a> {
                         // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
                         // 不认它时两句话接成一长串（羊了个羊的提示行差 8142px）。
                         let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
-                        if self.nodes[kid].tag == "br" {
+                        if self.nodes.tag(kid) == "br" {
                             item.force_break = true;
                         }
                         items.push(item);
@@ -518,7 +509,7 @@ impl<'a> Engine<'a> {
             }
         } else {
             // 退路：没有 inline 序列时用「自身文本 + inline 子盒」。
-            if let Some(metrics) = self.nodes[index].text_metrics.clone() {
+            if let Some(metrics) = self.nodes.text_metrics(index).cloned() {
                 let mut item = self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height, metrics.strut_ascent);
                 item.run = Some(0);
                 items.push(item);
@@ -534,7 +525,7 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
-                if self.nodes[kid].tag == "br" {
+                if self.nodes.tag(kid) == "br" {
                     item.force_break = true;
                 }
                 items.push(item);
@@ -745,7 +736,7 @@ impl<'a> Engine<'a> {
                     // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
                     // 行盒，不决定这个盒自己的高度（gradient-text 的 .tag 因此差 4px）。
                     if self.display_of(kid) == "inline" {
-                        if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
+                        if let Some(metrics) = self.nodes.text_metrics(kid).cloned() {
                             let kid_style = self.style_of(kid);
                             let kid_font = self.font_size_of(kid, font_size);
                             let padding = self.padding_edges(kid, &kid_style, cw, kid_font);
@@ -766,9 +757,9 @@ impl<'a> Engine<'a> {
                     }
                     // <br>：Chrome 报的是行尾处「宽 0、高为字体盒」的盒子，垂直居中在本行的行盒里，
                     // 不是它自己排出来的内容盒（12px + line-height 1.6 时是 16 高、下沉 1.575）。
-                    if self.nodes[kid].tag == "br" {
+                    if self.nodes.tag(kid) == "br" {
                         let kid_font = self.font_size_of(kid, font_size);
-                        let (font_ascent, font_descent) = match self.nodes[kid].font_metrics.as_ref() {
+                        let (font_ascent, font_descent) = match self.nodes.font_metrics(kid) {
                             Some(metrics) => (metrics.ascent, metrics.descent),
                             None => (kid_font * 0.8, kid_font * 0.2),
                         };

@@ -36,12 +36,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{Map, Number, Value};
+use serde_json::Value;
 
-use crate::input::{
-    FirstLineNode, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, TextMetrics, Viewport,
-};
-use crate::layout::{run_nodes_cached, CachedSubtree, LayoutCache};
+use crate::input::{FirstLineText, FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport};
+use crate::layout::{run_layout_source, CachedSubtree, CompiledStyle, LayoutCache, LayoutSource, StyleRaw};
 
 const MAGIC_IN: &[u8; 4] = b"LK2\0";
 const MAGIC_OUT: &[u8; 4] = b"LKO2";
@@ -79,6 +77,12 @@ struct FirstLineRef {
 }
 
 #[derive(Clone)]
+struct SlotFirstLine {
+    style_idx: usize,
+    font_metrics: Option<FontMetrics>,
+}
+
+#[derive(Clone)]
 struct TextBundle {
     text: String,
     inline: Option<Vec<InlineEntry>>,
@@ -86,18 +90,21 @@ struct TextBundle {
     font_metrics: Option<FontMetrics>,
 }
 
+/// 稳定 NodeSlot：索引即槽位（append-only 不复用，NodeId 单调故槽序与 NodeId 序一致）。
 #[derive(Clone)]
-struct V2Node {
-    parent: Option<u32>,
+struct NodeSlot {
+    node_id: u32,
+    parent: Option<usize>,
+    children: Vec<usize>,
     order: u32,
-    style_id: u32,
+    style_idx: usize,
     text_ref: u32,
     tag: String,
     col_span: usize,
     row_span: usize,
     transform_containing_block: bool,
     intrinsic: Option<[f32; 2]>,
-    first_line: Option<FirstLineRef>,
+    first_line: Option<SlotFirstLine>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -118,18 +125,20 @@ struct LineState {
 #[derive(Clone, Default)]
 struct V2Session {
     high_water: u32,
-    live: HashMap<u32, V2Node>,
-    roots: Vec<u32>,
-    styles: HashMap<u32, Value>,
+    slots: Vec<Option<NodeSlot>>,
+    id_to_slot: HashMap<u32, usize>,
+    live_slots: Vec<usize>,
+    roots: Vec<usize>,
+    styles: Vec<CompiledStyle>,
+    style_ids: HashMap<u32, usize>,
     texts: HashMap<u32, TextBundle>,
     awaiting_full: bool,
     line_states: HashMap<u32, LineState>,
     last_boxes: HashMap<u32, ([f32; 4], [f32; 4])>,
     pending_removed: Vec<u32>,
-    /// 本帧失效传播：变更节点 + 祖先（子树缓存不命中并重算覆盖）。
-    dirty: HashSet<u32>,
-    /// 跨帧复用的格式上下文子树缓存（键控在 layout 模块内，按路径身份保存）。
-    subtree_cache: HashMap<String, CachedSubtree>,
+    /// 本帧失效传播（槽位下标）：变更节点 + 祖先；子树缓存按稳定槽位下标命中/失效。
+    dirty: HashSet<usize>,
+    subtree_cache: HashMap<usize, CachedSubtree>,
     last_viewport: Option<Viewport3>,
 }
 
@@ -137,35 +146,65 @@ thread_local! {
     static SESSIONS: RefCell<HashMap<String, V2Session>> = RefCell::new(HashMap::new());
 }
 
+fn sort_children_of(slots: &mut [Option<NodeSlot>], owner: usize) {
+    let mut kids = match slots.get_mut(owner).and_then(|slot| slot.as_mut()) {
+        Some(node) => std::mem::take(&mut node.children),
+        None => return,
+    };
+    kids.sort_by(|a, b| {
+        let sa = slots[*a].as_ref().expect("child slot");
+        let sb = slots[*b].as_ref().expect("child slot");
+        sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
+    });
+    if let Some(Some(node)) = slots.get_mut(owner) { node.children = kids; }
+}
+
+fn sort_roots(slots: &[Option<NodeSlot>], roots: &mut Vec<usize>) {
+    roots.sort_by(|a, b| {
+        let sa = slots[*a].as_ref().expect("root slot");
+        let sb = slots[*b].as_ref().expect("root slot");
+        sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
+    });
+}
+
 impl V2Session {
-    fn mark_dirty_with_ancestors(&mut self, id: u32) {
-        let mut cursor = Some(id);
+    fn mark_dirty_with_ancestors(&mut self, slot: usize) {
+        let mut cursor = Some(slot);
         let mut guard = 0usize;
         while let Some(current) = cursor {
-            if guard > self.live.len() { break; }
+            if guard > self.slots.len() { break; }
             guard += 1;
-            if !self.live.contains_key(&current) { break; }
+            let parent = match self.slots.get(current).and_then(|slot| slot.as_ref()) {
+                Some(node) => node.parent,
+                None => break,
+            };
             self.dirty.insert(current);
-            cursor = self.live.get(&current).and_then(|node| node.parent);
+            cursor = parent;
         }
     }
 
-    fn mark_dirty_subtree(&mut self, id: u32) {
-        if !self.live.contains_key(&id) { return; }
-        let mut stack = vec![id];
-        let mut seen: HashSet<u32> = HashSet::new();
+    fn mark_dirty_subtree(&mut self, slot: usize) {
+        if self.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() { return; }
+        let mut stack = vec![slot];
+        let mut seen: HashSet<usize> = HashSet::new();
         while let Some(current) = stack.pop() {
             if !seen.insert(current) { continue; }
-            self.dirty.insert(current);
-            for (child_id, node) in &self.live {
-                if node.parent == Some(current) { stack.push(*child_id); }
-            }
+            let kids = match self.slots.get(current).and_then(|entry| entry.as_ref()) {
+                Some(node) => { self.dirty.insert(current); node.children.clone() }
+                None => continue,
+            };
+            for kid in kids { stack.push(kid); }
         }
-        self.mark_dirty_with_ancestors(id);
+        self.mark_dirty_with_ancestors(slot);
     }
 
     fn mark_all_dirty(&mut self) {
-        self.dirty.extend(self.live.keys().copied());
+        self.dirty.extend(self.live_slots.iter().copied());
+    }
+
+    fn mark_roots_dirty(&mut self) {
+        let roots = self.roots.clone();
+        for root in roots { self.mark_dirty_with_ancestors(root); }
     }
 }
 
@@ -267,26 +306,29 @@ fn decode_opt_f32_array(r: &mut Reader) -> Result<Option<Vec<f32>>, ()> {
     Ok(Some(out))
 }
 
-fn decode_style(r: &mut Reader) -> Result<Value, ()> {
+fn decode_style(r: &mut Reader) -> Result<CompiledStyle, ()> {
     let count = r.count()?;
-    let mut map = Map::new();
+    let mut seen: HashSet<String> = HashSet::with_capacity(count);
+    let mut entries: Vec<(Box<str>, StyleRaw)> = Vec::with_capacity(count);
     for _ in 0..count {
         let key = r.string()?;
+        if !seen.insert(key.clone()) { return Err(()); }
         let tag = r.u8()?;
         let value = match tag {
-            0 => Value::Null,
-            1 => Value::String(r.string()?),
+            0 => StyleRaw::Null,
+            1 => StyleRaw::Str(r.string()?.into_boxed_str()),
             2 => {
                 let bits = r.u64le()?;
                 let number = f64::from_bits(bits);
-                Number::from_f64(number).map(Value::Number).ok_or(())?
+                if !number.is_finite() { return Err(()); }
+                StyleRaw::Num(number)
             }
-            3 => Value::Bool(r.bool_()?),
+            3 => StyleRaw::Bool(r.bool_()?),
             _ => return Err(()),
         };
-        if map.insert(key, value).is_some() { return Err(()); }
+        entries.push((key.into_boxed_str(), value));
     }
-    Ok(Value::Object(map))
+    Ok(CompiledStyle::from_entries(entries))
 }
 
 fn decode_font_metrics(r: &mut Reader) -> Result<FontMetrics, ()> {
@@ -484,18 +526,17 @@ pub fn style_changed_mask(old: &Value, new: &Value) -> u16 {
 }
 
 fn validate_live_refs(session: &V2Session) -> Result<(), ()> {
-    let live_ids: HashSet<u32> = session.live.keys().copied().collect();
-    for node in session.live.values() {
-        if !session.styles.contains_key(&node.style_id) { return Err(()); }
-        if let Some(first_line) = &node.first_line {
-            if !session.styles.contains_key(&first_line.style_id) { return Err(()); }
+    for slot in session.slots.iter().flatten() {
+        if slot.style_idx >= session.styles.len() { return Err(()); }
+        if let Some(first) = &slot.first_line {
+            if first.style_idx >= session.styles.len() { return Err(()); }
         }
-        let bundle = session.texts.get(&node.text_ref).ok_or(())?;
+        let bundle = session.texts.get(&slot.text_ref).ok_or(())?;
         if let Some(inline) = &bundle.inline {
             for entry in inline {
                 if let InlineEntry::Element { path } = entry {
                     let id = parse_node_path(path).ok_or(())?;
-                    if !live_ids.contains(&id) { return Err(()); }
+                    if !session.id_to_slot.contains_key(&id) { return Err(()); }
                 }
             }
         }
@@ -527,109 +568,114 @@ fn line_sig(lines: &[LineBox]) -> Vec<LineSig> {
     }).collect()
 }
 
+#[derive(Clone, Copy)]
+struct V2Source<'a> {
+    slots: &'a [Option<NodeSlot>],
+    texts: &'a HashMap<u32, TextBundle>,
+    id_to_slot: &'a HashMap<u32, usize>,
+    live_slots: &'a [usize],
+    roots: &'a [usize],
+}
+
+impl<'a> LayoutSource<'a> for V2Source<'a> {
+    fn slot_count(&self) -> usize { self.slots.len() }
+    fn live_slots(&self) -> &'a [usize] { self.live_slots }
+    fn roots(&self) -> &'a [usize] { self.roots }
+    fn children(&self, index: usize) -> &'a [usize] {
+        self.slots[index].as_ref().expect("live slot").children.as_slice()
+    }
+    fn parent(&self, index: usize) -> Option<usize> {
+        self.slots[index].as_ref().expect("live slot").parent
+    }
+    fn lookup_path(&self, path: &str) -> Option<usize> {
+        parse_node_path(path).and_then(|id| self.id_to_slot.get(&id).copied())
+    }
+    fn style_index(&self, index: usize) -> usize {
+        self.slots[index].as_ref().expect("live slot").style_idx
+    }
+    fn first_line_style_index(&self, index: usize) -> Option<usize> {
+        self.slots[index].as_ref().expect("live slot").first_line.as_ref().map(|first| first.style_idx)
+    }
+    fn first_line_font_metrics(&self, index: usize) -> Option<&'a FontMetrics> {
+        self.slots[index].as_ref().expect("live slot").first_line.as_ref().and_then(|first| first.font_metrics.as_ref())
+    }
+    fn text(&self, index: usize) -> &'a str {
+        let slot = self.slots[index].as_ref().expect("live slot");
+        self.texts.get(&slot.text_ref).expect("text bundle").text.as_str()
+    }
+    fn tag(&self, index: usize) -> &'a str {
+        self.slots[index].as_ref().expect("live slot").tag.as_str()
+    }
+    fn intrinsic(&self, index: usize) -> Option<[f32; 2]> {
+        self.slots[index].as_ref().expect("live slot").intrinsic
+    }
+    fn col_span(&self, index: usize) -> usize {
+        self.slots[index].as_ref().expect("live slot").col_span
+    }
+    fn row_span(&self, index: usize) -> usize {
+        self.slots[index].as_ref().expect("live slot").row_span
+    }
+    fn transform_containing_block(&self, index: usize) -> bool {
+        self.slots[index].as_ref().expect("live slot").transform_containing_block
+    }
+    fn text_metrics(&self, index: usize) -> Option<&'a TextMetrics> {
+        let slot = self.slots[index].as_ref().expect("live slot");
+        self.texts.get(&slot.text_ref).expect("text bundle").text_metrics.as_ref()
+    }
+    fn font_metrics(&self, index: usize) -> Option<&'a FontMetrics> {
+        let slot = self.slots[index].as_ref().expect("live slot");
+        self.texts.get(&slot.text_ref).expect("text bundle").font_metrics.as_ref()
+    }
+    fn inline(&self, index: usize) -> Option<&'a Vec<InlineEntry>> {
+        let slot = self.slots[index].as_ref().expect("live slot");
+        self.texts.get(&slot.text_ref).expect("text bundle").inline.as_ref()
+    }
+}
+
 fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: bool) -> Result<OutputData, ()> {
-    let invalidated_nodes = session.dirty.iter().filter(|id| session.live.contains_key(id)).count().min(u32::MAX as usize) as u32;
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (id, node) in &session.live {
-        if let Some(parent) = node.parent { children.entry(parent).or_default().push(*id); }
-    }
-    for kids in children.values_mut() {
-        kids.sort_by(|a, b| {
-            let na = &session.live[a];
-            let nb = &session.live[b];
-            na.order.cmp(&nb.order).then_with(|| a.cmp(b))
-        });
-    }
-    let mut roots = session.roots.clone();
-    for id in &roots { if !session.live.contains_key(id) { return Err(()); } }
-    roots.sort_by(|a, b| {
-        let na = &session.live[a];
-        let nb = &session.live[b];
-        na.order.cmp(&nb.order).then_with(|| a.cmp(b))
-    });
-    let mut order_ids: Vec<u32> = Vec::with_capacity(session.live.len());
-    let mut stack: Vec<u32> = roots.iter().rev().copied().collect();
-    let mut seen: HashSet<u32> = HashSet::with_capacity(session.live.len());
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) { return Err(()); }
-        order_ids.push(id);
-        if let Some(kids) = children.get(&id) {
-            for kid in kids.iter().rev() { stack.push(*kid); }
-        }
-    }
-    if order_ids.len() != session.live.len() { return Err(()); }
-
-    let mut nodes: Vec<Node> = Vec::with_capacity(order_ids.len());
-    for id in &order_ids {
-        let node = session.live.get(id).ok_or(())?;
-        let bundle = session.texts.get(&node.text_ref).ok_or(())?;
-        let style = session.styles.get(&node.style_id).ok_or(())?.clone();
-        let first_line = match &node.first_line {
-            Some(first) => {
-                let style = session.styles.get(&first.style_id).ok_or(())?.clone();
-                Some(FirstLineNode { style, font_metrics: first.font_metrics.clone() })
-            }
-            None => None,
-        };
-        nodes.push(Node {
-            path: node_path(*id),
-            parent: node.parent.map(node_path),
-            tag: node.tag.clone(),
-            text: bundle.text.clone(),
-            style,
-            text_metrics: bundle.text_metrics.clone(),
-            inline: bundle.inline.clone(),
-            font_metrics: bundle.font_metrics.clone(),
-            first_line,
-            intrinsic: node.intrinsic,
-            col_span: node.col_span,
-            row_span: node.row_span,
-            order_index: node.order as usize,
-            transform_containing_block: node.transform_containing_block,
-        });
-    }
-
-    let dirty_paths: HashSet<String> = session.dirty.iter()
-        .filter(|id| session.live.contains_key(id))
-        .map(|id| node_path(*id))
-        .collect();
-    let entries = std::mem::take(&mut session.subtree_cache);
+    let invalidated_nodes = session.dirty.iter()
+        .filter(|slot| session.slots.get(**slot).and_then(|entry| entry.as_ref()).is_some())
+        .count().min(u32::MAX as usize) as u32;
+    let cache = LayoutCache::new(std::mem::take(&mut session.dirty), std::mem::take(&mut session.subtree_cache));
     let layout_viewport = Viewport { width: viewport.width, height: viewport.height };
-    let (response, cache_out) = run_nodes_cached(&layout_viewport, &nodes, LayoutCache::new(dirty_paths, entries));
-    let (entries, cache_hits, cache_misses, reflow_nodes) = cache_out.into_parts();
+    let (out_boxes, cache_out) = {
+        let source = V2Source {
+            slots: &session.slots,
+            texts: &session.texts,
+            id_to_slot: &session.id_to_slot,
+            live_slots: &session.live_slots,
+            roots: &session.roots,
+        };
+        run_layout_source(&layout_viewport, source, &session.styles, Some(cache))
+    };
+    let (entries, cache_hits, cache_misses, reflow_nodes) = cache_out.expect("cached layout returns cache").into_parts();
     session.subtree_cache = entries;
-    let mut by_id: HashMap<u32, crate::input::Box0> = HashMap::with_capacity(response.nodes.len());
-    for box0 in response.nodes {
-        let id = parse_node_path(&box0.path).ok_or(())?;
-        by_id.insert(id, box0);
-    }
-    let mut ids: Vec<u32> = session.live.keys().copied().collect();
-    ids.sort_unstable();
-    let mut all_boxes: Vec<OutBox> = Vec::with_capacity(ids.len());
-    let mut all_lines: Vec<OutLine> = Vec::with_capacity(ids.len());
-    let mut line_changed: Vec<bool> = Vec::with_capacity(ids.len());
-    let mut next_boxes: HashMap<u32, ([f32; 4], [f32; 4])> = HashMap::with_capacity(ids.len());
-    let mut next_states: HashMap<u32, LineState> = HashMap::with_capacity(ids.len());
-    for id in &ids {
-        let (rect, content, lines) = match by_id.remove(id) {
-            Some(box0) => (box0.rect, box0.content, box0.lines),
+    let mut all_boxes: Vec<OutBox> = Vec::with_capacity(session.live_slots.len());
+    let mut all_lines: Vec<OutLine> = Vec::with_capacity(session.live_slots.len());
+    let mut line_changed: Vec<bool> = Vec::with_capacity(session.live_slots.len());
+    let mut next_boxes: HashMap<u32, ([f32; 4], [f32; 4])> = HashMap::with_capacity(session.live_slots.len());
+    let mut next_states: HashMap<u32, LineState> = HashMap::with_capacity(session.live_slots.len());
+    for slot_index in &session.live_slots {
+        let slot = session.slots[*slot_index].as_ref().ok_or(())?;
+        let id = slot.node_id;
+        let (rect, content, lines) = match &out_boxes[*slot_index] {
+            Some(record) => (record.rect, record.content, record.lines.clone()),
             None => ([0.0; 4], [0.0; 4], Vec::new()),
         };
         let sig = line_sig(&lines);
-        let (state, changed) = match session.line_states.get(id) {
+        let (state, changed) = match session.line_states.get(&id) {
             Some(previous) => {
                 let differs = previous.lines != sig;
                 let rev = if differs { previous.rev.wrapping_add(1) } else { previous.rev };
                 (LineState { rev, lines: sig.clone() }, differs)
             }
-            // 新节点首次出现：无行时无需发 changed_lines，有行时 rev 从 0 起。
             None => (LineState { rev: 0, lines: sig.clone() }, !sig.is_empty()),
         };
-        all_lines.push(OutLine { id: *id, rev: state.rev, lines });
+        all_lines.push(OutLine { id, rev: state.rev, lines });
         line_changed.push(changed);
-        next_states.insert(*id, state);
-        all_boxes.push(OutBox { id: *id, flags: BOX_FLAG_RECT | BOX_FLAG_CONTENT, rect, content });
-        next_boxes.insert(*id, (rect, content));
+        next_states.insert(id, state);
+        all_boxes.push(OutBox { id, flags: BOX_FLAG_RECT | BOX_FLAG_CONTENT, rect, content });
+        next_boxes.insert(id, (rect, content));
     }
     let mut boxes = Vec::new();
     let mut lines_out = Vec::new();
@@ -661,7 +707,6 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
     session.line_states = next_states;
     session.last_boxes = next_boxes;
     session.last_viewport = Some(*viewport);
-    session.dirty.clear();
     Ok(OutputData { boxes, lines: lines_out, removed: removed_ids, invalidated_nodes, reflow_nodes, cache_hits, cache_misses })
 }
 
@@ -745,12 +790,14 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V
         root_ids.push(id);
     }
     let style_count = r.count()?;
-    let mut styles: HashMap<u32, Value> = HashMap::with_capacity(style_count);
+    let mut styles: Vec<CompiledStyle> = Vec::with_capacity(style_count);
+    let mut style_ids: HashMap<u32, usize> = HashMap::with_capacity(style_count);
     for _ in 0..style_count {
         let style_id = r.varint()?;
         if style_id == 0 { return Err(()); }
         let style = decode_style(r)?;
-        if styles.insert(style_id, style).is_some() { return Err(()); }
+        if style_ids.insert(style_id, styles.len()).is_some() { return Err(()); }
+        styles.push(style);
     }
     let text_count = r.count()?;
     let mut texts: HashMap<u32, TextBundle> = HashMap::with_capacity(text_count);
@@ -765,15 +812,14 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V
     for _ in 0..node_count {
         let node = decode_node_record(r)?;
         if parsed.contains_key(&node.id) { return Err(()); }
-        if node.style_id == 0 || !styles.contains_key(&node.style_id) { return Err(()); }
+        if node.style_id == 0 || !style_ids.contains_key(&node.style_id) { return Err(()); }
         if !texts.contains_key(&node.text_ref) { return Err(()); }
         if let Some(first) = &node.first_line {
-            if !styles.contains_key(&first.style_id) { return Err(()); }
+            if !style_ids.contains_key(&first.style_id) { return Err(()); }
         }
         parsed.insert(node.id, node);
     }
     if r.remaining() != 0 { return Err(()); }
-    // 根集合/顺序一致：每个 parent=ROOT 的节点必须在 root_ids 中且仅出现一次。
     let mut root_set: HashSet<u32> = HashSet::with_capacity(root_ids.len());
     for id in &root_ids {
         if !root_set.insert(*id) { return Err(()); }
@@ -783,11 +829,8 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V
     for node in parsed.values() {
         if node.parent.is_none() && !root_set.contains(&node.id) { return Err(()); }
         if node.id == node.parent.unwrap_or(0) { return Err(()); }
-        if let Some(parent) = node.parent {
-            if !parsed.contains_key(&parent) { return Err(()); }
-        }
+        if let Some(parent) = node.parent { if !parsed.contains_key(&parent) { return Err(()); } }
     }
-    // 环/孤儿/多重可达校验：按 (order, id) DFS roots，visited 必须恰好覆盖所有节点。
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for node in parsed.values() {
         if let Some(parent) = node.parent { children.entry(parent).or_default().push(node.id); }
@@ -803,17 +846,12 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V
     let mut stack: Vec<u32> = root_ids.iter().rev().copied().collect();
     while let Some(id) = stack.pop() {
         if !seen.insert(id) { return Err(()); }
-        if let Some(kids) = children.get(&id) {
-            for kid in kids.iter().rev() { stack.push(*kid); }
-        }
+        if let Some(kids) = children.get(&id) { for kid in kids.iter().rev() { stack.push(*kid); } }
     }
     if seen.len() != parsed.len() { return Err(()); }
-    // ID 生命周期：已知 tree_key 仅允许旧 live ∪ 新分配 (> high_water)。
     if let Some(previous) = prev {
         for id in parsed.keys() {
-            if !previous.live.contains_key(id) && *id <= previous.high_water {
-                return Err(());
-            }
+            if !previous.id_to_slot.contains_key(id) && *id <= previous.high_water { return Err(()); }
         }
     }
     let max_id = parsed.keys().copied().max().unwrap_or(0);
@@ -821,25 +859,67 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V
         Some(previous) => previous.high_water.max(max_id),
         None => max_id,
     };
-    let mut live: HashMap<u32, V2Node> = HashMap::with_capacity(parsed.len());
-    for (id, node) in parsed {
-        let is_root = node.parent.is_none();
-        let order = if is_root {
-            // root_ids 顺序即根兄弟顺序：归一化为序号，后续 Delta 根插入同规则排序。
-            root_ids.iter().position(|root| *root == id).ok_or(())? as u32
-        } else { node.order };
-        live.insert(id, V2Node {
-            parent: node.parent, order, style_id: node.style_id, text_ref: node.text_ref,
-            tag: node.tag, col_span: node.col_span, row_span: node.row_span,
+    // 槽位按 NodeId 升序分配：稳定槽序与 NodeId 序一致，输出顺序免排序。
+    let mut ordered_ids: Vec<u32> = parsed.keys().copied().collect();
+    ordered_ids.sort_unstable();
+    let mut slots: Vec<Option<NodeSlot>> = Vec::with_capacity(ordered_ids.len());
+    let mut id_to_slot: HashMap<u32, usize> = HashMap::with_capacity(ordered_ids.len());
+    for id in &ordered_ids {
+        let node = parsed.get(id).ok_or(())?;
+        let style_idx = *style_ids.get(&node.style_id).ok_or(())?;
+        let first_line = match &node.first_line {
+            Some(first) => Some(SlotFirstLine {
+                style_idx: *style_ids.get(&first.style_id).ok_or(())?,
+                font_metrics: first.font_metrics.clone(),
+            }),
+            None => None,
+        };
+        let slot_index = slots.len();
+        slots.push(Some(NodeSlot {
+            node_id: node.id,
+            parent: None,
+            children: Vec::new(),
+            order: node.order,
+            style_idx,
+            text_ref: node.text_ref,
+            tag: node.tag.clone(),
+            col_span: node.col_span,
+            row_span: node.row_span,
             transform_containing_block: node.transform_containing_block,
-            intrinsic: node.intrinsic, first_line: node.first_line,
-        });
+            intrinsic: node.intrinsic,
+            first_line,
+        }));
+        id_to_slot.insert(node.id, slot_index);
     }
+    for id in &ordered_ids {
+        let node = parsed.get(id).ok_or(())?;
+        let slot_index = *id_to_slot.get(id).ok_or(())?;
+        if let Some(parent_id) = node.parent {
+            let parent_slot = *id_to_slot.get(&parent_id).ok_or(())?;
+            slots[slot_index].as_mut().ok_or(())?.parent = Some(parent_slot);
+            slots[parent_slot].as_mut().ok_or(())?.children.push(slot_index);
+        }
+    }
+    for index in 0..slots.len() {
+        let has_children = slots[index].as_ref().map(|node| !node.children.is_empty()).unwrap_or(false);
+        if has_children { sort_children_of(&mut slots, index); }
+    }
+    let mut roots: Vec<usize> = Vec::with_capacity(root_ids.len());
+    for (position, id) in root_ids.iter().enumerate() {
+        let slot_index = *id_to_slot.get(id).ok_or(())?;
+        slots[slot_index].as_mut().ok_or(())?.order = position as u32;
+        roots.push(slot_index);
+    }
+    sort_roots(&slots, &mut roots);
+    let live_slots: Vec<usize> = (0..slots.len()).collect();
     let mut session = V2Session {
         high_water,
-        live,
-        roots: root_ids,
+        slots,
+        id_to_slot,
+        live_slots,
+        roots,
         styles,
+        style_ids,
         texts,
         awaiting_full: false,
         line_states: HashMap::new(),
@@ -851,7 +931,7 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V
     };
     if let Some(previous) = prev {
         for (id, state) in &previous.line_states {
-            if session.live.contains_key(id) { session.line_states.insert(*id, state.clone()); }
+            if session.id_to_slot.contains_key(id) { session.line_states.insert(*id, state.clone()); }
         }
     }
     validate_live_refs(&session)?;
@@ -869,9 +949,12 @@ fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Read
         // Reset 必须是 Delta 帧唯一 op。
         if ops_count != 1 || r.remaining() != 0 { return Err(()); }
         session.high_water = 0;
-        session.live.clear();
+        session.slots.clear();
+        session.id_to_slot.clear();
+        session.live_slots.clear();
         session.roots.clear();
         session.styles.clear();
+        session.style_ids.clear();
         session.texts.clear();
         session.line_states.clear();
         session.last_boxes.clear();
@@ -903,58 +986,87 @@ fn apply_delta_op(session: &mut V2Session, op: u8, viewport: &mut Viewport3, r: 
         0x02 => {
             let node = decode_node_record(r)?;
             if node.id <= session.high_water { return Err(()); }
-            if !session.styles.contains_key(&node.style_id) { return Err(()); }
+            let style_idx = *session.style_ids.get(&node.style_id).ok_or(())?;
             if !session.texts.contains_key(&node.text_ref) { return Err(()); }
-            if let Some(first) = &node.first_line {
-                if !session.styles.contains_key(&first.style_id) { return Err(()); }
-            }
-            if let Some(parent) = node.parent {
-                if !session.live.contains_key(&parent) { return Err(()); }
-            }
-            let is_root = node.parent.is_none();
-            session.high_water = node.id;
-            session.live.insert(node.id, V2Node {
-                parent: node.parent, order: node.order, style_id: node.style_id, text_ref: node.text_ref,
-                tag: node.tag, col_span: node.col_span, row_span: node.row_span,
+            let first_line = match &node.first_line {
+                Some(first) => Some(SlotFirstLine {
+                    style_idx: *session.style_ids.get(&first.style_id).ok_or(())?,
+                    font_metrics: first.font_metrics.clone(),
+                }),
+                None => None,
+            };
+            let parent_slot = match node.parent {
+                Some(parent) => Some(*session.id_to_slot.get(&parent).ok_or(())?),
+                None => None,
+            };
+            let slot_index = session.slots.len();
+            session.slots.push(Some(NodeSlot {
+                node_id: node.id,
+                parent: parent_slot,
+                children: Vec::new(),
+                order: node.order,
+                style_idx,
+                text_ref: node.text_ref,
+                tag: node.tag,
+                col_span: node.col_span,
+                row_span: node.row_span,
                 transform_containing_block: node.transform_containing_block,
-                intrinsic: node.intrinsic, first_line: node.first_line,
-            });
-            if is_root { session.roots.push(node.id); }
-            let inserted = node.id;
-            session.mark_dirty_with_ancestors(inserted);
-            if let Some(parent) = node.parent {
-                session.mark_dirty_with_ancestors(parent);
-            } else {
-                session.mark_all_dirty();
+                intrinsic: node.intrinsic,
+                first_line,
+            }));
+            session.id_to_slot.insert(node.id, slot_index);
+            session.high_water = node.id;
+            session.live_slots.push(slot_index);
+            match parent_slot {
+                Some(parent) => {
+                    session.slots[parent].as_mut().ok_or(())?.children.push(slot_index);
+                    sort_children_of(&mut session.slots, parent);
+                    session.mark_dirty_with_ancestors(parent);
+                    session.mark_dirty_with_ancestors(slot_index);
+                }
+                None => {
+                    session.roots.push(slot_index);
+                    sort_roots(&session.slots, &mut session.roots);
+                    session.mark_dirty_with_ancestors(slot_index);
+                    session.mark_all_dirty();
+                }
             }
         }
         0x03 => {
             let node_id = r.varint()?;
-            if !session.live.contains_key(&node_id) { return Err(()); }
-            let removed_parent = session.live.get(&node_id).and_then(|node| node.parent);
-            let mut removed: Vec<u32> = vec![node_id];
+            let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
+            let removed_parent = session.slots[slot_index].as_ref().ok_or(())?.parent;
+            let mut removed: Vec<usize> = vec![slot_index];
             let mut index = 0usize;
             while index < removed.len() {
                 let current = removed[index];
                 index += 1;
-                for (id, node) in &session.live {
-                    if node.parent == Some(current) { removed.push(*id); }
+                let kids = session.slots[current].as_ref().map(|node| node.children.clone()).unwrap_or_default();
+                for kid in kids { if !removed.contains(&kid) { removed.push(kid); } }
+            }
+            let removed_set: HashSet<usize> = removed.iter().copied().collect();
+            for slot in &removed {
+                if let Some(node) = session.slots[*slot].take() {
+                    session.id_to_slot.remove(&node.node_id);
+                    session.line_states.remove(&node.node_id);
+                    session.last_boxes.remove(&node.node_id);
+                    session.pending_removed.push(node.node_id);
                 }
+                session.dirty.remove(slot);
+                session.subtree_cache.remove(slot);
             }
-            let mut removed_set: HashSet<u32> = HashSet::with_capacity(removed.len());
-            for id in &removed { removed_set.insert(*id); }
-            session.live.retain(|id, _| !removed_set.contains(id));
-            session.roots.retain(|id| !removed_set.contains(id));
-            for id in &removed {
-                session.line_states.remove(id);
-                session.last_boxes.remove(id);
-                session.pending_removed.push(*id);
-                session.dirty.remove(id);
-                session.subtree_cache.remove(&node_path(*id));
-            }
+            session.live_slots.retain(|slot| !removed_set.contains(slot));
             match removed_parent {
-                Some(parent) => session.mark_dirty_with_ancestors(parent),
-                None => session.mark_all_dirty(),
+                Some(parent) => {
+                    if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
+                        parent_node.children.retain(|kid| !removed_set.contains(kid));
+                    }
+                    session.mark_dirty_with_ancestors(parent);
+                }
+                None => {
+                    session.roots.retain(|root| !removed_set.contains(root));
+                    session.mark_all_dirty();
+                }
             }
         }
         0x04 => {
@@ -966,46 +1078,64 @@ fn apply_delta_op(session: &mut V2Session, op: u8, viewport: &mut Viewport3, r: 
             } else if new_parent_raw == 0 {
                 return Err(());
             } else { Some(new_parent_raw) };
-            if !session.live.contains_key(&node_id) { return Err(()); }
-            let old_parent = session.live.get(&node_id).and_then(|node| node.parent);
-            if let Some(parent) = new_parent {
-                if !session.live.contains_key(&parent) { return Err(()); }
-                // 不能移动到自身子树。
-                let mut cursor = Some(parent);
+            let slot_index = match session.id_to_slot.get(&node_id).copied() {
+                Some(slot) if session.slots[slot].is_some() => slot,
+                _ => return Err(()),
+            };
+            let new_parent_slot = match new_parent {
+                Some(parent_id) => Some(*session.id_to_slot.get(&parent_id).ok_or(())?),
+                None => None,
+            };
+            if let Some(parent_slot) = new_parent_slot {
+                let mut cursor = Some(parent_slot);
+                let mut guard = 0usize;
                 while let Some(current) = cursor {
-                    if current == node_id { return Err(()); }
-                    cursor = session.live.get(&current).and_then(|node| node.parent);
+                    if guard > session.slots.len() { break; }
+                    guard += 1;
+                    if current == slot_index { return Err(()); }
+                    cursor = session.slots[current].as_ref().and_then(|node| node.parent);
                 }
             }
-            session.roots.retain(|id| *id != node_id);
-            if let Some(node) = session.live.get_mut(&node_id) {
-                node.parent = new_parent;
+            let old_parent = session.slots[slot_index].as_ref().ok_or(())?.parent;
+            match old_parent {
+                Some(parent) => {
+                    if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
+                        parent_node.children.retain(|kid| *kid != slot_index);
+                    }
+                }
+                None => { session.roots.retain(|root| *root != slot_index); }
+            }
+            {
+                let node = session.slots[slot_index].as_mut().ok_or(())?;
+                node.parent = new_parent_slot;
                 node.order = new_order;
             }
-            if new_parent.is_none() { session.roots.push(node_id); }
-            session.mark_dirty_subtree(node_id);
-            if let Some(parent) = old_parent { session.mark_dirty_with_ancestors(parent); }
-            if let Some(parent) = new_parent { session.mark_dirty_with_ancestors(parent); }
-            if old_parent.is_none() || new_parent.is_none() {
-                let roots = session.roots.clone();
-                for root in roots { session.mark_dirty_with_ancestors(root); }
+            if let Some(parent_slot) = new_parent_slot {
+                session.slots[parent_slot].as_mut().ok_or(())?.children.push(slot_index);
+                sort_children_of(&mut session.slots, parent_slot);
+            } else {
+                session.roots.push(slot_index);
+                sort_roots(&session.slots, &mut session.roots);
             }
+            session.mark_dirty_subtree(slot_index);
+            if let Some(parent) = old_parent { session.mark_dirty_with_ancestors(parent); }
+            if let Some(parent) = new_parent_slot { session.mark_dirty_with_ancestors(parent); }
+            if old_parent.is_none() || new_parent_slot.is_none() { session.mark_roots_dirty(); }
         }
         0x05 => {
             let node_id = r.varint()?;
             let style_id = r.varint()?;
             if style_id == 0 { return Err(()); }
-            if !session.styles.contains_key(&style_id) { return Err(()); }
-            let old_style_id = session.live.get(&node_id).ok_or(())?.style_id;
-            let old_style = session.styles.get(&old_style_id).ok_or(())?;
-            let new_style = session.styles.get(&style_id).ok_or(())?;
-            let changed_mask = style_changed_mask(old_style, new_style);
-            session.live.get_mut(&node_id).ok_or(())?.style_id = style_id;
+            let new_style_idx = *session.style_ids.get(&style_id).ok_or(())?;
+            let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
+            let old_style_idx = session.slots[slot_index].as_ref().ok_or(())?.style_idx;
+            let changed_mask = session.styles[old_style_idx].changed_mask(&session.styles[new_style_idx]);
+            session.slots[slot_index].as_mut().ok_or(())?.style_idx = new_style_idx;
             if changed_mask != 0 {
                 if changed_mask & INHERITED_MASK != 0 {
-                    session.mark_dirty_subtree(node_id);
+                    session.mark_dirty_subtree(slot_index);
                 } else {
-                    session.mark_dirty_with_ancestors(node_id);
+                    session.mark_dirty_with_ancestors(slot_index);
                 }
             }
         }
@@ -1013,46 +1143,56 @@ fn apply_delta_op(session: &mut V2Session, op: u8, viewport: &mut Viewport3, r: 
             let node_id = r.varint()?;
             let text_ref = r.varint()?;
             if !session.texts.contains_key(&text_ref) { return Err(()); }
-            {
-                let node = session.live.get_mut(&node_id).ok_or(())?;
-                node.text_ref = text_ref;
-            }
-            session.mark_dirty_with_ancestors(node_id);
+            let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
+            session.slots[slot_index].as_mut().ok_or(())?.text_ref = text_ref;
+            session.mark_dirty_with_ancestors(slot_index);
         }
         0x07 => {
             let parent_raw = r.varint()?;
             let count = r.count()?;
             let mut ids = Vec::with_capacity(count);
             for _ in 0..count { ids.push(r.varint()?); }
-            let parent = if parent_raw == ROOT_SENTINEL {
+            let parent_slot = if parent_raw == ROOT_SENTINEL {
                 None
             } else if parent_raw == 0 {
                 return Err(());
-            } else { Some(parent_raw) };
-            if let Some(p) = parent { if !session.live.contains_key(&p) { return Err(()); } }
-            let mut expected: Vec<u32> = session.live.iter()
-                .filter(|(_, node)| node.parent == parent)
-                .map(|(id, _)| *id)
-                .collect();
-            if expected.len() != ids.len() { return Err(()); }
+            } else { Some(*session.id_to_slot.get(&parent_raw).ok_or(())?) };
+            if let Some(parent) = parent_slot {
+                if session.slots.get(parent).and_then(|slot| slot.as_ref()).is_none() { return Err(()); }
+            }
+            let expected_ids: Vec<u32> = match parent_slot {
+                Some(parent) => session.slots[parent].as_ref().ok_or(())?.children.iter()
+                    .map(|kid| session.slots[*kid].as_ref().expect("child slot").node_id).collect(),
+                None => session.roots.iter()
+                    .map(|root| session.slots[*root].as_ref().expect("root slot").node_id).collect(),
+            };
+            if expected_ids.len() != ids.len() { return Err(()); }
+            let expected_set: HashSet<u32> = expected_ids.iter().copied().collect();
             let mut id_set: HashSet<u32> = HashSet::with_capacity(ids.len());
             for id in &ids {
-                if !id_set.insert(*id) { return Err(()); }
-                if !expected.contains(id) { return Err(()); }
+                if !id_set.insert(*id) || !expected_set.contains(id) { return Err(()); }
             }
-            expected.sort_unstable();
             let mut sorted_ids = ids.clone();
             sorted_ids.sort_unstable();
-            if expected != sorted_ids { return Err(()); }
-            for (index, id) in ids.iter().enumerate() {
-                session.live.get_mut(id).ok_or(())?.order = index as u32;
+            let mut sorted_expected = expected_ids;
+            sorted_expected.sort_unstable();
+            if sorted_ids != sorted_expected { return Err(()); }
+            let mut slot_ids: Vec<usize> = Vec::with_capacity(ids.len());
+            for (position, id) in ids.iter().enumerate() {
+                let slot = *session.id_to_slot.get(id).ok_or(())?;
+                session.slots[slot].as_mut().ok_or(())?.order = position as u32;
+                slot_ids.push(slot);
             }
-            if parent.is_none() { session.roots = ids; }
-            match parent {
-                Some(parent_id) => session.mark_dirty_with_ancestors(parent_id),
+            match parent_slot {
+                Some(parent) => {
+                    session.slots[parent].as_mut().ok_or(())?.children = slot_ids;
+                    sort_children_of(&mut session.slots, parent);
+                    session.mark_dirty_with_ancestors(parent);
+                }
                 None => {
-                    let roots = session.roots.clone();
-                    for root in roots { session.mark_dirty_with_ancestors(root); }
+                    session.roots = slot_ids;
+                    sort_roots(&session.slots, &mut session.roots);
+                    session.mark_roots_dirty();
                 }
             }
         }
@@ -1060,11 +1200,11 @@ fn apply_delta_op(session: &mut V2Session, op: u8, viewport: &mut Viewport3, r: 
             let kind = r.u8()?;
             if r.bool_()? {
                 let node_id = r.varint()?;
-                if !session.live.contains_key(&node_id) { return Err(()); }
+                let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
                 if kind == 2 || kind == 4 {
-                    session.mark_dirty_subtree(node_id);
+                    session.mark_dirty_subtree(slot_index);
                 } else {
-                    session.mark_dirty_with_ancestors(node_id);
+                    session.mark_dirty_with_ancestors(slot_index);
                 }
             } else {
                 session.mark_all_dirty();
@@ -1075,10 +1215,12 @@ fn apply_delta_op(session: &mut V2Session, op: u8, viewport: &mut Viewport3, r: 
             let style_id = r.varint()?;
             if style_id == 0 { return Err(()); }
             let style = decode_style(r)?;
-            if let Some(existing) = session.styles.get(&style_id) {
-                if existing != &style { return Err(()); }
+            if let Some(existing) = session.style_ids.get(&style_id) {
+                if session.styles[*existing] != style { return Err(()); }
             } else {
-                session.styles.insert(style_id, style);
+                let style_idx = session.styles.len();
+                session.styles.push(style);
+                session.style_ids.insert(style_id, style_idx);
             }
         }
         0x0A => {

@@ -268,6 +268,46 @@ pub fn keyword<'a>(style: &'a Value, key: &str, fallback: &'a str) -> &'a str {
     if value.is_empty() { fallback } else { value }
 }
 
+/// §4/§11.1 changed_mask 位表（10 位，保留位必须为 0）。
+pub const MASK_FONT: u16 = 0x0001;
+pub const MASK_TEXT: u16 = 0x0002;
+pub const MASK_BOX: u16 = 0x0004;
+pub const MASK_FLEX: u16 = 0x0008;
+pub const MASK_GRID: u16 = 0x0010;
+pub const MASK_ALIGN: u16 = 0x0020;
+pub const MASK_TABLE: u16 = 0x0040;
+pub const MASK_MULTICOL: u16 = 0x0080;
+pub const MASK_CONTAINER: u16 = 0x0100;
+pub const MASK_FIRST_LINE: u16 = 0x0200;
+pub const MASK_ALL: u16 = 0x03FF;
+
+/// 键 → changed_mask 位；`None` 表示未知键（调用方保守按 MASK_ALL）。
+pub fn key_mask(key: &str) -> Option<u16> {
+    let mask = match key {
+        "fontSize" | "lineHeight" | "letterSpacing" | "textTransform" | "fontFamily"
+        | "fontWeight" | "fontStyle" | "fontVariantNumeric" | "fontFeatureSettings" | "fontKerning" => MASK_FONT,
+        "whiteSpace" | "textAlign" | "textIndent" | "direction" => MASK_TEXT,
+        "display" | "position" | "boxSizing" | "width" | "height" | "minWidth" | "minHeight"
+        | "maxWidth" | "maxHeight" | "marginTop" | "marginRight" | "marginBottom" | "marginLeft"
+        | "paddingTop" | "paddingRight" | "paddingBottom" | "paddingLeft"
+        | "borderTopWidth" | "borderRightWidth" | "borderBottomWidth" | "borderLeftWidth"
+        | "top" | "right" | "bottom" | "left" | "float" | "clear" | "overflow" => MASK_BOX,
+        "flexDirection" | "flexWrap" | "flexGrow" | "flexShrink" | "flexBasis" => MASK_FLEX,
+        "gridTemplateColumns" | "gridTemplateRows" | "gridAutoFlow" | "gridColumnStart"
+        | "gridColumnEnd" | "gridRowStart" | "gridRowEnd" | "gridAutoColumns" | "gridAutoRows"
+        | "gridTemplateAreas" | "gridArea" => MASK_GRID,
+        "justifyContent" | "alignContent" | "alignItems" | "alignSelf" | "justifyItems"
+        | "justifySelf" | "rowGap" | "columnGap" | "gap" | "order" => MASK_ALIGN,
+        "tableLayout" | "borderCollapse" | "borderSpacing" | "captionSide" => MASK_TABLE,
+        "columnCount" | "columnWidth" | "columnFill" | "columns" => MASK_MULTICOL,
+        "containerType" | "containerName" | "aspectRatio" | "webkitLineClamp" => MASK_CONTAINER,
+        // 仅绘制层字段：不影响布局盒，变化时 changed_mask=0（内核忽略）。
+        "opacity" | "visibility" | "zIndex" => 0,
+        _ => return None,
+    };
+    Some(mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{contains_ch_unit, resolved};

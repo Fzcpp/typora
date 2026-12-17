@@ -1,6 +1,6 @@
 use super::*;
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     pub(super) fn shift_subtree(&mut self, root: usize, dx: f32, dy: f32) {
         let mut stack = vec![root];

@@ -59,20 +59,19 @@ pub(super) fn push_unit(
     items.push(unit);
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// strut 行盒：优先用平台给的字体度量（ascent/descent 或 normal 行高），
     /// 没有再退回 font*1.2 的估计。
     pub(super) fn strut_of(&self, index: usize, font: f32) -> (f32, f32) {
-        let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let line_height = self.line_height_of(index, font_size);
         let raw = self.raw(index, "lineHeight");
         // CSS line-height:normal resolves its strut from the element's primary
         // font. Content fallback metrics (CJK on a Latin stack) must grow only
         // the lines that use them, not every line of the block.
-        if matches!(self.lengths[index].line_height_kind, LineHeightKind::Normal) {
-            if let Some(metrics) = &self.nodes[index].font_metrics {
+        if matches!(self.style_of(index).line_height_kind(), LineHeightKind::Normal) {
+            if let Some(metrics) = self.nodes.font_metrics(index) {
                 if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
                     let ascent = metrics.primary_line_ascent.unwrap_or(metrics.ascent);
                     if ascent > 0.0 {
@@ -81,7 +80,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        let (ascent, descent) = match &self.nodes[index].font_metrics {
+        let (ascent, descent) = match self.nodes.font_metrics(index) {
             // 平台量过基线偏移：上沿用实测值，盒高仍是容器的 line-height。
             // 试过改回半行距公式：行盒判定 55 → 50、盒 61 → 59，所以实测整体更准。
             // 它在少数样本上偏低（transform-units 96px 字号差 6.8px、13px 差 1px），另记。
@@ -107,12 +106,13 @@ impl<'a> Engine<'a> {
     /// 首行行盒：按节点的 ::first-line 样式与字体度量算 (line-height, 上沿, 下沿)。
     /// 无首行样式时返回 None，首行沿用基础 strut。
     pub(super) fn first_line_strut(&self, index: usize, fallback_font: f32) -> Option<(f32, f32, f32)> {
-        let first = self.nodes[index].first_line.as_ref()?;
-        let font_size = style::resolved_px(&first.style, "fontSize", 16.0, fallback_font);
-        let raw = style::text_of(&first.style, "lineHeight");
+        let first_style_index = self.nodes.first_line_style_index(index)?;
+        let first_style = &self.styles[first_style_index];
+        let font_size = first_style.resolved_px("fontSize", 16.0, fallback_font);
+        let raw = first_style.raw("lineHeight");
         let kind = line_height_kind(raw);
         let normal = matches!(kind, LineHeightKind::Normal);
-        let metrics = first.font_metrics.as_ref();
+        let metrics = self.nodes.first_line_font_metrics(index);
         let mut line_height = match kind {
             LineHeightKind::Normal => metrics
                 .and_then(|m| m.normal_line_height)
@@ -121,7 +121,7 @@ impl<'a> Engine<'a> {
             LineHeightKind::Factor(factor) => factor * font_size,
             LineHeightKind::Absolute(value) => value,
             LineHeightKind::Dynamic => {
-                let value = style::resolved_px(&first.style, "lineHeight", font_size * 1.2, font_size);
+                let value = first_style.resolved_px("lineHeight", font_size * 1.2, font_size);
                 if value > 0.0 { value } else { font_size * 1.2 }
             }
         };
@@ -161,9 +161,9 @@ impl<'a> Engine<'a> {
         let font_size = self.font_size_of(index, font);
         // line-height: normal 用平台量到的自然行高（DOM 探针版，CJK 回退字体才对）；
         // 退回 font*1.2 会让行内盒半行距多算 2px（line-height-normal 的 p[5]/span）。
-        match self.lengths[index].line_height_kind {
+        match self.style_of(index).line_height_kind() {
             LineHeightKind::Normal => {
-                if let Some(metrics) = &self.nodes[index].font_metrics {
+                if let Some(metrics) = self.nodes.font_metrics(index) {
                     if let Some(natural) = metrics.normal_line_height {
                         if natural > 0.0 { return natural; }
                     }

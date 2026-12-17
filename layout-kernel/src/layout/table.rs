@@ -23,7 +23,7 @@ pub(super) struct TableGrid {
     fixed: bool,
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     pub(super) fn is_table_container(&self, index: usize) -> bool {
         matches!(self.display_of(index), "table" | "inline-table")
@@ -63,7 +63,7 @@ impl<'a> Engine<'a> {
 
     pub(super) fn table_spacing(&self, index: usize, cw: f32, font: f32) -> (f32, f32) {
         let style_value = self.style_of(index);
-        let raw = style::text_of(&style_value, "borderSpacing");
+        let raw = style_value.raw("borderSpacing");
         let toks: Vec<&str> = raw.split_whitespace().collect();
         let ch_width = self.ch_width(index);
         let one = |t: &str| style::resolved(t, cw, font, ch_width).unwrap_or(0.0).max(0.0);
@@ -82,8 +82,8 @@ impl<'a> Engine<'a> {
     /// 源行节点、行组范围、caption（按 caption-side 分上下）。
     pub(super) fn table_grid(&self, index: usize) -> TableGrid {
         let style_value = self.style_of(index);
-        let collapse = style::keyword(&style_value, "borderCollapse", "separate") == "collapse";
-        let fixed = style::keyword(&style_value, "tableLayout", "auto") == "fixed";
+        let collapse = style_value.keyword("borderCollapse", "separate") == "collapse";
+        let fixed = style_value.keyword("tableLayout", "auto") == "fixed";
         let mut src_rows: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
         let mut groups: Vec<(usize, usize, usize)> = Vec::new();
         let mut caps_top: Vec<usize> = Vec::new();
@@ -111,8 +111,8 @@ impl<'a> Engine<'a> {
                     }
                     col += 1;
                 }
-                let colspan = self.nodes[node].col_span.max(1);
-                let rowspan = self.nodes[node].row_span.max(1);
+                let colspan = self.nodes.col_span(node).max(1);
+                let rowspan = self.nodes.row_span(node).max(1);
                 for rr in r..r + rowspan {
                     while occupied.len() <= rr {
                         occupied.push(vec![false; col + colspan]);
@@ -160,7 +160,7 @@ impl<'a> Engine<'a> {
             }
             match self.display_of(kid) {
                 "table-caption" => {
-                    let side = style::keyword(&self.style_of(kid), "captionSide", "top");
+                    let side = self.style_of(kid).keyword("captionSide", "top");
                     if side == "bottom" {
                         caps_bottom.push(kid);
                     } else {
@@ -496,8 +496,8 @@ impl<'a> Engine<'a> {
                 } else {
                     self.block_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base, &[]).0
                 };
-                let align = style::keyword(&style_value, "verticalAlign", "baseline");
-                let has_text = !self.nodes[cell.node].text.trim().is_empty();
+                let align = style_value.keyword("verticalAlign", "baseline");
+                let has_text = !self.nodes.text(cell.node).trim().is_empty();
                 let offset = match align {
                     "middle" => (inner_h - used) / 2.0,
                     "bottom" => inner_h - used,
