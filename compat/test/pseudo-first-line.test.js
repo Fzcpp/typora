@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boot } from '../src/boot.js';
 import { compileCSS } from '../src/css/compile.js';
-import { firstLineStyleOf, layoutStyleOf } from '../src/ui/tree.js';
+import { firstLineStyleOf, layoutStyleOf, matches, syncPseudoElements } from '../src/ui/tree.js';
 
 function fakePlatform() {
   const noop = () => {};
@@ -89,4 +89,39 @@ test('运行时 ::first-line 计算样式继承宿主并叠加首行规则', () 
   assert.equal(shimFirst.color, '#ff9f43');
   const shimPlain = dom.getComputedStyle(plain, '::first-line');
   assert.equal(shimPlain.fontSize, dom.getComputedStyle(plain).fontSize, '无规则时与宿主一致');
+});
+
+test('::after 伪元素盒不被普通元素选择器命中（PAT-34 #score 大数字）', () => {
+  const css = compileCSS(`
+    .stat span { display: block; font-size: 9px; }
+    .stat strong::after { content: ""; }
+  `);
+  const fixture = {
+    version: 1,
+    game: 'pseudo-scope',
+    viewport: { width: 800, height: 600 },
+    html: { lang: 'zh-CN', title: 'Fixture', bodyClass: '' },
+    root: {
+      tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [
+        {
+          tag: 'div', id: '', classes: ['stat'], attrs: {}, text: null, style: {}, children: [
+            { tag: 'strong', id: 'score', classes: [], attrs: {}, text: '0', style: {}, children: [] }
+          ]
+        }
+      ]
+    },
+    rules: css.rules,
+    pseudoRules: css.pseudoRules,
+    variables: {}, dynamicVariables: {}, keyframes: {},
+    unsupported: [], scripts: [], assets: []
+  };
+  const { root } = boot({ platform: fakePlatform(), compiled: fixture, installGlobals: false });
+  syncPseudoElements(root);
+  const strong = root.querySelector('#score');
+  const after = (strong._children || []).find((child) => child._pseudo === '::after');
+  assert.ok(after, '::after 生成盒应已物化');
+  assert.equal(matches(after, 'span'), false, '标签选择器不能命中伪元素盒');
+  assert.equal(matches(after, '.stat span'), false, '后代普通选择器不能命中伪元素盒');
+  assert.equal(layoutStyleOf(after).display, 'inline', '伪元素默认 display:inline，不被 .stat span{display:block} 污染');
+  assert.notEqual(String(layoutStyleOf(after).fontSize), '9', '伪元素不继承宿主后代规则的 font-size:9px');
 });

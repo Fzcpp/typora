@@ -1219,7 +1219,10 @@ const MATCH_SELECTOR_CACHE = new Map();
 
 /** Does a node match a selector (compound, combinators and comma lists)? */
 export function matches(node, selector) {
-  if (!node || node.nodeType === 3) return false;
+  // 伪元素盒只由宿主的 ::before/::after 规则（syncPseudo）赋予样式；普通元素选择器
+  // 不能命中它（如 .stat span{display:block} 曾把 strong::after 变成块级空盒，
+  // 让强元素被当成含块级子盒而跳过自身文本、丢了 #score 大字 PAT-34）。
+  if (!node || node.nodeType === 3 || node._pseudo) return false;
   const text = String(selector ?? '').trim();
   if (!text) return false;
   // A pseudo-element selector never names an element; matching it applied

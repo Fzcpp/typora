@@ -2,6 +2,22 @@ use super::*;
 
 impl<'a> Engine<'a> {
 
+    /// 节点的内容宽按自身 min-width/max-width 夹一遍（box-sizing 语义同 layout_box）。
+    /// flex 容器的 max-content 主轴贡献必须含子项 min/max 钳制，否则子项 min-width 被忽略：
+    /// wrap 容器会按被低估的宽定宽，随后子项在窄宽内被迫换行（PAT-34 #169）。
+    pub(super) fn clamp_intrinsic_width(&self, index: usize, containing_width: f32, font: f32, content_w: f32) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let padding = self.padding_edges(index, &style_value, containing_width, font_size);
+        let border = self.border_edges(index, &style_value, containing_width, font_size);
+        let chrome = padding.horizontal() + border.horizontal();
+        let border_box = self.keyword(index, "boxSizing", "content-box") == "border-box";
+        let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px.max(0.0) });
+        let min_w = shrink(self.length_key(index, "minWidth", containing_width, font_size));
+        let max_w = shrink(self.length_key(index, "maxWidth", containing_width, font_size));
+        clamp_to(content_w, min_w, max_w)
+    }
+
     /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。
     pub(super) fn intrinsic_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
@@ -50,7 +66,8 @@ impl<'a> Engine<'a> {
                         let kid_style = self.style_of(kid);
                         let kid_font = self.font_size_of(kid, font_size);
                         let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
-                        self.intrinsic_width(kid, containing_width, kid_font)
+                        let intrinsic = self.intrinsic_width(kid, containing_width, kid_font);
+                        self.clamp_intrinsic_width(kid, containing_width, kid_font, intrinsic)
                             + kid_margin.horizontal()
                             + self.intrinsic_chrome(kid, containing_width, kid_font)
                     }
