@@ -303,6 +303,22 @@ export function createTextMeasure(options = {}) {
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     const span = document.createElement("span");
+    // 页面选择器可能直接命中探针 span（例如 .stat span{display:block;font-size:9px}），
+    // 只靠继承会量到被改写后的字体。把 wrapper 计算出的字体长属性以行内样式钉在 span 上，
+    // 但**不写 fontFamily**：显式族名与“继承默认族”在 Chrome 走两套字体解析（见 probeHost 注释）。
+    const wrapperStyle = getComputedStyle(wrapper);
+    span.style.display = "inline";
+    span.style.lineHeight = "normal";
+    span.style.whiteSpace = "pre";
+    span.style.textTransform = "none";
+    span.style.margin = "0";
+    span.style.padding = "0";
+    span.style.border = "0";
+    for (const key of METRIC_LONGHANDS) {
+      if (key === "fontFamily") continue;
+      const value = wrapperStyle[key];
+      if (value) span.style[key] = value;
+    }
     span.textContent = String(text).replace(/[\r\n]+/g, " ");
     wrapper.appendChild(span);
     const fontBoxH = span.getBoundingClientRect().height;

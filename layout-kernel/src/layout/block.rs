@@ -237,27 +237,39 @@ impl<'a> Engine<'a> {
                     _ => 0.0,
                 };
                 let x = cx + aligned + kid_margin.left;
-                let laid = self.layout_box(kid, x, top, cw, ch, kid_font, base, Some((fit, None)), &[]);
                 match self.nodes[kid].text_metrics.clone() {
                     Some(metrics) => {
-                        let box_h = metrics.ascent + metrics.descent;
-                        // 报盒顶要带半行距偏移：行盒顶在 top，字体盒顶 = top + (lineAscent − ascent)；
-                        // lh 小于自然高时偏移为负（whitespace-line-box 的 -8）。与 inline_fill 的
-                        // 行内元素报盒口径一致（此前这条分支漏了它，has-selector 的两个尾随 span 差 3px）。
-                        let leading = if metrics.line_ascent > 0.0 { metrics.line_ascent - metrics.ascent } else { 0.0 };
-                        if let Some(entry) = self.out[kid].as_mut() {
-                            entry.rect = [x, top + leading, metrics.width, box_h];
-                            entry.content = [x, top + leading, metrics.width, box_h];
+                        let child_line_height = self.line_height_of(kid, kid_font);
+                        let child_ascent = if metrics.line_ascent > 0.0 {
+                            metrics.line_ascent
+                        } else {
+                            let font_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                            let natural = metrics.normal_line_height.unwrap_or(font_ascent + metrics.descent);
+                            (child_line_height - natural) / 2.0 + font_ascent
+                        };
+                        // 混有块级兄弟时裸行内元素进匿名块：按基线对齐到父块 strut（CSS 2.1 §10.8）。
+                        // 行盒基线 = top + 父 strut 上沿；子行内盒顶 = 基线 − 子行内盒上沿。
+                        let (parent_ascent, parent_descent) = self.strut_of(index, font_size);
+                        let baseline = top + parent_ascent;
+                        let child_top = baseline - child_ascent;
+                        self.layout_box(kid, x, child_top, cw, ch, kid_font, base, Some((fit, None)), &[]);
+                        // Chrome 对外报的 inline 盒是字体盒（ascent+descent），基线在行盒基线上。
+                        let mut box_h = metrics.ascent + metrics.descent;
+                        if box_h <= 0.0 {
+                            box_h = metrics.normal_line_height.filter(|value| *value > 0.0).unwrap_or(0.0);
                         }
-                        // 裸行内元素撑起来的是**行盒**（它自己的 line-height 与父级 strut 取大），
-                        // 对外报的才是字体盒。dom-runtime 尾部 13px/20px 的 span：
-                        // 字体盒 19、行盒 20，块高差的 1px 全在这里。
-                        let line_box = self
-                            .line_height_of(kid, kid_font)
-                            .max(self.line_height_of(index, font_size));
-                        cursor = top + box_h.max(line_box);
+                        let box_top = child_top + (child_line_height - box_h) / 2.0;
+                        if let Some(entry) = self.out[kid].as_mut() {
+                            entry.rect = [x, box_top, metrics.width, box_h];
+                            entry.content = [x, box_top, metrics.width, box_h];
+                        }
+                        // 行盒高：父 strut 与子行内盒按基线对齐后的上/下沿各自取大求和。
+                        let line_box = parent_ascent.max(child_ascent)
+                            + parent_descent.max(child_line_height - child_ascent);
+                        cursor = top + line_box;
                     }
                     None => {
+                        let laid = self.layout_box(kid, x, top, cw, ch, kid_font, base, Some((fit, None)), &[]);
                         cursor = laid.rect[1] + laid.rect[3];
                     }
                 }
