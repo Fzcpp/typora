@@ -366,9 +366,20 @@ export function createTextMeasure(options = {}) {
     let fontMetrics = fontMetricsCache.get(fontKey);
     if (!fontMetrics) {
       const runSpace = layoutRun(font, spacing, host, " ", variant, wordSpacing, probeStyle);
+      // ch 单位 = 当前 computed font 的 "0" glyph advance（CSS Values 4），与 letter-spacing/word-spacing 无关。
+      const runZero = layoutRun(font, "0px", host, "0", variant, "0px", probeStyle);
+      let chWidth = 0;
+      if (runZero) {
+        chWidth = runZero.width;
+      } else {
+        apply(font, "0px", variant);
+        chWidth = ctx.measureText("0").width;
+        apply(font, spacing, variant);
+      }
       fontMetrics = {
         xHeight: Number(ctx.measureText("x").actualBoundingBoxAscent) || 0,
-        spaceWidth: (runSpace || { width: ctx.measureText(" ").width }).width
+        spaceWidth: (runSpace || { width: ctx.measureText(" ").width }).width,
+        chWidth
       };
       fontMetricsCache.set(fontKey, fontMetrics);
     }
@@ -401,10 +412,26 @@ export function createTextMeasure(options = {}) {
     // （默认族段落整行 177.67 对 185.11；inline-flex-trim 的行宽差 0.74px）。
     const run = value ? layoutRun(font, spacing, host, layoutText, variant, wordSpacing, probeStyle) : null;
     const layoutWidth = run ? run.width : 0;
-    const trimRun = trimmed && trimmed !== value
-      ? layoutRun(font, spacing, host, transformText(trimmed, style && style.textTransform), variant, wordSpacing, probeStyle)
+    const trimmedText = trimmed !== value ? transformText(trimmed, style && style.textTransform) : null;
+    const trimRun = trimmedText
+      ? layoutRun(font, spacing, host, trimmedText, variant, wordSpacing, probeStyle)
       : null;
-    const trimWidth = trimRun ? trimRun.width : (layoutWidth > 0 ? layoutWidth : m.width);
+    let trimWidth;
+    if (trimmed === value) {
+      trimWidth = layoutWidth > 0 ? layoutWidth : m.width;
+    } else if (globalThis.__typoraDisableTrimWidth === true) {
+      // 回退开关 __typoraDisableTrimWidth=true：恢复旧行为（trim 探针缺失时回退未裁剪全宽）。
+      trimWidth = trimRun ? trimRun.width : (layoutWidth > 0 ? layoutWidth : m.width);
+    } else if (!trimmed) {
+      trimWidth = 0;
+    } else if (trimRun) {
+      trimWidth = trimRun.width;
+    } else {
+      // 生产 UINode 没有 DOM host，layoutRun 会返回 null；裁剪后的文本必须按同字体/字距用 canvas 量，
+      // 不能回退到未裁剪的 layoutWidth（否则按钮尾随空格与键位前后空格全部算进宽度）。
+      apply(font, spacing, variant);
+      trimWidth = ctx.measureText(trimmedText).width;
+    }
     const result = {
       width: value ? (layoutWidth > 0 ? layoutWidth : m.width) : 0,
       ascent: boxAscent,
@@ -413,6 +440,7 @@ export function createTextMeasure(options = {}) {
       normalLineHeight: layoutProbe.natural > 0 ? layoutProbe.natural : boxAscent + boxDescent,
       xHeight,
       trimWidth,
+      chWidth: fontMetrics.chWidth,
       // 折叠空格的宽度也按布局量：16px Times 里 canvas 给 4.0、布局给 4.73，
       // 差的那 0.73px 会一路累积成整行偏移（inline-flex-trim 的第二行）。
       spaceWidth: fontMetrics.spaceWidth,

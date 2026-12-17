@@ -113,6 +113,10 @@ impl<'a> Engine<'a> {
     }
 
 
+    pub(super) fn ch_width(&self, index: usize) -> f32 {
+        self.ch_widths.get(index).copied().unwrap_or(0.0)
+    }
+
     pub(super) fn font_size_of(&self, index: usize, fallback: f32) -> f32 {
         if let Some(size) = self.font_sizes[index] {
             return size;
@@ -212,12 +216,14 @@ impl<'a> Engine<'a> {
             "textIndent" => Some(lengths.text_indent),
             _ => None,
         };
+        let ch = self.ch_width(index);
         match slot {
             Some(CachedLength::Known(value)) => value,
             Some(CachedLength::Percent(value)) => Some(basis * value / 100.0),
             Some(CachedLength::Em(value)) => Some(value * font),
             Some(CachedLength::Rem(value)) => Some(value * 16.0),
-            _ => style::resolved(self.raw(index, key), basis, font),
+            Some(CachedLength::Ch(value)) => if ch > 0.0 { Some(value * ch) } else { None },
+            _ => style::resolved(self.raw(index, key), basis, font, ch),
         }
     }
 
