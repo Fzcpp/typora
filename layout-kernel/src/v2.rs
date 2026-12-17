@@ -123,6 +123,8 @@ struct V2Session {
     texts: HashMap<u32, TextBundle>,
     awaiting_full: bool,
     line_states: HashMap<u32, LineState>,
+    last_boxes: HashMap<u32, ([f32; 4], [f32; 4])>,
+    pending_removed: Vec<u32>,
 }
 
 thread_local! {
@@ -463,14 +465,20 @@ fn validate_live_refs(session: &V2Session) -> Result<(), ()> {
     Ok(())
 }
 
-struct OutBox { id: u32, rect: [f32; 4], content: [f32; 4] }
+struct OutBox { id: u32, flags: u8, rect: [f32; 4], content: [f32; 4] }
 struct OutLine { id: u32, rev: u32, lines: Vec<LineBox> }
 struct OutputData {
     boxes: Vec<OutBox>,
     lines: Vec<OutLine>,
+    removed: Vec<u32>,
     invalidated_nodes: u32,
     reflow_nodes: u32,
 }
+
+fn same_f32_4(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a.iter().zip(b.iter()).all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
 
 fn line_sig(lines: &[LineBox]) -> Vec<LineSig> {
     lines.iter().map(|line| LineSig {
@@ -479,7 +487,7 @@ fn line_sig(lines: &[LineBox]) -> Vec<LineSig> {
     }).collect()
 }
 
-fn produce_output(session: &mut V2Session, viewport: &Viewport3, invalidated_nodes: u32) -> Result<OutputData, ()> {
+fn produce_output(session: &mut V2Session, viewport: &Viewport3, invalidated_nodes: u32, full_snapshot: bool) -> Result<OutputData, ()> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (id, node) in &session.live {
         if let Some(parent) = node.parent { children.entry(parent).or_default().push(*id); }
@@ -549,8 +557,10 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, invalidated_nod
     }
     let mut ids: Vec<u32> = session.live.keys().copied().collect();
     ids.sort_unstable();
-    let mut boxes = Vec::with_capacity(ids.len());
-    let mut lines_out = Vec::with_capacity(ids.len());
+    let mut all_boxes: Vec<OutBox> = Vec::with_capacity(ids.len());
+    let mut all_lines: Vec<OutLine> = Vec::with_capacity(ids.len());
+    let mut line_changed: Vec<bool> = Vec::with_capacity(ids.len());
+    let mut next_boxes: HashMap<u32, ([f32; 4], [f32; 4])> = HashMap::with_capacity(ids.len());
     let mut next_states: HashMap<u32, LineState> = HashMap::with_capacity(ids.len());
     for id in &ids {
         let (rect, content, lines) = match by_id.remove(id) {
@@ -558,31 +568,63 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, invalidated_nod
             None => ([0.0; 4], [0.0; 4], Vec::new()),
         };
         let sig = line_sig(&lines);
-        let state = match session.line_states.get(id) {
+        let (state, changed) = match session.line_states.get(id) {
             Some(previous) => {
-                let rev = if previous.lines == sig { previous.rev } else { previous.rev.wrapping_add(1) };
-                LineState { rev, lines: sig.clone() }
+                let differs = previous.lines != sig;
+                let rev = if differs { previous.rev.wrapping_add(1) } else { previous.rev };
+                (LineState { rev, lines: sig.clone() }, differs)
             }
-            None => LineState { rev: 0, lines: sig.clone() },
+            // 新节点首次出现：无行时无需发 changed_lines，有行时 rev 从 0 起。
+            None => (LineState { rev: 0, lines: sig.clone() }, !sig.is_empty()),
         };
-        lines_out.push(OutLine { id: *id, rev: state.rev, lines });
+        all_lines.push(OutLine { id: *id, rev: state.rev, lines });
+        line_changed.push(changed);
         next_states.insert(*id, state);
-        boxes.push(OutBox { id: *id, rect, content });
+        all_boxes.push(OutBox { id: *id, flags: BOX_FLAG_RECT | BOX_FLAG_CONTENT, rect, content });
+        next_boxes.insert(*id, (rect, content));
+    }
+    let mut boxes = Vec::new();
+    let mut lines_out = Vec::new();
+    let mut removed_ids = Vec::new();
+    if full_snapshot {
+        boxes = all_boxes;
+        lines_out = all_lines;
+    } else {
+        removed_ids = std::mem::take(&mut session.pending_removed);
+        removed_ids.sort_unstable();
+        removed_ids.dedup();
+        for item in &all_boxes {
+            let mut flags = 0u8;
+            match session.last_boxes.get(&item.id) {
+                Some((prev_rect, prev_content)) => {
+                    if !same_f32_4(prev_rect, &item.rect) { flags |= BOX_FLAG_RECT; }
+                    if !same_f32_4(prev_content, &item.content) { flags |= BOX_FLAG_CONTENT; }
+                }
+                None => flags = BOX_FLAG_RECT | BOX_FLAG_CONTENT,
+            }
+            if flags != 0 {
+                boxes.push(OutBox { id: item.id, flags, rect: item.rect, content: item.content });
+            }
+        }
+        for (index, item) in all_lines.into_iter().enumerate() {
+            if line_changed[index] { lines_out.push(item); }
+        }
     }
     session.line_states = next_states;
-    Ok(OutputData { boxes, lines: lines_out, invalidated_nodes, reflow_nodes: ids.len() as u32 })
+    session.last_boxes = next_boxes;
+    Ok(OutputData { boxes, lines: lines_out, removed: removed_ids, invalidated_nodes, reflow_nodes: ids.len() as u32 })
 }
 
 #[derive(Clone, Copy)]
 struct Viewport3 { width: f32, height: f32, dpr: f32 }
 
-fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>) -> Vec<u8> {
+fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>, full_snapshot: bool) -> Vec<u8> {
     let mut w = Writer::new();
     w.buf.extend_from_slice(MAGIC_OUT);
     w.u16le(VERSION);
     w.u8(status);
     w.u32le(frame_id);
-    w.u8(OUT_FLAG_FULL_SNAPSHOT);
+    w.u8(if full_snapshot { OUT_FLAG_FULL_SNAPSHOT } else { 0 });
     let (invalidated, reflow) = match output { Some(o) => (o.invalidated_nodes, o.reflow_nodes), None => (0, 0) };
     w.varint(0); // cache_hits
     w.varint(0); // cache_misses
@@ -592,39 +634,53 @@ fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>) -> Vec<
     w.varint(0); // template_misses
     w.varint(0); // template_entries
     w.varint(0); // template_bytes
+    let encode_boxes = |w: &mut Writer, boxes: &[OutBox]| {
+        w.varint(boxes.len() as u32);
+        for item in boxes {
+            w.varint(item.id);
+            w.u8(item.flags);
+            for value in item.rect { w.f32le(value); }
+            for value in item.content { w.f32le(value); }
+        }
+    };
+    let encode_lines = |w: &mut Writer, lines: &[OutLine]| {
+        w.varint(lines.len() as u32);
+        for item in lines {
+            w.varint(item.id);
+            w.u32le(item.rev);
+            w.varint(item.lines.len() as u32);
+            for line in &item.lines {
+                w.varint(line.start as u32);
+                w.varint(line.end as u32);
+                w.f32le(line.x);
+                w.f32le(line.width);
+                w.f32le(line.baseline);
+            }
+        }
+    };
     match (status, output) {
         (STATUS_OK, Some(data)) => {
-            w.varint(data.boxes.len() as u32);
-            for item in &data.boxes {
-                w.varint(item.id);
-                w.u8(BOX_FLAG_RECT | BOX_FLAG_CONTENT);
-                for value in item.rect { w.f32le(value); }
-                for value in item.content { w.f32le(value); }
-            }
-            w.varint(data.lines.len() as u32);
-            for item in &data.lines {
-                w.varint(item.id);
-                w.u32le(item.rev);
-                w.varint(item.lines.len() as u32);
-                for line in &item.lines {
-                    w.varint(line.start as u32);
-                    w.varint(line.end as u32);
-                    w.f32le(line.x);
-                    w.f32le(line.width);
-                    w.f32le(line.baseline);
-                }
+            if full_snapshot {
+                encode_boxes(&mut w, &data.boxes);
+                encode_lines(&mut w, &data.lines);
+            } else {
+                w.varint(data.removed.len() as u32);
+                for id in &data.removed { w.varint(*id); }
+                encode_boxes(&mut w, &data.boxes);
+                encode_lines(&mut w, &data.lines);
             }
         }
         _ => {
-            w.varint(0); // boxes
-            w.varint(0); // lines
+            w.varint(0); // removed / boxes
+            w.varint(0); // changed_boxes / lines
+            if !full_snapshot { w.varint(0); } // changed_lines
         }
     }
     w.finish()
 }
 
 fn encode_error(frame_id: u32, status: u8) -> Vec<u8> {
-    encode_output(status, frame_id, None)
+    encode_output(status, frame_id, None, true)
 }
 
 fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V2Session, ()> {
@@ -734,6 +790,8 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader) -> Result<V
         texts,
         awaiting_full: false,
         line_states: HashMap::new(),
+        last_boxes: HashMap::new(),
+        pending_removed: Vec::new(),
     };
     if let Some(previous) = prev {
         for (id, state) in &previous.line_states {
@@ -760,6 +818,8 @@ fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Read
         session.styles.clear();
         session.texts.clear();
         session.line_states.clear();
+        session.last_boxes.clear();
+        session.pending_removed.clear();
         session.awaiting_full = true;
         return Ok(header_viewport);
     }
@@ -818,7 +878,11 @@ fn apply_delta_op(session: &mut V2Session, op: u8, viewport: &mut Viewport3, r: 
             for id in &removed { removed_set.insert(*id); }
             session.live.retain(|id, _| !removed_set.contains(id));
             session.roots.retain(|id| !removed_set.contains(id));
-            for id in &removed { session.line_states.remove(id); }
+            for id in &removed {
+                session.line_states.remove(id);
+                session.last_boxes.remove(id);
+                session.pending_removed.push(*id);
+            }
         }
         0x04 => {
             let node_id = r.varint()?;
@@ -965,13 +1029,13 @@ pub fn step(input: &[u8]) -> Vec<u8> {
             let previous = SESSIONS.with(|slot| slot.borrow().get(&tree_key).cloned());
             let result = (|| -> Result<(V2Session, OutputData), ()> {
                 let mut session = build_session_from_full(previous.as_ref(), &mut r)?;
-                let output = produce_output(&mut session, &header_viewport, 0)?;
+                let output = produce_output(&mut session, &header_viewport, 0, true)?;
                 Ok((session, output))
             })();
             match result {
                 Ok((session, output)) => {
                     SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, session); });
-                    encode_output(STATUS_OK, frame_id, Some(&output))
+                    encode_output(STATUS_OK, frame_id, Some(&output), true)
                 }
                 Err(()) => {
                     if previous.is_some() {
@@ -998,17 +1062,17 @@ pub fn step(input: &[u8]) -> Vec<u8> {
                 let viewport = apply_delta(&mut session, header_viewport, &mut r)?;
                 if session.awaiting_full {
                     // Reset 帧：清空后返回空 full snapshot（下一帧必须 Full）。
-                    return Ok((session, OutputData { boxes: Vec::new(), lines: Vec::new(), invalidated_nodes: 1, reflow_nodes: 0 }));
+                    return Ok((session, OutputData { boxes: Vec::new(), lines: Vec::new(), removed: Vec::new(), invalidated_nodes: 1, reflow_nodes: 0 }));
                 }
                 validate_live_refs(&session)?;
                 let invalidated = session.live.len().min(u32::MAX as usize) as u32;
-                let output = produce_output(&mut session, &viewport, invalidated)?;
+                let output = produce_output(&mut session, &viewport, invalidated, false)?;
                 Ok((session, output))
             })();
             match result {
                 Ok((session, output)) => {
                     SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, session); });
-                    encode_output(STATUS_OK, frame_id, Some(&output))
+                    encode_output(STATUS_OK, frame_id, Some(&output), false)
                 }
                 Err(()) => {
                     SESSIONS.with(|slot| {
