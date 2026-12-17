@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · hud-topbar-row (#169 PAT-34)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<div class="hud" id="hud">
+  <div class="hud-stats">
+    <div class="stat stat-main">
+      <span>得分</span>
+      <strong id="score">0</strong>
+      <small id="distance">0 m</small>
+    </div>
+    <div class="stat">
+      <span>金币</span>
+      <strong class="gold" id="coins">0</strong>
+    </div>
+    <div class="stat stat-best">
+      <span>最高</span>
+      <strong id="best">0</strong>
+    </div>
+  </div>
+  <div class="hud-actions">
+    <span class="icon-btn" id="sound-btn">♪</span>
+    <span class="icon-btn pause-btn" id="pause-btn">Ⅱ</span>
+  </div>
+</div>
+<div id="cells"></div>
+</body>
+</html>
