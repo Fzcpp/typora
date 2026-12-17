@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay
+  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay, resolvedFontPxOf
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -512,10 +512,26 @@ export function installDomShim(platform, root, options = {}) {
       computed = resolveComputedStyle(target, rules, variables);
     }
     const important = computed.important || new Set();
+    // CSSOM computed value 口径：fontSize 要返回 used px（如 14.4px），不能把 calc()/rem 原文交给调用方；
+    // lineHeight 依赖解析后的字号（normal/无单位倍率才不再按 16px 回退）。只影响读取面，不改 _computed。
+    const usedFontPx = () => {
+      if (pseudoElement || globalThis.__typoraDisableComputedFontPx === true) return null;
+      try {
+        const px = resolvedFontPxOf(target);
+        return Number.isFinite(px) && px > 0 ? px : null;
+      } catch { return null; }
+    };
     const api = {
       getPropertyValue(name) {
         const key = camel(name);
-        if (key === 'lineHeight') return lineHeightOf(computed) + 'px';
+        if (key === 'fontSize') {
+          const px = usedFontPx();
+          if (px != null) return px + 'px';
+        }
+        if (key === 'lineHeight') {
+          const px = usedFontPx();
+          return lineHeightOf(px != null ? { ...computed, fontSize: px } : computed) + 'px';
+        }
         if (key in computed) return formatComputedValue(key, computed[key]);
         if (key === 'display') return defaultDisplay(target.tagName);
         const initial = INITIAL_STYLE[key];
