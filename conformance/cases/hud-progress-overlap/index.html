@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · hud-progress-overlap (PAT-38)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<header class="hud" id="hud">
+  <div class="hud-left">
+    <div class="level-chip"><span class="level-dot"></span><div><small>当前关卡</small><strong>新手草原</strong></div></div>
+    <div class="stat"><small>剩余</small><strong>36</strong></div>
+    <div class="stat"><small>步数</small><strong>0</strong></div>
+  </div>
+  <div class="hud-right">
+    <button class="icon-btn view-btn" id="view-btn" type="button">俯视</button>
+    <button class="icon-btn" id="sound-btn" type="button">♪</button>
+    <button class="icon-btn" id="pause-btn" type="button">Ⅱ</button>
+    <button class="icon-btn" id="exit-btn" type="button">✕</button>
+  </div>
+</header>
+<div class="progress-wrap" id="progress-wrap">
+  <div class="progress-track"><i id="progress-fill"></i></div>
+  <span id="progress-label">0 / 36</span>
+</div>
+<div id="cells"></div>
+<div id="stage"><div id="status">playing</div></div>
+</body>
+</html>
