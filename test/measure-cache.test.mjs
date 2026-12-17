@@ -231,3 +231,40 @@ test('measure/advances：同一 host 改 word-spacing 后宽度、空格宽与�
   assert.deepEqual(measure.advances(wideStyle, 'a b', { host }), [10, 15, 10], 'advances 应跟随新 word-spacing');
   host.remove();
 });
+
+test('measure：探针 wrapper/marker 重置页面几何样式，避免 #btns span 污染行盒（PAT-35 #173）', () => {
+  const created = [];
+  const originalCreate = fakeDocument.createElement;
+  fakeDocument.createElement = (tag) => {
+    const el = originalCreate(tag);
+    created.push({ tag: String(tag).toLowerCase(), el });
+    return el;
+  };
+  const host = makeHost();
+  try {
+    const measure = createTextMeasure();
+    const value = measure.measure({ ...BASE_STYLE, lineHeight: '20px' }, 'abc', { host });
+    assert.equal(value.lineAscent, 16);
+    const wrappers = created.filter((entry) => entry.tag === 'div' && String(entry.el.style.cssText || '').includes('position:absolute'));
+    const markers = created.filter((entry) => entry.tag === 'span' && String(entry.el.style.cssText || '').includes('inline-block'));
+    assert.ok(wrappers.length > 0, '应创建 probe wrapper');
+    assert.ok(markers.length > 0, '应创建 probe marker');
+    for (const { el } of wrappers) {
+      const css = String(el.style.cssText || '');
+      assert.match(css, /margin:0/);
+      assert.match(css, /padding:0/);
+      assert.match(css, /border:0/);
+      assert.match(css, /display:block/);
+    }
+    for (const { el } of markers) {
+      const css = String(el.style.cssText || '');
+      assert.match(css, /margin:0/);
+      assert.match(css, /padding:0/);
+      assert.match(css, /border:0/);
+      assert.match(css, /box-sizing:content-box/);
+    }
+  } finally {
+    fakeDocument.createElement = originalCreate;
+    host.remove();
+  }
+});

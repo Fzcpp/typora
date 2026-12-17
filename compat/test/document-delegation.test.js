@@ -155,3 +155,111 @@ test('非冒泡事件与脱离文档的子树不会到达 document/window；回�
     win.removeEventListener('click', onWin);
   }
 });
+
+test('stopImmediatePropagation 终止同目标剩余 listener 且不冒泡（PAT-35 #173）', () => {
+  let keyCb = null;
+  const platform = fakePlatform({ onKeyDown(cb) { keyCb = cb; } });
+  const { root, dom } = boot({ platform, compiled: fixture(), installGlobals: false });
+  const doc = dom.document;
+  const win = dom.window;
+  const KE = dom.globals.KeyboardEvent;
+  assert.equal(typeof keyCb, 'function');
+  let firstHits = 0;
+  let secondHits = 0;
+  let phase = 'PAUSED';
+  const onFirst = (e) => { if (e.key !== 'Escape') return; firstHits += 1; phase = 'RUNNING'; e.stopImmediatePropagation(); };
+  const onSecond = (e) => { if (e.key !== 'Escape') return; secondHits += 1; phase = 'PAUSED'; };
+  win.addEventListener('keydown', onFirst);
+  win.addEventListener('keydown', onSecond);
+  keyCb({ type: 'keydown', key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true });
+  win.removeEventListener('keydown', onFirst);
+  win.removeEventListener('keydown', onSecond);
+  assert.equal(firstHits, 1, '先注册的 window Escape listener 执行');
+  assert.equal(secondHits, 0, '同目标后续 listener 被 stopImmediatePropagation 抑制');
+  assert.equal(phase, 'RUNNING', '第二次 Escape 暂停切换不得覆盖 resume（boxhead 场景）');
+
+  // document.dispatchEvent 同目标两个 listener。
+  let docFirst = 0;
+  let docSecond = 0;
+  let winTail = 0;
+  const stopImmediate = (e) => { docFirst += 1; e.stopImmediatePropagation(); };
+  const docLater = () => { docSecond += 1; };
+  const onWin = () => { winTail += 1; };
+  doc.addEventListener('keydown', stopImmediate);
+  doc.addEventListener('keydown', docLater);
+  win.addEventListener('keydown', onWin);
+  win.dispatchEvent(new KE('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(docFirst, 1);
+  assert.equal(docSecond, 0, 'document 同目标后续 listener 不执行');
+  assert.equal(winTail, 0, 'stopImmediatePropagation 后不进入 window');
+  doc.removeEventListener('keydown', stopImmediate);
+  doc.removeEventListener('keydown', docLater);
+  win.removeEventListener('keydown', onWin);
+
+  // 兼容平台/旧 plain-object 形态：stopImmediatePropagation 仅置 propagationStopped。
+  let plainSecond = 0;
+  let plainFirst = 0;
+  const plainStopFirst = (e) => { plainFirst += 1; e.stopImmediatePropagation(); };
+  const plainSecondH = () => { plainSecond += 1; };
+  doc.addEventListener('keydown', plainStopFirst);
+  doc.addEventListener('keydown', plainSecondH);
+  const plainEv = new KE('keydown', { key: 'Escape', bubbles: true });
+  Object.defineProperty(plainEv, 'stopImmediatePropagation', { value: function () { this.propagationStopped = true; } });
+  doc.dispatchEvent(plainEv);
+  doc.removeEventListener('keydown', plainStopFirst);
+  doc.removeEventListener('keydown', plainSecondH);
+  assert.equal(plainFirst, 1);
+  assert.equal(plainSecond, 0, '旧 plain-object 事件形态同样抑制同目标后续 listener');
+
+  // stopPropagation 只阻断后续目标，不终止同目标剩余 listener。
+  let propFirst = 0;
+  let propSecond = 0;
+  let propWin = 0;
+  const onProp = (e) => { propFirst += 1; e.stopPropagation(); };
+  const onPropLater = () => { propSecond += 1; };
+  const onPropWin = () => { propWin += 1; };
+  doc.addEventListener('keydown', onProp);
+  doc.addEventListener('keydown', onPropLater);
+  win.addEventListener('keydown', onPropWin);
+  win.dispatchEvent(new KE('keydown', { key: 'Escape', bubbles: true }));
+  doc.removeEventListener('keydown', onProp);
+  doc.removeEventListener('keydown', onPropLater);
+  win.removeEventListener('keydown', onPropWin);
+  assert.equal(propFirst, 1);
+  assert.equal(propSecond, 1, 'stopPropagation 不抑制同目标其余 listener');
+  assert.equal(propWin, 0, 'stopPropagation 阻断后续 window 目标');
+
+  // 回退开关：开启后恢复旧行为（同目标后续 listener 继续执行）。
+  let legacyFirst = 0;
+  let legacySecond = 0;
+  const legacyFirstH = (e) => { legacyFirst += 1; e.stopImmediatePropagation(); };
+  const legacySecondH = () => { legacySecond += 1; };
+  globalThis.__typoraDisableStopImmediatePropagation = true;
+  try {
+    doc.addEventListener('keydown', legacyFirstH);
+    doc.addEventListener('keydown', legacySecondH);
+    doc.dispatchEvent(new KE('keydown', { key: 'Escape', bubbles: true }));
+    assert.equal(legacyFirst, 1);
+    assert.equal(legacySecond, 1, '回退开关开启时恢复旧行为');
+  } finally {
+    delete globalThis.__typoraDisableStopImmediatePropagation;
+    doc.removeEventListener('keydown', legacyFirstH);
+    doc.removeEventListener('keydown', legacySecondH);
+  }
+  void root;
+});
+
+test('strict-dom document.contains 映射三态布尔且不抛错（PAT-36 #174）', () => {
+  const { root, dom } = boot({ platform: fakePlatform({ strict: true }), compiled: fixture(), installGlobals: false });
+  const doc = dom.document;
+  const leaf = root.querySelector('#leaf');
+  assert.equal(doc.contains(leaf), true, '已挂载节点返回 true');
+  assert.equal(doc.contains(doc.body), true, 'body 在文档内');
+  assert.equal(doc.contains(doc.documentElement), true, 'documentElement 在文档内');
+  assert.equal(doc.contains(doc), true, 'document 包含自身');
+  const detached = doc.createElement('div');
+  assert.equal(doc.contains(detached), false, '未挂载节点返回 false');
+  assert.equal(doc.contains(null), false, 'null 返回 false 不抛错');
+  assert.equal(doc.contains(undefined), false, 'undefined 返回 false 不抛错');
+  assert.throws(() => doc.__typoraUnmappedProbe, /not mapped by the adapter/, '严格适配层仍对未映射成员抛错');
+});
