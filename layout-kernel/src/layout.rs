@@ -1625,7 +1625,10 @@ impl<'a> Engine<'a> {
 
         let inline_content = self.has_inline_content(index);
         let (mut used_h, mut escaped_bottom) = if self.is_flex_container(index) {
-            (self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
+            // 只有显式 height / forced 才算“确定高度”；height:auto 时 content_h 可能被
+            // min-height 预置成下限，但那不是确定交叉尺寸（row flex 的 line 仍可长大）。
+            let height_definite = height_css.is_some() || forced_h.is_some();
+            (self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, height_definite), 0.0)
         } else if self.is_table_container(index) {
             (self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if self.is_grid_container(index) {
@@ -4347,6 +4350,7 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         ch: f32,
         font: f32,
         base: Option<[f32; 4]>,
+        height_definite: bool,
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
@@ -4762,11 +4766,15 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             // 单行容器（nowrap）且交叉轴尺寸确定：flex line 交叉尺寸就是容器的内交叉尺寸
             // （CSS Flexbox §9.4）；不能再被子项 max-content 自然宽顶大，否则 stretch 子项会
             // 撑出容器并横向溢出（PAT-09：列 flex 卡片里的 p/btn 宽 364 > 卡片内容宽 259）。
-            // 只有在 wrap 或多行/交叉轴未定时才按子项自然尺寸取最大。
-            let mut line_cross = if !wrap && cross_extent > 0.0 { cross_extent } else { 0.0 };
-            if wrap || cross_extent <= 0.0 {
-                for slot in line { line_cross = line_cross.max(natural[*slot]); }
-            }
+            // row flex 的高度可能是 min-height 预置的下限而非确定 height：此时取
+            // max(下限, 子项自然高)，否则按钮内容行盒 22.5 会被夹成 22、少 0.5px（PAT-09-B）。
+            let natural_max = line.iter().fold(0.0f32, |acc, slot| acc.max(natural[*slot]));
+            let cross_definite = if row_axis { height_definite } else { true };
+            let line_cross = if !wrap && cross_extent > 0.0 {
+                if cross_definite { cross_extent } else { cross_extent.max(natural_max) }
+            } else {
+                natural_max
+            };
 
             let count = line.len();
             let mut main_used = 0.0f32;
