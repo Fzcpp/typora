@@ -211,3 +211,34 @@ fn inline_replaced_percent_width_resolves_against_definite_container() {
     let crown = run(&req, "body/crown");
     assert!(crown[3] < 60.0, "container should not be inflated to viewBox 64, got h {}", crown[3]);
 }
+
+#[test]
+fn mixed_percentage_width_is_not_indefinite_in_grid_item() {
+    // 混算宽（min(620px, 100%) / calc(100% - 2px)）含确定项，不是纯百分比：
+    // max-content 阶段仍按包含宽解析；否则 390 视口 .start-panel 会被按 max-content 撑出视口（PAT-12）。
+    let req: Request = serde_json::from_value(json!({
+        "viewport": { "width": 390.0, "height": 844.0 },
+        "nodes": [
+            node("body", None, "body", 0, box_style(json!({
+                "display": "block", "width": "390px", "height": "844px", "position": "relative"
+            }))),
+            node("body/overlay", Some("body"), "div", 0, box_style(json!({
+                "display": "grid", "width": "390px", "height": "844px",
+                "paddingTop": "14px", "paddingRight": "14px", "paddingBottom": "14px", "paddingLeft": "14px",
+                "boxSizing": "border-box", "justifyItems": "center", "alignItems": "center"
+            }))),
+            node("body/overlay/panel", Some("body/overlay"), "section", 0, box_style(json!({
+                "display": "block", "width": "min(620px, 100%)",
+                "paddingTop": "24px", "paddingRight": "20px", "paddingBottom": "24px", "paddingLeft": "20px",
+                "borderTopWidth": "1px", "borderRightWidth": "1px", "borderBottomWidth": "1px", "borderLeftWidth": "1px",
+                "boxSizing": "border-box"
+            }))),
+            node("body/overlay/panel/inner", Some("body/overlay/panel"), "div", 0, box_style(json!({
+                "display": "block", "width": "480px", "height": "100px"
+            }))),
+        ]
+    })).unwrap();
+    let panel = run(&req, "body/overlay/panel");
+    assert!((panel[2] - 362.0).abs() < 0.01, "min(620px, 100%) panel in 362px grid area should be 362, got {}", panel[2]);
+    assert!(panel[2] < 390.0 - 1.0, "panel must not overflow viewport to max-content, got {}", panel[2]);
+}

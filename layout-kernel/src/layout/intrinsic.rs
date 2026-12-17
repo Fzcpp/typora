@@ -1,5 +1,15 @@
 use super::*;
 
+/// 纯百分比（`100%` / `50.5%`）：intrinsic sizing 里按 auto 处理。
+/// `min(620px, 100%)` / `calc(100% - 20px)` 是混算，含确定项，不得当纯百分比跳过，
+/// 否则 `width: min(620px, 100%)` 的网格项会退化成 max-content 把父容器撑出视口（PAT-12 390）。
+fn pure_percentage(text: &str) -> bool {
+    match text.trim().strip_suffix('%') {
+        Some(number) => number.trim().parse::<f32>().is_ok(),
+        None => false,
+    }
+}
+
 impl<'a> Engine<'a> {
 
     /// 节点的内容宽按自身 min-width/max-width 夹一遍（box-sizing 语义同 layout_box）。
@@ -16,8 +26,8 @@ impl<'a> Engine<'a> {
         // Percentage min/max-width is indefinite during intrinsic sizing (CSS
         // Sizing): treat it as auto/none instead of resolving against the
         // containing block width, which would make max-content depend on it.
-        let min_w = if self.raw(index, "minWidth").contains('%') { None } else { shrink(self.length_key(index, "minWidth", containing_width, font_size)) };
-        let max_w = if self.raw(index, "maxWidth").contains('%') { None } else { shrink(self.length_key(index, "maxWidth", containing_width, font_size)) };
+        let min_w = if pure_percentage(self.raw(index, "minWidth")) { None } else { shrink(self.length_key(index, "minWidth", containing_width, font_size)) };
+        let max_w = if pure_percentage(self.raw(index, "maxWidth")) { None } else { shrink(self.length_key(index, "maxWidth", containing_width, font_size)) };
         clamp_to(content_w, min_w, max_w)
     }
 
@@ -34,7 +44,7 @@ impl<'a> Engine<'a> {
         // width, not 100% of the containing block — otherwise shrink-to-fit
         // ancestors (.hud-bl) get stretched to the available width.
         let width_raw = self.raw(index, "width");
-        if !width_raw.contains('%') {
+        if !pure_percentage(width_raw) {
             if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
                 return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
             }
