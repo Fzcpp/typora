@@ -105,7 +105,7 @@ impl<'a> Engine<'a> {
         let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
         let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
         let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-        let content_w = self.intrinsic_width(kid, cw, kid_font);
+        let content_w = self.used_content_width(kid, cw, kid_font);
         let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)), &[]);
         let border_box_h = laid.rect[3];
         // display:inline 的垂直外边距不适用；inline-block/inline-flex/inline-grid 的上下外边距属于行盒对齐尺寸。

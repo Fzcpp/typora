@@ -13,8 +13,11 @@ impl<'a> Engine<'a> {
         let chrome = padding.horizontal() + border.horizontal();
         let border_box = self.keyword(index, "boxSizing", "content-box") == "border-box";
         let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px.max(0.0) });
-        let min_w = shrink(self.length_key(index, "minWidth", containing_width, font_size));
-        let max_w = shrink(self.length_key(index, "maxWidth", containing_width, font_size));
+        // Percentage min/max-width is indefinite during intrinsic sizing (CSS
+        // Sizing): treat it as auto/none instead of resolving against the
+        // containing block width, which would make max-content depend on it.
+        let min_w = if self.raw(index, "minWidth").contains('%') { None } else { shrink(self.length_key(index, "minWidth", containing_width, font_size)) };
+        let max_w = if self.raw(index, "maxWidth").contains('%') { None } else { shrink(self.length_key(index, "maxWidth", containing_width, font_size)) };
         clamp_to(content_w, min_w, max_w)
     }
 
@@ -26,8 +29,15 @@ impl<'a> Engine<'a> {
         let border = self.border_edges(index, &style_value, containing_width, font_size);
         let chrome = padding.horizontal() + border.horizontal();
         let box_sizing = self.keyword(index, "boxSizing", "content-box");
-        if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
-            return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
+        // Percentage width is indefinite for max-content sizing: a child with
+        // width:100% (e.g. boxhead .hpbar i) must contribute its own content
+        // width, not 100% of the containing block — otherwise shrink-to-fit
+        // ancestors (.hud-bl) get stretched to the available width.
+        let width_raw = self.raw(index, "width");
+        if !width_raw.contains('%') {
+            if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
+                return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
+            }
         }
         // 尺寸 containment：auto 宽的 max-content 就是 0（不看内容）。
         let container_type = self.keyword(index, "containerType", "normal");
@@ -148,6 +158,25 @@ impl<'a> Engine<'a> {
             widest = widest.max(self.intrinsic_width(kid, containing_width, kid_font) + kid_margin.horizontal());
         }
         widest
+    }
+
+    /// Used content-box width when an element is laid out directly (inline
+    /// formatting, floats, inline-level atoms). A percentage width resolves
+    /// against the definite containing width here; only max-content contribution
+    /// calculations treat it as indefinite/auto.
+    pub(super) fn used_content_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+        if self.raw(index, "width").contains('%') {
+            let style_value = self.style_of(index);
+            let font_size = self.font_size_of(index, font);
+            if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
+                let padding = self.padding_edges(index, &style_value, containing_width, font_size);
+                let border = self.border_edges(index, &style_value, containing_width, font_size);
+                let chrome = padding.horizontal() + border.horizontal();
+                let box_sizing = self.keyword(index, "boxSizing", "content-box");
+                return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
+            }
+        }
+        self.intrinsic_width(index, containing_width, font)
     }
 
     pub(super) fn intrinsic_chrome(&self, index: usize, cw: f32, font: f32) -> f32 {
