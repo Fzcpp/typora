@@ -1,0 +1,552 @@
+//! Step2b 内核层测试：v2 子树缓存 + 失效传播（脏位请求）与 Full oracle 逐 bit 等价。
+use layout_kernel::v2::step;
+use std::collections::BTreeMap;
+
+struct W { buf: Vec<u8> }
+impl W {
+    fn new() -> Self { Self { buf: Vec::new() } }
+    fn u8(&mut self, v: u8) { self.buf.push(v); }
+    fn u16(&mut self, v: u16) { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    fn u32le(&mut self, v: u32) { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    fn f32(&mut self, v: f32) { self.u32le(v.to_bits()); }
+    fn varint(&mut self, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 { b |= 0x80; }
+            self.buf.push(b);
+            if v == 0 { break; }
+        }
+    }
+    fn string(&mut self, s: &str) { self.varint(s.len() as u32); self.buf.extend_from_slice(s.as_bytes()); }
+    fn opt_f32(&mut self, v: Option<f32>) { match v { Some(x) => { self.u8(1); self.f32(x); } None => self.u8(0) } }
+    fn opt_str(&mut self, v: Option<&str>) { match v { Some(s) => { self.u8(1); self.string(s); } None => self.u8(0) } }
+    fn opt_u32(&mut self, v: Option<u32>) { match v { Some(x) => { self.u8(1); self.varint(x); } None => self.u8(0) } }
+    fn opt_advances(&mut self, v: Option<&[f32]>) {
+        match v {
+            Some(values) => { self.u8(1); self.varint(values.len() as u32); for x in values { self.f32(*x); } }
+            None => self.u8(0),
+        }
+    }
+    fn opt_bytes(&mut self, v: Option<Vec<u8>>) {
+        match v { Some(bytes) => { self.u8(1); self.buf.extend_from_slice(&bytes); } None => self.u8(0) }
+    }
+    fn finish(self) -> Vec<u8> { self.buf }
+}
+
+fn style_record(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut w = W::new();
+    w.varint(pairs.len() as u32);
+    for (key, value) in pairs {
+        w.string(key);
+        w.u8(1);
+        w.string(value);
+    }
+    w.finish()
+}
+
+fn empty_bundle() -> Vec<u8> {
+    let mut w = W::new();
+    w.string("");
+    w.u8(0); w.u8(0); w.u8(0);
+    w.finish()
+}
+
+fn label_bundle(text: &str, width: f32, advances: &[f32]) -> Vec<u8> {
+    let mut w = W::new();
+    w.string(text);
+    w.u8(1);
+    w.varint(1);
+    w.u8(0);
+    w.f32(width); w.f32(10.0); w.f32(4.0);
+    w.opt_f32(Some(20.0)); w.opt_f32(Some(width));
+    w.f32(10.0);
+    w.opt_str(Some(text));
+    w.opt_u32(Some(0));
+    w.opt_advances(Some(advances));
+    w.f32(10.0); w.f32(20.0);
+    w.u8(0);
+    w.opt_f32(Some(20.0));
+    w.u8(0);
+    w.u8(1);
+    w.f32(width); w.f32(10.0); w.f32(4.0);
+    w.opt_f32(Some(20.0));
+    w.f32(7.0); w.f32(10.0); w.f32(10.0); w.f32(20.0);
+    w.u8(1);
+    w.f32(10.0); w.f32(4.0); w.f32(10.0);
+    w.opt_f32(Some(20.0));
+    w.f32(10.0); w.f32(20.0);
+    w.opt_f32(Some(20.0)); w.opt_f32(Some(12.0));
+    w.finish()
+}
+
+#[derive(Clone)]
+struct NodeSpec { id: u32, parent: Option<u32>, order: u32, style_id: u32, text_ref: u32, tag: &'static str }
+impl NodeSpec {
+    fn plain(id: u32, parent: Option<u32>, order: u32, style_id: u32, text_ref: u32) -> Self {
+        Self { id, parent, order, style_id, text_ref, tag: "div" }
+    }
+    fn write(&self, w: &mut W) {
+        w.varint(self.id);
+        w.varint(self.parent.unwrap_or(0xFFFF_FFFF));
+        w.varint(self.order);
+        w.varint(self.style_id);
+        w.varint(self.text_ref);
+        w.string(self.tag);
+        w.varint(1); w.varint(1);
+        w.u8(0);
+    }
+}
+
+fn header(w: &mut W, kind: u8, frame_id: u32, viewport: (f32, f32), tree: &str) {
+    w.buf.extend_from_slice(b"LK2\0");
+    w.u16(2); w.u8(kind); w.u8(0);
+    w.u32le(frame_id);
+    w.f32(viewport.0); w.f32(viewport.1); w.f32(1.0);
+    w.string(tree);
+}
+
+fn full_frame(tree: &str, frame_id: u32, viewport: (f32, f32), roots: &[u32], styles: &[(u32, Vec<u8>)], texts: &[(u32, Vec<u8>)], nodes: &[NodeSpec]) -> Vec<u8> {
+    let mut w = W::new();
+    header(&mut w, 0, frame_id, viewport, tree);
+    w.varint(roots.len() as u32);
+    for id in roots { w.varint(*id); }
+    w.varint(styles.len() as u32);
+    for (id, record) in styles { w.varint(*id); w.buf.extend_from_slice(record); }
+    w.varint(texts.len() as u32);
+    for (id, bundle) in texts { w.varint(*id); w.buf.extend_from_slice(bundle); }
+    w.varint(nodes.len() as u32);
+    for node in nodes { node.write(&mut w); }
+    w.finish()
+}
+
+fn delta_frame(tree: &str, frame_id: u32, viewport: (f32, f32), ops: &[Vec<u8>]) -> Vec<u8> {
+    let mut w = W::new();
+    header(&mut w, 1, frame_id, viewport, tree);
+    w.varint(ops.len() as u32);
+    for op in ops { w.buf.extend_from_slice(op); }
+    w.finish()
+}
+
+fn delta_op(opcode: u8, payload: impl FnOnce(&mut W)) -> Vec<u8> {
+    let mut w = W::new();
+    w.u8(opcode);
+    payload(&mut w);
+    w.finish()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BoxOut { id: u32, rect: [u32; 4], content: [u32; 4] }
+#[derive(Debug, Clone, PartialEq)]
+struct LineOut { id: u32, rev: u32, lines: Vec<(u32, u32, u32, u32, u32)> }
+
+#[derive(Debug, Clone, Default)]
+struct Stats { cache_hits: u32, cache_misses: u32, invalidated: u32, reflow: u32 }
+
+struct R<'a> { data: &'a [u8], pos: usize }
+impl<'a> R<'a> {
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let out = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        out
+    }
+    fn u8(&mut self) -> u8 { self.take(1)[0] }
+    fn u16(&mut self) -> u16 { u16::from_le_bytes(self.take(2).try_into().unwrap()) }
+    fn u32le(&mut self) -> u32 { u32::from_le_bytes(self.take(4).try_into().unwrap()) }
+    fn f32(&mut self) -> f32 { f32::from_bits(self.u32le()) }
+    fn varint(&mut self) -> u32 {
+        let mut value = 0u32;
+        for index in 0..5 {
+            let b = self.u8();
+            value |= ((b & 0x7F) as u32) << (index * 7);
+            if b & 0x80 == 0 { return value; }
+        }
+        panic!("bad varint");
+    }
+}
+
+struct Out { status: u8, frame_id: u32, flags: u8, stats: Stats, boxes: Vec<BoxOut>, lines: Vec<LineOut>, removed: Vec<u32> }
+
+fn decode(out: &[u8]) -> Out {
+    let mut r = R::new(out);
+    assert_eq!(r.take(4), b"LKO2");
+    assert_eq!(r.u16(), 2);
+    let status = r.u8();
+    let frame_id = r.u32le();
+    let flags = r.u8();
+    let mut stats = Stats::default();
+    for slot in 0..8 {
+        let value = r.varint();
+        match slot { 0 => stats.cache_hits = value, 1 => stats.cache_misses = value, 2 => stats.invalidated = value, 3 => stats.reflow = value, _ => {} }
+    }
+    let full = flags & 1 == 1;
+    let mut removed = Vec::new();
+    let boxes;
+    let lines;
+    if full {
+        boxes = read_boxes(&mut r, true);
+        lines = read_lines(&mut r);
+    } else {
+        let count = r.varint() as usize;
+        for _ in 0..count { removed.push(r.varint()); }
+        boxes = read_boxes(&mut r, false);
+        lines = read_lines(&mut r);
+    }
+    assert_eq!(r.pos, out.len(), "trailing bytes");
+    Out { status, frame_id, flags, stats, boxes, lines, removed }
+}
+
+fn read_boxes(r: &mut R, full: bool) -> Vec<BoxOut> {
+    let count = r.varint() as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = r.varint();
+        let bflags = r.u8();
+        if full { assert_eq!(bflags, 3); } else { assert!(bflags != 0); }
+        let rect = [r.f32().to_bits(), r.f32().to_bits(), r.f32().to_bits(), r.f32().to_bits()];
+        let content = [r.f32().to_bits(), r.f32().to_bits(), r.f32().to_bits(), r.f32().to_bits()];
+        out.push(BoxOut { id, rect, content });
+    }
+    out
+}
+
+fn read_lines(r: &mut R) -> Vec<LineOut> {
+    let entries = r.varint() as usize;
+    let mut out = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        let id = r.varint();
+        let rev = r.u32le();
+        let count = r.varint() as usize;
+        let mut lines = Vec::with_capacity(count);
+        for _ in 0..count {
+            let start = r.varint();
+            let end = r.varint();
+            let x = r.f32().to_bits();
+            let width = r.f32().to_bits();
+            let baseline = r.f32().to_bits();
+            lines.push((start, end, x, width, baseline));
+        }
+        out.push(LineOut { id, rev, lines });
+    }
+    out
+}
+
+#[derive(Default)]
+struct Snapshot { boxes: BTreeMap<u32, BoxOut>, lines: BTreeMap<u32, LineOut> }
+impl Snapshot {
+    fn from_full(out: &Out) -> Self {
+        let mut snap = Snapshot::default();
+        for item in &out.boxes { snap.boxes.insert(item.id, item.clone()); }
+        for item in &out.lines { snap.lines.insert(item.id, item.clone()); }
+        snap
+    }
+    fn apply(&mut self, out: &Out) {
+        for id in &out.removed { self.boxes.remove(id); self.lines.remove(id); }
+        for item in &out.boxes { self.boxes.insert(item.id, item.clone()); }
+        for item in &out.lines {
+            let entry = self.lines.entry(item.id).or_insert(LineOut { id: item.id, rev: 0, lines: Vec::new() });
+            if item.rev >= entry.rev { *entry = item.clone(); }
+        }
+    }
+}
+
+fn style_pairs(key: &str) -> Vec<(&'static str, &'static str)> {
+    let mut map: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    let base: Vec<(&'static str, &'static str)> = vec![
+        ("display", "block"), ("position", "static"), ("boxSizing", "content-box"),
+        ("width", "auto"), ("height", "auto"), ("minWidth", "auto"), ("minHeight", "auto"),
+        ("maxWidth", "none"), ("maxHeight", "none"),
+        ("marginTop", "0px"), ("marginRight", "0px"), ("marginBottom", "0px"), ("marginLeft", "0px"),
+        ("paddingTop", "0px"), ("paddingRight", "0px"), ("paddingBottom", "0px"), ("paddingLeft", "0px"),
+        ("borderTopWidth", "0px"), ("borderRightWidth", "0px"), ("borderBottomWidth", "0px"), ("borderLeftWidth", "0px"),
+        ("top", "auto"), ("right", "auto"), ("bottom", "auto"), ("left", "auto"),
+        ("fontSize", "15px"), ("lineHeight", "20px"), ("whiteSpace", "normal"), ("textAlign", "start"),
+        ("textIndent", "0px"), ("float", "none"), ("clear", "none"), ("overflow", "visible"),
+        ("flexDirection", "row"), ("flexWrap", "nowrap"), ("flexGrow", "0"), ("flexShrink", "1"), ("flexBasis", "auto"),
+        ("justifyContent", "normal"), ("alignItems", "normal"), ("alignSelf", "auto"), ("alignContent", "normal"),
+    ];
+    for (k, v) in base { map.insert(k, v); }
+    let overrides: Vec<(&'static str, &'static str)> = match key {
+        "body" => vec![("width", "480px")],
+        "card" => vec![
+            ("overflow", "hidden"), ("boxSizing", "border-box"), ("width", "240px"),
+            ("marginTop", "4px"), ("marginRight", "4px"), ("marginBottom", "4px"), ("marginLeft", "4px"),
+            ("paddingTop", "4px"), ("paddingRight", "4px"), ("paddingBottom", "4px"), ("paddingLeft", "4px"),
+            ("borderTopWidth", "1px"), ("borderRightWidth", "1px"), ("borderBottomWidth", "1px"), ("borderLeftWidth", "1px"),
+        ],
+        "leaf" => vec![("overflow", "hidden"), ("width", "100px"), ("height", "30px"), ("marginTop", "2px"), ("marginBottom", "2px")],
+        "leaf_wide" => vec![("overflow", "hidden"), ("width", "140px"), ("height", "30px"), ("marginTop", "2px"), ("marginBottom", "2px")],
+        "leaf_paint" => vec![("overflow", "hidden"), ("opacity", "0.5"), ("width", "100px"), ("height", "30px"), ("marginTop", "2px"), ("marginBottom", "2px")],
+        "label" => vec![],
+        other => panic!("unknown style {other}"),
+    };
+    for (k, v) in overrides { map.insert(k, v); }
+    map.into_iter().collect()
+}
+
+fn scene_styles() -> Vec<(u32, Vec<u8>)> {
+    vec![
+        (1, style_record(&style_pairs("body"))),
+        (2, style_record(&style_pairs("card"))),
+        (3, style_record(&style_pairs("leaf"))),
+        (4, style_record(&style_pairs("label"))),
+    ]
+}
+
+fn scene_texts() -> Vec<(u32, Vec<u8>)> {
+    vec![(1, empty_bundle()), (2, label_bundle("AB", 20.0, &[10.0, 10.0]))]
+}
+
+fn scene_nodes() -> Vec<NodeSpec> {
+    vec![
+        NodeSpec { tag: "body", ..NodeSpec::plain(1, None, 0, 1, 1) },
+        NodeSpec::plain(2, Some(1), 0, 2, 1),
+        NodeSpec::plain(3, Some(2), 0, 3, 1),
+        NodeSpec::plain(4, Some(2), 1, 3, 1),
+        NodeSpec::plain(5, Some(2), 2, 4, 2),
+    ]
+}
+
+fn bootstrap(tree: &str) -> Out {
+    let frame = full_frame(tree, 1, (640.0, 480.0), &[1], &scene_styles(), &scene_texts(), &scene_nodes());
+    decode(&step(&frame))
+}
+
+fn oracle_snapshot(tree: &str, viewport: (f32, f32), styles: &[(u32, Vec<u8>)], texts: &[(u32, Vec<u8>)], nodes: &[NodeSpec]) -> Snapshot {
+    let frame = full_frame(tree, 900, viewport, &[1], styles, texts, nodes);
+    let out = decode(&step(&frame));
+    assert_eq!(out.status, 0, "oracle full");
+    Snapshot::from_full(&out)
+}
+
+#[test]
+fn clean_boundary_hits_and_ancestors_invalidate_on_style_change() {
+    let tree = "cache_style";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    assert_eq!(full.stats.cache_hits, 0, "Full 帧不复用旧缓存");
+    assert!(full.stats.cache_misses >= 3, "card + leafA + leafB 三个 BFC 根应 miss，got {}", full.stats.cache_misses);
+    let mut snap = Snapshot::from_full(&full);
+
+    // leaf(3) 改宽：脏集合 = leaf + card + body（3 节点），leafB(4) 边界输入未变应命中。
+    let ops = vec![
+        delta_op(0x09, |w| { w.varint(5); w.buf.extend_from_slice(&style_record(&style_pairs("leaf_wide"))); }),
+        delta_op(0x05, |w| { w.varint(3); w.varint(5); }),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stats.invalidated, 3, "leaf3 + card + body 失效传播，got {}", out.stats.invalidated);
+    assert!(out.stats.cache_hits >= 1, "未变的 leafB 边界应命中缓存，got {}", out.stats.cache_hits);
+    assert!(out.stats.reflow < 5, "reflow_nodes 应少于全树 5，got {}", out.stats.reflow);
+    let changed: Vec<u32> = out.boxes.iter().map(|b| b.id).collect();
+    assert_eq!(changed, vec![3], "只有 leaf3 几何变化");
+    snap.apply(&out);
+
+    let mut styles = scene_styles();
+    styles.push((5, style_record(&style_pairs("leaf_wide"))));
+    let mut nodes = scene_nodes();
+    nodes[2].style_id = 5;
+    let oracle = oracle_snapshot("cache_style_oracle", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    assert_eq!(snap.boxes, oracle.boxes, "缓存增量 rect/content 必须与 Full oracle bit 相等");
+    for (id, left) in &snap.lines {
+        let right = oracle.lines.get(id).expect("oracle lines");
+        assert_eq!(left.lines, right.lines, "缓存增量行盒必须与 Full oracle bit 相等 id {id}");
+    }
+}
+
+#[test]
+fn text_change_hits_two_clean_boundaries_and_matches_oracle() {
+    let tree = "cache_text";
+    let full = bootstrap(tree);
+    let mut snap = Snapshot::from_full(&full);
+    let text3 = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0]);
+    let ops = vec![
+        delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&text3); }),
+        delta_op(0x06, |w| { w.varint(5); w.varint(3); }),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stats.invalidated, 3, "label5 + card + body");
+    assert!(out.stats.cache_hits >= 2, "leafA/leafB 两个边界应命中，got {}", out.stats.cache_hits);
+    snap.apply(&out);
+    let mut texts = scene_texts();
+    texts.push((3, text3));
+    let mut nodes = scene_nodes();
+    nodes[4].text_ref = 3;
+    let oracle = oracle_snapshot("cache_text_oracle", (640.0, 480.0), &scene_styles(), &texts, &nodes);
+    assert_eq!(snap.boxes, oracle.boxes, "text delta 缓存增量与 oracle 一致");
+    for (id, left) in &snap.lines {
+        let right = oracle.lines.get(id).expect("oracle lines");
+        assert_eq!(left.lines, right.lines, "text delta 行盒一致 id {id}");
+    }
+}
+
+#[test]
+fn paint_only_style_change_keeps_cache_and_emits_no_boxes() {
+    let tree = "cache_paint";
+    let full = bootstrap(tree);
+    let mut snap = Snapshot::from_full(&full);
+    let ops = vec![
+        delta_op(0x09, |w| { w.varint(6); w.buf.extend_from_slice(&style_record(&style_pairs("leaf_paint"))); }),
+        delta_op(0x05, |w| { w.varint(3); w.varint(6); }),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stats.invalidated, 0, "opacity 属 paint-only，changed_mask=0 不标脏");
+    assert!(out.boxes.is_empty(), "paint-only 不改几何，delta 无 changed_boxes");
+    assert!(out.lines.is_empty(), "paint-only 不改行盒");
+    snap.apply(&out);
+    let oracle = oracle_snapshot("cache_paint_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &scene_nodes());
+    assert_eq!(snap.boxes, oracle.boxes);
+}
+
+#[test]
+fn viewport_change_clears_cache_and_matches_oracle() {
+    let tree = "cache_viewport";
+    let full = bootstrap(tree);
+    let mut snap = Snapshot::from_full(&full);
+    let out = decode(&step(&delta_frame(tree, 2, (600.0, 500.0), &[delta_op(0x01, |w| { w.f32(600.0); w.f32(500.0); w.f32(1.0); })])));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stats.cache_hits, 0, "视口代际变化清空缓存");
+    assert_eq!(out.stats.invalidated, 5, "全树标脏");
+    assert!(out.stats.cache_misses >= 3);
+    snap.apply(&out);
+    let oracle = oracle_snapshot("cache_viewport_oracle", (600.0, 500.0), &scene_styles(), &scene_texts(), &scene_nodes());
+    assert_eq!(snap.boxes, oracle.boxes);
+}
+
+#[test]
+fn structural_remove_and_insert_matches_oracle_with_cache() {
+    let tree = "cache_struct";
+    let full = bootstrap(tree);
+    let mut snap = Snapshot::from_full(&full);
+    // 删除 leafB(4)，再在 card 下插新边界节点 6。
+    let ops = vec![
+        delta_op(0x03, |w| { w.varint(4); }),
+        delta_op(0x02, |w| NodeSpec::plain(6, Some(2), 1, 3, 1).write(w)),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.removed, vec![4]);
+    assert!(out.stats.cache_hits >= 1, "未变的 leafA 边界应命中，got {}", out.stats.cache_hits);
+    snap.apply(&out);
+    let mut nodes = scene_nodes();
+    nodes.remove(3);
+    nodes.push(NodeSpec::plain(6, Some(2), 1, 3, 1));
+    let oracle = oracle_snapshot("cache_struct_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_eq!(snap.boxes, oracle.boxes);
+    for (id, left) in &snap.lines {
+        let right = oracle.lines.get(id).expect("oracle lines");
+        assert_eq!(left.lines, right.lines, "structural lines id {id}");
+    }
+}
+
+fn style_variant(key: &str, overrides: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    let mut map: BTreeMap<&'static str, &'static str> = style_pairs(key).into_iter().collect();
+    for (k, v) in overrides { map.insert(k, v); }
+    map.into_iter().collect()
+}
+
+fn assert_snapshot_matches_oracle(snap: &Snapshot, oracle: &Snapshot, label: &str) {
+    assert_eq!(snap.boxes, oracle.boxes, "{label}: boxes mismatch");
+    for id in snap.boxes.keys() {
+        let left = snap.lines.get(id).map(|item| item.lines.as_slice()).unwrap_or(&[]);
+        let right = oracle.lines.get(id).map(|item| item.lines.as_slice()).unwrap_or(&[]);
+        assert_eq!(left, right, "{label}: lines mismatch id {id}");
+    }
+}
+
+#[test]
+fn long_deterministic_sequence_keeps_cache_bit_exact() {
+    let tree = "cache_long";
+    let full = bootstrap(tree);
+    let mut snap = Snapshot::from_full(&full);
+    let mut styles = scene_styles();
+    let mut texts = scene_texts();
+    let mut nodes = scene_nodes();
+    let mut next_style = 10u32;
+    let mut next_text = 10u32;
+    let mut next_node = 10u32;
+    let mut next_order = 3u32;
+    let mut viewport = (640.0f32, 480.0f32);
+    let mut frame_id = 2u32;
+    let mut inserted: Vec<u32> = Vec::new();
+    let mut total_hits = 0u32;
+    let mut total_invalidations = 0u32;
+    for tick in 0..120u32 {
+        let mut ops: Vec<Vec<u8>> = Vec::new();
+        match tick % 6 {
+            0 => {
+                // leafA(3) 宽度循环变化（非继承样式，仅祖先失效）。
+                let width: &'static str = if (tick / 6) % 2 == 0 { "140px" } else { "100px" };
+                let pairs = style_variant("leaf", &[("width", width)]);
+                let style_id = next_style; next_style += 1;
+                styles.push((style_id, style_record(&pairs)));
+                nodes[2].style_id = style_id;
+                ops.push(delta_op(0x09, |w| { w.varint(style_id); w.buf.extend_from_slice(&style_record(&pairs)); }));
+                ops.push(delta_op(0x05, |w| { w.varint(3); w.varint(style_id); }));
+            }
+            1 => {
+                // label(5) 文本与度量变化。
+                let text: &'static str = if (tick / 6) % 2 == 0 { "ABCDE" } else { "AB" };
+                let width = text.len() as f32 * 10.0;
+                let advances = vec![10.0; text.len()];
+                let bundle = label_bundle(text, width, &advances);
+                let text_id = next_text; next_text += 1;
+                texts.push((text_id, bundle.clone()));
+                nodes[4].text_ref = text_id;
+                ops.push(delta_op(0x0A, |w| { w.varint(text_id); w.buf.extend_from_slice(&bundle); }));
+                ops.push(delta_op(0x06, |w| { w.varint(5); w.varint(text_id); }));
+            }
+            2 => {
+                // paint-only：opacity 变化不应标脏或改几何。
+                let opacity: &'static str = if (tick / 6) % 2 == 0 { "0.5" } else { "1" };
+                let pairs = style_variant("leaf", &[("opacity", opacity)]);
+                let style_id = next_style; next_style += 1;
+                styles.push((style_id, style_record(&pairs)));
+                nodes[3].style_id = style_id;
+                ops.push(delta_op(0x09, |w| { w.varint(style_id); w.buf.extend_from_slice(&style_record(&pairs)); }));
+                ops.push(delta_op(0x05, |w| { w.varint(4); w.varint(style_id); }));
+            }
+            3 => {
+                // leafB(4) display 显隐切换。
+                let display: &'static str = if (tick / 6) % 2 == 0 { "none" } else { "block" };
+                let pairs = style_variant("leaf", &[("display", display)]);
+                let style_id = next_style; next_style += 1;
+                styles.push((style_id, style_record(&pairs)));
+                nodes[3].style_id = style_id;
+                ops.push(delta_op(0x09, |w| { w.varint(style_id); w.buf.extend_from_slice(&style_record(&pairs)); }));
+                ops.push(delta_op(0x05, |w| { w.varint(4); w.varint(style_id); }));
+            }
+            4 => {
+                if tick % 12 == 4 && !inserted.is_empty() {
+                    let id = inserted.pop().unwrap();
+                    nodes.retain(|node| node.id != id);
+                    ops.push(delta_op(0x03, |w| { w.varint(id); }));
+                } else {
+                    let id = next_node; next_node += 1;
+                    let spec = NodeSpec::plain(id, Some(2), next_order, 3, 1);
+                    next_order += 1;
+                    ops.push(delta_op(0x02, |w| spec.write(w)));
+                    nodes.push(spec);
+                    inserted.push(id);
+                }
+            }
+            _ => {
+                viewport = if viewport.0 == 640.0 { (660.0, 520.0) } else { (640.0, 480.0) };
+                ops.push(delta_op(0x01, |w| { w.f32(viewport.0); w.f32(viewport.1); w.f32(1.0); }));
+            }
+        }
+        let out = decode(&step(&delta_frame(tree, frame_id, viewport, &ops)));
+        frame_id += 1;
+        assert_eq!(out.status, 0, "tick {tick}: status");
+        total_hits += out.stats.cache_hits;
+        total_invalidations += out.stats.invalidated;
+        snap.apply(&out);
+        let oracle = oracle_snapshot("cache_long_oracle", viewport, &styles, &texts, &nodes);
+        assert_snapshot_matches_oracle(&snap, &oracle, &format!("tick {tick}"));
+    }
+    assert!(total_hits > 0, "120 步序列应有缓存命中");
+    assert!(total_invalidations > 0, "120 步序列应有失效传播统计");
+}
