@@ -1,0 +1,19 @@
+/* #167 PAT-32: pointer charge-release chain (crossy-road minimal form).
+   pointerdown starts charge + shows HUD; pointerup (same pointerId)
+   commits a hop and clears HUD; pointercancel cancels without hop.
+   Original Chrome dispatches pointerId on all three events; the adapted
+   events layer omits pointerId, so up/cancel handlers keyed on it exit
+   silently (no hop, HUD residual). */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 16px/1.4 sans-serif; }
+#cells { display: flex; gap: 12px; padding: 12px; }
+.cell { width: 80px; height: 120px; display: grid; place-items: center; font: 700 32px sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+#board { margin: 12px; padding: 12px; background: #121a2a; }
+#pad { width: 160px; height: 64px; display: grid; place-items: center; background: #2d6cdf; color: #fff; border-radius: 8px; user-select: none; touch-action: none; }
+#pad.charging { background: #d97706; }
+#hud { margin-top: 10px; padding: 8px 12px; background: #1b2a44; border-radius: 8px; }
+#hud .orb { display: inline-block; width: 14px; height: 14px; border-radius: 50%; background: #ffd447; margin-right: 8px; }
+#track { display: flex; gap: 8px; margin-top: 14px; }
+#track .slot { width: 48px; height: 48px; border: 1px solid #35506e; border-radius: 6px; background: #16222f; }
+#track .slot.on { background: #2fbf71; border-color: #2fbf71; }
