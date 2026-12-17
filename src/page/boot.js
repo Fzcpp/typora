@@ -10,6 +10,7 @@
  * 游戏自己的 <canvas>（three 的 #stage）每帧当纹理叠进去。
  */
 import { createRustBackend } from "../layout/rust-backend.js";
+import { createWasmKernel } from "../layout/wasm-kernel.js";
 import { createTextMeasure } from "../text/measure.js";
 import { createRectRenderer, createDeferredRectRenderer, kickRendererPrograms } from "../gl/renderer.js";
 import { createGLContext, wantsGL1 } from "../gl/context.js";
@@ -322,38 +323,8 @@ export async function startTypora(options = {}) {
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
   const instance = await wasmInstancePromise;
   const api = instance.exports;
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const callKernel = (fnName, payload, detail = null) => {
-    let t0 = 0, t1 = 0, t2 = 0;
-    if (detail) t0 = performance.now();
-    const input = encoder.encode(JSON.stringify(payload));
-    if (detail) t1 = performance.now();
-    const pointer = api.alloc(input.length);
-    new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-    const length = api[fnName](pointer, input.length);
-    if (detail) t2 = performance.now();
-    const text = decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length));
-    const response = JSON.parse(text);
-    if (detail) {
-      const t3 = performance.now();
-      detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (t1 - t0);
-      detail.wasmCallMs = (detail.wasmCallMs || 0) + (t2 - t1);
-      detail.jsonParseMs = (detail.jsonParseMs || 0) + (t3 - t2);
-      detail.responseBytes = (detail.responseBytes || 0) + length;
-      detail.kernelCalls = (detail.kernelCalls || 0) + 1;
-    }
-    return response;
-  };
-  const kernel = {
-    layout(request, detail) {
-      return callKernel("layout_len", request, detail);
-    },
-    // 持久 session 增量布局：老 wasm 没有该导出时后端自动退回无状态全量。
-    layoutDelta: typeof api.layout_delta_len === "function"
-      ? (delta, detail) => callKernel("layout_delta_len", delta, detail)
-      : null
-  };
+  // B18 Step2a：唯一 wasm ABI 边界迁到 layout/wasm-kernel.js（v1 JSON 回退 / v2 LK2 开关、FrameId、自愈与探针都在此层）。
+  const kernel = createWasmKernel(api);
   const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });
   const styleOfNode = (node) => compat.layoutStyleOf(node) || node.style || {};
   // 同宽文本（HUD 数字/计数）跳过重排：用布局同源的文字度量判断新旧宽度。

@@ -12,6 +12,7 @@
 pub mod input;
 pub mod layout;
 pub mod style;
+pub mod v2;
 
 #[cfg(test)]
 mod v2_equiv;
@@ -250,6 +251,13 @@ pub extern "C" fn layout_delta_len(pointer: *mut u8, len: usize) -> usize {
         .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
         .into_bytes();
     finish(bytes)
+}
+
+/// B18 v2 Step2a：单一 LK2/LKO2 二进制 ABI 入口（旧 JSON ABI 保持不变）。
+#[no_mangle]
+pub extern "C" fn kernel_step(pointer: *mut u8, len: usize) -> usize {
+    let input = unsafe { Vec::from_raw_parts(pointer, len, len) };
+    finish(v2::step(&input))
 }
 
 #[no_mangle]
