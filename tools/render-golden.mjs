@@ -110,6 +110,10 @@ const sdfValue = parseSdfSwitch(process.env.TYPORA_GLYPH_SDF);
 if (sdfValue !== null) {
   await page.addInitScript((value) => { globalThis.__typoraGlyphSDF = value; }, sdfValue);
 }
+// 回退开关：TYPORA_DISABLE_RANGE_PAINT=1 或页面全局 __typoraDisableRangePaint=true 时判定出图不画 range。
+if (process.env.TYPORA_DISABLE_RANGE_PAINT === "1") {
+  await page.addInitScript(() => { globalThis.__typoraDisableRangePaint = true; });
+}
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });

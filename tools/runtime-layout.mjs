@@ -104,7 +104,7 @@ for (const id of cases) {
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   let report;
   try {
-    report = await page.evaluate(async ({ base, goldenNodes, viewport, kernelV2 }) => {
+    report = await page.evaluate(async ({ base, goldenNodes, viewport, kernelV2, disableRangePaint }) => {
       const { createTextMeasure } = await import(base + "/src/text/measure.js");
       const { buildRequest, applyBoxes } = await import(base + "/src/layout/rust-backend.js");
       const measure = createTextMeasure();
@@ -161,6 +161,75 @@ for (const id of cases) {
         "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing",
         "textAlign", "verticalAlign", "whiteSpace", "textTransform", "opacity", "zIndex",
         "transform", "transformOrigin", "float", "clear", "overflow", "visibility", "listStyleType"];
+
+      // range 轨道/拇指不在节点树里：在 original 页按 Chrome CSSOM 伪规则 + 同一条 rangeVisualFor 产出，
+      // 随 runtime 表交给 render-golden 的判定出图，避免判定图与生产 scene 两套外观口径。
+      // 仅含 range input 的页面才加载 CSS 编译器与 range 模块，避免拖慢普通 runtime-layout 全量。
+      let rangeSupport = null;
+      if (document.querySelector('input[type="range"]')) {
+        try {
+          const [{ compileCSS }, { UINode }, rangeModule, cssModule] = await Promise.all([
+            import(base + "/compat/src/css/compile.js"),
+            import(base + "/compat/src/ui/tree.js"),
+            import(base + "/src/page/range.js"),
+            import(base + "/src/page/css.js")
+          ]);
+          const stylesheetTexts = [];
+          for (const sheet of Array.from(document.styleSheets || [])) {
+            let rules = null;
+            try { rules = sheet.cssRules; } catch { continue; }
+            if (!rules) continue;
+            for (const rule of Array.from(rules)) if (rule && typeof rule.cssText === "string") stylesheetTexts.push(rule.cssText);
+          }
+          let authoredCss = { rules: [], variables: {}, dynamicVariables: {} };
+          try {
+            authoredCss = compileCSS(stylesheetTexts.join("\n"), { strict: false, viewport, pointerCoarse: Number(viewport && viewport.width) <= 480 });
+          } catch { /* 无样式表/不可读时仍走 rangeVisualFor fallback */ }
+          rangeSupport = {
+            authoredCss, UINode, cssStyleOf: cssModule.cssStyleOf,
+            rangeVisualFor: rangeModule.rangeVisualFor
+          };
+        } catch { rangeSupport = null; }
+      }
+      const SLIDER_PSEUDO_RE = /^(.*?)(::(?:-webkit-slider-runnable-track|-webkit-slider-thumb))$/i;
+      const rangeOf = (node, box) => {
+        const element = node && node.host;
+        if (!rangeSupport || !element || element.tagName !== "INPUT" || String(element.type || "").toLowerCase() !== "range") return null;
+        if (disableRangePaint || globalThis.__typoraDisableRangePaint === true) return null;
+        try {
+          const { authoredCss, UINode, cssStyleOf, rangeVisualFor } = rangeSupport;
+          const rules = [];
+          for (const rule of authoredCss.rules || []) {
+            const match = SLIDER_PSEUDO_RE.exec(String(rule && rule.selector || "").trim());
+            if (!match) continue;
+            const baseSelector = match[1].trim();
+            if (!baseSelector) continue;
+            let matched = false;
+            try { matched = element.matches(baseSelector); } catch { matched = false; }
+            if (!matched) continue;
+            rules.push({ ...rule, selector: "input" + match[2] });
+          }
+          const attrs = {};
+          for (const attr of element.attributes || []) attrs[attr.name] = attr.value;
+          const fakeNode = new UINode("input", { attrs });
+          fakeNode.id = element.id || "";
+          fakeNode.className = element.className || "";
+          fakeNode._focused = document.activeElement === element;
+          const cs = getComputedStyle(element);
+          const vars = { ...(authoredCss.variables || {}), ...(authoredCss.dynamicVariables || {}) };
+          for (let i = 0; i < cs.length; i += 1) {
+            const name = cs[i];
+            if (name.startsWith("--")) vars[name] = cs.getPropertyValue(name).trim();
+          }
+          const rootFontSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+          return rangeVisualFor(fakeNode, [box.x, box.y, box.w, box.h], cssStyleOf(node.style || {}), {
+            compiled: { rules, variables: vars, dynamicVariables: {} },
+            rootFontSize,
+            viewportWidth: Number(viewport && viewport.width) || innerWidth,
+            viewportHeight: Number(viewport && viewport.height) || innerHeight
+          });
+        } catch { return null; }
+      };
 
       const svgMarkupByPath = new Map();
       const build = (element, nodePath) => {
@@ -332,6 +401,7 @@ for (const id of cases) {
         const content = node.contentLayout || box;
         const ownText = (node.children || []).filter((child) => String(child.tag || "") === "#text").map((child) => child.text || "").join("");
         const style = node.style || {};
+        const range = rangeOf(node, box);
         // 逐字符偏移**不**在这里补：内核给的是行盒（x/width/baseline），绘制端按字形宽
         // 缩放拟合到 line.width 反而更准（试过用 advances 累加喂 starts：text-mechanics
         // 0.01% → 0.02%，连通块 33 → 40px，已回退）。
@@ -353,6 +423,7 @@ for (const id of cases) {
           contentLayout: [content.x, content.y, content.w, content.h],
           content: [content.x, content.y, content.w, content.h],
           lines,
+          ...(range ? { range } : {}),
           painted: style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity ?? 1) > 0 && box.w * box.h > 0,
           ...(node.firstLineStyle ? { firstLineStyle: node.firstLineStyle } : {}),
           ...(node.bitmap ? { bitmap: node.bitmap, natural: node.natural } : {}),
@@ -374,7 +445,7 @@ for (const id of cases) {
       };
       walkFull(rootNode, "body");
       return { nodes: out, emit, request, requestBytes: JSON.stringify(request).length, ...(equiv ? { equiv } : {}) };
-    }, { base: "http://127.0.0.1:" + typoraPort, goldenNodes: golden.nodes.filter((node) => !node.path.includes("::")), viewport: golden.viewport, kernelV2: args.kernelV2 });
+    }, { base: "http://127.0.0.1:" + typoraPort, goldenNodes: golden.nodes.filter((node) => !node.path.includes("::")), viewport: golden.viewport, kernelV2: args.kernelV2, disableRangePaint: process.env.TYPORA_DISABLE_RANGE_PAINT === "1" });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 160));
     console.log(rows[rows.length - 1]);

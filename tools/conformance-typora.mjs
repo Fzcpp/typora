@@ -94,7 +94,7 @@ const conformanceJobs = Math.max(1, Math.min(8, requestedJobs));
 const rows = new Array(ids.length);
 const renderDependencies = [
   "tools/render-golden.mjs", "src/render-golden.js", "src/gl/renderer.js",
-  "src/background.js", "src/text/glyphs.js", "src/page/boot.js", "src/page/scene.js", "src/page/css.js",
+  "src/background.js", "src/text/glyphs.js", "src/page/boot.js", "src/page/scene.js", "src/page/range.js", "src/page/css.js",
   "src/page/svg-markup.js", "src/page/mask.js", "compat/src/css/transform.js", "compat/src/ui/tree.js"
 ];
 const renderSourceHash = createHash("sha256");

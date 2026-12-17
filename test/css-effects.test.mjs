@@ -422,6 +422,22 @@ test("clip-path 进链：DisableClipPathChain 一并回退 clipPathOnly 形状",
     assert.notEqual(rangeStateKey(node, geometry, inputStyle, { compiled, rootFontSize: 13.504, viewportWidth: 390, viewportHeight: 844 }), visual.key);
   });
   
+  test('range fallback matches Chrome UA appearance when no pseudo rules authored', () => {
+    const node = mockInput({ attrs: { type: 'range', min: '0', max: '100', value: '50' } });
+    const visual = rangeVisualFor(node, [100, 50, 200, 20], inputStyle, {
+      compiled: { rules: [], variables: {}, dynamicVariables: {} },
+      rootFontSize: 13.504, viewportWidth: 390, viewportHeight: 844
+    });
+    assert.ok(visual);
+    assert.equal(visual.track.style.backgroundColor, 'transparent');
+    assert.equal(visual.thumb.style.backgroundColor, '#0075ff');
+    assert.equal(visual.thumb.rect[2], 15);
+    assert.equal(visual.thumb.rect[3], 15);
+    assert.ok(Math.abs(visual.thumb.rect[0] - (100 + (200 - 15) / 2)) < 1e-6);
+    assert.ok(Math.abs(visual.thumb.rect[1] - (50 + (20 - 15) / 2)) < 1e-6);
+    assert.equal(visual.thumb.style.borderTopLeftRadius, '50%');
+  });
+
   test('range focus pseudo cascades onto thumb and disable switch restores fallback', () => {
     const node = mockInput({ value: 1, min: 0.8, max: 1.3, step: 0.05 });
     node._focused = true;
