@@ -315,3 +315,202 @@ fn grow_item_uses_flex_base_for_free_space_before_auto_min_clamp() {
     close(b[2], 105.0, "b border-box width = 65 content + 40 padding");
     close(a[0] + a[2] + 10.0, b[0], "gap between grown items");
 }
+
+fn text_metrics_json(width: f32, line_height: f32) -> Value {
+    json!({
+        "width": width,
+        "ascent": line_height * 0.8,
+        "descent": line_height * 0.2,
+        "normalLineHeight": line_height,
+        "strutAscent": line_height * 0.8,
+        "trimWidth": width,
+        "lineAscent": line_height * 0.8,
+        "lineBoxHeight": line_height,
+    })
+}
+
+fn font_metrics_json(line_height: f32) -> Value {
+    json!({
+        "ascent": line_height * 0.8,
+        "descent": line_height * 0.2,
+        "strutAscent": line_height * 0.8,
+        "normalLineHeight": line_height,
+        "lineAscent": line_height * 0.8,
+        "lineBoxHeight": line_height,
+    })
+}
+
+#[test]
+fn block_container_own_text_and_block_child_create_anonymous_block() {
+    // .meta span 结构：块容器自身文本 "击杀 " + 块级子盒 b。
+    // 自身文本先形成匿名块（一行 20px），b 作为块级子盒排在其下（17px）。
+    let mut span = node("body/meta/span", Some("body/meta"), "span", 0, base_style(json!({
+        "display": "block",
+        "width": "40px",
+        "height": "auto",
+        "fontSize": "16px",
+        "lineHeight": "20px",
+        "whiteSpace": "normal",
+    })));
+    span["text"] = json!("快速 ");
+    span["inline"] = json!([
+        {
+            "type": "text",
+            "width": 45.0,
+            "trimWidth": 40.0,
+            "ascent": 16.0,
+            "descent": 4.0,
+            "normalLineHeight": 20.0,
+            "naturalLineHeight": 20.0,
+            "strutAscent": 16.0,
+            "lineAscent": 16.0,
+            "lineBoxHeight": 20.0,
+            "text": "快速 ",
+            "textOffset": 0,
+            "advances": [20.0, 20.0, 5.0],
+        },
+        { "type": "element", "path": "body/meta/span/b" },
+    ]);
+    span["textMetrics"] = json!({
+        "width": 45.0, "trimWidth": 40.0, "ascent": 16.0, "descent": 4.0,
+        "normalLineHeight": 20.0, "strutAscent": 16.0, "lineAscent": 16.0, "lineBoxHeight": 20.0,
+    });
+    span["fontMetrics"] = font_metrics_json(20.0);
+    let response = run(vec![
+        node("body/meta", Some("body"), "div", 0, base_style(json!({
+            "display": "flex",
+            "flexDirection": "row",
+            "flexWrap": "nowrap",
+            "width": "100px",
+            "height": "auto",
+        }))),
+        span,
+        {
+            let mut b = node("body/meta/span/b", Some("body/meta/span"), "b", 0, base_style(json!({
+                "display": "block",
+                "width": "auto",
+                "height": "auto",
+                "fontSize": "12px",
+                "lineHeight": "17px",
+                "whiteSpace": "nowrap",
+            })));
+            b["text"] = json!("0");
+            b["inline"] = json!([{
+                "type": "text", "width": 8.0, "trimWidth": 8.0,
+                "text": "0", "textOffset": 0, "advances": [8.0],
+                "ascent": 9.6, "descent": 2.4, "normalLineHeight": 17.0, "naturalLineHeight": 17.0,
+                "strutAscent": 9.6, "lineAscent": 13.6, "lineBoxHeight": 17.0
+            }]);
+            b["textMetrics"] = text_metrics_json(8.0, 17.0);
+            b["fontMetrics"] = font_metrics_json(17.0);
+            b
+        },
+    ]);
+    let span_rect = rect(&response, "body/meta/span");
+    let b_rect = rect(&response, "body/meta/span/b");
+    close(span_rect[3], 37.0, "span height = anonymous text line 20 + b block 17");
+    close(b_rect[1], span_rect[1] + 20.0, "b sits below the anonymous text block");
+    close(b_rect[3], 17.0, "b block height");
+    let span_lines = lines(&response, "body/meta/span");
+    assert_eq!(span_lines.len(), 1, "own text laid out as one anonymous line: {:?}", span_lines);
+    assert_eq!((span_lines[0].0, span_lines[0].1), (0, 2), "trailing space trimmed from line range");
+    close(span_lines[0].3, 40.0, "anonymous line width");
+    close(span_lines[0].4, 16.0, "anonymous line baseline");
+}
+
+#[test]
+fn mixed_block_container_max_content_uses_trimmed_text_run_width() {
+    // 两个混排块容器作 flex 行项：max-content = max(自身文本 trim 宽 33.12, 块级子盒宽)。
+    // span1 子盒窄 -> 33.12；span2 子盒 37.56 -> 37.56。
+    fn make_span(path: &str, order: usize, b_width: f32) -> Vec<Value> {
+        let mut span = node(path, Some("body/meta"), "span", order, base_style(json!({
+            "display": "block",
+            "width": "auto",
+            "height": "auto",
+            "fontSize": "16px",
+            "lineHeight": "20px",
+            "whiteSpace": "normal",
+        })));
+        span["text"] = json!("击杀 ");
+        span["inline"] = json!([
+            {
+                "type": "text", "width": 37.32, "trimWidth": 33.12,
+                "ascent": 16.0, "descent": 4.0, "normalLineHeight": 20.0, "naturalLineHeight": 20.0,
+                "strutAscent": 16.0, "lineAscent": 16.0, "lineBoxHeight": 20.0,
+                "text": "击杀 ", "textOffset": 0, "advances": [16.56, 16.56, 4.2]
+            },
+            { "type": "element", "path": format!("{path}/b") },
+        ]);
+        span["textMetrics"] = json!({
+            "width": 37.32, "trimWidth": 33.12, "ascent": 16.0, "descent": 4.0,
+            "normalLineHeight": 20.0, "strutAscent": 16.0, "lineAscent": 16.0, "lineBoxHeight": 20.0,
+        });
+        span["fontMetrics"] = font_metrics_json(20.0);
+        let mut b = node(&format!("{path}/b"), Some(path), "b", 0, base_style(json!({
+            "display": "block",
+            "width": "auto",
+            "height": "auto",
+            "fontSize": "12px",
+            "lineHeight": "17px",
+            "whiteSpace": "nowrap",
+        })));
+        b["text"] = json!("00:00");
+        b["inline"] = json!([{
+            "type": "text", "width": b_width, "trimWidth": b_width,
+            "text": "00:00", "textOffset": 0, "advances": (0..5).map(|_| b_width / 5.0).collect::<Vec<_>>(),
+            "ascent": 9.6, "descent": 2.4, "normalLineHeight": 17.0, "naturalLineHeight": 17.0,
+            "strutAscent": 9.6, "lineAscent": 13.6, "lineBoxHeight": 17.0
+        }]);
+        b["textMetrics"] = text_metrics_json(b_width, 17.0);
+        b["fontMetrics"] = font_metrics_json(17.0);
+        vec![span, b]
+    }
+    let mut meta = node("body/meta", Some("body"), "div", 0, base_style(json!({
+        "display": "flex",
+        "flexDirection": "row",
+        "flexWrap": "nowrap",
+        "columnGap": "10px",
+        "width": "130px",
+        "height": "auto",
+    })));
+    meta["inline"] = json!([
+        { "type": "element", "path": "body/meta/span1" },
+        { "type": "element", "path": "body/meta/span2" },
+    ]);
+    let mut nodes = vec![meta];
+    nodes.extend(make_span("body/meta/span1", 0, 8.0));
+    nodes.extend(make_span("body/meta/span2", 1, 37.56));
+    let response = run(nodes);
+    let span1 = rect(&response, "body/meta/span1");
+    let span2 = rect(&response, "body/meta/span2");
+    close(span1[2], 33.12, "span1 max-content uses trimmed own text width");
+    close(span2[2], 37.56, "span2 max-content takes wider block child");
+    close(span1[3], 37.0, "span1 height = text line + b block");
+    close(span2[3], 37.0, "span2 height = text line + b block");
+    close(span1[0] + span1[2] + 10.0, span2[0], "gap between spans");
+}
+
+#[test]
+fn block_container_own_text_fallback_without_inline_entries() {
+    // 合成请求没有 inline 文本条目时，仍用 textMetrics 退路排自身文本（匿名块）。
+    let mut container = node("body/card", Some("body"), "div", 0, base_style(json!({
+        "display": "block",
+        "width": "100px",
+        "height": "auto",
+        "fontSize": "16px",
+        "lineHeight": "20px",
+    })));
+    container["text"] = json!("标题");
+    container["textMetrics"] = text_metrics_json(32.0, 20.0);
+    container["fontMetrics"] = font_metrics_json(20.0);
+    let response = run(vec![
+        container,
+        node("body/card/child", Some("body/card"), "div", 0, base_style(json!({
+            "display": "block", "height": "10px", "width": "20px",
+        }))),
+    ]);
+    let card = rect(&response, "body/card");
+    let child = rect(&response, "body/card/child");
+    close(card[3], 30.0, "fallback own text line 20 + child 10");
+    close(child[1], card[1] + 20.0, "child follows own-text anonymous block");
+}

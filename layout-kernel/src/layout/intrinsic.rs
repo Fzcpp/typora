@@ -216,11 +216,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             return widest.max(0.0);
         }
         let mut widest = 0.0f32;
-        if let Some(metrics) = self.nodes.text_metrics(index) {
-            widest = widest.max(metrics.width);
+        let entries = self.inline_of(index);
+        let has_text_entry = entries.iter().any(|entry| matches!(entry, InlineEntry::Text { .. }));
+        // 没有 inline 文本条目的合成请求才退回 textMetrics 整段宽。
+        // 有文本条目时按最长不可断片段逐段算：块容器自身文本与块子盒混排时，
+        // textMetrics.width 是全段宽（还含尾随空白），会把 auto_min 抬高成整行宽。
+        if !has_text_entry {
+            if let Some(metrics) = self.nodes.text_metrics(index) {
+                widest = widest.max(metrics.width);
+            }
         }
         // 块容器自身文本（与块子盒混排时）也按最长不可断片段参与。
-        for entry in self.inline_of(index) {
+        for entry in entries {
             if let InlineEntry::Text { width, trim_width, text, advances, .. } = entry {
                 let trimmed = trim_width.unwrap_or(*width);
                 if trimmed <= 0.01 { continue; }
@@ -376,7 +383,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
         let mut widest = 0.0f32;
-        if let Some(metrics) = self.nodes.text_metrics(index) {
+        // 块容器自身文本/行内子盒被块级子盒切成若干匿名行内块：max-content 取各段最大宽，
+        // 段边界上的首尾空白按 trimWidth 裁掉（.meta span 的 "击杀 " 宽 = 33.125 而非 38.052）。
+        if let Some(mixed) = self.anonymous_inline_max_width(index, containing_width, font_size) {
+            widest = widest.max(mixed);
+        } else if let Some(metrics) = self.nodes.text_metrics(index) {
             widest = widest.max(metrics.width);
         }
         for kid in self.kids_of(index) {
