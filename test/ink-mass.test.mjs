@@ -47,3 +47,16 @@ test('inkMass：贴边小带回退带内众数且不抛错', () => {
   assert.deepEqual(inkBackgroundOf(png, [0, 0, 8, 8]), [12, 20, 28]);
   assert.equal(inkMassOf(png, [0, 0, 8, 8]), 0);
 });
+
+// #179 tabs 订正：环带被邻带切成两片时，最大连通域众数仍须为底色；
+// 碎片域内的异色边框像素不得跨片与底色合并计数误判背景。
+test('inkMass：环带被切分时取最大连通域背景（tabs 形态）', () => {
+  const W = 80, H = 40;
+  const rect = [30, 14, 20, 12];
+  // 环带 ring=3：左右各有一竖条把环带切开，右片小且混入边框色，左片为底色大片。
+  const png = makePng(W, H, (x, y) => {
+    if (x >= 36 && x < 38 && y >= 16 && y < 24) return [200, 200, 200];
+    return [22, 27, 34];
+  });
+  assert.deepEqual(inkBackgroundOf(png, rect), [22, 27, 34]);
+});

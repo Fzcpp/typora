@@ -274,9 +274,17 @@ if (config.text) {
 // 文字墨迹偏重 13%～60% 在上面两个口径里都是 0。这一条专看重量。
 // 墨迹质量用**三通道均值**：原版在 Windows 上是 LCD 亚像素（同一像素三通道是三个子像素的覆盖率），
 // 取最大通道会把原版抬高、把我们压低（白字行实测 0.852 的假象）；均值对 LCD 与灰度都守恒。
+// 行带配对（#179 tabs 订正）：墨重须用黄金（原版）行带，两边同 rect。
+// 渲染器此前以运行时表（--golden 传入的 runtime 表）建带：运行时 tabs 行带
+// 左移 −11∼−24px（布局位移），在原版图上采到邻带邻按钮像素，墨重被错位放大
+// （AUDIO ×2.401 而同带行宽差仅 0.02px）。改为黄金行带后，位移另由 rects/
+// 位移门判，墨重只判同框笔画重量；真笔画差仍红（AUDIO 金带比 0.44）。
+const goldenInk = (() => {
+  try { return JSON.parse(readFileSync(path.join(root, "golden", config.case + ".json"), "utf8")); } catch { return golden; }
+})();
 const inkBands = [];
 if (config.text) {
-  for (const node of golden.nodes) {
+  for (const node of goldenInk.nodes) {
     const size = Number.parseFloat(String((node.style || {}).fontSize || "16px")) || 16;
     for (const line of node.lines || []) {
       const width = Number(line && line.width);
