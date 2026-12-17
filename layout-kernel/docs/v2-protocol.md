@@ -1,8 +1,8 @@
 # Layout Kernel v2 协议与架构设计（B18，Step 1）
 
-> 状态：**设计稿 + 模块拆分首步已落盘**；本分支（`fix/kernel-v2-modules`）**不改协议、不改默认行为**。
-> 目标基线：`origin/main` @ `1494d8b`（含 Gate1 JS 侧 scoped 增量）；本单只动 `layout-kernel/*`，不碰 `boot.js/scene.js/wasm-kernel.js`。
-> 决策依据：用户裁决（2026-12-17 11:35，`.team/sprint.md`「B18」节）——项目未上线，不留历史包袱；性能/增量 45 与可维护性 55 两项短板一次改干净。
+> 状态：**设计稿已随 B18 Step1 合入（`origin/main` @ `880f279`，含 Stage1 `2f09de5`）**；本次为 Step2 前设计冻结修订（纯文档，不改协议实现/默认行为）。
+> 目标基线：`origin/main` @ `880f279`；Step2 实现涉及 `layout-kernel/*` 与 JS 编码层时按 Step2a–2d 分步落地。
+> 决策依据：用户裁决（2026-12-17 11:35 B18）+ QA Step2 前 5 项必修 + 性能侧 13:10 设计对齐（`.team/work/perf/B18-kernel-v2-perf-design.md`）。
 
 ## 1. 目标、非目标与红线
 
@@ -57,13 +57,16 @@ v2（目标）:
 
 - `type NodeId = u32`，每棵树（`tree_key`）内单调递增、不复用（直到显式 `Reset` 或整树销毁）。
 - JS 侧在 compat 节点创建时分配并写入 `UINode._nodeId`（WeakMap/自有字段）；插入/移动/删除只改变父子关系，不改 ID。
-- 内核 Session：`Vec<NodeSlot>` 或 `slotmap`（下标=NodeId，空闲表仅在 `Reset` 清空；不扫码回收）。`NodeSlot` 持有 `parent: Option<NodeId>`、`children: Vec<NodeId>`（有序）、`style_id: StyleId`、`text`、`metrics`、`dirty: u8`、`cache: Option<CacheRef>`、`last_box: Option<BoxRec>`、`last_lines_rev: u32`。
+- 内核 Session：按 `NodeId` 直接索引的槽表（`HashMap<NodeId, NodeSlot>` 或分页槽表；不再假设 `Vec` 下标=NodeId 的稠密分配；墓碑仅在 `Reset` 清空、归还回收）。`NodeSlot` 持有 `parent: Option<NodeId>`、`children: Vec<NodeId>`（有序）、`style_id: StyleId`、`text`、`metrics`、`dirty: u8`、`cache: Option<CacheRef>`、`last_box: Option<BoxRec>`、`last_lines_rev: u32`。
 - 根节点 `NodeId` 由 JS 首次全量帧指定；`root_ids: Vec<NodeId>`（支持视口外游离根）。
 - 路径字符串仅保留在 **oracle/调试** 层（现有 `layout::run_nodes` 与 `Box0.path`），v2 输出与缓存键不再使用路径；NodeId 与旧 path 的映射由 JS 侧调试/测试层维护。
 
-**ID 生命周期约束**
-- `RemoveSubtree(id)` 将整棵子树槽位置墓碑（id 不复用）；并发/重复事件按 `(node_id, rev)` 幂等。
-- 全量快照帧（`FrameKind::Full`，加载/自愈）清空 Session 并重建 ID 表；之后增量帧沿用同一 ID 空间。
+**ID 生命周期约束（Step2 冻结，唯一口径）**
+- `NodeId` 仅由 JS `TreeMutationObserver` 分配（`UINode._nodeId`），内核不分配、不重排、不改写 ID；合法范围 `1..=0xFFFF_FFFE`（`0` 保留无效；`0xFFFF_FFFF` 仅作 Full 节点 `parent_id` 的 root 哨兵）。每个 `tree_key` 一个独立命名空间，JS 分配严格单调递增、永不复用（含删除/隐藏/Full 自愈）。
+- 内核每 `tree_key` 维护 `id_high_water`（该命名空间已接受过的最大 NodeId）与墓碑集合；`RemoveSubtree(id)` 将整棵子树槽位置墓碑；并发/重复事件按 `(node_id, rev)` 幂等，删除后 ID 永不复用直到该 `tree_key` 的显式 `Reset`。
+- `FrameKind::Full`（加载/自愈）不分配新 ID 空间：**保留同一 `tree_key` 与全部存活 `UINode._nodeId`**，内核按快照精确重建 NodeSlot 表；快照中允许出现的 ID 仅限「当前 live ID」或严格 `> id_high_water` 的新 ID；不在快照中的旧 live ID 置墓碑。此前已墓碑/未分配但 `<= id_high_water` 的 ID 出现在 Full/Delta 中一律 `protocol_error=2`。`id_high_water` 只增不减（`Reset` 除外）。
+- `Op 0x0B Reset` 清空该 `tree_key` 的 NodeSlot/墓碑/`id_high_water`（全局 TemplateCache 按版本规则保留）；`Reset` 必须是 Delta 帧唯一 op，且下一帧必须是 Full。JS 不得用 `Reset` 做自愈（否则须重编全树 NodeId）；页面重载/换树应使用新 `tree_key`（或显式 Reset 后重建 ID 分配器）。
+- 预热模板会话（`FRAME_WARM_TEMPLATE`）必须使用与 live 不同的临时 `tree_key` 命名空间，结束后可销毁；TemplateCache 跨会话且与 NodeId 无关。同一 `tree_key` 混用 warm/live 帧一律 `protocol_error=2`。
 
 ## 4. 失效标记与传播（四类源头，JS 侧 MutationObserver 产出）
 
@@ -77,6 +80,25 @@ v2（目标）:
 | `Viewport` | 视口 resize/DPR/容器查询尺寸变化 | `{kind:Viewport, width, height, dpr}` | 全局根失效（container query 命中的祖先子树按容器尺寸键失效）；v2 仍保留全局 generation |
 
 **内核脏位**（`NodeSlot.dirty: u8`）：`DIRTY_TEXT=1`、`DIRTY_STYLE=2`、`DIRTY_STRUCTURE=4`、`DIRTY_VIEWPORT=8`。合帧时每个源头记录只置对应脏位并记录 `rev`；传播按 `parent` 向上合并到最近缓存边界（BFC/flex/grid/table/inline-root/绝对定位包含块）。若传播到根（视口/根样式变化），整树重排但**仍复用未失效子树缓存**。
+
+**`changed_mask`（u16）位表与计算口径（Step2 冻结，唯一口径）**
+- `changed_mask` 是 `CompiledStyle` 字段差量的 u16 位集合，**仅用于失效传播/审计**；`Op 0x05 SetStyle{node_id, style_id}` 不携带该字段。内核以旧 `style_id`（或节点旧 `CompiledStyle`）与新 `style_id` 按本表**权威计算** `changed_mask = diff_style(old, new)`；JS `InvalidationRecord.changed_mask` 用同表（debug 对拍一致），不得作为内核跳过失效的依据。新插入节点由 `InsertNode` 携带完整 `style_id`，不产生 Style record；`SetStyle` 遇旧 `style_id` 未知/未注册 → `protocol_error=2`。
+- 位表（`STYLE_ALL = 0x03FF`，bit10..15 保留必须为 0；字段未识别/无旧样式时取 `STYLE_ALL` 保守失效）：
+
+| 位 | 名称 | CompiledStyle 字段 |
+|---|---|---|
+| `0x0001` | `STYLE_FONT` | `font_size, line_height, letter_spacing, text_transform, font_metrics_id` |
+| `0x0002` | `STYLE_TEXT` | `white_space, text_align, text_indent` |
+| `0x0004` | `STYLE_BOX` | `display, position, box_sizing_border, width, height, min_w, max_w, min_h, max_h, margin, padding, border_w, top, right, bottom, left, float, clear, overflow_clip_x, overflow_clip_y, intrinsic, transform_containing_block` |
+| `0x0008` | `STYLE_FLEX` | `flex_dir, flex_wrap, flex_grow, flex_shrink, flex_basis` |
+| `0x0010` | `STYLE_GRID` | `grid_cols, grid_rows, grid_auto_flow, grid_col, grid_row` |
+| `0x0020` | `STYLE_ALIGN` | `justify, align_items, align_self, align_content, gap_row, gap_col, order` |
+| `0x0040` | `STYLE_TABLE` | `table_layout_fixed, border_collapse, border_spacing` |
+| `0x0080` | `STYLE_MULTICOL` | `column_count, column_width, column_fill_balance` |
+| `0x0100` | `STYLE_CONTAINER` | `container_type, aspect_ratio, webkit_line_clamp` |
+| `0x0200` | `STYLE_FIRST_LINE` | `first_line_style_id` |
+
+- 传播规则：`changed_mask != 0` → 本节点盒/行缓存失效并向上传播到最近缓存边界；`changed_mask & (STYLE_FONT | STYLE_TEXT)`（`INHERITED_MASK = 0x0003`）→ 后代按继承依赖失效；`STYLE_FLEX | STYLE_GRID | STYLE_ALIGN | STYLE_TABLE | STYLE_MULTICOL | STYLE_CONTAINER` → 同时失效该容器/子树内布局缓存；`STYLE_FIRST_LINE` 仅本节点首行；`changed_mask == 0`（仅 paint 字段变化，`style_id` 不变）→ 内核忽略（JS 不应发 op）。内核可保守放大为 `STYLE_ALL`，不得缩小；`changed_mask==0` 但 `style_id` 不同时按 `STYLE_ALL` 失效并记审计。
 
 **与现有 JS 侧差异**：删除 `rust-backend.js` 里每帧 `sig`（rawStyle/firstStyle/parentFontPx/vw/vh/...）与 `delta.visited` 遍历；MutationObserver 只在写操作发生时记事件，稳态帧零遍历。Gate1 的 scoped 增量刷新（`scene.js`）在 v2 落地后改为直接产出上述四类记录（本步不动 Gate1）。
 
@@ -141,12 +163,20 @@ pub struct CacheKey {
     pub forced_w_bits: Option<u32>, pub forced_h_bits: Option<u32>,
     pub font_bits: u32,          // 当前字号（含继承）
     pub root_font_bits: u32,
-    pub float_env: Vec<FloatConstraint>, // 约束浮动排除：[left,top,bottom,x,w] 全 bits；空 Vec 表示无
+    pub float_env: Vec<FloatConstraint>, // 归一化活动浮动约束（见下方规范）；空 Vec 表示无
     pub grid_track_bits: Option<GridConstraintKey>, // subgrid/父轨约束
     pub container_size_bits: Option<[u32; 2]>,
 }
-pub struct FloatConstraint { pub left: bool, pub top: u32, pub bottom: u32, pub x: u32, pub w: u32 }
+pub struct FloatConstraint {
+    pub side: u8,        // 0=right float（float:right），1=left float（float:left）
+    pub top_bits: u32, pub bottom_bits: u32, pub x_bits: u32, pub w_bits: u32,
+}
 ```
+- **`float_env` 变长键规范（Step2 冻结，唯一口径）**：
+  - 坐标系：相对被缓存盒的**内容盒原点**（与 §6 相对几何同一坐标系）。对进入该盒格式化上下文的每个活动 `FloatBox` 取 `x_rel = f32(x − content_x)`、`top_rel = f32(top − content_y)`、`bottom_rel = f32(bottom − content_y)`、`w_rel = w`，存其原始 bits；`side=1` 左浮动、`0` 右浮动。
+  - 过滤/归一化：丢弃 `bottom_rel <= 0.0` 的浮动（位于内容原点上方、不可能影响内容行盒；按 f32 比较）；其余全部保留（不做横向几何过滤，宁多 miss 不误命中）。任一字段非有限（NaN/±Inf）→ 该 `CacheKey` 标记 `UNUSABLE`（放弃缓存走正常重排，不是 protocol_error）。仅对键计算把 `-0.0` 归一为 `+0.0`（不改布局运算值）。
+  - 排序/去重/上限：按 `(side, x_bits, top_bits, bottom_bits, w_bits)` 无符号升序排序并折叠逐字段全等的重复项；`MAX_FLOAT_ENV = 64`，超过 64 项则该 `CacheKey` `UNUSABLE`（不缓存，不报协议错）。
+  - 规范二进制字节（CacheKey 比较与 TemplateKey constraintKey 共用）：`count: varint` + `count × { side: u8, x_bits: u32 LE, top_bits: u32 LE, bottom_bits: u32 LE, w_bits: u32 LE }`（17B/项；空为单字节 `0x00`）。相等要求 count 与全部字段 bits 全等；输入浮动顺序不同但归一化后集合相同则键相等。
 - **精确键规则**：所有参与约束的 f32 用 `f32::to_bits()`；`-0.0` 与 `+0.0` 统一规范化为 `+0.0`（仅此规范化，不做 epsilon 近似）；NaN 视为不可缓存。百分比/em 先按实际 basis/font 解析为 f32 后再进键（或在键里带 origin 值 bits），禁止用字符串/十进制近似。
 - 浮点演进（"约束浮点精确键"）：`forced`、float 排除盒、containing block、容器查询尺寸、grid 子网格父轨尺寸全部入键；只要任一位不同就 miss，绝不用容差复用。
 - **复用条件**：`dirty` 子树内无任何脏位传播到该缓存根，且新 `CacheKey == cached.key`（逐字段/逐 bit 相等），且不依赖外部上下文（绝对定位包含块/跨 BFC 百分比/浮动依赖均纳入键或禁用缓存）。命中后只重建 `last_box` 快照（平移）并标记后代为 clean；未命中按原算法重排该子树并替换缓存。
@@ -164,11 +194,11 @@ Header:
   viewport: width f32, height f32, dpr f32 (bits)
   tree_key: varint len + utf8 (或 u64 tree_id 由 JS 分配)
   if Full:
-    root_count: varint; root_ids: [u32]
+    root_count: varint (可 0); root_ids: [varint NodeId ...]      // 顺序即根兄弟顺序
     style_table_count: varint; styles: [CompiledStyle 二进制定长/变长编码]
     expr/track/name 子表...
     texts: count + entries(text_len, utf8, metrics?)
-    nodes: count + [NodeRecord{node_id, parent_id? (0xFFFFFFFF=root), order, style_id, text_ref, tag_id, flags, first_line_ref, intrinsic, col_span,row_span,transform_cb}]
+    nodes: count + [NodeRecord{node_id: varint (1..=0xFFFF_FFFE), parent_id: varint (0xFFFF_FFFF=root), order: varint, style_id, text_ref, tag_id, flags, first_line_ref, intrinsic, col_span,row_span,transform_cb}]
   if Delta:
     ops_count: varint
     ops:
@@ -176,35 +206,56 @@ Header:
       Op 0x02 InsertNode {node_id, parent_id, order, style_id, tag_id, flags, text_ref? ...}（含整子树按 preorder 依次 Insert）
       Op 0x03 RemoveSubtree {node_id}
       Op 0x04 MoveNode {node_id, new_parent, new_order}
-      Op 0x05 SetStyle {node_id, style_id}
-      Op 0x06 SetText {node_id, text_ref, metrics?}  // 文本/度量可单独 intern
+      Op 0x05 SetStyle {node_id: varint, style_id: varint}   // changed_mask 不入 wire：内核按 §4 位表从旧/新 CompiledStyle 权威计算
+      Op 0x06 SetText {node_id: varint, text_ref: varint, metrics?}  // 文本/度量可单独 intern
       Op 0x07 SetChildrenOrder {parent_id, count, child_ids...}
-      Op 0x08 Invalidate {kind u8, node_id?}         // 显式失效标记
+      Op 0x08 Invalidate {kind u8, node_id?}         // 显式失效标记（Style 的 changed_mask 仍由内核派生）
       Op 0x09 UpsertStyle {style_id, CompiledStyle}
       Op 0x0A UpsertText {text_id, bytes, metrics}
-      Op 0x0B Reset {}
-      Op 0x0C FullResync { ...完整 Full 负载... }     // 自愈：JS 检测版本/ID 不一致时触发
+      Op 0x0B Reset {}                               // 仅可为 Delta 唯一 op；下一帧必须 Full
+      Op 0x0C RESERVED (FullResync 已废除，不得出现；自愈唯一入口为 FrameKind::Full=0)
 ```
+**Full 帧 ID 空间与校验（唯一口径，替代旧「清空 Session 重建 ID 表」表述）**
+- `tree_key` 定义 NodeId 命名空间；Full 不清空/不重编 JS NodeId：内核保留该 tree_key 的 `id_high_water`，以快照 `NodeRecord.node_id` 原值建表，快照中缺失的旧 live ID 置墓碑；`parent_id=0xFFFF_FFFF` 仅用于根节点，根由 `root_ids` 校验；`0xFFFF_FFFF` 不得作为 `node_id`，`0` 非法。
+- 合法性：快照内 `node_id` 不得重复；每个节点必须从某个 `root_id` 恰好可达一次（无环、无孤儿、无多重父）；未在 `parent_id` 出现的根须与 `root_ids` 集合/顺序一致；同父兄弟按 `order` 升序、同 `order` 按 NodeId 升序为稳定 tie-break。
+- 已知 `tree_key` 的 Full：快照 ID ∈ (旧 live 集合 ∪ 新分配 ID `> id_high_water`)；其他（墓碑或未分配但 `<= id_high_water`）→ `protocol_error=2`；新 `id_high_water = max(旧 high_water, 快照最大 NodeId)`（单调不减）。未知 `tree_key` 的 Full：建立新命名空间，`id_high_water = max(snapshot NodeId)`。空树（`root_count=0`）允许并清除全部 live 槽。
+- 任一校验失败/ID 冲突：返回 `status=2(protocol_error)`、输出 sections 全空，会话置不可继续 Delta；JS 只能以同一 `tree_key` 与现存 live NodeId 发 Full 自愈（新增节点取 `> high_water`）。`Reset` 语义见 §3。
+
 节点记录不携带 `path`；标签用 `TagId` intern（内置常见 tag 枚举 + 自定义字符串表）；`style/line-height/measure` 分离（measure 属于文本/字体度量，变化走 `SetText` 或 `UpsertText`）。
 
 **输出帧（`result_ptr()` 指向同一缓冲）**
 ```
-Header: magic "LKO2" | version u16=2 | status u8 (0=ok,1=resync_needed,2=protocol_error) | frame_id u32 | flags u8 (bit0=full_snapshot)
-stats: cache_hits varint, cache_misses varint, invalidated_nodes varint, reflow_nodes varint
+Header: magic "LKO2" | version u16=2 | status u8 (0=ok,1=resync_needed,2=protocol_error) | frame_id u32 | flags u8 (bit0=full_snapshot; bits1..7=0)
+stats: cache_hits varint, cache_misses varint, invalidated_nodes varint, reflow_nodes varint, template_hits varint, template_misses varint, template_entries varint, template_bytes varint
 if full_snapshot:
-  box_count + all BoxDelta; line_count + all LineDelta
+  box_count: varint; boxes: [BoxDelta ...]       // 全部 live 节点，NodeId 升序
+  line_count: varint; lines: [LineDelta ...]     // 全部 live 节点（无行 line_count=0），NodeId 升序
 else:
-  removed_ids: count + [u32]
-  changed_boxes: count + [ BoxDelta { node_id u32, change_flags u8 (rect/content/order), rect[4] f32 (按 flags 省略?), content[4] f32 } ]
-  changed_lines: count + [ LineDelta { node_id u32, lines_rev u32, count, [LineBox{start,end:varint; x,width,baseline:f32}] } ]
+  removed_count: varint; removed_ids: [varint NodeId ...]             // NodeId 升序
+  changed_boxes_count: varint; changed_boxes: [BoxDelta ...]          // 仅变化节点，NodeId 升序
+  changed_lines_count: varint; changed_lines: [LineDelta ...]         // 仅变化节点，NodeId 升序
+
+BoxDelta {
+  node_id: varint NodeId,      // 1..=0xFFFF_FFFE
+  flags: u8,                   // bit0 RECT_CHANGED, bit1 CONTENT_CHANGED; bits2..7 必须为 0
+  rect: [f32; 4],              // 永远必发（小端 IEEE-754 bits）
+  content: [f32; 4]            // 永远必发
+}                              // node_id + flags + 32B；无按 flags 省略字段
+
+LineDelta {
+  node_id: varint NodeId,
+  lines_rev: u32 LE,           // 每节点单调行盒修订（Full 为条目值；Delta 变化时递增）
+  line_count: varint,
+  lines: [LineBox { start: varint, end: varint, x: f32, width: f32, baseline: f32 } ...]
+}
 ```
-- `BoxDelta` 只对与上一帧快照 `last_box[NodeId]` 有差异（rect/content 任一 bit 不同）的节点输出；同时回传 `changed_lines` 仅覆盖行盒内容/几何变化的节点；无变化节点零输出。
-- 顺序：按 `NodeId` 升序 / preorder 稳定排序，便于 JS 侧顺序回写与差分校验。
-- 错误/自愈：内核返回 `status=1(resync_needed)` 时 JS 立即发 `Full` 帧重建 Session/缓存；不清空渲染（上一帧盒保留）。
+- **`BoxDelta` 唯一口径（解决必发/省略矛盾）**：Full 输出全部 live 节点；Delta 仅输出 `last_box[NodeId]` 不存在或 rect/content 任一 bit 有变化的节点；无变化节点零输出。`rect[4]` 与 `content[4]` **永远必发、不得按 flags 省略**（flags 仅分类，不参与长度解析）；Full 条目 `flags=0x03`，Delta `flags` 非零；`order` 不再是 BoxDelta 字段（兄弟顺序由 Structure ops/NodeRecord.order 承载，盒输出不携带 order）。
+- **`changed_lines` 唯一口径**：Full 含全部 live 节点（无行 `line_count=0`）；Delta 仅含行盒列表（start/end 与 f32 bits）与上次成功应用快照有变化的节点（含由有行变无行的 `line_count=0` 清除）。`lines_rev` 每节点自 0 起单调递增，仅当本帧输出行变化时递增；JS 保存每节点最后 `lines_rev`，收到 `<=` 已存值（重复/滞后）忽略。`removed_ids` 与同帧 `changed_boxes/changed_lines` 不得重叠；所有 section 按 NodeId 升序，节点内行按行序；Full 与 Delta 的 section 排序一致。
+- 错误/自愈：`status=1(resync_needed)` 或 `status=2(protocol_error)` 时输出 sections 全空（count 均为 0），不得部分应用；JS 保留上一帧绘制，立即以**同一 tree_key 与现存 live NodeId**发 `FrameKind::Full`（不复位 NodeId、不重建 JS 映射；保留版本匹配的 TemplateCache、清除该 tree_key 的 NodeSlot/子树缓存）。`Reset` 不用于自愈。
 
 **ABI 变更（Step 2 落地）**
 - 保留 `alloc(len) / result_ptr()`；删除 `layout_len / layout_session_len / layout_delta_len`；新增 `kernel_step(ptr,len) -> usize`（或 `kernel_step_len` 命名，与 JS 同步）。
-- `wasm-kernel.js` 负责 Uint8Array 编码/解码、FrameId、StyleTable/NodeId 缓存、Resync；本步不动。
+- `src/layout/wasm-kernel.js`（Step2 新建）负责 Uint8Array 编码/解码、FrameId、StyleTable/NodeId 缓存、Resync 与探针计时；过渡期保留 boot.js 内旧 JSON wrapper 作 v1 回退。
 
 ## 8. 与现有算法/代码的接缝
 
@@ -220,7 +271,7 @@ else:
 | `ordered_nodes_owned`（HashMap+preorder 重建） | `lib.rs` | NodeSlot 兄弟数组有序维护，无 HashMap 重建 |
 | `path` 字符串作为身份/缓存键/输出键 | `input.rs`/`lib.rs`/layout 输出 | `NodeId`；path 仅供 oracle/调试映射 |
 | `rust-backend.js` 每帧全树遍历签名 + `styleFor` 字符串表 | `src/layout/rust-backend.js` | JS MutationObserver + StyleCompiler/二进制编码（Step 2 同步改） |
-| `wasm-kernel.js` JSON.stringify/parse | `src/layout/wasm-kernel.js`（本步不动） | 二进制编解码 + Frame/Resync |
+| `wasm-kernel.js` JSON.stringify/parse | Step2 新建 `src/layout/wasm-kernel.js`（旧 wrapper 过渡期保留） | 二进制编解码 + Frame/Resync/探针 |
 | `serde_json::Value` 节点样式透传 | `input::Node.style` | `StyleId` + `CompiledStyle`（仅 oracle/旧路径保留 Value） |
 
 **保留但降级**
@@ -255,11 +306,11 @@ pub trait LayoutDriver {
     fn bootstrap(&mut self, base: &[Node], viewport: &Viewport) -> Snapshot;
     fn apply(&mut self, mutation: &Mutation) -> Option<DeltaOut>; // v1 骨架返回 None(用全量结果), v2 返回增量盒
 }
-pub struct EquivalenceHarness { pub seed: u64, pub steps: usize }
+pub struct EquivalenceHarness { pub master_seed: u64, pub cases: u32, pub max_steps: u32 }
 // 每个用例: (base_scene, [Mutation]) → full oracle snapshot vs delta driver accumulated snapshot → exact_compare
 ```
 - 比较函数必须 **bit-exact**（`f32::to_bits`；禁止 epsilon），这样才能捕获运算顺序/缓存平移带来的 1 ULP 差。
-- 变异生成器（确定性 seed，PCG/xorshift64）：每个用例 1..N 步；支持任意组合（本步落 10 例单步/小序列，后续扩到随机 100+ 步与随机样式/文本）。
+- 变异生成器（Step2 冻结）：SplitMix64 PRNG + 固定 10 类/变体表，每个用例 `1..=max_steps` 步；`Step2bAcceptance` 配置 64 例、最后一例强制 128 步（满足 100+ 步要求）；Step1 已落 10 例具名单步变异保持为固定回归基线。
 - 失败产物：打印 seed、步骤序号、mutation 列表、首个差异 NodeId/path、两端的 rect/content/lines bits，便于复现。
 
 **Step 1 已落 10 例变异（`src/v2_equiv.rs`）**
@@ -274,6 +325,30 @@ pub struct EquivalenceHarness { pub seed: u64, pub steps: usize }
 9. `insert_child`：结构新增子节点（upsert）
 10. `remove_child`：结构删除子树（remove）及 `reorder` 兄弟顺序（`orderIndex` 交换）
 
+**随机变异生成器（Step2 冻结，唯一算法）**
+1. **PRNG（SplitMix64）**：`state: u64` 初始化为 `case_seed`；`next_u64()` 精确为：
+   ```rust
+   state = state.wrapping_add(0x9E3779B97F4A7C15);
+   let mut z = state;
+   z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+   z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+   z ^ (z >> 31)
+   ```
+   `below(n) = next_u64() % (n as u64)`（n>0，无拒绝采样）；测试向量：`SplitMix64::new(0).next_u64() == 0xE220A8397B1DCDAF`，第二次 `0x6E789E6AA1B965F4`。
+2. **用例流与步数**：`case_seed(i) = master_seed ^ (((i as u64) + 1).wrapping_mul(0x9E3779B97F4A7C15))`；先抽步数：`steps = if i + 1 == cases { max_steps } else { 1 + (below(max_steps as u64) as u32) }`。配置常量：`CiSmoke{cases:16, max_steps:32, master_seed:0xB18_2026_1217}`，`Step2bAcceptance{cases:64, max_steps:128, master_seed:0xB18_2026_1217}`。每步先 `kind = below(10)`，再 `variant = below(VARIANTS[kind].len())`；每步只消耗这 2 次 `next_u64()`。
+3. **基础场景与 10 类变体表**：基础场景固定为 `src/v2_equiv.rs::base_scene()`；kind 0..9 依次对应 `style_width, style_height, box_edges, flex_row_gap, flex_column, grid_three_col, hide_child, text_metrics_change, insert_child, remove_child_and_reorder`；未被变体提及的字段保持基础场景/当前累计状态：
+   - `style_width`：`body.width = [360, 384, 420, 456, 520, 560][variant]` px。
+   - `style_height`：`body.height = [240, 280, 320, 360, 400, 440][variant]` px。
+   - `box_edges`：四组 `(paddingTop, paddingRight, paddingBottom, paddingLeft, borderTopWidth, borderRightWidth, borderBottomWidth, borderLeftWidth, marginTop, marginLeft)`：`(4,4,4,4,1,1,1,1,4,4)`、`(10,8,10,8,3,2,3,2,12,6)`、`(0,2,0,2,1,1,1,1,0,0)`、`(6,6,12,6,2,1,2,1,8,4)`（px，作用于 `body/box`）。
+   - `flex_row_gap`：`body/box` 置 `display:flex; flexDirection:row; alignItems:stretch; columnGap=[0,4,8,12,16,24][variant]` px。
+   - `flex_column`：`body/box` 置 `display:flex; flexDirection:column; rowGap=[0,4,8,12,16,24][variant]` px。
+   - `grid_three_col`：`body/box` 置 `display:grid; gridTemplateColumns:repeat(3,1fr); columnGap=[0,4,6,8,12,16][variant]` px。
+   - `hide_child`：目标 `[body/box/leaf1, body/box/leaf2, body/box/leaf3][variant % 3]`；当前 `display != none` 则置 `display:none`，否则恢复 `display:block`。
+   - `text_metrics_change`：`body/label` 取四组 `(fontSize, lineHeight, width, text)`：`(15,20,36,"ABD")`、`(18,24,54,"ABE")`、`(12,16,30,"ABF")`、`(20,28,48,"ABG")`；同步 `trimWidth=width`、`advances=[width/3.0; 3]`、`normalLineHeight=lineBoxHeight=lineHeight`、`lineAscent=lineHeight*0.6`、`ascent=lineAscent`、`descent=lineHeight-lineAscent`（inline[0] 与 textMetrics/fontMetrics 同步；text 替换原 3 字符）。
+   - `insert_child`：四组 `(parent, width, height)`：`(body/box,80,24)`、`(body/box,48,20)`、`(body,100,30)`、`(body,64,16)`；新节点 path=`<parent>/gen_<case_idx>_<step_idx>`，`orderIndex`=当前父子女数（追加），`display:block; box-sizing:border-box; margin:0`；NodeId 由驱动器按单调分配器分配（oracle 映射 path↔id）。
+   - `remove_child_and_reorder`：先按 `[body/box/leaf1, body/box/leaf2, body/box/leaf3][variant % 3]` 选目标，存在则删除（不存在则跳过删除）；再对 `body/box` 当前子女按 `(order, NodeId/path)` 排序，若 ≥2 取 `k = below(len)`、`l = (k + 1 + below(len - 1)) % len`，交换两者 `orderIndex`（此处 `below` 在上述两次抽取后继续消耗 RNG）。
+4. **失败诊断**：必须输出 `master_seed, case_idx, step_idx, rng_state_before_step, kind, variant, mutation list` 与首个差异 NodeId/path、两端 rect/content/lines bits；`rng_state_before_step` 是抽取该步 `kind` 前的 `state` 值，可单步重放。验收测试：`src/v2_equiv.rs` 中 `splitmix64_known_vectors`、`mutation_generator_reproducible`、`random_equivalence_ci_smoke`（16 例）、`random_equivalence_step2b_acceptance`（64 例，含 128 步末例；可 `#[ignore]` 由 Step2b 验收门显式跑）；失败样例注入 1-bit 差异断言诊断字段。
+
 > Step 1 骨架以当前 v1 公开语义跑通：全量 oracle `layout::run_nodes` vs 会话增量路径（`apply_delta` + `run_nodes`）逐盒/逐行 bit 全等；Step 2 只需把 `DeltaDriver::apply` 接到 v2 二进制 `kernel_step` 与累积 `OutDelta`。
 
 ## 10. 分步落地与验收
@@ -287,6 +362,27 @@ pub struct EquivalenceHarness { pub seed: u64, pub steps: usize }
 | Step 2d | 删除旧 JSON ABI/DeltaRequest/ordered_nodes_owned/全树签名；JS/wasm 切换 v2；保留 Full 帧自愈 | conformance 160/160、dynamic 门全绿、性能验收（deck/battle 内核段 A/B） |
 
 **回退口径**：Step 1 按分支 revert；Step 2 协议切换前保留 JS 侧 v2 开关（默认走全量帧自愈；异常返回 `resync_needed` 自动 Full 重算），验证通过后删开关与旧协议。
+
+## 11. Step2 前设计冻结补遗总表与性能侧对齐（QA 5 项）
+
+### 11.1 QA 5 项唯一口径与验收落点
+| # | 风险/议题 | 唯一推荐定义（详见） | 字节级格式/位表落点 | 验收用例落点（Step2 计划） |
+|---|---|---|---|---|
+| 1 | BoxDelta 必发/省略矛盾 | `changed_boxes` 固定 `node_id varint + flags u8 + rect[4] + content[4]`；rect/content 永远必发不省略；Full 含全部 live、Delta 仅变化；NodeId 升序；删除 `order` 标志 | §7 输出帧（33B+varint id；flags bit0/bit1）；LineDelta 固定字段与 `lines_rev` | `layout-kernel/tests/v2_protocol_freeze.rs`：定长解析/Full-Delta 集合/清行/排序/截断；`v2_equiv.rs` 累积快照比较 |
+| 2 | changed_mask 位定义缺失 | `changed_mask: u16` 10 位表（`STYLE_ALL=0x03FF`）；内核从旧/新 `CompiledStyle` 权威计算，不入 SetStyle wire | §4 位表；`SetStyle{node_id varint, style_id varint}` 不变 | `v2_protocol_freeze.rs`：逐字段 toggle↔位、旧/新 diff、保留位、paint-only 忽略、继承/容器传播 |
+| 3 | Full 帧 ID 空间冲突 | JS 独占 NodeId（`1..=0xFFFFFFFE`）；Full 保留同 `tree_key`/live NodeId 与 `id_high_water`；只接受旧 live ∪ `>high_water`；墓碑/未分配 `<=high_water` 报错；Reset 唯一 op 且下一帧 Full；warm 独立 tree_key；废除 Op 0x0C | §3 ID 生命周期、§7 Full 校验与 `Reset`/`0x0C RESERVED` | `v2_protocol_freeze.rs`：fresh/sparse、resync 保留与墓碑拒绝、低 ID 新节点拒绝、Reset 顺序、warm 隔离、重复/孤儿/环 |
+| 4 | float_env 变长键语义 | 相对内容盒原点、`side`+4×bits；过滤 `bottom_rel<=0`；NaN/Inf 或 >64 → UNUSABLE；排序去重；规范字节与 TemplateKey 共用 | §6 规范字节（`count varint` + 17B/项，空 `0x00`） | `v2_protocol_freeze.rs`：排序无关/重复折叠/平移键等价/边界/超限/非有限；`v2_equiv.rs` 浮动变异+缓存命中；#148 类 conformance |
+| 5 | 变异生成器算法未定 | SplitMix64 固定常量与向量；`case_seed(i)`/步数规则（末例=max_steps）；`kind=below(10)`、`variant=below(len)` 查固定变体表；诊断含 `rng_state_before_step` | §9 算法（非 wire）；PRNG 测试向量 `0xE220A8397B1DCDAF`/`0x6E789E6AA1B965F4` | `v2_equiv.rs`：`splitmix64_known_vectors`、`mutation_generator_reproducible`、`random_equivalence_ci_smoke`（16 例≤32 步）、`random_equivalence_step2b_acceptance`（64 例，末例 128 步）；`tools/runtime-layout.mjs --all` |
+
+### 11.2 与性能侧设计对齐（`.team/work/perf/B18-kernel-v2-perf-design.md` 13:10 版）
+- **I1**：Step2 新建 `src/layout/wasm-kernel.js` 作为唯一二进制 ABI/FrameId/resync/计时与 `__typoraKernelV2Probe` 收集层；`boot.js:328–357` 仅薄调用；§2/§7/§8 中 `wasm-kernel.js` 按新建模块理解。
+- **I5/I8/I9/I14**：采用内核跨会话 `TemplateCache`（不采用 JS WarmSeed blob）；输入头 flags `0x01=FRAME_WARM_TEMPLATE`、`0x02=FRAME_DISABLE_TEMPLATE`；Op `0x0D TemplateMark{node_id varint, template_id varint}`，warm Full 帧带 trailing template_marks 段；`0x0E` 保留；TemplateKey 复用 §6 约束位（含 `float_env` 规范字节）+ `engine_rev/font_metrics_rev/style_schema_rev`（u32）全字节/逐 bit 比较；LRU 上限 512 条/2MB；输出 stats 已列 `template_*`。
+- **I7/I16/I17**：`TextMetricsRecord` 按已确认接口冻结（f32 原始 bits；opt_mask 表示 Option；`advances` varint count+f32[]；`width/ascent/descent/strutAscent/normalLineHeight?/naturalLineHeight?/xHeight/lineAscent/lineBoxHeight?/trimWidth?/firstLine?` + `FontMetricsRecord`）；`metricsRev` 与 `fontMetricsRev` 同计数器；TextId 为 JS 内容寻址分配的不透明 u32；`TextBatch.begin/prefetch/finalize` 两阶段钩子预留，`TextRegistry.preload(entries)` 接口冻结（实现按 Chief 挂起）。
+- **I11**：过渡开关 `__typoraKernelV2`（默认关；A2=true）/ `__typoraDisableKernelV2`（true 强制 v1，优先级更高；Step2d 后 A1=true）；预热/模板开关 `__typoraDisablePrewarm`/`__typoraDisableTemplateCache`；status=1/2 由 `wasm-kernel.js` 用同 tree_key/NodeId 发 Full 自愈（§7），保留上一帧不黑屏，重复 protocol_error 可按开关回退 v1。
+- **I10/I12/I13/I15**：输出 `changed_boxes/changed_lines/removed_ids/full_snapshot` 契约与 JS 应用语义按 §7 固定；stats 字段只增不改；随机变异 `Step2bAcceptance` 64 例含 128 步满足 100+ 步；其余 I4/I6 映射与 §4/§7 一致（Style 无需 wire mask），无新增分歧。
+
+### 11.3 与性能侧唯一待 Chief 裁决项（不自行扩散）
+- **输出字节预算张力（I10 vs 性能设计 §2.2 目标）**：`BoxDelta` 固定必发 `rect[4]+content[4]`=32B（另 `node_id` varint 1–2B + `flags` 1B），deck 308 新节点仅 `changed_boxes` 即 308×(34–35B)=10,472–10,780B ≈10.2–10.5KiB（10.5–10.8KB，另加 `changed_lines`/stats），高于性能设计 §2.2 的「输出 ≤10KB」目标；即使采用按位省略，新节点 rect/content 也都变化，理论下限相同，故不以有歧义省略规则换字节。建议保持本协议固定必发，由性能侧原型实测后按 §2.2「原型实测后按数据校准、不静默放宽」校准目标（或另案采用帧压缩，不在本单扩散）。请 Chief/性能侧确认。
 
 ## 附录 A：Step 1 模块拆分清单（`layout-kernel/src/layout/`）
 
