@@ -182,6 +182,58 @@ test("elixir 型（布局源与纯绘制源都在 scope 内）：仅刷新变化
   assert.equal(next.liveCount, 1);
 });
 
+
+test("elixir 进位边界（同 scope 两个纯绘制源同时变化）：只保留最后源为 live，seg 不扩大，次帧 0 重建", () => {
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  const h = makeHarness();
+  // 把 active 移进 scope，并在其后追加 active2（模拟圣水条两条相邻 <i> 的 --p 同时变化）
+  const moveIntoScope = (node) => {
+    h.root._children.splice(h.root._children.indexOf(node), 1);
+    h.root.childNodes.splice(h.root.childNodes.indexOf(node), 1);
+    h.scope._children.push(node);
+    h.scope.childNodes.push(node);
+    node.parentElement = h.scope;
+  };
+  moveIntoScope(h.active);
+  const active2 = {
+    nodeType: 1, tagName: "I", className: "", layout: { x: 140, y: 120, w: 80, h: 12 },
+    childNodes: [], _children: [], _computed: { ...BASE, backgroundColor: "rgb(50, 60, 70)" },
+    parentElement: h.scope
+  };
+  h.scope._children.push(active2);
+  h.scope.childNodes.push(active2);
+  h.styles.set(active2, active2._computed);
+  const { frame3 } = warmSteady(h, [h.active]);
+  assert.equal(frame3.liveCount, 1, "稳态 live 1（active）");
+  const steadySegments = frame3.segCount;
+  // 进位帧：active 与 active2 同时为纯绘制源（都带 --p 样式变化），label 文本布局变化
+  h.label.layout = { x: 10, y: 10, w: 112, h: 24 };
+  h.label.lines = [{ start: 0, end: 6, text: "ABCDEF", x: 10, baseline: 26, width: 96 }];
+  h.textNode.textContent = "ABCDEF";
+  h.label._paintSource = true;
+  h.label.dirty = { paint: true };
+  h.active._paintSource = true;
+  h.active.dirty = { paint: true };
+  active2._paintSource = true;
+  active2.dirty = { paint: true };
+  const scoped = h.painter.paint(h.root, {
+    layoutDirty: true, treeDirty: true,
+    layoutScopes: [h.scope],
+    paintSources: [h.active, active2, h.label],
+    layoutSourceNodes: [h.label]
+  });
+  assert.equal(scoped.liveCount, 1, "同 scope 多纯绘制源只保留最后源进入 live，不扩成 2");
+  assert.ok(scoped.segCount <= steadySegments, "分段数不扩大（live 不膨胀）");
+  assert.ok(scoped.runBuilds >= 1 && scoped.runBuilds <= 2, "仅重建受影响静态段");
+  // 下一帧只剩最后源 active2 是纯绘制源（与边界帧 live 相同）→ 0 重建
+  active2._paintSource = true;
+  active2.dirty = { paint: true };
+  const next = h.painter.paint(h.root, { treeDirty: true, paintSources: [active2] });
+  assert.equal(next.liveCount, 1);
+  assert.equal(next.segCount, scoped.segCount, "次帧分段与边界帧一致");
+  assert.equal(next.runBuilds, 0, "次帧分段/live 一致，应 0 重建");
+});
+
 test("回退开关 __typoraDisableScopedIncrementalRefresh=true 复现旧路径：scope 外纯绘制源触发 fullCollect，次帧再重建", () => {
   globalThis.__typoraDisableScopedIncrementalRefresh = true;
   try {

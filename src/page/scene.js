@@ -875,6 +875,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return true;
     };
 
+    const isAttachedToRootNode = (node) => {
+      let current = node;
+      while (current && current !== root) current = current.parentElement;
+      return current === root;
+    };
+
     const itemOfNodeWithAncestors = (node) => {
       let cursor = node;
       while (cursor) {
@@ -893,8 +899,13 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (item._textPass) set.add(item._textPass);
     };
 
+    const incStack = [];
     const addSubtreeItems = (set, node) => {
-      const stack = [node];
+      const kids = node._children || node.children;
+      if (!kids || !kids.length) return;
+      const stack = incStack;
+      stack.length = 0;
+      stack.push(node);
       while (stack.length) {
         const cur = stack.pop();
         for (const kid of cur._children || cur.children || []) {
@@ -908,143 +919,250 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
     };
 
+    // B15 Gate 1 方案A：增量路径复用 scratch，避免每帧分配 Set/数组造成 GC 抖动；
+    // previousLiveItems 记录上一帧 live 集，live 未变时无需重复扫描 runCache 做 dropRunsContaining(live)。
+    const incLayoutSet = new Set();
+    const incScopeSet = new Set();
+    const incLive = new Set();
+    const incFullRefresh = new Set();
+    const incTextOnly = new Set();
+    const incStaticChanged = new Set();
+    const incLightText = new Set();
+    const incPaintNodes = [];
+    const incPaintItems = [];
+    const incPaintTextOnly = [];
+    const incPaintOwners = [];
+    const incScopeRecords = [];
+    const incScopeStack = [];
+    const incLastSourceByScope = new Map();
+    let previousLiveItems = [];
+
     /**
      * B15 Gate 1：局部布局帧的增量刷新（回退开关 __typoraDisableScopedIncrementalRefresh）。
      *
      * 旧 recollectScopes 对 scope 内全部 existing item 逐个 refreshItem + removed.add，
      * 且局部布局帧 liveItemsThisFrame 保持 null，导致静态段 14↔11 翻转、整段 run 缓存失效。
      * 这里：
-     *  - 只对真正变化的 item（几何移动 / 布局源命中的 item）refreshItem 并丢弃其所在静态段；
+     *  - 只对真正变化的 item（几何移动 / 布局源命中的 item）刷新并丢弃其所在静态段；
      *  - 未变 item 保留对象身份、几何与所在静态段；
-     *  - 纯绘制源（tracked paintSources 中非布局源）沿用 treeDirty 分支语义（live/fullRefresh/textOnly），
-     *    使局部布局帧的 live 集合与普通帧一致（稳态 seg=14 不翻转）。
+     *  - 纯绘制源（tracked paintSources 中非布局源）沿用 treeDirty 分支语义（live/fullRefresh/textOnly）；
+     *    同一 layout scope 内多个纯绘制源同时变化（圣水进位帧两条 --p 条）时，只让最后一个源进入 live，
+     *    其余源静态刷新并丢段——live 不膨胀（2 不扩成 4）、seg 不翻转（14 不扩成 16），
+     *    下一帧（仅最后源仍是源）分段与缓存完全一致、次帧零重建。
+     *  - 布局源命中但几何/样式均未变的 item 只 refreshTextPlan（轻量刷新），几何移动才 full refreshItem。
      * 返回 null 表示不满足安全条件，调用方回退旧路径（与旧实现逐字节等价）。
      */
     const recollectScopedIncremental = (scopes, tracked, layoutSourceNodes) => {
+      const probe = globalThis.__typoraScopedRefreshProbe;
+      const probeT0 = probe ? performance.now() : 0;
       if (!Array.isArray(tracked) || !tracked.length) return null;
       if (!Array.isArray(layoutSourceNodes)) return null;
-      const attachedToRoot = (node) => {
-        let current = node;
-        while (current && current !== root) current = current.parentElement;
-        return current === root;
-      };
-      if (items.some((item) => !attachedToRoot(item.node))) return null;
-      const layoutSet = new Set();
-      for (const node of layoutSourceNodes) if (node) layoutSet.add(node);
-      const scopeSet = new Set();
-      const scopeNodesList = [];
+      if (items.some((item) => !isAttachedToRootNode(item.node))) return null;
+      incLayoutSet.clear();
+      for (const node of layoutSourceNodes) if (node) incLayoutSet.add(node);
+      incScopeSet.clear();
+      incScopeRecords.length = 0;
       for (const scope of scopes) {
         if (!scope || scope === root) return null;
-        scopeSet.add(scope);
-        const nodes = new Set();
-        const walk = (node) => {
-          if (!isElement(node)) return;
-          nodes.add(node);
-          for (const kid of node._children || node.children || []) walk(kid);
-        };
-        walk(scope);
-        let missingVisible = 0;
+        incScopeSet.add(scope);
         const existing = [];
-        for (const node of nodes) {
+        let missingVisible = 0;
+        const stack = incScopeStack;
+        stack.length = 0;
+        stack.push(scope);
+        while (stack.length) {
+          const node = stack.pop();
+          if (!isElement(node)) continue;
           const item = itemByNode.get(node);
-          if (item) { existing.push(item); continue; }
-          const geometry = boxOf(node);
-          const style = styleOfNode(node);
-          if (geometry && geometry[2] > 0 && geometry[3] > 0
-            && String(style.display || "block") !== "none"
-            && String(style.visibility || "visible") !== "hidden") missingVisible += 1;
+          if (item) existing.push(item);
+          else {
+            const geometry = boxOf(node);
+            const style = styleOfNode(node);
+            if (geometry && geometry[2] > 0 && geometry[3] > 0
+              && String(style.display || "block") !== "none"
+              && String(style.visibility || "visible") !== "hidden") missingVisible += 1;
+          }
+          for (const kid of node._children || node.children || []) stack.push(kid);
         }
         if (missingVisible || !existing.length) return null;
-        scopeNodesList.push({ nodes, existing });
+        incScopeRecords.push(existing);
       }
       const isUnderScope = (node) => {
         let cursor = node && node.nodeType === 3 ? node.parentElement : node;
         while (cursor) {
-          if (scopeSet.has(cursor)) return true;
+          if (incScopeSet.has(cursor)) return true;
           cursor = cursor.parentElement;
         }
         return false;
       };
-      for (const node of layoutSet) if (!isUnderScope(node)) return null;
-      const paintSources = [];
+      for (const node of incLayoutSet) if (!isUnderScope(node)) return null;
+      const textOnlyEnabled = globalThis.__typoraDisableTextOnlySceneRefresh !== true;
+      incPaintNodes.length = 0;
+      incPaintItems.length = 0;
+      incPaintTextOnly.length = 0;
+      incPaintOwners.length = 0;
       for (const node of tracked) {
         if (!node) continue;
-        if (layoutSet.has(node)) continue;
+        if (incLayoutSet.has(node)) continue;
         if (!isElement(node)) return null;
         if (!(node._paintSource || node._styleAffectedSource)) continue;
         let attached = node;
         while (attached && attached !== root) attached = attached.parentElement;
         if (attached !== root) continue;
-        if (!itemByNode.has(node)) return null;
-        paintSources.push(node);
-      }
-      const textOnlyEnabled = globalThis.__typoraDisableTextOnlySceneRefresh !== true;
-      const live = new Set();
-      const fullRefresh = new Set();
-      const textOnly = new Set();
-      for (const node of paintSources) {
         const item = itemByNode.get(node);
-        if (node._paintTextSource && textOnlyEnabled && !(node.dirty && node.dirty.layout)) {
+        if (!item) return null;
+        const textOnly = node._paintTextSource && textOnlyEnabled && !(node.dirty && node.dirty.layout);
+        if (!textOnly) {
+          if (node.dirty && node.dirty.layout) return null;
+          const style = styleOfNode(node);
+          const hidden = String(style.display || "block") === "none" || String(style.visibility || "visible") === "hidden";
+          if (hidden) return null;
+          if (!item.positioned && isPositioned(style)) return null;
+        }
+        let owner = null;
+        let cursor = node;
+        while (cursor) {
+          if (incScopeSet.has(cursor)) { owner = cursor; break; }
+          cursor = cursor.parentElement;
+        }
+        incPaintNodes.push(node);
+        incPaintItems.push(item);
+        incPaintTextOnly.push(textOnly);
+        incPaintOwners.push(owner);
+      }
+      incLastSourceByScope.clear();
+      for (let i = 0; i < incPaintOwners.length; i += 1) {
+        const owner = incPaintOwners[i];
+        if (owner) incLastSourceByScope.set(owner, i);
+      }
+      incLive.clear();
+      incFullRefresh.clear();
+      incTextOnly.clear();
+      incStaticChanged.clear();
+      incLightText.clear();
+      let excludedPaint = 0;
+      for (let i = 0; i < incPaintNodes.length; i += 1) {
+        const node = incPaintNodes[i];
+        const item = incPaintItems[i];
+        const owner = incPaintOwners[i];
+        const kept = !owner || incLastSourceByScope.get(owner) === i;
+        if (incPaintTextOnly[i]) {
           const textItem = item._textPass || item;
-          live.add(textItem);
-          textOnly.add(textItem);
+          if (kept) { incLive.add(textItem); incTextOnly.add(textItem); }
+          else { incStaticChanged.add(textItem); incLightText.add(textItem); excludedPaint += 1; }
           continue;
         }
-        if (node.dirty && node.dirty.layout) return null;
-        const style = styleOfNode(node);
-        const hidden = String(style.display || "block") === "none" || String(style.visibility || "visible") === "hidden";
-        if (hidden) return null;
-        if (!item.positioned && isPositioned(style)) return null;
-        addItemAndPass(live, item);
-        addItemAndPass(fullRefresh, item);
-        addSubtreeItems(live, node);
-        addSubtreeItems(fullRefresh, node);
+        if (kept) {
+          addItemAndPass(incLive, item);
+          addItemAndPass(incFullRefresh, item);
+          addSubtreeItems(incLive, node);
+          addSubtreeItems(incFullRefresh, node);
+        } else {
+          addItemAndPass(incStaticChanged, item);
+          addSubtreeItems(incStaticChanged, node);
+          excludedPaint += 1;
+        }
       }
-      // 应用阶段：先更新 scope 内全部 item 的几何（仅实际变化的进入刷新集）
-      const staticChanged = new Set();
-      for (const { existing } of scopeNodesList) {
+      const probeValidMs = probe ? performance.now() : 0;
+      // 应用阶段：原地比较几何（避免每 item 分配 box 数组），仅实际变化的进入刷新集
+      for (const existing of incScopeRecords) {
         for (const item of existing) {
-          const nextGeometry = boxOf(item.node) || item.geometry;
-          const nextContent = item.node.contentLayout
-            ? [item.node.contentLayout.x, item.node.contentLayout.y, item.node.contentLayout.w, item.node.contentLayout.h]
-            : nextGeometry;
-          const shifted = !sameBoxValue(item.geometry, nextGeometry) || !sameBoxValue(item.content, nextContent);
-          item.geometry = nextGeometry;
-          item.content = nextContent;
+          const box = item.node.layout;
+          let shifted = false;
+          if (box && Number.isFinite(box.x) && Number.isFinite(box.y) && Number.isFinite(box.w) && Number.isFinite(box.h)) {
+            const g = item.geometry;
+            if (g[0] !== box.x || g[1] !== box.y || g[2] !== box.w || g[3] !== box.h) {
+              item.geometry = [box.x, box.y, box.w, box.h];
+              shifted = true;
+            }
+          }
+          const contentLayout = item.node.contentLayout;
+          if (contentLayout) {
+            const c = item.content;
+            if (!c || c[0] !== contentLayout.x || c[1] !== contentLayout.y || c[2] !== contentLayout.w || c[3] !== contentLayout.h) {
+              item.content = [contentLayout.x, contentLayout.y, contentLayout.w, contentLayout.h];
+              shifted = true;
+            }
+          } else if (item.content !== item.geometry) {
+            item.content = item.geometry;
+            shifted = true;
+          }
           if (shifted) {
-            addItemAndPass(staticChanged, item);
-            addSubtreeItems(staticChanged, item.node);
+            addItemAndPass(incStaticChanged, item);
+            addSubtreeItems(incStaticChanged, item.node);
           }
         }
       }
-      for (const node of layoutSet) {
+      const markLayoutItem = (item) => {
+        if (!item) return;
+        const light = !incStaticChanged.has(item) && !item._textPass && isElement(item.node)
+          && item.style === styleOfNode(item.node)
+          && !item.node._styleSource && !item.node._styleAffectedSource;
+        addItemAndPass(incStaticChanged, item);
+        if (light) {
+          incLightText.add(item);
+          if (item._textPass) incLightText.add(item._textPass);
+        }
+      };
+      for (const node of incLayoutSet) {
         if (isElement(node)) {
           const own = itemByNode.get(node);
-          if (own) addItemAndPass(staticChanged, own);
-          addSubtreeItems(staticChanged, node);
+          if (own) markLayoutItem(own);
+          addSubtreeItems(incStaticChanged, node);
         } else {
-          addItemAndPass(staticChanged, itemOfNodeWithAncestors(node));
+          markLayoutItem(itemOfNodeWithAncestors(node));
         }
       }
-      const refreshed = new Set();
-      for (const item of live) {
-        if (textOnly.has(item) && !fullRefresh.has(item) && !staticChanged.has(item)) {
+      const probeGeoMs = probe ? performance.now() : 0;
+      let refreshFullMs = 0;
+      let refreshTextMs = 0;
+      for (const item of incLive) {
+        const r0 = probe ? performance.now() : 0;
+        if (incTextOnly.has(item) && !incFullRefresh.has(item) && !incStaticChanged.has(item)) {
           refreshTextPlan(item, item.style || styleOfNode(item.node));
+          if (probe) refreshTextMs += performance.now() - r0;
         } else {
           refreshItem(item);
+          if (probe) refreshFullMs += performance.now() - r0;
         }
-        refreshed.add(item);
       }
-      for (const item of staticChanged) {
-        if (refreshed.has(item)) continue;
-        refreshed.add(item);
-        refreshItem(item);
+      for (const item of incStaticChanged) {
+        if (incLive.has(item)) continue;
+        const r0 = probe ? performance.now() : 0;
+        if (incLightText.has(item)) {
+          refreshTextPlan(item, item.style || styleOfNode(item.node));
+          if (probe) refreshTextMs += performance.now() - r0;
+        } else {
+          refreshItem(item);
+          if (probe) refreshFullMs += performance.now() - r0;
+        }
       }
-      if (live.size) dropRunsContaining(live);
-      if (staticChanged.size) dropRunsContaining(staticChanged);
+      const probeRefreshMs = probe ? performance.now() : 0;
+      const sameLive = incLive.size === previousLiveItems.length && previousLiveItems.every((item) => incLive.has(item));
+      if (!sameLive && incLive.size) dropRunsContaining(incLive);
+      if (incStaticChanged.size) dropRunsContaining(incStaticChanged);
       cachedItems = items;
       cachedTextPlan = textPlan;
-      return live;
+      if (probe && typeof probe === "object") {
+        const end = performance.now();
+        probe.calls = (probe.calls || 0) + 1;
+        probe.last = {
+          validateMs: +(probeValidMs - probeT0).toFixed(3),
+          geometryMs: +(probeGeoMs - probeValidMs).toFixed(3),
+          refreshMs: +(probeRefreshMs - probeGeoMs).toFixed(3),
+          refreshFullMs: +refreshFullMs.toFixed(3),
+          refreshTextMs: +refreshTextMs.toFixed(3),
+          dropMs: +(end - probeRefreshMs).toFixed(3),
+          totalMs: +(end - probeT0).toFixed(3),
+          live: incLive.size,
+          liveChanged: !sameLive,
+          staticChanged: incStaticChanged.size,
+          lightText: incLightText.size,
+          fullRefresh: incFullRefresh.size,
+          excludedPaint
+        };
+      }
+      return incLive;
     };
 
     const paintStart = performance.now();
@@ -1517,6 +1635,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (clearProbe) clearProbe.fullFrames = (clearProbe.fullFrames || 0) + 1;
       }
     }
+    previousLiveItems = live ? Array.from(live) : [];
     return {
       drawn, items: items.length, texts: textPlan.length, cells: atlas.size,
       overflow: atlas.overflow, dynamic, layer: layerUsed,
