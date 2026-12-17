@@ -338,9 +338,11 @@ export function compactStyle(source, viewport, parentFontPx, rootFontPx = 16) {
   const width = Number(viewport.width) || 0;
   const height = Number(viewport.height) || 0;
   const rootPx = Number(rootFontPx) > 0 ? Number(rootFontPx) : 16;
+  // 回退开关：请求侧把 flex baseline 降级为 flex-start（旧顶对齐/最高子项语义）。
+  const baselineOff = globalThis.__typoraDisableFlexBaselineAlign === true;
   const cached = COMPACT_STYLE_CACHE.get(source);
   if (cached && cached.width === width && cached.height === height && cached.parentFontPx === parentFontPx
-    && cached.rootFontPx === rootPx) {
+    && cached.rootFontPx === rootPx && cached.baselineOff === baselineOff) {
     return cached.value;
   }
   const base = styleFor(source);
@@ -350,7 +352,11 @@ export function compactStyle(source, viewport, parentFontPx, rootFontPx = 16) {
   const usable = fontPx != null && Number.isFinite(fontPx) && fontPx > 0 ? fontPx : null;
   if (usable != null) base.fontSize = usable + 'px';
   const value = resolveViewportUnits(base, viewport, rootPx, parentFontPx);
-  COMPACT_STYLE_CACHE.set(source, { width, height, parentFontPx, rootFontPx: rootPx, value });
+  if (baselineOff) {
+    if (String(value.alignItems ?? '').trim().toLowerCase() === 'baseline') value.alignItems = 'flex-start';
+    if (String(value.alignSelf ?? '').trim().toLowerCase() === 'baseline') value.alignSelf = 'flex-start';
+  }
+  COMPACT_STYLE_CACHE.set(source, { width, height, parentFontPx, rootFontPx: rootPx, baselineOff, value });
   return value;
 }
 
