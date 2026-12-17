@@ -10,7 +10,7 @@ fn pure_percentage(text: &str) -> bool {
     }
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// 节点的内容宽按自身 min-width/max-width 夹一遍（box-sizing 语义同 layout_box）。
     /// flex 容器的 max-content 主轴贡献必须含子项 min/max 钳制，否则子项 min-width 被忽略：
@@ -76,10 +76,7 @@ impl<'a> Engine<'a> {
                         trimmed
                     }
                     InlineEntry::Element { path } => {
-                        let kid = match self.path_index.get(path.as_str()).copied() {
-                            Some(value) => value,
-                            None => continue,
-                        };
+                        let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
                         if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                             continue;
                         }
@@ -108,7 +105,7 @@ impl<'a> Engine<'a> {
         // replaced 元素（canvas/img/svg/video）没有 CSS 宽时，max-content 就是固有宽：
         // 漏了它，行内项会按 0 宽推进（svg 图标互相叠在同一起点上），
         // 弹性项里量到的宽也会是 0。盒尺寸本身由 layout_box 的 replaced 分支定，不受影响。
-        if let Some([intrinsic_w, _]) = self.nodes[index].intrinsic {
+        if let Some([intrinsic_w, _]) = self.nodes.intrinsic(index) {
             return intrinsic_w.max(0.0);
         }
         // 行内格式化上下文的 max-content 是全部行内项之和（空白段取折叠后的单个空格宽）：
@@ -121,10 +118,7 @@ impl<'a> Engine<'a> {
                     match entry {
                         InlineEntry::Text { width, .. } => total += *width,
                         InlineEntry::Element { path } => {
-                            let kid = match self.path_index.get(path.as_str()).copied() {
-                                Some(value) => value,
-                                None => continue,
-                            };
+                            let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
                             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                                 continue;
                             }
@@ -155,7 +149,7 @@ impl<'a> Engine<'a> {
             }
         }
         let mut widest = 0.0f32;
-        if let Some(metrics) = &self.nodes[index].text_metrics {
+        if let Some(metrics) = self.nodes.text_metrics(index) {
             widest = widest.max(metrics.width);
         }
         for kid in self.kids_of(index) {
@@ -200,7 +194,7 @@ impl<'a> Engine<'a> {
 
     /// 匿名网格项的最大内容宽：容器自己的文本段（裁掉首尾空白）之和。
     pub(super) fn anonymous_text_width(&self, index: usize) -> f32 {
-        match &self.nodes[index].inline {
+        match self.nodes.inline(index) {
             Some(entries) => entries
                 .iter()
                 .map(|entry| match entry {
@@ -208,7 +202,7 @@ impl<'a> Engine<'a> {
                     InlineEntry::Element { .. } => 0.0,
                 })
                 .sum(),
-            None => self.nodes[index].text_metrics.as_ref().map(|metrics| metrics.width).unwrap_or(0.0),
+            None => self.nodes.text_metrics(index).map(|metrics| metrics.width).unwrap_or(0.0),
         }
     }
 }

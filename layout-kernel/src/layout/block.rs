@@ -45,7 +45,7 @@ pub(super) fn float_line_insets(floats: &[FloatBox], cx: f32, cw: f32, top: f32,
     (left, right)
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// 普通流堆叠。返回用掉的内容高度。
     pub(super) fn block_fill(
@@ -63,7 +63,7 @@ impl<'a> Engine<'a> {
         let font_size = self.font_size_of(index, font);
         let padding = self.padding_edges(index, &style_value, cw, font_size);
         let border = self.border_edges(index, &style_value, cw, font_size);
-        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes[index].text.trim().is_empty() && !self.is_bfc_root(index);
+        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes.text(index).trim().is_empty() && !self.is_bfc_root(index);
 
         // 浮动：贴在当前流位置，按左/右并排；浮动不推进 cursor、也不撑高父盒。
         // 继承同一 BFC 祖先块已登记的浮动盒；后续普通块子盒的行盒也要按它们避让。
@@ -133,7 +133,7 @@ impl<'a> Engine<'a> {
             }
 
             // clear：换到相关浮动之下。
-            let clear = style::keyword(&kid_style, "clear", "none");
+            let clear = kid_style.keyword("clear", "none");
             if clear != "none" {
                 let clear_left = clear == "left" || clear == "both";
                 let clear_right = clear == "right" || clear == "both";
@@ -164,10 +164,10 @@ impl<'a> Engine<'a> {
                     Some(first_kid) => self.out.get(first_kid).and_then(|slot| slot.as_ref())
                         .map(|entry| entry.rect[1] + entry.rect[3] - probe.rect[1])
                         .unwrap_or(probe.rect[3]),
-                    None => match &self.nodes[kid].text_metrics {
+                    None => match self.nodes.text_metrics(kid) {
                         Some(metrics) => {
                             text_baseline = true;
-                            let measured_line_ascent = self.nodes[kid].font_metrics.as_ref()
+                            let measured_line_ascent = self.nodes.font_metrics(kid)
                                 .map(|font| font.line_ascent).unwrap_or(0.0)
                                 .max(metrics.line_ascent);
                             let base_ascent = if measured_line_ascent > 0.0 {
@@ -249,7 +249,7 @@ impl<'a> Engine<'a> {
                     _ => 0.0,
                 };
                 let x = cx + aligned + kid_margin.left;
-                match self.nodes[kid].text_metrics.clone() {
+                match self.nodes.text_metrics(kid).cloned() {
                     Some(metrics) => {
                         let child_line_height = self.line_height_of(kid, kid_font);
                         let child_ascent = if metrics.line_ascent > 0.0 {

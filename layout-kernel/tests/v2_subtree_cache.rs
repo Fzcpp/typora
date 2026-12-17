@@ -320,6 +320,13 @@ fn oracle_snapshot(tree: &str, viewport: (f32, f32), styles: &[(u32, Vec<u8>)], 
     Snapshot::from_full(&out)
 }
 
+fn assert_stats(out: &Out, label: &str, hits: u32, misses: u32, invalidated: u32, reflow: u32) {
+    assert_eq!(out.stats.cache_hits, hits, "{label}: cache_hits");
+    assert_eq!(out.stats.cache_misses, misses, "{label}: cache_misses");
+    assert_eq!(out.stats.invalidated, invalidated, "{label}: invalidated_nodes");
+    assert_eq!(out.stats.reflow, reflow, "{label}: reflow_nodes");
+}
+
 #[test]
 fn clean_boundary_hits_and_ancestors_invalidate_on_style_change() {
     let tree = "cache_style";
@@ -336,9 +343,7 @@ fn clean_boundary_hits_and_ancestors_invalidate_on_style_change() {
     ];
     let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
     assert_eq!(out.status, 0);
-    assert_eq!(out.stats.invalidated, 3, "leaf3 + card + body 失效传播，got {}", out.stats.invalidated);
-    assert!(out.stats.cache_hits >= 1, "未变的 leafB 边界应命中缓存，got {}", out.stats.cache_hits);
-    assert!(out.stats.reflow < 5, "reflow_nodes 应少于全树 5，got {}", out.stats.reflow);
+    assert_stats(&out, "clean style", 1, 2, 3, 4);
     let changed: Vec<u32> = out.boxes.iter().map(|b| b.id).collect();
     assert_eq!(changed, vec![3], "只有 leaf3 几何变化");
     snap.apply(&out);
@@ -367,8 +372,7 @@ fn text_change_hits_two_clean_boundaries_and_matches_oracle() {
     ];
     let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
     assert_eq!(out.status, 0);
-    assert_eq!(out.stats.invalidated, 3, "label5 + card + body");
-    assert!(out.stats.cache_hits >= 2, "leafA/leafB 两个边界应命中，got {}", out.stats.cache_hits);
+    assert_stats(&out, "text change", 2, 1, 3, 3);
     snap.apply(&out);
     let mut texts = scene_texts();
     texts.push((3, text3));
@@ -393,7 +397,7 @@ fn paint_only_style_change_keeps_cache_and_emits_no_boxes() {
     ];
     let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
     assert_eq!(out.status, 0);
-    assert_eq!(out.stats.invalidated, 0, "opacity 属 paint-only，changed_mask=0 不标脏");
+    assert_stats(&out, "paint only", 1, 0, 0, 1);
     assert!(out.boxes.is_empty(), "paint-only 不改几何，delta 无 changed_boxes");
     assert!(out.lines.is_empty(), "paint-only 不改行盒");
     snap.apply(&out);
@@ -408,9 +412,7 @@ fn viewport_change_clears_cache_and_matches_oracle() {
     let mut snap = Snapshot::from_full(&full);
     let out = decode(&step(&delta_frame(tree, 2, (600.0, 500.0), &[delta_op(0x01, |w| { w.f32(600.0); w.f32(500.0); w.f32(1.0); })])));
     assert_eq!(out.status, 0);
-    assert_eq!(out.stats.cache_hits, 0, "视口代际变化清空缓存");
-    assert_eq!(out.stats.invalidated, 5, "全树标脏");
-    assert!(out.stats.cache_misses >= 3);
+    assert_stats(&out, "viewport change", 0, 3, 5, 5);
     snap.apply(&out);
     let oracle = oracle_snapshot("cache_viewport_oracle", (600.0, 500.0), &scene_styles(), &scene_texts(), &scene_nodes());
     assert_eq!(snap.boxes, oracle.boxes);
@@ -429,7 +431,7 @@ fn structural_remove_and_insert_matches_oracle_with_cache() {
     let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
     assert_eq!(out.status, 0);
     assert_eq!(out.removed, vec![4]);
-    assert!(out.stats.cache_hits >= 1, "未变的 leafA 边界应命中，got {}", out.stats.cache_hits);
+    assert_stats(&out, "structural", 1, 2, 3, 4);
     snap.apply(&out);
     let mut nodes = scene_nodes();
     nodes.remove(3);
@@ -474,6 +476,8 @@ fn long_deterministic_sequence_keeps_cache_bit_exact() {
     let mut inserted: Vec<u32> = Vec::new();
     let mut total_hits = 0u32;
     let mut total_invalidations = 0u32;
+    let mut total_misses = 0u32;
+    let mut total_reflow = 0u32;
     for tick in 0..120u32 {
         let mut ops: Vec<Vec<u8>> = Vec::new();
         match tick % 6 {
@@ -542,11 +546,15 @@ fn long_deterministic_sequence_keeps_cache_bit_exact() {
         frame_id += 1;
         assert_eq!(out.status, 0, "tick {tick}: status");
         total_hits += out.stats.cache_hits;
+        total_misses += out.stats.cache_misses;
         total_invalidations += out.stats.invalidated;
+        total_reflow += out.stats.reflow;
         snap.apply(&out);
         let oracle = oracle_snapshot("cache_long_oracle", viewport, &styles, &texts, &nodes);
         assert_snapshot_matches_oracle(&snap, &oracle, &format!("tick {tick}"));
     }
-    assert!(total_hits > 0, "120 步序列应有缓存命中");
-    assert!(total_invalidations > 0, "120 步序列应有失效传播统计");
+    assert_eq!(total_hits, 185, "120 步累计 cache_hits");
+    assert_eq!(total_misses, 229, "120 步累计 cache_misses");
+    assert_eq!(total_invalidations, 361, "120 步累计 invalidated_nodes");
+    assert_eq!(total_reflow, 449, "120 步累计 reflow_nodes");
 }

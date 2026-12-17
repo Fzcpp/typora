@@ -2,13 +2,12 @@ use super::*;
 
 use super::grid::split_top;
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
 
     /// 多列参数：列数/列宽由 column-count 与 column-width（或 columns 简写）按 CSS 公式合成；
     /// 任一未定则取另一者；都未定返回 None（不是多列容器）。
     pub(super) fn multicol_params(&self, index: usize, cw: f32, font_size: f32) -> Option<(usize, f32, f32)> {
-        let style_value = self.style_of(index);
         let mut count: Option<usize> = None;
         let mut width: Option<f32> = None;
         if let Ok(n) = self.raw(index, "columnCount").trim().parse::<usize>() {
@@ -137,7 +136,7 @@ impl<'a> Engine<'a> {
             cols
         };
         let style_value = self.style_of(index);
-        let fill_mode = style::keyword(&style_value, "columnFill", "balance");
+        let fill_mode = style_value.keyword("columnFill", "balance");
         let fixed_h = fill_mode == "height" && ch > 0.0;
         let target = if fixed_h {
             ch
@@ -166,7 +165,7 @@ impl<'a> Engine<'a> {
             used_in_col += u.height;
         }
         // 平移：先收集各子树节点表（块路径整棵、行内路径按行带归属），再统一改 out[]（借用分开）。
-        let shift_subtree = |engine: &mut Engine, root: usize, dx: f32, dy: f32| {
+        let shift_subtree = |engine: &mut Self, root: usize, dx: f32, dy: f32| {
             let mut stack = vec![root];
             let mut members: Vec<usize> = Vec::new();
             while let Some(node) = stack.pop() {

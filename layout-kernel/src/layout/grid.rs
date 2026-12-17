@@ -452,10 +452,10 @@ pub(super) fn add_area_names(lines: &mut Vec<Vec<String>>, areas: &HashMap<Strin
     }
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     pub(super) fn is_grid_container(&self, index: usize) -> bool {
-        self.grid_containers[index]
+        self.style_of(index).is_grid_container()
     }
 
 
@@ -498,7 +498,6 @@ impl<'a> Engine<'a> {
         font: f32,
         base: Option<[f32; 4]>,
     ) -> f32 {
-        let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let column_gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
         let row_gap = self.resolved_px_key(index, "rowGap", 0.0, font_size);
@@ -540,11 +539,11 @@ impl<'a> Engine<'a> {
                 continue;
             }
             let kid_style = self.style_of(kid);
-            let area_name = style::text_of(&kid_style, "gridArea");
-            let row_start_raw = style::text_of(&kid_style, "gridRowStart");
-            let row_end_raw = style::text_of(&kid_style, "gridRowEnd");
-            let col_start_raw = style::text_of(&kid_style, "gridColumnStart");
-            let col_end_raw = style::text_of(&kid_style, "gridColumnEnd");
+            let area_name = kid_style.raw("gridArea");
+            let row_start_raw = kid_style.raw("gridRowStart");
+            let row_end_raw = kid_style.raw("gridRowEnd");
+            let col_start_raw = kid_style.raw("gridColumnStart");
+            let col_end_raw = kid_style.raw("gridColumnEnd");
             let named = if !area_name.is_empty() && area_name != "auto" && !area_name.contains('/')
                 && area_name.parse::<usize>().is_err() && !area_name.starts_with("span")
             {
@@ -583,12 +582,12 @@ impl<'a> Engine<'a> {
 
         // 匿名网格项：容器自己的非空白文本会变成一个匿名 item 参与排格
         // （CSS Grid §4；纯空白文本序列不渲染，不生成 item）。
-        let has_anon_text = match &self.nodes[index].inline {
+        let has_anon_text = match self.nodes.inline(index) {
             Some(entries) => entries.iter().any(|entry| match entry {
                 InlineEntry::Text { width, trim_width, .. } => trim_width.unwrap_or(*width) > 0.01,
                 InlineEntry::Element { .. } => false,
             }),
-            None => !self.nodes[index].text.trim().is_empty(),
+            None => !self.nodes.text(index).trim().is_empty(),
         };
         if has_anon_text {
             cells.push(Cell {
@@ -778,7 +777,6 @@ impl<'a> Engine<'a> {
         // 必须在定尺寸探针之前登记——探针会调 layout_box 进子容器。
         for cell in &cells {
             if cell.index == ANON { continue; }
-            let kid_style = self.style_of(cell.index);
             if template_is_subgrid(&self.raw(cell.index, "gridTemplateColumns"))
                 || template_is_subgrid(&self.raw(cell.index, "gridTemplateRows")) {
                 self.subgrid_origins.insert(cell.index, (cell.col, cell.row, cell.col_span, cell.row_span));
@@ -889,7 +887,6 @@ impl<'a> Engine<'a> {
             let height = if cell.index == ANON {
                 self.line_height_of(index, font_size)
             } else {
-                let kid_style = self.style_of(cell.index);
                 let kid_font = self.font_size_of(cell.index, font_size);
                 match self.length_key(cell.index, "height", 0.0, kid_font) {
                     Some(value) => value,
@@ -909,7 +906,6 @@ impl<'a> Engine<'a> {
             let height = if cell.index == ANON {
                 self.line_height_of(index, font_size) * cell.row_span as f32
             } else {
-                let kid_style = self.style_of(cell.index);
                 let kid_font = self.font_size_of(cell.index, font_size);
                 match self.length_key(cell.index, "height", 0.0, kid_font) {
                     Some(value) => value,
@@ -1022,7 +1018,6 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         // 第一趟按自然尺寸排（行高要靠它回算），第二趟才把 stretch 的项撑到行高。
         final_pass: bool,
     ) {
-        let style_value = self.style_of(container);
         let justify = grid_align_keyword(&self.keyword(container, "justifyItems", "normal"));
         let align = grid_align_keyword(&self.keyword(container, "alignItems", "normal"));
         let _ = rows;

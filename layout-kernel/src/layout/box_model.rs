@@ -3,7 +3,7 @@ use super::*;
 use super::block::FloatBox;
 use super::cache::CacheLookup;
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// flex/grid item 建立独立格式化上下文（Flexbox §3 / Grid §4）：其自身与子盒的
     /// margin 不能穿出到容器外。匿名文本项不在这里（它们没有节点）。
@@ -11,10 +11,7 @@ impl<'a> Engine<'a> {
         if self.is_out_of_flow(index) {
             return false;
         }
-        let Some(parent_path) = self.nodes[index].parent.as_deref() else {
-            return false;
-        };
-        let Some(parent) = self.path_index.get(parent_path).copied() else {
+        let Some(parent) = self.nodes.parent(index) else {
             return false;
         };
         self.is_flex_container(parent) || self.is_grid_container(parent)
@@ -24,7 +21,6 @@ impl<'a> Engine<'a> {
     /// 建 BFC 的盒不会和自己的子盒合并外边距（CSS 2.1 §8.3.1）。
     /// 少了这一条：`overflow:hidden` 的面板会把子元素的 12px 边距顶到 body 外面。
     pub(super) fn is_bfc_root(&self, index: usize) -> bool {
-        let style_value = self.style_of(index);
         let display = self.display_of(index);
         let overflow = self.keyword(index, "overflow", "visible");
         let float_value = self.keyword(index, "float", "none");
@@ -51,7 +47,7 @@ impl<'a> Engine<'a> {
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
-        if border.top > 0.0 || padding.top > 0.0 || !self.nodes[index].text.trim().is_empty() || self.is_bfc_root(index) {
+        if border.top > 0.0 || padding.top > 0.0 || !self.nodes.text(index).trim().is_empty() || self.is_bfc_root(index) {
             return margin.top;
         }
         for kid in self.kids_of(index) {
@@ -138,12 +134,12 @@ impl<'a> Engine<'a> {
         let min_h_raw = self.raw(index, "minHeight");
         let min_h_css = match self.length_key(index, "minHeight", containing_height, font_size) {
             // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
-            Some(value) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
+            Some(_) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
             other => shrink_v(other),
         };
         let max_h_raw = self.raw(index, "maxHeight");
         let max_h_css = match self.length_key(index, "maxHeight", containing_height, font_size) {
-            Some(value) if max_h_raw.contains('%') && containing_height <= 0.0 => None,
+            Some(_) if max_h_raw.contains('%') && containing_height <= 0.0 => None,
             other => shrink_v(other),
         };
 
@@ -163,7 +159,7 @@ impl<'a> Engine<'a> {
         // 百分比高度按包含块的内容高度解；包含块高度不确定（auto）时按 CSS 语义退回 auto。
         let height_raw = self.raw(index, "height");
         let height_css = match self.length_key(index, "height", containing_height, font_size) {
-            Some(value) if height_raw.contains('%') && containing_height <= 0.0 => None,
+            Some(_) if height_raw.contains('%') && containing_height <= 0.0 => None,
             other => other,
         };
         let forced_h = match forced { Some((_, value)) => value, None => None };
@@ -178,7 +174,7 @@ impl<'a> Engine<'a> {
 
         // 表单控件（button/input/select/textarea）的 width:auto 是 shrink-to-fit，不是填满容器：
         // Chrome 把控件当「按内容定宽」的盒子，一个按钮在块流里不会横跨父级。
-        let form_control = matches!(self.nodes[index].tag.as_str(), "button" | "input" | "select" | "textarea");
+        let form_control = matches!(self.nodes.tag(index), "button" | "input" | "select" | "textarea");
         // 表单控件「收缩到内容宽」只适用于**行内级**盒子（inline-block 的 button/input）。
         // 块级或网格/弹性项上的 width:auto 是填满/拉伸：Chrome 里 display:grid 的
         // <button> 作为网格项会被 stretch 到列宽。不加这个判断，模式卡会先被量成
@@ -198,7 +194,7 @@ impl<'a> Engine<'a> {
         // replaced 元素：固有尺寸当默认内容尺寸，只给一个轴时按固有宽高比缩放另一个轴
         // （CSS 2.1 §10.3.2 / §10.6.2）。canvas 的 width/height 属性就是它的固有尺寸。
         let mut replaced_h: Option<f32> = None;
-        if let Some([intrinsic_w, intrinsic_h]) = self.nodes[index].intrinsic {
+        if let Some([intrinsic_w, intrinsic_h]) = self.nodes.intrinsic(index) {
             let ratio = if intrinsic_w > 0.0 && intrinsic_h > 0.0 { intrinsic_h / intrinsic_w } else { 0.0 };
             match (width_css, height_css) {
                 (Some(_), None) => {
@@ -298,7 +294,7 @@ impl<'a> Engine<'a> {
         // 控件（button）的内容在内容盒里垂直居中：Chrome 的 UA 样式给按钮内部块
         // align-items: center。高度被外面定住（flex stretch 或固定高）时，内容上下各留一半。
         // ui-controls 的 .btn：内容盒 18、行盒 16，基线因此比内容盒顶低 1+12。
-        if self.nodes[index].tag == "button"
+        if self.nodes.tag(index) == "button"
             // Flex/grid/table buttons already center their contents through their
             // own layout algorithm and the CSS align-items/justify-content. Running
             // the inline fallback here would overwrite that layout with an inline
@@ -322,7 +318,7 @@ impl<'a> Engine<'a> {
 
         // replaced 元素的高度已经由固有尺寸定下来了，别再按子内容算一遍。
         if forced_h.is_none() && replaced_h.is_none() {
-            let has_text = !self.nodes[index].text.trim().is_empty();
+            let has_text = !self.nodes.text(index).trim().is_empty();
             let text_h = if has_text { self.line_height_of(index, font_size) } else { 0.0 };
             content_h = match height_css {
                 Some(value) if box_sizing == "border-box" => (value - chrome_v).max(0.0),

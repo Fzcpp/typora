@@ -38,16 +38,16 @@ impl CallKey {
 
 #[derive(Clone)]
 struct CachedNode {
-    path: String,
-    out: Option<Box0>,
+    index: usize,
+    out: Option<BoxRecord>,
     lines: Option<Vec<LineBox>>,
     padding_box: Option<[f32; 4]>,
     effective_font: Option<f32>,
     subgrid_origin: Option<(usize, usize, usize, usize)>,
 }
 
-/// 一个缓存边界（BFC/flex/grid/item/绝对定位盒）的整棵结果快照。
-/// 键逐 bit 相等且脏集合未命中时，绝对坐标原样写回（不做相对平移），与全量重排 bit 等价。
+/// 一个缓存边界（BFC/flex/grid item/绝对定位盒）的整棵结果快照。
+/// 稳定 slot 下标 + 键逐 bit 相等且脏集合未命中时，绝对坐标原样写回，与全量重排 bit 等价。
 #[derive(Clone)]
 pub struct CachedSubtree {
     key: CallKey,
@@ -55,21 +55,21 @@ pub struct CachedSubtree {
     nodes: Vec<CachedNode>,
 }
 
-/// 每帧交给内核的失效集合 + 跨帧复用的子树缓存。
+/// 每帧交给内核的失效集合 + 跨帧复用的子树缓存（键 = 稳定 slot 下标）。
 pub struct LayoutCache {
-    pub(super) dirty: HashSet<String>,
-    entries: HashMap<String, CachedSubtree>,
+    pub(super) dirty: HashSet<usize>,
+    entries: HashMap<usize, CachedSubtree>,
     hits: u32,
     misses: u32,
     reflow_nodes: u32,
 }
 
 impl LayoutCache {
-    pub fn new(dirty: HashSet<String>, entries: HashMap<String, CachedSubtree>) -> Self {
+    pub fn new(dirty: HashSet<usize>, entries: HashMap<usize, CachedSubtree>) -> Self {
         Self { dirty, entries, hits: 0, misses: 0, reflow_nodes: 0 }
     }
 
-    pub fn into_parts(self) -> (HashMap<String, CachedSubtree>, u32, u32, u32) {
+    pub fn into_parts(self) -> (HashMap<usize, CachedSubtree>, u32, u32, u32) {
         (self.entries, self.hits, self.misses, self.reflow_nodes)
     }
 
@@ -88,11 +88,10 @@ pub(super) enum CacheLookup {
 
 pub(super) struct CacheTicket {
     index: usize,
-    path: String,
     key: CallKey,
 }
 
-impl<'a> Engine<'a> {
+impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     pub(super) fn cache_lookup(
         &mut self,
         index: usize,
@@ -106,15 +105,14 @@ impl<'a> Engine<'a> {
         if !self.grid_parents.is_empty() { return CacheLookup::None; }
         if !self.is_bfc_root(index) { return CacheLookup::None; }
         let key = CallKey::new(border_x, border_y, containing_width, containing_height, font, base, forced, floats);
-        let path = self.nodes[index].path.clone();
         let hit = {
             let cache = match self.cache.as_mut() { Some(cache) => cache, None => return CacheLookup::None };
-            if cache.dirty.contains(&path) {
+            if cache.dirty.contains(&index) {
                 cache.misses = cache.misses.saturating_add(1);
                 cache.reflow_nodes = cache.reflow_nodes.saturating_add(1);
                 false
             } else {
-                match cache.entries.get(&path) {
+                match cache.entries.get(&index) {
                     Some(entry) if entry.key == key => true,
                     _ => {
                         cache.misses = cache.misses.saturating_add(1);
@@ -125,7 +123,7 @@ impl<'a> Engine<'a> {
             }
         };
         if hit {
-            let entry = match self.cache.as_mut().and_then(|cache| cache.entries.remove(&path)) {
+            let entry = match self.cache.as_mut().and_then(|cache| cache.entries.remove(&index)) {
                 Some(entry) => entry,
                 None => return CacheLookup::None,
             };
@@ -133,19 +131,16 @@ impl<'a> Engine<'a> {
             let laid = entry.laid;
             if let Some(cache) = self.cache.as_mut() {
                 cache.hits = cache.hits.saturating_add(1);
-                cache.entries.insert(path, entry);
+                cache.entries.insert(index, entry);
             }
             return CacheLookup::Hit(laid);
         }
-        CacheLookup::Store(CacheTicket { index, path, key })
+        CacheLookup::Store(CacheTicket { index, key })
     }
 
     fn restore_cached(&mut self, entry: &CachedSubtree) {
         for node in &entry.nodes {
-            let index = match self.path_index.get(node.path.as_str()) {
-                Some(index) => *index,
-                None => continue,
-            };
+            let index = node.index;
             self.out[index] = node.out.clone();
             match &node.lines {
                 Some(lines) => { self.lines_of.insert(index, lines.clone()); }
@@ -166,7 +161,7 @@ impl<'a> Engine<'a> {
         let mut nodes: Vec<CachedNode> = Vec::new();
         while let Some(index) = stack.pop() {
             nodes.push(CachedNode {
-                path: self.nodes[index].path.clone(),
+                index,
                 out: self.out[index].clone(),
                 lines: self.lines_of.get(&index).cloned(),
                 padding_box: self.padding_boxes[index],
@@ -176,7 +171,7 @@ impl<'a> Engine<'a> {
             for kid in self.kids_of(index) { stack.push(kid); }
         }
         if let Some(cache) = self.cache.as_mut() {
-            cache.entries.insert(ticket.path, CachedSubtree { key: ticket.key, laid, nodes });
+            cache.entries.insert(ticket.index, CachedSubtree { key: ticket.key, laid, nodes });
         }
     }
 }
