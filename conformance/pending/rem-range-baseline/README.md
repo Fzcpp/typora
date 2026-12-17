@@ -1,0 +1,47 @@
+# #180 rem-range-baseline（待判定 · boxhead 根字号与 range 基线，2026-12-17）
+
+**状态**：已实测基线——静态 runtime PASS，conformance 仅 blob 红，built 断言格 1/2/3/5 红。编号 **#180** 为 Chief 预留号（复跑时临时登记号验证后已恢复未登记，修复合入后才转正）。基线 `typora@84b5e3d`（PR #89），双视口 1000x900 与 390x844；不占 `chrome.lock`、不跑计时门。
+
+## 机制（真实链）
+
+- 根字号：`games/boxhead/ui/game.css:36-38` `html{font-size:calc(clamp(12px,1.6vh,36px)*var(--ui-scale))}`（`--ui-scale:1`，`core.js` 写回）。1000x900 → 14.4px；390x844 → 13.504px。硬编码 16px 即根因 A。
+- range 尺寸：`game.css:551-559` `input[type=range]{width:12rem;height:1.5rem}` + `-webkit-appearance:none`。原版 12rem×1.5rem；适配版现 0×0（type 反射与尺寸同根，2b 范围）。
+- 逐行高度：真实设置页 `.set-row`（`game.css:529-541`）为 `1fr auto` 双行 grid，390 窄屏 sheet 高 `min(90vh,700px)`（`game.css:1140`，`max-width:480px`），`.sheet-body{flex:0 1 auto}`（`game.css:1141`）。#179 夹具七行给出逐行高度与第 7 行底距基线（原版第 7 行底距 body 底 -91.74px 为 Chrome 滚动区裁切，属实测生产基线，不作失败）。
+
+## 原版基线（Chrome golden，2026-12-17）
+
+| 视口 | 根字号 | range 宽×高 | probe 宽×高 |
+| --- | --- | --- | --- |
+| 1000x900 | 14.4px | 172.80×21.60 | 172.80×21.60 |
+| 390x844 | 13.504px | 162.05×20.26 | 162.05×20.26 |
+
+## 适配版读数（基线 84b5e3d）
+
+- runtime-layout：双视口 PASS（盒 0/13，maxΔ 0.06）；range/probe 与原版一致（390 为 162.05×20.26）。
+- conformance：双视口 FAIL 仅 blob（1000：paint 0.05% · 连通块 158px · 墨重 10.9%；390：paint 0.13% · 连通块 148px · 墨重 11.0%），盒 0/13。
+- built 断言格（HTTP 挂载）：两视口均为格 1 红（根字号不可读）、格 2 红（`type=undefined`）、格 3 红（宽 192≠12rem 活值）、格 4 绿、格 5 红；range 实测 192×24。分层属平台 strict/compat 反射面：runtime 路径几何正确，built 路径 type 反射与根字号读取失效。
+
+## 断言（三根因分判，均须区分）
+
+格 1 根字号等于 clamp 公式；格 2 `range.type` 反射为 `range`；格 3 宽 = 12rem（活根字号）；格 4 高 = 1.5rem；格 5 `.probe` 宽 = 12rem（与 range 同值则仅 range 链坏，prof 与 rem 链分开）。任一格红即在对应层定性，禁止只放最小子集冒称几何归零。转正条件为 built 双视口五格全绿 + conformance 双视口 PASS（2b 修复合入后复测）。
+
+
+## 复跑（主线 2f9be06，2026-12-18）
+
+基线 `2f9be06`（含 2b `6a8ccd3`、range paint `d1d286b`）。built 五格：双视口均为格 1 红、格 2/3/4/5 绿（`type=range` 已归零；range 1000=172.8×21.6、390=162.05×20.26，与原版 172.80×21.60 / 162.05×20.26 一致；格 5 probe 同值绿）。
+
+runtime-layout：双视口 PASS（盒 0/13，maxΔ 0.04/0.06）。conformance（门未放宽）：双 FAIL 仅 blob（1000：paint 0.05% · 连通块 158px · 墨重 10.9%；390：paint 0.13% · 连通块 148px · 墨重 11.0%）。残差单列：range 轨道/拇指像素连通块（paint 层，非几何）。格 1 built 根字号读取 ERR 与几何分离（strict 读取面）。回归：`npm test` 345/345。
+
+## 复现
+
+```powershell
+$env:CHROME='C:\Program Files\Google\Chrome\Application\chrome.exe'
+node tools\golden.mjs --case rem-range-baseline --width 1000 --height 900
+node tools\reference.mjs --case rem-range-baseline
+node tools\runtime-layout.mjs --case rem-range-baseline --emit-dir out\runtime --verbose
+node tools\conformance-typora.mjs --only=rem-range-baseline --out verify-output\conformance-explore
+node tools\build-page.mjs --case rem-range-baseline --viewport 390x844
+```
+
+注：390 视口须在 1000 基线之后重新生成 golden（工具链随 golden viewport 取值）；golden/reference 只能由原版 Chrome 捕获，不得手改。
+
