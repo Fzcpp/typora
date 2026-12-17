@@ -80,7 +80,7 @@ impl<'a> Engine<'a> {
 
             if float_value == "left" || float_value == "right" {
                 let is_left = float_value == "left";
-                let width = self.intrinsic_width(kid, cw, kid_font) + kid_margin.horizontal();
+                let width = self.used_content_width(kid, cw, kid_font) + kid_margin.horizontal();
                 // 从当前流位置往下找第一个放得下的位置（同带内左右并排）。
                 let mut y = cursor.max(cy);
                 for _ in 0..64 {
@@ -138,7 +138,7 @@ impl<'a> Engine<'a> {
             // .brand 会矮 6.5px——打砖块/水果忍者首页因此整页下移 3.28px。
             let kid_display = self.display_of(kid);
             if kid_display.starts_with("inline") && kid_display != "inline" {
-                let fit = self.intrinsic_width(kid, cw, kid_font).min((cw - kid_margin.horizontal()).max(0.0));
+                let fit = self.used_content_width(kid, cw, kid_font).min((cw - kid_margin.horizontal()).max(0.0));
                 let top0 = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
                 let probe = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((fit, None)), &[]);
                 let kid_style = self.style_of(kid);
@@ -220,7 +220,7 @@ impl<'a> Engine<'a> {
             // 只 record 一个字体盒的话，它既没有行盒（绘制端画不出来），也没有 text-align。
             if self.display_of(kid) == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
                 let top = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
-                let fit = self.intrinsic_width(kid, cw, kid_font);
+                let fit = self.used_content_width(kid, cw, kid_font);
                 // 块容器里混有块级兄弟时，行内元素会被包进匿名块盒；这一行同样受
                 // text-align 影响。旧实现一律贴 cx，居中容器里的裸 <span> 会跑到左边。
                 let rtl = self.keyword(index, "direction", "ltr") == "rtl";

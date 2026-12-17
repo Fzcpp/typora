@@ -84,6 +84,19 @@ impl<'a> Engine<'a> {
                 _ => 0.0,
             },
         };
+        // min/max-width/height must clamp the size BEFORE it feeds a right/bottom
+        // anchor: layout_box would otherwise widen the box after border_x/y were
+        // derived from the unclamped shrink-to-fit size and overflow the inset
+        // (boxhead .hud-tr right:1.2rem + min-width:7rem). Same box-sizing
+        // semantics as layout_box; percentage min/max resolve against base as usual.
+        let shrink_w = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome).max(0.0) } else { px.max(0.0) });
+        let min_w = shrink_w(self.length_key(index, "minWidth", base[2], font_size));
+        let max_w = shrink_w(self.length_key(index, "maxWidth", base[2], font_size));
+        let shrink_h = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome_v).max(0.0) } else { px.max(0.0) });
+        let min_h = shrink_h(self.length_key(index, "minHeight", base[3], font_size));
+        let max_h = shrink_h(self.length_key(index, "maxHeight", base[3], font_size));
+        let content_w = clamp_to(content_w, min_w, max_w);
+        let content_h = clamp_to(content_h, min_h, max_h);
         let border_x = match (left, right) {
             (Some(value), _) => base[0] + value + margin.left,
             (None, Some(value)) => base[0] + base[2] - value - margin.right - (content_w + chrome),
