@@ -208,7 +208,8 @@ const captureState = async (id, step, rootSelector) => {
         if (parts.length > 1) {
           const combined = parts.join('');
           const key = styleRef + '\u0000' + combined;
-          if (combined.trim() && !textSeen.has(key)) { textSeen.add(key); texts.push({ sample: combined, styleRef, styleSig: sigOf(computed), font: fontOf(computed), lineHeight: computed.lineHeight != null ? String(computed.lineHeight) : 'normal', role: (nodeId || 'combined') + ':joined', onScreen }); }
+          // 空白合并文本也是运行期 entry.text 的真实整段字符串（measure 缓存按整段键命中），一并入 manifest。
+          if (combined && !textSeen.has(key)) { textSeen.add(key); texts.push({ sample: combined, styleRef, styleSig: sigOf(computed), font: fontOf(computed), lineHeight: computed.lineHeight != null ? String(computed.lineHeight) : 'normal', role: (nodeId || 'combined') + ':joined', onScreen }); }
         }
         for (const cssKey of ['backgroundImage', 'background']) {
           const v = computed[cssKey];

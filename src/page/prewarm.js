@@ -13,7 +13,11 @@
  * 开关：__typoraDisablePrewarm === true 时完全关闭（boot 不创建/不调用本模块）；
  *       __typoraPrewarmBudgetMs（默认 web 2500 / wx 1200）、__typoraPrewarmChunkMs（1..8，默认 6）、
  *       __typoraPrewarmDisabledStages（如 ['P3','P4']）、__typoraPrewarmMaxGlyphCells（默认 3200）、
- *       __typoraPrewarmProgress（函数/对象）、__typoraPrewarmWarmAdvances（默认关）。
+ *       __typoraPrewarmProgress（函数/对象）、__typoraPrewarmWarmAdvances（默认开；显式 false 关闭）。
+ *
+ * 量测覆盖（B18 量测审计切口2）：P1 默认同时预热非空白文本的 advances（含动态样本），
+ * 并为 manifest 中全部 style 补一条空文本 measure 样本；manifest 空白文本（含合并空白）
+ * 纳入 P1/P3；P3 合成树子项上限提高到 512（原 48），并纳入各状态命中的动态样式样本。
  */
 
 import { buildRequest, compactStyle, resolveViewportUnits } from '../layout/rust-backend.js';
@@ -132,16 +136,21 @@ function buildDynamicPlan(manifest, dynStyles, infoByStyle) {
   return map;
 }
 
-function buildSyntheticLayoutTree(state, viewport, resolveRaw, styleForRef) {
+const MAX_SYNTHETIC_CHILDREN = 512;
+
+function buildSyntheticLayoutTree(state, viewport, resolveRaw, styleForRef, extraEntries = []) {
   const texts = toArray(state && state.texts);
-  if (!texts.length) return null;
+  const extras = toArray(extraEntries);
+  if (!texts.length && !extras.length) return null;
   const seen = new Set();
   const children = [];
-  for (const entry of texts) {
+  for (const entry of [...texts, ...extras]) {
     if (!entry) continue;
-    const text = String(entry.sample == null ? '' : entry.sample);
-    if (!text || !text.trim()) continue;
+    const text = String(entry.sample == null ? (entry.text == null ? '' : entry.text) : entry.sample);
+    // 保留空白文本（整段空白也是运行期量测键）；仅跳过空串（空样本由 P1 直接预热）。
+    if (!text) continue;
     const ref = styleRefOfEntry(entry);
+    if (!ref) continue;
     const key = ref + '|' + text;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -161,7 +170,7 @@ function buildSyntheticLayoutTree(state, viewport, resolveRaw, styleForRef) {
       style,
       children: [{ nodeType: 3, tag: '#text', text }],
     });
-    if (children.length >= 48) break;
+    if (children.length >= MAX_SYNTHETIC_CHILDREN) break;
   }
   if (!children.length) return null;
   return {
@@ -233,6 +242,8 @@ export function createPrewarm(options = {}) {
     prefetchCalls: 0,
     prefetchMs: 0,
     measureMs: 0,
+    advancesWarmed: 0,
+    advancesMs: 0,
     glyphMs: 0,
     sliceLog: [],
     firstSliceAt: 0,
@@ -242,6 +253,7 @@ export function createPrewarm(options = {}) {
     textEntries: 0,
     dynamicStyles: 0,
     dynamicSamples: 0,
+    emptySamples: 0,
     textMeasured: 0,
     glyphEntries: 0,
     glyphChars: 0,
@@ -281,10 +293,21 @@ export function createPrewarm(options = {}) {
   const styleCache = new Map();
   const p2PreparedSet = new Set();
   let infoByStyle = new Map();
+  let dynamicPlan = new Map();
 
   const platformName = String(options.platformName || 'web');
   const isWx = platformName === 'wx';
-  const warmAdvances = globalThis.__typoraPrewarmWarmAdvances === true;
+  const warmAdvances = globalThis.__typoraPrewarmWarmAdvances !== false;
+
+  const collectDynamicEntriesForState = (st) => {
+    const refs = new Set(toArray(st && st.texts).map(styleRefOfEntry));
+    const extras = [];
+    for (const [ref, dyn] of dynamicPlan) {
+      if (!refs.has(ref)) continue;
+      for (const sample of dyn.samples) extras.push({ styleRef: ref, sample });
+    }
+    return extras;
+  };
 
   const emitProgress = () => {
     try {
@@ -465,11 +488,11 @@ export function createPrewarm(options = {}) {
       for (const entry of toArray(st && st.texts)) {
         if (!entry) continue;
         const text = String(entry.sample == null ? '' : entry.sample);
-        if (!text || !text.trim()) continue;
         const styleRef = styleRefOfEntry(entry);
+        if (!styleRef) continue;
         // P2 字形只预热运行期会实际绘制的文本（onScreen !== false，且跳过合并文本条目）。
         const joined = String(entry.role || '').endsWith(':joined');
-        if (entry.onScreen !== false && !joined) addGlyphChars(styleRef, text, rank);
+        if (text.trim() && entry.onScreen !== false && !joined) addGlyphChars(styleRef, text, rank);
         const key = styleRef + '\u0000' + text;
         if (!usedStyleRefs.has(styleRef)) usedStyleRefs.add(styleRef);
         if (textMap.has(key)) continue;
@@ -482,7 +505,7 @@ export function createPrewarm(options = {}) {
         const info = infoByStyle.get(ref);
         return info && Array.from(info.roles).some((role) => Object.prototype.hasOwnProperty.call(DYNAMIC_ROLE_SAMPLES, role));
       });
-    const dynamicPlan = buildDynamicPlan(manifest, dynStyles, infoByStyle);
+    dynamicPlan = buildDynamicPlan(manifest, dynStyles, infoByStyle);
     // 动态样本并入 P1（按 (styleRef,text) 去重；已有实际文本样本的跳过重复项）。
     const dynamicTextItems = [];
     for (const [ref, dyn] of dynamicPlan) {
@@ -496,6 +519,16 @@ export function createPrewarm(options = {}) {
     state.textEntries = textMap.size - dynamicTextItems.length;
     state.dynamicStyles = dynStyles.length;
     state.dynamicSamples = dynamicTextItems.length;
+    // 空文本样本：运行期无自身文本的元素会按该元素 styleRef 调 measure('', node)；
+    // manifest 无对应文本条目，这里为全部已采集 styleRef 补一条空 measure（空白文本按原文预热）。
+    const emptyItems = [];
+    for (const ref of Object.keys(manifest.styles || {})) {
+      const key = ref + '\u0000';
+      if (textMap.has(key)) continue;
+      textMap.set(key, { styleRef: ref, text: '', role: 'empty' });
+      emptyItems.push(ref);
+    }
+    state.emptySamples = emptyItems.length;
     state.v2.states = manifest.states.length;
 
     const work = [];
@@ -506,7 +539,7 @@ export function createPrewarm(options = {}) {
       work.push(...items);
     };
 
-    // P1: 所有实际 (style,text) + 动态风格的代表性数值字符串；只走 measure/prefetch 同源缓存。
+    // P1: 所有实际 (style,text)（含空白/合并空白）+ 动态样本 + 全 style 空样本；走 measure/prefetch 同源缓存。
     const p1 = [];
     for (const item of textMap.values()) p1.push({ stage: 'P1', type: 'textWarm', styleRef: item.styleRef, text: item.text, dynamic: item.role === 'dynamic' });
     addStage('P1', p1);
@@ -590,8 +623,15 @@ export function createPrewarm(options = {}) {
     if (item.type === 'textWarm') {
       const metrics = measure.measure(styles.css, item.text, null);
       let adv = null;
-      if (warmAdvances && typeof measure.advances === 'function') {
-        try { adv = measure.advances(styles.css, item.text, null); } catch { /* ignore */ }
+      // 运行期只为非空白文本调用 advances（rust-backend 空白分支只取 measure.spaceWidth）；
+      // 空白/空的 advances 键不会被消费，跳过可避免无谓的前缀 measureText。
+      if (warmAdvances && item.text.trim() && typeof measure.advances === 'function') {
+        const aStart = nowMs();
+        try {
+          adv = measure.advances(styles.css, item.text, null);
+          state.advancesWarmed += 1;
+        } catch { /* ignore */ }
+        state.advancesMs = round3(state.advancesMs + (nowMs() - aStart));
       }
       if (typeof options.v2Adapter === 'object' && options.v2Adapter && typeof options.v2Adapter.onTextMetric === 'function') {
         try {
@@ -658,7 +698,8 @@ export function createPrewarm(options = {}) {
     }
     if (item.type === 'layoutWarm') {
       const st = manifest.states[item.stateIndex];
-      const tree = buildSyntheticLayoutTree(st, options.viewport, resolveRawStyle, stylesFor);
+      const dynamicEntries = collectDynamicEntriesForState(st);
+      const tree = buildSyntheticLayoutTree(st, options.viewport, resolveRawStyle, stylesFor, dynamicEntries);
       if (!tree) return;
       const request = buildRequest(tree, options.viewport, {
         rootFontSize: rootFontPx(),
@@ -674,6 +715,13 @@ export function createPrewarm(options = {}) {
     if (item.type === 'v2TemplateWarm') {
       const st = manifest.states[item.stateIndex];
       const entries = toArray(st && st.texts).map((e) => ({ styleRef: styleRefOfEntry(e), text: String(e && e.sample != null ? e.sample : '') }));
+      const seenEntries = new Set(entries.map((e) => e.styleRef + '\u0000' + e.text));
+      for (const extra of collectDynamicEntriesForState(st)) {
+        const key = extra.styleRef + '\u0000' + extra.sample;
+        if (seenEntries.has(key)) continue;
+        seenEntries.add(key);
+        entries.push({ styleRef: extra.styleRef, text: extra.sample });
+      }
       if (options.v2Adapter && typeof options.v2Adapter.warmTemplateState === 'function') {
         options.v2Adapter.warmTemplateState({ id: st && st.id, viewport: st && st.viewport, templateId: item.stateIndex + 1 }, entries, stylesFor);
         state.layoutStatesWarmed += 1;
