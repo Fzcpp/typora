@@ -64,8 +64,15 @@ node tools\build-page.mjs --case hud-progress-overlap --viewport 390x844
 | 390x844 | FAIL（盒 16/30，maxΔ 16.94；左 HUD 量测分量） | FAIL（paint 0.22% · blob 163 · 墨重 720.8% · 盒 16/30 · text 2） | 1/2/3 绿（命中 BUTTON#pause-btn、status paused），4 红 |
 
 - 双侧命中一致：原版 390 pause 中心 (321,43.39) 在 wrap（top 58）之上，`elementFromPoint=BUTTON#pause-btn`、点击 `paused`；Typora built 同路径同命中、同 `paused`（双视口）。真实页中心 y=58 遮挡已由子仓修复消除（质检双视口实测），夹具不重叠前提成立。
-- 格 4 红定性（脚本/口径）：golden 节点 `progress-wrap z=10`（夹具订正后未重生成 golden 表的层级快照仍为旧值），而 built/运行时 CSSOM 读 hud 10 / wrap 9 不一致，格 4 按新期望判红。属夹具 golden 快照滞后，非产品/子仓层叠错误；重生成 golden 后格 4 应转绿（不手改 golden，须 Chrome 重采）。
+- 格 4 红定性订正（PAT38-FIXTURE-CORRECT，2026-12-18）：更正提交前夹具 `style.css` 实际仍为 `.progress-wrap{z-index:10}`（与格 4 期望 9 矛盾），故格 4 红与 golden 滞后无关。本单已将该一处改至 `z-index:9` 并同步注释，以原版 Chrome 重采 golden（节点 `hud z=10/fixed`、`progress-wrap z=9/fixed`），双视口 built 四格全绿（格 4 转绿）。
 - 390 静态残差仍红（不放宽门）：左 HUD `.hud-left` 量测/换行（want 10,8,180,71 vs got 10,14,195,58，Δ14.7；level-chip small/strong Δ12.58/9.05），与 #179 图形项同类；进度条 layout 一致（rect 58.5,58,273,27.39 / layout 195,58 同 matrix）。墨重 720.8% 为左 HUD 文本带行宽差放大（shiftWorst 0），单列口径观察。
 - 结论：双侧命中一致已达标，1000 全门 PASS；390 几何/像素残差仍红，**不议直接转正**，待左 HUD 量测修复 + golden 重采格 4 转绿后双视口全绿再议登记。静态 HUD 窄宽残差单列，不以命中一致冒称全门通过。
 
 回归：`npm test` 见提交说明。
+
+## 更正提交（PAT38-FIXTURE-CORRECT，2026-12-18）
+
+- `style.css`：`.progress-wrap` z-index 10→9（仅此一处）并同步文件头注释为修后口径（hud 10 / wrap 9，对齐子仓 `aa209cd`）；其余样式未动。`case.js` 格 4 期望不变（10/9）。
+- golden/reference 以原版 Chrome 159 重采（390x844 与 1000x900，未手改）：层级快照 `hud z=10/fixed`、`progress-wrap z=9/fixed`。
+- 复跑：1000 runtime PASS + conformance PASS（paint 0% · blob 0 · 墨重 13.2% · 盒 0/30），390 仅左 HUD 量测残差红（盒 16/30 · blob 163 · 墨重 720.8%，与更正前同值，门未放宽）；built 双视口四格全绿、双侧 `BUTTON#pause-btn` 命中 + `paused` 一致。`npm test` 345/345。
+- 结论不变：命中一致与格 4 均已达标，390 左 HUD 残差仍红（另派 layout 只读分诊，不在本单范围），夹具订正后仍按 pending 存档，不冒称转正。
