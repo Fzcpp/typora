@@ -182,3 +182,44 @@ test('shim 平台通道不再 {...raw} 展开，window/document 监听收到完�
   assert.equal(winSeen[1].keyCode, 32);
   assert.equal(winSeen[1].which, 32);
 });
+
+test('shim 平台 keyup 通道通知 document/window（裸监听迁移到 shim window 后释放按键）', () => {
+  let upCb = null;
+  const platform = fakePlatform({ onKeyUp(cb) { upCb = cb; } });
+  const { dom } = boot({ platform, compiled: fixture(), installGlobals: false });
+  assert.equal(typeof upCb, 'function');
+  const seen = [];
+  dom.document.addEventListener('keyup', (event) => seen.push(['doc', event.type, event.code]));
+  dom.window.addEventListener('keyup', (event) => seen.push(['win', event.type, event.code]));
+  upCb({ type: 'keyup', key: 'd', code: 'KeyD', keyCode: 68, which: 68, bubbles: true });
+  assert.deepEqual(seen, [['doc', 'keyup', 'KeyD'], ['win', 'keyup', 'KeyD']]);
+});
+
+test('browser 平台把宿主 keyup 字段转为普通对象 emit（不含原型 getter 丢失）', () => {
+  const winListeners = new Map();
+  const win = {
+    innerWidth: 800, innerHeight: 600, devicePixelRatio: 1, parent: null,
+    location: { search: '' },
+    matchMedia: () => ({ matches: false }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    performance: { now: () => 0 },
+    addEventListener(type, handler) { winListeners.set(type, handler); },
+    removeEventListener() {}
+  };
+  const doc = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  const platform = createBrowserPlatform({ win, doc, strict: false });
+  let emitted = null;
+  platform.onKeyUp((payload) => { emitted = payload; });
+  const native = nativeKeyboardEvent({
+    type: 'keyup', key: 'd', code: 'KeyD', keyCode: 68, which: 68, location: 0,
+    repeat: false, isComposing: false, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, timeStamp: 321
+  });
+  assert.equal(typeof winListeners.get('keyup'), 'function', '平台需监听宿主 keyup');
+  winListeners.get('keyup')(native);
+  assert.ok(emitted);
+  assert.equal(emitted.type, 'keyup');
+  assert.equal(emitted.key, 'd');
+  assert.equal(emitted.code, 'KeyD');
+  assert.equal(emitted.keyCode, 68);
+});

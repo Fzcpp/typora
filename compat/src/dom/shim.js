@@ -775,6 +775,10 @@ export function installDomShim(platform, root, options = {}) {
     removeEventListener: removeListener(documentListeners),
     dispatchEvent: dispatch(documentListeners)
   };
+  // documentElement/head 是独立创建的 UINode：补 ownerDocument 让 getClientRects
+  // 等元素 API 能区分「挂在文档树上」与 createElement() 出来的孤节点。
+  documentObject.documentElement._ownerDocument = documentObject;
+  documentObject.head._ownerDocument = documentObject;
 
   // A cross-origin WindowProxy exposes only these members, and library code
   // probes them (top.opener, top.closed) to decide whether it runs in a frame.
@@ -954,6 +958,14 @@ export function installDomShim(platform, root, options = {}) {
   platform.onKeyDown?.((raw) => {
     noteKeyboardInput();
     const event = normalizeKeyEvent(raw, 'keydown');
+    dispatchTo(documentListeners, event);
+    if (!event.propagationStopped) dispatchTo(windowListeners, event);
+  });
+
+  // 裸监听注入 shim window 后 keyup 也必须走同一平台通道：游戏（盒子头
+  // game-demo bindInput）靠 keyup 清掉按键集合，缺它会在松开后一直保持移动。
+  platform.onKeyUp?.((raw) => {
+    const event = normalizeKeyEvent(raw, 'keyup');
     dispatchTo(documentListeners, event);
     if (!event.propagationStopped) dispatchTo(windowListeners, event);
   });

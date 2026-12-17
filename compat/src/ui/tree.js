@@ -2813,8 +2813,27 @@ export class UINode {
   }
   get disabled() { return !!this.attrs.disabled; }
   set disabled(value) { this.attrs.disabled = !!value; this.markDirty('paint'); }
-  get tabIndex() { return this.attrs.tabIndex ?? -1; }
-  set tabIndex(value) { this.attrs.tabIndex = Number(value) || 0; }
+  get tabIndex() {
+    const attrs = this.attrs || {};
+    const explicit = attrs.tabindex ?? attrs.tabIndex;
+    if (explicit != null) {
+      const parsed = Number(explicit);
+      return Number.isFinite(parsed) ? Math.trunc(parsed) : -1;
+    }
+    // HTML tabIndex IDL default: 0 for inherently focusable controls, -1 otherwise.
+    // Before this, default buttons returned -1 and core.js focusables() filtered them
+    // all out (dialogs without [data-autofocus] never received initial focus). Explicit
+    // tabindex (including -1) still wins; disabled controls remain excluded by
+    // disabled checks in callers.
+    const tag = String(this.tagName || '').toLowerCase();
+    if (tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea') return 0;
+    return -1;
+  }
+  set tabIndex(value) {
+    const next = Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : 0;
+    this.attrs.tabindex = next;
+    delete this.attrs.tabIndex;
+  }
 
   // Reading geometry forces a synchronous layout, like a browser does.
   // clientWidth/clientHeight are the padding box, offsetWidth/offsetHeight the
@@ -3315,6 +3334,7 @@ export class UINode {
     else if (name === 'class') this.className = '';
     else {
       delete this.attrs[name];
+      if (name === 'tabindex' || name === 'tabIndex') { delete this.attrs.tabindex; delete this.attrs.tabIndex; }
       if (name === 'hidden') this.hidden = false;
     }
     if (String(name).startsWith('data-') && !ATTRIBUTE_NAMES.has(String(name))) return;
@@ -3524,6 +3544,38 @@ export class UINode {
     // centred with translateX(-50%) otherwise reported every slot half a panel
     // to the right and the flying tile landed outside the panel.
     return visualRectOf(this);
+  }
+
+  /**
+   * CSSOM View getClientRects(): DOMRectList-like list of this element's border
+   * boxes. The shim lays out one box per element, so a rendered element returns
+   * a single rect identical to getBoundingClientRect(); elements that generate
+   * no box (detached from the document, or hidden via display:none/hidden on
+   * themselves or an ancestor) return an empty array-like list. Range has its
+   * own empty stub and must not stand in for elements (PAT-36 follow-up).
+   */
+  getClientRects() {
+    // ownerDocument walks the parent chain to the connected tree; detached
+    // nodes created by createElement() have no owner document and no boxes.
+    if (!this.ownerDocument) return [];
+    if (!canSkipLayoutFlush(this)) flushLayout();
+    for (let current = this; current; current = current.parentElement) {
+      if (current.hidden) return [];
+      const display = String(layoutStyleOf(current).display || '').trim().toLowerCase();
+      if (display === 'none') return [];
+    }
+    const rect = visualRectOf(this);
+    if (!rect) return [];
+    const list = [rect];
+    Object.defineProperty(list, 'item', {
+      value(index) {
+        const i = Number(index);
+        return Number.isInteger(i) && i >= 0 && i < list.length ? list[i] : null;
+      },
+      enumerable: false,
+      configurable: true
+    });
+    return list;
   }
 
   /** Invalidate cached computed styles for this subtree (cascade changed). */
