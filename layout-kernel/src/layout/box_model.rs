@@ -77,15 +77,53 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 同一块级格式化上下文中、当前仍可能影响行盒的浮动排除区（绝对坐标）。
         floats: &[FloatBox],
     ) -> Laid {
+        self.layout_box_inner(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats, false)
+    }
+
+    /// 以 auto 高量内容高度（列向 flex 自动最小尺寸的 content size suggestion）：
+    /// 忽略自身显式 height 与 forced height，其余盒模型/宽度/内容照常排一遍；
+    /// 不走子树缓存，避免把测量结果写成正式布局键。
+    pub(super) fn layout_box_auto_height(
+        &mut self,
+        index: usize,
+        containing_width: f32,
+        containing_height: f32,
+        font: f32,
+        forced_width: Option<f32>,
+    ) -> Laid {
+        self.layout_box_inner(
+            index, 0.0, 0.0, containing_width, containing_height, font, None,
+            forced_width.map(|width| (width, None)), &[], true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_box_inner(
+        &mut self,
+        index: usize,
+        border_x: f32,
+        border_y: f32,
+        containing_width: f32,
+        containing_height: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+        forced: Forced,
+        floats: &[FloatBox],
+        ignore_height: bool,
+    ) -> Laid {
         if self.is_display_none(index) {
             return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
         }
-        let cache_ticket = match self.cache_lookup(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats) {
-            CacheLookup::Hit(laid) => return laid,
-            CacheLookup::Store(ticket) => Some(ticket),
-            CacheLookup::None => None,
+        let cache_ticket = if ignore_height {
+            None
+        } else {
+            match self.cache_lookup(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats) {
+                CacheLookup::Hit(laid) => return laid,
+                CacheLookup::Store(ticket) => Some(ticket),
+                CacheLookup::None => None,
+            }
         };
-        if self.cache.is_some() && cache_ticket.is_none() {
+        if !ignore_height && self.cache.is_some() && cache_ticket.is_none() {
             if let Some(cache) = self.cache.as_mut() { cache.note_reflow(); }
         }
         let style_value = self.style_of(index);
@@ -158,11 +196,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let content_y = border_y + border.top + padding.top;
         // 百分比高度按包含块的内容高度解；包含块高度不确定（auto）时按 CSS 语义退回 auto。
         let height_raw = self.raw(index, "height");
-        let height_css = match self.length_key(index, "height", containing_height, font_size) {
-            Some(_) if height_raw.contains('%') && containing_height <= 0.0 => None,
-            other => other,
+        let height_css = if ignore_height {
+            None
+        } else {
+            match self.length_key(index, "height", containing_height, font_size) {
+                Some(_) if height_raw.contains('%') && containing_height <= 0.0 => None,
+                other => other,
+            }
         };
-        let forced_h = match forced { Some((_, value)) => value, None => None };
+        let forced_h = if ignore_height { None } else { match forced { Some((_, value)) => value, None => None } };
         let mut content_h = match forced_h {
             Some(value) => value.max(0.0),
             None => match height_css {
