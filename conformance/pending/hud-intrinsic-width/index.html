@@ -10,20 +10,24 @@
 <body>
 <div id="cells"></div>
 <div class="hud">
-  <div class="hud-left">
-    <div class="p1" id="h-p1"><span class="face">F</span><div class="meta"><b>P1</b><span class="hp">200</span></div></div>
-    <div class="wave" id="h-wave">WAVE</div>
+  <div class="plate hud-tl"><div class="lbl">SCORE</div><div class="score">0</div><div class="meta"><span>KILLS <b>0</b></span><span>TIME <b>00:00</b></span></div></div>
+  <div class="plate hud-tr" id="hud-tr"><div class="lbl">WAVE</div><div class="wave" id="h-wave">1</div><div class="meta"><span>Z <b>0</b></span></div></div>
+  <div class="hud-bl">
+    <div class="pl p1" id="h-p1"><span class="pl-face">F</span><div class="pl-main"><div class="pl-top"><span class="pl-tag">P1</span><span class="pl-name">AGENT</span><span class="pl-hp">200</span></div><div class="hpbar"><i></i></div><div class="pl-bot"><span class="pl-weapon">PISTOL</span><span class="pl-ammo">INF</span></div></div></div>
   </div>
-  <div class="hud-right"><button type="button">II</button></div>
 </div>
-<div class="sheet"><div class="sheet-body" id="sheet-body">
-<div class="set-row"><span class="t">row1</span><span class="d">desc</span><span class="c">ctl</span></div>
-<div class="set-row"><span class="t">row2</span><span class="d">desc</span><span class="c">ctl</span></div>
-<div class="set-row"><span class="t">row3</span><span class="d">desc</span><span class="c">ctl</span></div>
-<div class="set-row"><span class="t">row4</span><span class="d">desc</span><span class="c">ctl</span></div>
-<div class="set-row"><span class="t">row5</span><span class="d">desc</span><span class="c">ctl</span></div>
-<div class="set-row"><span class="t">row6</span><span class="d">desc</span><span class="c">ctl</span></div>
-<div class="set-row"><span class="t">row7</span><span class="d">desc</span><span class="c">ctl</span></div>
+<div class="modal"><div class="sheet" id="sheet">
+  <header class="sheet-head"><h1>SETTINGS</h1><div class="tabs"><button class="sel">VIDEO</button><button>GAME</button><button>AUDIO</button></div></header>
+  <div class="sheet-body" id="sheet-body">
+<div class="set-row"><div class="t">VOLUME</div><div class="d">master volume</div><div class="c"><input type="range" min="0" max="100" value="50"></div></div>
+<div class="set-row"><div class="t">MUSIC</div><div class="d">music volume</div><div class="c"><input type="range" min="0" max="100" value="50"></div></div>
+<div class="set-row"><div class="t">SFX</div><div class="d">sound effects</div><div class="c"><input type="range" min="0" max="100" value="50"></div></div>
+<div class="set-row"><div class="t">BRIGHT</div><div class="d">screen brightness</div><div class="c"><input type="range" min="0" max="100" value="50"></div></div>
+<div class="set-row"><div class="t">SENS</div><div class="d">mouse sensitivity</div><div class="c"><input type="range" min="0" max="100" value="50"></div></div>
+<div class="set-row"><div class="t">SHAKE</div><div class="d">screen shake</div><div class="c"><input type="range" min="0" max="100" value="50"></div></div>
+<div class="set-row"><div class="t">UI SCALE</div><div class="d">interface scale</div><div class="c"><input type="range" min="0" max="100" value="50"></div></div>
+  </div>
+  <footer class="sheet-foot"><span class="note">auto save</span><button class="btn">BACK</button></footer>
 </div></div>
 </body>
 </html>
