@@ -12,6 +12,7 @@ import { cssStyleOf } from "./css.js";
 import { svgMarkupOf } from "./svg-markup.js";
 import { utf8ToBase64 } from "./base64.js";
 import { maskLayersOf, maskCompositeOf, maskModeOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient, compositeMaskCanvases } from "./mask.js";
+import { isRangeInput, rangeStateKey, rangeVisualFor } from "./range.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const EMPTY_CHAIN = [];
@@ -144,6 +145,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   // 静态 UI 的绘制清单跨帧复用：只有树里出现脏标记时才重新收集样式/文字/变换。
   let cachedItems = null;
   let cachedTextPlan = null;
+  // range 控件的可视部件没有独立 UINode；记录仍在绘制清单里的 range item，
+  // 属性/焦点/font-size 变化时让它进入重收，而不是复用旧静态段。
+  const rangeWatch = new Set();
   // 静态 UI 图层（见 paint 里的 cut 逻辑）。
 
   // 增量刷新索引：节点 → item、item → 文字计划。
@@ -394,6 +398,30 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         : { x: geometry[2] / 2, y: geometry[3] / 2 };
       return compose(parentWorld, aboutOrigin([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f], [origin.x, origin.y], geometry));
     };
+    const rangeCompiled = options.compiled
+      || (typeof globalThis !== "undefined" && globalThis.__typora && globalThis.__typora.compiled) || null;
+    const rangeContext = () => ({
+      compiled: rangeCompiled,
+      rootFontSize,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height
+    });
+    const syncRangeItem = (item, style) => {
+      if (!isRangeInput(item.node)) {
+        if (item.range) { item.range = null; item._rangeKey = null; rangeWatch.delete(item); }
+        return;
+      }
+      const range = rangeVisualFor(item.node, item.geometry, style, rangeContext());
+      if (range) {
+        item.range = range;
+        item._rangeKey = range.key;
+        rangeWatch.add(item);
+      } else {
+        item.range = null;
+        item._rangeKey = null;
+        rangeWatch.delete(item);
+      }
+    };
 
     /**
      * 文字计划缓存键必须包含布局产出的行信息。screen 隐藏时 Rust 内核不给
@@ -540,6 +568,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         };
         items.push(item);
         itemByNode.set(node, item);
+        syncRangeItem(item, style);
         const lines = Array.isArray(node.lines) ? node.lines : null;
         if (lines && lines.length) {
           const own = ownTextOf(node);
@@ -606,6 +635,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       textPlan = [];
       itemByNode = new Map();
       textByItem = new Map();
+      rangeWatch.clear();
       collect(root, [], false, false, "#000", 1, IDENTITY);
       cachedItems = items;
       cachedTextPlan = textPlan;
@@ -867,6 +897,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const sticky = stickyTranslationOf(node);
       if (sticky.x || sticky.y) matrix = compose(matrix, [1, 0, 0, 1, sticky.x, sticky.y]);
       item.transform = { matrix, origin: [0, 0] };
+      syncRangeItem(item, style);
       item.ancestorOpacity = ancestry.opacity * opacityOf(style);
       // 组链与 collect 同口径重算：祖先级别在 ancestryOf 里，本元素级别在这里补。
       {
@@ -1133,6 +1164,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const markLayoutItem = (item) => {
         if (!item) return;
         const light = !incStaticChanged.has(item) && !item._textPass && isElement(item.node)
+          && !item.range
           && item.style === styleOfNode(item.node)
           && !item.node._styleSource && !item.node._styleAffectedSource;
         addItemAndPass(incStaticChanged, item);
@@ -1212,7 +1244,16 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
 
     const paintStart = performance.now();
     let collectDone = 0;
-    if (!cachedItems || atlasOverflow) {
+    let rangeChanged = false;
+    if (cachedItems && rangeWatch.size) {
+      const context = rangeContext();
+      for (const item of rangeWatch) {
+        if (!item || itemByNode.get(item.node) !== item) { rangeChanged = true; break; }
+        const key = rangeStateKey(item.node, item.geometry, item.style, context);
+        if (key !== (item._rangeKey || "none")) { rangeChanged = true; break; }
+      }
+    }
+    if (!cachedItems || atlasOverflow || rangeChanged) {
       fullCollect();
     } else if (layoutDirty) {
       // 只排了 fixed 子树时只重收这些子树；整树排版/首次收集才全量。
@@ -1514,7 +1555,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
       // 直绘合成（transparentClear）时根元素盒子不参与：three 画面就是背景，
       // 根背景色若以不透明填充进 UI FBO，会在混合合成时盖住整个场景。
-      const extra = { skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain), backdrop: legacyBackdrop ? 0 : backdropRadius };
+      const extra = { skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain), backdrop: legacyBackdrop ? 0 : backdropRadius, range: item.range || null };
       const backdropMsBefore = backdropRadius > 0 && !legacyBackdrop && typeof renderer.backdropMs === "number" ? renderer.backdropMs : 0;
       const rdT0 = performance.now();
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;

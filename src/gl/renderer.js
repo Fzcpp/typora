@@ -4241,6 +4241,29 @@ export function createRectRenderer(gl, width, height, options = {}) {
     return painted;
   };
 
+  // range 的轨道/滑块没有独立节点：在 input 外盒的当前变换/组/裁剪里按各自
+  // 伪元素样式画成普通盒（背景、圆角、边框、外阴影），再由 draw() 控制先轨道后滑块。
+  const paintRangePart = (part) => {
+    if (!part || !part.rect || !part.style) return false;
+    const pr = part.rect;
+    if (!(pr[2] > 0) || !(pr[3] > 0)) return false;
+    const pstyle = part.style;
+    const prRadii = radiusOf(pstyle, pr);
+    const pShadows = parseShadows(pstyle.boxShadow, pstyle.color);
+    for (let index = pShadows.length - 1; index >= 0; index -= 1) {
+      if (!pShadows[index].inset) drawShadow(pr, prRadii, pShadows[index]);
+    }
+    let paintedPart = false;
+    const pTint = parseColorAlpha(pstyle.backgroundColor);
+    if (pTint[3] > 0) {
+      fill(pr, [pTint[0], pTint[1], pTint[2]], prRadii, pTint[3]);
+      paintedPart = true;
+    }
+    if (drawBackgrounds(pr, prRadii, pstyle)) paintedPart = true;
+    border(pr, pstyle);
+    return paintedPart;
+  };
+
   return {
     clear(color) {
       // 新帧从干净的主缓冲开始；上一帧若有未闭合的组，present() 已经合掉了。
@@ -4534,6 +4557,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
         painted = true;
       }
       if (!skipBox) border(rect, style);
+      if (!skipBox && options.range) {
+        paintRangePart(options.range.track);
+        paintRangePart(options.range.thumb);
+      }
       // 文字是内容层，画在背景与边框之上。字形块已由平台光栅化，这里只贴并着色。
       if (!options.skipText && glyphs && glyphs.quads && glyphs.quads.length) {
         // 文字属于内容层：要受本元素的 overflow 裁剪，背景与边框不受。
