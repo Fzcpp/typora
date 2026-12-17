@@ -12,6 +12,7 @@ import { createServer } from "node:http";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { inkMassOf } from "./ink-mass.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireFromTypora = createRequire(path.join(root, "package.json"));
@@ -273,36 +274,6 @@ if (config.text) {
 // 文字墨迹偏重 13%～60% 在上面两个口径里都是 0。这一条专看重量。
 // 墨迹质量用**三通道均值**：原版在 Windows 上是 LCD 亚像素（同一像素三通道是三个子像素的覆盖率），
 // 取最大通道会把原版抬高、把我们压低（白字行实测 0.852 的假象）；均值对 LCD 与灰度都守恒。
-const inkMassOf = (png, rect) => {
-  const [rx, ry, rw, rh] = rect.map((value) => Math.round(value));
-  const x0 = Math.max(0, rx);
-  const y0 = Math.max(0, ry);
-  const x1 = Math.min(png.width, rx + rw);
-  const y1 = Math.min(png.height, ry + rh);
-  if (x1 <= x0 || y1 <= y0) return 0;
-  // 背景色取带内出现最多的颜色（与重心口径一致）。
-  const tally = new Map();
-  for (let y = y0; y < y1; y += 1) {
-    for (let x = x0; x < x1; x += 1) {
-      const at = (y * png.width + x) * 4;
-      const key = (png.data[at] << 16) | (png.data[at + 1] << 8) | png.data[at + 2];
-      tally.set(key, (tally.get(key) || 0) + 1);
-    }
-  }
-  let bgKey = 0;
-  let bgCount = -1;
-  for (const [key, count] of tally) if (count > bgCount) { bgCount = count; bgKey = key; }
-  const bg = [(bgKey >> 16) & 255, (bgKey >> 8) & 255, bgKey & 255];
-  let mass = 0;
-  for (let y = y0; y < y1; y += 1) {
-    for (let x = x0; x < x1; x += 1) {
-      const at = (y * png.width + x) * 4;
-      const delta = (Math.abs(png.data[at] - bg[0]) + Math.abs(png.data[at + 1] - bg[1]) + Math.abs(png.data[at + 2] - bg[2])) / 3;
-      if (delta > 8) mass += delta;
-    }
-  }
-  return mass;
-};
 const inkBands = [];
 if (config.text) {
   for (const node of golden.nodes) {
