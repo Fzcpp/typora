@@ -1,9 +1,12 @@
-// conformance case: summon-bar-row (PAT-37)
-// Narrow (390px) battle bottom bar: summon must sit on the first row at
-// the original rect and be hittable at its center; clicking spends SP.
-// 1 = summon on first row (top at bar top), 2 = center hit is the button
-// itself, 3 = click spends SP (100->90) and raises cost (10->20),
-// 4 = powers on second row below summon.
+// conformance case: summon-bar-row (PAT-37, #175)
+// Narrow (390px) battle bottom bar. Visual geometry is compared via
+// getBoundingClientRect (transform included); layout boxes without the
+// -50% shift must not be compared against golden visual rects.
+// 1 = summon on first row (visual top at bar top), 2 = center hit is the
+// button itself (requires document.elementFromPoint; strict shim without
+// the mapping throws instead of returning null -- recorded as its own
+// failure, cells still render), 3 = click spends SP (100->90) and raises
+// cost (10->20), 4 = powers on second row below summon.
 globalThis.__case = 'summon-bar-row';
 (function run() {
   const cells = document.getElementById('cells');
@@ -29,8 +32,14 @@ globalThis.__case = 'summon-bar-row';
   const cx = sr.left + sr.width / 2;
   const cy = sr.top + sr.height / 2;
   check('1 summon first row', Math.abs(sr.top - (br.top + 9)) < 3);
-  const hit = document.elementFromPoint(cx, cy);
-  check('2 center hits button', !!hit && (hit === summon || summon.contains(hit)));
+  let hitOk = false;
+  try {
+    const hit = document.elementFromPoint(cx, cy);
+    hitOk = !!hit && (hit === summon || summon.contains(hit));
+  } catch (e) {
+    hitOk = false;
+  }
+  check('2 center hits button', hitOk);
   summon.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: cx, clientY: cy }));
   check('3 click spends SP', sp.textContent === '90' && cost.textContent === '20');
   check('4 powers second row', pr.top > sr.bottom - 2);
