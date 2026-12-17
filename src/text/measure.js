@@ -504,7 +504,193 @@ export function createTextMeasure(options = {}) {
     return out;
   };
 
-  return { measure, advances, fontOf, clear() { cache.clear(); probes.clear(); fontMetricsCache.clear(); } };
+  // ---- B15 Gate 2 Stage 1：DOM 探针批量化（仅 host 为空的浏览器运行时路径） ----
+  // 与 probe/probeLine/probePair 共用同一个 probes Map 与同一套键格式（不改缓存键与数值）；
+  // 只把「需要新建 wrapper 的探针」按 chunk 池化后批量挂到真实 document.body 再读回。
+  // 任一 chunk 异常时 finally 清理 DOM 且不写半成品键：phase3 的 measure() miss 会回退逐探针旧路径。
+  const PROBE_BATCH_CHUNK = Math.max(1, Math.trunc(Number(options.probeBatchChunk)) || 32);
+  const PROBE_BATCH_BASE_CSS = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none";
+  const PROBE_BATCH_MARKER_CSS = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+  const probeBatchPool = { wrappers: [], markers: [] };
+  const borrowProbeBatchEls = (kind, count) => {
+    const list = probeBatchPool[kind];
+    while (list.length < count) list.push(document.createElement(kind === "wrappers" ? "div" : "span"));
+    return list.slice(0, count);
+  };
+  const batchProbeDiag = (mutate) => {
+    const diag = globalThis.__typoraMeasureProbe;
+    if (diag && typeof diag === "object") mutate(diag);
+  };
+  const runProbeBatchChunk = (items) => {
+    const bodyEl = document.body;
+    const wrappers = borrowProbeBatchEls("wrappers", items.length);
+    const markers = borrowProbeBatchEls("markers", items.length);
+    let layouts = 0;
+    let normalReads = 0;
+    let lineReads = 0;
+    for (const item of items) { item._normalRect = null; item._normal = null; item._lineRect = null; item._line = null; }
+    try {
+      // 1) 造 wrapper：cssText 全量重置，再 font / probeStyle longhands（镜像 probeHost 的 host=null 分支）
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const w = wrappers[i];
+        w.style.cssText = PROBE_BATCH_BASE_CSS;
+        w.style.font = item.font;
+        if (item.probeStyle) {
+          for (const key of METRIC_LONGHANDS) {
+            const value = probeStyleValue(item.probeStyle, key);
+            if (value) w.style[key] = value;
+          }
+        }
+        w.style.lineHeight = item.needNormal ? "normal" : (item.lineHeight || "normal");
+        w.textContent = String(item.sampleText).replace(/[\r\n]+/g, " ");
+        bodyEl.appendChild(w);
+      }
+      // 2) normal 盒读回（一次布局读）
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (!item.needNormal) continue;
+        item._normalRect = wrappers[i].getBoundingClientRect();
+        normalReads += 1;
+      }
+      if (normalReads) layouts += 1;
+      // 3) normal marker 读回（第二次布局读）
+      if (normalReads) {
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (!item.needNormal) continue;
+          const m = markers[i];
+          m.style.cssText = PROBE_BATCH_MARKER_CSS;
+          wrappers[i].appendChild(m);
+        }
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (!item.needNormal) continue;
+          item._normal = {
+            strutAscent: markers[i].getBoundingClientRect().top - item._normalRect.top,
+            natural: item._normalRect.height
+          };
+          markers[i].remove();
+        }
+        layouts += 1;
+      }
+      // 4) line 盒读回（pair 项复用 normal wrapper；line-only 项上面已设 lineHeight）
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (!item.needLine) continue;
+        if (item.needNormal) wrappers[i].style.lineHeight = item.lineHeight || "normal";
+        item._lineRect = wrappers[i].getBoundingClientRect();
+        lineReads += 1;
+      }
+      if (lineReads) layouts += 1;
+      // 5) line marker 读回（第四次布局读）
+      if (lineReads) {
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (!item.needLine) continue;
+          const m = markers[i];
+          m.style.cssText = PROBE_BATCH_MARKER_CSS;
+          wrappers[i].appendChild(m);
+        }
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (!item.needLine) continue;
+          item._line = {
+            ascent: markers[i].getBoundingClientRect().top - item._lineRect.top,
+            box: item._lineRect.height
+          };
+          markers[i].remove();
+        }
+        layouts += 1;
+      }
+    } finally {
+      for (let i = 0; i < markers.length; i += 1) { try { markers[i].remove(); } catch { /* 清理失败忽略 */ } }
+      for (let i = 0; i < wrappers.length; i += 1) { try { wrappers[i].remove(); } catch { /* 清理失败忽略 */ } }
+    }
+    // 6) 整块成功后统一写 probes（异常时不会留下半成品键）
+    for (const item of items) {
+      if (item.needNormal && item._normal) probes.set(item.normalKey, item._normal);
+      if (item.needLine && item._line) probes.set(item.lineKey, item._line);
+    }
+    return layouts;
+  };
+  const prefetchProbes = (requests) => {
+    if (!Array.isArray(requests) || !requests.length) return 0;
+    if (!domProbes || typeof document === "undefined" || !document.body) return 0;
+    if (globalThis.__typoraDisableMeasureProbeBatch === true) return 0;
+    // 逐调用 probe/probeLine 调试开关打开时不批处理，保持原分支语义
+    if (globalThis.__typoraDisableCombinedMeasureProbe === true) return 0;
+    const work = [];
+    const seenNormal = new Set();
+    const seenLine = new Set();
+    for (const request of requests) {
+      if (!request) continue;
+      const style = request.style && typeof request.style === "object" ? request.style : {};
+      const node = request.node || null;
+      const host = node && node.host ? node.host : null;
+      if (host) continue; // 判定/golden 宿主非空：不批处理，保持原逐探针（继承宿主 wrapper）路径
+      const opts = request.options && typeof request.options === "object" ? request.options : {};
+      const probeStyle = opts.styleProbe && typeof style === "object" ? style : null;
+      const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
+      const font = fontOf(style);
+      const spacing = style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
+      const variant = variantOf(style);
+      const value = request.text == null ? "" : String(request.text);
+      const sampleFallback = opts.sample || "中Hg";
+      const lineHeight = style.lineHeight || "normal";
+      const textTransform = style.textTransform ? String(style.textTransform) : "none";
+      const wordSpacing = style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
+      // 与 measure() 完全同构的外层缓存键：命中缓存时 measure 不触碰 probes，无需预取。
+      const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
+        + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + wordSpacing;
+      if (cache.has(key)) continue;
+      const sample = value.trim() ? value : sampleFallback;
+      const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + sample;
+      const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + lineHeight + "|" + sample;
+      const needNormal = !probes.has(normalKey) && !seenNormal.has(normalKey);
+      const needLine = !probes.has(lineKey) && !seenLine.has(lineKey);
+      if (!needNormal && !needLine) continue;
+      if (needNormal) seenNormal.add(normalKey);
+      if (needLine) seenLine.add(lineKey);
+      work.push({
+        font, probeStyle, lineHeight, sampleText: sample,
+        normalKey, lineKey, needNormal, needLine,
+        _normalRect: null, _normal: null, _lineRect: null, _line: null
+      });
+    }
+    if (!work.length) return 0;
+    let doneItems = 0;
+    let chunks = 0;
+    let layouts = 0;
+    let fallbacks = 0;
+    for (let at = 0; at < work.length; at += PROBE_BATCH_CHUNK) {
+      const chunk = work.slice(at, at + PROBE_BATCH_CHUNK);
+      try {
+        layouts += runProbeBatchChunk(chunk);
+        chunks += 1;
+        doneItems += chunk.length;
+        let pairs = 0;
+        for (const item of chunk) if (item.needNormal && item.needLine) pairs += 1;
+        batchProbeDiag((diag) => {
+          // 逻辑探针口径：每项一个逻辑 wrapper；pair 项计一次 pairedProbeBuilds（与旧路径同口径）
+          diag.probeWrappers = (diag.probeWrappers || 0) + chunk.length;
+          diag.pairedProbeBuilds = (diag.pairedProbeBuilds || 0) + pairs;
+        });
+      } catch {
+        fallbacks += 1; // 不写键；后续 measure() miss 自动回退 probePair/probeLine 逐探针路径
+      }
+    }
+    batchProbeDiag((diag) => {
+      diag.batchCalls = (diag.batchCalls || 0) + 1;
+      diag.batchItems = (diag.batchItems || 0) + doneItems;
+      diag.batchChunks = (diag.batchChunks || 0) + chunks;
+      diag.batchLayouts = (diag.batchLayouts || 0) + layouts;
+      diag.batchFallbacks = (diag.batchFallbacks || 0) + fallbacks;
+    });
+    return doneItems;
+  };
+
+  return { measure, advances, fontOf, prefetchProbes, clear() { cache.clear(); probes.clear(); fontMetricsCache.clear(); } };
 }
 
 export default createTextMeasure;

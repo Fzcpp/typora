@@ -482,6 +482,19 @@ export async function startTypora(options = {}) {
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
     measure: (style, text, node, options) => measure.measure(cssStyleOf(style), text, node, options),
     advances: (style, text, node, options) => measure.advances(cssStyleOf(style), text, node, options),
+    // B15 Gate 2 Stage 1：本帧 measure 请求的 DOM 探针批量预取（host 非空/wx/回退开关开时自动 no-op）。
+    ...(platform.name !== "wx" && typeof measure.prefetchProbes === "function" ? {
+      prefetchMeasures: (requests) => {
+        if (!Array.isArray(requests) || !requests.length) return;
+        if (globalThis.__typoraDisableMeasureProbeBatch === true) return;
+        const prepared = [];
+        for (const req of requests) {
+          if (!req) continue;
+          prepared.push({ style: cssStyleOf(req.style), text: req.text, node: req.node, options: req.options });
+        }
+        if (prepared.length) measure.prefetchProbes(prepared);
+      }
+    } : {}),
     styleOf: styleOfNode,
     ...(typeof compat.firstLineStyleOf === "function" ? { firstLineStyleOf: compat.firstLineStyleOf } : {}),
     // 容器尺寸回授：登记本趟量到的容器尺寸，变了就失效全树计算样式（后端会重排一趟）。
