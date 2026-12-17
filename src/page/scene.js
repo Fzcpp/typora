@@ -777,6 +777,38 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return { world, opacity, groupChain };
     };
 
+    // 同一帧多次 refreshItem（一次 scoped 增量常刷新 3–7 个 item）时共享祖先链计算结果：
+    // 祖先的 style/box/world/groupChain 在本帧内只算一次，后续 item 直接复用。
+    const accumulatedAncestry = (node, cache) => {
+      const cached = cache.get(node);
+      if (cached) return cached;
+      const parent = node.parentElement;
+      const base = parent ? accumulatedAncestry(parent, cache) : null;
+      const style = styleOfNode(node);
+      const own = opacityOf(style);
+      const opacity = (base ? base.opacity : 1) * own;
+      let world = base ? base.world : IDENTITY;
+      const geometry = boxOf(node);
+      if (geometry) world = worldOf(style, geometry, world);
+      world = scrollWorld(world, node, style);
+      const sticky = stickyTranslationOf(node);
+      if (sticky.x || sticky.y) world = compose(world, [1, 0, 0, 1, sticky.x, sticky.y]);
+      let chain = base ? base.groupChain : [];
+      if (own < 1) chain = [...chain, { kind: "opacity", key: node, value: opacity }];
+      if (geometry) {
+        const maskDesc = maskDescriptorOf(node, style, geometry, world);
+        if (maskDesc) chain = [...chain, { kind: "mask", key: node, mask: maskDesc }];
+      }
+      const result = { world, opacity, groupChain: chain };
+      cache.set(node, result);
+      return result;
+    };
+    const ancestryOfCached = (node, cache) => {
+      const parent = node.parentElement;
+      if (!parent) return { world: IDENTITY, opacity: 1, groupChain: [] };
+      return accumulatedAncestry(parent, cache);
+    };
+
     // 只重算一个 item 的文字计划（使用当前 node.lines 与样式）；同宽文本快路径的专用刷新。
     const refreshTextPlan = (item, style) => {
       const node = item.node;
@@ -826,11 +858,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     };
 
     // 只重算一个 item 的样式/世界矩阵/文字计划。
-    const refreshItem = (item) => {
+    const refreshItem = (item, ancestryCache = null) => {
       const node = item.node;
       const style = styleOfNode(node);
       item.style = style;
-      const ancestry = ancestryOf(node);
+      const ancestry = ancestryCache ? ancestryOfCached(node, ancestryCache) : ancestryOf(node);
       let matrix = worldOf(style, item.geometry, ancestry.world);
       const sticky = stickyTranslationOf(node);
       if (sticky.x || sticky.y) matrix = compose(matrix, [1, 0, 0, 1, sticky.x, sticky.y]);
@@ -935,6 +967,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     const incScopeRecords = [];
     const incScopeStack = [];
     const incLastSourceByScope = new Map();
+    const incAncestryCache = new Map();
     let previousLiveItems = [];
 
     /**
@@ -957,7 +990,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const probeT0 = probe ? performance.now() : 0;
       if (!Array.isArray(tracked) || !tracked.length) return null;
       if (!Array.isArray(layoutSourceNodes)) return null;
+      const probeAttachStart = probe ? performance.now() : 0;
       if (items.some((item) => !isAttachedToRootNode(item.node))) return null;
+      const probeAttachEnd = probe ? performance.now() : 0;
       incLayoutSet.clear();
       for (const node of layoutSourceNodes) if (node) incLayoutSet.add(node);
       incScopeSet.clear();
@@ -987,6 +1022,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (missingVisible || !existing.length) return null;
         incScopeRecords.push(existing);
       }
+      const probeScopeEnd = probe ? performance.now() : 0;
       const isUnderScope = (node) => {
         let cursor = node && node.nodeType === 3 ? node.parentElement : node;
         while (cursor) {
@@ -1040,6 +1076,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       incTextOnly.clear();
       incStaticChanged.clear();
       incLightText.clear();
+      incAncestryCache.clear();
       let excludedPaint = 0;
       for (let i = 0; i < incPaintNodes.length; i += 1) {
         const node = incPaintNodes[i];
@@ -1116,14 +1153,16 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const probeGeoMs = probe ? performance.now() : 0;
       let refreshFullMs = 0;
       let refreshTextMs = 0;
+      let refreshFullCount = 0;
+      let refreshTextCount = 0;
       for (const item of incLive) {
         const r0 = probe ? performance.now() : 0;
         if (incTextOnly.has(item) && !incFullRefresh.has(item) && !incStaticChanged.has(item)) {
           refreshTextPlan(item, item.style || styleOfNode(item.node));
-          if (probe) refreshTextMs += performance.now() - r0;
+          if (probe) { refreshTextMs += performance.now() - r0; refreshTextCount += 1; }
         } else {
-          refreshItem(item);
-          if (probe) refreshFullMs += performance.now() - r0;
+          refreshItem(item, incAncestryCache);
+          if (probe) { refreshFullMs += performance.now() - r0; refreshFullCount += 1; }
         }
       }
       for (const item of incStaticChanged) {
@@ -1131,10 +1170,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         const r0 = probe ? performance.now() : 0;
         if (incLightText.has(item)) {
           refreshTextPlan(item, item.style || styleOfNode(item.node));
-          if (probe) refreshTextMs += performance.now() - r0;
+          if (probe) { refreshTextMs += performance.now() - r0; refreshTextCount += 1; }
         } else {
-          refreshItem(item);
-          if (probe) refreshFullMs += performance.now() - r0;
+          refreshItem(item, incAncestryCache);
+          if (probe) { refreshFullMs += performance.now() - r0; refreshFullCount += 1; }
         }
       }
       const probeRefreshMs = probe ? performance.now() : 0;
@@ -1147,11 +1186,17 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         const end = performance.now();
         probe.calls = (probe.calls || 0) + 1;
         probe.last = {
+          attachMs: +(probeAttachEnd - probeAttachStart).toFixed(3),
+          scopeMs: +(probeScopeEnd - probeAttachEnd).toFixed(3),
           validateMs: +(probeValidMs - probeT0).toFixed(3),
           geometryMs: +(probeGeoMs - probeValidMs).toFixed(3),
           refreshMs: +(probeRefreshMs - probeGeoMs).toFixed(3),
           refreshFullMs: +refreshFullMs.toFixed(3),
           refreshTextMs: +refreshTextMs.toFixed(3),
+          refreshFullCount,
+          refreshTextCount,
+          prevLen: previousLiveItems.length,
+          prevOverlap: previousLiveItems.reduce((n, item) => n + (incLive.has(item) ? 1 : 0), 0),
           dropMs: +(end - probeRefreshMs).toFixed(3),
           totalMs: +(end - probeT0).toFixed(3),
           live: incLive.size,
