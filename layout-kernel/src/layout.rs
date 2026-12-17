@@ -4759,9 +4759,14 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 // 行高与对齐按边框盒：content 尺寸 + 交叉轴 chrome。
                 natural[*slot] = value + item.cross_lead + item.cross_trail + item.chrome_cross;
             }
-            // nowrap 只有一行：这一行的交叉尺寸就是容器的交叉尺寸（stretch/center 才有着力点）。
+            // 单行容器（nowrap）且交叉轴尺寸确定：flex line 交叉尺寸就是容器的内交叉尺寸
+            // （CSS Flexbox §9.4）；不能再被子项 max-content 自然宽顶大，否则 stretch 子项会
+            // 撑出容器并横向溢出（PAT-09：列 flex 卡片里的 p/btn 宽 364 > 卡片内容宽 259）。
+            // 只有在 wrap 或多行/交叉轴未定时才按子项自然尺寸取最大。
             let mut line_cross = if !wrap && cross_extent > 0.0 { cross_extent } else { 0.0 };
-            for slot in line { line_cross = line_cross.max(natural[*slot]); }
+            if wrap || cross_extent <= 0.0 {
+                for slot in line { line_cross = line_cross.max(natural[*slot]); }
+            }
 
             let count = line.len();
             let mut main_used = 0.0f32;
