@@ -1696,7 +1696,40 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     };
   }
 
-  return { paint };
+  const atlasUsage = () => ({ ...atlas.usage, size: atlas.size, overflow: atlas.overflow });
+  // B15 预热：复用绘制端同一图集与同一套 glyph 参数，不新建栅格路径。
+  const warmGlyphs = (requests) => {
+    let prepared = 0;
+    for (const req of Array.isArray(requests) ? requests : []) {
+      if (!req) continue;
+      const style = req.style && typeof req.style === "object" ? req.style : {};
+      const rawText = req.text == null ? "" : String(req.text);
+      if (!rawText || !rawText.trim()) continue;
+      const text = applyTextTransform(rawText, style.textTransform);
+      if (!text) continue;
+      const font = fontOf(style);
+      const spacing = letterSpacingOf(style);
+      const fill = textFillOf(style);
+      const stroke = textStrokeOf(style);
+      const shadow = textShadowOf(style);
+      const variant = variantOf(style);
+      const lines = text.split(/\r?\n/).filter((line) => line.length > 0);
+      if (!lines.length) continue;
+      let sdf = glyphSdfEligible(style, stroke, shadow, {});
+      if (sdf) {
+        for (const line of lines) if (!glyphSdfTextEligible(line)) { sdf = false; break; }
+      }
+      for (const line of lines) {
+        if (sdf) atlas.prepare(font, spacing, line, fill, stroke, variant, { sdf: true });
+        else atlas.prepare(font, spacing, line, fill, stroke, variant);
+        if (shadow) atlas.prepare(font, spacing, line, shadow.fill, null, variant);
+      }
+      prepared += 1;
+    }
+    return prepared;
+  };
+
+  return { paint, warmGlyphs, atlasUsage };
 }
 
 export default createScenePainter;

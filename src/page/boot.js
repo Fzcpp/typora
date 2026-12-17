@@ -22,6 +22,7 @@ import { parseColor } from "../background.js";
 import { createBackgroundImageRegistry } from "./background-images.js";
 import { inflateGzip } from "./inflate.js";
 import { createGameScriptRunner } from "./script-runner.js";
+import { createPrewarm } from "./prewarm.js";
 
 /**
  * 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。
@@ -152,7 +153,8 @@ export async function startTypora(options = {}) {
     path2D = null,
     bootToken = null,
     hideBootLoading = false,
-    stickyBootLoading = false
+    stickyBootLoading = false,
+    warmManifestUrl = "./warm-manifest.json"
   } = options;
   if (!providedCompat && !compatBase) throw new Error("[typora] 缺少 compatBase");
   if (!wasmUrl) throw new Error("[typora] 缺少 wasmUrl");
@@ -319,6 +321,17 @@ export async function startTypora(options = {}) {
     viewport: { width: viewport.width, height: viewport.height }
   });
   const root = booted.root;
+
+  // B15 预热 manifest 预取：与游戏资源并行、异步不阻塞启动；预热器消费同一 promise（避免首帧后
+  // manifest 排在模型/纹理请求之后把网络等待算进预热预算）。
+  let prewarmManifestPromise = null;
+  if (globalThis.__typoraDisablePrewarm !== true && typeof fetch === "function") {
+    try {
+      prewarmManifestPromise = fetch(resolveAgainstBase(warmManifestUrl), { cache: "default" })
+        .then((response) => (response && response.ok ? response.text() : null))
+        .catch(() => null);
+    } catch { prewarmManifestPromise = null; }
+  }
 
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
   const instance = await wasmInstancePromise;
@@ -683,6 +696,94 @@ export async function startTypora(options = {}) {
   // 首屏各扫一遍：编译树（HTML 内联 url）与活树（级联结果，含 CSS 规则里的 url），URL 去重。
   backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
   backgroundImages.scan(root);
+
+  // B15 切口①：加载期全量预热（默认开启，__typoraDisablePrewarm=true 完全回退；manifest 不存在时静默跳过）。
+  let prewarmController = null;
+  if (globalThis.__typoraDisablePrewarm === true) {
+    globalThis.__typoraPrewarmState = {
+      status: "disabled", stage: null, completed: 0, total: 0, elapsedMs: 0, prewarmMs: 0,
+      skipped: [], errors: [], abortedByInput: false, abortedReason: "disabled",
+      cellsBefore: 0, cellsAfter: 0, atlasUsageBefore: null, atlasUsageAfter: null
+    };
+  } else {
+    prewarmController = createPrewarm({
+      manifestUrl: resolveAgainstBase(warmManifestUrl),
+      manifestPromise: prewarmManifestPromise,
+      viewport, platformName: platform.name,
+      measure,
+      measureFn: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
+      advancesFn: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
+      // scene/renderer 会随 resize 重建；用委托对象始终指向当前实例。
+      scene: { warmGlyphs: (reqs) => scene.warmGlyphs(reqs), atlasUsage: () => scene.atlasUsage() },
+      get renderer() { return renderer; }, gl, kernel,
+      kickPrograms: () => kickRendererPrograms(gl),
+      win: window,
+      isStopped: () => bootStopped,
+    });
+  }
+  let prewarmStartScheduled = false;
+  let prewarmWaitTimer = null;
+  let prewarmWaitInputBound = false;
+  let prewarmWaitCancelled = false;
+  const clearPrewarmWait = () => {
+    if (prewarmWaitTimer != null) { try { clearTimeout(prewarmWaitTimer); } catch { /* ignore */ } prewarmWaitTimer = null; }
+    if (prewarmWaitInputBound) {
+      prewarmWaitInputBound = false;
+      try { window.removeEventListener("pointerdown", onPrewarmWaitInput, true); } catch { /* ignore */ }
+      try { window.removeEventListener("keydown", onPrewarmWaitInput, true); } catch { /* ignore */ }
+      try { window.removeEventListener("touchstart", onPrewarmWaitInput, true); } catch { /* ignore */ }
+    }
+  };
+  const onPrewarmWaitInput = () => {
+    prewarmWaitCancelled = true;
+    clearPrewarmWait();
+    try { prewarmController?.cancelBeforeStart?.("input"); } catch { /* ignore */ }
+  };
+  const schedulePrewarmStart = () => {
+    if (!prewarmController || prewarmStartScheduled) return;
+    prewarmStartScheduled = true;
+    const begin = () => {
+      clearPrewarmWait();
+      if (!bootStopped && !prewarmWaitCancelled) { try { prewarmController.start(); } catch { /* 预热失败不挡启动 */ } }
+    };
+    // 等待期间用户先输入：不再后台抢主线程（状态记为 aborted/input）。
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      prewarmWaitInputBound = true;
+      try { window.addEventListener("pointerdown", onPrewarmWaitInput, true); } catch { /* ignore */ }
+      try { window.addEventListener("keydown", onPrewarmWaitInput, true); } catch { /* ignore */ }
+      try { window.addEventListener("touchstart", onPrewarmWaitInput, true); } catch { /* ignore */ }
+    }
+    // 首帧后先等主线程出现连续可调度窗口再启动：避开游戏自身首帧同步长任务
+    // （如 three.js 首次 WebGLProgram.getUniforms 在软件 GL 下可阻塞 ~1.8s）；
+    // 若页面没有长任务，约 384ms 静默后即开始；有长任务则在其结束后的首个 tick 启动。
+    const waitQuiet = () => {
+      const nowFn = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+      const t0 = nowFn();
+      let last = t0;
+      let quietTicks = 0;
+      const TICK_MS = 48;
+      const QUIET_NEED = 8;
+      const MAX_WAIT_MS = 1800;
+      const tick = () => {
+        prewarmWaitTimer = null;
+        if (bootStopped || prewarmWaitCancelled) return;
+        const now = nowFn();
+        const gap = now - last;
+        last = now;
+        if (gap <= 140) quietTicks += 1; else quietTicks = 0;
+        if (quietTicks >= QUIET_NEED || now - t0 >= MAX_WAIT_MS) { begin(); return; }
+        prewarmWaitTimer = setTimeout(tick, TICK_MS);
+      };
+      prewarmWaitTimer = setTimeout(tick, TICK_MS);
+    };
+    const waitFirstPaint = () => {
+      if (bootStopped || prewarmWaitCancelled) return;
+      if (paints > 0) waitQuiet();
+      else requestAnimationFrame(waitFirstPaint);
+    };
+    if (typeof requestAnimationFrame !== "function") { prewarmWaitTimer = setTimeout(begin, 16); return; }
+    requestAnimationFrame(waitFirstPaint);
+  };
 
   const paintFrame = (now) => {
     if (bootStopped) return;
@@ -1056,7 +1157,7 @@ export async function startTypora(options = {}) {
     engine: "typora",
     mode: "gl2-page",
     canvas, gl, get renderer() { return renderer; }, root, dom: booted.dom, platform, input,
-    viewport, compiled, backgroundImages,
+    viewport, compiled, backgroundImages, prewarm: prewarmController,
     refresh() { forceLayout = true; forcePaint = true; forceUi = true; },
     resize: applyResize,
     // 同进程切换接口：stop() 拆除本代（幂等）；showBootLoading 供切换器在加载分包期间
@@ -1078,6 +1179,8 @@ export async function startTypora(options = {}) {
     if (bootStopped) return;
     bootStopped = true;
     bootTokenObj.stopped = true;
+    try { clearPrewarmWait(); } catch { /* ignore */ }
+    try { prewarmController?.dispose?.(); } catch { /* 预热停止失败不挡切换 */ }
     try { removeBootLoading(); } catch { /* 加载节点已摘 */ }
     try { if (platform && typeof platform.__deactivate === 'function') platform.__deactivate(); } catch { /* 音频拆除失败不挡切换 */ }
     try { if (compat && typeof compat.disposeCompatGlContexts === 'function') compat.disposeCompatGlContexts(); } catch { /* 离屏上下文回收失败不挡切换 */ }
@@ -1452,6 +1555,7 @@ export async function startTypora(options = {}) {
     removeBootLoading();
     throw error;
   }
+  schedulePrewarmStart();
   // 入口脚本跑完后**不要同步摘**加载页：第二次进入同一款游戏（模块已缓存、bundle 执行
   // 很快）时同步摘会让加载页存活不到一帧，看起来"第二次切换没有 loading"。统一给
   // 约 0.7s 的可见窗口再摘（paintFrame 的首帧+450ms 路径可能更早摘，二者都非 sticky 才执行；

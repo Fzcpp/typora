@@ -1,0 +1,476 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createPrewarm, PREWARM_V2, PREWARM_MANIFEST_SCHEMA } from '../src/page/prewarm.js';
+
+const waitFor = (fn, timeoutMs = 5000) => new Promise((resolve, reject) => {
+  const start = Date.now();
+  const tick = () => {
+    let ok = false;
+    try { ok = !!fn(); } catch (e) { reject(e); return; }
+    if (ok) { resolve(); return; }
+    if (Date.now() - start > timeoutMs) { reject(new Error('waitFor timeout')); return; }
+    setTimeout(tick, 5);
+  };
+  tick();
+});
+
+const makeManifest = (overrides = {}) => ({
+  schema: PREWARM_MANIFEST_SCHEMA,
+  game: 'test-game',
+  generatedAt: '2026-12-17T00:00:00.000Z',
+  seed: 1,
+  viewports: [[390, 844]],
+  paths: [],
+  styles: {
+    s1: { fontFamily: 'sans-serif', fontSize: '.72rem', fontWeight: '400', color: '#fff', letterSpacing: '.26em', parentFontPx: 16 },
+    s2: { fontFamily: 'sans-serif', fontSize: '16px', fontWeight: '700', color: '#000', textShadow: { color: 'rgba(0,0,0,0.5)', x: 0, y: 1, blur: 0, spread: 0, inset: false }, parentFontPx: 16 },
+  },
+  states: [
+    {
+      id: 'title', viewport: [390, 844],
+      texts: [{ sample: 'T', styleRef: 's1', role: 'text', onScreen: true }],
+    },
+    {
+      id: 'deck', viewport: [390, 844],
+      texts: [
+        { sample: '骑士', styleRef: 's2', role: 'name', onScreen: true },
+        { sample: '隐藏', styleRef: 's2', role: 'name', onScreen: false },
+        { sample: '合并', styleRef: 's2', role: 'combined:joined', onScreen: true },
+      ],
+    },
+  ],
+  charsets: { digits: '0-9', symbols: [], cjk: [], latin: [] },
+  formats: [],
+  dynamicStyles: [],
+  assets: { icons: [], images: [], backgrounds: [] },
+  programs: ['rect', 'glyph'],
+  ...overrides,
+});
+
+const cleanupGlobals = () => {
+  for (const key of [
+    '__typoraDisablePrewarm', '__typoraPrewarmBudgetMs', '__typoraPrewarmChunkMs',
+    '__typoraPrewarmDisabledStages', '__typoraPrewarmMaxGlyphCells', '__typoraPrewarmMaxAtlasFill',
+    '__typoraPrewarmProgress', '__typoraPrewarmWarmAdvances', '__typoraPrewarmUseIdleCallback',
+    '__typoraDisableMeasureProbeBatch', '__typoraPrewarmState',
+  ]) { try { delete globalThis[key]; } catch { /* ignore */ } }
+};
+
+function makeHooks(options = {}) {
+  const calls = { measure: [], advances: [], prefetch: [], warmGlyphs: [], layout: [], kick: 0, v2Metric: [], v2Warm: [] };
+  const usage = { page: 1024, usedHeight: options.usedStart == null ? 300 : options.usedStart, penX: 0, rowHeight: 20, size: options.sizeStart == null ? 100 : options.sizeStart, overflow: 0 };
+  const measure = {
+    measure(css, text, node, opts) {
+      calls.measure.push({ css, text, node, opts });
+      if (options.onMeasure) options.onMeasure(calls.measure.length, text);
+      if (options.throwMeasure && calls.measure.length === 1) throw new Error('measure boom');
+      return { width: 10, ascent: 8, descent: 2, strutAscent: 8, normalLineHeight: 10, xHeight: 5, trimWidth: 10, spaceWidth: 3, lineAscent: 8, lineBoxHeight: 10 };
+    },
+    advances(css, text) {
+      calls.advances.push({ css, text });
+      return [1, 1];
+    },
+    prefetchProbes(reqs) {
+      calls.prefetch.push(reqs);
+      if (options.onPrefetch) options.onPrefetch(reqs);
+      return reqs.length;
+    },
+  };
+  const scene = {
+    warmGlyphs(reqs) {
+      calls.warmGlyphs.push(reqs);
+      if (options.throwGlyph) throw new Error('glyph boom');
+      for (const req of reqs) {
+        const chars = Array.from(String(req && req.text || '')).filter((ch) => ch.trim()).length;
+        const add = chars * 4 * (req && req.style && req.style.textShadow ? 2 : 1);
+        usage.size += add;
+        usage.usedHeight += Math.ceil(add / 40);
+      }
+      return reqs.length;
+    },
+    atlasUsage() { return { ...usage }; },
+  };
+  const kernel = {
+    layout(request) {
+      calls.layout.push(request);
+      if (options.throwLayout) throw new Error('layout boom');
+      return { error: null };
+    },
+  };
+  const kickPrograms = () => {
+    calls.kick += 1;
+    if (options.throwKick) throw new Error('kick boom');
+    return { programs: [1, 2, 3] };
+  };
+  const v2Adapter = options.v2 ? {
+    enabled: true,
+    onTextMetric(rec) { calls.v2Metric.push(rec); },
+    warmTemplateState(state, entries, stylesFor) { calls.v2Warm.push({ state, entries, stylesFor }); },
+  } : undefined;
+  return { calls, usage, measure, scene, kernel, kickPrograms, v2Adapter };
+}
+
+const makeWin = () => {
+  const listeners = new Map();
+  return {
+    listeners,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+  };
+};
+
+test('开关关闭时零调用、状态 disabled', async () => {
+  cleanupGlobals();
+  globalThis.__typoraDisablePrewarm = true;
+  const h = makeHooks();
+  let fetched = 0;
+  const controller = createPrewarm({
+    manifestUrl: 'http://x/warm-manifest.json', manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  assert.equal(controller.state.status, 'disabled');
+  assert.equal(h.calls.measure.length, 0);
+  assert.equal(h.calls.warmGlyphs.length, 0);
+  assert.equal(h.calls.layout.length, 0);
+  assert.equal(h.calls.kick, 0);
+  assert.equal(h.calls.prefetch.length, 0);
+  cleanupGlobals();
+});
+
+test('manifest 唯一输入：P0–P4 全流程、P1 全文本、P2 仅 onScreen 非 joined、P3/P4 调用与状态', async () => {
+  cleanupGlobals();
+  const h = makeHooks();
+  const controller = createPrewarm({
+    manifestUrl: './warm-manifest.json', manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, platformName: 'web',
+    measure: h.measure, measureFn: () => ({ width: 10 }),
+    advancesFn: () => [1], scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  const st = controller.state;
+  assert.equal(st.status, 'done');
+  assert.equal(st.budgetExceeded, false);
+  assert.equal(st.completed, st.total);
+  assert.equal(st.total, st.textEntries + st.glyphEntries + 2 + 1);
+  // P1：4 个 (style,text) 去重条目（含 offscreen/joined 文本）
+  assert.equal(h.calls.measure.length, 4);
+  assert.deepEqual(h.calls.measure.map((c) => c.text).sort(), ['T', '合并', '隐藏', '骑士'].sort());
+  // P1 探针批量预取按窗调用
+  assert.ok(h.calls.prefetch.length >= 1);
+  // P2：只预热 onScreen 且非 joined 的字形字符
+  const glyphTexts = h.calls.warmGlyphs.flat().map((r) => r.text).join('');
+  assert.ok(glyphTexts.includes('T'));
+  assert.ok(glyphTexts.includes('骑') && glyphTexts.includes('士'));
+  assert.ok(!glyphTexts.includes('隐') && !glyphTexts.includes('藏'));
+  assert.ok(!glyphTexts.includes('合') && !glyphTexts.includes('并'));
+  // P3/P4
+  assert.equal(h.calls.layout.length, 2);
+  assert.equal(h.calls.kick, 1);
+  assert.equal(st.layoutStatesWarmed, 2);
+  assert.equal(st.glProgramsWarmed, 3);
+  assert.equal(st.textMeasured, 4);
+  assert.equal(st.manifestSchema, PREWARM_MANIFEST_SCHEMA);
+  assert.equal(st.manifestGame, 'test-game');
+  assert.ok(st.p0ParseMs >= 0 && st.p0PlanMs >= 0);
+  assert.equal(st.errors.length, 0);
+  cleanupGlobals();
+});
+
+test('字形样式按运行期顺序：letterSpacing 先按原始 rem 数值换算，再解析 fontSize px 并合并绘制键', async () => {
+  cleanupGlobals();
+  const h = makeHooks();
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  const reqs = h.calls.warmGlyphs.flat();
+  const s1 = reqs.find((r) => r.text.includes('T'));
+  assert.ok(s1);
+  assert.equal(s1.style.fontSize, '11.52px');
+  assert.equal(s1.style.letterSpacing, '0.1872px');
+  assert.equal(s1.style.color, '#fff');
+  const s2 = reqs.find((r) => r.text.includes('骑'));
+  assert.ok(s2);
+  assert.equal(s2.style.fontSize, '16px');
+  assert.ok(typeof s2.style.textShadow === 'string' && s2.style.textShadow.includes('rgba'));
+  assert.equal(s2.style.color, '#000');
+  cleanupGlobals();
+});
+
+test('分片调度：chunkMs 约束下多片完成，maxSliceMs/activeMs 有值', async () => {
+  cleanupGlobals();
+  globalThis.__typoraPrewarmChunkMs = 1;
+  const texts = Array.from({ length: 24 }, (_, i) => ({ sample: '文本' + i, styleRef: 's2', role: 'text', onScreen: true }));
+  const manifest = makeManifest({ states: [{ id: 'deck', viewport: [390, 844], texts }] });
+  const h = makeHooks();
+  h.measure.measure = (css, text) => {
+    const t0 = Date.now(); while (Date.now() - t0 < 0.25) { /* spin */ }
+    h.calls.measure.push({ css, text });
+    return { width: 10 };
+  };
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(manifest)),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done', 8000);
+  const st = controller.state;
+  assert.equal(st.status, 'done');
+  assert.ok(st.slices >= 2, 'expected multiple slices, got ' + st.slices);
+  assert.ok(st.maxSliceMs > 0);
+  assert.ok(st.activeMs > 0);
+  assert.equal(st.completed, st.total);
+  cleanupGlobals();
+});
+
+test('预算超限：status done + budgetExceeded + 剩余阶段 skipped/budget', async () => {
+  cleanupGlobals();
+  globalThis.__typoraPrewarmBudgetMs = 100;
+  globalThis.__typoraPrewarmChunkMs = 1;
+  const texts = Array.from({ length: 40 }, (_, i) => ({ sample: '超时' + i, styleRef: 's2', role: 'text', onScreen: true }));
+  const manifest = makeManifest({ states: [{ id: 'deck', viewport: [390, 844], texts }] });
+  const h = makeHooks();
+  let first = true;
+  h.measure.measure = (css, text) => {
+    if (first) { first = false; const t0 = Date.now(); while (Date.now() - t0 < 130) { /* spin */ } }
+    h.calls.measure.push({ css, text });
+    return { width: 10 };
+  };
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(manifest)),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done', 5000);
+  const st = controller.state;
+  assert.equal(st.status, 'done');
+  assert.equal(st.budgetExceeded, true);
+  assert.equal(st.skipReasons.P1, 'budget');
+  assert.ok(st.completed < st.total);
+  cleanupGlobals();
+});
+
+test('用户首次输入立即中止剩余分片（abortedByInput）', async () => {
+  cleanupGlobals();
+  globalThis.__typoraPrewarmChunkMs = 1;
+  const win = makeWin();
+  const texts = Array.from({ length: 40 }, (_, i) => ({ sample: '输入' + i, styleRef: 's2', role: 'text', onScreen: true }));
+  const manifest = makeManifest({ states: [{ id: 'deck', viewport: [390, 844], texts }] });
+  const h = makeHooks();
+  h.measure.measure = (css, text) => {
+    h.calls.measure.push({ css, text });
+    if (h.calls.measure.length === 1) {
+      const fn = win.listeners.get('pointerdown');
+      assert.equal(typeof fn, 'function');
+      fn();
+    }
+    return { width: 10 };
+  };
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(manifest)),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win,
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'aborted');
+  const st = controller.state;
+  assert.equal(st.status, 'aborted');
+  assert.equal(st.abortedByInput, true);
+  assert.equal(st.abortedReason, 'input');
+  assert.ok(st.completed < st.total);
+  assert.ok(st.skipped.includes('P2') || st.skipped.includes('P1'));
+  assert.equal(win.listeners.size, 0);
+  cleanupGlobals();
+});
+
+test('启动前取消（cancelBeforeStart）：不再启动、skip 全阶段、abortedByInput', async () => {
+  cleanupGlobals();
+  const h = makeHooks();
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  controller.cancelBeforeStart('input');
+  assert.equal(controller.state.status, 'aborted');
+  assert.equal(controller.state.abortedByInput, true);
+  assert.deepEqual(controller.state.skipped, ['P0', 'P1', 'P2', 'P3', 'P4']);
+  await controller.start();
+  assert.equal(controller.state.status, 'aborted');
+  assert.equal(h.calls.measure.length, 0);
+  cleanupGlobals();
+});
+
+test('失败隔离：单项 measure/glyph/layout 抛错不阻断后续阶段；坏 manifest skipped', async () => {
+  cleanupGlobals();
+  const h = makeHooks({ throwMeasure: true, throwGlyph: true, throwLayout: true });
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  const st = controller.state;
+  assert.equal(st.status, 'done');
+  assert.ok(st.errors.length >= 1);
+  assert.ok(st.errors.some((e) => e.includes('measure boom')));
+  assert.ok(st.errors.some((e) => e.includes('glyph boom')));
+  assert.ok(st.errors.some((e) => e.includes('layout boom')));
+  assert.equal(h.calls.kick, 1);
+  assert.equal(st.glProgramsWarmed, 3);
+  // 坏 JSON / 错误 schema
+  for (const bad of ['{bad json', JSON.stringify({ schema: 'wrong', states: [] })]) {
+    const c2 = createPrewarm({
+      manifestPromise: Promise.resolve(bad),
+      viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+      scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+    });
+    await c2.start();
+    assert.equal(c2.state.status, 'skipped');
+    assert.equal(c2.state.skipReasons.P0, 'manifest-error');
+  }
+  // manifest 不可用
+  const c3 = createPrewarm({
+    manifestPromise: Promise.resolve(null),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await c3.start();
+  assert.equal(c3.state.status, 'skipped');
+  assert.equal(c3.state.skipReasons.P0, 'manifest-unavailable');
+  cleanupGlobals();
+});
+
+test('图集水位线：达到 usedHeight≥page*ratio 停止剩余 P2（atlas-fill）；overflow 记 atlas-overflow', async () => {
+  cleanupGlobals();
+  globalThis.__typoraPrewarmMaxAtlasFill = 0.3;
+  const h = makeHooks({ usedStart: 307, sizeStart: 10 });
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  assert.equal(controller.state.status, 'done');
+  assert.equal(controller.state.atlasFillStopped, true);
+  assert.equal(controller.state.skipReasons.P2, 'atlas-fill');
+  assert.ok(controller.state.cellsAfter > 10);
+
+  const h2 = makeHooks();
+  h2.scene.atlasUsage = () => ({ page: 1024, usedHeight: 400, size: 100, overflow: 1 });
+  const c2 = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h2.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h2.scene, kernel: h2.kernel, kickPrograms: h2.kickPrograms, win: makeWin(),
+  });
+  await c2.start();
+  await waitFor(() => c2.state.status === 'done');
+  assert.equal(c2.state.atlasOverflowSeen, true);
+  assert.equal(c2.state.skipReasons.P2, 'atlas-overflow');
+  cleanupGlobals();
+});
+
+test('v2 钩子：onTextMetric/warmTemplateState/buildTemplatePlan 与常量', async () => {
+  cleanupGlobals();
+  const h = makeHooks({ v2: true });
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, v2Adapter: h.v2Adapter, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  assert.equal(PREWARM_V2.FRAME_WARM_TEMPLATE, 0x01);
+  assert.equal(PREWARM_V2.FRAME_DISABLE_TEMPLATE, 0x02);
+  assert.equal(PREWARM_V2.TEMPLATE_MARK_OP, 0x0D);
+  assert.equal(PREWARM_V2.RESERVED_OP, 0x0E);
+  assert.equal(h.calls.v2Metric.length, 4);
+  assert.equal(h.calls.layout.length, 0, 'v2 enabled should use warmTemplateState instead of v1 layout');
+  assert.equal(h.calls.v2Warm.length, 2);
+  assert.equal(controller.state.v2.frameFlags.FRAME_WARM_TEMPLATE, 0x01);
+  const tp = controller.v2.buildTemplatePlan();
+  assert.equal(tp.length, 2);
+  assert.equal(tp[0].templateId, 1);
+  assert.equal(tp[0].frameFlags, 0x01);
+  assert.equal(tp[0].templateMarkOp, 0x0D);
+  assert.equal(tp[0].textCount, 1);
+  assert.equal(tp[1].textCount, 3);
+  cleanupGlobals();
+});
+
+test('advances 默认不预热，__typoraPrewarmWarmAdvances=true 才调用', async () => {
+  cleanupGlobals();
+  const h1 = makeHooks();
+  const c1 = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h1.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h1.scene, kernel: h1.kernel, kickPrograms: h1.kickPrograms, win: makeWin(),
+  });
+  await c1.start();
+  await waitFor(() => c1.state.status === 'done');
+  assert.equal(h1.calls.advances.length, 0);
+  globalThis.__typoraPrewarmWarmAdvances = true;
+  const h2 = makeHooks();
+  const c2 = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h2.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h2.scene, kernel: h2.kernel, kickPrograms: h2.kickPrograms, win: makeWin(),
+  });
+  await c2.start();
+  await waitFor(() => c2.state.status === 'done');
+  assert.equal(h2.calls.advances.length, 4);
+  cleanupGlobals();
+});
+
+test('wx：默认预算 1200ms 并跳过 P3；web 默认 2500ms', async () => {
+  cleanupGlobals();
+  const h = makeHooks();
+  const cWx = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, platformName: 'wx',
+    measure: h.measure, measureFn: () => ({}), advancesFn: () => [1], scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await cWx.start();
+  await waitFor(() => cWx.state.status === 'done');
+  assert.equal(cWx.state.budgetMs, 1200);
+  assert.equal(cWx.state.skipReasons.P3, 'disabled');
+  assert.equal(h.calls.layout.length, 0);
+  const cWeb = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, platformName: 'web',
+    measure: h.measure, measureFn: () => ({}), advancesFn: () => [1], scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await cWeb.start();
+  await waitFor(() => cWeb.state.status === 'done');
+  assert.equal(cWeb.state.budgetMs, 2500);
+  cleanupGlobals();
+});
+
+test('stopBoot / dispose：运行中 dispose 记 aborted/disposed 并解绑输入', async () => {
+  cleanupGlobals();
+  const win = makeWin();
+  const h = makeHooks();
+  const texts = Array.from({ length: 30 }, (_, i) => ({ sample: '释放' + i, styleRef: 's2', role: 'text', onScreen: true }));
+  const manifest = makeManifest({ states: [{ id: 'deck', viewport: [390, 844], texts }] });
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(manifest)),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win,
+  });
+  await controller.start();
+  controller.dispose();
+  await waitFor(() => controller.state.status === 'aborted');
+  assert.equal(controller.state.abortedReason, 'disposed');
+  assert.equal(win.listeners.size, 0);
+  cleanupGlobals();
+});

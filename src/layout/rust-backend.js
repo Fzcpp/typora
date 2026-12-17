@@ -213,7 +213,7 @@ function shallowSigOf(node) {
   return parts.join("\x01");
 }
 
-function compactStyle(source, viewport, parentFontPx) {
+export function compactStyle(source, viewport, parentFontPx) {
   const width = Number(viewport.width) || 0;
   const height = Number(viewport.height) || 0;
   const cached = COMPACT_STYLE_CACHE.get(source);
