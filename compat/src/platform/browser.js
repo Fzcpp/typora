@@ -26,6 +26,9 @@ export function createBrowserPlatform(options = {}) {
     touchend: new Set(),
     keydown: new Set(),
     keyup: new Set(),
+    mousemove: new Set(),
+    mousedown: new Set(),
+    mouseup: new Set(),
     wheel: new Set(),
     show: new Set(),
     hide: new Set()
@@ -103,6 +106,9 @@ export function createBrowserPlatform(options = {}) {
     onTouchEnd(cb) { listeners.touchend.add(cb); },
     onKeyDown(cb) { listeners.keydown.add(cb); },
     onKeyUp(cb) { listeners.keyup.add(cb); },
+    onMouseMove(cb) { listeners.mousemove.add(cb); },
+    onMouseDown(cb) { listeners.mousedown.add(cb); },
+    onMouseUp(cb) { listeners.mouseup.add(cb); },
     onWheel(cb) { listeners.wheel.add(cb); },
     onShow(cb) { listeners.show.add(cb); },
     onHide(cb) { listeners.hide.add(cb); },
@@ -222,6 +228,38 @@ export function createBrowserPlatform(options = {}) {
   };
   win.addEventListener('keydown', (event) => emit('keydown', keyboardEventPayload(event)));
   win.addEventListener('keyup', (event) => emit('keyup', keyboardEventPayload(event)));
+  // 裸 mouse 监听迁到 shim window 后（Game.bindInput 的瞄准/开火），宿主鼠标事件
+  // 必须像键盘一样走平台通道转发；原生 MouseEvent 字段同样在原型 getter 上，逐项读取。
+  const mouseEventPayload = (event, type) => {
+    const numeric = (value, fallback = 0) => {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const clientX = numeric(event.clientX);
+    const clientY = numeric(event.clientY);
+    return {
+      type: event.type || type,
+      clientX,
+      clientY,
+      screenX: numeric(event.screenX, clientX),
+      screenY: numeric(event.screenY, clientY),
+      movementX: numeric(event.movementX),
+      movementY: numeric(event.movementY),
+      offsetX: numeric(event.offsetX, clientX),
+      offsetY: numeric(event.offsetY, clientY),
+      button: numeric(event.button),
+      buttons: numeric(event.buttons),
+      detail: numeric(event.detail),
+      ctrlKey: !!event.ctrlKey,
+      shiftKey: !!event.shiftKey,
+      altKey: !!event.altKey,
+      metaKey: !!event.metaKey,
+      timeStamp: event.timeStamp
+    };
+  };
+  win.addEventListener('mousemove', (event) => emit('mousemove', mouseEventPayload(event, 'mousemove')));
+  win.addEventListener('mousedown', (event) => emit('mousedown', mouseEventPayload(event, 'mousedown')));
+  win.addEventListener('mouseup', (event) => emit('mouseup', mouseEventPayload(event, 'mouseup')));
   win.addEventListener('wheel', (event) => {
     emit('wheel', event);
     event.preventDefault();
