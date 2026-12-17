@@ -1,22 +1,28 @@
-# hud-progress-overlap（待修/定性 · PAT-38 探针官 2026-12-17；编号待 Chief 确认）
+# #176 hud-progress-overlap（待判定 · PAT-38 探针官 2026-12-17）
 
-**状态**：已实测双端对照——原版遮挡成立（原页 CSS 缺陷）、Typora 命中次序与原版相反。编号拟顺延（#169 后：#173 PAT-35、#174 PAT-36、#175 PAT-37 已申请，本例拟 #176，已向 Chief 申请确认；临时登记验证后已恢复未登记，主线 160 例 / `next=169`）。基线 `origin/main@b9ed6ad`，Chrome 159.0.8154.59，视口 390x844（本例单例视口，golden viewport=390x844）。失败入 pending，不留红门；修复须另走子仓 PR 并经 Chief 授权，本单不改 games 源码、不改产品代码。
+**状态**：双端证据已订正。编号 **#176**（Chief 已确认预留）；本例保持 pending，未登记转正。基线复跑 `origin/main@245b93e`，Chrome 159.0.8154.59，视口 390x844（本例单例视口，golden viewport=390x844）。失败入 pending，不留红门；getter 与真实页修复须分别处理，本单不改 games 源码与产品代码。
 
-## 机制（最小复现）
+## 几何口径订正（渲染官协查，基线 245b93e 复跑）
 
-sheep-sheep 窄屏 HUD/进度条同层叠的 1:1 最小形态：`.hud{position:fixed;z-index:10}` 与 `.progress-wrap{position:fixed;z-index:10;top:58px;left:50%;transform:translateX(-50%);width:min(360px,70vw)}` 同为 z-index 10，progress 按文档序在后；窄屏 hud padding 8px 10px、icon-btn 34px。暂停钮中心 (321,58) 同时落在两盒内。
+此前把 golden 视觉 `rect` 与 runtime 未变换 `layout` 混比，得到「进度条右偏 136.5px」的假偏差。实测双口径：
 
-- 原版（宿主 elementFromPoint）：中心命中 `DIV#progress-wrap`（0/36），点击无效、仍 playing——原页 CSS 层叠缺陷（非 Typora 回归）。
-- Typora（hitTest）：同路径命中 `BUTTON#pause-btn` 并成功暂停/恢复——命中结果与原版相反。
+- `.progress-wrap`：golden `rect=[58.5,58,273,27.39]`、`layout=[195,58,273,27.39]`、`matrix=[1,0,0,1,-136.5,0]`；runtime `layout=[195,58,273,27.39]`、同 matrix。**进度条 layout 一致，视觉盒由同一矩阵居中后一致**；此前 adapt x=195 vs 原版 58.5 的表述作废。
+- 静态 layout 最大差 16.937px 来自左 HUD（level-chip/stat 文本盒与换行），与进度条居中变换无关，须单列为量测/换行分量。
+
+## 机制与几何前提（最小夹具不重叠）
+
+最小夹具复刻窄屏 HUD 同层结构：`.hud{position:fixed;z-index:10}` 与 `.progress-wrap{position:fixed;z-index:10;top:58px;left:50%;transform:translateX(-50%);width:min(360px,70vw)}`。但在**本最小夹具的真实参考图**中，暂停钮中心为 `(321,43.39)`，位于进度条 top=58 之上，两盒不重叠；原版断言为 1,2,3 红、4 绿（格 4 `z-index` 同层），状态 `paused`——即原版命中暂停钮并暂停。
+
+真实页几何不同：B17 原版暂停钮 rect `{304,41,34,34}`、中心 `(321,58)`，中心恰为进度条顶边，`elementFromPoint` 返回 `DIV#progress-wrap`（0/36），点击不暂停（Escape 另路打开）。两者差异来自真实页 HUD 高度/按钮纵位（中心 y=58）与最小夹具（中心 y=43.39）的几何前提不同，不得把真实页遮挡结论套到本夹具，也不得把夹具不重叠反推真实页无遮挡。
 
 ## 来源证据（B17 独立验收）
 
-- 原版 390x844：`#pause-btn` rect {x:304,y:41,w:34,h:34}、中心 (321,58) hit=DIV#progress-wrap 0/36，点击后 pauseClickOpened=false（Escape 随后打开暂停，路径分账）；Typora 同路径 hit=BUTTON#pause-btn 且暂停/恢复成功（`.team/work/autoplay/validation/logs/sheep-sheep-390x844-{original,typora}.json`，截图 `evidence/sheep-sheep/390x844/original/before-pause.png`）。
-- CSS：`games/sheep-sheep/styles.css` `.hud{z-index:10}`、`.progress-wrap{z-index:10;top:70px}` 窄屏 `top:58px`，与暂停钮重叠（原页）。
+- .team/work/autoplay/validation/logs/sheep-sheep-390x844-{original,typora}.json 与截图 `evidence/sheep-sheep/390x844/original/before-pause.png`：原版 390 Typora 路径失败分量为中心命中 progress-wrap、点击后仍 playing；同路径 Typora 命中按钮并成功暂停。
+- CSS：`games/sheep-sheep/styles.css` `.hud{z-index:10}`、`.progress-wrap{z-index:10;top:70px}` 窄屏 `top:58px`，与 34px 暂停钮重叠（原页）。
 
 ## 最小复现
 
-`conformance/pending/hud-progress-overlap/index.html` + `style.css` + `case.js`。在分支上复制到 `conformance/cases/hud-progress-overlap` 并临时登记后（视口随 golden=390x844）：
+`conformance/pending/hud-progress-overlap/index.html` + `style.css` + `case.js`。在分支上复制到 `conformance/cases/hud-progress-overlap` 并临时登记 #176 后（视口随 golden=390x844）：
 
 ```powershell
 $env:CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe"
@@ -27,23 +33,23 @@ node tools\conformance-typora.mjs --only=hud-progress-overlap --out verify-outpu
 node tools\build-page.mjs --case hud-progress-overlap --viewport 390x844
 ```
 
-## 原版 vs 适配（Chrome 159.0.8154.59，390x844；基线 b9ed6ad）
+## 原版 vs 适配（Chrome 159.0.8154.59，390x844；基线 245b93e）
 
-- golden（25→30 节点，viewport 390x844，由原版 Chrome 生成，未手改）：原版中心命中 progress-wrap、点击不暂停（断言格 1,2,3,4 按原版真值编码）。
-- 静态门：runtime **FAIL**（盒 16/30）——进度条 adapt x=195 vs 原版 58.5（整体右偏 136.5px）、暂停钮 adapt x=313 vs 原版 304；conformance **FAIL** · paint 0.22% · 连通块 163px · 墨迹 0px · 墨重 720.8% · 盒 16/30 · 原因 `blob+ink-mass+rects+text`。左侧 level-chip 文本盒差（Δ12.58）为移植字体度量噪声，非本例机制。
-- built 行为门：四格断言在构建页自洽全绿，但状态节点为 `paused`（适配侧中心命中暂停钮并触发暂停），与原版「遮挡不暂停」相反；逐节点最大差 136.5px（20 节点 >3px）。静态与 built 两路径一致显示适配命中次序与原版相反。
+- golden（30 节点，viewport 390x844，由原版 Chrome 生成，未手改）：进度条视觉 rect `[58.5,58,273,27.39]`、layout `[195,58,273,27.39]`；暂停中心 `(321,43.39)` 在进度条之上；状态 `paused`；断言真值按参考图为格 1/2/3 红、格 4 绿（见 case.js 订正注释）。
+- 静态门：runtime **FAIL**（盒 16/30）——左 HUD 量测/换行分量：`.hud-left` 期望 `[10,8,180,71]` vs 适配 `[10,14,195,58]`（Δ14.7），level-chip 内 small/strong Δ12.58、stat Δ0.02 另计；进度条 layout 一致（最大 layout 差 16.937px 全部来自左 HUD 分量）。conformance **FAIL** · paint 0.22% · 连通块 163px · 墨迹 0px · 墨重 720.8% · 盒 16/30 · 原因 `blob+ink-mass+rects+text`。
+- built 行为门（订正记录）：构建页四格均生成，状态 `paused`；视觉盒由 matrix tx=-136.5 居中，与原版视觉 rect 一致。`document.elementFromPoint` 在 strict shim 下的可用性须以其自身错误记录为准（断言格 2 已容错记红，不再沿用旧「四格全绿」表述）。
 - 回归：`npm test` 301/301。
 
-## 同源判断与定性
+## 同源判断与定性（订正）
 
-- 遮挡本身：**原页 CSS 缺陷**（同 z-index 10 靠文档序、窄屏 top:58px 与钮重叠），非 Typora 引入；Typora 390 PASS 不得反向豁免原版缺陷，B17 矩阵 sheep 390 原版仍记 FAIL。
-- 引擎次序差：适配 hitTest 在同 z-index+文档序后置时返回下层按钮而非上层进度条，与宿主 elementFromPoint 相反——此为命中层级判定口径差，需布局/compat 分诊（疑与 PAT-37 窄视口定位链同族：均涉 fixed/transform 居中链在窄宽下的几何与命中，静态门与 built 门投影不同）。
-- 与 PAT-34（#169 shrink-to-fit 内在宽）、PAT-09（#167 列交叉）、PAT-35/36（事件派发/适配映射）均不同源：本例为同层叠命中次序 + 居中变换几何。
+- **真实页遮挡：原页 CSS 缺陷**（同 z-index:10 靠文档序、窄屏 top:58px 盖钮），非 Typora 回归；Typora 390 PASS 不得反向豁免，B17 sheep 原版仍记 FAIL。修复属原页子仓 PR（避让/降层级/pointer-events），须另行授权。
+- **引擎侧进度条居中：无缺陷**——layout 与视觉 rect 双口径均一致，此前「右偏 136.5px」为混比假偏差。
+- **静态 16/30 真因：左 HUD 量测/换行/flex shrink 分量**（level-chip 文本盒与容器高），须与遮挡分开分诊；与 PAT-34（#169 内在宽钳制）、PAT-09（#167 列交叉）、PAT-35/36（事件派发/适配映射）不同源。
 
 ## 转正条件
 
-原页侧（子仓 PR，经 Chief 授权）：progress-wrap 避让（top 下移/z-index 低于 hud/pointer-events:none）后原版中心命中按钮；引擎侧：hitTest 同 z-index 文档序次序与宿主一致。双端一致后同例全门 PASS 再由 Chief 定转正时点登记；不放宽判据。
+原页侧修复真实页重叠（子仓 PR，经授权）且引擎侧左 HUD 量测分量收口后，双端几何/命中一致时再由 Chief 定 #176 登记/转正时点；不放宽判据。最小夹具当前按参考图真值记格，不得改写为真实页遮挡断言。
 
 ## 证据
 
-`verify-output/conformance/hud-progress-overlap/reference.png`、`verify-output/conformance-explore/hud-progress-overlap/{adapted,diff}.png`；B17 证据 `.team/work/autoplay/validation/logs/sheep-sheep-390x844-{original,typora}.json` 与截图 `evidence/sheep-sheep/390x844/original/before-pause.png`。
+`verify-output/conformance/hud-progress-overlap/reference.png`、`verify-output/conformance-explore/hud-progress-overlap/{adapted,diff}.png`；B17 证据 `.team/work/autoplay/validation/logs/sheep-sheep-390x844-{original,typora}.json` 与截图 `evidence/sheep-sheep/390x844/original/before-pause.png`。几何双口径以 golden/runtime 的 `rect`、`layout` 与 `matrix` 字段为准。
