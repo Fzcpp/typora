@@ -1,7 +1,14 @@
 import { UINode, matches, uaStyleFor, setActiveRules, setActivePseudoRules, setActiveVariables, setMediaEnvironment, ruleMediaMatches, layoutStyleOf } from './ui/tree.js';
-import { installDomShim } from './dom/shim.js';
+import { installDomShim, setElementFromPointHook } from './dom/shim.js';
 import { setFontLineHeightProvider } from './layout/js.js';
 import { setActiveKeyframes } from './ui/animation.js';
+import { hitTest } from './ui/events.js';
+import { flushLayout } from './ui/layout-host.js';
+
+setElementFromPointHook((hitRoot, x, y) => {
+  flushLayout();
+  return hitTest(hitRoot, x, y);
+});
 
 /**
  * 启动期：把构建产物 CompiledDocument 变成运行时可用的 UINode 树。

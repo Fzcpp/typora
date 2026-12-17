@@ -5,6 +5,13 @@ import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
 import { lineHeightOf } from '../ui/text.js';
 
+// document.elementFromPoint 的顶层命中实现由 boot 注入（events.js 导出的 raw hitTest，
+// 保留视觉盒与层叠序、不走 nearestInteractive）；未注入时保守返回 null。
+let elementFromPointHook = null;
+export function setElementFromPointHook(hook) {
+  elementFromPointHook = typeof hook === 'function' ? hook : null;
+}
+
 /**
  * Strict DOM shim. It exposes only the APIs the existing games actually use.
  * Any unmapped member throws, so an incomplete port fails fast in the browser
@@ -671,6 +678,16 @@ export function installDomShim(platform, root, options = {}) {
     };
   };
 
+  // 坐标按宿主视口语义裁切（视口外无命中返回 null）；归 documentObject 暴露给 strictProxy 白名单。
+  const elementFromPointImpl = (x, y) => {
+    if (!elementFromPointHook) return null;
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    if (px < 0 || py < 0 || px >= live.width || py >= live.height) return null;
+    return elementFromPointHook(root, px, py);
+  };
+
   const documentObject = {
     body: root,
     documentElement: new UINode('html'),
@@ -729,6 +746,13 @@ export function installDomShim(platform, root, options = {}) {
       if (node === documentObject || node === documentValue) return true;
       if (node === documentObject.head) return true;
       return documentObject.documentElement.contains(node);
+    },
+    get elementFromPoint() {
+      if (globalThis.__typoraDisableElementFromPointMap === true) {
+        if (strict) throw new Error('[strict-dom] document.elementFromPoint is not mapped by the adapter');
+        return undefined;
+      }
+      return elementFromPointImpl;
     },
     querySelector(selector) { return root.querySelector(selector); },
     querySelectorAll(selector) { return root.querySelectorAll(selector); },

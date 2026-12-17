@@ -263,3 +263,59 @@ test('strict-dom document.contains 映射三态布尔且不抛错（PAT-36 #174�
   assert.equal(doc.contains(undefined), false, 'undefined 返回 false 不抛错');
   assert.throws(() => doc.__typoraUnmappedProbe, /not mapped by the adapter/, '严格适配层仍对未映射成员抛错');
 });
+
+test('strict-dom document.elementFromPoint 同层叠文档序后置优先且不走 nearestInteractive', () => {
+  const base = fixture();
+  base.root.children = [node('button', 'under', {}, []), node('div', 'over', {}, [])];
+  const { root, dom } = boot({ platform: fakePlatform({ strict: true }), compiled: base, installGlobals: false });
+  const doc = dom.document;
+  const under = root.querySelector('#under');
+  const over = root.querySelector('#over');
+  let underClicks = 0;
+  under.addEventListener('click', () => { underClicks += 1; });
+  for (const el of [under, over]) {
+    el.layout = { x: 10, y: 10, w: 100, h: 40 };
+    el.style.position = 'fixed';
+    el.style.zIndex = '10';
+  }
+  assert.equal(doc.elementFromPoint(50, 20), over, '同 z-index 文档序后置元素为顶层');
+  assert.equal(underClicks, 0, 'elementFromPoint 只读命中，不派发事件');
+});
+
+test('strict-dom document.elementFromPoint 按视觉盒命中（transform）', () => {
+  const base = fixture();
+  base.root.children = [node('div', 'mover', {}, [])];
+  const { root, dom } = boot({ platform: fakePlatform({ strict: true }), compiled: base, installGlobals: false });
+  const doc = dom.document;
+  const mover = root.querySelector('#mover');
+  mover.layout = { x: 100, y: 100, w: 80, h: 40 };
+  mover.style.transform = 'translate(200px, 150px)';
+  assert.equal(doc.elementFromPoint(320, 270), mover, 'transform 后视觉盒内命中');
+});
+
+test('strict-dom document.elementFromPoint 视口外/无命中返回 null', () => {
+  const base = fixture();
+  base.root.children = [node('div', 'card', {}, [])];
+  const { root, dom } = boot({ platform: fakePlatform({ strict: true }), compiled: base, installGlobals: false });
+  const doc = dom.document;
+  const card = root.querySelector('#card');
+  card.layout = { x: 10, y: 10, w: 50, h: 40 };
+  assert.equal(doc.elementFromPoint(20, 20), card);
+  assert.equal(doc.elementFromPoint(-1, 20), null);
+  assert.equal(doc.elementFromPoint(800, 20), null, '视口宽边界外 null');
+  assert.equal(doc.elementFromPoint(20, 600), null, '视口高边界外 null');
+  assert.equal(doc.elementFromPoint(NaN, 20), null);
+});
+
+test('strict-dom document.elementFromPoint 回退开关关闭映射（恢复未映射旧行为）', () => {
+  const base = fixture();
+  globalThis.__typoraDisableElementFromPointMap = true;
+  try {
+    const strictBoot = boot({ platform: fakePlatform({ strict: true }), compiled: base, installGlobals: false });
+    assert.throws(() => strictBoot.dom.document.elementFromPoint, /not mapped by the adapter/);
+    const looseBoot = boot({ platform: fakePlatform({ strict: false }), compiled: base, installGlobals: false });
+    assert.equal(looseBoot.dom.document.elementFromPoint, undefined, '非严格模式回到未定义');
+  } finally {
+    delete globalThis.__typoraDisableElementFromPointMap;
+  }
+});
