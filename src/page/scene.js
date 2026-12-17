@@ -777,6 +777,38 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return { world, opacity, groupChain };
     };
 
+    // 同一帧多次 refreshItem（一次 scoped 增量常刷新 3–7 个 item）时共享祖先链计算结果：
+    // 祖先的 style/box/world/groupChain 在本帧内只算一次，后续 item 直接复用。
+    const accumulatedAncestry = (node, cache) => {
+      const cached = cache.get(node);
+      if (cached) return cached;
+      const parent = node.parentElement;
+      const base = parent ? accumulatedAncestry(parent, cache) : null;
+      const style = styleOfNode(node);
+      const own = opacityOf(style);
+      const opacity = (base ? base.opacity : 1) * own;
+      let world = base ? base.world : IDENTITY;
+      const geometry = boxOf(node);
+      if (geometry) world = worldOf(style, geometry, world);
+      world = scrollWorld(world, node, style);
+      const sticky = stickyTranslationOf(node);
+      if (sticky.x || sticky.y) world = compose(world, [1, 0, 0, 1, sticky.x, sticky.y]);
+      let chain = base ? base.groupChain : [];
+      if (own < 1) chain = [...chain, { kind: "opacity", key: node, value: opacity }];
+      if (geometry) {
+        const maskDesc = maskDescriptorOf(node, style, geometry, world);
+        if (maskDesc) chain = [...chain, { kind: "mask", key: node, mask: maskDesc }];
+      }
+      const result = { world, opacity, groupChain: chain };
+      cache.set(node, result);
+      return result;
+    };
+    const ancestryOfCached = (node, cache) => {
+      const parent = node.parentElement;
+      if (!parent) return { world: IDENTITY, opacity: 1, groupChain: [] };
+      return accumulatedAncestry(parent, cache);
+    };
+
     // 只重算一个 item 的文字计划（使用当前 node.lines 与样式）；同宽文本快路径的专用刷新。
     const refreshTextPlan = (item, style) => {
       const node = item.node;
@@ -826,11 +858,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     };
 
     // 只重算一个 item 的样式/世界矩阵/文字计划。
-    const refreshItem = (item) => {
+    const refreshItem = (item, ancestryCache = null) => {
       const node = item.node;
       const style = styleOfNode(node);
       item.style = style;
-      const ancestry = ancestryOf(node);
+      const ancestry = ancestryCache ? ancestryOfCached(node, ancestryCache) : ancestryOf(node);
       let matrix = worldOf(style, item.geometry, ancestry.world);
       const sticky = stickyTranslationOf(node);
       if (sticky.x || sticky.y) matrix = compose(matrix, [1, 0, 0, 1, sticky.x, sticky.y]);
@@ -868,6 +900,316 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return true;
     };
 
+    const sameBoxValue = (a, b) => {
+      if (a === b) return true;
+      if (!a || !b || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+      return true;
+    };
+
+    const isAttachedToRootNode = (node) => {
+      let current = node;
+      while (current && current !== root) current = current.parentElement;
+      return current === root;
+    };
+
+    const itemOfNodeWithAncestors = (node) => {
+      let cursor = node;
+      while (cursor) {
+        if (isElement(cursor)) {
+          const item = itemByNode.get(cursor);
+          if (item) return item;
+        }
+        cursor = cursor.parentElement;
+      }
+      return null;
+    };
+
+    const addItemAndPass = (set, item) => {
+      if (!item) return;
+      set.add(item);
+      if (item._textPass) set.add(item._textPass);
+    };
+
+    const incStack = [];
+    const addSubtreeItems = (set, node) => {
+      const kids = node._children || node.children;
+      if (!kids || !kids.length) return;
+      const stack = incStack;
+      stack.length = 0;
+      stack.push(node);
+      while (stack.length) {
+        const cur = stack.pop();
+        for (const kid of cur._children || cur.children || []) {
+          const kidItem = itemByNode.get(kid);
+          if (kidItem) {
+            set.add(kidItem);
+            if (kidItem._textPass) set.add(kidItem._textPass);
+          }
+          stack.push(kid);
+        }
+      }
+    };
+
+    // B15 Gate 1 方案A：增量路径复用 scratch，避免每帧分配 Set/数组造成 GC 抖动；
+    // previousLiveItems 记录上一帧 live 集，live 未变时无需重复扫描 runCache 做 dropRunsContaining(live)。
+    const incLayoutSet = new Set();
+    const incScopeSet = new Set();
+    const incLive = new Set();
+    const incFullRefresh = new Set();
+    const incTextOnly = new Set();
+    const incStaticChanged = new Set();
+    const incLightText = new Set();
+    const incPaintNodes = [];
+    const incPaintItems = [];
+    const incPaintTextOnly = [];
+    const incPaintOwners = [];
+    const incScopeRecords = [];
+    const incScopeStack = [];
+    const incLastSourceByScope = new Map();
+    const incAncestryCache = new Map();
+    let previousLiveItems = [];
+
+    /**
+     * B15 Gate 1：局部布局帧的增量刷新（回退开关 __typoraDisableScopedIncrementalRefresh）。
+     *
+     * 旧 recollectScopes 对 scope 内全部 existing item 逐个 refreshItem + removed.add，
+     * 且局部布局帧 liveItemsThisFrame 保持 null，导致静态段 14↔11 翻转、整段 run 缓存失效。
+     * 这里：
+     *  - 只对真正变化的 item（几何移动 / 布局源命中的 item）刷新并丢弃其所在静态段；
+     *  - 未变 item 保留对象身份、几何与所在静态段；
+     *  - 纯绘制源（tracked paintSources 中非布局源）沿用 treeDirty 分支语义（live/fullRefresh/textOnly）；
+     *    同一 layout scope 内多个纯绘制源同时变化（圣水进位帧两条 --p 条）时，只让最后一个源进入 live，
+     *    其余源静态刷新并丢段——live 不膨胀（2 不扩成 4）、seg 不翻转（14 不扩成 16），
+     *    下一帧（仅最后源仍是源）分段与缓存完全一致、次帧零重建。
+     *  - 布局源命中但几何/样式均未变的 item 只 refreshTextPlan（轻量刷新），几何移动才 full refreshItem。
+     * 返回 null 表示不满足安全条件，调用方回退旧路径（与旧实现逐字节等价）。
+     */
+    const recollectScopedIncremental = (scopes, tracked, layoutSourceNodes) => {
+      const probe = globalThis.__typoraScopedRefreshProbe;
+      const probeT0 = probe ? performance.now() : 0;
+      if (!Array.isArray(tracked) || !tracked.length) return null;
+      if (!Array.isArray(layoutSourceNodes)) return null;
+      const probeAttachStart = probe ? performance.now() : 0;
+      if (items.some((item) => !isAttachedToRootNode(item.node))) return null;
+      const probeAttachEnd = probe ? performance.now() : 0;
+      incLayoutSet.clear();
+      for (const node of layoutSourceNodes) if (node) incLayoutSet.add(node);
+      incScopeSet.clear();
+      incScopeRecords.length = 0;
+      for (const scope of scopes) {
+        if (!scope || scope === root) return null;
+        incScopeSet.add(scope);
+        const existing = [];
+        let missingVisible = 0;
+        const stack = incScopeStack;
+        stack.length = 0;
+        stack.push(scope);
+        while (stack.length) {
+          const node = stack.pop();
+          if (!isElement(node)) continue;
+          const item = itemByNode.get(node);
+          if (item) existing.push(item);
+          else {
+            const geometry = boxOf(node);
+            const style = styleOfNode(node);
+            if (geometry && geometry[2] > 0 && geometry[3] > 0
+              && String(style.display || "block") !== "none"
+              && String(style.visibility || "visible") !== "hidden") missingVisible += 1;
+          }
+          for (const kid of node._children || node.children || []) stack.push(kid);
+        }
+        if (missingVisible || !existing.length) return null;
+        incScopeRecords.push(existing);
+      }
+      const probeScopeEnd = probe ? performance.now() : 0;
+      const isUnderScope = (node) => {
+        let cursor = node && node.nodeType === 3 ? node.parentElement : node;
+        while (cursor) {
+          if (incScopeSet.has(cursor)) return true;
+          cursor = cursor.parentElement;
+        }
+        return false;
+      };
+      for (const node of incLayoutSet) if (!isUnderScope(node)) return null;
+      const textOnlyEnabled = globalThis.__typoraDisableTextOnlySceneRefresh !== true;
+      incPaintNodes.length = 0;
+      incPaintItems.length = 0;
+      incPaintTextOnly.length = 0;
+      incPaintOwners.length = 0;
+      for (const node of tracked) {
+        if (!node) continue;
+        if (incLayoutSet.has(node)) continue;
+        if (!isElement(node)) return null;
+        if (!(node._paintSource || node._styleAffectedSource)) continue;
+        let attached = node;
+        while (attached && attached !== root) attached = attached.parentElement;
+        if (attached !== root) continue;
+        const item = itemByNode.get(node);
+        if (!item) return null;
+        const textOnly = node._paintTextSource && textOnlyEnabled && !(node.dirty && node.dirty.layout);
+        if (!textOnly) {
+          if (node.dirty && node.dirty.layout) return null;
+          const style = styleOfNode(node);
+          const hidden = String(style.display || "block") === "none" || String(style.visibility || "visible") === "hidden";
+          if (hidden) return null;
+          if (!item.positioned && isPositioned(style)) return null;
+        }
+        let owner = null;
+        let cursor = node;
+        while (cursor) {
+          if (incScopeSet.has(cursor)) { owner = cursor; break; }
+          cursor = cursor.parentElement;
+        }
+        incPaintNodes.push(node);
+        incPaintItems.push(item);
+        incPaintTextOnly.push(textOnly);
+        incPaintOwners.push(owner);
+      }
+      incLastSourceByScope.clear();
+      for (let i = 0; i < incPaintOwners.length; i += 1) {
+        const owner = incPaintOwners[i];
+        if (owner) incLastSourceByScope.set(owner, i);
+      }
+      incLive.clear();
+      incFullRefresh.clear();
+      incTextOnly.clear();
+      incStaticChanged.clear();
+      incLightText.clear();
+      incAncestryCache.clear();
+      let excludedPaint = 0;
+      for (let i = 0; i < incPaintNodes.length; i += 1) {
+        const node = incPaintNodes[i];
+        const item = incPaintItems[i];
+        const owner = incPaintOwners[i];
+        const kept = !owner || incLastSourceByScope.get(owner) === i;
+        if (incPaintTextOnly[i]) {
+          const textItem = item._textPass || item;
+          if (kept) { incLive.add(textItem); incTextOnly.add(textItem); }
+          else { incStaticChanged.add(textItem); incLightText.add(textItem); excludedPaint += 1; }
+          continue;
+        }
+        if (kept) {
+          addItemAndPass(incLive, item);
+          addItemAndPass(incFullRefresh, item);
+          addSubtreeItems(incLive, node);
+          addSubtreeItems(incFullRefresh, node);
+        } else {
+          addItemAndPass(incStaticChanged, item);
+          addSubtreeItems(incStaticChanged, node);
+          excludedPaint += 1;
+        }
+      }
+      const probeValidMs = probe ? performance.now() : 0;
+      // 应用阶段：原地比较几何（避免每 item 分配 box 数组），仅实际变化的进入刷新集
+      for (const existing of incScopeRecords) {
+        for (const item of existing) {
+          const box = item.node.layout;
+          let shifted = false;
+          if (box && Number.isFinite(box.x) && Number.isFinite(box.y) && Number.isFinite(box.w) && Number.isFinite(box.h)) {
+            const g = item.geometry;
+            if (g[0] !== box.x || g[1] !== box.y || g[2] !== box.w || g[3] !== box.h) {
+              item.geometry = [box.x, box.y, box.w, box.h];
+              shifted = true;
+            }
+          }
+          const contentLayout = item.node.contentLayout;
+          if (contentLayout) {
+            const c = item.content;
+            if (!c || c[0] !== contentLayout.x || c[1] !== contentLayout.y || c[2] !== contentLayout.w || c[3] !== contentLayout.h) {
+              item.content = [contentLayout.x, contentLayout.y, contentLayout.w, contentLayout.h];
+              shifted = true;
+            }
+          } else if (item.content !== item.geometry) {
+            item.content = item.geometry;
+            shifted = true;
+          }
+          if (shifted) {
+            addItemAndPass(incStaticChanged, item);
+            addSubtreeItems(incStaticChanged, item.node);
+          }
+        }
+      }
+      const markLayoutItem = (item) => {
+        if (!item) return;
+        const light = !incStaticChanged.has(item) && !item._textPass && isElement(item.node)
+          && item.style === styleOfNode(item.node)
+          && !item.node._styleSource && !item.node._styleAffectedSource;
+        addItemAndPass(incStaticChanged, item);
+        if (light) {
+          incLightText.add(item);
+          if (item._textPass) incLightText.add(item._textPass);
+        }
+      };
+      for (const node of incLayoutSet) {
+        if (isElement(node)) {
+          const own = itemByNode.get(node);
+          if (own) markLayoutItem(own);
+          addSubtreeItems(incStaticChanged, node);
+        } else {
+          markLayoutItem(itemOfNodeWithAncestors(node));
+        }
+      }
+      const probeGeoMs = probe ? performance.now() : 0;
+      let refreshFullMs = 0;
+      let refreshTextMs = 0;
+      let refreshFullCount = 0;
+      let refreshTextCount = 0;
+      for (const item of incLive) {
+        const r0 = probe ? performance.now() : 0;
+        if (incTextOnly.has(item) && !incFullRefresh.has(item) && !incStaticChanged.has(item)) {
+          refreshTextPlan(item, item.style || styleOfNode(item.node));
+          if (probe) { refreshTextMs += performance.now() - r0; refreshTextCount += 1; }
+        } else {
+          refreshItem(item, incAncestryCache);
+          if (probe) { refreshFullMs += performance.now() - r0; refreshFullCount += 1; }
+        }
+      }
+      for (const item of incStaticChanged) {
+        if (incLive.has(item)) continue;
+        const r0 = probe ? performance.now() : 0;
+        if (incLightText.has(item)) {
+          refreshTextPlan(item, item.style || styleOfNode(item.node));
+          if (probe) { refreshTextMs += performance.now() - r0; refreshTextCount += 1; }
+        } else {
+          refreshItem(item, incAncestryCache);
+          if (probe) { refreshFullMs += performance.now() - r0; refreshFullCount += 1; }
+        }
+      }
+      const probeRefreshMs = probe ? performance.now() : 0;
+      const sameLive = incLive.size === previousLiveItems.length && previousLiveItems.every((item) => incLive.has(item));
+      if (!sameLive && incLive.size) dropRunsContaining(incLive);
+      if (incStaticChanged.size) dropRunsContaining(incStaticChanged);
+      cachedItems = items;
+      cachedTextPlan = textPlan;
+      if (probe && typeof probe === "object") {
+        const end = performance.now();
+        probe.calls = (probe.calls || 0) + 1;
+        probe.last = {
+          attachMs: +(probeAttachEnd - probeAttachStart).toFixed(3),
+          scopeMs: +(probeScopeEnd - probeAttachEnd).toFixed(3),
+          validateMs: +(probeValidMs - probeT0).toFixed(3),
+          geometryMs: +(probeGeoMs - probeValidMs).toFixed(3),
+          refreshMs: +(probeRefreshMs - probeGeoMs).toFixed(3),
+          refreshFullMs: +refreshFullMs.toFixed(3),
+          refreshTextMs: +refreshTextMs.toFixed(3),
+          refreshFullCount,
+          refreshTextCount,
+          prevLen: previousLiveItems.length,
+          prevOverlap: previousLiveItems.reduce((n, item) => n + (incLive.has(item) ? 1 : 0), 0),
+          dropMs: +(end - probeRefreshMs).toFixed(3),
+          totalMs: +(end - probeT0).toFixed(3),
+          live: incLive.size,
+          liveChanged: !sameLive,
+          staticChanged: incStaticChanged.size,
+          lightText: incLightText.size,
+          fullRefresh: incFullRefresh.size,
+          excludedPaint
+        };
+      }
+      return incLive;
+    };
+
     const paintStart = performance.now();
     let collectDone = 0;
     if (!cachedItems || atlasOverflow) {
@@ -875,12 +1217,19 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     } else if (layoutDirty) {
       // 只排了 fixed 子树时只重收这些子树；整树排版/首次收集才全量。
       const scopes = Array.isArray(options.layoutScopes) ? options.layoutScopes : null;
-      if (scopes && scopes.length) {
-        const tracked = options.paintSources;
-        const canStayScoped = !treeDirty || sourcesCoveredByScopes(tracked, scopes);
-        if (canStayScoped) recollectScopes(scopes);
-        else fullCollect();
-      } else fullCollect();
+      const tracked = options.paintSources;
+      let handled = false;
+      if (globalThis.__typoraDisableScopedIncrementalRefresh !== true && scopes && scopes.length) {
+        const live = recollectScopedIncremental(scopes, tracked, options.layoutSourceNodes);
+        if (live) { liveItemsThisFrame = live; handled = true; }
+      }
+      if (!handled) {
+        if (scopes && scopes.length) {
+          const canStayScoped = !treeDirty || sourcesCoveredByScopes(tracked, scopes);
+          if (canStayScoped) recollectScopes(scopes);
+          else fullCollect();
+        } else fullCollect();
+      }
     } else if (treeDirty) {
       // 用「变化来源」而不是脏标记：markDirty 会把标记传给祖先，按祖先判断会把整棵子树重画。
       // boot 在 layout 之后取来本帧源列表；全部是已有 item 时直接使用，省掉全树扫描。
@@ -1331,6 +1680,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (clearProbe) clearProbe.fullFrames = (clearProbe.fullFrames || 0) + 1;
       }
     }
+    previousLiveItems = live ? Array.from(live) : [];
     return {
       drawn, items: items.length, texts: textPlan.length, cells: atlas.size,
       overflow: atlas.overflow, dynamic, layer: layerUsed,

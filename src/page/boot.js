@@ -511,6 +511,7 @@ export async function startTypora(options = {}) {
   // 布局源全在 fixed 子树里时只排那几个子树（HUD / 卡槽），不排整页。
   let syncedLayoutVersion = -1;
   let lastLayoutScopes = null;
+  let lastLayoutSourceNodes = null;
   let lastSyncLayout = null;
   let lastLayoutKind = 'none';
   let lastLayoutWho = '';
@@ -537,6 +538,7 @@ export async function startTypora(options = {}) {
     if (force) {
       compat.layout(root, viewport);
       lastLayoutScopes = null;
+      lastLayoutSourceNodes = null;
       lastLayoutKind = 'full-forced';
       lastLayoutWho = layoutLabel(root);
       lastLayoutSources = '';
@@ -546,6 +548,7 @@ export async function startTypora(options = {}) {
       if (plan.full) {
         compat.layout(root, viewport);
         lastLayoutScopes = null;
+        lastLayoutSourceNodes = null;
         lastLayoutKind = 'full';
         lastLayoutWho = layoutLabel(root);
       } else {
@@ -588,6 +591,17 @@ export async function startTypora(options = {}) {
       || typeof compat.peekPaintSources !== 'function'
       ? null
       : compat.peekPaintSources();
+    // B15 Gate 1：在 clearLayoutSources 清掉 dirty.layout 前，快照本帧真正的布局源节点，
+    // 供 scene 在局部布局帧区分「布局变化（走 scope 增量刷新）」与「纯绘制源（走 live 语义）」。
+    if (lastLayoutKind === 'scoped' && Array.isArray(layoutCleanSources)) {
+      const layoutSourceNodes = [];
+      for (const source of layoutCleanSources) {
+        if (source && source._paintSource && source.dirty && source.dirty.layout) layoutSourceNodes.push(source);
+      }
+      lastLayoutSourceNodes = layoutSourceNodes;
+    } else {
+      lastLayoutSourceNodes = null;
+    }
     compat.clearLayoutSources(root, layoutCleanSources && layoutCleanSources.length ? layoutCleanSources : null);
     syncedLayoutVersion = version;
     return true;
@@ -750,7 +764,8 @@ export async function startTypora(options = {}) {
           return compat.clearDirtyNodes(trackedPaintSources, node) === true;
         },
         layoutDirty,
-        layoutScopes: lastLayoutScopes
+        layoutScopes: lastLayoutScopes,
+        layoutSourceNodes: layoutDirty ? lastLayoutSourceNodes : null
       });
       renderer.gpuEnd();
       // 诊断字段：tools/frame-budget 与性能排查用，不影响绘制。
