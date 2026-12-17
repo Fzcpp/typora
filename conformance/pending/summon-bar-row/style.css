@@ -1,0 +1,35 @@
+/* PAT-37: random-dice narrow battle bottom bar, minimal form (390px).
+   .bottombar absolute bottom flex wrap; .sp-box + .btn.summon flex 1 1 0
+   (min-width 0), .powers flex 1 1 100% second row. Original summon rect
+   y=704.8 hit BUTTON and spends SP; adapted y=723.8 (+19px) hitTest null. */
+* { box-sizing: border-box; }
+body { margin: 0; background: #070b16; color: #e6edf3; font: 16px/1.4 sans-serif; }
+#cells { display: flex; gap: 8px; padding: 10px; }
+.cell { width: 64px; height: 96px; display: grid; place-items: center; font: 700 28px sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+#stage { position: relative; height: 844px; background: #101828; }
+.bottombar {
+  position: absolute; left: 50%; bottom: 10px;
+  display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px;
+  width: calc(100% - 12px); padding: 8px;
+  background: #131d2e; border: 1px solid #2b6a7a; border-radius: 8px;
+  transform: translateX(-50%);
+}
+.sp-box {
+  flex: 1 1 0; min-width: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 4px 6px; background: #1a2739; border: 1px solid #2b3a52; border-radius: 8px;
+}
+.sp-label { color: #5fd4ff; font-size: 14px; letter-spacing: .2em; }
+.sp-box b { font-size: 21px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.btn.summon {
+  flex: 1 1 0; min-width: 0;
+  display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 8px;
+  padding: 6px 8px; background: #22d3ee; color: #04121c; border: 1px solid #22d3ee; border-radius: 8px;
+  font: 700 16px/1.2 sans-serif;
+}
+.btn.summon .cost { font-size: 14px; font-variant-numeric: tabular-nums; }
+.powers { display: flex; flex: 1 1 100%; gap: 5px; }
+.power { flex: 1 1 0; min-width: 52px; padding: 6px 4px; display: grid; justify-items: center; background: #16222f; border-radius: 8px; }
+.power .glyph { width: 28px; height: 28px; display: grid; place-items: center; background: #2d6cdf; border-radius: 50%; font-size: 13px; }
