@@ -10,6 +10,65 @@ fn pure_percentage(text: &str) -> bool {
     }
 }
 
+/// 文本段在 min-content 约束下的宽：最长不可断片段。
+/// 规则与行内断行一致（CJK 逐字可断、数字/拉丁整词不断、空白可断）；nowrap/pre 不折行取整段。
+fn text_min_content_width(
+    width: f32,
+    trim_width: Option<f32>,
+    text: Option<&str>,
+    advances: Option<&[f32]>,
+    nowrap: bool,
+    preserve: bool,
+) -> f32 {
+    let fallback = trim_width.unwrap_or(width).max(0.0);
+    if nowrap {
+        return fallback;
+    }
+    let (Some(value), Some(list)) = (text, advances) else {
+        return fallback;
+    };
+    if value.is_empty() || list.is_empty() {
+        return fallback;
+    }
+    let mut widest = 0.0f32;
+    let mut run = 0.0f32;
+    let mut has_run = false;
+    let mut prev: Option<char> = None;
+    for (index, ch) in value.chars().enumerate() {
+        let advance = *list.get(index).unwrap_or(&0.0);
+        if ch == '\r' { continue; }
+        if preserve && ch == '\n' {
+            if has_run {
+                widest = widest.max(run);
+                run = 0.0;
+                has_run = false;
+            }
+            prev = None;
+            continue;
+        }
+        if ch.is_whitespace() && !preserve {
+            if has_run {
+                widest = widest.max(run);
+                run = 0.0;
+                has_run = false;
+            }
+            prev = None;
+            continue;
+        }
+        if let Some(previous) = prev {
+            if super::text::can_break_between(previous, ch) {
+                if has_run { widest = widest.max(run); }
+                run = 0.0;
+            }
+        }
+        run += advance.max(0.0);
+        has_run = true;
+        prev = Some(ch);
+    }
+    if has_run { widest = widest.max(run); }
+    widest.max(0.0)
+}
+
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// 节点的内容宽按自身 min-width/max-width 夹一遍（box-sizing 语义同 layout_box）。
@@ -29,6 +88,153 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let min_w = if pure_percentage(self.raw(index, "minWidth")) { None } else { shrink(self.length_key(index, "minWidth", containing_width, font_size)) };
         let max_w = if pure_percentage(self.raw(index, "maxWidth")) { None } else { shrink(self.length_key(index, "maxWidth", containing_width, font_size)) };
         clamp_to(content_w, min_w, max_w)
+    }
+
+    /// 子盒的 min-content 主轴贡献（外框宽 = 内容 min-content 夹取后 + padding/border）：
+    /// 显式 width（非纯百分比）按 width 尺寸，否则按内容 min-content。
+    fn min_content_outer_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let padding = self.padding_edges(index, &style_value, containing_width, font_size);
+        let border = self.border_edges(index, &style_value, containing_width, font_size);
+        let chrome = padding.horizontal() + border.horizontal();
+        let box_sizing = self.keyword(index, "boxSizing", "content-box");
+        let width_raw = self.raw(index, "width");
+        let base_content = if !pure_percentage(width_raw) {
+            if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
+                if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) }
+            } else {
+                self.min_content_width(index, containing_width, font_size)
+            }
+        } else {
+            self.min_content_width(index, containing_width, font_size)
+        };
+        let clamped = self.clamp_intrinsic_width(index, containing_width, font_size, base_content);
+        clamped + chrome
+    }
+
+    /// 内容盒 min-content 宽（CSS Sizing/Flexbox §4.5 content size suggestion）。
+    /// 文本取最长不可断片段；row flex 各项 outer min-content contribution（wrap 取最大、
+    /// 单行求和+gap）；column flex/块容器取最大；replaced 取固有宽。
+    pub(super) fn min_content_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+        let font_size = self.font_size_of(index, font);
+        let container_type = self.keyword(index, "containerType", "normal");
+        if container_type == "size" || container_type == "inline-size" {
+            return 0.0;
+        }
+        if self.is_table_container(index) {
+            return self.table_natural_width(index, containing_width, font);
+        }
+        let white_space = self.keyword(index, "whiteSpace", "normal");
+        let nowrap = white_space.contains("nowrap") || white_space == "pre";
+        let preserve = white_space.contains("pre");
+        if self.is_flex_container(index) {
+            let row_flex = self.keyword(index, "flexDirection", "row").starts_with("row");
+            let wrap_value = self.keyword(index, "flexWrap", "nowrap");
+            let wraps = wrap_value == "wrap" || wrap_value == "wrap-reverse";
+            let mut single = 0.0f32;
+            let mut total = 0.0f32;
+            let mut count = 0usize;
+            let entries = self.inline_of(index);
+            if !entries.is_empty() {
+                for entry in entries {
+                    let outer = match entry {
+                        InlineEntry::Text { width, trim_width, text, advances, .. } => {
+                            let trimmed = trim_width.unwrap_or(*width);
+                            if trimmed <= 0.01 { continue; }
+                            text_min_content_width(*width, *trim_width, text.as_deref(), advances.as_deref(), nowrap, preserve)
+                        }
+                        InlineEntry::Element { path } => {
+                            let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
+                            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
+                            let kid_style = self.style_of(kid);
+                            let kid_font = self.font_size_of(kid, font_size);
+                            let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+                            self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal()
+                        }
+                    };
+                    single = single.max(outer);
+                    total += outer;
+                    count += 1;
+                }
+            } else {
+                for kid in self.kids_of(index) {
+                    if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
+                    let kid_style = self.style_of(kid);
+                    let kid_font = self.font_size_of(kid, font_size);
+                    let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+                    let outer = self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal();
+                    single = single.max(outer);
+                    total += outer;
+                    count += 1;
+                }
+            }
+            if row_flex {
+                if wraps { return single; }
+                let gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
+                if count > 1 { total += gap * (count as f32 - 1.0); }
+                return total.max(0.0);
+            }
+            return single.max(0.0);
+        }
+        if let Some([intrinsic_w, _]) = self.nodes.intrinsic(index) {
+            return intrinsic_w.max(0.0);
+        }
+        if self.has_inline_content(index) {
+            let entries = self.inline_of(index);
+            let mut widest = 0.0f32;
+            if !entries.is_empty() {
+                for entry in entries {
+                    match entry {
+                        InlineEntry::Text { width, trim_width, text, advances, .. } => {
+                            let trimmed = trim_width.unwrap_or(*width);
+                            if trimmed <= 0.01 { continue; }
+                            widest = widest.max(text_min_content_width(*width, *trim_width, text.as_deref(), advances.as_deref(), nowrap, preserve));
+                        }
+                        InlineEntry::Element { path } => {
+                            let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
+                            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
+                            let kid_style = self.style_of(kid);
+                            let kid_font = self.font_size_of(kid, font_size);
+                            let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+                            widest = widest.max(self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal());
+                        }
+                    }
+                }
+                return widest.max(0.0);
+            }
+            if let Some(metrics) = self.nodes.text_metrics(index) {
+                widest = widest.max(metrics.width);
+            }
+            for kid in self.kids_of(index) {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
+                let kid_style = self.style_of(kid);
+                let kid_font = self.font_size_of(kid, font_size);
+                let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+                widest = widest.max(self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal());
+            }
+            return widest.max(0.0);
+        }
+        let mut widest = 0.0f32;
+        if let Some(metrics) = self.nodes.text_metrics(index) {
+            widest = widest.max(metrics.width);
+        }
+        // 块容器自身文本（与块子盒混排时）也按最长不可断片段参与。
+        for entry in self.inline_of(index) {
+            if let InlineEntry::Text { width, trim_width, text, advances, .. } = entry {
+                let trimmed = trim_width.unwrap_or(*width);
+                if trimmed <= 0.01 { continue; }
+                widest = widest.max(text_min_content_width(*width, *trim_width, text.as_deref(), advances.as_deref(), nowrap, preserve));
+            }
+        }
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
+            let kid_style = self.style_of(kid);
+            let kid_font = self.font_size_of(kid, font_size);
+            let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+            widest = widest.max(self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal());
+        }
+        widest.max(0.0)
     }
 
     /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。

@@ -3,6 +3,8 @@ use super::*;
 
 /// 主轴内容 min-content 宽：flex 自动最小尺寸的 content size suggestion。
 /// 固定宽子盒按 border-box 外宽计入；块容器取各在流子盒最大贡献；文字取整段宽（保守上界）。
+/// 保留 PAT-156 overflow 口径；新 auto_min 用 intrinsic::min_content_width 的精确口径。
+#[allow(dead_code)]
 pub(super) fn flex_content_min_width<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, index: usize, containing_width: f32, font: f32) -> f32 {
     let font_size = engine.font_size_of(index, font);
     let mut widest = 0.0f32;
@@ -313,11 +315,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let overflow_token = overflow_main.split_whitespace().next().unwrap_or("visible");
                 let overflow_visible = overflow_token.is_empty() || overflow_token == "visible";
                 if overflow_visible {
-                    if let Some(spec_css) = size_css {
-                        let spec_content = if box_sizing == "border-box" { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
-                        let content_min = flex_content_min_width(self, kid, cw, kid_font);
-                        auto_min = spec_content.min(content_min).max(0.0);
+                    let mut content_min = self.min_content_width(kid, cw, kid_font);
+                    if let Some(max_css) = self.length_key(kid, "maxWidth", cw, kid_font) {
+                        let max_content = if box_sizing == "border-box" { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
+                        content_min = content_min.min(max_content);
                     }
+                    auto_min = match size_css {
+                        Some(spec_css) => {
+                            let spec_content = if box_sizing == "border-box" { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
+                            spec_content.min(content_min).max(0.0)
+                        }
+                        None => content_min.max(0.0),
+                    };
                 }
             }
             items.push(Item {
