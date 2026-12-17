@@ -14,7 +14,7 @@
  * 文字度量由平台给（options.measure），内核不碰字体。
  */
 
-import { resolveLength } from '../../runtime/values.js';
+import { evaluateMath, isMathExpression } from '../../compat/src/css/values.js';
 import { svgIntrinsicOf, layoutSvgChildBoxes } from '../page/svg-markup.js';
 
 const TEXT_TAGS = new Set(['#text']);
@@ -103,34 +103,93 @@ export function styleFor(style = {}) {
   return out;
 }
 
+// rem 也在这里预解析成 px（内核不识 rem；v2 wire 不动，JS 侧按真实根字号折算）。
+const RESOLVE_UNIT_RE = /(?:^|[^\w-])-?(?:\d*\.)?\d+(?:vmin|vmax|vw|vh|rem)\b/i;
+const SIMPLE_RUNTIME_LENGTH_RE = /^(-?(?:\d+\.?\d*|\.\d+))(vmin|vmax|vw|vh|rem)$/i;
+
+function runtimeLengthContext(width, height, fontSize, rootFontSize) {
+  const w = width > 0 ? width : null;
+  const h = height > 0 ? height : null;
+  const em = Number(fontSize);
+  const root = Number(rootFontSize);
+  return {
+    width: w,
+    height: h,
+    min: w != null && h != null ? Math.min(w, h) : null,
+    max: w != null && h != null ? Math.max(w, h) : null,
+    fontSize: Number.isFinite(em) && em > 0 ? em : null,
+    rootFontSize: Number.isFinite(root) && root > 0 ? root : 16
+  };
+}
+
+// 统一走 compat 的 evaluateMath（runtime/values.js 的 parseMath 把 calc(clamp(...) * 1) 算成 0）。
+function resolveRuntimeLength(value, context) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  if (isMathExpression(text)) {
+    const px = evaluateMath(text, context);
+    return px != null && Number.isFinite(px) ? px : null;
+  }
+  const simple = SIMPLE_RUNTIME_LENGTH_RE.exec(text);
+  if (!simple) return null;
+  const amount = Number(simple[1]);
+  if (!Number.isFinite(amount)) return null;
+  const unit = simple[2].toLowerCase();
+  if (unit === 'rem') return amount * context.rootFontSize;
+  if (unit === 'vw') return context.width != null ? (amount * context.width) / 100 : null;
+  if (unit === 'vh') return context.height != null ? (amount * context.height) / 100 : null;
+  if (unit === 'vmin') return context.min != null ? (amount * context.min) / 100 : null;
+  if (unit === 'vmax') return context.max != null ? (amount * context.max) / 100 : null;
+  return null;
+}
+
+function resolveFontSizePx(raw, parentPx, width, height, rootPx) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'number') return raw > 0 ? raw : null;
+  const text = String(raw).trim();
+  if (!text) return null;
+  const simple = /^(-?(?:\d+\.?\d*|\.\d+))(px|em|rem|%)$/i.exec(text);
+  if (simple) {
+    const amount = Number(simple[1]);
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+    const unit = simple[2].toLowerCase();
+    if (unit === 'px') return amount;
+    if (unit === 'rem') return amount * rootPx;
+    if (unit === 'em') return amount * parentPx;
+    if (unit === '%') return (amount / 100) * parentPx;
+  }
+  return resolveRuntimeLength(text, runtimeLengthContext(width, height, parentPx, rootPx));
+}
+
 /**
- * 把视口单位（vw/vh/vmin/vmax，含 calc/clamp 里的）解析成 px。
+ * 把视口单位（vw/vh/vmin/vmax）与 rem（含 calc/clamp 里的）解析成 px，字号先解。
  *
  * 内核不认识视口：`max-height: calc(100vh - 40px)` 会被它求值成 0，于是盒高被钳到 0
  * （羊了个羊的菜单卡只剩上下 padding，子盒溢出格子外，点击落到祖先上）。
- * 视口只有运行时知道，所以在请求侧一次性解掉。
+ * 内核同样不按真实根字号解 rem（html 的字号是 calc(clamp(...vh...))），所以这里
+ * 按真实根字号与父字号一次性解掉；v2 wire 不变。
  */
-export function resolveViewportUnits(style, viewport) {
+export function resolveViewportUnits(style, viewport, rootFontSize = 16, parentFontSize = null) {
   if (!style || !viewport) return style;
   const width = Number(viewport.width) || 0;
   const height = Number(viewport.height) || 0;
-  // 先解字号：em/% 的基准要用它，后面的解析也要带上。
-  let fontSize = Number.parseFloat(String(style.fontSize));
-  if (typeof style.fontSize === "string" && VIEWPORT_UNIT_RE.test(style.fontSize)) {
-    const px = resolveLength(style.fontSize, { width, height, rootFontSize: 16 });
-    if (typeof px === "number") { style.fontSize = px + "px"; fontSize = px; }
-  }
-  if (!Number.isFinite(fontSize) || fontSize <= 0) fontSize = 16;
+  const rootPx = Number(rootFontSize) > 0 ? Number(rootFontSize) : 16;
+  const parentPx = Number(parentFontSize) > 0 ? Number(parentFontSize) : rootPx;
+  // 先解字号：em/% 的基准用父字号，rem 用真实根字号；后面的 em 字距/长度也带上它。
+  const resolvedFont = resolveFontSizePx(style.fontSize, parentPx, width, height, rootPx);
+  let fontSize = resolvedFont != null && Number.isFinite(resolvedFont) && resolvedFont > 0 ? resolvedFont : null;
+  if (fontSize != null && typeof style.fontSize === 'string') style.fontSize = fontSize + 'px';
+  if (fontSize == null) fontSize = parentPx > 0 ? parentPx : 16;
   // 内核按 px 读字距；em 留到内核会被当 0（文本宽度整体偏窄）。
-  if (typeof style.letterSpacing === "string") {
+  if (typeof style.letterSpacing === 'string') {
     const em = /^(-?[\d.]+)em$/.exec(style.letterSpacing.trim());
-    if (em) style.letterSpacing = Number(em[1]) * fontSize + "px";
+    if (em) style.letterSpacing = Number(em[1]) * fontSize + 'px';
   }
   for (const key of Object.keys(style)) {
     const value = style[key];
-    if (typeof value !== "string" || !VIEWPORT_UNIT_RE.test(value)) continue;
-    const px = resolveLength(value, { width, height, fontSize, rootFontSize: 16 });
-    if (typeof px === "number") style[key] = px + "px";
+    if (typeof value !== 'string' || !RESOLVE_UNIT_RE.test(value)) continue;
+    const px = resolveRuntimeLength(value, runtimeLengthContext(width, height, fontSize, rootPx));
+    if (typeof px === 'number' && Number.isFinite(px)) style[key] = px + 'px';
   }
   return style;
 }
@@ -156,13 +215,13 @@ const parentPathOf = (path) => {
  *
  * px / 纯数字 / calc / clamp / 关键字返回 null：交给 resolveViewportUnits 与内核。
  */
-function relativeFontPx(raw, parentPx) {
+function relativeFontPx(raw, parentPx, rootPx = 16) {
   if (raw == null || raw === '') return null;
   const text = String(raw).trim();
   const em = /^(-?[\d.]+)em$/i.exec(text);
   if (em) return Number(em[1]) * parentPx;
   const rem = /^(-?[\d.]+)rem$/i.exec(text);
-  if (rem) return Number(rem[1]) * 16;
+  if (rem) return Number(rem[1]) * rootPx;
   const percent = /^(-?[\d.]+)%$/.exec(text);
   if (percent) return (Number(percent[1]) / 100) * parentPx;
   return null;
@@ -213,21 +272,23 @@ function shallowSigOf(node) {
   return parts.join("\x01");
 }
 
-export function compactStyle(source, viewport, parentFontPx) {
+export function compactStyle(source, viewport, parentFontPx, rootFontPx = 16) {
   const width = Number(viewport.width) || 0;
   const height = Number(viewport.height) || 0;
+  const rootPx = Number(rootFontPx) > 0 ? Number(rootFontPx) : 16;
   const cached = COMPACT_STYLE_CACHE.get(source);
-  if (cached && cached.width === width && cached.height === height && cached.parentFontPx === parentFontPx) {
+  if (cached && cached.width === width && cached.height === height && cached.parentFontPx === parentFontPx
+    && cached.rootFontPx === rootPx) {
     return cached.value;
   }
   const base = styleFor(source);
   // 继承来的字号必须显式写下来（见下面 buildRequest 的原注释）。
   if (base.fontSize == null || base.fontSize === '') base.fontSize = parentFontPx + 'px';
-  const fontPx = relativeFontPx(base.fontSize, parentFontPx);
+  const fontPx = relativeFontPx(base.fontSize, parentFontPx, rootPx);
   const usable = fontPx != null && Number.isFinite(fontPx) && fontPx > 0 ? fontPx : null;
   if (usable != null) base.fontSize = usable + 'px';
-  const value = resolveViewportUnits(base, viewport);
-  COMPACT_STYLE_CACHE.set(source, { width, height, parentFontPx, value });
+  const value = resolveViewportUnits(base, viewport, rootPx, parentFontPx);
+  COMPACT_STYLE_CACHE.set(source, { width, height, parentFontPx, rootFontPx: rootPx, value });
   return value;
 }
 
@@ -279,6 +340,15 @@ export function buildRequest(root, viewport, options = {}) {
   const nodes = [];
 
   const delta = options.delta || null;
+  // 真实根字号（html 的 font-size，按实时视口求值）：rem 与继承 base 字号都以它为准。
+  const resolveRootFontOption = () => {
+    const raw = options.rootFontSize;
+    let value = raw;
+    try { if (typeof raw === 'function') value = raw(viewport); } catch { value = null; }
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 16;
+  };
+  const rootFontPx = resolveRootFontOption();
   // 增量 session 里隐藏子树的骨架条目仍会占内核节点表/序列化体积：默认只保留
   // 隐藏根（父节点的 inline 引理），后代不再发送，盒子由 applyBoxes 的统一归零负责。
   // 非增量（判定/runtime/回退路径）保持原骨架，开关可一键回退。
@@ -339,10 +409,10 @@ export function buildRequest(root, viewport, options = {}) {
     const rawStyle = styleOf(node) || {};
     // transform 非 none 的祖先为 fixed 后代建立包含块（内核只读这个布尔标志决定包含块链）。
     const transformContainingBlock = hasTransformContainingBlock(rawStyle, node);
-    const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx);
+    const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
     const rawFirst = firstLineStyleOf ? firstLineStyleOf(node) : (node.firstLineStyle || null);
     const firstStyle = rawFirst
-      ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx)
+      ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx, rootFontPx)
       : null;
     const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
     // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
@@ -378,6 +448,7 @@ export function buildRequest(root, viewport, options = {}) {
         rawStyle,
         firstStyle: rawFirst || null,
         parentFontPx,
+        rootFontPx,
         vw: viewport.width,
         vh: viewport.height,
         shallow: shallowSigOf(node),
@@ -397,6 +468,7 @@ export function buildRequest(root, viewport, options = {}) {
         && cached.rawStyle === sig.rawStyle
         && (cached.firstStyle ?? null) === sig.firstStyle
         && cached.parentFontPx === sig.parentFontPx
+        && cached.rootFontPx === sig.rootFontPx
         && cached.vw === sig.vw
         && cached.vh === sig.vh
         && cached.shallow === sig.shallow
@@ -641,10 +713,10 @@ export function buildRequest(root, viewport, options = {}) {
       // 样式取值/压缩/first-line 与旧 walk 完全一致（含 localRoot 覆盖与继承字号折算）。
       const rawStyle = styleOf(node) || {};
       const transformContainingBlock = hasTransformContainingBlock(rawStyle, node);
-      const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx);
+      const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
       const rawFirst = firstLineStyleOf ? firstLineStyleOf(node) : (node.firstLineStyle || null);
       const firstStyle = rawFirst
-        ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx)
+        ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx, rootFontPx)
         : null;
       const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
       const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
@@ -675,6 +747,7 @@ export function buildRequest(root, viewport, options = {}) {
           rawStyle,
           firstStyle: rawFirst || null,
           parentFontPx,
+          rootFontPx,
           vw: viewport.width,
           vh: viewport.height,
           shallow: shallowSigOf(node),
@@ -694,6 +767,7 @@ export function buildRequest(root, viewport, options = {}) {
           && cached.rawStyle === sig.rawStyle
           && (cached.firstStyle ?? null) === sig.firstStyle
           && cached.parentFontPx === sig.parentFontPx
+          && cached.rootFontPx === sig.rootFontPx
           && cached.vw === sig.vw
           && cached.vh === sig.vh
           && cached.shallow === sig.shallow
@@ -813,7 +887,7 @@ export function buildRequest(root, viewport, options = {}) {
       for (const [child, [childPath, childOrder]] of childPaths) walkBatched(child, childPath, ownFontPx, childOrder);
     };
 
-    walkBatched(root, String(root.tagName || root.tag || 'body').toLowerCase(), 16);
+    walkBatched(root, String(root.tagName || root.tag || 'body').toLowerCase(), rootFontPx);
     if (measureRequests.length) {
       try { options.prefetchMeasures(measureRequests); } catch { /* 预填失败不中断，阶段3 回退逐探针 */ }
     }
@@ -918,7 +992,7 @@ export function buildRequest(root, viewport, options = {}) {
       emit(entry, sig || SKELETON_SIG);
     }
   } else {
-    walk(root, String(root.tagName || root.tag || 'body').toLowerCase(), 16);
+    walk(root, String(root.tagName || root.tag || 'body').toLowerCase(), rootFontPx);
   }
   return { viewport: { width: viewport.width, height: viewport.height }, nodes };
 }

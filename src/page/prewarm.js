@@ -199,6 +199,13 @@ function buildSyntheticLayoutTree(state, viewport, resolveRaw, styleForRef) {
  * @param {object} [options.v2Adapter]
  */
 export function createPrewarm(options = {}) {
+  const rootFontPx = () => {
+    const raw = options.rootFontSize;
+    let value = raw;
+    try { if (typeof raw === 'function') value = raw(options.viewport); } catch { value = null; }
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 16;
+  };
   const state = {
     status: 'idle',
     stage: null,
@@ -409,7 +416,7 @@ export function createPrewarm(options = {}) {
     let px = Number.parseFloat(raw);
     if (/^-?[\d.]+em$/i.test(raw) && !/rem$/i.test(raw)) px = Number.parseFloat(raw) * parentPx;
     else if (/^-?[\d.]+%$/.test(raw)) px = (Number.parseFloat(raw) / 100) * parentPx;
-    else if (/rem$/i.test(raw)) px = Number.parseFloat(raw) * 16;
+    else if (/rem$/i.test(raw)) px = Number.parseFloat(raw) * rootFontPx();
     return Number.isFinite(px) && px > 0 ? px : parentPx;
   };
   const stylesFor = (ref) => {
@@ -419,7 +426,8 @@ export function createPrewarm(options = {}) {
     const raw = resolveRawStyle(key) || {};
     const parentRaw = raw.parentFontPx != null ? Number(raw.parentFontPx) : 16;
     const parentFontPx = Number.isFinite(parentRaw) && parentRaw > 0 ? parentRaw : 16;
-    const compact = compactStyle(raw, options.viewport, parentFontPx);
+    const rootPx = rootFontPx();
+    const compact = compactStyle(raw, options.viewport, parentFontPx, rootPx);
     // P1 度量样式：与运行期 measure 回调一致（rust 布局 compactStyle → cssStyleOf）。
     const css = cssStyleOf(compact);
     // P2 字形样式：与运行期 sceneRenderStyleOf 一致 = cssStyleOf(buildSceneStyle(node))。
@@ -427,7 +435,7 @@ export function createPrewarm(options = {}) {
     // 再按视觉字号解析 fontSize 为 px，最后 cssStyleOf 规范化阴影/描边/背景。
     const glyphInput = { ...raw };
     delete glyphInput.parentFontPx;
-    try { resolveViewportUnits(glyphInput, options.viewport); } catch { /* ignore */ }
+    try { resolveViewportUnits(glyphInput, options.viewport, rootPx, parentFontPx); } catch { /* ignore */ }
     glyphInput.fontSize = sceneFontPx(glyphInput, parentFontPx) + 'px';
     for (const k of PAINT_KEYS) if (raw[k] != null) glyphInput[k] = raw[k];
     const glyph = cssStyleOf(glyphInput);
@@ -653,6 +661,7 @@ export function createPrewarm(options = {}) {
       const tree = buildSyntheticLayoutTree(st, options.viewport, resolveRawStyle, stylesFor);
       if (!tree) return;
       const request = buildRequest(tree, options.viewport, {
+        rootFontSize: rootFontPx(),
         measure: options.measureFn,
         advances: options.advancesFn || ((style, text, node) => options.measure.advances(cssStyleOf(style), text, node)),
         styleOf: (node) => (node && node.style) || {},

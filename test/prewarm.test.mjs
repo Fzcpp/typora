@@ -179,7 +179,7 @@ test('manifest 唯一输入：P0–P4 全流程、P1 全文本、P2 仅 onScreen
   cleanupGlobals();
 });
 
-test('字形样式按运行期顺序：letterSpacing 先按原始 rem 数值换算，再解析 fontSize px 并合并绘制键', async () => {
+test('字形样式按运行期顺序：先按真实根字号把 fontSize 解成 px，再按它换算 letterSpacing em 并合并绘制键', async () => {
   cleanupGlobals();
   const h = makeHooks();
   const controller = createPrewarm({
@@ -193,7 +193,7 @@ test('字形样式按运行期顺序：letterSpacing 先按原始 rem 数值换�
   const s1 = reqs.find((r) => r.text.includes('T'));
   assert.ok(s1);
   assert.equal(s1.style.fontSize, '11.52px');
-  assert.equal(s1.style.letterSpacing, '0.1872px');
+  assert.equal(s1.style.letterSpacing, '2.9952px');
   assert.equal(s1.style.color, '#fff');
   const s2 = reqs.find((r) => r.text.includes('骑'));
   assert.ok(s2);
