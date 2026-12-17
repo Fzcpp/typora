@@ -868,6 +868,185 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return true;
     };
 
+    const sameBoxValue = (a, b) => {
+      if (a === b) return true;
+      if (!a || !b || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+      return true;
+    };
+
+    const itemOfNodeWithAncestors = (node) => {
+      let cursor = node;
+      while (cursor) {
+        if (isElement(cursor)) {
+          const item = itemByNode.get(cursor);
+          if (item) return item;
+        }
+        cursor = cursor.parentElement;
+      }
+      return null;
+    };
+
+    const addItemAndPass = (set, item) => {
+      if (!item) return;
+      set.add(item);
+      if (item._textPass) set.add(item._textPass);
+    };
+
+    const addSubtreeItems = (set, node) => {
+      const stack = [node];
+      while (stack.length) {
+        const cur = stack.pop();
+        for (const kid of cur._children || cur.children || []) {
+          const kidItem = itemByNode.get(kid);
+          if (kidItem) {
+            set.add(kidItem);
+            if (kidItem._textPass) set.add(kidItem._textPass);
+          }
+          stack.push(kid);
+        }
+      }
+    };
+
+    /**
+     * B15 Gate 1：局部布局帧的增量刷新（回退开关 __typoraDisableScopedIncrementalRefresh）。
+     *
+     * 旧 recollectScopes 对 scope 内全部 existing item 逐个 refreshItem + removed.add，
+     * 且局部布局帧 liveItemsThisFrame 保持 null，导致静态段 14↔11 翻转、整段 run 缓存失效。
+     * 这里：
+     *  - 只对真正变化的 item（几何移动 / 布局源命中的 item）refreshItem 并丢弃其所在静态段；
+     *  - 未变 item 保留对象身份、几何与所在静态段；
+     *  - 纯绘制源（tracked paintSources 中非布局源）沿用 treeDirty 分支语义（live/fullRefresh/textOnly），
+     *    使局部布局帧的 live 集合与普通帧一致（稳态 seg=14 不翻转）。
+     * 返回 null 表示不满足安全条件，调用方回退旧路径（与旧实现逐字节等价）。
+     */
+    const recollectScopedIncremental = (scopes, tracked, layoutSourceNodes) => {
+      if (!Array.isArray(tracked) || !tracked.length) return null;
+      if (!Array.isArray(layoutSourceNodes)) return null;
+      const attachedToRoot = (node) => {
+        let current = node;
+        while (current && current !== root) current = current.parentElement;
+        return current === root;
+      };
+      if (items.some((item) => !attachedToRoot(item.node))) return null;
+      const layoutSet = new Set();
+      for (const node of layoutSourceNodes) if (node) layoutSet.add(node);
+      const scopeSet = new Set();
+      const scopeNodesList = [];
+      for (const scope of scopes) {
+        if (!scope || scope === root) return null;
+        scopeSet.add(scope);
+        const nodes = new Set();
+        const walk = (node) => {
+          if (!isElement(node)) return;
+          nodes.add(node);
+          for (const kid of node._children || node.children || []) walk(kid);
+        };
+        walk(scope);
+        let missingVisible = 0;
+        const existing = [];
+        for (const node of nodes) {
+          const item = itemByNode.get(node);
+          if (item) { existing.push(item); continue; }
+          const geometry = boxOf(node);
+          const style = styleOfNode(node);
+          if (geometry && geometry[2] > 0 && geometry[3] > 0
+            && String(style.display || "block") !== "none"
+            && String(style.visibility || "visible") !== "hidden") missingVisible += 1;
+        }
+        if (missingVisible || !existing.length) return null;
+        scopeNodesList.push({ nodes, existing });
+      }
+      const isUnderScope = (node) => {
+        let cursor = node && node.nodeType === 3 ? node.parentElement : node;
+        while (cursor) {
+          if (scopeSet.has(cursor)) return true;
+          cursor = cursor.parentElement;
+        }
+        return false;
+      };
+      for (const node of layoutSet) if (!isUnderScope(node)) return null;
+      const paintSources = [];
+      for (const node of tracked) {
+        if (!node) continue;
+        if (layoutSet.has(node)) continue;
+        if (!isElement(node)) return null;
+        if (!(node._paintSource || node._styleAffectedSource)) continue;
+        let attached = node;
+        while (attached && attached !== root) attached = attached.parentElement;
+        if (attached !== root) continue;
+        if (!itemByNode.has(node)) return null;
+        paintSources.push(node);
+      }
+      const textOnlyEnabled = globalThis.__typoraDisableTextOnlySceneRefresh !== true;
+      const live = new Set();
+      const fullRefresh = new Set();
+      const textOnly = new Set();
+      for (const node of paintSources) {
+        const item = itemByNode.get(node);
+        if (node._paintTextSource && textOnlyEnabled && !(node.dirty && node.dirty.layout)) {
+          const textItem = item._textPass || item;
+          live.add(textItem);
+          textOnly.add(textItem);
+          continue;
+        }
+        if (node.dirty && node.dirty.layout) return null;
+        const style = styleOfNode(node);
+        const hidden = String(style.display || "block") === "none" || String(style.visibility || "visible") === "hidden";
+        if (hidden) return null;
+        if (!item.positioned && isPositioned(style)) return null;
+        addItemAndPass(live, item);
+        addItemAndPass(fullRefresh, item);
+        addSubtreeItems(live, node);
+        addSubtreeItems(fullRefresh, node);
+      }
+      // 应用阶段：先更新 scope 内全部 item 的几何（仅实际变化的进入刷新集）
+      const staticChanged = new Set();
+      for (const { existing } of scopeNodesList) {
+        for (const item of existing) {
+          const nextGeometry = boxOf(item.node) || item.geometry;
+          const nextContent = item.node.contentLayout
+            ? [item.node.contentLayout.x, item.node.contentLayout.y, item.node.contentLayout.w, item.node.contentLayout.h]
+            : nextGeometry;
+          const shifted = !sameBoxValue(item.geometry, nextGeometry) || !sameBoxValue(item.content, nextContent);
+          item.geometry = nextGeometry;
+          item.content = nextContent;
+          if (shifted) {
+            addItemAndPass(staticChanged, item);
+            addSubtreeItems(staticChanged, item.node);
+          }
+        }
+      }
+      for (const node of layoutSet) {
+        if (isElement(node)) {
+          const own = itemByNode.get(node);
+          if (own) addItemAndPass(staticChanged, own);
+          addSubtreeItems(staticChanged, node);
+        } else {
+          addItemAndPass(staticChanged, itemOfNodeWithAncestors(node));
+        }
+      }
+      const refreshed = new Set();
+      for (const item of live) {
+        if (textOnly.has(item) && !fullRefresh.has(item) && !staticChanged.has(item)) {
+          refreshTextPlan(item, item.style || styleOfNode(item.node));
+        } else {
+          refreshItem(item);
+        }
+        refreshed.add(item);
+      }
+      for (const item of staticChanged) {
+        if (refreshed.has(item)) continue;
+        refreshed.add(item);
+        refreshItem(item);
+      }
+      if (live.size) dropRunsContaining(live);
+      if (staticChanged.size) dropRunsContaining(staticChanged);
+      cachedItems = items;
+      cachedTextPlan = textPlan;
+      return live;
+    };
+
     const paintStart = performance.now();
     let collectDone = 0;
     if (!cachedItems || atlasOverflow) {
@@ -875,12 +1054,19 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     } else if (layoutDirty) {
       // 只排了 fixed 子树时只重收这些子树；整树排版/首次收集才全量。
       const scopes = Array.isArray(options.layoutScopes) ? options.layoutScopes : null;
-      if (scopes && scopes.length) {
-        const tracked = options.paintSources;
-        const canStayScoped = !treeDirty || sourcesCoveredByScopes(tracked, scopes);
-        if (canStayScoped) recollectScopes(scopes);
-        else fullCollect();
-      } else fullCollect();
+      const tracked = options.paintSources;
+      let handled = false;
+      if (globalThis.__typoraDisableScopedIncrementalRefresh !== true && scopes && scopes.length) {
+        const live = recollectScopedIncremental(scopes, tracked, options.layoutSourceNodes);
+        if (live) { liveItemsThisFrame = live; handled = true; }
+      }
+      if (!handled) {
+        if (scopes && scopes.length) {
+          const canStayScoped = !treeDirty || sourcesCoveredByScopes(tracked, scopes);
+          if (canStayScoped) recollectScopes(scopes);
+          else fullCollect();
+        } else fullCollect();
+      }
     } else if (treeDirty) {
       // 用「变化来源」而不是脏标记：markDirty 会把标记传给祖先，按祖先判断会把整棵子树重画。
       // boot 在 layout 之后取来本帧源列表；全部是已有 item 时直接使用，省掉全树扫描。
