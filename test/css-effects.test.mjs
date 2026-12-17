@@ -5,6 +5,7 @@ import { boot } from "../compat/src/boot.js";
 import { compileCSS } from "../compat/src/css/compile.js";
 import { layoutStyleOf, syncPseudoElements } from "../compat/src/ui/tree.js";
 import { cssStyleOf } from "../src/page/css.js";
+import { isRangeInput, normalizeRangeValue, rangeStateKey, rangeVisualFor } from "../src/page/range.js";
 
 const applySteps = (rgb, steps) => {
   let color = [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255];
@@ -334,3 +335,105 @@ test("clip-path 进链：DisableClipPathChain 一并回退 clipPathOnly 形状",
   }
   assert.equal(clipStencilShapes(clips).length, 1);
 });
+
+// ---- input[type=range] 可视投影（轨道/滑块/值位置）----
+{
+  function mockInput(overrides = {}) {
+    const attrs = { type: 'range', ...(overrides.attrs || {}) };
+    const node = {
+      nodeType: 1,
+      tagName: 'INPUT',
+      attrs,
+      _classes: new Set(),
+      _children: [],
+      parentElement: null,
+      _pseudo: null,
+      _focused: false,
+      _computed: { _vars: {} },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      ...overrides
+    };
+    if (overrides.attrs) node.attrs = attrs;
+    return node;
+  }
+  
+  const boxheadRules = [
+    { selector: 'input[type="range"]', specificity: [0, 1, 1], order: 158, important: false, style: { width: '12rem', height: '1.5rem', margin: { top: 0, right: 0, bottom: 0, left: 0 }, marginTop: 0, background: 'transparent', cursor: 'pointer' } },
+    { selector: 'input[type="range"]::-webkit-slider-runnable-track', specificity: [0, 1, 2], order: 159, important: false, style: { height: '0.3rem', background: 'var(--line-2)' } },
+    { selector: 'input[type="range"]::-webkit-slider-thumb', specificity: [0, 1, 2], order: 160, important: false, style: { width: '0.8rem', height: '1.3rem', marginTop: '-0.5rem', background: 'var(--accent)', borderWidth: 0, borderColor: 'currentColor', borderStyle: 'none', borderTopWidth: 0, borderTopColor: 'currentColor', borderTopStyle: 'none', borderRightWidth: 0, borderRightColor: 'currentColor', borderRightStyle: 'none', borderBottomWidth: 0, borderBottomColor: 'currentColor', borderBottomStyle: 'none', borderLeftWidth: 0, borderLeftColor: 'currentColor', borderLeftStyle: 'none', borderRadius: 0 } },
+    { selector: 'input[type="range"]:focus::-webkit-slider-thumb', specificity: [0, 2, 2], order: 163, important: false, style: { background: '#fff', boxShadow: '0 0 0 0.15rem var(--accent)' } }
+  ];
+  const compiled = {
+    variables: { '--line-2': '#3d4653', '--accent': '#ffc629' },
+    dynamicVariables: {},
+    rules: boxheadRules
+  };
+  const inputStyle = { fontSize: '13.3333px', color: 'rgb(16, 16, 16)', direction: 'ltr' };
+  const geometry = [146.4375, 311.734375, 162.046875, 20.25];
+  
+  test('range value follows min/max/step/defaults', () => {
+    const start = normalizeRangeValue('1', '0.8', '1.3', '0.05');
+    assert.equal(start.value, 1);
+    assert.equal(start.min, 0.8);
+    assert.equal(start.max, 1.3);
+    assert.equal(start.step, 0.05);
+    assert.ok(Math.abs(start.ratio - 0.4) < 1e-9);
+    assert.equal(normalizeRangeValue('0.82', '0.8', '1.3', '0.05').value, 0.8);
+    assert.equal(normalizeRangeValue('0.83', '0.8', '1.3', '0.05').value, 0.85);
+    assert.equal(normalizeRangeValue('9', '0', '100', '5').value, 10);
+    assert.equal(normalizeRangeValue('999', '0', '100', '5').value, 100);
+    assert.equal(normalizeRangeValue('-9', '0', '100', '5').value, 0);
+    assert.deepEqual(normalizeRangeValue(undefined, undefined, undefined, undefined), { value: 50, min: 0, max: 100, step: 1, ratio: 0.5 });
+    assert.equal(normalizeRangeValue('37', '0', '100', 'any').ratio, 0.37);
+    assert.equal(normalizeRangeValue('', '0.8', '1.3', '0.05').value, 1.05);
+  });
+  
+  test('range input detection uses attrs and runtime type fallback', () => {
+    assert.equal(isRangeInput(mockInput()), true);
+    assert.equal(isRangeInput({ nodeType: 1, tagName: 'INPUT', attrs: {}, type: 'range' }), true);
+    assert.equal(isRangeInput(mockInput({ attrs: { type: 'checkbox' } })), false);
+    assert.equal(isRangeInput({ nodeType: 1, tagName: 'DIV', attrs: { type: 'range' } }), false);
+  });
+  
+  test('range visuals resolve slider pseudo rules, rem sizes, vars and thumb position', () => {
+    const node = mockInput({ value: 1, min: 0.8, max: 1.3, step: 0.05 });
+    const visual = rangeVisualFor(node, geometry, inputStyle, { compiled, rootFontSize: 13.504, viewportWidth: 390, viewportHeight: 844 });
+    assert.ok(visual);
+    const trackH = 0.3 * 13.504;
+    const trackTop = geometry[1] + (geometry[3] - trackH) / 2;
+    assert.ok(Math.abs(visual.track.rect[0] - geometry[0]) < 1e-6);
+    assert.ok(Math.abs(visual.track.rect[1] - trackTop) < 1e-6);
+    assert.ok(Math.abs(visual.track.rect[2] - geometry[2]) < 1e-6);
+    assert.ok(Math.abs(visual.track.rect[3] - trackH) < 1e-6);
+    assert.equal(visual.track.style.backgroundColor, '#3d4653');
+    const thumbW = 0.8 * 13.504;
+    const thumbH = 1.3 * 13.504;
+    const thumbX = geometry[0] + (geometry[2] - thumbW) * 0.4;
+    const thumbY = trackTop - 0.5 * 13.504;
+    assert.ok(Math.abs(visual.thumb.rect[0] - thumbX) < 1e-6);
+    assert.ok(Math.abs(visual.thumb.rect[1] - thumbY) < 1e-6);
+    assert.ok(Math.abs(visual.thumb.rect[2] - thumbW) < 1e-6);
+    assert.ok(Math.abs(visual.thumb.rect[3] - thumbH) < 1e-6);
+    assert.equal(visual.thumb.style.backgroundColor, '#ffc629');
+    assert.equal(visual.thumb.style.borderTopLeftRadius, '0px');
+    assert.equal(rangeStateKey(node, geometry, inputStyle, { compiled, rootFontSize: 13.504, viewportWidth: 390, viewportHeight: 844 }), visual.key);
+    node.value = 1.05;
+    assert.notEqual(rangeStateKey(node, geometry, inputStyle, { compiled, rootFontSize: 13.504, viewportWidth: 390, viewportHeight: 844 }), visual.key);
+  });
+  
+  test('range focus pseudo cascades onto thumb and disable switch restores fallback', () => {
+    const node = mockInput({ value: 1, min: 0.8, max: 1.3, step: 0.05 });
+    node._focused = true;
+    const focused = rangeVisualFor(node, geometry, inputStyle, { compiled, rootFontSize: 13.504, viewportWidth: 390, viewportHeight: 844 });
+    assert.equal(focused.thumb.style.backgroundColor, '#fff');
+    assert.match(String(focused.thumb.style.boxShadow), /2\.0256px/);
+    assert.match(String(focused.thumb.style.boxShadow), /#ffc629/);
+    globalThis.__typoraDisableRangePaint = true;
+    try {
+      assert.equal(rangeVisualFor(node, geometry, inputStyle, { compiled, rootFontSize: 13.504, viewportWidth: 390, viewportHeight: 844 }), null);
+    } finally {
+      delete globalThis.__typoraDisableRangePaint;
+    }
+  });
+}
