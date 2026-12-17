@@ -607,7 +607,319 @@ export function buildRequest(root, viewport, options = {}) {
     for (const [child, [childPath, childOrder]] of childPaths) walk(child, childPath, ownFontPx, childOrder);
   };
 
-  walk(root, String(root.tagName || root.tag || 'body').toLowerCase(), 16);
+  // ---- B15 Gate 2 Stage 1：两阶段 buildRequest（DOM 探针批量预填） ----
+  // 仅当 boot 注入 options.prefetchMeasures 且未设回退开关 __typoraDisableMeasureProbeBatch=true
+  // 时启用：阶段1 收集 record 与度量请求（保持原 walk 的样式取值、delta 签名、visited、剪枝与遍历顺序），
+  // 阶段2 批量预填探针缓存，阶段3 按原顺序 finalize 度量/entry 并 emit（emit 顺序 = 原 DFS 先序）。
+  // 关闭开关时走上面完全未改动的旧单阶段 walk，逐字节等价。
+  const useProbeBatch = typeof options.prefetchMeasures === "function"
+    && globalThis.__typoraDisableMeasureProbeBatch !== true;
+  if (useProbeBatch) {
+    const records = [];
+    const measureRequests = [];
+    const pushMeasureRequest = (styleArg, textArg, nodeArg, optsArg) => {
+      measureRequests.push({ style: styleArg, text: textArg, node: nodeArg, options: optsArg || null });
+    };
+    const descendLightBatched = (node, path, parentFontPx) => {
+      const counters = new Map();
+      let order = 0;
+      for (const child of childrenOf(node)) {
+        if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+        const childTag = String(child.tagName || child.tag || '').toLowerCase();
+        if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
+        const childOrder = order++;
+        if (child.pseudo) {
+          walkBatched(child, path + '::' + child.pseudo, parentFontPx, childOrder);
+          continue;
+        }
+        const index = (counters.get(childTag) || 0) + 1;
+        counters.set(childTag, index);
+        walkBatched(child, path + '/' + childTag + '[' + index + ']', parentFontPx, childOrder);
+      }
+    };
+    const walkBatched = (node, path, parentFontPx = 16, orderIndex = 0) => {
+      // 样式取值/压缩/first-line 与旧 walk 完全一致（含 localRoot 覆盖与继承字号折算）。
+      const rawStyle = styleOf(node) || {};
+      const transformContainingBlock = hasTransformContainingBlock(rawStyle, node);
+      const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx);
+      const rawFirst = firstLineStyleOf ? firstLineStyleOf(node) : (node.firstLineStyle || null);
+      const firstStyle = rawFirst
+        ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx)
+        : null;
+      const parsedOwn = Number.parseFloat(String(style.fontSize ?? ''));
+      const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
+      const hidden = String(style.display || '').trim().toLowerCase() === 'none';
+      const entry = {
+        path,
+        parent: parentPathOf(path),
+        tag: String(node.tagName || node.tag || '').toLowerCase(),
+        text: '',
+        style
+      };
+      const spanOf = (value) => {
+        const n = Number.parseInt(String(value ?? ''), 10);
+        return Number.isFinite(n) && n > 1 ? n : 1;
+      };
+      entry.colSpan = spanOf(node.colSpan ?? node.attrs?.colspan ?? node.attrs?.colSpan);
+      entry.rowSpan = spanOf(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
+      entry.orderIndex = orderIndex;
+      if (transformContainingBlock) entry.transformContainingBlock = true;
+      const intrinsic = node.intrinsicSize;
+      if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
+        entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
+      }
+      let sig = null;
+      if (delta) {
+        delta.visited.add(path);
+        sig = {
+          rawStyle,
+          firstStyle: rawFirst || null,
+          parentFontPx,
+          vw: viewport.width,
+          vh: viewport.height,
+          shallow: shallowSigOf(node),
+          intrinsicKey: entry.intrinsic ? entry.intrinsic[0] + "x" + entry.intrinsic[1] : "",
+          spanKey: entry.colSpan + "," + entry.rowSpan,
+          transformKey: transformContainingBlock ? "1" : "",
+          svgKey: entry.tag === 'svg'
+            ? JSON.stringify([
+              svgAttrValue(node.attrs, 'width') || "",
+              svgAttrValue(node.attrs, 'height') || "",
+              svgAttrValue(node.attrs, 'viewBox') || ""
+            ])
+            : ""
+        };
+        const cached = delta.cache.get(path);
+        if (cached
+          && cached.rawStyle === sig.rawStyle
+          && (cached.firstStyle ?? null) === sig.firstStyle
+          && cached.parentFontPx === sig.parentFontPx
+          && cached.vw === sig.vw
+          && cached.vh === sig.vh
+          && cached.shallow === sig.shallow
+          && cached.intrinsicKey === sig.intrinsicKey
+          && cached.spanKey === sig.spanKey
+          && cached.transformKey === sig.transformKey
+          && cached.svgKey === sig.svgKey) {
+          if (hidden) {
+            if (!pruneHiddenDelta) enumerateTouched(node, path);
+          } else if (entry.tag !== 'svg') {
+            descendLightBatched(node, path, ownFontPx);
+          }
+          return;
+        }
+      }
+      if (hidden) {
+        records.push({ kind: 'emit', entry, sig: sig || SKELETON_SIG });
+        if (pruneHiddenDelta) return;
+        const skeleton = (parentNode, parentPath) => {
+          const counters = new Map();
+          let order = 0;
+          for (const child of childrenOf(parentNode)) {
+            if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+            const childTag = String(child.tagName || child.tag || '').toLowerCase();
+            if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
+            const childOrder = order++;
+            if (child.pseudo) {
+              const pseudoPath = parentPath + '::' + child.pseudo;
+              records.push({ kind: 'emit', entry: { path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, sig: SKELETON_SIG });
+              continue;
+            }
+            const index = (counters.get(childTag) || 0) + 1;
+            counters.set(childTag, index);
+            const childPath = parentPath + '/' + childTag + '[' + index + ']';
+            records.push({ kind: 'emit', entry: { path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, sig: SKELETON_SIG });
+            skeleton(child, childPath);
+          }
+        };
+        skeleton(node, path);
+        return;
+      }
+      if (entry.tag === 'svg') {
+        const attrs = node.attrs || {};
+        if (!entry.intrinsic) {
+          const size = svgIntrinsicOf(attrs);
+          entry.intrinsic = [size.width, size.height];
+        }
+        const numericAttr = (raw) => {
+          const text = String(raw == null ? '' : raw).trim();
+          if (!text || text.endsWith('%') || text.toLowerCase() === 'auto') return null;
+          const num = Number.parseFloat(text);
+          return Number.isFinite(num) && num > 0 ? num : null;
+        };
+        const cssAuto = (value) => value == null || value === '' || String(value).trim().toLowerCase() === 'auto';
+        const hasViewBox = svgAttrValue(attrs, 'viewBox') != null;
+        if (hasViewBox
+          && numericAttr(svgAttrValue(attrs, 'width')) == null
+          && numericAttr(svgAttrValue(attrs, 'height')) == null
+          && cssAuto(style.width) && cssAuto(style.height)) {
+          entry.style = { ...style, width: '100%' };
+        }
+        records.push({ kind: 'emit', entry, sig: sig || SKELETON_SIG });
+        return;
+      }
+      const inline = [];
+      const texts = [];
+      const textItems = [];
+      const counters = new Map();
+      const childPaths = new Map();
+      let elementOrder = 0;
+      let textOffset = 0;
+      for (const child of childrenOf(node)) {
+        if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+        const tag = String(child.tagName || child.tag || '').toLowerCase();
+        if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') {
+          const text = String(child.text == null ? (child.nodeValue || child.textContent || '') : child.text);
+          if (!text) continue;
+          const ownOffset = textOffset;
+          textOffset += text.length;
+          texts.push(text);
+          // 记录与旧 loop 同序的 measure 请求（advances 不用探针缓存，不在批量预取内）。
+          pushMeasureRequest(style, text, node, null);
+          if (firstStyle) pushMeasureRequest(firstStyle, text, node, { styleProbe: true });
+          const slot = inline.length;
+          inline.push(null);
+          textItems.push({ text, ownOffset, slot });
+          continue;
+        }
+        if (child.pseudo) {
+          const pseudoPath = path + '::' + child.pseudo;
+          childPaths.set(child, [pseudoPath, elementOrder++]);
+          inline.push({ type: 'element', path: pseudoPath });
+          continue;
+        }
+        const index = (counters.get(tag) || 0) + 1;
+        counters.set(tag, index);
+        const childPath = path + '/' + tag + '[' + index + ']';
+        childPaths.set(child, [childPath, elementOrder++]);
+        inline.push({ type: 'element', path: childPath });
+      }
+      const textJoined = texts.join('');
+      // 与旧 walk 同序（文本子节点 → own → font → primary → firstStyle font → firstStyle primary）
+      pushMeasureRequest(style, textJoined, node, null);
+      pushMeasureRequest(style, textJoined.trim() ? textJoined : null, node, null);
+      const rawLineHeight = style && style.lineHeight;
+      const normalLineHeight = rawLineHeight == null || rawLineHeight === ''
+        || String(rawLineHeight).trim().toLowerCase() === 'normal';
+      if (normalLineHeight) pushMeasureRequest(style, null, node, { sample: 'Hg' });
+      if (firstStyle) {
+        pushMeasureRequest(firstStyle, textJoined.trim() ? textJoined : null, node, { styleProbe: true });
+        const rawFirstLineHeight = firstStyle && firstStyle.lineHeight;
+        const firstNormalLineHeight = rawFirstLineHeight == null || rawFirstLineHeight === ''
+          || String(rawFirstLineHeight).trim().toLowerCase() === 'normal';
+        if (firstNormalLineHeight) pushMeasureRequest(firstStyle, null, node, { sample: 'Hg', styleProbe: true });
+      }
+      records.push({ kind: 'node', node, entry, sig, style, firstStyle, inline, textItems, textJoined });
+      for (const [child, [childPath, childOrder]] of childPaths) walkBatched(child, childPath, ownFontPx, childOrder);
+    };
+
+    walkBatched(root, String(root.tagName || root.tag || 'body').toLowerCase(), 16);
+    if (measureRequests.length) {
+      try { options.prefetchMeasures(measureRequests); } catch { /* 预填失败不中断，阶段3 回退逐探针 */ }
+    }
+    // 阶段3：按 record 先序结算（与原 walk 的 entry 字段赋值顺序/数值/emit 顺序逐项一致）。
+    for (const rec of records) {
+      if (rec.kind === 'emit') { emit(rec.entry, rec.sig); continue; }
+      const { node, entry, sig, style, firstStyle, inline, textItems, textJoined } = rec;
+      for (const item of textItems) {
+        const text = item.text;
+        const metrics = measure(style, text, node);
+        const firstMetrics = firstStyle ? measure(firstStyle, text, node, { styleProbe: true }) : null;
+        const firstAdvances = firstStyle && advances ? advances(firstStyle, text, node, { styleProbe: true }) : null;
+        if (text.trim() && metrics) {
+          inline[item.slot] = {
+            type: 'text',
+            width: metrics.width,
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+            strutAscent: metrics.strutAscent || 0,
+            ...(metrics.normalLineHeight ? { normalLineHeight: metrics.normalLineHeight } : {}),
+            // 运行时的 measure 本来就是按这段文本量的，所以它就是字体自然行高。
+            ...(metrics.normalLineHeight ? { naturalLineHeight: metrics.normalLineHeight } : {}),
+            trimWidth: metrics.trimWidth == null ? metrics.width : metrics.trimWidth,
+            ...(metrics.lineBoxHeight ? { lineAscent: metrics.lineAscent, lineBoxHeight: metrics.lineBoxHeight } : {}),
+            text,
+            textOffset: item.ownOffset,
+            ...(advances ? { advances: advances(style, text, node) } : {}),
+            ...(firstStyle && firstMetrics ? {
+              firstLine: {
+                width: firstMetrics.width,
+                ascent: firstMetrics.ascent,
+                descent: firstMetrics.descent,
+                strutAscent: firstMetrics.strutAscent || 0,
+                ...(firstMetrics.normalLineHeight ? { normalLineHeight: firstMetrics.normalLineHeight } : {}),
+                ...(firstMetrics.normalLineHeight ? { naturalLineHeight: firstMetrics.normalLineHeight } : {}),
+                trimWidth: firstMetrics.trimWidth == null ? firstMetrics.width : firstMetrics.trimWidth,
+                ...(firstMetrics.lineBoxHeight ? { lineAscent: firstMetrics.lineAscent, lineBoxHeight: firstMetrics.lineBoxHeight } : {}),
+                ...(firstAdvances ? { advances: firstAdvances } : {})
+              }
+            } : {})
+          };
+        } else if (!text.trim()) {
+          inline[item.slot] = {
+            type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: item.ownOffset,
+            ...(firstStyle && firstMetrics ? {
+              firstLine: { width: firstMetrics.spaceWidth || 0, trimWidth: 0, ascent: 0, descent: 0 }
+            } : {})
+          };
+        }
+      }
+      entry.text = textJoined;
+      entry.inline = inline;
+      // 没有自身文本的节点**不给** textMetrics：Chrome 里空的 inline-block / flex item
+      // 基线取底边，给了样本度量会把基线算成字体盒 ascent（inline-flex-trim 的圆点因此高 3.5px）。
+      const own = measure(style, entry.text, node);
+      if (own && entry.text.trim()) entry.textMetrics = own;
+      // 字体度量按**节点自己的文本**量（没有自身文本才退回样本）：
+      // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
+      const font = measure(style, entry.text.trim() ? entry.text : null, node);
+      if (font) {
+        const rawLineHeight = style && style.lineHeight;
+        const normalLineHeight = rawLineHeight == null || rawLineHeight === ''
+          || String(rawLineHeight).trim().toLowerCase() === 'normal';
+        const primary = normalLineHeight ? measure(style, null, node, { sample: 'Hg' }) : null;
+        entry.fontMetrics = {
+          ascent: font.ascent,
+          descent: font.descent,
+          strutAscent: font.strutAscent || 0,
+          ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}),
+          ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {}),
+          ...(primary && primary.normalLineHeight ? {
+            primaryNormalLineHeight: primary.normalLineHeight,
+            primaryLineAscent: primary.lineAscent
+          } : {})
+        };
+      }
+      if (firstStyle) {
+        const firstFont = measure(firstStyle, entry.text.trim() ? entry.text : null, node, { styleProbe: true });
+        if (firstFont) {
+          const rawFirstLineHeight = firstStyle && firstStyle.lineHeight;
+          const firstNormalLineHeight = rawFirstLineHeight == null || rawFirstLineHeight === ''
+            || String(rawFirstLineHeight).trim().toLowerCase() === 'normal';
+          const firstPrimary = firstNormalLineHeight ? measure(firstStyle, null, node, { sample: 'Hg', styleProbe: true }) : null;
+          entry.firstLine = {
+            style: firstStyle,
+            fontMetrics: {
+              ascent: firstFont.ascent,
+              descent: firstFont.descent,
+              strutAscent: firstFont.strutAscent || 0,
+              ...(firstFont.normalLineHeight ? { normalLineHeight: firstFont.normalLineHeight } : {}),
+              ...(firstFont.lineBoxHeight ? { lineAscent: firstFont.lineAscent, lineBoxHeight: firstFont.lineBoxHeight } : {}),
+              ...(firstPrimary && firstPrimary.normalLineHeight ? {
+                primaryNormalLineHeight: firstPrimary.normalLineHeight,
+                primaryLineAscent: firstPrimary.lineAscent
+              } : {})
+            }
+          };
+        } else {
+          entry.firstLine = { style: firstStyle };
+        }
+      }
+      emit(entry, sig || SKELETON_SIG);
+    }
+  } else {
+    walk(root, String(root.tagName || root.tag || 'body').toLowerCase(), 16);
+  }
   return { viewport: { width: viewport.width, height: viewport.height }, nodes };
 }
 
