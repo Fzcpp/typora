@@ -1191,6 +1191,22 @@ export async function startTypora(options = {}) {
   }
 
   const scope = { ...booted.dom.globals, window: booted.dom.window, document: booted.dom.document };
+  // 裸 addEventListener/removeEventListener/dispatchEvent 在两条路径都注入 shim 窗口：
+  // 浏览器路径若不注入，游戏脚本的裸监听会落到宿主真实 window，既绕过 shim 的
+  // stopImmediatePropagation/文档委托（盒子头 Escape 第二次关闭暂停时 game-demo 的
+  // keydown 仍在宿主 window 上执行并把状态切回暂停），也与 wx 路径行为不一致。
+  // shim 窗口的监听支持 {signal} 且与输入层同源；wx 路径另有 AbortSignal 品牌检查问题
+  // （模拟器 NW 宿主窗口会直接抛 Failed to convert value to 'AbortSignal'）。
+  const shimWindow = booted.dom.window;
+  if (shimWindow && typeof shimWindow.addEventListener === 'function') {
+    scope.addEventListener = (type, handler, options) => shimWindow.addEventListener(type, handler, options);
+  }
+  if (shimWindow && typeof shimWindow.removeEventListener === 'function') {
+    scope.removeEventListener = (type, handler) => shimWindow.removeEventListener(type, handler);
+  }
+  if (shimWindow && typeof shimWindow.dispatchEvent === 'function') {
+    scope.dispatchEvent = (event) => shimWindow.dispatchEvent(event);
+  }
   // wx：把实时视口注入游戏作用域。静态入口形参含 innerWidth/innerHeight 后游戏读到
   // 的是这里的值而不是 realm 全局——模拟器 realm 的全局 innerWidth 是哨兵值 1
   // （实测启动视口 390x844 而游戏 inner=undefined→宿主哨兵），three 按它 setSize(1,1)
@@ -1213,20 +1229,6 @@ export async function startTypora(options = {}) {
     // 入口经 options.path2D 显式传入优先：全局赋值在某些 realm 不生效时也能拿到类。
     const Path2DCtor = path2D || globalThis.Path2D;
     if (typeof Path2DCtor === 'function') scope.Path2D = Path2DCtor;
-    // 裸 addEventListener/removeEventListener/dispatchEvent 同理注入 shim 窗口：
-    // 不注入时游戏落到 realm 全局——模拟器是 NW 宿主窗口（对 shim AbortSignal 做
-    // 品牌检查直接抛 Failed to convert value to 'AbortSignal'，盒子头 bindInput 实测），
-    // 真机 JSVM 则可能根本没有这个全局。shim 窗口的监听支持 {signal} 且与输入层同源。
-    const shimWindow = booted.dom.window;
-    if (shimWindow && typeof shimWindow.addEventListener === 'function') {
-      scope.addEventListener = (type, handler, options) => shimWindow.addEventListener(type, handler, options);
-    }
-    if (shimWindow && typeof shimWindow.removeEventListener === 'function') {
-      scope.removeEventListener = (type, handler) => shimWindow.removeEventListener(type, handler);
-    }
-    if (shimWindow && typeof shimWindow.dispatchEvent === 'function') {
-      scope.dispatchEvent = (event) => shimWindow.dispatchEvent(event);
-    }
     // window.setTimeout/setInterval 同理在本代窗口上再包一层检查：shim 窗口的定时器
     // 委托全局setTimeout，NW realm 全局包装可能不生效时这一层仍挡得住（同进程切换）。
     try {

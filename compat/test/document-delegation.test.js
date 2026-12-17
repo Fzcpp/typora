@@ -319,3 +319,71 @@ test('strict-dom document.elementFromPoint 回退开关关闭映射（恢复未�
     delete globalThis.__typoraDisableElementFromPointMap;
   }
 });
+
+test('UINode.getClientRects 可见返回单盒且与 bounds 一致，隐藏/脱离返回空列表（#178）', () => {
+  const { root, dom } = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+  const doc = dom.document;
+  const host = root.querySelector('#host');
+  const leaf = root.querySelector('#leaf');
+  assert.equal(typeof host.getClientRects, 'function', '元素需暴露 getClientRects');
+  host.layout = { x: 12, y: 34, w: 120, h: 40 };
+  const list = host.getClientRects();
+  assert.equal(list.length, 1, '可见元素返回长度 1 的列表');
+  assert.equal(typeof list.item, 'function', 'DOMRectList 样 item()');
+  assert.equal(list.item(0), list[0]);
+  assert.equal(list.item(1), null);
+  const bounds = host.getBoundingClientRect();
+  const rect = list[0];
+  assert.ok(Math.abs(rect.left - bounds.left) < 0.01 && Math.abs(rect.top - bounds.top) < 0.01
+    && Math.abs(rect.width - bounds.width) < 0.01 && Math.abs(rect.height - bounds.height) < 0.01,
+    '首项几何与 getBoundingClientRect 一致');
+
+  const detached = doc.createElement('div');
+  detached.layout = { x: 1, y: 2, w: 3, h: 4 };
+  assert.equal(detached.getClientRects().length, 0, '脱离文档的元素返回空列表（不冒充 Range 桩）');
+
+  leaf.layout = { x: 5, y: 6, w: 10, h: 10 };
+  leaf.style.display = 'none';
+  assert.equal(leaf.getClientRects().length, 0, 'display:none 返回空列表');
+
+  const button = root.querySelector('#close');
+  button.layout = { x: 20, y: 40, w: 60, h: 24 };
+  assert.equal(button.getClientRects().length, 1, '可见子按钮有盒');
+  host.style.display = 'none';
+  assert.equal(host.getClientRects().length, 0, '隐藏容器返回空列表');
+  assert.equal(button.getClientRects().length, 0, '隐藏祖先下的子元素同样无盒');
+});
+
+test('UINode.tabIndex 默认 button/input/select/textarea 为 0，显式 tabindex 与 disabled 保持', () => {
+  const { root, dom } = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+  const doc = dom.document;
+  const button = root.querySelector('#close');
+  assert.equal(button.tabIndex, 0, '默认 button 可聚焦');
+  for (const tag of ['input', 'select', 'textarea']) {
+    assert.equal(doc.createElement(tag).tabIndex, 0, tag + ' 默认 0');
+  }
+  assert.equal(doc.createElement('div').tabIndex, -1, '非原生可聚焦元素仍为 -1');
+
+  const explicit = doc.createElement('button');
+  explicit.setAttribute('tabindex', '-1');
+  assert.equal(explicit.tabIndex, -1, '显式 tabindex=-1 保持');
+  explicit.setAttribute('tabindex', '3');
+  assert.equal(explicit.tabIndex, 3);
+  explicit.tabIndex = -1;
+  assert.equal(explicit.tabIndex, -1, 'tabIndex 属性赋值保持');
+  explicit.removeAttribute('tabindex');
+  assert.equal(explicit.tabIndex, 0, '移除显式 tabindex 后回到默认 0');
+
+  const hidden = doc.createElement('button');
+  hidden.setAttribute('tabindex', '-1');
+  const disabled = doc.createElement('button');
+  disabled.disabled = true;
+  for (const el of [button, explicit, hidden, disabled]) {
+    el.layout = { x: 0, y: 0, w: 40, h: 20 };
+  }
+  const host = root.querySelector('#host');
+  host.layout = { x: 0, y: 0, w: 100, h: 50 };
+  host.appendChild(disabled);
+  const focusables = [button, explicit, disabled].filter((el) => !el.disabled && el.tabIndex !== -1 && el.getClientRects().length > 0);
+  assert.deepEqual(focusables, [button], '默认可见 button 进入 focusables；显式 -1 与 disabled 排除');
+});
