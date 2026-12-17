@@ -381,8 +381,10 @@ pub struct EquivalenceHarness { pub master_seed: u64, pub cases: u32, pub max_st
 - **I11**：过渡开关 `__typoraKernelV2`（默认关；A2=true）/ `__typoraDisableKernelV2`（true 强制 v1，优先级更高；Step2d 后 A1=true）；预热/模板开关 `__typoraDisablePrewarm`/`__typoraDisableTemplateCache`；status=1/2 由 `wasm-kernel.js` 用同 tree_key/NodeId 发 Full 自愈（§7），保留上一帧不黑屏，重复 protocol_error 可按开关回退 v1。
 - **I10/I12/I13/I15**：输出 `changed_boxes/changed_lines/removed_ids/full_snapshot` 契约与 JS 应用语义按 §7 固定；stats 字段只增不改；随机变异 `Step2bAcceptance` 64 例含 128 步满足 100+ 步；其余 I4/I6 映射与 §4/§7 一致（Style 无需 wire mask），无新增分歧。
 
-### 11.3 与性能侧唯一待 Chief 裁决项（不自行扩散）
-- **输出字节预算张力（I10 vs 性能设计 §2.2 目标）**：`BoxDelta` 固定必发 `rect[4]+content[4]`=32B（另 `node_id` varint 1–2B + `flags` 1B），deck 308 新节点仅 `changed_boxes` 即 308×(34–35B)=10,472–10,780B ≈10.2–10.5KiB（10.5–10.8KB，另加 `changed_lines`/stats），高于性能设计 §2.2 的「输出 ≤10KB」目标；即使采用按位省略，新节点 rect/content 也都变化，理论下限相同，故不以有歧义省略规则换字节。建议保持本协议固定必发，由性能侧原型实测后按 §2.2「原型实测后按数据校准、不静默放宽」校准目标（或另案采用帧压缩，不在本单扩散）。请 Chief/性能侧确认。
+### 11.3 输出字节预算分歧 Chief 裁决（已冻结：保持固定必发）
+- **Chief 裁决（已冻结，保持固定必发）**：`BoxDelta` 固定必发 `node_id varint + flags u8 + rect[4] f32 + content[4] f32`，**永不按 flags 省略**；`flags` bit0=`RECT_CHANGED`、bit1=`CONTENT_CHANGED`，bits2..7 保留必须为 0。
+  - **理由**：按位省略对新节点无理论节省（新节点 rect/content 均必发），且省略会引入解码歧义。
+  - **与 I10 / 性能设计 §2.2 的对应关系**：对应 §11.2 **I10** 的输出契约与性能设计 §2.2 的「输出 ≤10KB」目标基线（非协议硬约束）。deck 308 新节点仅 `changed_boxes` 即 308×(34–35B)=10,472–10,780B ≈10.2–10.5KiB（另加 `changed_lines`/stats）属预期；性能侧按原型实测数据校准 §2.2 目标，**不静默放宽、不改协议语义**；确需压缩时另案帧压缩，不在本单扩散。
 
 ### 11.4 性能侧 14:24 编码备注确认（布局官 14:37 定稿）
 - **Option 存在性（v1 JSON 原始出现语义，不做统一 0→absent 粗化）**：`normalLineHeight`、`naturalLineHeight`、`primaryNormalLineHeight`、`primaryLineAscent` 仅在 v1 JSON truthy（非 0/非 undefined）时出现，0/缺省即 absent；`FontMetricsRecord.primaryLineAscent` 仅在 `primaryNormalLineHeight` 存在时伴随出现（opt_mask bit2 与 bit1 同置，取 `primary.lineAscent`）；`line_ascent`、`line_box_height`、`strut_ascent` 作为必选 f32 承载（缺省写 0.0）；`trimWidth` 在 v1 `InlineEntry::Text` **始终写出**（含 whitespace 的 `trimWidth: 0`），`opt_mask bit0` 恒置 1，不得按 truthy 省略；`node.textMetrics` v1 仅消费 `width/ascent/descent/normalLineHeight/xHeight/strutAscent/lineAscent/lineBoxHeight`，其余可按 absent 编码。
