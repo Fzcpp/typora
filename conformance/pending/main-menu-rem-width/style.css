@@ -1,0 +1,21 @@
+/* shared root rem chain from boxhead game.css */
+:root { --ui-scale: 1; --accent: #ffc629; --p1: #4da3ff; --bg-1: #161b22; --bg-2: #1b2432; --line: #30363d; --line-2: #35506e; --text-0: #f0f6fc; --text-1: #e6edf3; --text-2: #8b949e; --health: #3fb950; --font-num: sans-serif; }
+html { font-size: calc(clamp(12px, 1.6vh, 36px) * var(--ui-scale)); }
+* { box-sizing: border-box; }
+body { margin: 0; background: #10131c; color: var(--text-1); font-size: 1rem; line-height: 1.5; position: relative; }
+#cells { display: flex; gap: 0.5rem; padding: 0.625rem; position: relative; z-index: 100; }
+.cell { width: 4rem; height: 4rem; display: grid; place-items: center; font: 700 1.75rem sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+.screen { position: absolute; inset: 0; display: flex; }
+.title-col { position: absolute; left: 6.5vw; top: 0; bottom: 0; width: min(34rem, 44vw); display: flex; flex-direction: column; justify-content: center; gap: 1.1rem; }
+.logo-box { display: block; width: min(19rem, 100%); height: 2.2rem; background: #1a2739; }
+.tagline { margin: 0; font-size: 1rem; letter-spacing: 0.3em; color: var(--text-2); }
+#main-menu { width: min(25rem, 100%); margin-top: 1.2rem; }
+.menu-list { display: flex; flex-direction: column; gap: 0.15rem; }
+.mi { position: relative; display: flex; align-items: center; gap: 0.9rem; width: 100%; padding: 0.6rem 1rem 0.6rem 1.15rem; font-size: 1.4rem; font-weight: 700; letter-spacing: 0.14em; color: var(--text-1); border-left: 0.22rem solid transparent; background: transparent; }
+.mi svg { width: 1.25rem; height: 1.25rem; }
+.mi .ic { width: 1.25rem; text-align: center; }
+.mi .sub { margin-left: auto; font-size: 0.8rem; font-weight: 400; }
+.mi.primary { font-size: 1.9rem; }
+@media (max-width: 480px) { .title-col { left: 5vw; width: min(34rem, 57vw); } .tagline { font-size: 0.8rem; letter-spacing: 0.16em; white-space: nowrap; } #main-menu { width: 100%; } .mi { font-size: 1.12rem; padding: 0.55rem 0.7rem; } .mi.primary { font-size: 1.45rem; } .mi .sub { font-size: 0.66rem; } }
