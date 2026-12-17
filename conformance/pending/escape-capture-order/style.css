@@ -1,0 +1,9 @@
+/* #177 PAT-35: browser order is window capture (menu resume + stopImmediatePropagation) before window bubble (game toggle). The shim stores listeners by type only and drops the capture flag, so the game toggle runs afterwards and flips back to paused. */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 16px/1.4 sans-serif; }
+#cells { display: flex; gap: 12px; padding: 12px; }
+.cell { width: 80px; height: 120px; display: grid; place-items: center; font: 700 32px sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+#stage { margin: 12px; padding: 12px; background: #121a2a; }
+#panel { width: 200px; height: 64px; display: grid; place-items: center; background: #b91c1c; color: #fff; border-radius: 8px; }
+#panel.running { background: #2fbf71; color: #06281a; }

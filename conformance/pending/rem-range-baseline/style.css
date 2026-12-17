@@ -1,0 +1,18 @@
+/* #180 boxhead rem/range baseline. Root font-size follows the game clamp
+   formula; range width 12rem / height 1.5rem must scale with it. */
+:root { --ui-scale: 1; --accent: #ffc629; }
+html { font-size: calc(clamp(12px, 1.6vh, 36px) * var(--ui-scale)); }
+* { box-sizing: border-box; }
+body { margin: 0; background: #10131c; color: #e6edf3; font-size: 1rem; line-height: 1.5; }
+#cells { display: flex; gap: 8px; padding: 10px; }
+.cell { width: 4.5rem; height: 6rem; display: grid; place-items: center; font: 700 28px sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+.panel { width: min(44rem, 94vw); margin: 12px auto; padding: 1rem 1.4rem; background: #161b22; border: 1px solid #30363d; }
+.set-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 0.15rem 1.5rem; padding: 0.7rem 0.2rem; border-bottom: 1px solid rgba(255,255,255,.05); }
+.set-row .t { font-size: 1rem; font-weight: 600; }
+.set-row .c { grid-column: 2; grid-row: 1; }
+input[type="range"] { -webkit-appearance: none; appearance: none; width: 12rem; height: 1.5rem; margin: 0; background: transparent; cursor: pointer; }
+input[type="range"]::-webkit-slider-runnable-track { height: 0.3rem; background: #35506e; }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 0.8rem; height: 1.3rem; margin-top: -0.5rem; background: var(--accent); border: 0; border-radius: 0; }
+.probe { width: 12rem; height: 1.5rem; margin-top: 0.8rem; background: #1a2739; border: 1px solid #35506e; }
