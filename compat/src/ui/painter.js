@@ -1,7 +1,7 @@
 import { fontString, resolveColor, lineHeightOf, wrapLines, measureTextCached } from './text.js';
 import { parseFilter, parseClipPath, resolveOffset, resolveCurrentColor } from '../css/values.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
-import { layoutStyleOf } from './tree.js';
+import { layoutStyleOf, rootFontSizeOf, resolvedFontPxOf, mediaViewportOf } from './tree.js';
 
 /**
  * Paint the retained UI tree into ONE canvas.
@@ -829,11 +829,21 @@ function listOrdinal(node) {
   return index || 1;
 }
 
+function fontPxOfStyle(style) {
+  const raw = style && style.fontSize;
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? raw : 16;
+  const text = String(raw ?? '').trim();
+  const match = /^(-?(?:\d+\.?\d*|\.\d+))(?:px)?$/i.exec(text);
+  if (!match) return 16;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value > 0 ? value : 16;
+}
+
 function paintListMarker(ctx, node, style, x, y) {
   if (String(node.tagName || '').toUpperCase() !== 'LI') return;
   const type = String(style.listStyleType || '').trim().toLowerCase();
   if (!type || type === 'none') return;
-  const fontSize = Number(style.fontSize) || 16;
+  const fontSize = fontPxOfStyle(style);
   const lineHeight = lineHeightOf(style);
   const frame = node._frame;
   const contentLeft = x + (frame ? frame.borderLeft + frame.paddingLeft : 0);
@@ -1252,7 +1262,7 @@ function paintText(ctx, node, x, y, w, h, options = {}) {
     const raw = style.letterSpacing;
     let spacing = 0;
     if (typeof raw === 'number') spacing = raw;
-    else if (String(raw).endsWith('em')) spacing = parseFloat(raw) * (style.fontSize || 16);
+    else if (String(raw).endsWith('em')) spacing = parseFloat(raw) * fontPxOfStyle(style);
     else spacing = parseFloat(raw) || 0;
     ctx.letterSpacing = spacing + 'px';
   }
@@ -1272,7 +1282,7 @@ function paintText(ctx, node, x, y, w, h, options = {}) {
   let tx = x + pad('Left');
   if (align === 'center') tx = x + w / 2;
   else if (align === 'right') tx = x + w - pad('Right');
-  const fontSize = Number(style.fontSize) || 16;
+  const fontSize = fontPxOfStyle(style);
   const lineHeight = lineHeightOf(style);
   let lines = wrapLines(ctx, text, style, w);
   const clamp = lineClampOf(style);
@@ -1325,15 +1335,14 @@ function paintText(ctx, node, x, y, w, h, options = {}) {
  */
 /** em/rem/vm lengths inside a transform need the resolved type and canvas. */
 function transformContext(node) {
-  const own = layoutStyleOf(node);
+  const viewport = mediaViewportOf();
   let top = node;
   while (top.parentElement) top = top.parentElement;
-  const root = top === node ? own : layoutStyleOf(top);
   return {
-    fontSize: parseFloat(own.fontSize) || 16,
-    rootFontSize: parseFloat(root.fontSize) || 16,
-    viewportWidth: Number(top.layout && top.layout.w) || 0,
-    viewportHeight: Number(top.layout && top.layout.h) || 0
+    fontSize: resolvedFontPxOf(node),
+    rootFontSize: rootFontSizeOf(node),
+    viewportWidth: viewport.width || Number(top.layout && top.layout.w) || 0,
+    viewportHeight: viewport.height || Number(top.layout && top.layout.h) || 0
   };
 }
 
@@ -1360,7 +1369,14 @@ function textStyleOf(node) {
   // A synthetic run (`{ _text, style }`) carries a fully resolved bag already and
   // has no node identity, so it must not go through the selector matcher.
   if (node && node.nodeType == null) return { ...(node.style || {}) };
-  return styleOf(node);
+  const style = styleOf(node);
+  const raw = String(style && style.fontSize != null ? style.fontSize : '').trim();
+  // Relative computed font-size resolves against the real root/parent size.
+  if (raw && /(?:em|rem|%)$/i.test(raw)) {
+    const px = resolvedFontPxOf(node);
+    if (Number.isFinite(px) && px > 0) return { ...style, fontSize: px };
+  }
+  return style;
 }
 
 /**

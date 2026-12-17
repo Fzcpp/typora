@@ -949,7 +949,7 @@ function applyDeclaration(style, key, value, ctx, warn) {
     // Expand the shorthand so the cascade resolves font-size/weight/family
     // independently of the (canvas-incompatible) `/line-height` form.
     style.font = value;
-    const parsed = parseFontShorthand(value);
+    const parsed = parseFontShorthand(value, { keepRelative: true });
     if (parsed) {
       style.fontStyle = parsed.fontStyle;
       style.fontWeight = parsed.fontWeight;

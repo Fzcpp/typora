@@ -11,14 +11,14 @@ const WEIGHT_KEYWORDS = { normal: 400, bold: 700, bolder: 700, lighter: 300 };
  * part, so the shorthand is split into components instead of being passed on.
  * @returns {{fontStyle:string, fontWeight:number, fontSize:number, lineHeight:string|null, fontFamily:string}|null}
  */
-export function parseFontShorthand(value) {
+export function parseFontShorthand(value, context = {}) {
   const source = String(value ?? '').trim();
   if (!source || FONT_KEYWORDS.test(source) || SYSTEM_FONTS.test(source)) return null;
   const match = /^(?:(normal|italic|oblique)\s+)?(?:(normal|bold|bolder|lighter|[1-9]00)\s+)?((?:\d*\.?\d+)(?:px|em|rem|%|pt|vw|vh)?)(?:\s*\/\s*((?:\d*\.?\d+)(?:px|em|rem|%)?))?\s+(.+)$/i.exec(source);
   if (!match) return null;
   const [, rawStyle, rawWeight, rawSize, rawLineHeight, rawFamily] = match;
   const family = rawFamily.trim();
-  const fontSize = convertFontSize(rawSize);
+  const fontSize = convertFontSize(rawSize, context);
   if (!family || fontSize == null) return null;
   let fontWeight = WEIGHT_KEYWORDS[(rawWeight || 'normal').toLowerCase()] ?? Number(rawWeight);
   if (!Number.isFinite(fontWeight)) fontWeight = 400;
@@ -31,15 +31,38 @@ export function parseFontShorthand(value) {
   };
 }
 
-function convertFontSize(token) {
+function convertFontSize(token, context = {}) {
   const text = String(token ?? '').trim();
   if (!text) return null;
   const number = parseFloat(text);
   if (!Number.isFinite(number)) return null;
-  if (text.endsWith('%')) return (16 * number) / 100;
-  if (text.endsWith('em') || text.endsWith('rem')) return 16 * number;
+  const parentSize = Number(context.fontSize);
+  const parentFont = Number.isFinite(parentSize) && parentSize > 0 ? parentSize : 16;
+  const rootSize = Number(context.rootFontSize);
+  const rootFont = Number.isFinite(rootSize) && rootSize > 0 ? rootSize : 16;
+  const keepRelative = context.keepRelative === true;
+  if (text.endsWith('%')) {
+    if (keepRelative && !(parentSize > 0)) return text;
+    return (parentFont * number) / 100;
+  }
+  if (text.endsWith('rem')) {
+    if (keepRelative && !(rootSize > 0)) return text;
+    return rootFont * number;
+  }
+  if (text.endsWith('em')) {
+    if (keepRelative && !(parentSize > 0)) return text;
+    return parentFont * number;
+  }
   if (text.endsWith('pt')) return (number * 4) / 3;
   return number;
+}
+
+function fontSizeText(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value + 'px';
+  const text = String(value ?? '').trim();
+  if (!text) return '16px';
+  if (/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(text)) return text + 'px';
+  return text;
 }
 
 export function fontString(style = {}) {
@@ -49,19 +72,27 @@ export function fontString(style = {}) {
     const parsed = parseFontShorthand(style.font);
     if (parsed) {
       const prefix = parsed.fontStyle && parsed.fontStyle !== 'normal' ? parsed.fontStyle + ' ' : '';
-      return prefix + parsed.fontWeight + ' ' + parsed.fontSize + 'px ' + parsed.fontFamily;
+      return prefix + parsed.fontWeight + ' ' + fontSizeText(parsed.fontSize) + ' ' + parsed.fontFamily;
     }
     return style.font;
   }
   const weight = style.fontWeight || 400;
   const size = style.fontSize || 16;
   const family = style.fontFamily || DEFAULT_FONT_FAMILY;
-  return fontStyle + weight + ' ' + size + 'px ' + family;
+  return fontStyle + weight + ' ' + fontSizeText(size) + ' ' + family;
 }
 
 /** Resolve CSS line-height to px for a resolved font size. */
 export function lineHeightOf(style = {}) {
-  const fontSize = Number(style.fontSize) || 16;
+  const rawFontSize = style.fontSize;
+  const fontSize = (() => {
+    if (typeof rawFontSize === 'number') return Number.isFinite(rawFontSize) && rawFontSize > 0 ? rawFontSize : 16;
+    const text = String(rawFontSize ?? '').trim();
+    const match = /^(-?(?:\d+\.?\d*|\.\d+))(?:px)?$/i.exec(text);
+    if (!match) return 16;
+    const number = Number(match[1]);
+    return Number.isFinite(number) && number > 0 ? number : 16;
+  })();
   const raw = style.lineHeight;
   if (raw == null || raw === '' || raw === 'normal') return fontSize * 1.2;
   if (typeof raw === 'number') return raw;

@@ -12,7 +12,7 @@
 
 import { specificityOf, compareCascade } from '../css/selector.js';
 import { mediaMatches } from '../css/media.js';
-import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel, resolveColorMix, parseBackground, parseShadowLayers, parseShadow } from '../css/values.js';
+import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel, resolveColorMix, parseBackground, parseShadowLayers, parseShadow, evaluateMath, isMathExpression } from '../css/values.js';
 import { parseFontShorthand } from './text.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
@@ -185,16 +185,16 @@ export function visualRectOf(node) {
   const chain = [];
   for (let current = node; current; current = current.parentElement) chain.unshift(current);
   const top = chain[0] || node;
-  const rootStyle = layoutStyleOf(top);
-  const rootFontSize = parseFloat(rootStyle.fontSize) || 16;
-  const viewportWidth = Number(top.layout && top.layout.w) || 0;
-  const viewportHeight = Number(top.layout && top.layout.h) || 0;
+  const rootFontSize = rootFontSizeOf(node);
+  const mediaViewport = mediaViewportOf();
+  const viewportWidth = mediaViewport.width || Number(top.layout && top.layout.w) || 0;
+  const viewportHeight = mediaViewport.height || Number(top.layout && top.layout.h) || 0;
   let matrix = IDENTITY_MATRIX;
   for (const current of chain) {
     const layout = current.layout || {};
     const style = layoutStyleOf(current);
     const local = transformMatrix(style, layout.w, layout.h, {
-      fontSize: parseFloat(style.fontSize) || 16,
+      fontSize: resolvedFontPxOf(current),
       rootFontSize,
       viewportWidth,
       viewportHeight
@@ -1290,6 +1290,109 @@ export function setMediaEnvironment(viewport = {}, env = {}) {
   return true;
 }
 
+/** 实时媒体视口（由 boot/shim 的 setMediaEnvironment 同步）。 */
+export function mediaViewportOf() {
+  return { width: Number(MEDIA_VIEWPORT.width) || 0, height: Number(MEDIA_VIEWPORT.height) || 0 };
+}
+
+const ROOT_FONT_CACHE = new WeakMap();
+const FONT_PX_CACHE = new WeakMap();
+
+function rootFontPxFromRaw(rawFontSize, width, height) {
+  const text = String(rawFontSize ?? '').trim();
+  if (!text) return 16;
+  const simple = /^(-?(?:\d+\.?\d*|\.\d+))(px|rem|em|%)?$/i.exec(text);
+  if (simple) {
+    const number = Number(simple[1]);
+    const unit = (simple[2] || 'px').toLowerCase();
+    if (Number.isFinite(number) && number > 0) {
+      if (unit === 'px') return number;
+      if (unit === 'rem' || unit === 'em') return number * 16;
+      if (unit === '%') return (number / 100) * 16;
+    }
+  }
+  const evaluated = evaluateMath(text, {
+    width: width > 0 ? width : null,
+    height: height > 0 ? height : null,
+    min: width > 0 && height > 0 ? Math.min(width, height) : null,
+    max: width > 0 && height > 0 ? Math.max(width, height) : null,
+    rootFontSize: 16,
+    fontSize: 16
+  });
+  if (evaluated != null && evaluated > 0) return evaluated;
+  const parsed = Number.parseFloat(text);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 16;
+}
+
+/** 真实根字号（px）：根元素（html）计算字号按实时视口求值，rem/em/% 以 initial 16 为基准。 */
+export function rootFontSizeOf(node) {
+  let top = node || null;
+  while (top && top.parentElement) top = top.parentElement;
+  if (!top) return 16;
+  const viewport = mediaViewportOf();
+  let raw = top._computed ? top._computed.fontSize : null;
+  if (raw == null) {
+    try { raw = layoutStyleOf(top)?.fontSize; } catch { raw = null; }
+  }
+  const cached = ROOT_FONT_CACHE.get(top);
+  if (cached && cached.raw === raw && cached.width === viewport.width && cached.height === viewport.height) return cached.value;
+  const value = rootFontPxFromRaw(raw, viewport.width, viewport.height);
+  ROOT_FONT_CACHE.set(top, { raw, width: viewport.width, height: viewport.height, value });
+  return value;
+}
+
+function fontPxFromStyleText(raw, parentPx, width, height, rootPx) {
+  const text = String(raw ?? '').trim();
+  if (!text) return parentPx;
+  const simple = /^(-?(?:\d+\.?\d*|\.\d+))(px|rem|em|%)?$/i.exec(text);
+  if (simple) {
+    const number = Number(simple[1]);
+    const unit = (simple[2] || 'px').toLowerCase();
+    if (Number.isFinite(number) && number > 0) {
+      if (unit === 'px') return number;
+      if (unit === 'rem') return number * rootPx;
+      if (unit === 'em') return number * parentPx;
+      if (unit === '%') return (number / 100) * parentPx;
+    }
+  }
+  const evaluated = evaluateMath(text, {
+    width: width > 0 ? width : null,
+    height: height > 0 ? height : null,
+    min: width > 0 && height > 0 ? Math.min(width, height) : null,
+    max: width > 0 && height > 0 ? Math.max(width, height) : null,
+    rootFontSize: rootPx > 0 ? rootPx : 16,
+    fontSize: parentPx > 0 ? parentPx : 16
+  });
+  if (evaluated != null && evaluated > 0) return evaluated;
+  const parsed = Number.parseFloat(text);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : parentPx;
+}
+
+/** 元素自身解析后的字号（px）：em/% 相对父级、rem 相对真实根字号、vh/calc 按实时视口。 */
+export function resolvedFontPxOf(node) {
+  if (!node) return 16;
+  const style = layoutStyleOf(node) || {};
+  const viewport = mediaViewportOf();
+  const width = viewport.width;
+  const height = viewport.height;
+  const parent = node.parentElement;
+  const rootPx = rootFontSizeOf(node);
+  const parentPx = parent ? resolvedFontPxOf(parent) : 16;
+  const cached = FONT_PX_CACHE.get(node);
+  if (cached && cached.style === style && cached.width === width && cached.height === height
+    && cached.rootPx === rootPx && cached.parentPx === parentPx) return cached.value;
+  const value = fontPxFromStyleText(style.fontSize, parentPx, width, height, parent ? rootPx : 16);
+  FONT_PX_CACHE.set(node, { style, width, height, rootPx, parentPx, value });
+  return value;
+}
+
+/** font 简写里 em/% 相对父字号、rem 相对根字号。 */
+function shorthandFontContext(node) {
+  const parent = node && node.parentElement;
+  if (!parent) return { rootFontSize: 16, fontSize: 16 };
+  return { rootFontSize: rootFontSizeOf(parent), fontSize: resolvedFontPxOf(parent) };
+}
+
 /** 当前规则是否命中实时媒体环境；没有 media 元数据的规则恒真。 */
 export function ruleMediaMatches(rule) {
   const media = rule && rule.media;
@@ -1506,7 +1609,7 @@ function applyRuntimeBorder(computed, key, text) {
 }
 
 /** Expand var()-bearing shorthands to the longhands layout and text read. */
-function applyRuntimeShorthand(computed, key, text) {
+function applyRuntimeShorthand(computed, key, text, context = null) {
   const whole = String(text == null ? '' : text).trim();
   if (!whole || RUNTIME_CSS_WIDE.test(whole)) return null;
   if (key === 'border' || RUNTIME_BORDER_SIDES[key]) return applyRuntimeBorder(computed, key, whole);
@@ -1607,7 +1710,7 @@ function applyRuntimeShorthand(computed, key, text) {
     return keys;
   }
   if (key === 'font') {
-    const parsed = parseFontShorthand(whole);
+    const parsed = parseFontShorthand(whole, context || undefined);
     if (!parsed) return null;
     set('font', whole);
     set('fontStyle', parsed.fontStyle);
@@ -2590,7 +2693,7 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
         // var() 替换后才完整的 color-mix() 必须在解析简写之前展开：parseBorderShorthand
         // 的颜色提取只看第一个 #hex，会把 color-mix(in srgb, #8cb4d4 72%, #0b111a)
         // 读成 #8cb4d4（.card.slot-card 的亮蓝边框）。
-        const keys = applyRuntimeShorthand(computed, key, resolveColorMix(substituteVars(value, vars)));
+        const keys = applyRuntimeShorthand(computed, key, resolveColorMix(substituteVars(value, vars)), key === 'font' ? shorthandFontContext(node) : null);
         if (keys) {
           if (trackImportant) for (const name of keys) important.add(name);
           continue;
@@ -2804,6 +2907,27 @@ export class UINode {
 
   get title() { return this.attrs.title ?? ''; }
   set title(value) { this.attrs.title = String(value ?? ''); }
+  /** `input/button.type` reflects the attribute (ASCII lowercase), like the DOM IDL. */
+  get type() {
+    const stored = this.attrs ? this.attrs.type : undefined;
+    if (stored != null) return String(stored).toLowerCase();
+    const tag = String(this.tagName || '').toLowerCase();
+    if (tag === 'button') return 'submit';
+    if (tag === 'input') return 'text';
+    if (tag === 'select') return 'select-one';
+    if (tag === 'textarea') return 'textarea';
+    return '';
+  }
+  set type(value) {
+    const next = String(value ?? '').toLowerCase();
+    if (this.attrs.type === next) return;
+    this.attrs.type = next;
+    // input[type=range] 等属性选择器规则按 attrs 命中；改动可能改变几何。
+    if (this.dirty) {
+      this.markDirty('style');
+      this.markDirty('layout');
+    }
+  }
   /** `input.checked` reflects the attribute, like the DOM property. */
   get checked() { return this.attrs.checked != null && this.attrs.checked !== 'false'; }
   set checked(value) {

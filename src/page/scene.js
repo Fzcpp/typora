@@ -373,8 +373,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     let items = cachedItems || [];
     let textPlan = cachedTextPlan || [];
 
-    // transform 的长度要 em/rem/% 上下文：字号取自己的，rem 取根的，视口取画布的。
+    // transform 的长度要 em/rem/% 上下文：字号取自己的，rem 取真实根字号（boot 传入），视口取画布的。
     const rootFontSize = (() => {
+      const supplied = Number(options.rootFontSize);
+      if (Number.isFinite(supplied) && supplied > 0) return supplied;
       const size = Number.parseFloat(String(styleOfNode(root)?.fontSize ?? ""));
       return Number.isFinite(size) && size > 0 ? size : 16;
     })();

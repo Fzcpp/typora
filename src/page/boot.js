@@ -91,6 +91,9 @@ async function loadCompat(base, bundle) {
       layoutStyleOf: m.layoutStyleOf,
       baseLayoutStyleOf: m.baseLayoutStyleOf,
       firstLineStyleOf: m.firstLineStyleOf,
+      rootFontSizeOf: m.rootFontSizeOf,
+      resolvedFontPxOf: m.resolvedFontPxOf,
+      mediaViewportOf: m.mediaViewportOf,
       setContainerSize: m.setContainerSize,
       setTextWidthHook: m.setTextWidthHook,
       clearLayoutSources: m.clearLayoutSources,
@@ -128,6 +131,9 @@ async function loadCompat(base, bundle) {
     layoutStyleOf: treeModule.layoutStyleOf,
     baseLayoutStyleOf: treeModule.baseLayoutStyleOf,
     firstLineStyleOf: treeModule.firstLineStyleOf,
+    rootFontSizeOf: treeModule.rootFontSizeOf,
+    resolvedFontPxOf: treeModule.resolvedFontPxOf,
+    mediaViewportOf: treeModule.mediaViewportOf,
     setContainerSize: treeModule.setContainerSize,
     setTextWidthHook: treeModule.setTextWidthHook,
     clearLayoutSources: treeModule.clearLayoutSources,
@@ -340,33 +346,40 @@ export async function startTypora(options = {}) {
   const kernel = createWasmKernel(api);
   const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });
   const styleOfNode = (node) => compat.layoutStyleOf(node) || node.style || {};
-  // 同宽文本（HUD 数字/计数）跳过重排：用布局同源的文字度量判断新旧宽度。
-  compat.setTextWidthHook((node, text) => measure.measure(cssStyleOf(styleOfNode(node)), text, node));
-
-  // 绘制专用：先解视口单位（`clamp(38px,6vw,62px)` → 48px），再把 em/%/rem 字号按祖先
-  // 折算成 px。两者不做的话 canvas 拿到的是非法字体串（`.8em`），键帽里的数字画不出来。
-  // 度量与内核**不**参与，避免行宽跟着变（试过，整体会更差）。
-  const fontSizeCache = new WeakMap();
-  const sceneStyleCache = createViewportStyleCache();
+  // 真实根字号：html 的 font-size 是按实时视口求值的表达式（calc(clamp(...vh...))），
+  // 由 compat.rootFontSizeOf 用 evaluateMath 同源解析；rem/em/% 全部以它折算。
+  const documentRoot = booted && booted.dom && booted.dom.document ? booted.dom.document.documentElement : null;
+  const rootFontSizePx = () => {
+    if (documentRoot && typeof compat.rootFontSizeOf === "function") {
+      const px = Number(compat.rootFontSizeOf(documentRoot));
+      if (Number.isFinite(px) && px > 0) return px;
+    }
+    return 16;
+  };
   const relativeFontPx = (node) => {
     if (!node) return 16;
-    const source = compat.layoutStyleOf(node) || {};
-    const cached = fontSizeCache.get(node);
-    if (cached && cached.source === source && cached.width === viewport.width && cached.height === viewport.height) return cached.value;
-    const raw = String(resolveViewportUnits({ ...source }, viewport).fontSize ?? "").trim();
-    let px = Number.parseFloat(raw);
-    const em = /^(-?[\d.]+)em$/.exec(raw);
-    const pct = /^(-?[\d.]+)%$/.exec(raw);
-    if (em) px = Number(em[1]) * relativeFontPx(node.parentElement);
-    else if (pct) px = (Number(pct[1]) / 100) * relativeFontPx(node.parentElement);
-    else if (/rem$/.test(raw)) px = Number.parseFloat(raw) * 16;
-    if (!Number.isFinite(px) || px <= 0) px = 16;
-    fontSizeCache.set(node, { source, width: viewport.width, height: viewport.height, value: px });
-    return px;
+    if (typeof compat.resolvedFontPxOf === "function") {
+      const px = Number(compat.resolvedFontPxOf(node));
+      if (Number.isFinite(px) && px > 0) return px;
+    }
+    return 16;
   };
+  // 同宽文本（HUD 数字/计数）跳过重排：用布局同源的文字度量判断新旧宽度。
+  compat.setTextWidthHook((node, text) => {
+    const source = styleOfNode(node);
+    const parentPx = node && node.parentElement ? relativeFontPx(node.parentElement) : 16;
+    const resolved = resolveViewportUnits({ ...source }, viewport, rootFontSizePx(), parentPx);
+    return measure.measure(cssStyleOf(resolved), text, node);
+  });
+
+  // 绘制专用：先解视口/根字号单位（`clamp(38px,6vw,62px)`、rem），再把 em/% 字号按祖先
+  // 折算成 px。两者不做的话 canvas 拿到的是非法字体串（`.8em`），键帽里的数字画不出来。
+  const sceneStyleCache = createViewportStyleCache();
   const RELATIVE_FONT_RE = /(?:[\d.])em$|^[\d.]+%$|rem$/i;
   const buildSceneStyle = (node, source) => {
-    const style = resolveViewportUnits({ ...source }, viewport);
+    const rootPx = rootFontSizePx();
+    const parentPx = node && node.parentElement ? relativeFontPx(node.parentElement) : 16;
+    const style = resolveViewportUnits({ ...source }, viewport, rootPx, parentPx);
     const raw = String(style.fontSize ?? "").trim();
     return RELATIVE_FONT_RE.test(raw) ? { ...style, fontSize: relativeFontPx(node) + "px" } : style;
   };
@@ -378,7 +391,7 @@ export async function startTypora(options = {}) {
       if (probe && typeof probe === 'object') probe.misses = (probe.misses || 0) + 1;
       return buildSceneStyle(node, source);
     }
-    return sceneStyleCache.get(source, viewport.width, viewport.height, () => buildSceneStyle(node, source), probe);
+    return sceneStyleCache.get(source, viewport.width, viewport.height, () => buildSceneStyle(node, source), probe, rootFontSizePx());
   };
   const baseStyleOfNode = (node) => (typeof compat.baseLayoutStyleOf === "function" ? compat.baseLayoutStyleOf(node) : styleOfNode(node));
   // 动画 overlay 只改少数渲染属性（transform/opacity/颜色）。逐个重新展开整份计算样式 +
@@ -390,7 +403,7 @@ export async function startTypora(options = {}) {
     const cacheEnabled = globalThis.__typoraDisableSceneStyleCache !== true;
     const probe = globalThis.__typoraSceneStyleCacheProbe;
     if (!cacheEnabled) return buildSceneStyle(node, source);
-    return sceneStyleCache.get(source, viewport.width, viewport.height, () => buildSceneStyle(node, source), probe);
+    return sceneStyleCache.get(source, viewport.width, viewport.height, () => buildSceneStyle(node, source), probe, rootFontSizePx());
   };
   const ANIM_FAST_KEYS = new Set(["transform", "opacity", "color", "backgroundColor"]);
   const CURRENT_COLOR_TOKEN = /\bcurrentcolor\b/i;
@@ -447,7 +460,8 @@ export async function startTypora(options = {}) {
     const cached = animatedRenderCache.get(node);
     if (cached && cached.baseRaw === baseRaw && cached.overlay === overlay) return cached.value;
     const out = { ...cssStyleOf(baseRaw) };
-    const resolved = resolveViewportUnits({ ...overlay }, viewport);
+    const rootPx = rootFontSizePx();
+    const resolved = resolveViewportUnits({ ...overlay }, viewport, rootPx, rootPx);
     for (const [key, value] of Object.entries(resolved)) {
       if (value == null) continue;
       if (key === "opacity") out.opacity = String(value);
@@ -480,6 +494,7 @@ export async function startTypora(options = {}) {
       }
     } : {}),
     styleOf: styleOfNode,
+    rootFontSize: () => rootFontSizePx(),
     ...(typeof compat.firstLineStyleOf === "function" ? { firstLineStyleOf: compat.firstLineStyleOf } : {}),
     // 容器尺寸回授：登记本趟量到的容器尺寸，变了就失效全树计算样式（后端会重排一趟）。
     ...(hasContainerQueries ? { afterLayout: (layoutRoot) => {
@@ -710,6 +725,7 @@ export async function startTypora(options = {}) {
       manifestUrl: resolveAgainstBase(warmManifestUrl),
       manifestPromise: prewarmManifestPromise,
       viewport, platformName: platform.name,
+      rootFontSize: () => rootFontSizePx(),
       measure,
       measureFn: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
       advancesFn: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
@@ -836,6 +852,7 @@ export async function startTypora(options = {}) {
       renderer.gpuBegin();
       lastFrame = scene.paint(root, {
         background,
+        rootFontSize: rootFontSizePx(),
         transparentClear: directActive,
         skipText: paintFlags.skipText === true,
         skipBoxes: paintFlags.skipBoxes === true,

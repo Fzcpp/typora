@@ -74,16 +74,16 @@ const STYLE_CACHE = new WeakMap();
 export function createViewportStyleCache() {
   const cache = new WeakMap();
   return {
-    get(source, width, height, create, probe = null) {
+    get(source, width, height, create, probe = null, extra = null) {
       if (source && typeof source === "object") {
         const cached = cache.get(source);
-        if (cached && cached.width === width && cached.height === height) {
+        if (cached && cached.width === width && cached.height === height && cached.extra === extra) {
           if (probe) probe.hits = (probe.hits || 0) + 1;
           return cached.value;
         }
       }
       const value = create();
-      if (source && typeof source === "object") cache.set(source, { width, height, value });
+      if (source && typeof source === "object") cache.set(source, { width, height, extra, value });
       if (probe) probe.misses = (probe.misses || 0) + 1;
       return value;
     },
