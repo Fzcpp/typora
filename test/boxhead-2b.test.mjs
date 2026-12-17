@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { UINode, rootFontSizeOf, resolvedFontPxOf, setMediaEnvironment } from '../compat/src/ui/tree.js';
 import { parseFontShorthand } from '../compat/src/ui/text.js';
+import { parseBorderShorthand } from '../compat/src/css/values.js';
 import { resolveViewportUnits, compactStyle } from '../src/layout/rust-backend.js';
 
 test('root font size evaluates calc(clamp(...vh...)) with the live viewport', () => {
@@ -60,4 +61,66 @@ test('UINode type reflects attrs and marks style/layout dirty', () => {
   input.type = 'range';
   assert.deepEqual(dirty, { style: 1, layout: 1 });
   assert.equal(new UINode('button').type, 'submit');
+});
+
+test('mixed rem/percent math resolves rem against real root and leaves percent to kernel', () => {
+  const v1000 = { width: 1000, height: 900 };
+  const r1000 = resolveViewportUnits({
+    width: 'min(25rem, 100%)',
+    maxWidth: 'min(19rem, 100%)',
+    flexBasis: 'calc(100% - 2rem)'
+  }, v1000, 14.4, 14.4);
+  assert.equal(r1000.width, 'min(360px, 100%)');
+  assert.equal(r1000.maxWidth, 'min(273.6px, 100%)');
+  assert.equal(r1000.flexBasis, 'calc(100% - 28.8px)');
+  const v390 = { width: 390, height: 844 };
+  const r390 = resolveViewportUnits({
+    width: 'min(25rem, 100%)',
+    maxWidth: 'clamp(1rem, 25%, 19rem)',
+    height: 'calc(100% - 1.6vh - 2rem)'
+  }, v390, 13.504, 13.504);
+  assert.equal(r390.width, 'min(337.6px, 100%)');
+  assert.equal(r390.maxWidth, 'clamp(13.504px, 25%, 256.576px)');
+  assert.equal(r390.height, 'calc(100% - 13.504px - 27.008px)');
+  const compact = compactStyle({ fontSize: '1rem', width: 'min(25rem, 100%)' }, v1000, 14.4, 14.4);
+  assert.equal(compact.width, 'min(360px, 100%)');
+  // 不含 % 的表达式保持整串求值的老路径。
+  const full = resolveViewportUnits({ width: 'min(25rem, 100vw)' }, v1000, 14.4, 14.4);
+  assert.equal(full.width, '360px');
+});
+
+test('border shorthand keeps runtime units and snaps border width like Chrome', () => {
+  const parsed = parseBorderShorthand('0.22rem solid transparent', {});
+  assert.equal(parsed.width, '0.22rem');
+  assert.equal(parsed.style, 'solid');
+  assert.equal(parseBorderShorthand('2px dashed rgb(1, 2, 3)', {}).width, 2);
+  const v1000 = { width: 1000, height: 900 };
+  const r1000 = resolveViewportUnits({
+    borderLeftWidth: '0.22rem',
+    borderTopWidth: '0.2rem',
+    borderRightWidth: '0.05rem',
+    borderBottomWidth: '2.592rem',
+    borderWidth: '0px'
+  }, v1000, 14.4, 14.4);
+  assert.equal(r1000.borderLeftWidth, '3px');
+  assert.equal(r1000.borderTopWidth, '2px');
+  assert.equal(r1000.borderRightWidth, '1px');
+  assert.equal(r1000.borderBottomWidth, '37px');
+  assert.equal(r1000.borderWidth, '0px');
+  const r390 = resolveViewportUnits({
+    borderLeftWidth: '0.22rem',
+    borderTopWidth: '0.2rem',
+    borderRightWidth: '0.14rem',
+    borderBottomWidth: '0.25rem'
+  }, { width: 390, height: 844 }, 13.504, 13.504);
+  assert.equal(r390.borderLeftWidth, '2px');
+  assert.equal(r390.borderTopWidth, '2px');
+  assert.equal(r390.borderRightWidth, '1px');
+  assert.equal(r390.borderBottomWidth, '3px');
+  const rPx = resolveViewportUnits({ borderLeftWidth: '0.5px', borderTopWidth: '3.9px' }, v1000, 14.4, 14.4);
+  assert.equal(rPx.borderLeftWidth, '1px');
+  assert.equal(rPx.borderTopWidth, '3px');
+  const compact = compactStyle({ fontSize: '1rem', borderLeftWidth: '0.22rem', borderTopWidth: '0.2rem' }, v1000, 14.4, 14.4);
+  assert.equal(compact.borderLeftWidth, '3px');
+  assert.equal(compact.borderTopWidth, '2px');
 });

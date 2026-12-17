@@ -143,6 +143,57 @@ function resolveRuntimeLength(value, context) {
   return null;
 }
 
+const BORDER_WIDTH_KEYS = new Set(['borderWidth', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']);
+// 表达式混入 % 时 evaluateMath 整串返回 null；按真实视口/根字号把 rem/vw/vh/vmin/vmax 换成 px，
+// 百分比留给内核按包含块解（内核固定 rem*16：min(25rem,100%) 会被算成 400 而非 360）。
+const RUNTIME_UNIT_TOKEN_RE = /(^|[^\w.-])(-?(?:\d+\.?\d*|\.\d+))(vmin|vmax|vw|vh|rem)\b/gi;
+
+function formatRuntimePx(px) {
+  return Math.round(px * 1000) / 1000 + 'px';
+}
+
+function runtimeUnitToPx(amount, unit, context) {
+  if (unit === 'rem') return amount * context.rootFontSize;
+  if (unit === 'vw') return context.width != null ? (amount * context.width) / 100 : null;
+  if (unit === 'vh') return context.height != null ? (amount * context.height) / 100 : null;
+  if (unit === 'vmin') return context.min != null ? (amount * context.min) / 100 : null;
+  if (unit === 'vmax') return context.max != null ? (amount * context.max) / 100 : null;
+  return null;
+}
+
+function substituteRuntimeUnits(text, context) {
+  return text.replace(RUNTIME_UNIT_TOKEN_RE, (whole, prefix, amountText, unit) => {
+    const amount = Number(amountText);
+    if (!Number.isFinite(amount)) return whole;
+    const px = runtimeUnitToPx(amount, unit.toLowerCase(), context);
+    return px != null && Number.isFinite(px) ? prefix + formatRuntimePx(px) : whole;
+  });
+}
+
+// Chrome 的 border-width 计算值按 CSS 整数像素向下取整，正值 <1px 抬到 1px（与 DPR 无关）。
+function snapBorderWidthPx(px) {
+  if (!Number.isFinite(px) || px <= 0) return 0;
+  return Math.max(1, Math.floor(px + 1e-6));
+}
+
+function resolveBorderWidthPx(value, context) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text) return null;
+  const px = /^(-?(?:\d+\.?\d*|\.\d+))px$/i.exec(text);
+  if (px) {
+    const number = Number(px[1]);
+    return Number.isFinite(number) ? number : null;
+  }
+  const em = /^(-?(?:\d+\.?\d*|\.\d+))em$/i.exec(text);
+  if (em) {
+    const number = Number(em[1]);
+    return Number.isFinite(number) && context.fontSize != null ? number * context.fontSize : null;
+  }
+  return resolveRuntimeLength(text, context);
+}
+
 function resolveFontSizePx(raw, parentPx, width, height, rootPx) {
   if (raw == null || raw === '') return null;
   if (typeof raw === 'number') return raw > 0 ? raw : null;
@@ -185,11 +236,22 @@ export function resolveViewportUnits(style, viewport, rootFontSize = 16, parentF
     const em = /^(-?[\d.]+)em$/.exec(style.letterSpacing.trim());
     if (em) style.letterSpacing = Number(em[1]) * fontSize + 'px';
   }
+  const lengthContext = runtimeLengthContext(width, height, fontSize, rootPx);
   for (const key of Object.keys(style)) {
     const value = style[key];
+    if (BORDER_WIDTH_KEYS.has(key)) {
+      const px = resolveBorderWidthPx(value, lengthContext);
+      if (typeof px === 'number' && Number.isFinite(px)) style[key] = snapBorderWidthPx(px) + 'px';
+      continue;
+    }
     if (typeof value !== 'string' || !RESOLVE_UNIT_RE.test(value)) continue;
-    const px = resolveRuntimeLength(value, runtimeLengthContext(width, height, fontSize, rootPx));
-    if (typeof px === 'number' && Number.isFinite(px)) style[key] = px + 'px';
+    const px = resolveRuntimeLength(value, lengthContext);
+    if (typeof px === 'number' && Number.isFinite(px)) {
+      style[key] = px + 'px';
+      continue;
+    }
+    const substituted = substituteRuntimeUnits(value, lengthContext);
+    if (substituted !== value) style[key] = substituted;
   }
   return style;
 }

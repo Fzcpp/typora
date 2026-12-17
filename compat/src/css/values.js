@@ -400,10 +400,13 @@ export function parseBorderShorthand(value, context = {}) {
   let width = 0;
   if (keyword) width = keyword[1].toLowerCase() === 'thin' ? 1 : keyword[1].toLowerCase() === 'medium' ? 3 : 5;
   else if (widthToken) {
-    const coerced = coerceLength(widthToken[1].trim(), context);
-    width = typeof coerced === 'number' ? coerced : parseFloat(String(widthToken[1])) || 0;
+    // coerceLength 对含运行时单位（rem/em）的值会原样保留字符串；不能退回 parseFloat，
+    // 否则 "0.22rem" 被截成 0.22px（盒子头菜单边框/弹层高度差）。保留表达式，由运行时
+    // 按真实根字号折算成 px，再按 Chrome 的整数 border-width 量化。
+    width = coerceLength(widthToken[1].trim(), context);
   }
-  const style = BORDER_STYLE_RE.exec(text)?.[1]?.toLowerCase() || (width > 0 ? 'solid' : 'none');
+  const metricWidth = typeof width === 'number' ? width : (parseFloat(String(width)) || 0);
+  const style = BORDER_STYLE_RE.exec(text)?.[1]?.toLowerCase() || (metricWidth > 0 ? 'solid' : 'none');
   const colorMatch = /(#[\da-fA-F]{3,8}|rgba?\([^)]*\)|hsla?\([^)]*\)|transparent|currentColor)/i.exec(text);
   return { width, style, color: colorMatch ? colorMatch[1] : 'currentColor' };
 }
