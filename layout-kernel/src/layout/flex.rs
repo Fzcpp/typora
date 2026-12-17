@@ -66,6 +66,28 @@ pub(super) fn clamp_main_size<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, i
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
+    /// 首行基线绝对 y：优先本盒行盒；无行盒时沿在流子盒找第一个可用基线
+    /// （空的块级首子盒要跳过，继续找后续有文字/嵌套 flex 的子盒）。
+    fn first_line_baseline_abs(&self, index: usize) -> Option<f32> {
+        let record = self.out.get(index).and_then(|slot| slot.as_ref())?;
+        if let Some(line) = record.lines.first() {
+            return Some(line.baseline);
+        }
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
+            if let Some(baseline) = self.first_line_baseline_abs(kid) {
+                return Some(baseline);
+            }
+        }
+        None
+    }
+
+    /// 子项首基线到边框盒顶的距离；无可用基线返回 None（调用方按外框底合成）。
+    fn flex_item_baseline_from_border_top(&self, index: usize) -> Option<f32> {
+        let record = self.out.get(index).and_then(|slot| slot.as_ref())?;
+        Some((self.first_line_baseline_abs(index)? - record.rect[1]).max(0.0))
+    }
+
     /// flex：主轴分配（basis → grow/shrink）、交叉轴对齐（含 stretch）、wrap、gap、order。
     /// 返回用掉的内容高度。
     pub(super) fn flex_layout(
@@ -466,6 +488,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // 交叉轴自然尺寸：有显式值用它，否则按已定主轴尺寸量一次内容。
             // natural 按 item 下标存（line 里存的是全局 slot，不能拿局部序当索引）。
             let mut natural: Vec<f32> = vec![0.0; items.len()];
+            // 行向 baseline item 的 ascent_outer（从交叉轴起点外边距边到首基线）。
+            let mut baselines: Vec<f32> = vec![0.0; items.len()];
             for slot in line {
                 let item = &items[*slot];
                 let value = match item.cross_css {
@@ -485,7 +509,28 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                 };
                 // 行高与对齐按边框盒：content 尺寸 + 交叉轴 chrome。
-                natural[*slot] = value + item.cross_lead + item.cross_trail + item.chrome_cross;
+                let outer_cross = value + item.cross_lead + item.cross_trail + item.chrome_cross;
+                natural[*slot] = outer_cross;
+                if row_axis && item.align == "baseline" {
+                    // 无可用基线时按**边框盒底**合成：ascent 到外边距盒顶 = margin-top + 边框盒高，
+                    // 剩余 cross_trail（margin-bottom）落到 descent（Chrome 实测空项/clip 包底）。
+                    let synth_ascent = outer_cross - item.cross_trail;
+                    let ascent = if let Some(kid) = item.node {
+                        if item.cross_css.is_some() {
+                            // 交叉尺寸显式给出时自然测量分支没有 layout_box，补量一次取首基线。
+                            let content_h = item.cross_css.unwrap_or(value);
+                            self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, Some(content_h))), &[]);
+                        }
+                        self.flex_item_baseline_from_border_top(kid)
+                            .map(|base_ascent| item.cross_lead + base_ascent)
+                            .unwrap_or(synth_ascent)
+                    } else if let Some((_, _, _, base_ascent)) = item.span {
+                        item.cross_lead + base_ascent
+                    } else {
+                        synth_ascent
+                    };
+                    baselines[*slot] = ascent.clamp(0.0, outer_cross.max(0.0));
+                }
             }
             // 单行容器（nowrap）且交叉轴尺寸确定：flex line 交叉尺寸就是容器的内交叉尺寸
             // （CSS Flexbox §9.4）；不能再被子项 max-content 自然宽顶大，否则 stretch 子项会
@@ -493,11 +538,25 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // row flex 的高度可能是 min-height 预置的下限而非确定 height：此时取
             // max(下限, 子项自然高)，否则按钮内容行盒 22.5 会被夹成 22、少 0.5px（PAT-09-B）。
             let natural_max = line.iter().fold(0.0f32, |acc, slot| acc.max(natural[*slot]));
+            let mut has_baseline = false;
+            let (mut baseline_ascent, mut baseline_descent) = (0.0f32, 0.0f32);
+            if row_axis {
+                for slot in line {
+                    let item = &items[*slot];
+                    if item.align != "baseline" { continue; }
+                    has_baseline = true;
+                    let ascent = baselines[*slot];
+                    let descent = (natural[*slot] - ascent).max(0.0);
+                    baseline_ascent = baseline_ascent.max(ascent);
+                    baseline_descent = baseline_descent.max(descent);
+                }
+            }
+            let baseline_cross = baseline_ascent + baseline_descent;
             let cross_definite = if row_axis { height_definite } else { true };
             let line_cross = if !wrap && cross_extent > 0.0 {
-                if cross_definite { cross_extent } else { cross_extent.max(natural_max) }
+                if cross_definite { cross_extent } else { cross_extent.max(natural_max).max(baseline_cross) }
             } else {
-                natural_max
+                natural_max.max(baseline_cross)
             };
 
             let count = line.len();
@@ -576,6 +635,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     match item.align.as_str() {
                         "center" => (line_cross - outer) / 2.0,
                         "flex-end" | "end" => line_cross - outer,
+                        "baseline" if row_axis && has_baseline => baseline_ascent - baselines[*slot],
                         _ => 0.0,
                     }
                 };
