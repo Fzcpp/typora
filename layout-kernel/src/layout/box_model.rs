@@ -1,6 +1,7 @@
 use super::*;
 
 use super::block::FloatBox;
+use super::cache::CacheLookup;
 
 impl<'a> Engine<'a> {
 
@@ -82,6 +83,14 @@ impl<'a> Engine<'a> {
     ) -> Laid {
         if self.is_display_none(index) {
             return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
+        }
+        let cache_ticket = match self.cache_lookup(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats) {
+            CacheLookup::Hit(laid) => return laid,
+            CacheLookup::Store(ticket) => Some(ticket),
+            CacheLookup::None => None,
+        };
+        if self.cache.is_some() && cache_ticket.is_none() {
+            if let Some(cache) = self.cache.as_mut() { cache.note_reflow(); }
         }
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
@@ -351,6 +360,8 @@ impl<'a> Engine<'a> {
 
         let escapes_self = border.bottom == 0.0 && padding.bottom == 0.0 && !self.is_bfc_root(index);
         let bottom_margin = if escapes_self { collapse(margin.bottom, escaped_bottom) } else { margin.bottom };
-        Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin }
+        let laid = Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin };
+        if let Some(ticket) = cache_ticket { self.cache_store(ticket, laid); }
+        laid
     }
 }

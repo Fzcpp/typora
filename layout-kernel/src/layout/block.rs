@@ -11,6 +11,18 @@ pub(super) struct FloatBox {
     w: f32,
 }
 
+impl FloatBox {
+    pub(super) fn cache_bits(&self) -> [u32; 5] {
+        [
+            if self.left { 1 } else { 0 },
+            self.top.to_bits(),
+            self.bottom.to_bits(),
+            self.x.to_bits(),
+            self.w.to_bits(),
+        ]
+    }
+}
+
 /// 给定行盒纵向区间 [top, bottom]，返回相对包含块内容宽度 cw 的左右内缩。
 /// 与 float 外盒纵向相交才避让：左浮动累加最大右边界，右浮动取最小左边界。
 pub(super) fn float_line_insets(floats: &[FloatBox], cx: f32, cw: f32, top: f32, bottom: f32) -> (f32, f32) {

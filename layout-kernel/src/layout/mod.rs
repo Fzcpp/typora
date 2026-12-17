@@ -13,6 +13,7 @@ use crate::style;
 
 mod block;
 mod box_model;
+mod cache;
 mod engine;
 mod flex;
 mod grid;
@@ -22,6 +23,8 @@ mod multicol;
 mod positioning;
 mod table;
 mod text;
+
+pub use cache::{CachedSubtree, LayoutCache};
 
 #[derive(Clone, Copy, Default)]
 struct Edges {
@@ -353,6 +356,8 @@ struct Engine<'a> {
     grid_parents: Vec<GridInfo>,
     /// subgrid 子项的格子起源：节点下标 → (列线, 行线, 列跨, 行跨)，在父格定型时写入。
     subgrid_origins: HashMap<usize, (usize, usize, usize, usize)>,
+    /// v2 子树缓存：None 时走旧的纯重排路径（oracle/v1/测试）。
+    cache: Option<LayoutCache>,
 }
 
 /// 一层父网格的可继承信息：定尺寸后的轨道尺寸与每条线的名字。
@@ -386,7 +391,22 @@ pub fn run(request: &Request) -> Response {
 
 /// Layout a preorder node slice directly (session-backed callers avoid cloning nodes).
 pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response {
-    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    let (response, _) = run_nodes_impl(viewport, nodes, None);
+    response
+}
+
+/// v2 会话入口：带跨帧子树缓存与失效集合（脏路径不命中并重算覆盖）。
+pub fn run_nodes_cached(viewport: &crate::input::Viewport, nodes: &[Node], cache: LayoutCache) -> (Response, LayoutCache) {
+    let (response, cache) = run_nodes_impl(viewport, nodes, Some(cache));
+    (response, cache.expect("cached layout must return cache"))
+}
+
+fn run_nodes_impl<'a>(
+    viewport: &crate::input::Viewport,
+    nodes: &'a [Node],
+    cache: Option<LayoutCache>,
+) -> (Response, Option<LayoutCache>) {
+    let mut children: HashMap<Option<&'a str>, Vec<usize>> = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
         children.entry(node.parent.as_deref()).or_default().push(index);
     }
@@ -458,6 +478,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         lines_of: HashMap::new(),
         grid_parents: Vec::new(),
         subgrid_origins: HashMap::new(),
+        cache,
     };
     for index in 0..engine.nodes.len() {
         if engine.is_display_none(index) {
@@ -513,6 +534,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
     }
     // 兜底：没被任何容器排到的节点补零盒（Chrome 对它们也给 0 盒），
     // 否则判定会把「路径没产出」算成「缺节点」。
+    let cache_out = engine.cache.take();
     let nodes_out: Vec<Box0> = engine
         .out
         .into_iter()
@@ -527,5 +549,5 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
             },
         })
         .collect();
-    Response { version: 0, engine: "typora-layout-rust".to_string(), nodes: nodes_out }
+    (Response { version: 0, engine: "typora-layout-rust".to_string(), nodes: nodes_out }, cache_out)
 }
