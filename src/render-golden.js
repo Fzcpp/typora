@@ -445,7 +445,7 @@ const paint = (node, clips, parentWorld = IDENTITY, insideInline = false, inside
       // between them needs the text hoisted into its own later item.
       const splitText = !!glyphs && itemPositioned && !atomic && negativeZ.length > 0;
       const item = {
-        geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips,
+        geometry, style, content, transform, glyphs, bitmap: bitmaps.get(node.path), clipChain: clips, range: node.range || null,
         ancestorOpacity: groupOpacity,
         groupChain: fullChain,
         // 行内层 = display 含 inline（inline / inline-block / inline-flex / inline-table）
@@ -482,11 +482,13 @@ for (const item of items) {
     if (level.kind === "mask") resolveMaskTexture(level.mask);
   }
 }
+// range 部件由 runtime 表从 original 页伪规则/数值产出；回退开关与生产 scene 共用。
+const rangeOfItem = (item) => (globalThis.__typoraDisableRangePaint === true ? null : (item && item.range ? item.range : null));
 // 阶段 3/4：**非定位**块级后代的背景与边框（含图片、阴影），不含文字。
 for (const item of items) {
   if (item.positioned || item.inlineLevel || item.atomic) continue;
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: backdropRadiusOf(item) })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, null, { skipText: true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: backdropRadiusOf(item), range: rangeOfItem(item) })) drawn += 1;
 }
 // 阶段 5：非定位的行内层背景/边框 + 所有非定位文字，按树序。
 for (const item of items) {
@@ -494,7 +496,7 @@ for (const item of items) {
   const bitmap = item.bitmap;
   renderer.setClip(item.clipChain);
   if (item.inlineLevel || item.atomic) {
-    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: backdropRadiusOf(item) })) drawn += 1;
+    if (renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: backdropRadiusOf(item), range: rangeOfItem(item) })) drawn += 1;
   } else if (item.glyphs) {
     renderer.draw(item.geometry, item.style, bitmap, item.content, item.transform, item.glyphs, { skipBox: true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true });
   }
@@ -503,7 +505,7 @@ for (const item of items) {
 for (const item of items) {
   if (!item.positioned) continue;
   renderer.setClip(item.clipChain);
-  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { skipBox: item.textOnly === true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: item.textOnly ? 0 : backdropRadiusOf(item) })) drawn += 1;
+  if (renderer.draw(item.geometry, item.style, item.bitmap, item.content, item.transform, item.glyphs, { skipBox: item.textOnly === true, ancestorOpacity: item.ancestorOpacity, groupChain: item.groupChain, skipOwnOpacity: true, backdrop: item.textOnly ? 0 : backdropRadiusOf(item), range: rangeOfItem(item) })) drawn += 1;
 }
 
 // 整帧在离屏 FBO 里，截图前贴到屏幕。

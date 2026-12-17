@@ -288,10 +288,11 @@ export function rangeVisualFor(node, geometry, style, context = {}) {
     ...(node && node._computed && node._computed._vars ? node._computed._vars : {})
   };
   const slider = sliderRulesOf(compiled);
+  // 无作者伪元素规则时对齐 Chrome UA 默认：轨道不可见，拇指 15×15 #0075ff。
   const rawTrack = mergePseudoStyle(node, slider ? slider.track : [], vars, lengthContext)
-    || { height: "4px", background: "#d9d9d9", borderRadius: "2px" };
+    || { height: "4px", background: "transparent", borderRadius: "0" };
   const rawThumb = mergePseudoStyle(node, slider ? slider.thumb : [], vars, lengthContext)
-    || { width: "14px", height: "14px", background: "#1677ff", borderRadius: "50%" };
+    || { width: "15px", height: "15px", background: "#0075ff", borderRadius: "50%" };
   const trackStyle = cssStyleFromRaw(rawTrack, style);
   const thumbStyle = cssStyleFromRaw(rawThumb, style);
   const state = rangeStateOf(node);
