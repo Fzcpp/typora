@@ -1,0 +1,20 @@
+/* #179 boxhead HUD/sheet geometry, minimal form. #h-p1 is a shrink-to-fit flex item whose intrinsic width must clamp children; sheet-body is a flex column child whose height must hold seven grid rows without forcing the sheet past its max-height. */
+* { box-sizing: border-box; }
+body { margin: 0; background: #10131c; color: #e6edf3; font: 14px/1.4 sans-serif; }
+#cells { display: flex; gap: 8px; padding: 10px; }
+.cell { width: 64px; height: 96px; display: grid; place-items: center; font: 700 28px sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+.hud { display: flex; justify-content: space-between; gap: 12px; padding: 10px 16px; background: #131d2e; }
+.hud-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.p1 { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: #1a2739; border: 1px solid #35506e; border-radius: 10px; overflow: hidden; }
+.p1 .face { width: 42px; height: 42px; display: grid; place-items: center; background: #2d6cdf; border-radius: 8px; }
+.p1 .meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.wave { padding: 8px 12px; background: #16222f; border: 1px solid #35506e; border-radius: 8px; white-space: nowrap; }
+.hud-right button { width: 38px; height: 38px; background: #16222f; color: #fff; border: 1px solid #35506e; border-radius: 10px; }
+.sheet { display: flex; flex-direction: column; width: min(44rem, 94vw); max-height: 90vh; margin: 12px auto; background: #161b22; border: 1px solid #30363d; }
+.sheet-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px; }
+.set-row { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; padding: 8px 2px; border-bottom: 1px solid #2b3a52; }
+.set-row .t { font-weight: 700; }
+.set-row .d { grid-column: 1; font-size: 12px; color: #8b949e; }
+.set-row .c { grid-column: 2; grid-row: 1 / span 2; }

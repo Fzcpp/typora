@@ -1,0 +1,10 @@
+/* #178 PAT-36 follow-up: element getClientRects() browser contract. Visible element returns a non-empty list-like rect; hidden/detached returns empty; Range.getClientRects semantics must not be copied. */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 16px/1.4 sans-serif; }
+#cells { display: flex; gap: 12px; padding: 12px; }
+.cell { width: 80px; height: 120px; display: grid; place-items: center; font: 700 32px sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+#stage { margin: 12px; padding: 12px; background: #121a2a; }
+#host { padding: 12px; background: #1b2a44; }
+#opener { width: 120px; height: 40px; background: #2d6cdf; color: #fff; border: 0; border-radius: 6px; }
+#leaf { display: inline-block; width: 80px; height: 32px; background: #2fbf71; color: #06281a; }
