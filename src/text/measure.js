@@ -174,7 +174,7 @@ export function createTextMeasure(options = {}) {
       if (!laidOut) { container = document.body; inherited = false; }
     }
     const wrapper = document.createElement("div");
-    wrapper.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none";
+    wrapper.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none;display:block;width:auto;height:auto;min-width:0;min-height:0;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;box-sizing:content-box";
     if (inherited) {
       const pcs = getComputedStyle(container);
       if (probeStyle) {
@@ -215,7 +215,7 @@ export function createTextMeasure(options = {}) {
     // 先量盒再插标记：零尺寸 marker 也参与行盒计算。
     const rect = wrapper.getBoundingClientRect();
     const marker = document.createElement("span");
-    marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+    marker.style.cssText = "display:inline-block;width:0;height:0;min-width:0;min-height:0;max-width:none;max-height:none;line-height:0;font-size:0;vertical-align:baseline;margin:0;padding:0;border:0;background:transparent;border-radius:0;box-sizing:content-box";
     wrapper.appendChild(marker);
     const value = {
       strutAscent: marker.getBoundingClientRect().top - rect.top,
@@ -249,7 +249,7 @@ export function createTextMeasure(options = {}) {
     wrapper.style.lineHeight = "normal";
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
     const marker = document.createElement("span");
-    marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+    marker.style.cssText = "display:inline-block;width:0;height:0;min-width:0;min-height:0;max-width:none;max-height:none;line-height:0;font-size:0;vertical-align:baseline;margin:0;padding:0;border:0;background:transparent;border-radius:0;box-sizing:content-box";
     // 与旧 probe/probeLine 一样，先量盒再插零尺寸 marker；显式行高量盒前把 marker 取下，
     // 保证空文本时盒高仍为 0（marker 参与行盒会让空文本盒被撑起）。
     const normalRect = wrapper.getBoundingClientRect();
@@ -281,7 +281,7 @@ export function createTextMeasure(options = {}) {
     // 读数整体偏移（96px 字号能差 6.8px）。
     const rect = wrapper.getBoundingClientRect();
     const marker = document.createElement("span");
-    marker.style.cssText = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+    marker.style.cssText = "display:inline-block;width:0;height:0;min-width:0;min-height:0;max-width:none;max-height:none;line-height:0;font-size:0;vertical-align:baseline;margin:0;padding:0;border:0;background:transparent;border-radius:0;box-sizing:content-box";
     wrapper.appendChild(marker);
     const value = { ascent: marker.getBoundingClientRect().top - rect.top, box: rect.height };
     wrapper.remove();
@@ -525,8 +525,8 @@ export function createTextMeasure(options = {}) {
   // 只把「需要新建 wrapper 的探针」按 chunk 池化后批量挂到真实 document.body 再读回。
   // 任一 chunk 异常时 finally 清理 DOM 且不写半成品键：phase3 的 measure() miss 会回退逐探针旧路径。
   const PROBE_BATCH_CHUNK = Math.max(1, Math.trunc(Number(options.probeBatchChunk)) || 32);
-  const PROBE_BATCH_BASE_CSS = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none";
-  const PROBE_BATCH_MARKER_CSS = "display:inline-block;width:0;height:0;line-height:0;font-size:0;vertical-align:baseline";
+  const PROBE_BATCH_BASE_CSS = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;text-transform:none;display:block;width:auto;height:auto;min-width:0;min-height:0;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;box-sizing:content-box";
+  const PROBE_BATCH_MARKER_CSS = "display:inline-block;width:0;height:0;min-width:0;min-height:0;max-width:none;max-height:none;line-height:0;font-size:0;vertical-align:baseline;margin:0;padding:0;border:0;background:transparent;border-radius:0;box-sizing:content-box";
   const probeBatchPool = { wrappers: [], markers: [] };
   const borrowProbeBatchEls = (kind, count) => {
     const list = probeBatchPool[kind];

@@ -352,6 +352,7 @@ export function installDomShim(platform, root, options = {}) {
       this.composed = !!init.composed;
       this.defaultPrevented = false;
       this.propagationStopped = false;
+      this.immediatePropagationStopped = false;
       this.cancelBubble = false;
       this.target = null;
       this.currentTarget = null;
@@ -362,7 +363,7 @@ export function installDomShim(platform, root, options = {}) {
       this.returnValue = false;
     }
     stopPropagation() { this.propagationStopped = true; this.cancelBubble = true; }
-    stopImmediatePropagation() { this.stopPropagation(); }
+    stopImmediatePropagation() { this.immediatePropagationStopped = true; this.stopPropagation(); }
     composedPath() { return this.target ? [this.target] : []; }
     get isTrusted() { return false; }
   }
@@ -462,10 +463,18 @@ export function installDomShim(platform, root, options = {}) {
     }
   };
   const removeListener = (store) => (type, handler) => { store.get(type)?.delete(handler); };
+  // stopImmediatePropagation 终止当前目标剩余 listener 且不再冒泡。兼容平台/旧 plain-object 事件：
+  // 其 stopImmediatePropagation 只置 propagationStopped 而未设 cancelBubble（标准 stopPropagation 两者都置）。
+  const immediateStopEnabled = () => globalThis.__typoraDisableStopImmediatePropagation !== true;
+  const isImmediateStopped = (event) => !!event && (event.immediatePropagationStopped === true
+    || (event.propagationStopped === true && event.cancelBubble !== true));
+  const shouldBreakImmediate = (event) => immediateStopEnabled() && isImmediateStopped(event);
   const dispatchTo = (store, event) => {
     for (const handler of [...(store.get(event.type) || [])]) {
+      if (shouldBreakImmediate(event)) break;
       if (typeof handler === 'function') handler(event);
       else if (handler && typeof handler.handleEvent === 'function') handler.handleEvent(event);
+      if (shouldBreakImmediate(event)) break;
     }
     return !event.defaultPrevented;
   };
@@ -715,6 +724,12 @@ export function installDomShim(platform, root, options = {}) {
       return root.querySelectorAll('.' + String(name).trim().split(/\s+/).join('.'));
     },
     getElementsByTagName(tag) { return root.querySelectorAll(String(tag)); },
+    contains(node) {
+      if (node == null) return false;
+      if (node === documentObject || node === documentValue) return true;
+      if (node === documentObject.head) return true;
+      return documentObject.documentElement.contains(node);
+    },
     querySelector(selector) { return root.querySelector(selector); },
     querySelectorAll(selector) { return root.querySelectorAll(selector); },
     hasFocus() { return typeof platform.hasFocus === 'function' ? !!platform.hasFocus() : true; },
@@ -828,7 +843,7 @@ export function installDomShim(platform, root, options = {}) {
     removeEventListener: removeListener(windowListeners),
     dispatchEvent: (event) => {
       dispatchTo(documentListeners, event);
-      dispatchTo(windowListeners, event);
+      if (!event.cancelBubble && !event.propagationStopped && !isImmediateStopped(event)) dispatchTo(windowListeners, event);
       return !event.defaultPrevented;
     },
     postMessage(message) {
@@ -895,13 +910,15 @@ export function installDomShim(platform, root, options = {}) {
       isComposing: !!source.isComposing,
       defaultPrevented: false,
       propagationStopped: false,
+      immediatePropagationStopped: false,
+      cancelBubble: false,
       target: activeElement || documentObject,
       currentTarget: documentObject,
       timeStamp: source.timeStamp ?? Date.now(),
       get isTrusted() { return true; },
       preventDefault() { this.defaultPrevented = true; },
-      stopPropagation() { this.propagationStopped = true; },
-      stopImmediatePropagation() { this.propagationStopped = true; },
+      stopPropagation() { this.propagationStopped = true; this.cancelBubble = true; },
+      stopImmediatePropagation() { this.immediatePropagationStopped = true; this.stopPropagation(); },
       getModifierState(name) {
         const key = { Alt: 'altKey', Control: 'ctrlKey', Meta: 'metaKey', Shift: 'shiftKey' }[String(name || '')];
         return key ? !!this[key] : false;
@@ -936,8 +953,10 @@ export function installDomShim(platform, root, options = {}) {
     if (!listeners || listeners.size === 0) return;
     setBubbleField(event, 'currentTarget', currentTarget);
     for (const handler of [...listeners]) {
+      if (shouldBreakImmediate(event)) break;
       if (typeof handler === 'function') handler.call(currentTarget, event);
       else if (handler && typeof handler.handleEvent === 'function') handler.handleEvent(event);
+      if (shouldBreakImmediate(event)) break;
     }
   };
   setEventBubbleTail((event, top) => {

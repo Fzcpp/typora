@@ -31,6 +31,8 @@ pub(super) struct InlineItem {
     pub(super) line_metrics: Option<(f32, f32)>,
     pub(super) margin_left: f32,
     pub(super) margin_right: f32,
+    /// 行内级盒的垂直外边距参与行盒基线对齐（display:inline 的上下外边距不适用，恒 0）。
+    pub(super) margin_top: f32,
     pub(super) valign: String,
     /// 文本单元：属于哪一段（inline 序列里的序号）。
     pub(super) run: Option<usize>,
@@ -85,6 +87,7 @@ impl<'a> Engine<'a> {
             descent: half + (natural - base_ascent).max(0.0),
             margin_left: 0.0,
             margin_right: 0.0,
+            margin_top: 0.0,
             valign: "baseline".to_string(),
             line_metrics: None,
             run: None,
@@ -104,7 +107,11 @@ impl<'a> Engine<'a> {
         let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
         let content_w = self.intrinsic_width(kid, cw, kid_font);
         let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)), &[]);
-        let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
+        let border_box_h = laid.rect[3];
+        // display:inline 的垂直外边距不适用；inline-block/inline-flex/inline-grid 的上下外边距属于行盒对齐尺寸。
+        let is_inline_display = self.display_of(kid) == "inline";
+        let margin_top = if is_inline_display { 0.0 } else { kid_margin.top };
+        let margin_bottom = if is_inline_display { 0.0 } else { kid_margin.bottom };
         // 平台实测的「行盒顶到基线」距离：有它就直用（已含半行距，且用的是这段文本
         // 真正解析到的字体）。它挂在 fontMetrics 上（每个节点都有），textMetrics 只兜底。
         let measured_line_ascent = self.nodes[kid]
@@ -124,8 +131,8 @@ impl<'a> Engine<'a> {
         // - inline-flex / inline-grid：取**第一个 item** 的基线（flex 规范如此）；
         // - 有文本的 inline-block：取它第一行的基线（含半行距）；
         // - 都没文本：底外边距边。
-        let mut ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
-            let mut item_base = outer_h;
+        let mut border_ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
+            let mut item_base = border_box_h + margin_bottom;
             let entries = self.inline_of(kid);
             for entry in entries {
                 match entry {
@@ -192,7 +199,7 @@ impl<'a> Engine<'a> {
                     };
                     kid_border.top + kid_padding.top + base_ascent
                 }
-                None => outer_h,
+                None => border_box_h + margin_bottom,
             }
         };
         let mut line_metrics = line_metrics;
@@ -207,7 +214,7 @@ impl<'a> Engine<'a> {
                 .collect();
             if kids.len() == 1 && self.display_of(kids[0]).contains("inline") {
                 let inner = self.inline_element_item(kids[0], cw, ch, font_size, base);
-                ascent = kid_border.top + kid_padding.top + inner.ascent;
+                border_ascent = kid_border.top + kid_padding.top + inner.ascent;
                 valign = inner.valign;
                 line_metrics = None;
             }
@@ -217,10 +224,11 @@ impl<'a> Engine<'a> {
             index: Some(kid),
             is_space: false,
             width: content_w + kid_padding.horizontal() + kid_border.horizontal(),
-            ascent,
-            descent: (outer_h - ascent).max(0.0),
+            ascent: margin_top + border_ascent,
+            descent: (border_box_h - border_ascent).max(0.0) + margin_bottom,
             margin_left: kid_margin.left,
             margin_right: kid_margin.right,
+            margin_top,
             valign,
             line_metrics,
             run: None,
@@ -729,7 +737,8 @@ impl<'a> Engine<'a> {
                         "bottom" | "text-bottom" => line_height - height,
                         _ => ascent - item.ascent,
                     };
-                    let y = line_top + offset;
+                    // offset 对齐的是外边距盒顶；layout_box 的位置是边框盒顶，要加回 margin-top。
+                    let y = line_top + offset + item.margin_top;
                     let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
                     self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)), &[]);
                     // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
