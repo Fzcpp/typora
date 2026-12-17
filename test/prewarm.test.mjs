@@ -154,10 +154,14 @@ test('manifest 唯一输入：P0–P4 全流程、P1 全文本、P2 仅 onScreen
   assert.equal(st.status, 'done');
   assert.equal(st.budgetExceeded, false);
   assert.equal(st.completed, st.total);
-  assert.equal(st.total, st.textEntries + st.glyphEntries + 2 + 1);
-  // P1：4 个 (style,text) 去重条目（含 offscreen/joined 文本）
-  assert.equal(h.calls.measure.length, 4);
-  assert.deepEqual(h.calls.measure.map((c) => c.text).sort(), ['T', '合并', '隐藏', '骑士'].sort());
+  assert.equal(st.total, st.textEntries + st.dynamicSamples + st.emptySamples + st.glyphEntries + 2 + 1);
+  // P1：4 个 manifest (style,text) + 2 个全 style 空样本（s1/s2）
+  assert.equal(st.emptySamples, 2);
+  assert.equal(h.calls.measure.length, 6);
+  assert.deepEqual(h.calls.measure.map((c) => c.text).sort(), ['', '', 'T', '合并', '隐藏', '骑士'].sort());
+  // advances 默认预热非空白文本 4 条；空样本不调用 advances
+  assert.equal(h.calls.advances.length, 4);
+  assert.deepEqual(h.calls.advances.map((c) => c.text).sort(), ['T', '合并', '隐藏', '骑士'].sort());
   // P1 探针批量预取按窗调用
   assert.ok(h.calls.prefetch.length >= 1);
   // P2：只预热 onScreen 且非 joined 的字形字符
@@ -171,7 +175,8 @@ test('manifest 唯一输入：P0–P4 全流程、P1 全文本、P2 仅 onScreen
   assert.equal(h.calls.kick, 1);
   assert.equal(st.layoutStatesWarmed, 2);
   assert.equal(st.glProgramsWarmed, 3);
-  assert.equal(st.textMeasured, 4);
+  assert.equal(st.textMeasured, 6);
+  assert.equal(st.advancesWarmed, 4);
   assert.equal(st.manifestSchema, PREWARM_MANIFEST_SCHEMA);
   assert.equal(st.manifestGame, 'test-game');
   assert.ok(st.p0ParseMs >= 0 && st.p0PlanMs >= 0);
@@ -394,7 +399,9 @@ test('v2 钩子：onTextMetric/warmTemplateState/buildTemplatePlan 与常量', a
   assert.equal(PREWARM_V2.FRAME_DISABLE_TEMPLATE, 0x02);
   assert.equal(PREWARM_V2.TEMPLATE_MARK_OP, 0x0D);
   assert.equal(PREWARM_V2.RESERVED_OP, 0x0E);
-  assert.equal(h.calls.v2Metric.length, 4);
+  assert.equal(h.calls.v2Metric.length, 6);
+  assert.equal(h.calls.v2Metric.filter((rec) => Array.isArray(rec.advances)).length, 4);
+  assert.equal(h.calls.v2Metric.filter((rec) => rec.text === '' && rec.advances == null).length, 2);
   assert.equal(h.calls.layout.length, 0, 'v2 enabled should use warmTemplateState instead of v1 layout');
   assert.equal(h.calls.v2Warm.length, 2);
   assert.equal(controller.state.v2.frameFlags.FRAME_WARM_TEMPLATE, 0x01);
@@ -408,7 +415,7 @@ test('v2 钩子：onTextMetric/warmTemplateState/buildTemplatePlan 与常量', a
   cleanupGlobals();
 });
 
-test('advances 默认不预热，__typoraPrewarmWarmAdvances=true 才调用', async () => {
+test('advances 默认预热非空白文本；__typoraPrewarmWarmAdvances=false 显式关闭', async () => {
   cleanupGlobals();
   const h1 = makeHooks();
   const c1 = createPrewarm({
@@ -418,8 +425,10 @@ test('advances 默认不预热，__typoraPrewarmWarmAdvances=true 才调用', as
   });
   await c1.start();
   await waitFor(() => c1.state.status === 'done');
-  assert.equal(h1.calls.advances.length, 0);
-  globalThis.__typoraPrewarmWarmAdvances = true;
+  assert.equal(h1.calls.advances.length, 4);
+  assert.deepEqual(h1.calls.advances.map((c) => c.text).sort(), ['T', '合并', '隐藏', '骑士'].sort());
+  assert.equal(c1.state.advancesWarmed, 4);
+  globalThis.__typoraPrewarmWarmAdvances = false;
   const h2 = makeHooks();
   const c2 = createPrewarm({
     manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
@@ -428,7 +437,66 @@ test('advances 默认不预热，__typoraPrewarmWarmAdvances=true 才调用', as
   });
   await c2.start();
   await waitFor(() => c2.state.status === 'done');
-  assert.equal(h2.calls.advances.length, 4);
+  assert.equal(h2.calls.advances.length, 0);
+  assert.equal(c2.state.advancesWarmed, 0);
+  assert.equal(h2.calls.measure.length, 6, '关闭 advances 不影响 P1 measure（含空样本）');
+  cleanupGlobals();
+});
+
+test('P1/P3 扩展：空白与合并空白进入 P1/P3、全 style 空样本、P3 超过 48 条并含动态样本', async () => {
+  cleanupGlobals();
+  const texts = Array.from({ length: 64 }, (_, i) => ({ sample: '字' + i, styleRef: 's2', role: i === 0 ? 'timer' : 'name', onScreen: true }));
+  texts.push({ sample: '   ', styleRef: 's2', role: 'text', onScreen: true });
+  texts.push({ sample: '\n    \n    \n  ', styleRef: 's2', role: 'combined:joined', onScreen: true });
+  texts.push({ sample: '  ', styleRef: 's1', role: 'spacer', onScreen: true });
+  const manifest = makeManifest({
+    states: [{ id: 'deck', viewport: [390, 844], texts }],
+    dynamicStyles: ['s2'],
+  });
+  const h = makeHooks();
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(manifest)),
+    viewport: { width: 390, height: 844 }, platformName: 'web',
+    measure: h.measure, measureFn: () => ({ width: 10 }), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  const st = controller.state;
+  assert.equal(st.status, 'done');
+  // 64 文本 + 3 个空白/合并空白 + 2 个 style 空样本 + 4 条动态 timer 样本
+  assert.equal(st.textEntries, 67);
+  assert.equal(st.emptySamples, 2);
+  assert.equal(st.dynamicSamples, 4);
+  assert.ok(h.calls.measure.some((c) => c.text === '   '), '空白文本应进入 P1 measure');
+  assert.ok(h.calls.measure.some((c) => c.text === '\n    \n    \n  '), '合并空白文本应进入 P1 measure');
+  assert.equal(h.calls.measure.filter((c) => c.text === '').length, 2, '每个 style 一条空样本（s1/s2）');
+  assert.equal(h.calls.measure.filter((c) => c.text === '1:30').length, 1, '动态样本进入 P1');
+  // advances：只预热非空白文本（64 文本 + 动态 4 条 = 68；空白/空样本跳过）
+  assert.equal(h.calls.advances.length, 68);
+  assert.ok(h.calls.advances.some((c) => c.text === '1:30'), '动态样本 advances 进入 P1');
+  assert.ok(!h.calls.advances.some((c) => c.text === '' || !c.text.trim()), '空白/空样本不预热 advances');
+  // P3 合成树：解除 48 条上限，且并入动态样本与合并空白
+  assert.equal(h.calls.layout.length, 1);
+  const req = h.calls.layout[0];
+  assert.ok(Array.isArray(req.nodes) && req.nodes.length > 49, 'P3 synthetic tree should exceed old 48 cap, nodes=' + req.nodes.length);
+  const inlineTexts = req.nodes.flatMap((n) => Array.isArray(n.inline) ? n.inline.filter((it) => it && it.type === 'text').map((it) => it.text) : []);
+  assert.ok(inlineTexts.includes('\n    \n    \n  '), 'P3 synthetic tree should include merged whitespace text');
+  assert.ok(inlineTexts.includes('1:30'), 'P3 synthetic tree should include dynamic sample');
+  assert.ok(inlineTexts.filter((t) => t === '字0').length === 1, 'state text should appear exactly once in synthetic tree');
+  // v2 warmTemplateState 同样承接动态样本
+  const hv = makeHooks({ v2: true });
+  const cv = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(manifest)),
+    viewport: { width: 390, height: 844 }, platformName: 'web',
+    measure: hv.measure, measureFn: () => ({ width: 10 }), advancesFn: () => [1],
+    scene: hv.scene, kernel: hv.kernel, kickPrograms: hv.kickPrograms, v2Adapter: hv.v2Adapter, win: makeWin(),
+  });
+  await cv.start();
+  await waitFor(() => cv.state.status === 'done');
+  assert.equal(hv.calls.v2Warm.length, 1);
+  const warmTexts = hv.calls.v2Warm[0].entries.map((e) => e.text);
+  assert.ok(warmTexts.includes('\n    \n    \n  ') && warmTexts.includes('1:30'), 'v2 warmTemplateState should include merged whitespace and dynamic samples');
   cleanupGlobals();
 });
 
