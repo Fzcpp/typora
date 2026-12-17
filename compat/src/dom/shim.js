@@ -970,6 +970,60 @@ export function installDomShim(platform, root, options = {}) {
     if (!event.propagationStopped) dispatchTo(windowListeners, event);
   });
 
+  // 裸 addEventListener 迁到 shim window 后，盒子头 Game.bindInput 的 mousemove/mousedown/
+  // mouseup（桌面瞄准/开火）必须在 shim 侧收到宿主鼠标通道；字段逐项读到普通对象，
+  // 与键盘通道同一派发口径（document 先、window 后，尊重 stopPropagation）。
+  const normalizeMouseEvent = (raw = {}, fallbackType = 'mousemove') => {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const numeric = (value, fallback = 0) => {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const clientX = numeric(source.clientX);
+    const clientY = numeric(source.clientY);
+    return {
+      type: source.type || fallbackType,
+      clientX,
+      clientY,
+      screenX: numeric(source.screenX, clientX),
+      screenY: numeric(source.screenY, clientY),
+      movementX: numeric(source.movementX),
+      movementY: numeric(source.movementY),
+      offsetX: numeric(source.offsetX, clientX),
+      offsetY: numeric(source.offsetY, clientY),
+      button: numeric(source.button),
+      buttons: numeric(source.buttons),
+      detail: numeric(source.detail),
+      ctrlKey: !!source.ctrlKey,
+      shiftKey: !!source.shiftKey,
+      altKey: !!source.altKey,
+      metaKey: !!source.metaKey,
+      defaultPrevented: false,
+      propagationStopped: false,
+      immediatePropagationStopped: false,
+      cancelBubble: false,
+      target: activeElement || documentObject,
+      currentTarget: documentObject,
+      timeStamp: source.timeStamp ?? Date.now(),
+      get isTrusted() { return true; },
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; this.cancelBubble = true; },
+      stopImmediatePropagation() { this.immediatePropagationStopped = true; this.stopPropagation(); },
+      getModifierState(name) {
+        const key = { Alt: 'altKey', Control: 'ctrlKey', Meta: 'metaKey', Shift: 'shiftKey' }[String(name || '')];
+        return key ? !!this[key] : false;
+      }
+    };
+  };
+  const dispatchMouseChannel = (type, raw) => {
+    const event = normalizeMouseEvent(raw, type);
+    dispatchTo(documentListeners, event);
+    if (!event.propagationStopped) dispatchTo(windowListeners, event);
+  };
+  platform.onMouseMove?.((raw) => dispatchMouseChannel('mousemove', raw));
+  platform.onMouseDown?.((raw) => dispatchMouseChannel('mousedown', raw));
+  platform.onMouseUp?.((raw) => dispatchMouseChannel('mouseup', raw));
+
   const documentValue = strict ? strictProxy(documentObject, 'document') : documentObject;
   const windowValue = strict ? strictProxy(windowObject, 'window', BROWSER_WINDOW_APIS) : windowObject;
   // window.document / document.defaultView must be the same object the game sees.
