@@ -13,6 +13,9 @@ pub mod input;
 pub mod layout;
 pub mod style;
 
+#[cfg(test)]
+mod v2_equiv;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;

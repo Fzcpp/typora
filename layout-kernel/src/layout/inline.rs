@@ -1,0 +1,823 @@
+use super::*;
+
+use super::block::{float_line_insets, FloatBox};
+use super::text::{can_break_between, push_unit};
+
+
+/// ::first-line 下的同一单元的宽度与垂直度量。
+#[derive(Clone)]
+pub(super) struct FirstLineMetrics {
+    pub(super) width: f32,
+    pub(super) ascent: f32,
+    pub(super) descent: f32,
+    pub(super) line_metrics: Option<(f32, f32)>,
+}
+
+/// 行内项：文本单元（index 为 None）或 inline 级子盒。
+#[derive(Clone)]
+pub(super) struct InlineItem {
+    /// ::first-line 样式下的宽度与行盒度量（没有首行样式时为 None）。
+    pub(super) first: Option<FirstLineMetrics>,
+    pub(super) index: Option<usize>,
+    /// 纯空白（折叠空格）：行首行尾要裁掉。
+    pub(super) is_space: bool,
+    pub(super) width: f32,
+    /// 定位用：盒顶到基线的距离（含边框/内边距，行内元素的外溢也算）。
+    pub(super) ascent: f32,
+    pub(super) descent: f32,
+    /// 行盒增长用：非原子行内盒只按 line-height 算，垂直边框/内边距不撑行盒
+    /// （CSS 2.1 §10.8；inline-boxes 的 kbd 上下各 1px 内边距 + 2px 底边框，撑出来就多 1px）。
+    /// 为 None 时就用 ascent/descent。
+    pub(super) line_metrics: Option<(f32, f32)>,
+    pub(super) margin_left: f32,
+    pub(super) margin_right: f32,
+    pub(super) valign: String,
+    /// 文本单元：属于哪一段（inline 序列里的序号）。
+    pub(super) run: Option<usize>,
+    /// 单元在 node.text 里的字符区间（结束不含）。
+    pub(super) start: usize,
+    pub(super) end: usize,
+    /// 折叠空白：行尾不计宽，行首裁掉。
+    pub(super) space: bool,
+    /// 强制换行（white-space: pre 里的 \n）。
+    pub(super) force_break: bool,
+}
+
+impl<'a> Engine<'a> {
+    /// 自己带文本，或**所有**在流子盒都是 inline 级 → 走行内格式化。
+    ///
+    /// 只看第一个子盒不够：.brand 的首个子盒是 p.eyebrow（inline-flex），整块被降级成
+    /// 行内流，后面的块级 h1 / p.lead 被行内流直接跳过——打砖块的标题区整块消失就是这个
+    /// 原因（h1 连 layout_box 都没进过）。CSS 的语义是：有块级子盒时容器是块格式化上下文。
+    pub(super) fn has_inline_content(&self, index: usize) -> bool {
+        let mut saw_inline = false;
+        for kid in self.kids_of(index) {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                continue;
+            }
+            if !self.display_of(kid).contains("inline") {
+                return false;
+            }
+            saw_inline = true;
+        }
+        if saw_inline {
+            return true;
+        }
+        !self.nodes[index].text.trim().is_empty()
+    }
+
+
+    /// 行内项：文本段或 inline 级子盒。
+    /// 文本项的上下沿：优先用 DOM 探针量到的行盒上沿（CJK 回退字体才对），
+    /// 没有就用 canvas 的 fontBoundingBox。
+    pub(super) fn inline_text_item(&self, width: f32, ascent: f32, descent: f32, strut: f32, normal: Option<f32>, strut_ascent: f32) -> InlineItem {
+        let base_ascent = if strut_ascent > 0.0 { strut_ascent } else { ascent };
+        // CSS 的半行距模型：inline box 高 = line-height，上沿 = 半行距 + 字身上沿。
+        // line-height 小于字身时半行距是负的，下沿也会是负的（Chrome 同样如此）。
+        let natural = normal.unwrap_or(ascent + descent);
+        let half = (strut - natural) / 2.0;
+        InlineItem {
+            first: None,
+            index: None,
+            is_space: false,
+            width,
+            ascent: half + base_ascent,
+            descent: half + (natural - base_ascent).max(0.0),
+            margin_left: 0.0,
+            margin_right: 0.0,
+            valign: "baseline".to_string(),
+            line_metrics: None,
+            run: None,
+            start: 0,
+            end: 0,
+            space: false,
+            force_break: false,
+        }
+    }
+
+
+    pub(super) fn inline_element_item(&mut self, kid: usize, cw: f32, ch: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
+        let kid_style = self.style_of(kid);
+        let kid_font = self.font_size_of(kid, font_size);
+        let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
+        let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+        let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
+        let content_w = self.intrinsic_width(kid, cw, kid_font);
+        let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)), &[]);
+        let outer_h = laid.rect[3] + kid_margin.top + kid_margin.bottom;
+        // 平台实测的「行盒顶到基线」距离：有它就直用（已含半行距，且用的是这段文本
+        // 真正解析到的字体）。它挂在 fontMetrics 上（每个节点都有），textMetrics 只兜底。
+        let measured_line_ascent = self.nodes[kid]
+            .font_metrics
+            .as_ref()
+            .map(|font| font.line_ascent)
+            .unwrap_or(0.0)
+            .max(self.nodes[kid].text_metrics.as_ref().map(|metrics| metrics.line_ascent).unwrap_or(0.0));
+        let kid_line_box = self.line_height_of(kid, kid_font);
+        // 非原子行内盒（display: inline）的垂直内边距与边框只外溢，不撑行盒。
+        let line_metrics = if self.display_of(kid) == "inline" && measured_line_ascent > 0.0 && kid_line_box > 0.0 {
+            Some((measured_line_ascent, kid_line_box - measured_line_ascent))
+        } else {
+            None
+        };
+        // 基线：
+        // - inline-flex / inline-grid：取**第一个 item** 的基线（flex 规范如此）；
+        // - 有文本的 inline-block：取它第一行的基线（含半行距）；
+        // - 都没文本：底外边距边。
+        let mut ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
+            let mut item_base = outer_h;
+            let entries = self.inline_of(kid);
+            for entry in entries {
+                match entry {
+                    InlineEntry::Text { ascent: text_ascent, trim_width, width, strut_ascent, .. } => {
+                        if trim_width.unwrap_or(*width) <= 0.01 {
+                            continue;
+                        }
+                        // 只用行盒上沿（CJK 回退字体）算基线；交叉尺寸仍走 normalLineHeight。
+                        let base_ascent = if *strut_ascent > 0.0 { *strut_ascent } else { *text_ascent };
+                        item_base = kid_border.top + kid_padding.top + base_ascent;
+                        break;
+                    }
+                    InlineEntry::Element { path } => {
+                        let node = match self.path_index.get(path.as_str()).copied() {
+                            Some(value) => value,
+                            None => continue,
+                        };
+                        if self.is_display_none(node) || self.is_out_of_flow(node) {
+                            continue;
+                        }
+                        // 基线 = item 在容器里的纵向偏移 + item 自身的基线：
+                        // 有文本取它的文字基线（含自己的边框/内边距/半行距），没文本取它的底边。
+                        // 偏移直接取 flex 已经排好的结果（measure 那一趟写进了 out）。
+                        let child_rect = self
+                            .out
+                            .get(node)
+                            .and_then(|slot| slot.as_ref())
+                            .map(|item| item.rect)
+                            .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                        let offset_in_container = child_rect[1] - laid.rect[1];
+                        let node_style = self.style_of(node);
+                        let node_font = self.font_size_of(node, kid_font);
+                        let node_padding = self.padding_edges(node, &node_style, cw, node_font);
+                        let node_border = self.border_edges(node, &node_style, cw, node_font);
+                        let inner_baseline = match &self.nodes[node].text_metrics {
+                            Some(metrics) => {
+                                let line_box = metrics.normal_line_height.unwrap_or(node_font * 1.2);
+                                let half_leading = (line_box - (metrics.ascent + metrics.descent)) / 2.0;
+                                node_border.top + node_padding.top + half_leading + metrics.ascent
+                            }
+                            None => child_rect[3],
+                        };
+                        item_base = offset_in_container + inner_baseline;
+                        break;
+                    }
+                }
+            }
+            item_base
+        } else {
+            match &self.nodes[kid].text_metrics {
+                Some(metrics) => {
+                    // 行内盒的 ascent 直接用平台实测的「行盒顶到基线」距离（line_ascent）：
+                    // 它已含半行距，且用的是这段文本真正解析到的字体（CJK 走回退字体，
+                    // 自然行高里还带 line gap）。退回公式时半行距用元素自己的 line-height。
+                    // inline-boxes 的 .tall：实测 19，公式 (20-31)/2+25 = 19.5，整行基线差 0.5–1.5。
+                    // 实测值挂在 fontMetrics 上（每个节点都有）；textMetrics 只在没有它时兜底。
+                    let base_ascent = if measured_line_ascent > 0.0 {
+                        measured_line_ascent
+                    } else {
+                        let font_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                        let natural = metrics.normal_line_height.unwrap_or(font_ascent + metrics.descent);
+                        let line_box = self.line_height_of(kid, kid_font);
+                        (line_box - natural) / 2.0 + font_ascent
+                    };
+                    kid_border.top + kid_padding.top + base_ascent
+                }
+                None => outer_h,
+            }
+        };
+        let mut line_metrics = line_metrics;
+        let mut valign = style::keyword(&kid_style, "verticalAlign", "baseline").to_string();
+        // 嵌套行内扁平化（单子情形）：display:inline 包装本身不建行盒（CSS 行内盒扁平化），
+        // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
+        // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
+        // 在这里按 span 自己的小行盒排会整体偏低一截。
+        if self.display_of(kid) == "inline" && self.nodes[kid].text.trim().is_empty() {
+            let kids: Vec<usize> = self.kids_of(kid).into_iter()
+                .filter(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k))
+                .collect();
+            if kids.len() == 1 && self.display_of(kids[0]).contains("inline") {
+                let inner = self.inline_element_item(kids[0], cw, ch, font_size, base);
+                ascent = kid_border.top + kid_padding.top + inner.ascent;
+                valign = inner.valign;
+                line_metrics = None;
+            }
+        }
+        InlineItem {
+            first: None,
+            index: Some(kid),
+            is_space: false,
+            width: content_w + kid_padding.horizontal() + kid_border.horizontal(),
+            ascent,
+            descent: (outer_h - ascent).max(0.0),
+            margin_left: kid_margin.left,
+            margin_right: kid_margin.right,
+            valign,
+            line_metrics,
+            run: None,
+            start: 0,
+            end: 0,
+            space: false,
+            force_break: false,
+        }
+    }
+
+
+    /// ::first-line 文本项的模板：按首行样式量出的上沿/下沿与自然行高。
+    pub(super) fn first_text_item(&self, first: &FirstLineText, strut: f32) -> InlineItem {
+        let natural = first.natural_line_height.or(first.normal_line_height);
+        let mut item = self.inline_text_item(first.width, first.ascent, first.descent, strut, natural, first.strut_ascent);
+        if first.line_ascent > 0.0 {
+            item.ascent = first.line_ascent;
+            item.descent = (if first.line_box_height > 0.0 { first.line_box_height } else { strut }) - first.line_ascent;
+        }
+        item
+    }
+
+
+    /// 把一段文本按断行规则切成单元。
+    ///
+    /// `advances` 是逐字符步进（按字符边界切）：断行只用它，内核不碰字体。
+    /// 非 `pre` 模式下连续空白折叠成一个空格；`pre` 模式下 `\n` 是强制换行。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_text_units(
+        &self,
+        items: &mut Vec<InlineItem>,
+        run: usize,
+        text: &str,
+        advances: &[f32],
+        first_line: Option<&FirstLineText>,
+        first_strut: f32,
+        offset: usize,
+        ascent: f32,
+        descent: f32,
+        normal: Option<f32>,
+        strut: f32,
+        strut_ascent: f32,
+        preserve: bool,
+        line_ascent: f32,
+        line_box_height: f32,
+    ) {
+        let mut template = self.inline_text_item(0.0, ascent, descent, strut, normal, strut_ascent);
+        if line_ascent > 0.0 {
+            template.ascent = line_ascent;
+            // The probe's box height belongs to this text run (normal line-height
+            // uses the real font box, not the container's strut). Subtracting the
+            // container strut inflated mixed-size lines by the difference.
+            template.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
+        }
+        if let Some(first) = first_line {
+            let first_item = self.first_text_item(first, first_strut);
+            template.first = Some(FirstLineMetrics {
+                width: first_item.width,
+                ascent: first_item.ascent,
+                descent: first_item.descent,
+                line_metrics: first_item.line_metrics,
+            });
+        }
+        let first_advances = first_line.and_then(|first| first.advances.as_deref());
+        let total = text.chars().count();
+        // (字符, 步进, 首行步进, 原文本里的字符序号)
+        let mut chars: Vec<(char, f32, f32, usize)> = Vec::new();
+        for (index, ch) in text.chars().enumerate() {
+            if ch == '\r' { continue; }
+            let advance = *advances.get(index).unwrap_or(&0.0);
+            let first_advance = first_advances
+                .and_then(|list| list.get(index).copied())
+                .unwrap_or(advance);
+            if ch.is_whitespace() && !preserve {
+                if let Some((prev, _, _, _)) = chars.last() {
+                    if prev.is_whitespace() { continue; }
+                }
+                chars.push((' ', advance, first_advance, index));
+                continue;
+            }
+            chars.push((ch, advance, first_advance, index));
+        }
+        let mut start_original = chars.first().map(|entry| entry.3).unwrap_or(0);
+        let mut unit_space = chars.first().map(|entry| entry.0.is_whitespace()).unwrap_or(false);
+        let mut width = 0.0f32;
+        let mut first_width = 0.0f32;
+        let mut open = false;
+        let mut prev: Option<char> = None;
+        for (ch, advance, first_advance, original) in &chars {
+            if *ch == '\n' && preserve {
+                if open && *original > start_original {
+                    push_unit(items, &template, run, offset, start_original, *original, width, first_width, unit_space, strut);
+                }
+                let mut forced = template.clone();
+                forced.run = Some(run);
+                forced.start = offset + *original;
+                forced.end = offset + *original;
+                forced.width = 0.0;
+                if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
+                forced.force_break = true;
+                items.push(forced);
+                open = false;
+                width = 0.0;
+                first_width = 0.0;
+                prev = None;
+                start_original = original + 1;
+                unit_space = false;
+                continue;
+            }
+            let space = ch.is_whitespace();
+            let breakable = match prev {
+                Some(previous) => can_break_between(previous, *ch),
+                None => false,
+            };
+            if open && breakable {
+                push_unit(items, &template, run, offset, start_original, *original, width, first_width, unit_space, strut);
+                start_original = *original;
+                unit_space = space;
+                width = 0.0;
+                first_width = 0.0;
+            } else if !open {
+                start_original = *original;
+                unit_space = space;
+                width = 0.0;
+                first_width = 0.0;
+            }
+            open = true;
+            width += *advance;
+            first_width += *first_advance;
+            prev = Some(*ch);
+        }
+        if open {
+            push_unit(items, &template, run, offset, start_original, total, width, first_width, unit_space, strut);
+        }
+    }
+
+
+    /// 行内格式化上下文（IFC）。
+    ///
+    /// 文字度量由平台给（`textMetrics` / `inline` 段），这里负责：按逐字符步进切成断行单元
+    /// → 按可用宽度装行（CJK 逐字可断、拉丁整词不断、标点不落行首）→ 行盒上下沿取
+    /// 「行内各项与容器 strut 的最大值」→ 逐项落位 → 把每段文字的行盒回填给绘制端。
+    /// 未做：双向文字、跨元素的行内盒子折断（inline 元素整体不可分）。
+    pub(super) fn inline_fill(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+        // 只排容器自己的文本段：grid 的匿名网格项用（元素子盒另有自己的格子）。
+        text_only: bool,
+        // 同一 BFC 内当前可能影响本块行盒的浮动排除区。
+        floats: &[FloatBox],
+    ) -> f32 {
+        let style_value = self.style_of(index);
+        let font_size = self.font_size_of(index, font);
+        let mut strut = self.line_height_of(index, font_size);
+        if matches!(self.lengths[index].line_height_kind, LineHeightKind::Normal) {
+            if let Some(metrics) = &self.nodes[index].font_metrics {
+                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
+                    strut = natural;
+                }
+            }
+        }
+        let white_space = self.keyword(index, "whiteSpace", "normal");
+        let preserve = white_space.contains("pre");
+        let nowrap = white_space.contains("nowrap") || white_space == "pre";
+        // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
+        let rtl = self.keyword(index, "direction", "ltr") == "rtl";
+        let align = match self.keyword(index, "textAlign", "start") {
+            "start" => if rtl { "right".to_string() } else { "left".to_string() },
+            "end" => if rtl { "left".to_string() } else { "right".to_string() },
+            // Blink 给 <caption> 的 UA 值是内部关键字 -webkit-center，计算样式原样带出。
+            "-webkit-center" => "center".to_string(),
+            other => other.to_string(),
+        };
+        let indent = self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0);
+        let x_height = match &self.nodes[index].text_metrics {
+            Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
+            _ => font_size * 0.5,
+        };
+        let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
+        // ::first-line 的行盒 strut（没有首行样式时为 None，沿用基础 strut）。
+        let first_strut = self.first_line_strut(index, font_size);
+        let first_strut_line = first_strut.map(|(height, _, _)| height).unwrap_or(strut);
+        let (first_ascent, first_descent) = first_strut
+            .map(|(_, ascent, descent)| (ascent, descent))
+            .unwrap_or((strut_ascent, strut_descent));
+
+        let mut items: Vec<InlineItem> = Vec::new();
+        let entries = self.inline_of(index);
+        let mut run = 0usize;
+        if !entries.is_empty() {
+            for entry in entries {
+                match entry {
+                    InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only, first_line: first_line_opt } => {
+                        let offset = (*text_offset).unwrap_or(0);
+                        if *advance_only {
+                            // 生成内容占位：只推进游标，不发行盒（伪元素盒由判定口径侧直接量）。
+                            let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural_line_height.or(*normal_line_height), *strut_ascent);
+                            if *line_ascent > 0.0 {
+                                item.ascent = *line_ascent;
+                                item.descent = (if *line_box_height > 0.0 { *line_box_height } else { strut }) - *line_ascent;
+                            }
+                            item.run = None;
+                            items.push(item);
+                            continue;
+                        }
+                        let units = advances.as_ref().filter(|list| !list.is_empty());
+                        // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
+                        let blank_text = text.as_deref().map(|value| value.trim().is_empty()).unwrap_or(false);
+                        // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
+                        let natural = natural_line_height.or(*normal_line_height);
+                        match (text.as_deref(), units) {
+                            (Some(value), Some(list)) if !value.is_empty() => {
+                                self.push_text_units(&mut items, run, value, list, first_line_opt.as_ref(), first_strut_line, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height);
+                            }
+                            _ => {
+                                // 没有逐字符步进：整段当原子项（断点由外面保证）。
+                                let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural, *strut_ascent);
+                                if *line_ascent > 0.0 {
+                                    item.ascent = *line_ascent;
+                                    item.descent = (if *line_box_height > 0.0 { *line_box_height } else { strut }) - *line_ascent;
+                                }
+                                // 纯空白段（span 之间的换行缩进）：平台给的 ascent/descent 是 0/0，
+                                // 走半行距公式会得到 (strut/2, strut/2)，再和 strut 自身的上沿 68
+                                // 取 max，行盒就涨成 68+40.32=108.32（该是 80.64）。
+                                // 空白段对行盒的贡献就是容器 strut 本身。
+                                item.is_space = (*trim_width == Some(0.0) || blank_text) && *width > 0.0;
+                                item.space = item.is_space;
+                                if item.is_space {
+                                    // 用**容器**的 strut 上沿：空白段自己的 strutAscent 常缺（没有墨迹），
+                                    // 拿 0.8*strut 兜底会和容器上沿 68 取 max，行盒仍多出 3.5px。
+                                    let (sa, _) = self.strut_of(index, font_size);
+                                    item.ascent = if sa > 0.0 { sa } else { strut * 0.8 };
+                                    item.descent = strut - item.ascent;
+                                    item.line_metrics = Some((item.ascent, item.descent));
+                                }
+                                if let Some(first) = first_line_opt.as_ref() {
+                                    let first_item = self.first_text_item(first, first_strut_line);
+                                    let space = item.is_space;
+                                    item.first = Some(FirstLineMetrics {
+                                        width: first.width,
+                                        ascent: if space { first_ascent } else { first_item.ascent },
+                                        descent: if space { first_descent } else { first_item.descent },
+                                        line_metrics: if space {
+                                            Some((first_ascent, first_descent))
+                                        } else {
+                                            first_item.line_metrics
+                                        },
+                                    });
+                                }
+                                item.run = Some(run);
+                                item.start = offset;
+                                item.end = offset;
+                                items.push(item);
+                            }
+                        }
+                        run += 1;
+                    }
+                    InlineEntry::Element { path } => {
+                        if text_only {
+                            continue;
+                        }
+                        let kid = match self.path_index.get(path.as_str()) {
+                            Some(value) => *value,
+                            None => continue,
+                        };
+                        if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                            continue;
+                        }
+                        if !self.display_of(kid).contains("inline") {
+                            continue;
+                        }
+                        // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
+                        // 不认它时两句话接成一长串（羊了个羊的提示行差 8142px）。
+                        let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
+                        if self.nodes[kid].tag == "br" {
+                            item.force_break = true;
+                        }
+                        items.push(item);
+                    }
+                }
+            }
+        } else {
+            // 退路：没有 inline 序列时用「自身文本 + inline 子盒」。
+            if let Some(metrics) = self.nodes[index].text_metrics.clone() {
+                let mut item = self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height, metrics.strut_ascent);
+                item.run = Some(0);
+                items.push(item);
+            }
+            for kid in self.kids_of(index) {
+                if text_only {
+                    break;
+                }
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                if !self.display_of(kid).contains("inline") {
+                    continue;
+                }
+                let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
+                if self.nodes[kid].tag == "br" {
+                    item.force_break = true;
+                }
+                items.push(item);
+            }
+        }
+
+        // 装行：单元级贪心。空白单元不参与「这一行是否超宽」，行首行尾的空白要裁掉。
+        // group_line_top/group_ascent/group_descent 维护当前行的纵向区间，用来判断当前行
+        // 是否与同一 BFC 的 float 外盒相交（float 行盒避让，CSS 2.1 §9.5）。
+        let width_for = |item: &InlineItem, on_first: bool| -> f32 {
+            if on_first {
+                if let Some(first) = &item.first {
+                    return first.width;
+                }
+            }
+            item.width
+        };
+        let line_metrics_for = |item: &InlineItem, on_first: bool| -> (f32, f32) {
+            if on_first {
+                if let Some(first) = &item.first {
+                    return first.line_metrics.unwrap_or((first.ascent, first.descent));
+                }
+            }
+            item.line_metrics.unwrap_or((item.ascent, item.descent))
+        };
+        let ascent_descent_for = |item: &InlineItem, on_first: bool| -> (f32, f32) {
+            if on_first {
+                if let Some(first) = &item.first {
+                    return (first.ascent, first.descent);
+                }
+            }
+            (item.ascent, item.descent)
+        };
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let mut used = 0.0f32;
+        let mut pending_gap = 0.0f32;
+        let mut first_line = true;
+        let mut group_line_top = cy;
+        let mut group_ascent = first_ascent;
+        let mut group_descent = first_descent;
+        let note_vertical = |item: &InlineItem, item_ascent: f32, item_descent: f32, ascent: &mut f32, descent: &mut f32| {
+            let height = item_ascent + item_descent;
+            match item.valign.as_str() {
+                "middle" => {
+                    let above = height / 2.0 + x_height / 2.0;
+                    *ascent = ascent.max(above);
+                    *descent = descent.max(height - above);
+                }
+                "top" | "text-top" | "bottom" | "text-bottom" => {}
+                _ => {
+                    *ascent = ascent.max(item_ascent);
+                    *descent = descent.max(item_descent);
+                }
+            }
+        };
+        for (slot, item) in items.iter().enumerate() {
+            let base_extra = item.margin_left + item.width + item.margin_right;
+            let first_extra = item.margin_left + width_for(item, true) + item.margin_right;
+            let extra = if first_line { first_extra } else { base_extra };
+            if item.force_break {
+                // <br> 自己的盒子落在**本行行尾**（宽 0、高为字体盒）：先把它挂进本行再封行，
+                // 否则它的 rect 停在 (0,0,0,0)，盒对拍恒差一个。
+                if item.index.is_some() && !current.is_empty() { current.push(slot); }
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                    group_line_top += group_ascent + group_descent;
+                }
+                group_ascent = strut_ascent;
+                group_descent = strut_descent;
+                used = 0.0;
+                pending_gap = 0.0;
+                first_line = false;
+                continue;
+            }
+            if item.space {
+                // 行首空白：折叠模式下裁掉；pre 模式下它是真实宽度，要保留（影响 x）。
+                if current.is_empty() && !preserve { continue; }
+                let (item_ascent, item_descent) = line_metrics_for(item, first_line);
+                if preserve {
+                    used += extra;
+                    current.push(slot);
+                    note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
+                    continue;
+                }
+                pending_gap += extra;
+                current.push(slot);
+                note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
+                continue;
+            }
+            let (inset_left, inset_right) = float_line_insets(
+                floats, cx, cw, group_line_top, group_line_top + group_ascent + group_descent,
+            );
+            let available = (cw - inset_left - inset_right).max(0.0);
+            let limit = if nowrap { f32::INFINITY } else if first_line { (available - indent).max(0.0) } else { available };
+            let need = used + pending_gap + extra;
+            // 容差 0.25px：逐字符步进是 2 位小数的量，累加后会比强制宽度多出零点几像素，
+            // 不放这点余量，一个 fit-content 的 inline 元素自己会「多换一行」。
+            if !nowrap && !current.is_empty() && need > limit + 0.25 {
+                // 行尾的空白不带进下一行，也不计入这一行的宽度。
+                while let Some(last) = current.last() {
+                    if items[*last].space { current.pop(); } else { break; }
+                }
+                if !current.is_empty() { lines.push(std::mem::take(&mut current)); }
+                group_line_top += group_ascent + group_descent;
+                group_ascent = strut_ascent;
+                group_descent = strut_descent;
+                used = base_extra;
+                pending_gap = 0.0;
+                first_line = false;
+            } else {
+                used = need;
+                pending_gap = 0.0;
+            }
+            current.push(slot);
+            let (item_ascent, item_descent) = line_metrics_for(item, first_line);
+            note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+
+        // 行盒：先按基线组与 middle 求上下沿，再让 top/bottom 贴到行盒边缘。
+        let mut line_top = cy;
+        let mut emitted: Vec<LineBox> = Vec::new();
+        let mut is_first_line = true;
+        for line in &lines {
+            let mut ascent = if is_first_line { first_ascent } else { strut_ascent };
+            let mut descent = if is_first_line { first_descent } else { strut_descent };
+            for slot in line {
+                let item = &items[*slot];
+                let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
+                let height = item_ascent + item_descent;
+                match item.valign.as_str() {
+                    "middle" => {
+                        let above = height / 2.0 + x_height / 2.0;
+                        ascent = ascent.max(above);
+                        descent = descent.max(height - above);
+                    }
+                    "top" | "text-top" | "bottom" | "text-bottom" => {}
+                    _ => {
+                        ascent = ascent.max(item_ascent);
+                        descent = descent.max(item_descent);
+                    }
+                }
+            }
+            // top/bottom 只贴行盒边缘：行盒本来就够高就不动它，只有装不下才往上/往下长。
+            for slot in line {
+                let item = &items[*slot];
+                let (item_ascent, item_descent) = ascent_descent_for(item, is_first_line);
+                let height = item_ascent + item_descent;
+                let line_height = ascent + descent;
+                if height <= line_height + 0.01 {
+                    continue;
+                }
+                match item.valign.as_str() {
+                    "top" | "text-top" => descent = descent.max(height - ascent),
+                    "bottom" | "text-bottom" => ascent = ascent.max(height - descent),
+                    _ => {}
+                }
+            }
+            let line_height = ascent + descent;
+            let (inset_left, inset_right) = float_line_insets(floats, cx, cw, line_top, line_top + line_height);
+            let line_avail = (cw - inset_left - inset_right).max(0.0);
+            let line_limit = if nowrap { line_avail } else if is_first_line { (line_avail - indent).max(0.0) } else { line_avail };
+            // 可见宽度：首尾空白之后的区间，对齐只用它。
+            let first_vis = line.iter().position(|slot| !items[*slot].space).unwrap_or(line.len());
+            let last_vis = line.iter().rposition(|slot| !items[*slot].space).map(|value| value + 1).unwrap_or(first_vis);
+            let mut visible = 0.0f32;
+            if first_vis < last_vis {
+                for slot in &line[first_vis..last_vis] {
+                    let item = &items[*slot];
+                    visible += item.margin_left + width_for(item, is_first_line) + item.margin_right;
+                }
+            }
+            let aligned = match align.as_str() {
+                "center" => ((line_limit - visible) / 2.0).max(0.0),
+                "right" | "end" => (line_limit - visible).max(0.0),
+                _ => 0.0,
+            };
+            let mut cursor = cx + inset_left + if is_first_line { indent } else { 0.0 } + aligned;
+            // 同一文本段在同一行里的连续单元合并成一个行盒（Chrome 也是按文本节点报）。
+            let mut open: Option<(usize, usize, usize, f32, f32)> = None;
+            let mut spanned: Option<(usize, f32)> = None;
+            let flush = |open: &mut Option<(usize, usize, usize, f32, f32)>, emitted: &mut Vec<LineBox>, baseline: f32| {
+                if let Some((_, start, end, x, width)) = open.take() {
+                    if end > start && width > 0.0 {
+                        emitted.push(LineBox { start, end, x, width, baseline });
+                    }
+                }
+            };
+            for slot in line {
+                let item = &items[*slot];
+                cursor += item.margin_left;
+                if let Some(kid) = item.index {
+                    let height = item.ascent + item.descent;
+                    let offset = match item.valign.as_str() {
+                        "middle" => ascent - (height / 2.0 + x_height / 2.0),
+                        "top" | "text-top" => 0.0,
+                        "bottom" | "text-bottom" => line_height - height,
+                        _ => ascent - item.ascent,
+                    };
+                    let y = line_top + offset;
+                    let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
+                    self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)), &[]);
+                    // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
+                    // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
+                    // 行盒，不决定这个盒自己的高度（gradient-text 的 .tag 因此差 4px）。
+                    if self.display_of(kid) == "inline" {
+                        if let Some(metrics) = self.nodes[kid].text_metrics.clone() {
+                            let kid_style = self.style_of(kid);
+                            let kid_font = self.font_size_of(kid, font_size);
+                            let padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+                            let border = self.border_edges(kid, &kid_style, cw, kid_font);
+                            let content_top = y + item.ascent - metrics.ascent;
+                            let content_h = metrics.ascent + metrics.descent;
+                            let content_x = cursor + border.left + padding.left;
+                            if let Some(entry) = self.out[kid].as_mut() {
+                                entry.rect = [
+                                    cursor,
+                                    content_top - border.top - padding.top,
+                                    content_w + padding.horizontal() + border.horizontal(),
+                                    content_h + padding.vertical() + border.vertical(),
+                                ];
+                                entry.content = [content_x, content_top, content_w, content_h];
+                            }
+                        }
+                    }
+                    // <br>：Chrome 报的是行尾处「宽 0、高为字体盒」的盒子，垂直居中在本行的行盒里，
+                    // 不是它自己排出来的内容盒（12px + line-height 1.6 时是 16 高、下沉 1.575）。
+                    if self.nodes[kid].tag == "br" {
+                        let kid_font = self.font_size_of(kid, font_size);
+                        let (font_ascent, font_descent) = match self.nodes[kid].font_metrics.as_ref() {
+                            Some(metrics) => (metrics.ascent, metrics.descent),
+                            None => (kid_font * 0.8, kid_font * 0.2),
+                        };
+                        let font_box = if font_ascent + font_descent > 0.0 {
+                            font_ascent + font_descent
+                        } else {
+                            kid_font
+                        };
+                        // Chrome aligns the zero-width <br> box on the line baseline, not
+                        // centered in the line box: normal line-height rows offset it by
+                        // (line ascent - font ascent), while the old centering formula was
+                        // 1px off when the primary strut differed from fallback metrics.
+                        let _ = (line_height, font_box);
+                        let br_y = line_top + ascent - font_ascent;
+                        if let Some(entry) = self.out[kid].as_mut() {
+                            entry.rect = [cursor, br_y, 0.0, font_box];
+                            entry.content = [cursor, br_y, 0.0, font_box];
+                        }
+                    }
+                    cursor += item.width + item.margin_right;
+                    continue;
+                }
+                let selected_width = width_for(item, is_first_line);
+                let Some(run_index) = item.run else {
+                    cursor += selected_width + item.margin_right;
+                    continue;
+                };
+                if item.space {
+                    // 行内空白：先记成「待提交」，同一段后面还有字才算进这一行。
+                    if let Some((run_now, _, end, _, width)) = open {
+                        if run_now == run_index {
+                            // 连续多个空白要**累加**：从 open 的 end 重算会把前面几个空白覆盖掉，
+                            // pre-wrap 里连续三个空格只有第一个算进行宽（行也少切两个字）。
+                            let (base_end, base_width) = spanned.unwrap_or((end, width));
+                            spanned = Some((base_end + (item.end - item.start), base_width + selected_width));
+                        }
+                    }
+                    cursor += selected_width + item.margin_right;
+                    continue;
+                }
+                match open {
+                    Some((run_now, start, end, x, width)) if run_now == run_index => {
+                        let (end, width) = spanned.take().unwrap_or((end, width));
+                        open = Some((run_now, start, end + (item.end - item.start), x, width + selected_width));
+                    }
+                    _ => {
+                        flush(&mut open, &mut emitted, line_top + ascent);
+                        spanned = None;
+                        open = Some((run_index, item.start, item.end, cursor, selected_width));
+                    }
+                }
+                cursor += selected_width + item.margin_right;
+            }
+            flush(&mut open, &mut emitted, line_top + ascent);
+            line_top += line_height;
+            is_first_line = false;
+        }
+        self.lines_of.insert(index, emitted);
+        (line_top - cy).max(0.0)
+    }
+}
