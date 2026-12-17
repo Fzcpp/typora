@@ -1,0 +1,42 @@
+/* PAT-38: sheep-sheep narrow HUD/progress, minimal form (390px).
+   Post-fix (subrepo PR #1, aa209cd): .hud z-index 10, .progress-wrap
+   z-index 9 (was 10; same-z + DOM order occluded the pause button).
+   Narrow: hud padding 8px 10px, icon 34px, progress top 58px
+   width min(360px,70vw). Pause center hits the button both sides. */
+* { box-sizing: border-box; }
+body { margin: 0; background: #101828; color: #e6edf3; font: 16px/1.4 sans-serif; }
+.hud {
+  position: fixed; z-index: 10; top: 0; left: 0; right: 0;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 8px 10px;
+  background: linear-gradient(180deg, rgba(5, 14, 12, .78), rgba(5, 14, 12, 0));
+}
+.hud-left, .hud-right { display: flex; align-items: center; gap: 8px; }
+.level-chip, .stat {
+  display: flex; align-items: center; gap: 9px; padding: 5px 8px;
+  border: 1px solid #35506e; border-radius: 12px; background: rgba(9, 22, 19, .72);
+}
+.level-chip small, .stat small { display: block; color: #8b949e; font-size: 9px; }
+.level-chip strong, .stat strong { display: block; font-size: 12px; }
+.level-dot { width: 9px; height: 9px; border-radius: 50%; background: #7ee081; }
+.stat { min-width: 50px; justify-content: center; text-align: center; }
+.icon-btn {
+  width: 34px; height: 34px; border-radius: 11px; border: 1px solid #35506e;
+  background: rgba(9, 22, 19, .74); font-size: 16px; font-weight: 800; color: #e6edf3;
+}
+.icon-btn.view-btn { width: auto; min-width: 52px; padding: 0 11px; font-size: 13px; }
+.progress-wrap {
+  position: fixed; z-index: 9; top: 58px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px; width: min(360px, 70vw);
+  padding: 5px 10px; border-radius: 20px;
+  background: rgba(9, 22, 19, .7); border: 1px solid #35506e;
+  color: #e6edf3; font-size: 11px;
+}
+.progress-track { flex: 1; height: 6px; border-radius: 6px; overflow: hidden; background: rgba(255, 255, 255, .13); }
+.progress-track i { display: block; height: 100%; width: 0%; background: #7ee081; }
+#cells { display: flex; gap: 8px; padding: 110px 10px 10px; }
+.cell { width: 64px; height: 96px; display: grid; place-items: center; font: 700 28px sans-serif; color: #0b0f14; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
+#stage { margin: 0 10px 10px; padding: 12px; background: #16222f; }
+#status { font-weight: 700; }
