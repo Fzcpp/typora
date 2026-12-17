@@ -65,7 +65,8 @@ impl<'a> Engine<'a> {
         let style_value = self.style_of(index);
         let raw = style::text_of(&style_value, "borderSpacing");
         let toks: Vec<&str> = raw.split_whitespace().collect();
-        let one = |t: &str| style::resolved(t, cw, font).unwrap_or(0.0).max(0.0);
+        let ch_width = self.ch_width(index);
+        let one = |t: &str| style::resolved(t, cw, font, ch_width).unwrap_or(0.0).max(0.0);
         match toks.len() {
             0 => (0.0, 0.0),
             1 => {

@@ -22,7 +22,7 @@ impl<'a> Engine<'a> {
                 if let Ok(n) = token.parse::<usize>() {
                     if n > 0 && count.is_none() { count = Some(n); }
                 } else if width.is_none() {
-                    width = style::resolved(&token, cw, font_size).filter(|w| *w > 0.0);
+                    width = style::resolved(&token, cw, font_size, self.ch_width(index)).filter(|w| *w > 0.0);
                 }
             }
         }

@@ -231,6 +231,7 @@ impl<'a> Engine<'a> {
             };
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
+            let kid_ch = self.ch_width(kid);
             let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
             // margin:auto 在主轴上要先于 justify-content 吸收剩余空间（CSS Flexbox §9.5），
             // 不能靠 layout_box 里那条**块级**居中规则——那是按整行宽减自身宽算的，
@@ -246,14 +247,14 @@ impl<'a> Engine<'a> {
             // 属性缺省时会落到 unwrap_or(0.0)，定宽 flex 子项因此不收缩）。
             let shrink = self.length_key(kid, "flexShrink", 1.0, kid_font).unwrap_or(1.0);
             let basis_raw = self.raw(kid, "flexBasis");
-            let basis = if main_extent > 0.0 { style::resolved(&basis_raw, main_extent, kid_font) } else { style::length(&basis_raw) };
+            let basis = if main_extent > 0.0 { style::resolved(&basis_raw, main_extent, kid_font, kid_ch) } else { style::length(&basis_raw) };
             let size_css = if row_axis {
                 self.length_key(kid, "width", cw, kid_font)
             } else {
                 self.length_key(kid, "height", if ch > 0.0 { ch } else { 0.0 }, kid_font)
             };
             let cross_raw = if row_axis { self.raw(kid, "height") } else { self.raw(kid, "width") };
-            let mut cross_css = if cross_raw.trim() == "auto" { None } else { style::resolved(&cross_raw, if cross_extent > 0.0 { cross_extent } else { cw }, kid_font) };
+            let mut cross_css = if cross_raw.trim() == "auto" { None } else { style::resolved(&cross_raw, if cross_extent > 0.0 { cross_extent } else { cw }, kid_font, kid_ch) };
             if let Some(value) = cross_css {
                 if self.keyword(kid, "boxSizing", "content-box") == "border-box" {
                     let chrome_cross = if row_axis {

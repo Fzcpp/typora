@@ -26,6 +26,30 @@ pub fn px(style: &Value, key: &str) -> f32 {
     length(&text_of(style, key)).unwrap_or(0.0)
 }
 
+/// 当前 computed font 的 "0" glyph advance（ch 单位）：JS 侧 measure('0') 随样式写入 chWidth。
+pub fn ch_width(style: &Value) -> f32 {
+    let raw = text_of(style, "chWidth");
+    if raw.is_empty() { 0.0 } else { length(raw).unwrap_or(0.0).max(0.0) }
+}
+
+/// 判断长度文本里是否有 ch 单位（按 token 边界，避免把 calc 的字母误判）。
+pub fn contains_ch_unit(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 { return false; }
+    for index in 0..bytes.len() - 2 {
+        let c = bytes[index + 1];
+        let h = bytes[index + 2];
+        if (c == b'c' || c == b'C') && (h == b'h' || h == b'H') {
+            let prev = bytes[index];
+            let after = bytes.get(index + 3).copied();
+            if (prev.is_ascii_digit() || prev == b'.') && after.map_or(true, |b| !b.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 顶层逗号切分（尊重括号嵌套）：`min(50%, 160px)` → ["50%", "160px"]。
 fn split_args(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -66,13 +90,13 @@ fn skip_space(text: &str, pos: &mut usize) {
 }
 
 /// 一个操作数：括号、函数调用、或数字+单位。
-fn parse_primary(text: &str, pos: &mut usize, basis: f32, font: f32) -> Option<f32> {
+fn parse_primary(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) -> Option<f32> {
     skip_space(text, pos);
     let rest = &text[*pos..];
     if rest.is_empty() { return None; }
     if rest.starts_with('(') {
         *pos += 1;
-        let value = parse_sum(text, pos, basis, font)?;
+        let value = parse_sum(text, pos, basis, font, ch)?;
         skip_space(text, pos);
         if text[*pos..].starts_with(')') { *pos += 1; }
         return Some(value);
@@ -99,26 +123,26 @@ fn parse_primary(text: &str, pos: &mut usize, basis: f32, font: f32) -> Option<f
         if depth != 0 { return None; }
         let inner = &text[open + 1..end];
         *pos = end + 1;
-        return Some(eval_math(inner, basis, font));
+        return Some(eval_math(inner, basis, font, ch));
     }
     let length = rest.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '.' || *ch == '%' || *ch == '-' || *ch == '+').count();
     let token = &rest[..length];
     *pos += length;
-    resolved_single(token, basis, font)
+    resolved_single(token, basis, font, ch)
 }
 
-fn parse_product(text: &str, pos: &mut usize, basis: f32, font: f32) -> Option<f32> {
-    let mut value = parse_primary(text, pos, basis, font)?;
+fn parse_product(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) -> Option<f32> {
+    let mut value = parse_primary(text, pos, basis, font, ch)?;
     loop {
         skip_space(text, pos);
         let rest = &text[*pos..];
         if let Some(stripped) = rest.strip_prefix('*') {
             let _ = stripped;
             *pos += 1;
-            value *= parse_primary(text, pos, basis, font)?;
+            value *= parse_primary(text, pos, basis, font, ch)?;
         } else if rest.starts_with('/') {
             *pos += 1;
-            let divisor = parse_primary(text, pos, basis, font)?;
+            let divisor = parse_primary(text, pos, basis, font, ch)?;
             if divisor == 0.0 { return None; }
             value /= divisor;
         } else {
@@ -128,17 +152,17 @@ fn parse_product(text: &str, pos: &mut usize, basis: f32, font: f32) -> Option<f
     Some(value)
 }
 
-fn parse_sum(text: &str, pos: &mut usize, basis: f32, font: f32) -> Option<f32> {
-    let mut value = parse_product(text, pos, basis, font)?;
+fn parse_sum(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) -> Option<f32> {
+    let mut value = parse_product(text, pos, basis, font, ch)?;
     loop {
         skip_space(text, pos);
         let rest = &text[*pos..];
         if rest.starts_with('+') {
             *pos += 1;
-            value += parse_product(text, pos, basis, font)?;
+            value += parse_product(text, pos, basis, font, ch)?;
         } else if rest.starts_with('-') {
             *pos += 1;
-            value -= parse_product(text, pos, basis, font)?;
+            value -= parse_product(text, pos, basis, font, ch)?;
         } else {
             break;
         }
@@ -147,12 +171,12 @@ fn parse_sum(text: &str, pos: &mut usize, basis: f32, font: f32) -> Option<f32> 
 }
 
 /// `calc()` / `min()` / `max()` / `clamp()` 求值；不是数学函数就按单个长度解。
-pub fn eval_math(expr: &str, basis: f32, font: f32) -> f32 {
+pub fn eval_math(expr: &str, basis: f32, font: f32, ch: f32) -> f32 {
     let text = expr.trim();
     if let Some((name, rest)) = math_function(text) {
         if let Some(inner) = rest.strip_prefix('(').and_then(|value| value.strip_suffix(')')) {
             let args = split_args(inner);
-            let values: Vec<f32> = args.iter().map(|arg| eval_math(arg, basis, font)).collect();
+            let values: Vec<f32> = args.iter().map(|arg| eval_math(arg, basis, font, ch)).collect();
             return match name {
                 "calc" => values.first().copied().unwrap_or(0.0),
                 "min" => values.iter().copied().reduce(f32::min).unwrap_or(0.0),
@@ -167,11 +191,11 @@ pub fn eval_math(expr: &str, basis: f32, font: f32) -> f32 {
         }
     }
     let mut pos = 0usize;
-    parse_sum(text, &mut pos, basis, font).unwrap_or(0.0)
+    parse_sum(text, &mut pos, basis, font, ch).unwrap_or(0.0)
 }
 
 /// 单个 token：百分比 / em / rem / px / 纯数字。
-fn resolved_single(token: &str, basis: f32, font: f32) -> Option<f32> {
+fn resolved_single(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     let text = token.trim();
     if text.is_empty() { return None; }
     if let Some(number) = text.strip_suffix('%') {
@@ -181,6 +205,13 @@ fn resolved_single(token: &str, basis: f32, font: f32) -> Option<f32> {
     // 于是 min(25rem, 100%) 在内核里恒为 0（盒子头菜单 NAV 宽 0、按钮 0.22px 点不到）。
     if let Some(number) = text.strip_suffix("rem") {
         return number.trim().parse::<f32>().ok().map(|value| value * 16.0);
+    }
+    if let Some(number) = text.strip_suffix("ch") {
+        // chWidth 未注入（旧管线或回退开关）时保持旧语义：不解析，避免把长度误算成 0。
+        if ch > 0.0 {
+            return number.trim().parse::<f32>().ok().map(|value| value * ch);
+        }
+        return None;
     }
     if let Some(number) = text.strip_suffix("em") {
         return number.trim().parse::<f32>().ok().map(|value| value * font);
@@ -219,17 +250,17 @@ fn fast_px(text: &str) -> Option<f32> {
 }
 
 /// 百分比相对 basis；em 相对 font；其余按绝对长度。数学函数交给 eval_math。
-pub fn resolved(token: &str, basis: f32, font: f32) -> Option<f32> {
+pub fn resolved(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     let text = token.trim();
     if let Some(value) = fast_px(text) {
         return Some(value);
     }
-    if math_function(text).is_some() { return Some(eval_math(text, basis, font)); }
-    resolved_single(text, basis, font)
+    if math_function(text).is_some() { return Some(eval_math(text, basis, font, ch)); }
+    resolved_single(text, basis, font, ch)
 }
 
 pub fn resolved_px(style: &Value, key: &str, basis: f32, font: f32) -> f32 {
-    resolved(&text_of(style, key), basis, font).unwrap_or(0.0)
+    resolved(&text_of(style, key), basis, font, ch_width(style)).unwrap_or(0.0)
 }
 
 pub fn keyword<'a>(style: &'a Value, key: &str, fallback: &'a str) -> &'a str {
@@ -239,15 +270,21 @@ pub fn keyword<'a>(style: &'a Value, key: &str, fallback: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::resolved;
+    use super::{contains_ch_unit, resolved};
 
     #[test]
     fn math_names_ignore_ascii_case_and_keep_unit_bases() {
-        assert_eq!(resolved("CaLc(50% - 2em)", 200.0, 12.0), Some(76.0));
-        assert_eq!(resolved("mIn (25rem, 100%)", 640.0, 12.0), Some(400.0));
-        assert_eq!(resolved("MAX(10px, 25%)", 80.0, 12.0), Some(20.0));
-        assert_eq!(resolved("cLaMp(8px, 4em, 30px)", 80.0, 12.0), Some(30.0));
-        assert_eq!(resolved("min-content", 80.0, 12.0), None);
-        assert_eq!(resolved("m宽度", 80.0, 12.0), None);
+        assert_eq!(resolved("CaLc(50% - 2em)", 200.0, 12.0, 7.5), Some(76.0));
+        assert_eq!(resolved("mIn (25rem, 100%)", 640.0, 12.0, 7.5), Some(400.0));
+        assert_eq!(resolved("MAX(10px, 25%)", 80.0, 12.0, 7.5), Some(20.0));
+        assert_eq!(resolved("cLaMp(8px, 4em, 30px)", 80.0, 12.0, 7.5), Some(30.0));
+        assert_eq!(resolved("min-content", 80.0, 12.0, 7.5), None);
+        assert_eq!(resolved("m宽度", 80.0, 12.0, 7.5), None);
+        assert_eq!(resolved("46ch", 530.0, 14.0, 7.546875), Some(347.15625));
+        assert_eq!(resolved("calc(50% - 2ch)", 400.0, 14.0, 7.546875), Some(184.90625));
+        assert_eq!(resolved("min(46ch, 100%)", 640.0, 14.0, 7.546875), Some(347.15625));
+        assert_eq!(resolved("46ch", 530.0, 14.0, 0.0), None);
+        assert!(contains_ch_unit("calc(46ch - 2px)"));
+        assert!(!contains_ch_unit("calc(10px + 2px)"));
     }
 }

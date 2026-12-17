@@ -630,6 +630,10 @@ export function buildRequest(root, viewport, options = {}) {
     // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
     const font = measure(style, entry.text.trim() ? entry.text : null, node);
     if (font) {
+      // 回退开关 __typoraDisableChLength=true：不注入 chWidth，内核按旧语义忽略 ch 长度。
+      if (globalThis.__typoraDisableChLength !== true && Number.isFinite(font.chWidth) && font.chWidth > 0) {
+        entry.style = { ...style, chWidth: font.chWidth + 'px' };
+      }
       // line-height: normal's strut belongs to the primary font, not to every
       // fallback glyph that happens to appear in the element's own text. Probe
       // the primary font with a Latin sample so CJK fallback metrics only grow
@@ -948,6 +952,10 @@ export function buildRequest(root, viewport, options = {}) {
       // 纯拉丁元素与含 CJK 的样本，字体自然行高差 3px 以上。
       const font = measure(style, entry.text.trim() ? entry.text : null, node);
       if (font) {
+        // 回退开关 __typoraDisableChLength=true：不注入 chWidth，内核按旧语义忽略 ch 长度。
+        if (globalThis.__typoraDisableChLength !== true && Number.isFinite(font.chWidth) && font.chWidth > 0) {
+          entry.style = { ...style, chWidth: font.chWidth + 'px' };
+        }
         const rawLineHeight = style && style.lineHeight;
         const normalLineHeight = rawLineHeight == null || rawLineHeight === ''
           || String(rawLineHeight).trim().toLowerCase() === 'normal';

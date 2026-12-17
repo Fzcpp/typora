@@ -77,6 +77,7 @@ enum CachedLength {
     Percent(f32),
     Em(f32),
     Rem(f32),
+    Ch(f32),
 }
 
 fn cached_length(raw: &str) -> CachedLength {
@@ -96,16 +97,22 @@ fn cached_length(raw: &str) -> CachedLength {
             Err(_) => CachedLength::Dynamic,
         };
     }
+    if let Some(number) = raw.strip_suffix("ch") {
+        return match number.trim().parse::<f32>() {
+            Ok(value) => CachedLength::Ch(value),
+            Err(_) => CachedLength::Dynamic,
+        };
+    }
     if let Some(number) = raw.strip_suffix("em") {
         return match number.trim().parse::<f32>() {
             Ok(value) => CachedLength::Em(value),
             Err(_) => CachedLength::Dynamic,
         };
     }
-    if raw.contains('%') || raw.contains("em") {
+    if raw.contains('%') || raw.contains("em") || style::contains_ch_unit(raw) {
         CachedLength::Dynamic
     } else {
-        CachedLength::Known(style::resolved(raw, 0.0, 0.0))
+        CachedLength::Known(style::resolved(raw, 0.0, 0.0, 0.0))
     }
 }
 
@@ -296,10 +303,10 @@ fn cached_edge_px(style_value: &Value, keys: [&str; 4]) -> [Option<f32>; 4] {
         if raw.is_empty() {
             return Some(0.0);
         }
-        if raw.contains('%') || raw.contains("em") {
+        if raw.contains('%') || raw.contains("em") || style::contains_ch_unit(raw) {
             return None;
         }
-        Some(style::resolved(raw, 0.0, 0.0).unwrap_or(0.0))
+        Some(style::resolved(raw, 0.0, 0.0, style::ch_width(style_value)).unwrap_or(0.0))
     })
 }
 
@@ -331,8 +338,10 @@ struct Engine<'a> {
     grid_containers: Vec<bool>,
     /// 热样式原文缓存（每节点只查一次 serde_json Map）。
     texts: Vec<StyleText<'a>>,
-    /// 热长度预解析：不含 %/em 的键只解析一次，其余运行时 fallback。
+    /// 热长度预解析：不含 %/em/ch 的键只解析一次，其余运行时 fallback。
     lengths: Vec<StyleLengths>,
+    /// 每个节点当前 computed font 的 "0" advance（ch 单位）。
+    ch_widths: Vec<f32>,
     /// 与 basis/font 无关的边距/内边距/边框宽（px 等）：只解析一次，百分比/em 留 None 运行时解。
     margin_px: Vec<[Option<f32>; 4]>,
     padding_px: Vec<[Option<f32>; 4]>,
@@ -401,6 +410,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
     let grid_containers = displays.iter().map(|value| value.contains("grid")).collect();
     let texts: Vec<StyleText> = nodes.iter().map(|node| StyleText::new(&node.style)).collect();
     let lengths: Vec<StyleLengths> = texts.iter().map(StyleLengths::new).collect();
+    let ch_widths: Vec<f32> = nodes.iter().map(|node| style::ch_width(&node.style)).collect();
     let margin_px: Vec<[Option<f32>; 4]> = nodes
         .iter()
         .map(|node| cached_edge_px(&node.style, ["marginTop", "marginRight", "marginBottom", "marginLeft"]))
@@ -417,11 +427,11 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         .iter()
         .map(|node| {
             let raw = style::text_of(&node.style, "fontSize");
-            // px/百分比/无 em 的数学函数与 fallback 无关；含 em 的相对字号仍按老路径用 fallback 解。
-            if raw.is_empty() || raw.contains("em") {
+            // px/百分比/无 em/ch 的数学函数与 fallback 无关；含相对单位的字号仍按老路径解。
+            if raw.is_empty() || raw.contains("em") || style::contains_ch_unit(raw) {
                 return None;
             }
-            style::resolved(raw, 16.0, 16.0).filter(|size| *size > 0.0)
+            style::resolved(raw, 16.0, 16.0, style::ch_width(&node.style)).filter(|size| *size > 0.0)
         })
         .collect();
     let mut engine = Engine {
@@ -440,6 +450,7 @@ pub fn run_nodes(viewport: &crate::input::Viewport, nodes: &[Node]) -> Response 
         grid_containers,
         texts,
         lengths,
+        ch_widths,
         margin_px,
         padding_px,
         border_px,
