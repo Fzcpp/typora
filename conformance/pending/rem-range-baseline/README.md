@@ -45,3 +45,19 @@ node tools\build-page.mjs --case rem-range-baseline --viewport 390x844
 
 注：390 视口须在 1000 基线之后重新生成 golden（工具链随 golden viewport 取值）；golden/reference 只能由原版 Chrome 捕获，不得手改。
 
+## 只读分诊增补（2026-12-18，2f9be06）
+
+- built 格 1 根字号读数值校正：`getComputedStyle(document.documentElement).fontSize` 在 2f9be06 built 页（双视口）**不抛异常**（`pageerror=0`，无错误栈）；shim 返回未求值字符串 `calc(clamp(12px, 1.6vh, 36px) * 1)`，`case.js` 的 `parseFloat(...) || 0` 得 `0`，故格 1 判红。两视口五格实测均为 `bad, ok, ok, ok, ok`（格 2–5 已归零）。
+- 同页 `rootFontSizeOf(documentElement)` / `resolvedFontPxOf` 实测 14.4（1000×900）、13.504（390×844），布局几何正确；格 1 仅属 compat `getComputedStyle` 读面（详见 `../hud-intrinsic-width/README.md` 同节调用链、修复切口与 `__typoraDisableComputedFontPx` 回退开关）。
+
+以上为只读分诊结论，供 Chief 派修复单；产品源码未改。
+
+## 像素残差只读定性（2026-12-18，2f9be06 双图复算）
+
+方法同 `../hud-intrinsic-width/README.md` 像素残差节（390 主证 + 1000 同向；门未放宽）。
+
+- **① 真渲染差异（blob 唯一超门项）**：edge 掩码后最大块 148px `x281-354,y146-147` + 146px `x195-267,y146-147`（轨道横带）与 144px `x270-278,y139-154`（拇指竖带），掩码后总差 441px 仅 6 个连通域。采样 `y146`：原版轨道 `53,80,110`、拇指中心 `(274,146)` `255,198,41`，适配全为 `22,27,34`。归属 render 层 range paint（轨道/拇指未画），非几何、非口径。
+- **② 口径**：墨重 worst 11.0%（格数带「1」×1.110）未超 15% 门，paint 0.13% 未超 0.5% 门，盒 0/13；blob 阈值 32/255 对实色缺失无误判。口径层本轮无故障项。
+- **③ 字形噪声否定**：残余小块仅 1px×3（probe 文字边缘），与 148px 轨道带不同量级；不得类比 PAT-30 关停。保持 FAIL 待渲染修复后复测。
+
+以上只读定性，未改产品源码、未放宽门。
