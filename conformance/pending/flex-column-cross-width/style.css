@@ -1,0 +1,13 @@
+* { box-sizing: border-box; }
+body { margin: 0; background: #0d1117; color: #e6edf3; font: 16px/24px Arial, sans-serif; }
+.panel { display: flex; flex-direction: column; gap: 14px; width: 940px; margin: 24px auto; padding: 22px 24px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; }
+.panel h2 { margin: 0; font-size: 26px; line-height: 32px; }
+.hint { margin: 0; color: #8b949e; font-size: 14px; line-height: 24px; }
+.diff-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.diff-card { display: flex; flex-direction: column; gap: 8px; padding: 14px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; }
+.diff-card h3 { margin: 0; font-size: 21px; line-height: 31.5px; }
+.diff-card p { min-height: 44px; margin: 0; color: #c9d1d9; font-size: 14px; line-height: 22.4px; }
+.diff-meta { display: flex; flex-direction: column; color: #8b949e; font-size: 14px; line-height: 21px; }
+.diff-deck { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { padding: 3px 8px; background: #21262d; border: 1px solid #30363d; border-radius: 6px; font-size: 12px; line-height: 18px; }
+.btn { height: 36px; padding: 0 16px; background: #1f6feb; color: #fff; font-weight: 700; line-height: 36px; text-align: center; border-radius: 8px; }
