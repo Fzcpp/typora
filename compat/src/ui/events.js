@@ -159,6 +159,9 @@ function nearestInteractive(node) {
 
 /** Wire platform touch events into the UI tree. */
 export function createInput(platform, getRoot, getCanvas) {
+  // 合成指针事件共用一个 pointerId：游戏在 pointerdown 记下它，并在
+  // pointermove/up/cancel 上按 id 过滤；缺字段会让松手链静默失效（PAT-32）。
+  const POINTER_ID = 1;
   let hovered = null;
   let pressed = null;
   let pressedClass = null;
@@ -360,6 +363,7 @@ export function createInput(platform, getRoot, getCanvas) {
         // 开头的）。缺了它所有指针处理都会在第一个判断处静默退出。
         button: 0,
         buttons: 1,
+        pointerId: POINTER_ID,
         pointerType: 'mouse',
         isPrimary: true,
         touches: event.touches,
@@ -402,6 +406,7 @@ export function createInput(platform, getRoot, getCanvas) {
             if (pressed) {
               pressed.dispatchEvent({
                 type: 'pointercancel', clientX: point.x, clientY: point.y,
+                pointerId: POINTER_ID, pointerType: 'mouse', isPrimary: true,
                 touches: event.touches, changedTouches: event.changedTouches, bubbles: true
               });
             }
@@ -432,6 +437,7 @@ export function createInput(platform, getRoot, getCanvas) {
     if (target) {
       target.dispatchEvent({
         type: 'pointermove', clientX: point.x, clientY: point.y,
+        pointerId: POINTER_ID, pointerType: 'mouse', isPrimary: true,
         touches: event.touches, changedTouches: event.changedTouches, bubbles: true
       });
     }
@@ -471,6 +477,8 @@ export function createInput(platform, getRoot, getCanvas) {
     if (target) {
       target.dispatchEvent({
         type: 'pointerup', clientX: point.x, clientY: point.y,
+        pointerId: POINTER_ID, pointerType: 'mouse', isPrimary: true,
+        button: 0, buttons: 0,
         touches: event.touches, changedTouches: event.changedTouches, bubbles: true
       });
       const moved = startPoint ? Math.hypot(point.x - startPoint.x, point.y - startPoint.y) : Infinity;
