@@ -75,7 +75,7 @@ v2（目标）:
 | 源头类 | 触发 | 记录 | 传播规则 |
 |---|---|---|---|
 | `Text` | `textContent`/文本节点写入、文本内容/字符步进变化 | `{kind:Text, node_id, text_id/rev}` | 影响自身行盒与最近 inline 格式化上下文；向上标记 inline/block 容器内容尺寸，直到 BFC/flex/grid item 边界 |
-| `Style` | 内联样式/class/属性选择器导致计算样式变化、动画值叠加 | `{kind:Style, node_id, style_id, changed_mask}` | 自节点 + 受影响后代（继承属性如 font/color/line-height；非继承只自身）。内核用 `changed_mask` 判断是否触及继承/布局属性，未触及布局的只标 paint 层（内核忽略） |
+| `Style` | 内联样式/class/属性选择器导致计算样式变化、动画值叠加 | `{kind:Style, node_id, style_id, changed_mask}`（`changed_mask` 仅 JS 审计/对拍，不入 wire） | 自节点 + 受影响后代（继承属性如 font/color/line-height；非继承只自身）。`changed_mask` 不入 wire：内核以旧/新 `CompiledStyle` 按下方位表权威计算 `diff_style(old, new)` 判定是否触及继承/布局属性；JS `InvalidationRecord.changed_mask` 仅 debug/审计对拍，不得作为内核跳过失效的依据；未触及布局的只标 paint 层（内核忽略） |
 | `Structure` | 节点插入/删除/移动、display:none 切换、order 变化 | `{kind:Structure, parent_id, child_id(s), op}` | 父容器 + 祖先格式化上下文；被删子树从缓存与快照中清除；移动=旧父+新父 |
 | `Viewport` | 视口 resize/DPR/容器查询尺寸变化 | `{kind:Viewport, width, height, dpr}` | 全局根失效（container query 命中的祖先子树按容器尺寸键失效）；v2 仍保留全局 generation |
 
@@ -378,8 +378,9 @@ pub struct EquivalenceHarness { pub master_seed: u64, pub cases: u32, pub max_st
 - **I1**：Step2 新建 `src/layout/wasm-kernel.js` 作为唯一二进制 ABI/FrameId/resync/计时与 `__typoraKernelV2Probe` 收集层；`boot.js:328–357` 仅薄调用；§2/§7/§8 中 `wasm-kernel.js` 按新建模块理解。
 - **I5/I8/I9/I14**：采用内核跨会话 `TemplateCache`（不采用 JS WarmSeed blob）；输入头 flags `0x01=FRAME_WARM_TEMPLATE`、`0x02=FRAME_DISABLE_TEMPLATE`；Op `0x0D TemplateMark{node_id varint, template_id varint}`，warm Full 帧带 trailing template_marks 段；`0x0E` 保留；TemplateKey 的全字节/逐 bit 比较与 `constraintKey` 字段：`containing_width_bits, containing_height_bits, forced_w_bits?, forced_h_bits?, font_bits, root_font_bits, viewport_gen, container_size_bits?, float_env 规范字节, grid_track_bits?, engine_rev, font_metrics_rev, style_schema_rev`（u32；其中 `viewport_gen` 按 §11.4 纳入）；LRU 上限 512 条/2MB；输出 stats 已列 `template_*`。
 - **I7/I16/I17**：`TextMetricsRecord` 按已确认接口冻结（f32 原始 bits；`opt_mask` 按 v1 出现语义见 §11.4；`advances` varint count+f32[]；`width/ascent/descent/strutAscent/normalLineHeight?/naturalLineHeight?/xHeight/lineAscent/lineBoxHeight?/trimWidth?/firstLine?` + `FontMetricsRecord`）；`metricsRev` 与 `fontMetricsRev` 同计数器；TextId 为 JS 内容寻址分配的不透明 u32；`TextBatch.begin/prefetch/finalize` 两阶段钩子预留，`TextRegistry.preload(entries)` 接口冻结（实现按 Chief 挂起）；`text_offset` 与 LineBox `start/end` 单位见 §11.4。
-- **I11**：过渡开关 `__typoraKernelV2`（默认关；A2=true）/ `__typoraDisableKernelV2`（true 强制 v1，优先级更高；Step2d 后 A1=true）；预热/模板开关 `__typoraDisablePrewarm`/`__typoraDisableTemplateCache`；status=1/2 由 `wasm-kernel.js` 用同 tree_key/NodeId 发 Full 自愈（§7），保留上一帧不黑屏，重复 protocol_error 可按开关回退 v1。
+- **I11**：过渡开关 `__typoraKernelV2`（默认关；A2=true）/ `__typoraDisableKernelV2`（true 强制 v1，优先级更高；Step2d 后 A1=true）；预热/模板开关 `__typoraDisablePrewarm`/`__typoraDisableTemplateCache`；status=1/2 由 `wasm-kernel.js` 用同 tree_key/NodeId 发 Full 自愈（§7），保留上一帧不黑屏；**单帧最多自动重试 1 次，连续/重复 protocol_error 且 v1 可用则回退 v1 并记录**（可按开关控制）。
 - **I10/I12/I13/I15**：输出 `changed_boxes/changed_lines/removed_ids/full_snapshot` 契约与 JS 应用语义按 §7 固定；stats 字段只增不改；随机变异 `Step2bAcceptance` 64 例含 128 步满足 100+ 步；其余 I4/I6 映射与 §4/§7 一致（Style 无需 wire mask），无新增分歧。
+- **I2/I3（待确认标注，随 Step2a/Step2b 编码层确认）**：I2 分步节奏与 I3 `TreeMutationObserver` 同步写漏斗语义（compat 非仅浏览器 MO、`takeInvalidations()`/pending 计数、所有写入口清单、overflow 触发 Full 自愈）待确认；与 I4/I6/I10/I12/I13/I15 合为剩余八项待确认（I2/I3/I4/I6/I10/I12/I13/I15），不影响 §11.1 五项已冻结口径。
 
 ### 11.3 输出字节预算分歧 Chief 裁决（已冻结：保持固定必发）
 - **Chief 裁决（已冻结，保持固定必发）**：`BoxDelta` 固定必发 `node_id varint + flags u8 + rect[4] f32 + content[4] f32`，**永不按 flags 省略**；`flags` bit0=`RECT_CHANGED`、bit1=`CONTENT_CHANGED`，bits2..7 保留必须为 0。
