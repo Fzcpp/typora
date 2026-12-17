@@ -1,0 +1,300 @@
+#!/usr/bin/env node
+/**
+ * B17 路径枚举 → warm-manifest（schema: b17-warm-manifest-v1）生产者。
+ * 用法：node tools/emit-warm-manifest.mjs [--game clash-royale] [--site out/performance-fixtures/site] [--out tools/warm-manifests/clash-royale.json] [--viewport 390x844]
+ * 离线/CI 生成；预热器运行时只读 manifest、不重放点击。脚本只读遍历 __typora.root + 与 B17 相同的点击。
+ */
+import { createServer } from 'node:http';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const args = { game: 'clash-royale', site: 'out/performance-fixtures/site', out: 'tools/warm-manifests/clash-royale.json', viewport: '390x844', seed: 1592594996 };
+for (let i = 2; i < process.argv.length; i += 1) {
+  const a = process.argv[i];
+  if (a === '--game') args.game = process.argv[++i];
+  else if (a === '--site') args.site = process.argv[++i];
+  else if (a === '--out') args.out = process.argv[++i];
+  else if (a === '--viewport') args.viewport = process.argv[++i];
+  else if (a === '--seed') args.seed = Number(process.argv[++i]) || args.seed;
+}
+const site = path.resolve(root, args.site);
+const outFile = path.resolve(root, args.out);
+const game = args.game;
+const [width, height] = args.viewport.split('x').map((n) => Number(n));
+if (!(width > 0 && height > 0)) { console.error('bad --viewport'); process.exit(2); }
+const pagePath = path.join(site, 'typora', game, 'index.html');
+if (!existsSync(pagePath)) { console.error('[warm-manifest] missing built page: ' + pagePath + ' (run node tools/prepare-performance.mjs battle)'); process.exit(2); }
+const requireFromRoot = createRequire(path.join(root, 'package.json'));
+const { chromium } = requireFromRoot('playwright');
+const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary', '.mp3': 'audio/mpeg' };
+const server = createServer((request, response) => {
+  let url = decodeURIComponent(String(request.url || '/').split('?')[0]);
+  if (url.endsWith('/')) url += 'index.html';
+  const file = path.join(site, url);
+  if (!file.startsWith(site + path.sep) || !existsSync(file) || statSync(file).isDirectory()) { response.statusCode = 404; response.end('not found'); return; }
+  response.setHeader('content-type', mime[path.extname(file)] || 'application/octet-stream');
+  response.end(readFileSync(file));
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
+const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+const pageErrors = [];
+page.on('pageerror', (err) => pageErrors.push(String(err && err.message ? err.message : err)));
+await page.addInitScript(({ s }) => {
+  let state = s >>> 0;
+  Math.random = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 0x100000000; };
+  try { Object.defineProperty(globalThis, '__typoraDisablePrewarm', { value: true, configurable: true, writable: true }); } catch { globalThis.__typoraDisablePrewarm = true; }
+}, { s: args.seed });
+
+const docExpr = "((globalThis.__typora && globalThis.__typora.dom && globalThis.__typora.dom.window && globalThis.__typora.dom.window.document) || document)";
+const waitVisible = async (selector, timeout = 20000) => {
+  await page.waitForFunction(({ sel, expr }) => { const d = eval(expr); const el = d.querySelector(sel); return !!el && !el.hidden; }, { sel: selector, expr: docExpr }, { timeout });
+};
+const waitHidden = async (selector, timeout = 10000) => {
+  await page.waitForFunction(({ sel, expr }) => { const d = eval(expr); const el = d.querySelector(sel); return !el || el.hidden; }, { sel: selector, expr: docExpr }, { timeout });
+};
+const clickSel = async (selector) => {
+  const ok = await page.evaluate(({ sel, expr }) => { const d = eval(expr); const el = d.querySelector(sel); if (!el) return false; el.dispatchEvent({ type: 'click', bubbles: true }); return true; }, { sel: selector, expr: docExpr });
+  if (!ok) throw new Error('click target missing: ' + selector);
+};
+
+await page.goto('http://127.0.0.1:' + server.address().port + '/typora/' + game + '/index.html', { waitUntil: 'load' });
+await page.waitForFunction(() => globalThis.__typora && globalThis.__typora.lastFrame, null, { timeout: 60000 });
+await waitVisible('#screen-title', 120000);
+await page.waitForTimeout(400);
+
+const STYLE_KEYS = [
+  'display', 'visibility', 'whiteSpace',
+  'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing',
+  'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'textTransform',
+  'color', 'backgroundColor', 'backgroundImage', 'backgroundClip', 'background',
+  'WebkitTextFillColor', 'webkitTextFillColor', 'textFillColor',
+  'WebkitTextStrokeWidth', 'webkitTextStrokeWidth', 'WebkitTextStrokeColor', 'webkitTextStrokeColor', 'textStroke',
+  'textShadow', 'textDecorationLine', 'textDecorationColor', 'textDecorationThickness', 'textUnderlineOffset'
+];
+
+const capturedStates = [];
+const manifest = {
+  schema: 'b17-warm-manifest-v1', game, generatedAt: new Date().toISOString(), seed: args.seed,
+  viewports: [[width, height]],
+  paths: [{ id: 'main', steps: ['title-loaded', 'open-help', 'open-settings', 'open-deck', 'enter-battle', 'battle-pause', 'battle-sample'] }],
+  styles: {}, states: [],
+  charsets: { digits: '0-9', symbols: [], cjk: [], latin: [] },
+  formats: ['m:ss', '×N', 'N/M', 'N.N', '+N', 'N%', '0-10'],
+  dynamicStyles: [], assets: { icons: [], images: [], backgrounds: [] },
+  programs: ['rect', 'backdrop', 'glyph', 'glyph-sdf'],
+};
+const allDynamic = new Set(); const allSymbols = new Set([':', '×', '/', '%', '+', '·', '♛', '←', '!']); const allCjk = new Set(); const allLatin = new Set(); const allAssets = new Set();
+const globalStyleByJson = new Map(); let globalStyleSeq = 0;
+
+const captureState = async (id, step, rootSelector) => {
+  const data = await page.evaluate(({ id, step, rootSelector, viewport, styleKeys }) => {
+    const rootNode = globalThis.__typora && globalThis.__typora.root;
+    if (!rootNode) return { error: 'no __typora.root' };
+    const styles = {}; const refByKey = new Map(); let seq = 0;
+    const dynamicStyles = new Set(); const texts = []; const textSeen = new Set(); const textByKey = new Map();
+    const symbols = new Set(); const cjk = new Set(); const latin = new Set(); const assets = new Set(); const snap = [];
+    let snapRoot = null;
+    const safeVal = (v) => {
+      if (v == null || v === '') return undefined;
+      const t = typeof v;
+      if (t === 'number' || t === 'string' || t === 'boolean') return v;
+      if (t === 'object') { try { const s = JSON.stringify(v); return s.length <= 4000 ? JSON.parse(s) : undefined; } catch { return undefined; } }
+      return undefined;
+    };
+    const makeStyle = (raw, parentFontPx) => {
+      const subset = {};
+      for (const k of styleKeys) { const v = safeVal(raw && raw[k]); if (v != null) subset[k] = v; }
+      subset.parentFontPx = parentFontPx;
+      const key = JSON.stringify(subset);
+      if (refByKey.has(key)) return refByKey.get(key);
+      const ref = 's' + (++seq); refByKey.set(key, ref); styles[ref] = subset; return ref;
+    };
+    const sigOf = (st) => [st.fontFamily || '', st.fontSize || '', st.fontWeight || '', st.fontStyle || '', st.lineHeight || '', st.letterSpacing || ''].join('|');
+    const fontOf = (st) => (st.fontStyle && st.fontStyle !== 'normal' ? String(st.fontStyle) + ' ' : '') + String(st.fontWeight || '400') + ' ' + String(st.fontSize || '16px') + ' ' + String(st.fontFamily || 'sans-serif');
+    const dynamicIds = /^(timer|elixir-count|elixir-rate|player-crowns|enemy-crowns|phase-label|countdown|deck-count|avg-cost|collection-count|gold|title-avg|title-deck-count|player-level|player-winrate|stat-games|stat-record|stat-streak|result-stats|result-crowns|result-title|result-reason)$/i;
+    const rectOf = (node) => {
+      try {
+        if (node && typeof node.getBoundingClientRect === 'function') {
+          const r = node.getBoundingClientRect();
+          if (r && Number.isFinite(r.left) && Number.isFinite(r.top) && Number.isFinite(r.right) && Number.isFinite(r.bottom)) return r;
+        }
+      } catch { /* ignore */ }
+      const l = node && node.layout;
+      if (l && Number.isFinite(l.x) && Number.isFinite(l.y)) return { left: l.x, top: l.y, right: l.x + (Number(l.w) || 0), bottom: l.y + (Number(l.h) || 0), width: Number(l.w) || 0, height: Number(l.h) || 0 };
+      return null;
+    };
+    const intersectRect = (a, b) => {
+      if (!a) return b;
+      if (!b) return a;
+      const left = Math.max(a.left, b.left); const top = Math.max(a.top, b.top);
+      const right = Math.min(a.right, b.right); const bottom = Math.min(a.bottom, b.bottom);
+      return { left, top, right, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+    };
+    const clipsOverflow = (computed) => {
+      if (!computed) return false;
+      const ok = (v) => /^(hidden|clip|auto|scroll|overlay)$/i.test(String(v || '').trim());
+      return ok(computed.overflowX) || ok(computed.overflowY) || ok(computed.overflow);
+    };
+    const resolvePxToken = (raw, parentPx) => {
+      const t = String(raw == null ? '' : raw).trim();
+      if (!t) return null;
+      if (/^-?[\d.]+px$/i.test(t)) return Number.parseFloat(t);
+      if (/^-?[\d.]+rem$/i.test(t)) return Number.parseFloat(t) * 16;
+      if (/^-?[\d.]+em$/i.test(t)) return Number.parseFloat(t) * parentPx;
+      if (/^-?[\d.]+%$/.test(t)) return (Number.parseFloat(t) / 100) * parentPx;
+      if (/^-?[\d.]+$/i.test(t)) return Number.parseFloat(t);
+      if (/^-?[\d.]+vw$/i.test(t)) return (Number.parseFloat(t) / 100) * viewport[0];
+      if (/^-?[\d.]+vh$/i.test(t)) return (Number.parseFloat(t) / 100) * viewport[1];
+      return null;
+    };
+    const fontSizePxOf = (value, parentPx) => {
+      const t = String(value == null ? '' : value).trim();
+      if (!t) return parentPx;
+      const mc = /^clamp\((.+)\)$/i.exec(t);
+      if (mc) {
+        const parts = mc[1].split(',').map((s) => resolvePxToken(s.trim(), parentPx));
+        if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) return Math.min(Math.max(parts[0], parts[1]), parts[2]);
+      }
+      const n = resolvePxToken(t, parentPx);
+      return Number.isFinite(n) && n > 0 ? n : parentPx;
+    };
+    const walk = (node, visible, parentFontPx, clip) => {
+      if (!node || typeof node !== 'object' || node.nodeType !== 1) return;
+      const computed = node._computed || null;
+      const display = computed ? String(computed.display || '') : '';
+      const visibility = computed ? String(computed.visibility || 'visible') : 'visible';
+      const hiddenFlag = node.hidden === true || (node.attrs && node.attrs.hidden != null);
+      const box = rectOf(node);
+      const boxOk = !!box && box.width > 0.01 && box.height > 0.01;
+      const inClip = !boxOk || !clip || (box.right > clip.left && box.left < clip.right && box.bottom > clip.top && box.top < clip.bottom);
+      const vis = visible && !hiddenFlag && display !== 'none' && visibility !== 'hidden';
+      const onScreen = vis && inClip;
+      const ownFont = computed ? fontSizePxOf(computed.fontSize, parentFontPx) : parentFontPx;
+      let childClip = clip;
+      if (vis && boxOk && computed && clipsOverflow(computed)) childClip = intersectRect(clip, box);
+      if (vis && computed) {
+        const styleRef = makeStyle(computed, parentFontPx);
+        const nodeId = String(node.id || '');
+        const cls = Array.from(node._classes || []).join(' ');
+        const parts = [];
+        for (const kid of node._children || []) {
+          if (!kid) continue;
+          const isText = kid.nodeType === 3 || kid.tagName === '#TEXT' || kid.tag === '#text';
+          if (!isText) continue;
+          const raw = kid._text != null ? kid._text : (kid.nodeValue != null ? kid.nodeValue : (kid.textContent != null ? kid.textContent : ''));
+          const text = String(raw == null ? '' : raw);
+          if (!text) continue;
+          parts.push(text);
+          const key = styleRef + '\u0000' + text;
+          if (!textSeen.has(key)) {
+            textSeen.add(key);
+            const entry = { sample: text, styleRef, styleSig: sigOf(computed), font: fontOf(computed), lineHeight: computed.lineHeight != null ? String(computed.lineHeight) : 'normal', role: nodeId || cls.split(/\s+/)[0] || 'text', onScreen };
+            texts.push(entry); textByKey.set(key, entry);
+          } else if (onScreen) {
+            const entry = textByKey.get(key);
+            if (entry) entry.onScreen = true;
+          }
+          if (dynamicIds.test(nodeId) || /^\s*\d+:\d+\s*$/.test(text)) dynamicStyles.add(styleRef);
+          for (const ch of Array.from(text)) {
+            if (/[\u4e00-\u9fff]/.test(ch)) { if (cjk.size < 140) cjk.add(ch); }
+            else if (/[A-Za-z]/.test(ch)) { if (latin.size < 80) latin.add(ch); }
+            else if (/[:×/%+·♛←!\-.,]/.test(ch)) symbols.add(ch);
+          }
+        }
+        if (parts.length > 1) {
+          const combined = parts.join('');
+          const key = styleRef + '\u0000' + combined;
+          if (combined.trim() && !textSeen.has(key)) { textSeen.add(key); texts.push({ sample: combined, styleRef, styleSig: sigOf(computed), font: fontOf(computed), lineHeight: computed.lineHeight != null ? String(computed.lineHeight) : 'normal', role: (nodeId || 'combined') + ':joined', onScreen }); }
+        }
+        for (const cssKey of ['backgroundImage', 'background']) {
+          const v = computed[cssKey];
+          if (typeof v === 'string') for (const m of v.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g)) { const u = String(m[1] || '').trim(); if (u && assets.size < 50) assets.add(u.slice(0, 180)); }
+        }
+        if (rootSelector && ('#' + nodeId) === rootSelector && !snapRoot) snapRoot = node;
+      }
+      for (const kid of node._children || []) { if (!kid || kid._pseudo) continue; if (kid.nodeType === 1) walk(kid, vis, ownFont, childClip); }
+    };
+    const viewportClip = { left: 0, top: 0, right: viewport[0], bottom: viewport[1], width: viewport[0], height: viewport[1] };
+    walk(rootNode, true, 16, viewportClip);
+    const collectSnap = (node) => {
+      if (!node || snap.length >= 120 || node.nodeType !== 1) return;
+      const computed = node._computed || {};
+      if (String(computed.display || '') === 'none' || node.hidden === true) return;
+      const entry = { tag: String(node.tagName || 'div').toLowerCase() };
+      const id = String(node.id || ''); if (id) entry.id = id;
+      const cls = Array.from(node._classes || []).join(' '); if (cls) entry.class = cls;
+      let own = '';
+      for (const kid of node._children || []) if (kid && (kid.nodeType === 3 || kid.tagName === '#TEXT')) own += String(kid._text != null ? kid._text : (kid.textContent != null ? kid.textContent : ''));
+      if (own) entry.text = own.slice(0, 200);
+      snap.push(entry);
+      for (const kid of node._children || []) if (kid && kid.nodeType === 1 && !kid._pseudo) collectSnap(kid);
+    };
+    if (snapRoot) collectSnap(snapRoot);
+    return { id, step, viewport, snapshot: { rootSelector, dom: snap }, texts, containers: [], dynamicTexts: dynamicStyles.size ? [{ family: 'digits', format: '0-10' }, { family: 'timer', format: 'm:ss' }] : [], styles, dynamicStyles: Array.from(dynamicStyles), symbols: Array.from(symbols), cjk: Array.from(cjk), latin: Array.from(latin), assets: Array.from(assets) };
+  }, { id, step, rootSelector, viewport: [width, height], styleKeys: STYLE_KEYS });
+  if (data.error) throw new Error(data.error);
+  const refMap = new Map();
+  for (const [localRef, styleObj] of Object.entries(data.styles || {})) {
+    const json = JSON.stringify(styleObj);
+    let globalRef = globalStyleByJson.get(json);
+    if (!globalRef) { globalRef = 's' + (++globalStyleSeq); globalStyleByJson.set(json, globalRef); manifest.styles[globalRef] = styleObj; }
+    refMap.set(localRef, globalRef);
+  }
+  const mapRef = (value) => refMap.get(String(value)) || String(value);
+  const remappedTexts = (data.texts || []).map((entry) => ({ ...entry, styleRef: mapRef(entry.styleRef) }));
+  const remappedDynamic = (data.dynamicStyles || []).map(mapRef);
+  manifest.states.push({ id, step, viewport: [width, height], snapshot: data.snapshot, texts: remappedTexts, containers: data.containers, dynamicTexts: data.dynamicTexts });
+  for (const rr of remappedDynamic) allDynamic.add(rr);
+  for (const s of data.symbols || []) allSymbols.add(s);
+  for (const c of data.cjk || []) allCjk.add(c);
+  for (const l of data.latin || []) allLatin.add(l);
+  for (const a of data.assets || []) allAssets.add(a);
+  capturedStates.push({ id, texts: data.texts.length, styles: Object.keys(data.styles).length, snap: data.snapshot.dom.length });
+  return data;
+};
+
+try {
+  await captureState('title', 'title-loaded', '#screen-title');
+  await clickSel('[data-action="help"]'); await waitVisible('#screen-help'); await page.waitForTimeout(200);
+  await captureState('help', 'open-help', '#screen-help');
+  await clickSel('#screen-help [data-back]'); await waitVisible('#screen-title'); await page.waitForTimeout(150);
+  await clickSel('[data-action="settings"]'); await waitVisible('#screen-settings'); await page.waitForTimeout(200);
+  await captureState('settings', 'open-settings', '#screen-settings');
+  await clickSel('#screen-settings [data-back]'); await waitVisible('#screen-title'); await page.waitForTimeout(150);
+  await clickSel('[data-action="play"]'); await waitVisible('#screen-deck'); await page.waitForTimeout(300);
+  await captureState('deck', 'open-deck', '#screen-deck');
+  await clickSel('#start-battle'); await waitVisible('#screen-battle'); await page.waitForTimeout(650);
+  await captureState('battle', 'enter-battle', '#screen-battle');
+  const paused = await page.evaluate(({ expr }) => { const d = eval(expr); const el = d.querySelector('#pause-btn'); if (!el) return false; el.dispatchEvent({ type: 'click', bubbles: true }); return true; }, { expr: docExpr });
+  if (paused) {
+    try { await waitVisible('#pause-modal', 3000); await page.waitForTimeout(200); await captureState('battle-pause', 'battle-pause', '#pause-modal'); await clickSel('#resume-btn'); await waitHidden('#pause-modal', 5000); } catch { /* pause optional */ }
+  }
+  await page.waitForTimeout(1200);
+  await captureState('battle-sample', 'battle-sample', '#screen-battle');
+} catch (e) {
+  console.error('[warm-manifest] state capture failed:', e && e.message ? e.message : e);
+  console.error('[warm-manifest] captured so far:', JSON.stringify(capturedStates));
+  await browser.close(); server.close(); process.exit(1);
+}
+
+manifest.charsets.symbols = Array.from(allSymbols).slice(0, 20);
+manifest.charsets.cjk = Array.from(allCjk).slice(0, 160);
+manifest.charsets.latin = Array.from(allLatin).slice(0, 80);
+manifest.dynamicStyles = Array.from(allDynamic);
+manifest.assets.backgrounds = Array.from(allAssets);
+const json = JSON.stringify(manifest);
+mkdirSync(path.dirname(outFile), { recursive: true });
+writeFileSync(outFile, json + '\n', 'utf8');
+const report = {
+  out: outFile, bytes: Buffer.byteLength(json, 'utf8'), states: manifest.states.length,
+  texts: manifest.states.reduce((n, st) => n + st.texts.length, 0), styles: Object.keys(manifest.styles).length,
+  dynamicStyles: manifest.dynamicStyles.length, pageErrors,
+  perState: manifest.states.map((st) => ({ id: st.id, texts: st.texts.length, snap: st.snapshot.dom.length })),
+};
+console.log('[warm-manifest] ' + JSON.stringify(report));
+await browser.close();
+server.close();

@@ -69,6 +69,8 @@ for (const game of games) {
   console.log(`[perf-fixtures] build ${game}`);
   const result = spawnSync(process.execPath, args, { cwd: root, env: process.env, stdio: 'inherit' });
   if (result.status !== 0) process.exit(result.status || 1);
+  const warmManifest = path.join(root, 'tools', 'warm-manifests', game + '.json');
+  if (existsSync(warmManifest)) copyFileSync(warmManifest, path.join(desktopTarget, 'warm-manifest.json'));
 }
 
 if (tier === 'fast' || tier === 'render') {
