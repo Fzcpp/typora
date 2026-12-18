@@ -190,3 +190,189 @@ test('invalidateFontMetrics：metricsRev 0→1 清空 L2 批缓存，事件/reas
   measure.invalidateFontMetrics('after-unsubscribe');
   assert.equal(events.length, 2, 'unsubscribe 后不再收到通知');
 });
+
+function a2CountedStyle(counter, stretchValue, extra = {}) {
+  const style = { ...FAKE_TEXT_BASE_STYLE, fontSize: '14px', lineHeight: '20px', ...extra };
+  Object.defineProperty(style, 'fontStretch', {
+    enumerable: false,
+    configurable: true,
+    get() {
+      counter.reads += 1;
+      return typeof stretchValue === 'function' ? stretchValue() : stretchValue;
+    },
+  });
+  return style;
+}
+function a2PlainStyle(stretchValue = '100%', extra = {}) {
+  return { ...FAKE_TEXT_BASE_STYLE, fontSize: '14px', lineHeight: '20px', fontStretch: stretchValue, ...extra };
+}
+function a2RunBatch(measure, requests) {
+  const phase1 = measure.beginMeasureBatch(requests);
+  const phase2 = measure.prefetchMeasureBatch(phase1.misses);
+  const phase3 = measure.finalizeMeasureBatch(phase1.misses);
+  return { phase1, phase2, phase3 };
+}
+
+test('A2：批内签名复用计数与直接测宽等价（单请求/同对象多请求/不同签名）', () => {
+  const counter = { reads: 0 };
+  const styleA = a2CountedStyle(counter, '100%');
+
+  const measure1 = createTextMeasure();
+  const ref1 = createTextMeasure();
+  const ref1Metrics = ref1.measure(a2PlainStyle('100%'), '2:58', null, {});
+  const ref1Adv = ref1.advances(a2PlainStyle('100%'), '2:58', null, {});
+  counter.reads = 0;
+  const single = a2RunBatch(measure1, [{ requestId: 't1', style: styleA, text: '2:58', node: null, options: {} }]);
+  assert.equal(counter.reads, 1, '单请求批内签名应只算 1 次（基线 7→1）');
+  assert.equal(single.phase3.length, 1);
+  assert.equal(JSON.stringify(single.phase3[0].metrics), JSON.stringify(ref1Metrics));
+  assert.deepEqual(single.phase3[0].advances, ref1Adv);
+
+  const measure2 = createTextMeasure();
+  const ref2 = createTextMeasure();
+  const texts = ['2:58', '12:59'];
+  const refs2 = texts.map((text) => ({
+    metrics: ref2.measure(a2PlainStyle('100%'), text, null, {}),
+    advances: ref2.advances(a2PlainStyle('100%'), text, null, {}),
+  }));
+  counter.reads = 0;
+  const dual = a2RunBatch(measure2, texts.map((text, index) => ({
+    requestId: 'd' + index, style: styleA, text, node: null, options: {},
+  })));
+  assert.equal(counter.reads, 1, '同一 style 对象多请求批内只应算 1 次签名（基线 15→1）');
+  assert.equal(dual.phase3.length, 2);
+  assert.equal(dual.phase3[0].fontSigId, dual.phase3[1].fontSigId);
+  for (let index = 0; index < texts.length; index += 1) {
+    assert.equal(JSON.stringify(dual.phase3[index].metrics), JSON.stringify(refs2[index].metrics), 'metrics ' + texts[index]);
+    assert.deepEqual(dual.phase3[index].advances, refs2[index].advances, 'advances ' + texts[index]);
+  }
+
+  const counterB = { reads: 0 };
+  const styleB = a2CountedStyle(counterB, '125%', { fontSize: '20px' });
+  const measure3 = createTextMeasure();
+  const ref3 = createTextMeasure();
+  const ref3MetricsA = ref3.measure(a2PlainStyle('100%'), 'same', null, {});
+  const ref3MetricsB = ref3.measure(a2PlainStyle('125%', { fontSize: '20px' }), 'same', null, {});
+  counter.reads = 0;
+  counterB.reads = 0;
+  const mixed = a2RunBatch(measure3, [
+    { requestId: 'm1', style: styleA, text: 'same', node: null, options: {} },
+    { requestId: 'm2', style: styleB, text: 'same', node: null, options: {} },
+  ]);
+  assert.equal(counter.reads + counterB.reads, 2, '两个不同签名各算 1 次，不得串扰复用');
+  assert.equal(mixed.phase3.length, 2);
+  assert.notEqual(mixed.phase3[0].fontSigId, mixed.phase3[1].fontSigId);
+  assert.equal(JSON.stringify(mixed.phase3[0].metrics), JSON.stringify(ref3MetricsA));
+  assert.equal(JSON.stringify(mixed.phase3[1].metrics), JSON.stringify(ref3MetricsB));
+});
+
+test('A2：styleProbe/textTransform/host 非空/禁用路径等价，invalidate/clear/样式变更后重算', () => {
+  const runCompare = (label, style, counter, text, options, node, refStyle) => {
+    const measure = createTextMeasure();
+    const ref = createTextMeasure();
+    const before = counter ? counter.reads : 0;
+    const out = a2RunBatch(measure, [{ requestId: label, style, text, node, options }]);
+    const reads = counter ? counter.reads - before : null;
+    const expectedMetrics = ref.measure(refStyle, text, node, options);
+    const expectedAdvances = ref.advances(refStyle, text, node, options);
+    assert.equal(JSON.stringify(out.phase3[0].metrics), JSON.stringify(expectedMetrics), label + ' metrics');
+    assert.deepEqual(out.phase3[0].advances, expectedAdvances, label + ' advances');
+    return reads;
+  };
+
+  // styleProbe 的 probeStyleKey 本身会读取所有 font 长属性（含 fontStretch），
+  // 因此该分支只断言等价，不把 getter 次数冒充签名计数。
+  const styleProbeStyle = a2CountedStyle({ reads: 0 }, '100%');
+  runCompare('styleProbe', styleProbeStyle, null, 'Hello', { styleProbe: true }, null, a2PlainStyle('100%'));
+
+  const c2 = { reads: 0 };
+  const transformStyle = a2CountedStyle(c2, '100%', { textTransform: 'uppercase' });
+  assert.equal(runCompare('textTransform', transformStyle, c2, 'abc', {}, null, a2PlainStyle('100%', { textTransform: 'uppercase' })), 1);
+
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  try {
+    const c3 = { reads: 0 };
+    const hostStyle = a2CountedStyle(c3, '100%');
+    assert.equal(runCompare('host', hostStyle, c3, 'Hello', {}, { host }, a2PlainStyle('100%')), 1);
+  } finally {
+    try { host.remove(); } catch { /* ignore */ }
+  }
+
+  globalThis.__typoraDisableShapingCache = true;
+  try {
+    const c4 = { reads: 0 };
+    const disabledCacheStyle = a2CountedStyle(c4, '100%');
+    assert.equal(runCompare('disableShapingCache', disabledCacheStyle, c4, '2:58', {}, null, a2PlainStyle('100%')), 1);
+  } finally {
+    delete globalThis.__typoraDisableShapingCache;
+  }
+
+  globalThis.__typoraDisableFontSignatureV2 = true;
+  try {
+    const c5 = { reads: 0 };
+    const disabledSigStyle = a2CountedStyle(c5, '100%');
+    runCompare('disableFontSignatureV2', disabledSigStyle, c5, 'Hello', {}, null, a2PlainStyle('100%'));
+  } finally {
+    delete globalThis.__typoraDisableFontSignatureV2;
+  }
+
+  const invCounter = { reads: 0 };
+  let stretchValue = '100%';
+  const mutableStyle = a2CountedStyle(invCounter, () => stretchValue);
+  const measure = createTextMeasure();
+  const req = { requestId: 'inv', style: mutableStyle, text: '2:58', node: null, options: {} };
+  invCounter.reads = 0;
+  const first = a2RunBatch(measure, [req]);
+  assert.equal(invCounter.reads, 1);
+  assert.equal(first.phase3[0].metricsRev, 0);
+  const firstMetrics = JSON.stringify(first.phase3[0].metrics);
+  const firstAdvances = first.phase3[0].advances.slice();
+  const firstSigId = first.phase3[0].fontSigId;
+
+  const inv = measure.invalidateFontMetrics('a2-invalidate');
+  assert.equal(inv.metricsRev, 1);
+  assert.equal(measure.getMetricsRev(), 1);
+  invCounter.reads = 0;
+  const second = a2RunBatch(measure, [req]);
+  assert.equal(invCounter.reads, 1, 'invalidateFontMetrics 后新批必须重算 meta');
+  assert.equal(second.phase3[0].metricsRev, 1);
+  assert.equal(second.phase3[0].fontSigId, firstSigId);
+  assert.equal(JSON.stringify(second.phase3[0].metrics), firstMetrics, 'invalidate 后数值等价');
+  assert.deepEqual(second.phase3[0].advances, firstAdvances);
+
+  stretchValue = '125%';
+  invCounter.reads = 0;
+  const third = a2RunBatch(measure, [req]);
+  assert.equal(invCounter.reads, 1, '跨批样式变更后必须重新计算 meta');
+  assert.notEqual(third.phase3[0].fontSigId, second.phase3[0].fontSigId, 'fontStretch 变化必须得到不同 fontSigId');
+  const refAfter = createTextMeasure();
+  assert.equal(JSON.stringify(third.phase3[0].metrics), JSON.stringify(refAfter.measure(a2PlainStyle('125%'), '2:58', null, {})));
+
+  measure.clear();
+  assert.equal(measure.getMetricsRev(), 2);
+  invCounter.reads = 0;
+  const fourth = a2RunBatch(measure, [req]);
+  assert.equal(invCounter.reads, 1, 'clear 后新批必须重算 meta');
+  assert.equal(fourth.phase3[0].metricsRev, 2);
+  assert.deepEqual(fourth.phase3[0].advances, third.phase3[0].advances);
+});
+
+test('A2：非法 fontSig 被拒绝并回退 styleMetaOf，输出与直接测宽一致', () => {
+  const counter = { reads: 0 };
+  const style = a2CountedStyle(counter, '100%');
+  const measure = createTextMeasure();
+  const req = { requestId: 'bad-sig', style, text: '2:58', node: null, options: {} };
+  Object.defineProperty(req, 'fontSig', {
+    value: { key: 'bogus' },
+    enumerable: false,
+    configurable: true,
+  });
+  counter.reads = 0;
+  const out = a2RunBatch(measure, [req]);
+  assert.equal(counter.reads, 1, '非法 fontSig 应回退 styleMetaOf 且批内只算 1 次');
+  const ref = createTextMeasure();
+  const plain = a2PlainStyle('100%');
+  assert.equal(JSON.stringify(out.phase3[0].metrics), JSON.stringify(ref.measure(plain, '2:58', null, {})));
+  assert.deepEqual(out.phase3[0].advances, ref.advances(plain, '2:58', null, {}));
+});

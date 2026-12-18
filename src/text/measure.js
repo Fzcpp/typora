@@ -124,6 +124,27 @@ const styleMetaOf = (style) => {
   };
 };
 
+// A2-plus：只接受 measure.fontSignatureOf / TextBatch meta 透传的完整规范签名，
+// 字段不全或关闭 V2 签名时返回 null，调用方回退 styleMetaOf。
+const metaFromPrecomputedSignature = (fontSig) => {
+  if (globalThis.__typoraDisableFontSignatureV2 === true) return null;
+  if (!fontSig || typeof fontSig !== "object") return null;
+  if (typeof fontSig.key !== "string" || typeof fontSig.fontString !== "string"
+    || typeof fontSig.letterSpacingCss !== "string" || typeof fontSig.wordSpacingCss !== "string"
+    || !fontSig.variant || typeof fontSig.variant !== "object"
+    || !fontSig.fields || typeof fontSig.fields !== "object"
+    || !fontSig.tags || typeof fontSig.tags !== "object") return null;
+  return {
+    enabled: true,
+    font: fontSig.fontString,
+    spacing: fontSig.letterSpacingCss,
+    variant: fontSig.variant,
+    wordSpacing: fontSig.wordSpacingCss,
+    key: fontSig.key,
+    sig: fontSig,
+  };
+};
+
 /**
  * @param {{ sample?: string }} [options] 探针文本（默认带一个 CJK 字）
  */
@@ -152,6 +173,8 @@ export function createTextMeasure(options = {}) {
   let metricsRev = 0;
   let fontMetricsRev = 0;
   let lastVariantKey = null;
+  // A2：单个同步批内复用 meta/sig（键是本次批的 miss/request 对象，批结束自然回收）。
+  let batchMeta = new WeakMap();
   // 所有 canvas 测量统一走共享 MeasureSurface（含 ctx 计数/耗时与 font switch 缓存）。
   const ctx = {
     measureText(value) {
@@ -664,10 +687,10 @@ export function createTextMeasure(options = {}) {
     return { record, hit: false };
   };
 
-  const runsAllCachedForValue = (fontSigId, style, value) => {
+  const runsAllCachedForValue = (fontSigId, style, value, precomputedSig = null) => {
     if (!value) return false;
     if (!shapingCache.run.entries && !shapingCache.fontMetrics.entries) return false;
-    const runs = segmentShapingRuns(style || {}, value);
+    const runs = segmentShapingRuns(style || {}, value, precomputedSig);
     if (!runs.length) return false;
     if (runs.length === 1 && runs[0].kind === "fallback") return shapingCache.run.has(fontSigId, runs[0].text);
     return runs.every((run) => {
@@ -757,7 +780,7 @@ export function createTextMeasure(options = {}) {
     const probeMissDelta = profiler.data.probe.misses - probeMissBefore;
     const ctxCallsDelta = profiler.data.ctx.measureTextCalls - ctxCallsBefore;
     const allRunsCached = probeMissDelta === 0 && !fontMetricsMiss
-      && runsAllCachedForValue(fontSigId, sourceStyle, value);
+      && runsAllCachedForValue(fontSigId, sourceStyle, value, meta.sig || null);
     if (probeMissDelta === 0 && !fontMetricsMiss && allRunsCached) {
       profiler.noteNodeAssemblyMiss();
     } else if (probeMissDelta > 0 || fontMetricsMiss || ctxCallsDelta > 0) {
@@ -781,7 +804,7 @@ export function createTextMeasure(options = {}) {
     const ctxCallsBefore = profiler.data.ctx.measureTextCalls;
     const runMissBefore = profiler.data.run.misses;
     const glyphMissBefore = profiler.data.glyphAdvance.misses;
-    const runs = segmentShapingRuns(sourceStyle, value);
+    const runs = segmentShapingRuns(sourceStyle, value, meta.sig || null);
     const drawn = runs.map((run) => run.text).join("");
     const scalarCount = Array.from(drawn).length;
     const wholeFallback = runs.length === 1 && runs[0].kind === "fallback";
@@ -856,7 +879,7 @@ export function createTextMeasure(options = {}) {
   const warmRunsForText = (styleObj, text, meta, reg, stats) => {
     const value = text == null ? "" : String(text);
     if (!value || !value.trim()) return;
-    const runs = segmentShapingRuns(styleObj, value);
+    const runs = segmentShapingRuns(styleObj, value, meta.sig || null);
     const drawn = runs.map((run) => run.text).join("");
     if (runs.length === 1 && runs[0].kind === "fallback") {
       if (runs[0].reason !== "empty") stats.splitFallbacks += 1;
@@ -986,11 +1009,11 @@ export function createTextMeasure(options = {}) {
    * 量一段文本（text 为空时只给字体度量）。
    * @returns {{width:number, ascent:number, descent:number, strutAscent:number, normalLineHeight:number, xHeight:number, trimWidth:number, spaceWidth:number}}
    */
-  const measure = (style, text, node, options = {}) => {
+  const measureWithMeta = (style, text, node, options = {}, metaOverride = null) => {
     const host = node && node.host ? node.host : null;
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const meta = styleMetaOf(style || {});
+    const meta = metaOverride || styleMetaOf(style || {});
     if (newPathEnabled(host)) {
       return measureHostlessCached(style, text, node, options, meta, probeStyle, styleTag);
     }
@@ -1105,6 +1128,7 @@ export function createTextMeasure(options = {}) {
     cache.set(key, result);
     return result;
   };
+  const measure = (style, text, node, options = {}) => measureWithMeta(style, text, node, options, styleMetaOf(style || {}));
 
   /**
    * 按布局量一段文字：宽度 + 逐字符步进（同一宿主、同一字体上下文）。
@@ -1168,11 +1192,11 @@ export function createTextMeasure(options = {}) {
    * 逐字符步进（每个码点一个数）：断行只要它，内核不碰字体。
    * 按码点算前缀宽再取差，各行加回去就是整段宽，不会一路上累积误差。
    */
-  const advances = (style, text, node, options = {}) => {
+  const advancesWithMeta = (style, text, node, options = {}, metaOverride = null) => {
     const host = node && node.host ? node.host : null;
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const meta = styleMetaOf(style || {});
+    const meta = metaOverride || styleMetaOf(style || {});
     if (newPathEnabled(host)) {
       return advancesHostlessCached(style, text, node, options, meta, probeStyle, styleTag);
     }
@@ -1209,6 +1233,7 @@ export function createTextMeasure(options = {}) {
     cache.set(key, out);
     return out;
   };
+  const advances = (style, text, node, options = {}) => advancesWithMeta(style, text, node, options, styleMetaOf(style || {}));
 
   // ---- B15 Gate 2 Stage 1：DOM 探针批量化（仅 host 为空的浏览器运行时路径） ----
   // 与 probe/probeLine/probePair 共用同一个 probes Map 与同一套键格式（不改缓存键与数值）；
@@ -1382,7 +1407,11 @@ export function createTextMeasure(options = {}) {
       const opts = request.options && typeof request.options === "object" ? request.options : {};
       const probeStyle = opts.styleProbe && typeof style === "object" ? style : null;
       const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-      const meta = styleMetaOf(style);
+      let meta = request && typeof request === "object" ? batchMeta.get(request) : null;
+      if (!meta) {
+        meta = styleMetaOf(style);
+        if (request && typeof request === "object") batchMeta.set(request, meta);
+      }
       const font = meta.font;
       const spacing = meta.spacing;
       const variant = meta.variant;
@@ -1476,10 +1505,15 @@ export function createTextMeasure(options = {}) {
     const hits = [];
     const misses = [];
     const list = Array.isArray(requests) ? requests : [];
+    const styleMeta = new WeakMap();
     for (let index = 0; index < list.length; index += 1) {
-      const req = batchNormalizeRequest(list[index], index);
+      const source = list[index];
+      const req = batchNormalizeRequest(source, index);
       const host = req.node && req.node.host ? req.node.host : null;
-      const meta = styleMetaOf(req.style);
+      let meta = req.style && typeof req.style === "object" ? styleMeta.get(req.style) : null;
+      if (!meta) meta = metaFromPrecomputedSignature(source && typeof source === "object" ? source.fontSig : null);
+      if (!meta) meta = styleMetaOf(req.style);
+      if (req.style && typeof req.style === "object") styleMeta.set(req.style, meta);
       if (newPathEnabled(host) && meta.enabled && meta.sig) {
         const keys = batchKeysOf(req.style, req.text, req.options, meta);
         const nodeHit = shapingCache.node.peek(keys.fontSigId, keys.nodeKey);
@@ -1493,7 +1527,9 @@ export function createTextMeasure(options = {}) {
           continue;
         }
       }
-      misses.push({ requestId: req.requestId, style: req.style, text: req.text, node: req.node, options: req.options });
+      const miss = { requestId: req.requestId, style: req.style, text: req.text, node: req.node, options: req.options };
+      batchMeta.set(miss, meta);
+      misses.push(miss);
     }
     return { hits, misses };
   };
@@ -1502,15 +1538,24 @@ export function createTextMeasure(options = {}) {
     if (!list.length) return { prefetched: 0, probes: 0 };
     const prepared = [];
     for (let index = 0; index < list.length; index += 1) {
-      if (!list[index]) continue;
-      const req = batchNormalizeRequest(list[index], index);
-      const meta = styleMetaOf(req.style);
+      const source = list[index];
+      if (!source) continue;
+      const req = batchNormalizeRequest(source, index);
+      let meta = source && typeof source === "object" ? batchMeta.get(source) : null;
+      if (!meta) {
+        meta = styleMetaOf(req.style);
+        if (source && typeof source === "object") batchMeta.set(source, meta);
+      }
       let groupKey = 0;
       if (meta.sig) { try { groupKey = fontRegistry.intern(meta.sig).id; } catch { groupKey = 0; } }
-      prepared.push({ order: prepared.length, groupKey, style: req.style, text: req.text, node: req.node, options: req.options });
+      prepared.push({ order: prepared.length, groupKey, style: req.style, text: req.text, node: req.node, options: req.options, meta });
     }
     prepared.sort((a, b) => (a.groupKey - b.groupKey) || (a.order - b.order));
-    const requests = prepared.map((item) => ({ style: item.style, text: item.text, node: item.node, options: item.options }));
+    const requests = prepared.map((item) => {
+      const request = { style: item.style, text: item.text, node: item.node, options: item.options };
+      batchMeta.set(request, item.meta);
+      return request;
+    });
     let probes = 0;
     try { probes = prefetchProbes(requests); } catch { probes = 0; }
     return { prefetched: prepared.length, probes };
@@ -1519,9 +1564,14 @@ export function createTextMeasure(options = {}) {
     const list = Array.isArray(misses) ? misses : [];
     const items = [];
     for (let index = 0; index < list.length; index += 1) {
-      if (!list[index]) continue;
-      const req = batchNormalizeRequest(list[index], index);
-      const meta = styleMetaOf(req.style);
+      const source = list[index];
+      if (!source) continue;
+      const req = batchNormalizeRequest(source, index);
+      let meta = source && typeof source === "object" ? batchMeta.get(source) : null;
+      if (!meta) {
+        meta = styleMetaOf(req.style);
+        if (source && typeof source === "object") batchMeta.set(source, meta);
+      }
       let fontSigId = 0;
       if (meta.enabled && meta.sig) {
         fontSigId = fontRegistry.intern(meta.sig).id;
@@ -1536,8 +1586,8 @@ export function createTextMeasure(options = {}) {
     for (const item of items) {
       const req = item.req;
       const coldBefore = profiler.data.coldShapingMisses;
-      const metrics = measure(req.style, req.text, req.node, req.options);
-      const advancesOut = advances(req.style, req.text, req.node, req.options);
+      const metrics = measureWithMeta(req.style, req.text, req.node, req.options, item.meta);
+      const advancesOut = advancesWithMeta(req.style, req.text, req.node, req.options, item.meta);
       results[item.order] = {
         requestId: req.requestId,
         metrics,
@@ -1562,6 +1612,8 @@ export function createTextMeasure(options = {}) {
       fontSigKey: record.key,
       hash32: record.hash32,
       fontString: record.fontString,
+      letterSpacingCss: signature.letterSpacingCss,
+      wordSpacingCss: signature.wordSpacingCss,
       variant: record.variant,
       direction: record.direction,
       fields: record.fields,
@@ -1596,6 +1648,7 @@ export function createTextMeasure(options = {}) {
       shapingCache.clear();
       fontMetricsCache.clear();
       probeClassStates.clear();
+      batchMeta = new WeakMap();
       lastVariantKey = null;
       return bumpMetricsRev(reason == null ? "invalidate" : reason);
     },
@@ -1609,6 +1662,7 @@ export function createTextMeasure(options = {}) {
       shapingCache.clear();
       fontMetricsCache.clear();
       probeClassStates.clear();
+      batchMeta = new WeakMap();
       lastVariantKey = null;
       bumpMetricsRev("clear");
     },

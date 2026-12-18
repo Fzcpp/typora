@@ -233,6 +233,15 @@ test('measure 实例：fontSignatureOf/getMetricsRev/invalidate/onMetricsRevChan
   assert.equal(sig.hash32, sig2.hash32);
   assert.ok(Number.isInteger(sig.hash32) && sig.hash32 > 0);
   assert.equal(sig.fontString, '400 10px TestFont');
+  assert.equal(sig.letterSpacingCss, '0px', 'A2-plus：fontSignatureOf 必须透出规范 letterSpacingCss');
+  assert.equal(sig.wordSpacingCss, '0px', 'A2-plus：fontSignatureOf 必须透出规范 wordSpacingCss');
+  const spacedRaw = fontSignatureOf({ ...style, letterSpacing: '2px', wordSpacing: '4px' });
+  const spaced = measure.fontSignatureOf({ ...style, letterSpacing: '2px', wordSpacing: '4px' });
+  assert.equal(spaced.letterSpacingCss, spacedRaw.letterSpacingCss, 'letterSpacingCss 与 raw signature 一致');
+  assert.equal(spaced.wordSpacingCss, spacedRaw.wordSpacingCss, 'wordSpacingCss 与 raw signature 一致');
+  assert.equal(spaced.letterSpacingCss, '2px');
+  assert.equal(spaced.wordSpacingCss, '4px');
+  assert.equal(spaced.key, spacedRaw.key);
   assert.equal(sig.schemaRev, MEASURE_SCHEMA_REV);
   assert.equal(sig.schemaRev, 2);
   assert.equal(sig.fontSchemaRev, FONT_SIGNATURE_SCHEMA_REV);

@@ -449,3 +449,56 @@ test('TextBatch：空 options 共享冻结常量；长度前缀键等价类正�
     }
   }
 });
+
+test('TextBatch A2-plus：fontSig 透传后批内签名读取 0 次，等价且不同签名不串扰', () => {
+  const makeCounted = (fontSize, stretch, counter) => {
+    const style = { ...FAKE_TEXT_BASE_STYLE, fontSize, lineHeight: '20px' };
+    Object.defineProperty(style, 'fontStretch', {
+      enumerable: false,
+      configurable: true,
+      get() { counter.reads += 1; return stretch; },
+    });
+    return style;
+  };
+  const plain = (fontSize, stretch) => ({
+    ...FAKE_TEXT_BASE_STYLE, fontSize, lineHeight: '20px', fontStretch: stretch,
+  });
+
+  const readsA = { reads: 0 };
+  const styleA = makeCounted('14px', '100%', readsA);
+  const measure1 = createTextMeasure();
+  const scheduler1 = createTextBatchScheduler({ measure: measure1, prepareStyle: (style) => style });
+  const batch1 = scheduler1.createBatch();
+  const slot1 = batch1.request(styleA, '2:58', null, null, 'both');
+  assert.equal(readsA.reads, 1, 'request 阶段 TextBatch metaOf 计算 1 次 fontSignature');
+  readsA.reads = 0;
+  const summary1 = batch1.finalize();
+  assert.equal(summary1.misses, 1);
+  assert.equal(readsA.reads, 0, 'A2-plus 透传后批内签名读取应为 0 次（基线 7→0）');
+  assert.ok(slot1.result && slot1.result.metrics && slot1.result.source === 'measure-batch');
+  const ref1 = createTextMeasure();
+  assert.equal(JSON.stringify(slot1.result.metrics), JSON.stringify(ref1.measure(plain('14px', '100%'), '2:58', null, {})));
+  assert.deepEqual(slot1.result.advances, ref1.advances(plain('14px', '100%'), '2:58', null, {}));
+
+  const readsB = { reads: 0 };
+  const readsC = { reads: 0 };
+  const styleB = makeCounted('14px', '100%', readsB);
+  const styleC = makeCounted('20px', '125%', readsC);
+  const measure2 = createTextMeasure();
+  const scheduler2 = createTextBatchScheduler({ measure: measure2, prepareStyle: (style) => style });
+  const batch2 = scheduler2.createBatch();
+  const slotB = batch2.request(styleB, 'same', null, null, 'both');
+  const slotC = batch2.request(styleC, 'same', null, null, 'both');
+  assert.equal(readsB.reads, 1);
+  assert.equal(readsC.reads, 1);
+  readsB.reads = 0;
+  readsC.reads = 0;
+  const summary2 = batch2.finalize();
+  assert.equal(summary2.misses, 2);
+  assert.equal(readsB.reads + readsC.reads, 0, '不同签名请求透传后批内均不再读签名');
+  assert.notEqual(slotB.result.fontSigId, slotC.result.fontSigId, '不同字体签名不得串扰');
+  const ref2 = createTextMeasure();
+  assert.equal(JSON.stringify(slotB.result.metrics), JSON.stringify(ref2.measure(plain('14px', '100%'), 'same', null, {})));
+  assert.equal(JSON.stringify(slotC.result.metrics), JSON.stringify(ref2.measure(plain('20px', '125%'), 'same', null, {})));
+  assert.notEqual(slotB.result.metrics.width, slotC.result.metrics.width);
+});

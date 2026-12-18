@@ -118,11 +118,13 @@ function classifyTextChars(text) {
 }
 
 /** 文本/样式含复杂 shaping 风险时返回 true（调用方整文本 single whole-run fallback）。 */
-export function isUnsafeWholeRun(style = {}, text = '') {
+export function isUnsafeWholeRun(style = {}, text = '', precomputedSig = null) {
   const source = text == null ? '' : String(text);
   const chars = classifyTextChars(source);
   for (const kind of chars) if (kind === 'other') return true;
-  const sig = fontSignatureOf(style || {});
+  const sig = precomputedSig && precomputedSig.tags && precomputedSig.variant
+    ? precomputedSig
+    : fontSignatureOf(style || {});
   if (sig.tags.unsupported && sig.tags.unsupported.length) return true;
   if (sig.tags.unresolved && sig.tags.unresolved.length) {
     for (const field of sig.tags.unresolved) {
@@ -203,7 +205,7 @@ function fallbackRun(drawn, scalarCount, reason, style) {
  * 切分文本为 shaping runs。返回值总是覆盖全部文本（按顺序拼接 === drawn）。
  * fallback 时返回单 run（kind='fallback'）；空串返回单空 fallback run。
  */
-export function segmentShapingRuns(style = {}, text = '') {
+export function segmentShapingRuns(style = {}, text = '', precomputedSig = null) {
   const source = text == null ? '' : String(text);
   const transformRaw = style && style.textTransform ? String(style.textTransform) : 'none';
   const transform = transformRaw || 'none';
@@ -215,7 +217,7 @@ export function segmentShapingRuns(style = {}, text = '') {
   if (!source) return [fallbackRun(drawn, 0, 'empty', style)];
   if (/[\r\n]/.test(drawn)) return [fallbackRun(drawn, drawnScalars, 'newline', style)];
   if (sourceScalars !== drawnScalars) return [fallbackRun(drawn, drawnScalars, 'transform-scalar-mismatch', style)];
-  if (isUnsafeWholeRun(style, drawn)) return [fallbackRun(drawn, drawnScalars, 'unsafe-character-or-style', style)];
+  if (isUnsafeWholeRun(style, drawn, precomputedSig)) return [fallbackRun(drawn, drawnScalars, 'unsafe-character-or-style', style)];
 
   const parts = segmentsOf(drawn);
   if (!parts.length) return [fallbackRun(drawn, 0, 'empty', style)];
