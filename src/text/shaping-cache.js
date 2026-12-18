@@ -7,6 +7,8 @@
  *  - L2 node / advances：整节点纯数值记录，各 2048 条 / 512 KiB
  *  - probes：2048 条 / 256 KiB；fontMetrics：256 条 / 64 KiB
  * 所有层用 Map 插入序 LRU（get 命中 move-to-tail），暴露 entries/bytes/evictions，总预算 <=2.5~3 MiB。
+ * 另含内部辅助层 prefixWidth（2048 条 / 256 KiB，非枚举暴露、不计入固定 SHAPING_CACHE_LIMITS/profiler 字节口径，
+ * 由 clear()/invalidateFontMetrics 一并清空）；仅存字体签名前缀宽度数值，不改变既有层预算与 stats schema。
  * 纯数值对象；不保存 TextMetrics / DOMRect / Range / Canvas 引用。
  */
 
@@ -245,6 +247,13 @@ export function createShapingCache(options = {}) {
     onBytesChange: notifyBytes,
     onEvict: notifyEvict,
   });
+  // A3 辅助前缀宽度缓存：不进 SHAPING_CACHE_LIMITS / profiler 固定 schema；按 key 估字节并独立 LRU。
+  const prefixWidth = createBoundedCacheMap({
+    name: 'prefixWidth',
+    maxEntries: 2048,
+    maxBytes: 256 * 1024,
+    sizeOf: (width, _outerKey, key) => 16 + String(key == null ? '' : key).length * 2,
+  });
 
   const calibrated = new Set();
   const splitDisabled = new Set();
@@ -344,11 +353,18 @@ export function createShapingCache(options = {}) {
       advances.clear();
       probes.clear();
       fontMetrics.clear();
+      prefixWidth.clear();
       calibrated.clear();
       splitDisabled.clear();
       cache.syncProfiler();
     },
   };
+  Object.defineProperty(cache, 'prefixWidth', {
+    value: prefixWidth,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
   if (profiler) {
     profiler.setMeta({});
     cache.syncProfiler();

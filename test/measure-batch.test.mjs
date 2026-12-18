@@ -21,7 +21,7 @@ after(() => {
   resetMeasureSurface();
   for (const key of [
     '__typoraMeasureProbe', '__typoraDisableShapingCache', '__typoraDisableFontSignatureV2',
-    '__typoraDisableProbeClassCache', '__typoraDisableMeasureProbeBatch', '__typoraMeasureProfiler',
+    '__typoraDisableProbeClassCache', '__typoraDisableMeasureProbeBatch', '__typoraMeasureProfiler', '__typoraDisablePrefixWidthCache',
   ]) { try { delete globalThis[key]; } catch { /* ignore */ } }
 });
 
@@ -375,4 +375,42 @@ test('A2：非法 fontSig 被拒绝并回退 styleMetaOf，输出与直接测宽
   const plain = a2PlainStyle('100%');
   assert.equal(JSON.stringify(out.phase3[0].metrics), JSON.stringify(ref.measure(plain, '2:58', null, {})));
   assert.deepEqual(out.phase3[0].advances, ref.advances(plain, '2:58', null, {}));
+});
+test('A3：批处理 timer 序列共享前缀宽（3 事件 ctx 6 vs 15），与开关关闭逐字段等价', () => {
+  delete globalThis.__typoraDisablePrefixWidthCache;
+  const reqs = ['2:58', '2:57', '2:56'].map((text, index) => ({
+    requestId: 'a3-t' + index, style: STYLE_A, text, node: null, options: {},
+  }));
+  const measure = createTextMeasure({ domProbes: false });
+  measure.measure(STYLE_A, 'seed', { host: null });
+  measure.advances(STYLE_A, 'seed', { host: null });
+  const before = measure.profiler.snapshot();
+  const phase1 = measure.beginMeasureBatch(reqs);
+  assert.equal(phase1.misses.length, 3);
+  const phase2 = measure.prefetchMeasureBatch(phase1.misses);
+  assert.equal(phase2.prefetched, 3);
+  const results = measure.finalizeMeasureBatch(phase1.misses);
+  const after = measure.profiler.snapshot();
+  assert.equal(after.ctx.measureTextCalls - before.ctx.measureTextCalls, 6, '首项 4 + 后续每项 1');
+  assert.ok(measure.shapingCache.prefixWidth.entries >= 4, '批处理写入前缀宽缓存');
+
+  globalThis.__typoraDisablePrefixWidthCache = true;
+  try {
+    const legacy = createTextMeasure({ domProbes: false });
+    legacy.measure(STYLE_A, 'seed', { host: null });
+    legacy.advances(STYLE_A, 'seed', { host: null });
+    const legacyBefore = legacy.profiler.snapshot();
+    const lp1 = legacy.beginMeasureBatch(reqs);
+    legacy.prefetchMeasureBatch(lp1.misses);
+    const legacyResults = legacy.finalizeMeasureBatch(lp1.misses);
+    const legacyAfter = legacy.profiler.snapshot();
+    assert.equal(legacyAfter.ctx.measureTextCalls - legacyBefore.ctx.measureTextCalls, 15, '关闭前缀缓存回退 3×5');
+    assert.equal(legacy.shapingCache.prefixWidth.entries, 0, '开关关闭不写前缀缓存');
+    for (let index = 0; index < reqs.length; index += 1) {
+      assert.equal(JSON.stringify(results[index].metrics), JSON.stringify(legacyResults[index].metrics), 'metrics ' + reqs[index].text);
+      assert.deepEqual(results[index].advances, legacyResults[index].advances, 'advances ' + reqs[index].text);
+    }
+  } finally {
+    delete globalThis.__typoraDisablePrefixWidthCache;
+  }
 });

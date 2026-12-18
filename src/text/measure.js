@@ -185,6 +185,26 @@ export function createTextMeasure(options = {}) {
     && globalThis.__typoraDisableShapingCache !== true
     && globalThis.__typoraDisableFontSignatureV2 !== true;
 
+  // A3：前缀宽度辅助缓存（与节点整串宽共享）。键含开关态与长度前缀，避免拼接碰撞；
+  // __typoraDisablePrefixWidthCache=true 时读写均禁用并回退逐前缀 ctx.measureText。
+  const prefixWidthKey = (fontSigId, text) => {
+    const mode = globalThis.__typoraDisablePrefixWidthCache === true ? "d" : "e";
+    const id = String(fontSigId);
+    const value = String(text);
+    return mode + ":" + id.length + ":" + id + ":" + value.length + ":" + value;
+  };
+  const readPrefixWidth = (fontSigId, text) => {
+    if (globalThis.__typoraDisablePrefixWidthCache === true) return undefined;
+    if (!(fontSigId > 0) || !text) return undefined;
+    const value = shapingCache.prefixWidth.get(prefixWidthKey(fontSigId, text));
+    return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  };
+  const writePrefixWidth = (fontSigId, text, width) => {
+    if (globalThis.__typoraDisablePrefixWidthCache === true) return false;
+    if (!(fontSigId > 0) || !text || !Number.isFinite(width)) return false;
+    return shapingCache.prefixWidth.set(prefixWidthKey(fontSigId, text), width);
+  };
+
   const hostCacheKey = (meta, host, styleTag, value, sampleFallback, lineHeight, textTransform, kind = "") => {
     if (!meta.enabled) {
       return kind + meta.font + "|" + meta.spacing + "|" + meta.variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
@@ -629,14 +649,21 @@ export function createTextMeasure(options = {}) {
     return fontMetrics;
   };
 
-  const prefixAdvancesOf = (drawn, meta) => {
+  const prefixAdvancesOf = (drawn, meta, fontSigId = 0) => {
     apply(meta.font, meta.spacing, meta.variant);
     const out = [];
     let previous = 0;
     let consumed = 0;
+    const useCache = meta.enabled !== false && fontSigId > 0;
     for (const ch of Array.from(drawn)) {
       consumed += ch.length;
-      const width = ctx.measureText(drawn.slice(0, consumed)).width;
+      const prefix = drawn.slice(0, consumed);
+      let width;
+      if (useCache) width = readPrefixWidth(fontSigId, prefix);
+      if (width === undefined) {
+        width = ctx.measureText(prefix).width;
+        if (useCache) writePrefixWidth(fontSigId, prefix, width);
+      }
       out.push(width - previous);
       previous = width;
     }
@@ -674,7 +701,7 @@ export function createTextMeasure(options = {}) {
       shapingCache.run.set(fontSigId, runText, record, runRecordBytes(record));
       return { record, hit: false };
     }
-    const computed = prefixAdvancesOf(runText, meta);
+    const computed = prefixAdvancesOf(runText, meta, fontSigId);
     const record = {
       text: runText,
       width: computed.width,
@@ -726,6 +753,7 @@ export function createTextMeasure(options = {}) {
       const layoutText = transformText(value, sourceStyle.textTransform);
       apply(font, spacing, variant);
       const m = ctx.measureText(layoutText || sampleFallback);
+      if (meta.enabled !== false && layoutText) writePrefixWidth(fontSigId, layoutText, m.width);
       const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
       const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
       const hadFontMetrics = shapingCache.fontMetrics.has(fontSigId);
@@ -853,7 +881,12 @@ export function createTextMeasure(options = {}) {
         let ok = totalScalars === scalarCount && assembled.length === scalarCount;
         if (ok && parts.length > 1) {
           apply(meta.font, meta.spacing, meta.variant);
-          const whole = ctx.measureText(drawn).width;
+          let whole;
+          if (meta.enabled !== false && fontSigId > 0) whole = readPrefixWidth(fontSigId, drawn);
+          if (whole === undefined) {
+            whole = ctx.measureText(drawn).width;
+            if (meta.enabled !== false && fontSigId > 0) writePrefixWidth(fontSigId, drawn, whole);
+          }
           if (sumWidth !== whole && Math.fround(sumWidth) !== Math.fround(whole)) ok = false;
         }
         if (ok) {
@@ -861,7 +894,7 @@ export function createTextMeasure(options = {}) {
         } else {
           assemblyFailed = true;
           profiler.bump("run", "assemblyFallback");
-          const computed = prefixAdvancesOf(drawn, meta);
+          const computed = prefixAdvancesOf(drawn, meta, fontSigId);
           out = computed.advances;
         }
       }
