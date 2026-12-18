@@ -156,6 +156,7 @@ function skipTextBundle(r) {
   if (r.u8()) { const count = r.varint(); for (let i = 0; i < count; i += 1) skipInlineEntry(r); }
   if (r.u8()) skipTextMetrics(r);
   if (r.u8()) skipFontMetrics(r);
+  r.u32(); // Step2c: bundle-level metrics_rev
 }
 function skipStyleRecord(r) {
   const count = r.varint();

@@ -56,6 +56,7 @@ fn empty_bundle() -> Vec<u8> {
     w.u8(0);
     w.u8(0);
     w.u8(0);
+    w.u32le(0);
     w.finish()
 }
 
@@ -97,6 +98,7 @@ fn label_bundle(text: &str, width: f32, advances: &[f32]) -> Vec<u8> {
     w.f32(20.0);
     w.opt_f32(Some(20.0));
     w.opt_f32(Some(12.0));
+    w.u32le(0);
     w.finish()
 }
 
@@ -481,6 +483,11 @@ fn upsert_style(style_id: u32, pairs: &[(&str, &str)]) -> Vec<u8> {
 fn upsert_text(text_id: u32, bundle: Vec<u8>) -> Vec<u8> {
     delta_op(0x0A, |w| { w.varint(text_id); w.buf.extend_from_slice(&bundle); })
 }
+fn with_metrics_rev(mut bundle: Vec<u8>, rev: u32) -> Vec<u8> {
+    let len = bundle.len();
+    bundle[len - 4..].copy_from_slice(&rev.to_le_bytes());
+    bundle
+}
 fn set_style(node_id: u32, style_id: u32) -> Vec<u8> {
     delta_op(0x05, |w| { w.varint(node_id); w.varint(style_id); })
 }
@@ -737,6 +744,31 @@ fn lines_rev_monotonic_and_noop_stability() {
     assert_eq!(out4.status, 0);
     let label_rev2 = out4.lines.iter().find(|l| l.id == 4).unwrap().rev;
     assert!(label_rev2 >= 2, "文本宽度变化后 rev 应继续递增, got {label_rev2}");
+}
+
+#[test]
+fn text_bundle_metrics_rev_roundtrip_and_duplicate_payload_mismatch_rejected() {
+    let vp = (640.0, 480.0);
+    let mut texts = base_texts();
+    texts[1] = (2, with_metrics_rev(label_bundle("AB", 20.0, &[10.0, 10.0]), 3));
+    let full = full_frame("metrics_rev", 1, vp, &[1], &base_styles(), &texts, &base_nodes());
+    let out = decode(&step(&full));
+    assert_eq!(out.status, 0, "非零 metrics_rev 编解码应被接受");
+    assert_eq!(out.boxes.len(), 4);
+
+    // 同 text_id 异 payload/revision 必须 protocol_error=2 且 sections 为空。
+    let mut mismatch = label_bundle("AB", 20.0, &[10.0, 10.0]);
+    let len = mismatch.len();
+    mismatch[len - 4..].copy_from_slice(&4u32.to_le_bytes());
+    let bad = decode(&step(&delta_frame("metrics_rev", 2, vp, &[upsert_text(2, mismatch)])));
+    assert_eq!(bad.status, 2);
+    assert!(bad.boxes.is_empty() && bad.lines.is_empty());
+
+    // 截断 metrics_rev（旧格式 bundle）也必须 protocol_error=2。
+    let mut truncated = label_bundle("AB", 20.0, &[10.0, 10.0]);
+    truncated.truncate(truncated.len() - 4);
+    let bad2 = decode(&step(&delta_frame("metrics_rev", 3, vp, &[upsert_text(5, truncated)])));
+    assert_eq!(bad2.status, 2);
 }
 
 #[test]

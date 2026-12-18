@@ -49,6 +49,7 @@ fn empty_bundle() -> Vec<u8> {
     let mut w = W::new();
     w.string("");
     w.u8(0); w.u8(0); w.u8(0);
+    w.u32le(0);
     w.finish()
 }
 
@@ -77,6 +78,7 @@ fn label_bundle(text: &str, width: f32, advances: &[f32]) -> Vec<u8> {
     w.opt_f32(Some(20.0));
     w.f32(10.0); w.f32(20.0);
     w.opt_f32(Some(20.0)); w.opt_f32(Some(12.0));
+    w.u32le(0);
     w.finish()
 }
 

@@ -11,6 +11,7 @@
  */
 import { createRustBackend } from "../layout/rust-backend.js";
 import { createWasmKernel, isKernelV2Enabled } from "../layout/wasm-kernel.js";
+import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from "../layout/text-registry.js";
 import { createTextMeasure } from "../text/measure.js";
 import { createRectRenderer, createDeferredRectRenderer, kickRendererPrograms } from "../gl/renderer.js";
 import { createGLContext, wantsGL1 } from "../gl/context.js";
@@ -351,8 +352,20 @@ export async function startTypora(options = {}) {
   const instance = await wasmInstancePromise;
   const api = instance.exports;
   // B18 Step2a：唯一 wasm ABI 边界迁到 layout/wasm-kernel.js（v1 JSON 回退 / v2 LK2 开关、FrameId、自愈与探针都在此层）。
-  const kernel = createWasmKernel(api);
+  // B18 Step2c C1：构造顺序 measure → textRegistry → kernel，共享内容寻址 TextId 与 metricsRev。
   const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });
+  const textRegistry = createTextRegistry({ viewportBits: viewportBitsOf(viewport) });
+  const kernel = createWasmKernel(api, {
+    textRegistry,
+    getMetricsRev: () => measure.getMetricsRev(),
+  });
+  try { compat.TreeMutationObserver?.bumpMetricsRev?.(measure.getMetricsRev()); } catch { /* 观测器可选 */ }
+  try {
+    measure.onMetricsRevChange((rev, meta) => {
+      try { textRegistry.setMetricsRev(rev, meta && meta.reason); } catch { /* registry 失败不挡布局 */ }
+      try { compat.TreeMutationObserver?.bumpMetricsRev?.(rev); } catch { /* ignore */ }
+    });
+  } catch { /* ignore */ }
   // B18 Step2b L2b S4：字体在启动后异步就绪/加载完成时失效字体度量缓存并递增 metricsRev/fontMetricsRev。
   // 启动时已 loaded（当前页面全是系统字体）不无谓清空即将预热的缓存。
   try {
@@ -502,6 +515,7 @@ export async function startTypora(options = {}) {
     .some((rule) => !!(rule && rule.container));
   compat.registerBackend("rust", () => createRustBackend({
     kernel,
+    textRegistry,
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
     measure: (style, text, node, options) => measure.measure(cssStyleOf(style), text, node, options),
     advances: (style, text, node, options) => measure.advances(cssStyleOf(style), text, node, options),
@@ -762,14 +776,33 @@ export async function startTypora(options = {}) {
   const createBootV2PrewarmAdapter = () => {
     const preloaded = new Map();
     let metricsSeen = 0;
+    let preloadAccepted = 0;
+    let preloadRejected = 0;
     return {
-      enabled: true,
+      enabled: isKernelV2Enabled() && kernel.kernelV2Available === true,
+      registry: textRegistry,
       preloaded,
       onTextMetric(record) {
         if (!record || typeof record !== "object") return;
         metricsSeen += 1;
         const key = String(record.styleRef || "") + "\u0000" + String(record.text || "");
         preloaded.set(key, record);
+        // B18 Step2c C1：I17 preload 条目进入共享 TextRegistry（失败不阻断预热）。
+        try {
+          const entry = {
+            fontKey: record.fontSigKey,
+            styleCompactKey: record.styleCompactKey != null ? record.styleCompactKey : styleCompactKeyOf(record.cssStyle || record.metricsStyle || {}),
+            text: record.text,
+            variant: record.variant,
+            viewportBits: record.viewportBits,
+            metricsRev: record.metricsRev,
+            metrics: record.metrics,
+            ...(Array.isArray(record.advances) ? { advances: record.advances } : {}),
+          };
+          const result = textRegistry.preload([entry]);
+          preloadAccepted += Number(result && result.accepted) || 0;
+          preloadRejected += Number(result && result.rejected) || 0;
+        } catch { preloadRejected += 1; }
         try {
           if (typeof globalThis.__typoraTextRegistryPreload === "function") {
             globalThis.__typoraTextRegistryPreload(record);
@@ -778,6 +811,8 @@ export async function startTypora(options = {}) {
       },
       get metricsSeen() { return metricsSeen; },
       get size() { return preloaded.size; },
+      get preloadAccepted() { return preloadAccepted; },
+      get preloadRejected() { return preloadRejected; },
     };
   };
   const v2PrewarmAdapter = isKernelV2Enabled()
@@ -1066,6 +1101,7 @@ export async function startTypora(options = {}) {
     if (next.width === viewport.width && next.height === viewport.height) return;
     viewport.width = next.width;
     viewport.height = next.height;
+    try { textRegistry.setViewportBits?.(viewportBitsOf(viewport)); } catch { /* ignore */ }
     // 同步兼容层实时视口与 @media 环境：命中变化会清计算样式缓存；随后强制全量重排。
     try {
       booted.dom.setViewport?.({ width: next.width, height: next.height });

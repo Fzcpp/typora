@@ -18,7 +18,7 @@
 //!               tag str, col_span varint, row_span varint, flags u8(bit0 intrinsic,bit1 first_line,bit2 transform_cb;
 //!               bits3..7=0), [intrinsic_w f32, intrinsic_h f32], [first_line_style_id varint, font_metrics opt]
 //!   TextBundle: text str, inline opt(count, entries kind u8 0=Text/1=Element{node_id varint}),
-//!               text_metrics opt, font_metrics opt
+//!               text_metrics opt, font_metrics opt, metrics_rev u32（Step2c，bundle 末尾）
 //!   Delta body: ops_count varint, op...（opcode 见下）
 //!    0x01 SetViewport {w,h,dpr f32}   0x02 InsertNode NodeRecord   0x03 RemoveSubtree {node_id}
 //!    0x04 MoveNode {node_id,new_parent,new_order}   0x05 SetStyle {node_id,style_id}
@@ -88,6 +88,7 @@ struct TextBundle {
     inline: Option<Vec<InlineEntry>>,
     text_metrics: Option<TextMetrics>,
     font_metrics: Option<FontMetrics>,
+    metrics_rev: u32,
 }
 
 /// 稳定 NodeSlot：索引即槽位（append-only 不复用，NodeId 单调故槽序与 NodeId 序一致）。
@@ -425,7 +426,8 @@ fn decode_text_bundle(r: &mut Reader) -> Result<TextBundle, ()> {
     } else { None };
     let text_metrics = if r.bool_()? { Some(decode_text_metrics(r)?) } else { None };
     let font_metrics = if r.bool_()? { Some(decode_font_metrics(r)?) } else { None };
-    Ok(TextBundle { text, inline, text_metrics, font_metrics })
+    let metrics_rev = r.u32le()?;
+    Ok(TextBundle { text, inline, text_metrics, font_metrics, metrics_rev })
 }
 
 #[derive(Clone)]
@@ -1230,6 +1232,7 @@ fn apply_delta_op(session: &mut V2Session, op: u8, viewport: &mut Viewport3, r: 
             let bundle = decode_text_bundle(r)?;
             if let Some(existing) = session.texts.get(&text_id) {
                 if existing.text != bundle.text
+                    || existing.metrics_rev != bundle.metrics_rev
                     || existing.text_metrics != bundle.text_metrics
                     || existing.font_metrics != bundle.font_metrics
                     || !same_inline(existing.inline.as_ref(), bundle.inline.as_ref())

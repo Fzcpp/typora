@@ -18,6 +18,7 @@
  *           viewport w,h,dpr f32 | tree_key str
  *   Full: root_count,root_ids[]; style_count,(style_id,StyleRecord)...;
  *         text_count,(text_id,TextBundle)...; node_count,NodeRecord...
+ *   TextBundle 末尾含 bundle-level metrics_rev:u32（Step2c；空/无 metrics bundle 也写）。
  *   Delta: ops_count,op...; ops:
  *     0x01 SetViewport(w,h,dpr); 0x02 InsertNode(NodeRecord); 0x03 RemoveSubtree(node_id);
  *     0x04 MoveNode(node_id,new_parent,new_order); 0x05 SetStyle(node_id,style_id);
@@ -406,9 +407,66 @@ function encodeTextBundle(w, bundle) {
     w.u8(1);
     encodeFontMetrics(w, bundle.fontMetrics);
   }
+  w.u32le(uintOf(bundle.metricsRev != null ? bundle.metricsRev : 0) >>> 0);
 }
 
-function buildTextBundle(node, resolveNodeId) {
+function normalizeInlineTextEntry(entry) {
+  const item = entry || {};
+  return {
+    kind: "text",
+    width: f32Of(item.width),
+    ascent: f32Of(item.ascent),
+    descent: f32Of(item.descent),
+    normalLineHeight: item.normalLineHeight == null ? null : f32Of(item.normalLineHeight),
+    trimWidth: item.trimWidth == null ? null : f32Of(item.trimWidth),
+    strutAscent: f32Of(item.strutAscent),
+    text: item.text == null ? null : String(item.text),
+    textOffset: item.textOffset == null ? null : uintOf(item.textOffset),
+    advances: Array.isArray(item.advances) ? item.advances.map(f32Of) : null,
+    lineAscent: f32Of(item.lineAscent),
+    lineBoxHeight: f32Of(item.lineBoxHeight),
+    advanceOnly: item.advanceOnly === true,
+    naturalLineHeight: item.naturalLineHeight == null ? null : f32Of(item.naturalLineHeight),
+    firstLine: item.firstLine == null ? null : normalizeFirstLineText(item.firstLine),
+  };
+}
+
+function normalizeTextBundleForWire(bundle) {
+  const source = bundle || {};
+  let inline = null;
+  if (Array.isArray(source.inline)) {
+    inline = source.inline.map((entry) => {
+      if (entry && (entry.kind === "element" || entry.type === "element")) {
+        const id = uintOf(entry.nodeId != null ? entry.nodeId : entry.id);
+        if (!Number.isInteger(id) || id <= 0 || id > MAX_NODE_ID) {
+          throw new Error("[typora-kernel-v2] invalid inline element node id: " + String(entry.nodeId));
+        }
+        return { kind: "element", nodeId: id };
+      }
+      return normalizeInlineTextEntry(entry);
+    });
+  }
+  const rawRev = source.metricsRev != null ? source.metricsRev : source.metrics_rev;
+  return {
+    text: source.text == null ? "" : String(source.text),
+    inline,
+    textMetrics: source.textMetrics ? normalizeTextMetrics(source.textMetrics) : null,
+    fontMetrics: source.fontMetrics ? normalizeFontMetrics(source.fontMetrics) : null,
+    metricsRev: uintOf(rawRev == null ? 0 : rawRev) >>> 0,
+  };
+}
+
+/**
+ * 确定性 TextBundle 字节编码（与 LK2 wire 字段顺序一致），供 TextRegistry 内容寻址复用。
+ */
+export function encodeTextBundleBytes(bundle) {
+  const normalized = normalizeTextBundleForWire(bundle);
+  const w = new ByteWriter();
+  encodeTextBundle(w, normalized);
+  return w.finish();
+}
+
+function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0) {
   const source = node || {};
   let inline = null;
   if (Array.isArray(source.inline)) {
@@ -420,31 +478,18 @@ function buildTextBundle(node, resolveNodeId) {
         }
         return { kind: "element", nodeId: id };
       }
-      const item = entry || {};
-      return {
-        kind: "text",
-        width: f32Of(item.width),
-        ascent: f32Of(item.ascent),
-        descent: f32Of(item.descent),
-        normalLineHeight: item.normalLineHeight == null ? null : f32Of(item.normalLineHeight),
-        trimWidth: item.trimWidth == null ? null : f32Of(item.trimWidth),
-        strutAscent: f32Of(item.strutAscent),
-        text: item.text == null ? null : String(item.text),
-        textOffset: item.textOffset == null ? null : uintOf(item.textOffset),
-        advances: Array.isArray(item.advances) ? item.advances.map(f32Of) : null,
-        lineAscent: f32Of(item.lineAscent),
-        lineBoxHeight: f32Of(item.lineBoxHeight),
-        advanceOnly: item.advanceOnly === true,
-        naturalLineHeight: item.naturalLineHeight == null ? null : f32Of(item.naturalLineHeight),
-        firstLine: item.firstLine == null ? null : normalizeFirstLineText(item.firstLine),
-      };
+      return normalizeInlineTextEntry(entry);
     });
   }
+  const rawRev = source.metricsRev != null
+    ? source.metricsRev
+    : (source.textMetricsRev != null ? source.textMetricsRev : defaultMetricsRev);
   return {
     text: source.text == null ? "" : String(source.text),
     inline,
     textMetrics: source.textMetrics ? normalizeTextMetrics(source.textMetrics) : null,
     fontMetrics: source.fontMetrics ? normalizeFontMetrics(source.fontMetrics) : null,
+    metricsRev: uintOf(rawRev == null ? 0 : rawRev) >>> 0,
   };
 }
 
@@ -634,13 +679,21 @@ function decodeOutputFrame(bytes) {
   return { status, frameId, flags, stats, boxes, lines, removedIds };
 }
 
-export function createWasmKernel(api) {
+export function createWasmKernel(api, options = {}) {
   if (!api || typeof api.alloc !== "function" || typeof api.result_ptr !== "function") {
     throw new Error("[typora-kernel-v2] 需要 wasm exports（alloc/result_ptr）");
   }
+  const textRegistry = options && options.textRegistry && typeof options.textRegistry === "object" ? options.textRegistry : null;
   const trees = new Map();
   let frameCounter = 0;
   let warnedFallback = false;
+  const currentMetricsRev = () => {
+    try {
+      if (options && typeof options.getMetricsRev === "function") return uintOf(options.getMetricsRev()) >>> 0;
+      if (textRegistry && typeof textRegistry.getMetricsRev === "function") return uintOf(textRegistry.getMetricsRev()) >>> 0;
+    } catch { /* 缺省回退 0 */ }
+    return 0;
+  };
 
   function nextFrameId() {
     frameCounter = (frameCounter + 1) >>> 0;
@@ -842,6 +895,15 @@ export function createWasmKernel(api) {
   }
 
   function getOrCreateTextId(tree, bundle) {
+    if (textRegistry && typeof textRegistry.internBundle === "function") {
+      const interned = textRegistry.internBundle(bundle);
+      const id = interned && Number.isInteger(interned.textId) ? interned.textId : 0;
+      if (id <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
+      const key = interned && interned.key != null ? interned.key : (interned && interned.canonicalBytes ? String(interned.canonicalBytes.length) : JSON.stringify(bundle));
+      tree.texts.set(key, id);
+      tree.textById.set(id, bundle);
+      return { textId: id, bundleKey: key };
+    }
     const key = JSON.stringify(bundle);
     let id = tree.texts.get(key);
     if (id === undefined) {
@@ -849,7 +911,7 @@ export function createWasmKernel(api) {
       tree.texts.set(key, id);
       tree.textById.set(id, bundle);
     }
-    return id;
+    return { textId: id, bundleKey: key };
   }
 
   function resolveInlineId(tree, path) {
@@ -870,9 +932,10 @@ export function createWasmKernel(api) {
         fontMetrics: node.firstLine.fontMetrics ? normalizeFontMetrics(node.firstLine.fontMetrics) : null,
       };
     }
-    const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path));
-    const bundleKey = JSON.stringify(bundle);
-    const textId = getOrCreateTextId(tree, bundle);
+    const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev());
+    const interned = getOrCreateTextId(tree, bundle);
+    const textId = interned.textId;
+    const bundleKey = interned.bundleKey;
     const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
     if (node.parent != null && parentId === undefined) {
       throw new Error("[typora-kernel-v2] missing parent node id for " + String(node.parent));
@@ -1398,12 +1461,23 @@ export function createWasmKernel(api) {
           ops.push({ op: OP_SET_STYLE, nodeId: tree.pathToId.get(node.path), styleId });
         }
       }
-      const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path));
-      const bundleKey = JSON.stringify(bundle);
+      const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev());
+      const legacyBundleKey = JSON.stringify(bundle);
+      let bundleKey = legacyBundleKey;
       let textId = oldMeta.bundleId;
-      if (bundleKey !== oldMeta.bundleKey) {
-        textId = getOrCreateTextId(tree, bundle);
-        if (textId !== oldMeta.bundleId) {
+      if (textRegistry) {
+        const interned = getOrCreateTextId(tree, bundle);
+        bundleKey = interned.bundleKey;
+        if (interned.textId !== oldMeta.bundleId) {
+          textId = interned.textId;
+          ensureTextOp(textId);
+          ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+        }
+      } else if (legacyBundleKey !== oldMeta.bundleKey) {
+        const interned = getOrCreateTextId(tree, bundle);
+        bundleKey = interned.bundleKey;
+        if (interned.textId !== oldMeta.bundleId) {
+          textId = interned.textId;
           ensureTextOp(textId);
           ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
         }
