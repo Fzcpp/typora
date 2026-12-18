@@ -113,7 +113,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 元素顶到 bottom 位置，实际盒高再往下长出去（羊了个羊工具栏/卡槽下移、被截断）。
         // 先在临时 y 上跑一遍拿到真实高度，再按底边对齐重排一次。
         if top.is_none() && bottom.is_some() && forced_h.is_none() {
-            let probe = self.layout_box(index, border_x, 0.0, base[2], base[3], font, Some(base), Some((content_w, forced_h)), &[]);
+            let probe = self.layout_box_measure(index, border_x, 0.0, base[2], base[3], font, Some(base), Some((content_w, forced_h)), &[]);
             border_y = base[1] + base[3] - bottom.unwrap() - margin.bottom - probe.rect[3];
         }
         self.layout_box(index, border_x, border_y, base[2], base[3], font, Some(base), Some((content_w, forced_h)), &[])

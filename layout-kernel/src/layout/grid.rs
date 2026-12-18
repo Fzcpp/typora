@@ -891,7 +891,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 match self.length_key(cell.index, "height", 0.0, kid_font) {
                     Some(value) => value,
                     None => {
-                        let laid = self.layout_box(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None, &[]);
+                        let laid = self.layout_box_measure(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None, &[]);
                         laid.rect[3]
                     }
                 }
@@ -913,7 +913,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         let col_last = (cell.col + cell.col_span).min(column_sizes.len());
                         let mut col_w = column_gap * (col_last.saturating_sub(cell.col).saturating_sub(1) as f32);
                         for col in cell.col..col_last { col_w += column_sizes[col]; }
-                        let laid = self.layout_box(cell.index, 0.0, 0.0, col_w.max(0.0), ch, kid_font, base, None, &[]);
+                        let laid = self.layout_box_measure(cell.index, 0.0, 0.0, col_w.max(0.0), ch, kid_font, base, None, &[]);
                         laid.rect[3]
                     }
                 }

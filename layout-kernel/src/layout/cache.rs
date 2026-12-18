@@ -600,6 +600,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     pub(super) fn cache_store(&mut self, ticket: CacheTicket, laid: Laid) {
         if self.cache.is_none() { return; }
         let CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template } = ticket;
+        // 测量/探测态下含 out-of-flow 的子树跳过了 abs/fixed 子盒布局，不能写入不完整普通快照；
+        // 相对子树不含 out-of-flow，measure 态行为不变。模板 warm/live 路径在真实调用中不会
+        // 对 absolute 子树产生 template（live/warm 均要求 relative）。
+        if self.measure_depth > 0 && absolute { return; }
         let Some(root_record) = self.out.get(index).and_then(|entry| entry.as_ref()) else { return; };
         let origin_x = root_record.content[0];
         let origin_y = root_record.content[1];
