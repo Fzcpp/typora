@@ -338,3 +338,28 @@ test('TextBatch 版本失效闭环：rev 0→1 preload 失效拒绝、批结果�
   // 旧 revision 再 preload 仍拒绝；新 revision 才接受
   assert.equal(registry.preload([{ ...preloadEntry, metricsRev: 1, metrics: { ...metrics }, advances: [...advances] }]).accepted, 1);
 });
+
+test('TextBatch：跨批复用 style/font meta 缓存，同一 style 对象不再重复 fontSignatureOf', () => {
+  const tree = buildTree();
+  const rawMeasure = createTextMeasure();
+  let sigCalls = 0;
+  const measure = {
+    measure: (...args) => rawMeasure.measure(...args),
+    advances: (...args) => rawMeasure.advances(...args),
+    fontSignatureOf: (...args) => { sigCalls += 1; return rawMeasure.fontSignatureOf(...args); },
+    getMetricsRev: () => rawMeasure.getMetricsRev(),
+    beginMeasureBatch: (...args) => rawMeasure.beginMeasureBatch(...args),
+    prefetchMeasureBatch: (...args) => rawMeasure.prefetchMeasureBatch(...args),
+    finalizeMeasureBatch: (...args) => rawMeasure.finalizeMeasureBatch(...args),
+  };
+  const scheduler = createTextBatchScheduler({ measure, prepareStyle: cssStyleOf });
+  const first = scheduler.createBatch();
+  buildRequest(tree, VP, baseOptions(measure, { textBatch: first, deferMeasures: true }));
+  first.finalize();
+  const afterFirst = sigCalls;
+  assert.ok(afterFirst > 0, '首对应为每个 style 对象计算 fontSignature');
+  const second = scheduler.createBatch();
+  buildRequest(tree, VP, baseOptions(measure, { textBatch: second, deferMeasures: true }));
+  second.finalize();
+  assert.equal(sigCalls, afterFirst, '跨批 meta 缓存命中不得重复计算 fontSignature');
+});

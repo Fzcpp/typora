@@ -1488,6 +1488,38 @@ export function applyBoxes(root, response, options = null) {
   return applyFullBoxes(root, response);
 }
 
+function makeKernelDetail() {
+  return {
+    jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0,
+    opsPrepMs: 0, materializeMs: 0, inputBytes: 0, outputBytes: 0,
+    cacheHits: 0, cacheMisses: 0, invalidatedNodes: 0, reflowNodes: 0,
+    changedBoxes: 0, changedLines: 0, kernelRemoved: 0, fallbackCount: 0,
+    templateHits: 0, templateMisses: 0, templateEntries: 0, templateBytes: 0,
+  };
+}
+
+function kernelTimingTraceFields(detail) {
+  if (!detail) return {};
+  const round = (value) => +(Number(value) || 0).toFixed(2);
+  return {
+    opsPrepMs: round(detail.opsPrepMs),
+    encodeMs: round(detail.jsonEncodeMs),
+    wasmMs: round(detail.wasmCallMs),
+    decodeMs: round(detail.jsonParseMs),
+    materializeMs: round(detail.materializeMs),
+    inputBytes: detail.inputBytes || 0,
+    outputBytes: detail.outputBytes || 0,
+    changedBoxes: detail.changedBoxes || 0,
+    changedLines: detail.changedLines || 0,
+    kernelRemoved: detail.kernelRemoved || 0,
+    cacheHits: detail.cacheHits || 0,
+    cacheMisses: detail.cacheMisses || 0,
+    invalidatedNodes: detail.invalidatedNodes || 0,
+    reflowNodes: detail.reflowNodes || 0,
+    fallbackCount: detail.fallbackCount || 0,
+  };
+}
+
 export function createRustBackend(options = {}) {
   let root = null;
   const textBatchScheduler = options.textBatch && typeof options.textBatch.createBatch === 'function' ? options.textBatch : null;
@@ -1533,9 +1565,7 @@ export function createRustBackend(options = {}) {
             };
           }
           const trace = globalThis.__typoraLayoutTrace;
-          const kernelDetail = trace
-            ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 }
-            : null;
+          const kernelDetail = trace ? makeKernelDetail() : null;
           let fullRemeasurePending = false;
           if (typeof options.consumeFullRemeasure === 'function') {
             try { fullRemeasurePending = options.consumeFullRemeasure() === true; } catch { fullRemeasurePending = false; }
@@ -1633,20 +1663,25 @@ export function createRustBackend(options = {}) {
           };
           const pushTrace = (fields) => {
             if (!trace) return;
+            const round = (value) => +(Number(value) || 0).toFixed(2);
             trace.push({
               ...(fields.textBatch ? { textBatch: fields.textBatch } : {}),
-              buildMs: +(Number(fields.buildMs) || 0).toFixed(2),
-              kernelMs: +(Number(fields.kernelMs) || 0).toFixed(2),
-              applyMs: +(Number(fields.applyMs) || 0).toFixed(2),
-              containerMs: +(Number(fields.containerMs) || 0).toFixed(2),
+              prepMs: round(fields.prepMs),
+              textBatchMs: round(fields.textBatchMs),
+              buildMs: round(fields.buildMs),
+              kernelMs: round(fields.kernelMs),
+              applyMs: round(fields.applyMs),
+              containerMs: round(fields.containerMs),
               upserts: fields.upserts || 0,
               nodes: fields.nodes || 0,
               visitedNodes: fields.visitedNodes || 0,
+              recordsProcessed: fields.recordsProcessed || 0,
               scopeNodes: obs.live.size,
               removed: fields.removed || 0,
               reset: fields.reset === true,
               delta: fields.delta !== false,
               ...(fields.fullRemeasure ? { fullRemeasure: true } : {}),
+              ...kernelTimingTraceFields(kernelDetail),
               ...(kernelDetail ? {
                 jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
                 wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),
@@ -1681,6 +1716,7 @@ export function createRustBackend(options = {}) {
 
           const textBatchActive = () => !!textBatchScheduler && globalThis.__typoraDisableTextBatch !== true;
           const runObserverPass = (checkContainers, allowInitialFull) => {
+            const passStarted = trace ? performance.now() : 0;
             const batch = observer.takeInvalidations(root);
             const records = batch && batch.records ? batch.records : (Array.isArray(batch) ? batch : []);
             const overflow = batch && batch.overflow === true;
@@ -1691,9 +1727,9 @@ export function createRustBackend(options = {}) {
               || obs.lastViewport.height !== viewport.height;
             // C5：初始 Full 与 metricsRev/字体失效触发的同 tree_key/NodeId Full 重测共用此路（不发 Reset 帧）。
             if ((allowInitialFull && !obs.ready) || fullRemeasureNow) {
-              const started = trace ? performance.now() : 0;
               const passBatch = textBatchActive() ? textBatchScheduler.createBatch() : null;
               const fullEntries = buildFullEntries(passBatch);
+              const entriesBuilt = trace ? performance.now() : 0;
               const batchSummary = passBatch ? passBatch.finalize() : null;
               const built = trace ? performance.now() : 0;
               const response = kernel.layout({
@@ -1711,13 +1747,16 @@ export function createRustBackend(options = {}) {
               state.sent = true;
               const container = runAfterLayout(checkContainers);
               pushTrace({
-                buildMs: built - started,
+                prepMs: entriesBuilt - passStarted,
+                textBatchMs: built - entriesBuilt,
+                buildMs: built - passStarted,
                 kernelMs: laid - built,
                 applyMs: applied - laid,
                 containerMs: container.ms,
                 upserts: fullEntries.length,
                 nodes: fullEntries.length,
                 visitedNodes: fullEntries.length,
+                recordsProcessed: records.length,
                 reset: true,
                 delta: false,
                 ...(fullRemeasureNow ? { fullRemeasure: true } : {}),
@@ -1726,9 +1765,9 @@ export function createRustBackend(options = {}) {
               return container.changed;
             }
             if (overflow) {
-              const started = trace ? performance.now() : 0;
               const passBatch = textBatchActive() ? textBatchScheduler.createBatch() : null;
               const fullEntries = buildFullEntries(passBatch);
+              const entriesBuilt = trace ? performance.now() : 0;
               const batchSummary = passBatch ? passBatch.finalize() : null;
               const built = trace ? performance.now() : 0;
               const response = kernel.layoutDelta({
@@ -1746,13 +1785,16 @@ export function createRustBackend(options = {}) {
               obs.lastViewport = { width: viewport.width, height: viewport.height };
               const container = runAfterLayout(checkContainers);
               pushTrace({
-                buildMs: built - started,
+                prepMs: entriesBuilt - passStarted,
+                textBatchMs: built - entriesBuilt,
+                buildMs: built - passStarted,
                 kernelMs: laid - built,
                 applyMs: applied - laid,
                 containerMs: container.ms,
                 upserts: fullEntries.length,
                 nodes: fullEntries.length,
                 visitedNodes: fullEntries.length,
+                recordsProcessed: records.length,
                 reset: true,
                 delta: true,
                 ...(batchSummary ? { textBatch: batchSummary } : {}),
@@ -1954,7 +1996,7 @@ export function createRustBackend(options = {}) {
               return container.changed;
             }
 
-            const started = trace ? performance.now() : 0;
+            const entriesBuilt = trace ? performance.now() : 0;
             const batchSummary = passBatch ? passBatch.finalize() : null;
             const built = trace ? performance.now() : 0;
             const response = kernel.layoutDelta({
@@ -1973,13 +2015,16 @@ export function createRustBackend(options = {}) {
             obs.lastViewport = { width: viewport.width, height: viewport.height };
             const container = runAfterLayout(checkContainers);
             pushTrace({
-              buildMs: built - started,
+              prepMs: entriesBuilt - passStarted,
+              textBatchMs: built - entriesBuilt,
+              buildMs: built - passStarted,
               kernelMs: laid - built,
               applyMs: applied - laid,
               containerMs: container.ms,
               upserts: entries.length,
               nodes: entries.length,
               visitedNodes: entries.length,
+              recordsProcessed: records.length,
               removed: removeList.length,
               reset: false,
               delta: true,
@@ -2037,7 +2082,7 @@ export function createRustBackend(options = {}) {
         let buildMs = 0, kernelMs = 0, applyMs = 0, containerMs = 0, upserts = 0;
         let removedTotal = 0;
         const firstReset = !state.sent;
-        const kernelDetail = trace ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 } : null;
+        const kernelDetail = trace ? makeKernelDetail() : null;
         try {
           const runPass = (checkContainers) => {
             const started = trace ? performance.now() : 0;
@@ -2125,7 +2170,7 @@ export function createRustBackend(options = {}) {
         }
       }
       const started = performance.now();
-      const kernelDetail = globalThis.__typoraLayoutTrace ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 } : null;
+      const kernelDetail = globalThis.__typoraLayoutTrace ? makeKernelDetail() : null;
       let request = buildRequest(root, viewport, requestOptions);
       const built = performance.now();
       let response = kernel.layout(request, kernelDetail);

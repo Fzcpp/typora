@@ -287,7 +287,7 @@ pub fn key_mask(key: &str) -> Option<u16> {
         "fontSize" | "lineHeight" | "letterSpacing" | "wordSpacing" | "textTransform" | "fontFamily"
         | "fontWeight" | "fontStyle" | "fontStretch" | "fontVariantNumeric" | "fontFeatureSettings"
         | "fontKerning" | "direction" | "font_metrics_id" => MASK_FONT,
-        "whiteSpace" | "textAlign" | "textIndent" => MASK_TEXT,
+        "whiteSpace" | "textAlign" | "textIndent" | "verticalAlign" => MASK_TEXT,
         "display" | "position" | "boxSizing" | "width" | "height" | "minWidth" | "minHeight"
         | "maxWidth" | "maxHeight" | "marginTop" | "marginRight" | "marginBottom" | "marginLeft"
         | "paddingTop" | "paddingRight" | "paddingBottom" | "paddingLeft"
@@ -311,7 +311,13 @@ pub fn key_mask(key: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_ch_unit, resolved};
+    use super::{contains_ch_unit, key_mask, resolved, MASK_TEXT};
+
+    #[test]
+    fn vertical_align_maps_to_text_mask_not_unknown() {
+        assert_eq!(key_mask("verticalAlign"), Some(MASK_TEXT));
+        assert_ne!(key_mask("verticalAlign"), None);
+    }
 
     #[test]
     fn math_names_ignore_ascii_case_and_keep_unit_bases() {
