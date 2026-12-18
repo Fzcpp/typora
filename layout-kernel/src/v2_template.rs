@@ -6,8 +6,9 @@
 //!  - warm 帧（FLAG_WARM_TEMPLATE）只写不查；live 帧只查不写；disable（FLAG_DISABLE_TEMPLATE）不查不写。
 //!  - 词典/适配在 layout/cache.rs：本模块只做规范字节、约束键、LRU 与快照结构。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::input::{FontMetrics, InlineEntry, TextMetrics};
 use crate::layout::{CompiledStyle, LayoutSource};
@@ -70,7 +71,7 @@ pub(crate) struct TemplateEntry {
     pub constraint: Vec<u8>,
     pub nodes: Vec<TemplateNode>,
     pub meta: TemplateRootMeta,
-    last_used: u64,
+    last_used: Cell<u64>,
     accounted_bytes: usize,
 }
 
@@ -84,7 +85,7 @@ impl TemplateEntry {
         meta: TemplateRootMeta,
     ) -> Self {
         let accounted = accounted_bytes(&structure, &constraint, &nodes);
-        Self { template_id, digest, structure, constraint, nodes, meta, last_used: 0, accounted_bytes: accounted }
+        Self { template_id, digest, structure, constraint, nodes, meta, last_used: Cell::new(0), accounted_bytes: accounted }
     }
     pub(crate) fn accounted_bytes(&self) -> usize { self.accounted_bytes }
 }
@@ -113,7 +114,8 @@ impl TemplateKey {
 }
 
 pub(crate) struct TemplateCache {
-    entries: Vec<TemplateEntry>,
+    entries: Vec<Rc<TemplateEntry>>,
+    digest_index: HashMap<u64, Vec<usize>>,
     bytes: usize,
     clock: u64,
     hits: u64,
@@ -122,24 +124,32 @@ pub(crate) struct TemplateCache {
 
 impl TemplateCache {
     fn new() -> Self {
-        Self { entries: Vec::new(), bytes: 0, clock: 0, hits: 0, misses: 0 }
+        Self { entries: Vec::new(), digest_index: HashMap::new(), bytes: 0, clock: 0, hits: 0, misses: 0 }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.digest_index.clear();
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.digest_index.entry(entry.digest).or_default().push(index);
+        }
     }
 
     fn find_index(&self, key: &TemplateKey) -> Option<usize> {
-        for (index, entry) in self.entries.iter().enumerate() {
-            if entry.digest != key.digest { continue; }
+        let bucket = self.digest_index.get(&key.digest)?;
+        for &index in bucket {
+            let entry = &self.entries[index];
             if entry.structure.len() != key.structure.len() || entry.constraint.len() != key.constraint.len() { continue; }
             if entry.structure == key.structure && entry.constraint == key.constraint { return Some(index); }
         }
         None
     }
 
-    fn lookup(&mut self, key: &TemplateKey) -> Option<TemplateEntry> {
+    fn lookup(&mut self, key: &TemplateKey) -> Option<Rc<TemplateEntry>> {
         let index = self.find_index(key)?;
         self.clock = self.clock.wrapping_add(1);
-        let entry = &mut self.entries[index];
-        entry.last_used = self.clock;
-        Some(entry.clone())
+        let entry = &self.entries[index];
+        entry.last_used.set(self.clock);
+        Some(Rc::clone(entry))
     }
 
     fn insert(&mut self, mut entry: TemplateEntry) -> bool {
@@ -148,15 +158,22 @@ impl TemplateCache {
         if accounted > TEMPLATE_MAX_BYTES { return false; }
         entry.accounted_bytes = accounted;
         self.clock = self.clock.wrapping_add(1);
-        entry.last_used = self.clock;
-        if let Some(existing) = self.entries.iter_mut().find(|item: &&mut TemplateEntry| {
-            item.digest == entry.digest && item.structure == entry.structure && item.constraint == entry.constraint
-        }) {
-            self.bytes = self.bytes.saturating_sub(existing.accounted_bytes);
-            *existing = entry;
+        entry.last_used.set(self.clock);
+        let existing_index = self.digest_index.get(&entry.digest).and_then(|bucket| {
+            bucket.iter().copied().find(|&index| {
+                let item = &self.entries[index];
+                item.structure == entry.structure && item.constraint == entry.constraint
+            })
+        });
+        if let Some(index) = existing_index {
+            let previous = &self.entries[index];
+            self.bytes = self.bytes.saturating_sub(previous.accounted_bytes);
+            self.entries[index] = Rc::new(entry);
             self.bytes = self.bytes.saturating_add(accounted);
         } else {
-            self.entries.push(entry);
+            let index = self.entries.len();
+            self.digest_index.entry(entry.digest).or_default().push(index);
+            self.entries.push(Rc::new(entry));
             self.bytes = self.bytes.saturating_add(accounted);
         }
         self.evict();
@@ -164,12 +181,15 @@ impl TemplateCache {
     }
 
     fn evict(&mut self) {
+        let mut removed_any = false;
         while self.entries.len() > TEMPLATE_MAX_ENTRIES || self.bytes > TEMPLATE_MAX_BYTES {
             let Some((oldest_index, _)) = self.entries.iter().enumerate()
-                .min_by_key(|(_, item)| item.last_used) else { break; };
+                .min_by_key(|(_, item)| item.last_used.get()) else { break; };
             let removed = self.entries.remove(oldest_index);
             self.bytes = self.bytes.saturating_sub(removed.accounted_bytes);
+            removed_any = true;
         }
+        if removed_any { self.rebuild_index(); }
     }
 
     fn stats(&self) -> TemplateStats {
@@ -178,6 +198,7 @@ impl TemplateCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.digest_index.clear();
         self.bytes = 0;
         self.clock = 0;
         self.hits = 0;
@@ -229,7 +250,11 @@ pub(crate) fn has_entries() -> bool {
     TEMPLATE_CACHE.with(|cache| !cache.borrow().entries.is_empty())
 }
 
-pub(crate) fn probe_live(key: &TemplateKey) -> Option<TemplateEntry> {
+pub(crate) fn digest_of(structure: &[u8], constraint: &[u8]) -> u64 {
+    fnv1a64(&[structure, constraint])
+}
+
+pub(crate) fn probe_live(key: &TemplateKey) -> Option<Rc<TemplateEntry>> {
     TEMPLATE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.lookup(key) {
@@ -468,13 +493,16 @@ pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
             push_f32_raw(&mut out, h);
         }
         let style_bytes = style.template_canonical_bytes();
-        push_str_bytes(&mut out, &style_bytes);
+        push_str_bytes(&mut out, style_bytes.as_slice());
         if has_first_line {
             let first_bytes = first_style_idx
                 .and_then(|idx| styles.get(idx))
-                .map(|first| first.template_canonical_bytes())
-                .unwrap_or_default();
-            push_str_bytes(&mut out, &first_bytes);
+                .map(|first| first.template_canonical_bytes());
+            if let Some(bytes) = first_bytes {
+                push_str_bytes(&mut out, bytes.as_slice());
+            } else {
+                push_str_bytes(&mut out, &[]);
+            }
             match first_font {
                 Some(font) => { out.push(1); encode_font_metrics(&mut out, font); }
                 None => out.push(0),
