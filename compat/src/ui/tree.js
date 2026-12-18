@@ -2449,15 +2449,20 @@ export function layoutStyleOf(node) {
     }
     return out;
   }
+  // An overlay that repeats the base value (finished/holding animation) must
+  // not allocate a fresh style object each frame: callers key WeakMaps on it.
+  let overlayChanges = false;
+  for (const key of Object.keys(overlay)) {
+    if (overlay[key] !== style[key]) { overlayChanges = true; break; }
+  }
+  if (!colorChanged && !overlayChanges) return style;
   out = { ...style };
   if (colorChanged) {
     out.color = animatedColor;
     const raw = style._currentColorRaw;
     if (raw) for (const key of Object.keys(raw)) out[key] = resolveCurrentColor(raw[key], animatedColor);
   }
-  if (hasOverlay) {
-    for (const key of Object.keys(overlay)) out[key] = overlay[key];
-  }
+  for (const key of Object.keys(overlay)) out[key] = overlay[key];
   return out;
 }
 
@@ -2993,6 +2998,49 @@ function resolveCssWideKeywords(computed, parentComputed) {
   }
 }
 
+
+function styleValueEquivalent(a, b) {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a && b && typeof a === 'object') {
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+      if (!styleValueEquivalent(a[key], b[key])) return false;
+    }
+    return true;
+  }
+  return a !== a && b !== b;
+}
+
+function sameComputedStyle(next, prev) {
+  if (!next || !prev) return false;
+  const nextKeys = Object.keys(next);
+  const prevKeys = Object.keys(prev);
+  if (nextKeys.length !== prevKeys.length) return false;
+  for (const key of nextKeys) {
+    if (!Object.prototype.hasOwnProperty.call(prev, key)) return false;
+    if (!styleValueEquivalent(next[key], prev[key])) return false;
+  }
+  if (next._inheritsColor !== prev._inheritsColor) return false;
+  const nextRaw = next._currentColorRaw;
+  const prevRaw = prev._currentColorRaw;
+  if (!!nextRaw !== !!prevRaw || (nextRaw && !styleValueEquivalent(nextRaw, prevRaw))) return false;
+  const nextVars = next._vars;
+  const prevVars = prev._vars;
+  if (!!nextVars !== !!prevVars || (nextVars && !styleValueEquivalent(nextVars, prevVars))) return false;
+  const nextImportant = next.important;
+  const prevImportant = prev.important;
+  if (nextImportant && prevImportant) {
+    if (nextImportant.size !== prevImportant.size) return false;
+    for (const name of nextImportant) if (!prevImportant.has(name)) return false;
+  } else if (!!nextImportant !== !!prevImportant) return false;
+  return true;
+}
+
 export function resolveComputedStyle(node, rules = [], variables = {}) {
   const computed = { ...INITIAL_STYLE };
   const parent = node.parentElement;
@@ -3123,6 +3171,18 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     applyElementVariables(computed, elementVars);
     Object.defineProperty(computed, '_vars', { value: elementVars, enumerable: false, configurable: true });
   }
+  // Reuse the previous computed object when a cascade re-resolution yields
+  // identical values: downstream caches (compact style WeakMap, observer entry
+  // signatures, first-line cache) are keyed by this object's identity.
+  const stale = node._computedStale;
+  if (stale && sameComputedStyle(computed, stale)) {
+    node._computedStale = null;
+    node._computed = stale;
+    node._computedTouched = true;
+    syncCssAnimations(node, stale);
+    return stale;
+  }
+  node._computedStale = null;
   node._computed = computed;
   node._computedTouched = true;
   // CSS animations are derived from the resolved cascade; a class/inline
@@ -3186,6 +3246,7 @@ export class UINode {
     this._focused = false;
     this._focusVisible = false;
     this._computed = null;
+    this._computedStale = null;
     this._computedTouched = false;
     // boot 期由规则派生、拍平进 style 的键；resolveComputedStyle 不把它们当内联。
     this._bootRuleKeys = null;
@@ -4088,13 +4149,10 @@ export class UINode {
 
   invalidateComputed() {
     if (this._computed == null && !this._computedTouched) return;
+    if (this._computed != null) this._computedStale = this._computed;
     this._computed = null;
     this._computedTouched = true;
-    for (const child of this._children) {
-      child._computed = null;
-      child._computedTouched = true;
-      child.invalidateComputed();
-    }
+    for (const child of this._children) child.invalidateComputed();
   }
 
   markDirty(kind = 'paint') {
