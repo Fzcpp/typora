@@ -11,6 +11,7 @@ import {
   SPLIT_CANARIES,
 } from '../src/text/run-segment.js';
 import { createTextMeasure } from '../src/text/measure.js';
+import { fontSignatureOf } from '../src/text/font-signature.js';
 
 test('run-segment：安全空白/脚本/标点边界可切，同脚本词内不切', () => {
   const splitTexts = (style, text) => segmentShapingRuns(style, text).map((run) => run.text);
@@ -196,4 +197,32 @@ test('新 host-null 缓存路径与旧路径 measure/advances 数值逐位等价
   assert.equal(afterSnap.advances.hits, before.advances.hits + 1);
   assert.ok(hitMetrics.width > 0);
   assert.ok(hitAdvances.length > 0);
+});
+
+test('run-segment：precomputedSig 复用不回读签名、等价并支持非法回退', () => {
+  const counter = { reads: 0 };
+  const style = { fontSize: '14px', lineHeight: '20px' };
+  Object.defineProperty(style, 'fontStretch', {
+    enumerable: false,
+    configurable: true,
+    get() { counter.reads += 1; return '100%'; },
+  });
+  const sig = fontSignatureOf(style);
+  assert.equal(counter.reads, 1, '夹具：fontSignatureOf 每次读一次 fontStretch');
+  const baseRuns = segmentShapingRuns(style, 'Hello world');
+  const baseUnsafe = isUnsafeWholeRun(style, 'Hello world');
+  const readsAfterBase = counter.reads;
+  assert.deepEqual(segmentShapingRuns(style, 'Hello world', sig), baseRuns);
+  assert.equal(isUnsafeWholeRun(style, 'Hello world', sig), baseUnsafe);
+  assert.equal(counter.reads, readsAfterBase, '预计算签名调用不得重新读取 fontStretch');
+
+  const readsBeforeBad = counter.reads;
+  assert.deepEqual(segmentShapingRuns(style, 'Hello world', {}), baseRuns, '非法 precomputedSig 必须回退到旧路径');
+  assert.ok(counter.reads > readsBeforeBad, '非法 precomputedSig 回退时应重算签名');
+
+  const unsafe = { fontSize: '14px', lineHeight: '20px', direction: 'rtl' };
+  const unsafeSig = fontSignatureOf(unsafe);
+  assert.equal(isUnsafeWholeRun(unsafe, 'Hello world'), true);
+  assert.equal(isUnsafeWholeRun(unsafe, 'Hello world', unsafeSig), true);
+  assert.deepEqual(segmentShapingRuns(unsafe, 'Hello world', unsafeSig), segmentShapingRuns(unsafe, 'Hello world'));
 });

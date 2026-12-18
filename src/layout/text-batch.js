@@ -177,13 +177,23 @@ export function createTextBatchScheduler(options = {}) {
         if (!measure || typeof measure.beginMeasureBatch !== "function") {
           throw new Error("[typora-text-batch] measure.beginMeasureBatch unavailable");
         }
-        const measureRequests = nonPreload.map((entry) => ({
-          requestId: entry.requestId,
-          style: entry.style,
-          text: entry.text,
-          node: entry.node,
-          options: entry.options,
-        }));
+        const measureRequests = nonPreload.map((entry) => {
+          const request = {
+            requestId: entry.requestId,
+            style: entry.style,
+            text: entry.text,
+            node: entry.node,
+            options: entry.options,
+          };
+          if (entry.fontSig) {
+            Object.defineProperty(request, "fontSig", {
+              value: entry.fontSig,
+              enumerable: false,
+              configurable: true,
+            });
+          }
+          return request;
+        });
         const phase1 = measure.beginMeasureBatch(measureRequests);
         result.beginCalls = 1;
         if (!phase1 || !Array.isArray(phase1.hits) || !Array.isArray(phase1.misses)) {
