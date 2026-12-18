@@ -404,6 +404,8 @@ export function buildRequest(root, viewport, options = {}) {
   };
   // 逐字符步进：断行只用它。宿主没给就退回「整段原子」的旧路径。
   const advances = options.advances || null;
+  // B18 Step2c C2：v2 observer 路径的两阶段文本批调度（仅显式传 textBatch+deferMeasures 时启用）。
+  const deferBatch = options.deferMeasures === true && options.textBatch && typeof options.textBatch.request === "function" ? options.textBatch : null;
   // ::first-line 的计算样式：没有首行规则时返回 null，走无首行的原路径。
   const firstLineStyleOf = options.firstLineStyleOf || null;
   // L2a observer path: stable NodeId keys + scoped/shallow rebuilds. Defaults keep
@@ -639,10 +641,153 @@ export function buildRequest(root, viewport, options = {}) {
       emit(entry, sig || SKELETON_SIG);
       return;
     }
+    let childPaths = null;
+    if (deferBatch) {
+      const inline = [];
+      const texts = [];
+      const counters = new Map();
+      childPaths = new Map();
+      let elementOrder = 0;
+      let textOffset = 0;
+      const deferredTextItems = [];
+      const requestSlot = (styleArg, textArg, nodeArg, optsArg, kind) => deferBatch.request(styleArg, textArg, nodeArg, optsArg || null, kind);
+      for (const child of childrenOf(node)) {
+        if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+        const tag = String(child.tagName || child.tag || '').toLowerCase();
+        if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') {
+          const text = String(child.text == null ? (child.nodeValue || child.textContent || '') : child.text);
+          if (!text) continue;
+          const ownOffset = textOffset;
+          textOffset += text.length;
+          texts.push(text);
+          const metricsSlot = requestSlot(style, text, node, null, 'metrics');
+          const firstMetricsSlot = firstStyle ? requestSlot(firstStyle, text, node, { styleProbe: true }, 'metrics') : null;
+          const firstAdvancesSlot = firstStyle && advances ? requestSlot(firstStyle, text, node, { styleProbe: true }, 'advances') : null;
+          const advancesSlot = advances && text.trim() ? requestSlot(style, text, node, null, 'advances') : null;
+          const slot = inline.length;
+          inline.push(null);
+          deferredTextItems.push({ text, ownOffset, slot, metricsSlot, firstMetricsSlot, firstAdvancesSlot, advancesSlot });
+          continue;
+        }
+        if (child.pseudo) {
+          const pseudoPath = path + '::' + child.pseudo;
+          const pseudoKey = stableKeys ? keyForNode(child, pseudoPath) : pseudoPath;
+          childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
+          inline.push({ type: 'element', path: pseudoKey });
+          continue;
+        }
+        const index = (counters.get(tag) || 0) + 1;
+        counters.set(tag, index);
+        const childPath = path + '/' + tag + '[' + index + ']';
+        const childKey = stableKeys ? keyForNode(child, childPath) : childPath;
+        childPaths.set(child, [childPath, elementOrder++, childKey]);
+        inline.push({ type: 'element', path: childKey });
+      }
+      entry.text = texts.join('');
+      entry.inline = inline;
+      const ownSlot = requestSlot(style, entry.text, node, null, 'metrics');
+      const fontText = entry.text.trim() ? entry.text : null;
+      const fontSlot = requestSlot(style, fontText, node, null, 'metrics');
+      const rawLineHeight = style && style.lineHeight;
+      const normalLineHeight = rawLineHeight == null || rawLineHeight === ''
+        || String(rawLineHeight).trim().toLowerCase() === 'normal';
+      const primarySlot = normalLineHeight ? requestSlot(style, null, node, { sample: 'Hg' }, 'metrics') : null;
+      const firstFontSlot = firstStyle ? requestSlot(firstStyle, fontText, node, { styleProbe: true }, 'metrics') : null;
+      const rawFirstLineHeight = firstStyle && firstStyle.lineHeight;
+      const firstNormalLineHeight = firstStyle && (rawFirstLineHeight == null || rawFirstLineHeight === ''
+        || String(rawFirstLineHeight).trim().toLowerCase() === 'normal');
+      const firstPrimarySlot = firstStyle && firstNormalLineHeight ? requestSlot(firstStyle, null, node, { sample: 'Hg', styleProbe: true }, 'metrics') : null;
+      deferBatch.addApply(() => {
+        for (const item of deferredTextItems) {
+          const text = item.text;
+          const metrics = item.metricsSlot.result ? item.metricsSlot.result.metrics : null;
+          const firstMetrics = item.firstMetricsSlot && item.firstMetricsSlot.result ? item.firstMetricsSlot.result.metrics : null;
+          const firstAdvances = item.firstAdvancesSlot && item.firstAdvancesSlot.result ? item.firstAdvancesSlot.result.advances : null;
+          if (text.trim() && metrics) {
+            inline[item.slot] = {
+              type: 'text',
+              width: metrics.width,
+              ascent: metrics.ascent,
+              descent: metrics.descent,
+              strutAscent: metrics.strutAscent || 0,
+              ...(metrics.normalLineHeight ? { normalLineHeight: metrics.normalLineHeight } : {}),
+              ...(metrics.normalLineHeight ? { naturalLineHeight: metrics.normalLineHeight } : {}),
+              trimWidth: metrics.trimWidth == null ? metrics.width : metrics.trimWidth,
+              ...(metrics.lineBoxHeight ? { lineAscent: metrics.lineAscent, lineBoxHeight: metrics.lineBoxHeight } : {}),
+              text,
+              textOffset: item.ownOffset,
+              ...(advances ? { advances: item.advancesSlot && item.advancesSlot.result ? item.advancesSlot.result.advances : null } : {}),
+              ...(firstStyle && firstMetrics ? {
+                firstLine: {
+                  width: firstMetrics.width,
+                  ascent: firstMetrics.ascent,
+                  descent: firstMetrics.descent,
+                  strutAscent: firstMetrics.strutAscent || 0,
+                  ...(firstMetrics.normalLineHeight ? { normalLineHeight: firstMetrics.normalLineHeight } : {}),
+                  ...(firstMetrics.normalLineHeight ? { naturalLineHeight: firstMetrics.normalLineHeight } : {}),
+                  trimWidth: firstMetrics.trimWidth == null ? firstMetrics.width : firstMetrics.trimWidth,
+                  ...(firstMetrics.lineBoxHeight ? { lineAscent: firstMetrics.lineAscent, lineBoxHeight: firstMetrics.lineBoxHeight } : {}),
+                  ...(firstAdvances ? { advances: firstAdvances } : {})
+                }
+              } : {})
+            };
+          } else if (!text.trim()) {
+            inline[item.slot] = {
+              type: 'text', width: metrics ? metrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: item.ownOffset,
+              ...(firstStyle && firstMetrics ? {
+                firstLine: { width: firstMetrics.spaceWidth || 0, trimWidth: 0, ascent: 0, descent: 0 }
+              } : {})
+            };
+          }
+        }
+        const own = ownSlot.result ? ownSlot.result.metrics : null;
+        if (own && entry.text.trim()) entry.textMetrics = own;
+        const font = fontSlot.result ? fontSlot.result.metrics : null;
+        if (font) {
+          if (globalThis.__typoraDisableChLength !== true && Number.isFinite(font.chWidth) && font.chWidth > 0) {
+            entry.style = { ...style, chWidth: font.chWidth + 'px' };
+          }
+          const primary = primarySlot && primarySlot.result ? primarySlot.result.metrics : null;
+          entry.fontMetrics = {
+            ascent: font.ascent,
+            descent: font.descent,
+            strutAscent: font.strutAscent || 0,
+            ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}),
+            ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {}),
+            ...(primary && primary.normalLineHeight ? {
+              primaryNormalLineHeight: primary.normalLineHeight,
+              primaryLineAscent: primary.lineAscent
+            } : {})
+          };
+        }
+        if (firstStyle) {
+          const firstFont = firstFontSlot && firstFontSlot.result ? firstFontSlot.result.metrics : null;
+          if (firstFont) {
+            const firstPrimary = firstPrimarySlot && firstPrimarySlot.result ? firstPrimarySlot.result.metrics : null;
+            entry.firstLine = {
+              style: firstStyle,
+              fontMetrics: {
+                ascent: firstFont.ascent,
+                descent: firstFont.descent,
+                strutAscent: firstFont.strutAscent || 0,
+                ...(firstFont.normalLineHeight ? { normalLineHeight: firstFont.normalLineHeight } : {}),
+                ...(firstFont.lineBoxHeight ? { lineAscent: firstFont.lineAscent, lineBoxHeight: firstFont.lineBoxHeight } : {}),
+                ...(firstPrimary && firstPrimary.normalLineHeight ? {
+                  primaryNormalLineHeight: firstPrimary.normalLineHeight,
+                  primaryLineAscent: firstPrimary.lineAscent
+                } : {})
+              }
+            };
+          } else {
+            entry.firstLine = { style: firstStyle };
+          }
+        }
+      });
+    } else {
     const inline = [];
     const texts = [];
     const counters = new Map();
-    const childPaths = new Map();
+    childPaths = new Map();
     let elementOrder = 0;
     // 文本段在 node.text 里的起点：各文本节点按顺序拼，偏移也按顺序累加。
     let textOffset = 0;
@@ -772,6 +917,7 @@ export function buildRequest(root, viewport, options = {}) {
       } else {
         entry.firstLine = { style: firstStyle };
       }
+    }
     }
     emit(entry, sig || SKELETON_SIG);
     if (!shallowRequest) {
@@ -1242,6 +1388,7 @@ export function applyBoxes(root, response) {
 
 export function createRustBackend(options = {}) {
   let root = null;
+  const textBatchScheduler = options.textBatch && typeof options.textBatch.createBatch === 'function' ? options.textBatch : null;
   return {
     kind: 'rust',
     // 同步后端：wasm 内核随调用就位，没有异步 init。少了这面旗，布局注册表会认为它
@@ -1325,21 +1472,22 @@ export function createRustBackend(options = {}) {
             fontPxCache.set(node, px);
             return px;
           };
-          const baseOptions = () => ({
+          const baseOptions = (batch) => ({
             ...options,
             stableKeys: true,
             nodeKey: keyOf,
             fullHiddenWalk: true,
             prefetchMeasures: undefined,
+            ...(batch ? { textBatch: batch, deferMeasures: true } : {}),
           });
-          const buildFullEntries = () => buildRequest(root, viewport, baseOptions()).nodes;
-          const buildShallow = (node) => {
+          const buildFullEntries = (batch) => buildRequest(root, viewport, baseOptions(batch)).nodes;
+          const buildShallow = (node, batch) => {
             const parent = node === root ? null : node.parentElement;
             const applyPath = observerApplyPath(node, root);
             if (!applyPath) return null;
             const parentFontPx = node === root || !parent ? rootFontPx : ownFontPxOf(parent);
             const request = buildRequest(node, viewport, {
-              ...baseOptions(),
+              ...baseOptions(batch),
               shallow: true,
               parentFontPx,
               rootParentKey: parent ? keyOf(parent) : null,
@@ -1348,13 +1496,13 @@ export function createRustBackend(options = {}) {
             });
             return request.nodes[0] || null;
           };
-          const buildDeep = (node) => {
+          const buildDeep = (node, batch) => {
             const parent = node === root ? null : node.parentElement;
             const applyPath = observerApplyPath(node, root);
             if (!applyPath) return [];
             const parentFontPx = node === root || !parent ? rootFontPx : ownFontPxOf(parent);
             const request = buildRequest(node, viewport, {
-              ...baseOptions(),
+              ...baseOptions(batch),
               shallow: false,
               parentFontPx,
               rootParentKey: parent ? keyOf(parent) : null,
@@ -1380,6 +1528,7 @@ export function createRustBackend(options = {}) {
           const pushTrace = (fields) => {
             if (!trace) return;
             trace.push({
+              ...(fields.textBatch ? { textBatch: fields.textBatch } : {}),
               buildMs: +(Number(fields.buildMs) || 0).toFixed(2),
               kernelMs: +(Number(fields.kernelMs) || 0).toFixed(2),
               applyMs: +(Number(fields.applyMs) || 0).toFixed(2),
@@ -1417,6 +1566,7 @@ export function createRustBackend(options = {}) {
             return depth;
           };
 
+          const textBatchActive = () => !!textBatchScheduler && globalThis.__typoraDisableTextBatch !== true;
           const runObserverPass = (checkContainers, allowInitialFull) => {
             const batch = observer.takeInvalidations(root);
             const records = batch && batch.records ? batch.records : (Array.isArray(batch) ? batch : []);
@@ -1426,7 +1576,9 @@ export function createRustBackend(options = {}) {
               || obs.lastViewport.height !== viewport.height;
             if (allowInitialFull && !obs.ready) {
               const started = trace ? performance.now() : 0;
-              const fullEntries = buildFullEntries();
+              const passBatch = textBatchActive() ? textBatchScheduler.createBatch() : null;
+              const fullEntries = buildFullEntries(passBatch);
+              const batchSummary = passBatch ? passBatch.finalize() : null;
               const built = trace ? performance.now() : 0;
               const response = kernel.layout({
                 tree: state.tree,
@@ -1452,12 +1604,15 @@ export function createRustBackend(options = {}) {
                 visitedNodes: fullEntries.length,
                 reset: true,
                 delta: false,
+                ...(batchSummary ? { textBatch: batchSummary } : {}),
               });
               return container.changed;
             }
             if (overflow) {
               const started = trace ? performance.now() : 0;
-              const fullEntries = buildFullEntries();
+              const passBatch = textBatchActive() ? textBatchScheduler.createBatch() : null;
+              const fullEntries = buildFullEntries(passBatch);
+              const batchSummary = passBatch ? passBatch.finalize() : null;
               const built = trace ? performance.now() : 0;
               const response = kernel.layoutDelta({
                 tree: state.tree,
@@ -1483,6 +1638,7 @@ export function createRustBackend(options = {}) {
                 visitedNodes: fullEntries.length,
                 reset: true,
                 delta: true,
+                ...(batchSummary ? { textBatch: batchSummary } : {}),
               });
               return container.changed;
             }
@@ -1619,6 +1775,7 @@ export function createRustBackend(options = {}) {
             const entries = [];
             const seenEntryKeys = new Set();
             const deepCovered = new Set();
+            const passBatch = textBatchActive() ? textBatchScheduler.createBatch() : null;
             const addEntries = (list) => {
               for (const entry of list) {
                 if (!entry || typeof entry.path !== 'string') continue;
@@ -1628,7 +1785,7 @@ export function createRustBackend(options = {}) {
               }
             };
             const addDeepEntries = (node) => {
-              const built = buildDeep(node);
+              const built = buildDeep(node, passBatch);
               for (const entry of built) if (entry && entry.node) deepCovered.add(entry.node);
               addEntries(built);
             };
@@ -1643,11 +1800,11 @@ export function createRustBackend(options = {}) {
                 if (insideDeepRoot(child) || deepCovered.has(child)) continue;
                 if (!obs.live.has(keyOf(child))) addDeepEntries(child);
               }
-              addEntries([buildShallow(parent)]);
+              addEntries([buildShallow(parent, passBatch)]);
               for (const child of children) {
                 if (!observerIsAttached(child, root)) continue;
                 if (insideDeepRoot(child) || deepCovered.has(child)) continue;
-                addEntries([buildShallow(child)]);
+                addEntries([buildShallow(child, passBatch)]);
               }
             }
             for (const deepRoot of deepList) {
@@ -1657,7 +1814,7 @@ export function createRustBackend(options = {}) {
             for (const node of shallowTargets) {
               if (!observerIsAttached(node, root)) continue;
               if (insideDeepRoot(node) || deepCovered.has(node)) continue;
-              addEntries([buildShallow(node)]);
+              addEntries([buildShallow(node, passBatch)]);
             }
 
             const detachedTop = [];
@@ -1681,6 +1838,7 @@ export function createRustBackend(options = {}) {
             }
 
             const started = trace ? performance.now() : 0;
+            const batchSummary = passBatch ? passBatch.finalize() : null;
             const built = trace ? performance.now() : 0;
             const response = kernel.layoutDelta({
               tree: state.tree,
@@ -1708,6 +1866,7 @@ export function createRustBackend(options = {}) {
               removed: removeList.length,
               reset: false,
               delta: true,
+              ...(batchSummary ? { textBatch: batchSummary } : {}),
             });
             return container.changed;
           };

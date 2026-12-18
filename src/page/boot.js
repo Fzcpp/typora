@@ -12,6 +12,7 @@
 import { createRustBackend } from "../layout/rust-backend.js";
 import { createWasmKernel, isKernelV2Enabled } from "../layout/wasm-kernel.js";
 import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from "../layout/text-registry.js";
+import { createTextBatchScheduler } from "../layout/text-batch.js";
 import { createTextMeasure } from "../text/measure.js";
 import { createRectRenderer, createDeferredRectRenderer, kickRendererPrograms } from "../gl/renderer.js";
 import { createGLContext, wantsGL1 } from "../gl/context.js";
@@ -359,6 +360,14 @@ export async function startTypora(options = {}) {
     textRegistry,
     getMetricsRev: () => measure.getMetricsRev(),
   });
+  // B18 Step2c C2：v2 observer 每帧 TextBatch 调度（P1 预载/L2 命中优先，miss 才冷量测）。
+  const textBatch = createTextBatchScheduler({
+    measure,
+    textRegistry,
+    getMetricsRev: () => measure.getMetricsRev(),
+    getViewportBits: () => viewportBitsOf(viewport),
+    prepareStyle: cssStyleOf,
+  });
   try { compat.TreeMutationObserver?.bumpMetricsRev?.(measure.getMetricsRev()); } catch { /* 观测器可选 */ }
   try {
     measure.onMetricsRevChange((rev, meta) => {
@@ -516,6 +525,7 @@ export async function startTypora(options = {}) {
   compat.registerBackend("rust", () => createRustBackend({
     kernel,
     textRegistry,
+    textBatch,
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
     measure: (style, text, node, options) => measure.measure(cssStyleOf(style), text, node, options),
     advances: (style, text, node, options) => measure.advances(cssStyleOf(style), text, node, options),
@@ -781,6 +791,7 @@ export async function startTypora(options = {}) {
     return {
       enabled: isKernelV2Enabled() && kernel.kernelV2Available === true,
       registry: textRegistry,
+      textBatch,
       preloaded,
       onTextMetric(record) {
         if (!record || typeof record !== "object") return;
