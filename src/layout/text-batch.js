@@ -12,8 +12,15 @@
  */
 import { styleCompactKeyOf } from "./text-registry.js";
 
+const EMPTY_OPTIONS = Object.freeze({});
+
+function keyPart(value) {
+  const text = String(value);
+  return text.length + ":" + text;
+}
+
 function normalizeOptions(options) {
-  return options && typeof options === "object" ? { ...options } : {};
+  return options && typeof options === "object" ? { ...options } : EMPTY_OPTIONS;
 }
 
 function bumpProbeFields(fields) {
@@ -85,7 +92,7 @@ export function createTextBatchScheduler(options = {}) {
       const sample = opts.sample != null ? String(opts.sample) : "";
       const styleProbe = opts.styleProbe === true ? "1" : "0";
       const lineHeight = opts.lineHeight != null ? String(opts.lineHeight) : "";
-      const dedupeKey = JSON.stringify([fontKey, meta.styleKey, text, sample, styleProbe, lineHeight]);
+      const dedupeKey = keyPart(fontKey) + keyPart(meta.styleKey) + keyPart(text) + keyPart(sample) + keyPart(styleProbe) + keyPart(lineHeight);
       let entry = byKey.get(dedupeKey);
       const wantsMetrics = kind !== "advances";
       const wantsAdvances = kind !== "metrics";

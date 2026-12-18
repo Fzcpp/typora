@@ -363,3 +363,89 @@ test('TextBatch：跨批复用 style/font meta 缓存，同一 style 对象不�
   second.finalize();
   assert.equal(sigCalls, afterFirst, '跨批 meta 缓存命中不得重复计算 fontSignature');
 });
+
+test('TextBatch：空 options 共享冻结常量；长度前缀键等价类正确且近碰撞/字体签名不串扰', () => {
+  const measure = {
+    fontSignatureOf: (style) => ({ key: 'sig|' + String(style.fontKey || ''), variant: { key: 'v' } }),
+    beginMeasureBatch: () => ({ hits: [], misses: [] }),
+    prefetchMeasureBatch: () => ({ prefetched: 0, probes: 0 }),
+    finalizeMeasureBatch: () => [],
+  };
+  const scheduler = createTextBatchScheduler({ measure });
+  const makeStyle = (fontKey) => {
+    const style = { color: 'red' };
+    Object.defineProperty(style, 'fontKey', { value: fontKey, enumerable: false });
+    return style;
+  };
+  const cloneStyle = (source) => makeStyle(source.fontKey);
+  const styleA = makeStyle('font-A');
+  const styleB = makeStyle('font-B');
+  assert.equal(styleCompactKeyOf(styleA), styleCompactKeyOf(styleB), '夹具 styleCompactKey 必须相同以隔离字体签名维度');
+
+  const b1 = scheduler.createBatch();
+  const e1 = b1.request(styleA, 'AB', null, null, 'metrics');
+  const e2 = b1.request(styleA, 'AB', null, undefined, 'advances');
+  assert.strictEqual(e1, e2, 'null/undefined options 归一后同 tuple 必须去重');
+  assert.equal(e1.requestId, e2.requestId);
+  assert.equal(e1.needsMetrics, true);
+  assert.equal(e1.needsAdvances, true);
+  assert.ok(Object.isFrozen(e1.options), '空 options 常量必须冻结');
+  assert.deepEqual(e1.options, {});
+  const b2 = scheduler.createBatch();
+  const e3 = b2.request(styleB, 'AB', null, null, 'both');
+  assert.strictEqual(e1.options, e3.options, '空 options 跨批共享同一冻结常量');
+  assert.notEqual(e1.key, e3.key, '不同字体签名不得共享 dedupe 键');
+  const e4 = b2.request(styleA, 'AB', null, null, 'both');
+  assert.strictEqual(b2.request(cloneStyle(styleA), 'AB', null, null, 'metrics'), e4, '等价 style/tuple 必须去重');
+  assert.notEqual(e3.key, e4.key, '同 styleCompactKey 但不同字体签名不得共享键');
+
+  const sameOpts1 = b2.request(styleA, 'DEDUPE', null, { sample: 'S', lineHeight: '20px' }, 'both');
+  const sameOpts2 = b2.request(styleA, 'DEDUPE', null, { sample: 'S', lineHeight: '20px' }, 'metrics');
+  assert.strictEqual(sameOpts1, sameOpts2, '不同 options 对象但同 tuple 必须去重');
+  assert.ok(!Object.isFrozen(sameOpts1.options), '对象 options 仍为独立浅拷贝');
+
+  const rawOptions = { sample: 'S', lineHeight: '18px' };
+  const b3 = scheduler.createBatch();
+  const eOpt = b3.request(styleA, 'ISO', null, rawOptions, 'metrics');
+  rawOptions.sample = 'MUTATED';
+  rawOptions.lineHeight = '99px';
+  assert.equal(eOpt.options.sample, 'S', '调用后改 rawOptions 不得污染 entry');
+  assert.equal(eOpt.options.lineHeight, '18px');
+  const eEmptyObj = b3.request(styleA, 'ISO2', null, {}, 'metrics');
+  assert.notStrictEqual(eEmptyObj.options, e1.options, '显式空对象仍走浅拷贝，不复用冻结常量');
+  assert.deepEqual(eEmptyObj.options, {});
+
+  const matrix = [
+    { label: 'AB/empty', style: styleA, text: 'AB', opts: null },
+    { label: 'A/B', style: styleA, text: 'A', opts: { sample: 'B' } },
+    { label: 'empty/AB', style: styleA, text: '', opts: { sample: 'AB' } },
+    { label: 'A:B/C|D', style: styleA, text: 'A:B', opts: { sample: 'C|D', lineHeight: '20px' } },
+    { label: 'A/:B', style: styleA, text: 'A', opts: { sample: ':B', lineHeight: '20px' } },
+    { label: 'probe', style: styleA, text: 'A', opts: { sample: 'B', styleProbe: true } },
+    { label: 'probe+lh', style: styleA, text: 'A', opts: { sample: 'B', styleProbe: true, lineHeight: '22px' } },
+    { label: 'no-probe+lh', style: styleA, text: 'A', opts: { sample: 'B', styleProbe: false, lineHeight: '20px' } },
+    { label: 'newline', style: styleA, text: 'A\nB', opts: { sample: '', lineHeight: '20px' } },
+    { label: 'quote', style: styleA, text: 'A"B\\C', opts: { sample: '', lineHeight: '20px' } },
+    { label: 'emoji', style: styleA, text: '😀', opts: { sample: '', lineHeight: '20px' } },
+    { label: 'fontB', style: styleB, text: 'AB', opts: null },
+  ];
+  const batch = scheduler.createBatch();
+  const rows = matrix.map((row) => {
+    const entry = batch.request(row.style, row.text, null, row.opts, 'both');
+    const fontKey = 'sig|' + String(row.style.fontKey || '');
+    const styleKey = styleCompactKeyOf(row.style);
+    const sample = row.opts && row.opts.sample != null ? String(row.opts.sample) : '';
+    const styleProbe = row.opts && row.opts.styleProbe === true ? '1' : '0';
+    const lineHeight = row.opts && row.opts.lineHeight != null ? String(row.opts.lineHeight) : '';
+    const oldKey = JSON.stringify([fontKey, styleKey, row.text, sample, styleProbe, lineHeight]);
+    return { label: row.label, newKey: entry.key, oldKey };
+  });
+  assert.equal(new Set(rows.map((row) => row.oldKey)).size, matrix.length, '矩阵旧键应互异');
+  assert.equal(new Set(rows.map((row) => row.newKey)).size, matrix.length, '矩阵新键应互异（近碰撞不得合并）');
+  for (let i = 0; i < rows.length; i += 1) {
+    for (let j = i + 1; j < rows.length; j += 1) {
+      assert.equal(rows[i].newKey === rows[j].newKey, rows[i].oldKey === rows[j].oldKey,
+        '等价类必须与旧 JSON tuple 键一致: ' + rows[i].label + ' vs ' + rows[j].label);
+    }
+  }
+});
