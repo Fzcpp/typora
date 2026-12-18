@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveDefaultFontFamily } from "../compat/src/ui/text.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const conformanceDir = path.join(root, "conformance");
@@ -61,7 +62,8 @@ const browser = await chromium.launch({
 const version = browser.version();
 
 /** 在页面里执行：抽取可见元素与文本片段。 */
-function collect() {
+function collect(options = {}) {
+  const { resolvedDefaultFont = "", recordUsedFontFamily = true } = options || {};
   const SKIP = new Set(["SCRIPT", "LINK", "STYLE", "META", "NOSCRIPT", "TEMPLATE"]);
   const STYLE_KEYS = [
     "display", "position", "boxSizing", "boxShadow", "overflow", "visibility", "opacity", "zIndex",
@@ -562,6 +564,39 @@ function collect() {
   probeStyle.textContent = "[data-typora-probe]::before{content:none!important}[data-typora-probe]::after{content:none!important}";
   document.head.appendChild(probeStyle);
 
+  // 继承 UA 默认字体时 Chrome computed 返回默认族名（Windows 为 "Times New Roman"），
+  // 实际光栅平台字体随语言/平台解析。记录 usedFontFamily 仅在继承默认且与 computed
+  // 不同时写入；显式声明同族经宽度探针区分后不写。回退开关由调用方控制。
+  const usedFontCanvas = document.createElement("canvas");
+  const usedFontCtx = usedFontCanvas.getContext("2d");
+  const FONT_PROBE_SAMPLE = "iiiiWWWWmmmm";
+  const intrinsicFontProbe = document.createElement("span");
+  intrinsicFontProbe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;font-family:initial;";
+  document.body.appendChild(intrinsicFontProbe);
+  const intrinsicDefaultFont = getComputedStyle(intrinsicFontProbe).fontFamily;
+  intrinsicFontProbe.remove();
+  const probeWidthOf = (cs, family) => {
+    usedFontCtx.font = (cs.fontStyle && cs.fontStyle !== "normal" ? cs.fontStyle + " " : "")
+      + (cs.fontWeight || "400") + " " + (cs.fontSize || "16px") + " " + family;
+    return usedFontCtx.measureText(FONT_PROBE_SAMPLE).width;
+  };
+  const usedFontFamilyOf = (el, cs) => {
+    if (!recordUsedFontFamily || !resolvedDefaultFont) return "";
+    if (cs.fontFamily !== intrinsicDefaultFont || resolvedDefaultFont === cs.fontFamily) return "";
+    const probe = document.createElement("span");
+    probe.textContent = FONT_PROBE_SAMPLE;
+    probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;font-family:inherit;font-size:inherit;font-weight:inherit;font-style:inherit;letter-spacing:normal;";
+    try {
+      el.appendChild(probe);
+      const inheritedWidth = probe.getBoundingClientRect().width;
+      probe.remove();
+      if (!(inheritedWidth > 0)) return resolvedDefaultFont;
+      const explicitWidth = probeWidthOf(cs, cs.fontFamily);
+      const resolvedWidth = probeWidthOf(cs, resolvedDefaultFont);
+      return Math.abs(inheritedWidth - resolvedWidth) < Math.abs(inheritedWidth - explicitWidth) ? resolvedDefaultFont : "";
+    } catch { try { probe.remove(); } catch {} return resolvedDefaultFont; }
+  };
+
   const nodes = [];
   const walk = (el, nodePath) => {
     const cs = getComputedStyle(el);
@@ -792,6 +827,10 @@ function collect() {
       return entries;
     };
     const ownTextValue = ownText(el);
+    if (lines && lines.length) {
+      const usedFontFamily = usedFontFamilyOf(el, cs);
+      if (usedFontFamily) style.usedFontFamily = usedFontFamily;
+    }
 
     nodes.push({
       path: nodePath,
@@ -909,7 +948,18 @@ for (const id of config.cases) {
   }
   await page.waitForTimeout(config.wait);
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  const nodes = await page.evaluate(collect);
+  const disableUsedFontFamily = process.env.TYPORA_DISABLE_USED_FONT_FAMILY === "1"
+    || globalThis.__typoraDisableUsedFontFamily === true;
+  const pageEnv = await page.evaluate(() => ({
+    lang: document.documentElement?.getAttribute?.("lang") || document.documentElement?.lang || "",
+    language: navigator.language || "",
+    platform: navigator.userAgentData?.platform || navigator.platform || ""
+  }));
+  const resolvedDefaultFont = disableUsedFontFamily ? "" : resolveDefaultFontFamily({
+    document: { documentElement: { lang: pageEnv.lang } },
+    navigator: { language: pageEnv.language, platform: pageEnv.platform }
+  });
+  const nodes = await page.evaluate(collect, { resolvedDefaultFont, recordUsedFontFamily: !disableUsedFontFamily });
 
   // 列表标记：CDP 能直接给 ::marker 的盒模型，避免按字体公式拟合。
   try {

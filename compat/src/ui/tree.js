@@ -13,7 +13,7 @@
 import { specificityOf, compareCascade } from '../css/selector.js';
 import { mediaMatches } from '../css/media.js';
 import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel, resolveColorMix, parseBackground, parseShadowLayers, parseShadow, evaluateMath, isMathExpression } from '../css/values.js';
-import { parseFontShorthand } from './text.js';
+import { DEFAULT_FONT_FAMILY, parseFontShorthand } from './text.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
 import {
@@ -540,7 +540,7 @@ function containsCurrentColor(value) {
 /** Initial values used when neither the cascade nor an ancestor sets a value. */
 export const INITIAL_STYLE = {
   color: '#000',
-  fontFamily: '"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif',
+  fontFamily: DEFAULT_FONT_FAMILY,
   fontSize: 16,
   fontWeight: 400,
   fontStyle: 'normal',

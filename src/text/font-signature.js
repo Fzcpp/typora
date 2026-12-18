@@ -524,6 +524,16 @@ function styleTextOf(style) {
   return source;
 }
 
+/** 未声明 font-family 的继承默认节点由采集端记录平台实际 usedFontFamily；优先使用它，回退开关恢复 computed 族名。 */
+function effectiveFontFamilyOf(style) {
+  const source = style && typeof style === 'object' ? style : {};
+  if (globalThis.__typoraDisableUsedFontFamily !== true
+    && typeof source.usedFontFamily === 'string' && source.usedFontFamily.trim()) {
+    return source.usedFontFamily;
+  }
+  return source.fontFamily;
+}
+
 /**
  * 规范化样式 → FontSignature。
  * @returns {{
@@ -534,7 +544,7 @@ function styleTextOf(style) {
  */
 export function fontSignatureOf(style = {}) {
   const source = styleTextOf(style);
-  const family = normalizeFamilyList(source.fontFamily);
+  const family = normalizeFamilyList(effectiveFontFamilyOf(source));
   const sizeField = canonicalPx(source.fontSize);
   const sizeResolved = sizeField.resolved ? sizeField : (sizeField.raw ? sizeField : resolvedPxResult(16));
 
@@ -682,7 +692,8 @@ export function fontSignatureKey(input) {
 /** 旧 fontOf 精确语义（回退开关 / 对照测试用）。 */
 export function legacyFontOf(style = {}) {
   const source = style || {};
-  const family = source.fontFamily ? String(source.fontFamily) : 'sans-serif';
+  const familySource = effectiveFontFamilyOf(source);
+  const family = familySource ? String(familySource) : 'sans-serif';
   const size = source.fontSize ? String(source.fontSize) : '16px';
   const weight = source.fontWeight ? String(source.fontWeight) : '400';
   const italic = source.fontStyle && source.fontStyle !== 'normal' ? String(source.fontStyle) + ' ' : '';

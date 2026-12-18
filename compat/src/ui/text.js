@@ -1,6 +1,28 @@
 /** Text helpers shared by the painter and by measurement code. */
 
-export const DEFAULT_FONT_FAMILY = '"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif';
+/**
+ * 未声明 font-family（继承 UA 默认）时，Chrome 的 getComputedStyle 会把默认族名序列化成
+ * "Times New Roman"，但实际光栅字体随文档语言/平台解析：Chrome 159.0.8154.59（Windows 10，
+ * <html lang="zh-CN">）实测平台字体为 Microsoft YaHei（CDP CSS.getPlatformFontsForNode
+ * 返回 MicrosoftYaHei / MicrosoftYaHei-Bold，bold 由同一字族合成）。不能把所有平台都
+ * 固定成某个字面量；这里按文档语言与宿主平台解析可用默认字族，未知平台保留跨平台协商栈。
+ */
+const DEFAULT_FONT_FALLBACK = '"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif';
+export function resolveDefaultFontFamily(env = globalThis) {
+  if (env?.__typoraDisableUsedFontFamily === true) return DEFAULT_FONT_FALLBACK;
+  const docLang = env?.document?.documentElement?.getAttribute?.('lang')
+    || env?.document?.documentElement?.lang
+    || '';
+  const language = String(docLang || env?.navigator?.language || '').trim().toLowerCase();
+  const platform = String(env?.navigator?.userAgentData?.platform || env?.navigator?.platform || '');
+  if (/^zh(?:$|[-_])/.test(language)) {
+    if (/mac|iphone|ipad|ipod/i.test(platform)) return '"PingFang SC"';
+    if (/win/i.test(platform)) return '"Microsoft YaHei"';
+    if (/linux|android/i.test(platform)) return '"Noto Sans CJK SC"';
+  }
+  return DEFAULT_FONT_FALLBACK;
+}
+export const DEFAULT_FONT_FAMILY = resolveDefaultFontFamily();
 
 const FONT_KEYWORDS = /^(inherit|initial|unset|revert|revert-layer)$/i;
 const SYSTEM_FONTS = /^(caption|icon|menu|message-box|small-caption|status-bar)$/i;
@@ -78,7 +100,8 @@ export function fontString(style = {}) {
   }
   const weight = style.fontWeight || 400;
   const size = style.fontSize || 16;
-  const family = style.fontFamily || DEFAULT_FONT_FAMILY;
+  const used = globalThis.__typoraDisableUsedFontFamily !== true && typeof style.usedFontFamily === 'string' && style.usedFontFamily.trim() ? style.usedFontFamily : '';
+  const family = used || style.fontFamily || DEFAULT_FONT_FAMILY;
   return fontStyle + weight + ' ' + fontSizeText(size) + ' ' + family;
 }
 
