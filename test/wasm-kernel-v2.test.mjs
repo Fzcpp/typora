@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createWasmKernel, isKernelV2Enabled } from '../src/layout/wasm-kernel.js';
+import { createWasmKernel, isKernelV2Enabled, styleSignature, extraKeyOf, extraKeyPartsOf } from '../src/layout/wasm-kernel.js';
 import { buildRequest, applyBoxes, createRustBackend } from '../src/layout/rust-backend.js';
 import { createTextRegistry, viewportBitsOf } from '../src/layout/text-registry.js';
 
@@ -985,5 +985,276 @@ test('Gate B ops-bundle：缓存复用与 metricsRev 变化/同路径重建后 v
     });
   } finally {
     resetGlobals();
+  }
+});
+test('Gate B ops-style：样式签名引用复用与全量重算逐帧逐字节一致，不同样式不串扰，计数可测', async () => {
+  resetGlobals();
+  const VP = { width: 800, height: 600 };
+  const requestOptions = { ...measureOptions, firstLineStyleOf: (node) => (node && node.firstLineStyle) || null };
+  const makeTree = () => {
+    const tree = buildHudTree();
+    tree.label.firstLineStyle = { fontSize: '16px', lineHeight: 'normal' };
+    return tree;
+  };
+  const cloneNodeStyles = (nodes) => nodes.map((node) => {
+    const copy = { ...node, style: node.style && typeof node.style === 'object' ? { ...node.style } : node.style };
+    if (node.firstLine && typeof node.firstLine === 'object') {
+      const firstCopy = { ...node.firstLine };
+      if (node.firstLine.style && typeof node.firstLine.style === 'object') firstCopy.style = { ...node.firstLine.style };
+      if (node.firstLine.fontMetrics && typeof node.firstLine.fontMetrics === 'object') firstCopy.fontMetrics = { ...node.firstLine.fontMetrics };
+      copy.firstLine = firstCopy;
+    }
+    return copy;
+  });
+  const run = async (freshStyles) => {
+    const { instance: inst } = await WebAssembly.instantiate(bytes, {});
+    const exp = inst.exports;
+    const frames = [];
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      layout_len: (...args) => exp.layout_len(...args),
+      layout_delta_len: (...args) => exp.layout_delta_len(...args),
+      kernel_step: (pointer, length) => {
+        frames.push(Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length)));
+        return exp.kernel_step(pointer, length);
+      },
+    };
+    const kernel = createWasmKernel(wrapped, { forceV2: true });
+    const tree = makeTree();
+    const details = [];
+    const prepare = (nodes) => (freshStyles ? cloneNodeStyles(nodes) : nodes);
+    const fullReq = buildRequest(tree.body, VP, requestOptions);
+    kernel.layout({ ...fullReq, tree: 'deck_ops_style' });
+    const step = (mutate) => {
+      mutate(tree);
+      const req = buildRequest(tree.body, VP, requestOptions);
+      const detail = {};
+      kernel.layoutDelta({ tree: 'deck_ops_style', viewport: VP, reset: false, remove: [], upsert: prepare(req.nodes) }, detail);
+      details.push(detail);
+    };
+    step((t) => { t.labelText.text = 'SCORE2'; t.labelText.textContent = 'SCORE2'; });
+    step((t) => { t.num.style = { ...t.num.style, marginTop: '12px' }; });
+    step((t) => { t.num.style = { ...t.num.style, marginTop: '18px' }; });
+    step((t) => { t.label.style = { ...t.label.style, paddingLeft: '4px' }; });
+    return { frames, details };
+  };
+  try {
+    const reuse = await run(false);
+    const control = await run(true);
+    assert.equal(reuse.frames.length, 5, 'Full + 4 Delta 帧');
+    assert.equal(control.frames.length, reuse.frames.length);
+    for (let index = 0; index < reuse.frames.length; index += 1) {
+      assert.deepEqual(reuse.frames[index], control.frames[index], 'frame ' + index + ' 引用复用与 fresh 重算逐字节一致');
+    }
+    const [d1, d2, d3, d4] = reuse.details;
+    for (const detail of [d1, d2, d3, d4]) {
+      assert.equal(detail.upserts, 4);
+      assert.equal(detail.extraKeyChecks, 4);
+      assert.equal(detail.extraKeyReuseHits, 4, 'extraKey 各片相同应全部复用');
+    }
+    assert.equal(d1.styleSigCalls, 0, '同对象样式签名不应再调用');
+    assert.equal(d1.styleSigBuilds, 0);
+    assert.equal(d1.styleSigCacheHits, 0);
+    assert.equal(d1.styleSigReuseHits, 5, '4 节点样式 + label firstLine 样式引用复用');
+    for (const detail of [d2, d3, d4]) {
+      assert.equal(detail.styleSigCalls, 1, '仅变化样式节点重建签名');
+      assert.equal(detail.styleSigBuilds, 1);
+      assert.equal(detail.styleSigReuseHits, 4, '其余 3 节点 + firstLine 样式复用');
+    }
+    for (const detail of control.details) {
+      assert.equal(detail.styleSigReuseHits, 0);
+      assert.equal(detail.styleSigCalls, 5, '克隆样式对象需 4 节点 + firstLine 重算');
+      assert.equal(detail.styleSigBuilds, 5);
+      assert.equal(detail.styleSigCacheHits, 0);
+      assert.equal(detail.extraKeyReuseHits, 4);
+    }
+  } finally {
+    resetGlobals();
+  }
+});
+
+test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与旧串等价，切片变化触发 Full', () => {
+  const stats = {};
+  const styleA = { width: '10px', color: 'red', opacity: 1 };
+  const sigA1 = styleSignature(styleA, stats);
+  const sigA2 = styleSignature(styleA, stats);
+  assert.equal(sigA1, sigA2, '同对象缓存命中应返回同一签名');
+  assert.equal(stats.styleSigCalls, 2);
+  assert.equal(stats.styleSigCacheHits, 1);
+  assert.equal(stats.styleSigBuilds, 1, '同对象第二次不应重建 pairs');
+  const styleB = { ...styleA };
+  assert.equal(styleSignature(styleB, stats), sigA1, '不同对象同内容签名一致');
+  assert.equal(stats.styleSigBuilds, 2);
+  const styleC = { ...styleA, width: '20px' };
+  assert.notEqual(styleSignature(styleC, stats), sigA1, '不同样式签名不串扰');
+
+  const f32OfLegacy = (value) => {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.fround(number) : 0;
+  };
+  const f32KeyLegacy = (value) => {
+    const n = f32OfLegacy(value);
+    return n === 0 ? '0' : String(n);
+  };
+  const intOfLegacy = (value) => {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.trunc(number) : 0;
+  };
+  const normalizeFmLegacy = (metrics) => {
+    const source = metrics || {};
+    return {
+      ascent: f32OfLegacy(source.ascent),
+      descent: f32OfLegacy(source.descent),
+      strutAscent: f32OfLegacy(source.strutAscent),
+      normalLineHeight: source.normalLineHeight == null ? null : f32OfLegacy(source.normalLineHeight),
+      lineAscent: f32OfLegacy(source.lineAscent),
+      lineBoxHeight: f32OfLegacy(source.lineBoxHeight),
+      primaryNormalLineHeight: source.primaryNormalLineHeight == null ? null : f32OfLegacy(source.primaryNormalLineHeight),
+      primaryLineAscent: source.primaryLineAscent == null ? null : f32OfLegacy(source.primaryLineAscent),
+    };
+  };
+  const legacyExtraKeyOf = (node) => {
+    const source = node || {};
+    const tag = String(source.tag == null ? '' : source.tag);
+    const colSpan = intOfLegacy(source.colSpan == null ? 1 : source.colSpan);
+    const rowSpan = intOfLegacy(source.rowSpan == null ? 1 : source.rowSpan);
+    const tcb = source.transformContainingBlock === true ? 1 : 0;
+    const intrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2
+      ? f32KeyLegacy(source.intrinsic[0]) + 'x' + f32KeyLegacy(source.intrinsic[1])
+      : '';
+    let first = '';
+    if (source.firstLine) {
+      const fm = source.firstLine.fontMetrics ? normalizeFmLegacy(source.firstLine.fontMetrics) : null;
+      first = styleSignature(source.firstLine.style || {}) + '/' + (fm ? [
+        fm.ascent, fm.descent, fm.strutAscent, fm.normalLineHeight, fm.lineAscent,
+        fm.lineBoxHeight, fm.primaryNormalLineHeight, fm.primaryLineAscent,
+      ].map(f32KeyLegacy).join(',') : 'null');
+    }
+    return tag + '|' + colSpan + '|' + rowSpan + '|' + tcb + '|' + intrinsic + '|' + first;
+  };
+  const fixtures = [
+    {
+      tag: 'div', colSpan: 2, rowSpan: 3, transformContainingBlock: true, intrinsic: [12.345678, -0],
+      firstLine: {
+        style: { fontSize: '16px', lineHeight: 'normal' },
+        fontMetrics: {
+          ascent: 12.5, descent: 4, strutAscent: 14, normalLineHeight: 20, lineAscent: 12,
+          lineBoxHeight: 20, primaryNormalLineHeight: 22, primaryLineAscent: 13,
+        },
+      },
+    },
+    { tag: null, colSpan: 0, rowSpan: 'bad', intrinsic: [1], firstLine: null },
+    { tag: 'span', colSpan: '3', rowSpan: 2.9, transformContainingBlock: false, intrinsic: [NaN, Infinity], firstLine: { style: null, fontMetrics: null } },
+    {},
+  ];
+  for (const fixture of fixtures) {
+    const parts = extraKeyPartsOf(fixture);
+    const composed = parts.tag + '|' + parts.colSpan + '|' + parts.rowSpan + '|' + parts.tcb + '|' + parts.intrinsic + '|' + parts.first;
+    const expected = legacyExtraKeyOf(fixture);
+    assert.equal(extraKeyOf(fixture), expected, 'extraKey 增量片拼串与旧串一致');
+    assert.equal(composed, expected, 'extraKeyParts 与旧串逐片一致');
+  }
+
+  const VP = { width: 800, height: 600 };
+  const targetPath = 'body/div[1]/div[2]';
+  const withTarget = (request, mutate) => ({
+    ...request,
+    nodes: request.nodes.map((node) => {
+      if (node.path !== targetPath) return node;
+      const copy = { ...node };
+      mutate(copy);
+      return copy;
+    }),
+  });
+  const firstLineFixture = () => ({
+    style: { fontSize: '16px', lineHeight: 'normal' },
+    fontMetrics: {
+      ascent: 12, descent: 4, strutAscent: 14, normalLineHeight: 20, lineAscent: 12,
+      lineBoxHeight: 20, primaryNormalLineHeight: 22, primaryLineAscent: 13,
+    },
+  });
+  const runSlice = (label, initialRequest, nextRequest) => {
+    const kernel = createWasmKernel(api, { forceV2: true });
+    globalThis.__typoraKernelV2Probe = {};
+    try {
+      kernel.layout({ ...initialRequest, tree: 'style_slice_' + label });
+      const detail = {};
+      const response = kernel.layoutDelta({
+        tree: 'style_slice_' + label,
+        viewport: VP,
+        reset: false,
+        remove: [],
+        upsert: nextRequest.nodes,
+      }, detail);
+      const expected = oracleLayoutFull(nextRequest);
+      assertResponsesEqual(response, expected, 'slice ' + label);
+      const probe = globalThis.__typoraKernelV2Probe;
+      assert.equal(probe.full, 2, label + ' 切片变化必须触发 Full 自愈');
+      assert.equal(probe.resync, 1, label + ' resync=1');
+      assert.equal(probe.protocol_error, 0);
+      assert.equal(detail.extraKeyChecks, initialRequest.nodes.length);
+      assert.equal(detail.extraKeyReuseHits, initialRequest.nodes.length - 1);
+    } finally {
+      delete globalThis.__typoraKernelV2Probe;
+    }
+  };
+  const tree = buildHudTree();
+  const baseRequest = buildRequest(tree.body, VP, measureOptions);
+  const withFirst = withTarget(baseRequest, (node) => { node.firstLine = firstLineFixture(); });
+  runSlice('tag', baseRequest, withTarget(baseRequest, (node) => { node.tag = 'span'; }));
+  runSlice('colSpan', baseRequest, withTarget(baseRequest, (node) => { node.colSpan = 2; }));
+  runSlice('rowSpan', baseRequest, withTarget(baseRequest, (node) => { node.rowSpan = 2; }));
+  runSlice('tcb', baseRequest, withTarget(baseRequest, (node) => { node.transformContainingBlock = true; }));
+  runSlice('intrinsic', baseRequest, withTarget(baseRequest, (node) => { node.intrinsic = [24, 12]; }));
+  runSlice('first-add', baseRequest, withTarget(baseRequest, (node) => { node.firstLine = firstLineFixture(); }));
+  runSlice('first-remove', withFirst, withTarget(withFirst, (node) => { node.firstLine = undefined; }));
+  runSlice('first-style', withFirst, withTarget(withFirst, (node) => {
+    node.firstLine = { ...node.firstLine, style: { ...node.firstLine.style, fontSize: '18px' } };
+  }));
+  runSlice('first-font', withFirst, withTarget(withFirst, (node) => {
+    node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: 13 } };
+  }));
+  // 未变 extraKey（新对象、同值）不应触发 Full，走 Delta 并复用片。
+  const sameKernel = createWasmKernel(api, { forceV2: true });
+  globalThis.__typoraKernelV2Probe = {};
+  try {
+    sameKernel.layout({ ...withFirst, tree: 'style_slice_same' });
+    const detail = {};
+    const response = sameKernel.layoutDelta({
+      tree: 'style_slice_same', viewport: VP, reset: false, remove: [],
+      upsert: withFirst.nodes.map((node) => ({ ...node })),
+    }, detail);
+    assert.equal(response.delta, true);
+    assert.equal(detail.extraKeyChecks, withFirst.nodes.length);
+    assert.equal(detail.extraKeyReuseHits, withFirst.nodes.length);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1, '同值新对象不应触发 Full');
+    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+    delete globalThis.__typoraKernelV2Probe;
+  } finally {
+    delete globalThis.__typoraKernelV2Probe;
+  }
+  // extraKey 旧串用 f32Key 折叠 -0/0：增量片比较必须同样不把 -0→0 误判为变化。
+  const negZero = withTarget(withFirst, (node) => {
+    node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: -0 } };
+  });
+  const posZero = withTarget(withFirst, (node) => {
+    node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: 0 } };
+  });
+  const zeroKernel = createWasmKernel(api, { forceV2: true });
+  globalThis.__typoraKernelV2Probe = {};
+  try {
+    zeroKernel.layout({ ...negZero, tree: 'style_slice_zero' });
+    const detail = {};
+    const response = zeroKernel.layoutDelta({
+      tree: 'style_slice_zero', viewport: VP, reset: false, remove: [], upsert: posZero.nodes,
+    }, detail);
+    assert.equal(response.delta, true, '-0/0 在旧 extraKey 中同串，不应触发 Full');
+    assert.equal(detail.extraKeyReuseHits, posZero.nodes.length);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+  } finally {
+    delete globalThis.__typoraKernelV2Probe;
   }
 });

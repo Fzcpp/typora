@@ -297,14 +297,19 @@ function uintOf(value) {
 
 const STYLE_SIGNATURE_CACHE = new WeakMap();
 const EMPTY_STYLE_SIGNATURE = "[]";
-function styleSignature(style) {
+export function styleSignature(style, detail = null) {
+  if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
   const source = style && typeof style === "object" ? style : null;
   if (!source) return EMPTY_STYLE_SIGNATURE;
   const cached = STYLE_SIGNATURE_CACHE.get(source);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    if (detail) detail.styleSigCacheHits = (detail.styleSigCacheHits || 0) + 1;
+    return cached;
+  }
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
   if (keys.length === 0) {
     STYLE_SIGNATURE_CACHE.set(source, EMPTY_STYLE_SIGNATURE);
+    if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
     return EMPTY_STYLE_SIGNATURE;
   }
   const pairs = [];
@@ -320,7 +325,12 @@ function styleSignature(style) {
   }
   const signature = JSON.stringify(pairs);
   STYLE_SIGNATURE_CACHE.set(source, signature);
+  if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
   return signature;
+}
+
+function styleInputRefOf(style) {
+  return style && typeof style === "object" ? style : null;
 }
 
 function normalizeFirstLineText(firstLine) {
@@ -788,24 +798,125 @@ function f32Key(value) {
 // 收敛说明（R1）：firstLine / transformContainingBlock 没有对应 delta op，
 // 变化只能通过 extraKey 差异强制 Full；内核 Full 只在布局输入逐字段兼容时
 // 才接管旧 subtree_cache（v2.rs cache_compatible），否则丢弃重建。
-function extraKeyOf(node) {
+function extraKeyStringOf(parts) {
+  return parts.tag + "|" + parts.colSpan + "|" + parts.rowSpan + "|" + parts.tcb
+    + "|" + parts.intrinsic + "|" + parts.first;
+}
+
+function f32KeyNumber(value) {
+  const n = f32Of(value);
+  return n === 0 ? 0 : n;
+}
+
+function sameExtraF32Key(value, expected) {
+  return Object.is(f32KeyNumber(value), f32KeyNumber(expected));
+}
+
+function sameExtraOptF32Key(value, expected) {
+  if (value == null) return expected == null;
+  return expected != null && Object.is(f32KeyNumber(value), f32KeyNumber(expected));
+}
+
+function sameExtraFontMetricsAs(raw, expected) {
+  if (!raw) return expected == null;
+  if (!expected) return false;
+  const source = raw || {};
+  return sameExtraF32Key(source.ascent, expected.ascent)
+    && sameExtraF32Key(source.descent, expected.descent)
+    && sameExtraF32Key(source.strutAscent, expected.strutAscent)
+    && sameExtraOptF32Key(source.normalLineHeight, expected.normalLineHeight)
+    && sameExtraF32Key(source.lineAscent, expected.lineAscent)
+    && sameExtraF32Key(source.lineBoxHeight, expected.lineBoxHeight)
+    && sameExtraOptF32Key(source.primaryNormalLineHeight, expected.primaryNormalLineHeight)
+    && sameExtraOptF32Key(source.primaryLineAscent, expected.primaryLineAscent);
+}
+
+function extraFirstLinePartsOf(firstLine, detail = null) {
+  if (!firstLine) {
+    return { present: false, first: "", styleRef: null, styleSig: undefined, fontMetrics: null };
+  }
+  const styleRef = styleInputRefOf(firstLine.style);
+  const styleSig = styleRef ? styleSignature(styleRef, detail) : EMPTY_STYLE_SIGNATURE;
+  const fm = firstLine.fontMetrics ? normalizeFontMetrics(firstLine.fontMetrics) : null;
+  const first = styleSig + "/" + (fm ? [
+    fm.ascent, fm.descent, fm.strutAscent, fm.normalLineHeight, fm.lineAscent,
+    fm.lineBoxHeight, fm.primaryNormalLineHeight, fm.primaryLineAscent,
+  ].map(f32Key).join(",") : "null");
+  return { present: true, first, styleRef, styleSig, fontMetrics: fm };
+}
+
+export function extraKeyPartsOf(node, detail = null) {
   const source = node || {};
   const tag = String(source.tag == null ? "" : source.tag);
   const colSpan = intOf(source.colSpan == null ? 1 : source.colSpan);
   const rowSpan = intOf(source.rowSpan == null ? 1 : source.rowSpan);
   const tcb = source.transformContainingBlock === true ? 1 : 0;
-  const intrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2
-    ? f32Key(source.intrinsic[0]) + "x" + f32Key(source.intrinsic[1])
-    : "";
-  let first = "";
-  if (source.firstLine) {
-    const fm = source.firstLine.fontMetrics ? normalizeFontMetrics(source.firstLine.fontMetrics) : null;
-    first = styleSignature(source.firstLine.style || {}) + "/" + (fm ? [
-      fm.ascent, fm.descent, fm.strutAscent, fm.normalLineHeight, fm.lineAscent,
-      fm.lineBoxHeight, fm.primaryNormalLineHeight, fm.primaryLineAscent,
-    ].map(f32Key).join(",") : "null");
+  const hasIntrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2;
+  const intrinsic0 = hasIntrinsic ? f32KeyNumber(source.intrinsic[0]) : null;
+  const intrinsic1 = hasIntrinsic ? f32KeyNumber(source.intrinsic[1]) : null;
+  const intrinsic = hasIntrinsic ? String(intrinsic0) + "x" + String(intrinsic1) : "";
+  const firstParts = extraFirstLinePartsOf(source.firstLine, detail);
+  return {
+    tag,
+    colSpan,
+    rowSpan,
+    tcb,
+    intrinsic,
+    intrinsic0,
+    intrinsic1,
+    first: firstParts.present ? firstParts.first : "",
+    firstPresent: firstParts.present,
+    firstStyleRef: firstParts.styleRef,
+    firstStyleSig: firstParts.styleSig,
+    firstFontMetrics: firstParts.fontMetrics,
+  };
+}
+
+export function extraKeyOf(node, detail = null) {
+  return extraKeyStringOf(extraKeyPartsOf(node, detail));
+}
+
+function extraKeyMatchesMeta(node, meta, detail = null) {
+  if (detail) detail.extraKeyChecks = (detail.extraKeyChecks || 0) + 1;
+  const source = node || {};
+  const tag = String(source.tag == null ? "" : source.tag);
+  if (tag !== meta.extraTag) return false;
+  if (intOf(source.colSpan == null ? 1 : source.colSpan) !== meta.extraColSpan) return false;
+  if (intOf(source.rowSpan == null ? 1 : source.rowSpan) !== meta.extraRowSpan) return false;
+  if ((source.transformContainingBlock === true ? 1 : 0) !== meta.extraTcb) return false;
+  const hasIntrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2;
+  if (hasIntrinsic) {
+    if (meta.extraIntrinsic0 === null || meta.extraIntrinsic1 === null) return false;
+    if (!Object.is(f32KeyNumber(source.intrinsic[0]), meta.extraIntrinsic0)) return false;
+    if (!Object.is(f32KeyNumber(source.intrinsic[1]), meta.extraIntrinsic1)) return false;
+  } else if (meta.extraIntrinsic0 !== null) {
+    return false;
   }
-  return tag + "|" + colSpan + "|" + rowSpan + "|" + tcb + "|" + intrinsic + "|" + first;
+  const firstLine = source.firstLine || null;
+  if (!firstLine) {
+    if (meta.extraFirstPresent) return false;
+    if (detail) detail.extraKeyReuseHits = (detail.extraKeyReuseHits || 0) + 1;
+    return true;
+  }
+  if (!meta.extraFirstPresent) return false;
+  const firstStyleRef = styleInputRefOf(firstLine.style);
+  let firstStyleSig;
+  if (meta.extraFirstStyleRef === firstStyleRef && meta.extraFirstStyleSig !== undefined) {
+    firstStyleSig = meta.extraFirstStyleSig;
+    if (detail) detail.styleSigReuseHits = (detail.styleSigReuseHits || 0) + 1;
+  } else {
+    firstStyleSig = firstStyleRef ? styleSignature(firstStyleRef, detail) : EMPTY_STYLE_SIGNATURE;
+  }
+  if (firstStyleSig !== meta.extraFirstStyleSig) return false;
+  const fmRaw = firstLine.fontMetrics;
+  if (!fmRaw) {
+    if (meta.extraFirstFontMetrics != null) return false;
+  } else {
+    if (!meta.extraFirstFontMetrics) return false;
+    if (!sameExtraFontMetricsAs(fmRaw, meta.extraFirstFontMetrics)) return false;
+  }
+  if (detail) detail.extraKeyReuseHits = (detail.extraKeyReuseHits || 0) + 1;
+  return true;
 }
 
 function writeHeader(w, kind, flags, frameId, viewport, treeKey) {
@@ -1224,14 +1335,16 @@ export function createWasmKernel(api, options = {}) {
     const id = tree.pathToId.get(node.path);
     if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
     const nodeStyle = node.style || {};
-    const styleSig = styleSignature(nodeStyle);
+    const styleRef = styleInputRefOf(node.style);
+    const styleSig = styleRef ? styleSignature(styleRef) : EMPTY_STYLE_SIGNATURE;
     const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig);
+    const extraParts = extraKeyPartsOf(node);
     let firstLine = null;
     if (node.firstLine) {
-      const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {});
+      const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {}, extraParts.firstStyleSig);
       firstLine = {
         styleId: firstStyleId,
-        fontMetrics: node.firstLine.fontMetrics ? normalizeFontMetrics(node.firstLine.fontMetrics) : null,
+        fontMetrics: extraParts.firstFontMetrics,
       };
     }
     const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev());
@@ -1261,9 +1374,22 @@ export function createWasmKernel(api, options = {}) {
     const meta = {
       styleId,
       styleSig,
+      styleRef,
       bundleId: textId,
       bundleKey,
-      extraKey: extraKeyOf(node),
+      extraKey: extraKeyStringOf(extraParts),
+      extraTag: extraParts.tag,
+      extraColSpan: extraParts.colSpan,
+      extraRowSpan: extraParts.rowSpan,
+      extraTcb: extraParts.tcb,
+      extraIntrinsic: extraParts.intrinsic,
+      extraIntrinsic0: extraParts.intrinsic0,
+      extraIntrinsic1: extraParts.intrinsic1,
+      extraFirst: extraParts.first,
+      extraFirstPresent: extraParts.firstPresent,
+      extraFirstStyleRef: extraParts.firstStyleRef,
+      extraFirstStyleSig: extraParts.firstStyleSig,
+      extraFirstFontMetrics: extraParts.firstFontMetrics,
       order: record.order,
       parentPath: node.parent == null ? null : node.parent,
     };
@@ -1773,6 +1899,12 @@ export function createWasmKernel(api, options = {}) {
       detail.textRefHits = detail.textRefHits || 0;
       detail.textCompareHits = detail.textCompareHits || 0;
       detail.textCompareSkipped = detail.textCompareSkipped || 0;
+      detail.styleSigCalls = detail.styleSigCalls || 0;
+      detail.styleSigBuilds = detail.styleSigBuilds || 0;
+      detail.styleSigCacheHits = detail.styleSigCacheHits || 0;
+      detail.styleSigReuseHits = detail.styleSigReuseHits || 0;
+      detail.extraKeyChecks = detail.extraKeyChecks || 0;
+      detail.extraKeyReuseHits = detail.extraKeyReuseHits || 0;
     }
     const oldEntries = new Map();
     const newNodes = [];
@@ -1847,12 +1979,12 @@ export function createWasmKernel(api, options = {}) {
         needFull = true;
         continue;
       }
-      const newExtraKey = extraKeyOf(node);
-      if (newExtraKey !== oldMeta.extraKey) {
+      if (!extraKeyMatchesMeta(node, oldMeta, detail)) {
         // 无对应 delta op（firstLine/transformCB 等）：收敛为同 tree_key Full 自愈。
         needFull = true;
         continue;
       }
+      const newExtraKey = oldMeta.extraKey;
       const oldParentPath = oldNode.parent == null ? null : oldNode.parent;
       const newParentPath = node.parent == null ? null : node.parent;
       const oldOrder = intOf(oldNode.orderIndex == null ? 0 : oldNode.orderIndex);
@@ -1865,7 +1997,14 @@ export function createWasmKernel(api, options = {}) {
           ops.push({ op: OP_MOVE_NODE, nodeId: tree.pathToId.get(node.path), parentId, order: newOrder });
         }
       }
-      const newStyleSig = styleSignature(node.style || {});
+      const styleRef = styleInputRefOf(node.style);
+      let newStyleSig;
+      if (oldMeta.styleRef === styleRef && oldMeta.styleSig !== undefined) {
+        newStyleSig = oldMeta.styleSig;
+        if (detail) detail.styleSigReuseHits = (detail.styleSigReuseHits || 0) + 1;
+      } else {
+        newStyleSig = styleRef ? styleSignature(styleRef, detail) : EMPTY_STYLE_SIGNATURE;
+      }
       let styleId = oldMeta.styleId;
       if (newStyleSig !== oldMeta.styleSig) {
         styleId = getOrCreateStyleId(tree, node.style || {}, newStyleSig);
@@ -1932,9 +2071,22 @@ export function createWasmKernel(api, options = {}) {
       pendingMeta.set(node.path, {
         styleId,
         styleSig: newStyleSig,
+        styleRef,
         bundleId: textId,
         bundleKey,
         extraKey: newExtraKey,
+        extraTag: oldMeta.extraTag,
+        extraColSpan: oldMeta.extraColSpan,
+        extraRowSpan: oldMeta.extraRowSpan,
+        extraTcb: oldMeta.extraTcb,
+        extraIntrinsic: oldMeta.extraIntrinsic,
+        extraIntrinsic0: oldMeta.extraIntrinsic0,
+        extraIntrinsic1: oldMeta.extraIntrinsic1,
+        extraFirst: oldMeta.extraFirst,
+        extraFirstPresent: oldMeta.extraFirstPresent,
+        extraFirstStyleRef: node.firstLine ? styleInputRefOf(node.firstLine.style) : oldMeta.extraFirstStyleRef,
+        extraFirstStyleSig: oldMeta.extraFirstStyleSig,
+        extraFirstFontMetrics: oldMeta.extraFirstFontMetrics,
         order: newOrder,
         parentPath: newParentPath,
         textCacheEpoch: tree.nodeIdEpoch,
