@@ -1,0 +1,599 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
+import { createRustBackend, buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+import {
+  UINode, layoutStyleOf, TreeMutationObserver, setActiveRules, setActivePseudoRules,
+  setTextWidthHook, takeInvalidations, pendingInvalidationCount, recordViewportInvalidation,
+} from '../compat/src/ui/tree.js';
+import { installDomShim } from '../compat/src/dom/shim.js';
+import { compileCSS } from '../compat/src/css/compile.js';
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const wasmBytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
+const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+const api = instance.exports;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function callJson(fnName, payload) {
+  const input = encoder.encode(JSON.stringify(payload));
+  const pointer = api.alloc(input.length);
+  new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
+  const length = api[fnName](pointer, input.length);
+  return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
+}
+
+function measure(style, text) {
+  const value = text == null ? '' : String(text);
+  const width = Array.from(value).length * 10;
+  return {
+    width, ascent: 14, descent: 4, strutAscent: 14, normalLineHeight: 20, xHeight: 7,
+    trimWidth: value.trim() === value ? width : Array.from(value.trim()).length * 10,
+    spaceWidth: 5, lineAscent: 14, lineBoxHeight: 20,
+  };
+}
+function advances(style, text) {
+  return Array.from(String(text || '')).map(() => 10);
+}
+const measureOptions = { measure, advances };
+
+function textNode(text) {
+  const node = new UINode('#text');
+  node.textContent = text;
+  return node;
+}
+
+function buildTree() {
+  const body = new UINode('body');
+  body.style.width = '800px';
+  body.style.fontSize = '14px';
+  body.style.lineHeight = '20px';
+  const hud = new UINode('div');
+  hud.style.display = 'block';
+  hud.style.padding = '8px';
+  const label = new UINode('div');
+  label.style.fontSize = '14px';
+  label.style.lineHeight = '20px';
+  label.appendChild(textNode('SCORE'));
+  const num = new UINode('div');
+  num.style.display = 'inline-block';
+  num.style.fontSize = '14px';
+  num.style.lineHeight = '20px';
+  num.appendChild(textNode('0'));
+  const staticBox = new UINode('div');
+  staticBox.style.width = '40px';
+  staticBox.style.height = '10px';
+  hud.appendChild(label);
+  hud.appendChild(num);
+  body.appendChild(staticBox);
+  body.appendChild(hud);
+  return { body, hud, label, num, staticBox, numText: num._children[0], labelText: label._children[0] };
+}
+
+const f32Scratch = new Float32Array(1);
+const u32Scratch = new Uint32Array(f32Scratch.buffer);
+function bitsOf(value) {
+  f32Scratch[0] = Number(value);
+  return u32Scratch[0];
+}
+function collectState(root) {
+  const out = new Map();
+  const walk = (node, nodePath) => {
+    const layout = node.layout || { x: 0, y: 0, w: 0, h: 0 };
+    const content = node.contentLayout || { x: 0, y: 0, w: 0, h: 0 };
+    out.set(nodePath, {
+      layout: [bitsOf(layout.x), bitsOf(layout.y), bitsOf(layout.w), bitsOf(layout.h)],
+      content: [bitsOf(content.x), bitsOf(content.y), bitsOf(content.w), bitsOf(content.h)],
+      lines: (node.lines || []).map((line) => [line.start, line.end, bitsOf(line.x), bitsOf(line.width), bitsOf(line.baseline)]),
+    });
+    const counters = new Map();
+    for (const child of node._children || []) {
+      if (child.nodeType === 3) continue;
+      if (child._pseudo) { walk(child, nodePath + '::' + child.pseudo); continue; }
+      const tag = String(child.tagName || '').toLowerCase();
+      const index = (counters.get(tag) || 0) + 1;
+      counters.set(tag, index);
+      walk(child, nodePath + '/' + tag + '[' + index + ']');
+    }
+  };
+  walk(root, String(root.tagName || 'body').toLowerCase());
+  return out;
+}
+function assertSameState(actual, expected, label = '') {
+  assert.deepEqual([...actual.keys()], [...expected.keys()], label + ' node paths');
+  for (const [nodePath, left] of actual) {
+    const right = expected.get(nodePath);
+    assert.deepEqual(left, right, label + ' state bits ' + nodePath);
+  }
+}
+function oracleState(viewport, mutate) {
+  const fresh = buildTree();
+  if (mutate) mutate(fresh);
+  const request = buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf });
+  const response = callJson('layout_len', request);
+  applyBoxes(fresh.body, response);
+  return collectState(fresh.body);
+}
+
+// LK2/LKO2 decoders used only to prove the wire contract (ops + changed boxes).
+function createBytesReader(bytes) {
+  const reader = { pos: 0, data: bytes };
+  reader.u8 = () => { if (reader.pos >= reader.data.length) throw new Error('truncated'); return reader.data[reader.pos++]; };
+  reader.bytes = (n) => { if (n < 0 || reader.pos + n > reader.data.length) throw new Error('truncated'); const out = reader.data.subarray(reader.pos, reader.pos + n); reader.pos += n; return out; };
+  reader.u16 = () => reader.u8() | (reader.u8() << 8);
+  reader.u32 = () => { const p = reader.pos; const v = (reader.data[p] | (reader.data[p + 1] << 8) | (reader.data[p + 2] << 16) | (reader.data[p + 3] << 24)) >>> 0; reader.pos += 4; return v; };
+  reader.f32 = () => { const p = reader.pos; const view = new DataView(reader.data.buffer, reader.data.byteOffset + p, 4); reader.pos += 4; return view.getFloat32(0, true); };
+  reader.varint = () => { let value = 0; for (let index = 0; index < 5; index += 1) { const byte = reader.u8(); value += (byte & 0x7F) * (2 ** (index * 7)); if (!(byte & 0x80)) return value; } throw new Error('varint'); };
+  reader.str = () => decoder.decode(reader.bytes(reader.varint()));
+  reader.opt = (read) => (reader.u8() ? read() : null);
+  return reader;
+}
+function skipFontMetrics(r) {
+  r.f32(); r.f32(); r.f32(); r.opt(() => r.f32()); r.f32(); r.f32(); r.opt(() => r.f32()); r.opt(() => r.f32());
+}
+function skipTextMetrics(r) {
+  r.f32(); r.f32(); r.f32(); r.opt(() => r.f32()); r.f32(); r.f32(); r.f32(); r.f32();
+}
+function skipFirstLineText(r) {
+  r.f32(); r.f32(); r.f32(); r.opt(() => r.f32()); r.opt(() => r.f32()); r.f32(); r.opt(() => r.f32()); r.f32(); r.f32();
+  if (r.u8()) { const count = r.varint(); for (let i = 0; i < count; i += 1) r.f32(); }
+}
+function skipInlineEntry(r) {
+  if (r.u8() === 1) { r.varint(); return; }
+  r.f32(); r.f32(); r.f32(); r.opt(() => r.f32()); r.opt(() => r.f32()); r.f32();
+  r.opt(() => r.str()); r.opt(() => r.varint());
+  if (r.u8()) { const count = r.varint(); for (let i = 0; i < count; i += 1) r.f32(); }
+  r.f32(); r.f32(); r.u8(); r.opt(() => r.f32());
+  if (r.u8()) skipFirstLineText(r);
+}
+function skipTextBundle(r) {
+  r.str();
+  if (r.u8()) { const count = r.varint(); for (let i = 0; i < count; i += 1) skipInlineEntry(r); }
+  if (r.u8()) skipTextMetrics(r);
+  if (r.u8()) skipFontMetrics(r);
+}
+function skipStyleRecord(r) {
+  const count = r.varint();
+  for (let i = 0; i < count; i += 1) {
+    r.str();
+    const tag = r.u8();
+    if (tag === 1) r.str();
+    else if (tag === 2) { for (let k = 0; k < 8; k += 1) r.u8(); }
+    else if (tag === 3) r.u8();
+    else if (tag !== 0) throw new Error('bad style tag');
+  }
+}
+function readNodeRecord(r) {
+  const id = r.varint(); const parentId = r.varint(); const order = r.varint();
+  const styleId = r.varint(); const textId = r.varint(); const tag = r.str();
+  r.varint(); r.varint(); const flags = r.u8();
+  if (flags & 1) { r.f32(); r.f32(); }
+  if (flags & 2) { r.varint(); if (r.u8()) skipFontMetrics(r); }
+  return { id, parentId, order, styleId, textId, tag, flags };
+}
+function parseLk2Frame(input) {
+  const r = createBytesReader(input);
+  const magic = decoder.decode(r.bytes(4));
+  assert.equal(magic, 'LK2\0');
+  const version = r.u16();
+  assert.equal(version, 2);
+  const kind = r.u8();
+  const flags = r.u8();
+  const frameId = r.u32();
+  r.f32(); r.f32(); r.f32();
+  const treeKey = r.str();
+  const out = { kind: kind === 0 ? 'full' : 'delta', flags, frameId, treeKey, ops: [] };
+  if (kind === 0) return out;
+  const count = r.varint();
+  for (let i = 0; i < count; i += 1) {
+    const op = r.u8();
+    if (op === 0x01) { const viewport = { width: r.f32(), height: r.f32(), dpr: r.f32() }; out.ops.push({ op, viewport }); }
+    else if (op === 0x02) out.ops.push({ op, record: readNodeRecord(r) });
+    else if (op === 0x03) out.ops.push({ op, nodeId: r.varint() });
+    else if (op === 0x04) out.ops.push({ op, nodeId: r.varint(), parentId: r.varint(), order: r.varint() });
+    else if (op === 0x05) out.ops.push({ op, nodeId: r.varint(), styleId: r.varint() });
+    else if (op === 0x06) out.ops.push({ op, nodeId: r.varint(), textId: r.varint() });
+    else if (op === 0x07) { const parentId = r.varint(); const n = r.varint(); const ids = []; for (let k = 0; k < n; k += 1) ids.push(r.varint()); out.ops.push({ op, parentId, childIds: ids }); }
+    else if (op === 0x08) { const invKind = r.u8(); const hasNode = r.u8(); const nodeId = hasNode ? r.varint() : null; out.ops.push({ op, invKind, nodeId }); }
+    else if (op === 0x09) { const styleId = r.varint(); skipStyleRecord(r); out.ops.push({ op, styleId }); }
+    else if (op === 0x0A) { const textId = r.varint(); skipTextBundle(r); out.ops.push({ op, textId }); }
+    else if (op === 0x0B) out.ops.push({ op });
+    else throw new Error('unknown op ' + op);
+  }
+  assert.equal(r.pos, input.length, 'LK2 trailing bytes');
+  return out;
+}
+function parseLko2Frame(output) {
+  const r = createBytesReader(output);
+  const magic = decoder.decode(r.bytes(4));
+  assert.equal(magic, 'LKO2');
+  assert.equal(r.u16(), 2);
+  const status = r.u8();
+  const frameId = r.u32();
+  const flags = r.u8();
+  const stats = [];
+  for (let i = 0; i < 8; i += 1) stats.push(r.varint());
+  const full = (flags & 1) === 1;
+  const removed = [];
+  const boxes = [];
+  const lines = [];
+  if (!full) {
+    const removedCount = r.varint();
+    for (let i = 0; i < removedCount; i += 1) removed.push(r.varint());
+  }
+  const boxCount = r.varint();
+  for (let i = 0; i < boxCount; i += 1) {
+    const id = r.varint(); const boxFlags = r.u8();
+    const rect = [r.f32(), r.f32(), r.f32(), r.f32()];
+    const content = [r.f32(), r.f32(), r.f32(), r.f32()];
+    boxes.push({ id, flags: boxFlags, rect, content });
+  }
+  const lineCount = r.varint();
+  for (let i = 0; i < lineCount; i += 1) {
+    const id = r.varint(); const rev = r.u32(); const count = r.varint();
+    const items = [];
+    for (let k = 0; k < count; k += 1) items.push({ start: r.varint(), end: r.varint(), x: r.f32(), width: r.f32(), baseline: r.f32() });
+    lines.push({ id, rev, items });
+  }
+  assert.equal(r.pos, output.length, 'LKO2 trailing bytes');
+  return { status, frameId, flags, full, stats, removed, boxes, lines };
+}
+
+function makeHarness() {
+  const frames = [];
+  const wrapped = {
+    memory: api.memory,
+    alloc: (n) => api.alloc(n),
+    result_ptr: () => api.result_ptr(),
+    layout_len: (p, l) => api.layout_len(p, l),
+    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
+    kernel_step: (p, l) => {
+      const input = new Uint8Array(api.memory.buffer, p, l).slice();
+      const out = api.kernel_step(p, l);
+      const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out).slice();
+      frames.push({ input, output });
+      return out;
+    },
+  };
+  const kernel = createWasmKernel(wrapped);
+  const backend = createRustBackend({
+    kernel, measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver,
+  });
+  const tree = buildTree();
+  backend.mount(tree.body);
+  return { frames, kernel, backend, tree };
+}
+
+function resetGlobals() {
+  delete globalThis.__typoraKernelV2;
+  delete globalThis.__typoraDisableKernelV2;
+  delete globalThis.__typoraKernelV2Probe;
+}
+
+test('TreeMutationObserver 记录四类源头、pending 与 overflow 自愈信号', () => {
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const root = new UINode('body');
+  const box = new UINode('div');
+  const text = textNode('A');
+  root.appendChild(box);
+  box.appendChild(text);
+  TreeMutationObserver.reset();
+  assert.equal(pendingInvalidationCount(), 0);
+  box.style.width = '80px';
+  box.classList.add('warm');
+  box.setAttribute('data-open', '1');
+  text.textContent = 'B';
+  const extra = new UINode('span');
+  box.appendChild(extra);
+  box.removeChild(extra);
+  recordViewportInvalidation(640, 480, 2);
+  assert.ok(pendingInvalidationCount() > 0);
+  const batch = takeInvalidations();
+  assert.equal(batch.records, batch, 'takeInvalidations 批对象同时提供 records 数组');
+  assert.equal(batch.overflow, false);
+  assert.equal(pendingInvalidationCount(), 0);
+  const kinds = new Set(batch.map((record) => record.kind));
+  for (const kind of ['text', 'style', 'structure', 'viewport']) assert.ok(kinds.has(kind), '缺少 ' + kind);
+  assert.ok(batch.some((record) => record.kind === 'viewport' && record.width === 640 && record.height === 480 && record.dpr === 2));
+  const counts = { text: 1, style: 2, structure: 3, viewport: 4 };
+  for (const record of batch) assert.equal(record.kindCode, counts[record.kind]);
+  TreeMutationObserver.reset();
+  for (let i = 0; i < 5000; i += 1) text.textContent = 'T' + i;
+  const overflowBatch = takeInvalidations();
+  assert.equal(overflowBatch.overflow, true, '超过聚合上限必须上报 overflow');
+  TreeMutationObserver.reset();
+});
+
+test('v2 observer 四类写入口 → 增量 op → 只含变化盒，与 Full oracle 逐 bit 一致', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  setActiveRules([{ selector: '.wide', style: { width: '140px' } }]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  setTextWidthHook((node, text) => measure(layoutStyleOf(node), text));
+  const { frames, backend, tree } = makeHarness();
+  const mirror = buildTree();
+  const viewport = { width: 800, height: 600 };
+  backend.compute(viewport);
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0 });
+  assert.ok(Number.isInteger(tree.body._nodeId) && tree.body._nodeId > 0);
+  const staticId = tree.staticBox._nodeId;
+  const labelId = tree.label._nodeId;
+  const numId = tree.num._nodeId;
+
+  const step = (label, mutate, nextViewport, expectOps) => {
+    const before = frames.length;
+    mutate(tree);
+    mutate(mirror);
+    backend.compute(nextViewport || viewport);
+    const added = frames.slice(before);
+    assert.equal(added.length, 1, label + ' 应恰好发一帧');
+    const inputFrame = parseLk2Frame(added[0].input);
+    const outputFrame = parseLko2Frame(added[0].output);
+    assert.equal(inputFrame.kind, 'delta', label + ' 应走 Delta 帧');
+    assert.equal(outputFrame.status, 0, label + ' status');
+    assert.equal(outputFrame.full, false, label + ' 输出不得退化为 Full');
+    const opSet = new Set(inputFrame.ops.map((entry) => entry.op));
+    for (const op of expectOps) assert.ok(opSet.has(op), label + ' 缺少 op 0x' + op.toString(16) + ' / ' + JSON.stringify(inputFrame.ops));
+    assert.ok(outputFrame.boxes.length <= 6, label + ' 输出只应包含变化盒');
+    assert.ok(outputFrame.boxes.every((box) => box.flags !== 0), label + ' BoxDelta flags 必须非零');
+    const oracleRequest = buildRequest(mirror.body, nextViewport || viewport, { ...measureOptions, styleOf: layoutStyleOf });
+    const oracleResponse = callJson('layout_len', oracleRequest);
+    applyBoxes(mirror.body, oracleResponse);
+    assertSameState(collectState(tree.body), collectState(mirror.body), label);
+    return { inputFrame, outputFrame };
+  };
+
+  // Text: textContent 写入口 -> UpsertText + SetText
+  const textStep = step('text', (t) => { t.num.textContent = '100'; }, viewport, [0x0A, 0x06]);
+  assert.ok(textStep.outputFrame.boxes.some((box) => box.id === numId), '文本变宽应输出 num 变化盒');
+  assert.ok(!textStep.outputFrame.boxes.some((box) => box.id === labelId), '未变 label 不应出现在变化盒');
+  assert.ok(!textStep.outputFrame.boxes.some((box) => box.id === staticId), '未变 staticBox 不应出现在变化盒');
+
+  // Style: classList.add 写入口 -> UpsertStyle + SetStyle
+  const beforePaint = frames.length;
+  tree.num.style.color = '#f00';
+  backend.compute(viewport);
+  assert.equal(frames.length, beforePaint, '纯绘制属性变化不得发内核帧');
+  const styleStep = step('style', (t) => { t.num.classList.add('wide'); }, viewport, [0x09, 0x05]);
+  assert.ok(styleStep.outputFrame.boxes.some((box) => box.id === numId), '样式变宽应输出 num 变化盒');
+  assert.ok(!styleStep.outputFrame.boxes.some((box) => box.id === labelId), '样式变化不应输出未变 label');
+  assert.ok(!styleStep.outputFrame.boxes.some((box) => box.id === staticId), '样式变化不应输出未变 staticBox');
+
+  // Structure: insertBefore 写入口 -> InsertNode，既有 NodeId 保持不复用
+  const oldIds = { body: tree.body._nodeId, hud: tree.hud._nodeId, label: tree.label._nodeId, num: tree.num._nodeId };
+  const insertStep = step('structure-insert', (t) => {
+    const extra = new UINode('div');
+    extra.style.height = '10px';
+    extra.appendChild(textNode('X'));
+    t.hud.insertBefore(extra, t.label);
+    t.extra = extra;
+  }, viewport, [0x02]);
+  assert.equal(tree.body._nodeId, oldIds.body);
+  assert.equal(tree.hud._nodeId, oldIds.hud);
+  assert.equal(tree.label._nodeId, oldIds.label);
+  assert.equal(tree.num._nodeId, oldIds.num);
+  assert.ok(tree.extra._nodeId > Math.max(...Object.values(oldIds)), '新节点 NodeId 必须大于既有高水位');
+  assert.ok(insertStep.outputFrame.boxes.some((box) => box.id === tree.extra._nodeId));
+  assert.ok(!insertStep.outputFrame.boxes.some((box) => box.id === staticId));
+
+  // Structure: removeChild 写入口 -> RemoveSubtree + moved sibling order
+  const removeStep = step('structure-remove', (t) => { t.hud.removeChild(t.extra); }, viewport, [0x03]);
+  assert.ok(removeStep.outputFrame.removed.includes(tree.extra._nodeId), 'removed_ids 应包含被删节点');
+  assert.ok(!removeStep.outputFrame.boxes.some((box) => box.id === tree.extra._nodeId), 'removed 与 changed_boxes 不得重叠');
+  assert.ok(!removeStep.outputFrame.boxes.some((box) => box.id === staticId));
+
+  // Structure: reorder existing siblings -> MoveNode，既有 NodeId 保持
+  const moveStep = step('structure-reorder', (t) => { t.hud.insertBefore(t.num, t.label); }, viewport, [0x04]);
+  assert.equal(tree.num._nodeId, numId);
+  assert.equal(tree.label._nodeId, labelId);
+  assert.ok(moveStep.outputFrame.boxes.some((box) => box.id === numId));
+  assert.ok(!moveStep.outputFrame.boxes.some((box) => box.id === staticId));
+
+  // Viewport: shim.setViewport 写入口 -> SetViewport（style 依赖视口单位时输出变化盒）
+  tree.body.style.width = '100vw';
+  mirror.body.style.width = '100vw';
+  backend.compute(viewport);
+  const beforeViewport = frames.length;
+  const dom = installDomShim({
+    name: 'test', strict: false,
+    getSystemInfoSync: () => ({ windowWidth: viewport.width, windowHeight: viewport.height, pixelRatio: 1 }),
+  }, tree.body, { viewport, installGlobals: false, rules: [], variables: {}, pseudoRules: [] });
+  const freshViewport = { width: 640, height: 480 };
+  dom.setViewport({ width: freshViewport.width, height: freshViewport.height });
+  backend.compute(freshViewport);
+  const viewportFrames = frames.slice(beforeViewport);
+  assert.equal(viewportFrames.length, 1, '视口变更应发一帧');
+  const viewportInput = parseLk2Frame(viewportFrames[0].input);
+  const viewportOutput = parseLko2Frame(viewportFrames[0].output);
+  assert.equal(viewportInput.kind, 'delta');
+  assert.ok(viewportInput.ops.some((entry) => entry.op === 0x01 && entry.viewport.width === 640 && entry.viewport.height === 480));
+  assert.ok(viewportOutput.boxes.some((box) => box.id === tree.body._nodeId));
+  assert.ok(!viewportOutput.boxes.some((box) => box.id === staticId), '固定尺寸 staticBox 不应出现在视口变化盒');
+  applyBoxes(mirror.body, callJson('layout_len', buildRequest(mirror.body, freshViewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  assertSameState(collectState(tree.body), collectState(mirror.body), 'viewport');
+
+  // clean 帧 0 kernel 调用
+  const beforeClean = frames.length;
+  backend.compute(freshViewport);
+  assert.equal(frames.length, beforeClean, '无变化帧不得调用内核');
+  const probe = globalThis.__typoraKernelV2Probe;
+  assert.equal(probe.protocol_error, 0);
+  assert.equal(probe.resync, 0);
+  assert.ok(probe.delta >= 5);
+  assert.equal(probe.frames, probe.full + probe.delta);
+  setActiveRules([]);
+  setTextWidthHook(null);
+  resetGlobals();
+});
+
+test('v2 observer 删除后再挂载同一节点分配新 NodeId，墓碑不复用', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const { backend, tree } = makeHarness();
+  const viewport = { width: 800, height: 600 };
+  backend.compute(viewport);
+  const oldId = tree.num._nodeId;
+  tree.hud.removeChild(tree.num);
+  backend.compute(viewport);
+  assert.equal(globalThis.__typoraKernelV2Probe.delta, 1);
+  tree.hud.appendChild(tree.num);
+  backend.compute(viewport);
+  assert.ok(tree.num._nodeId > oldId, '重新挂载必须分配新 NodeId');
+  assertSameState(collectState(tree.body), oracleState(viewport, null), 'reattach');
+  assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 0);
+  assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+  resetGlobals();
+});
+
+test('v2 observer 隐藏/显示子树与伪元素变化保持 oracle 逐 bit 一致', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  const css = compileCSS('.host { display: block; } .host::before { content: "A"; } .host.on::before { content: "B"; }');
+  setActiveRules(css.rules);
+  setActivePseudoRules(css.pseudoRules);
+  TreeMutationObserver.reset();
+  const { backend, tree } = makeHarness();
+  const host = new UINode('div');
+  host.classList.add('host');
+  const hostText = textNode('host');
+  host.appendChild(hostText);
+  tree.hud.appendChild(host);
+  const viewport = { width: 800, height: 600 };
+  backend.compute(viewport);
+  assertSameState(collectState(tree.body), oracleState(viewport, (t) => {
+    const h = new UINode('div'); h.classList.add('host'); const x = textNode('host'); h.appendChild(x); t.hud.appendChild(h);
+  }), 'pseudo initial');
+  const idBefore = host._nodeId;
+  tree.hud.style.display = 'none';
+  backend.compute(viewport);
+  assertSameState(collectState(tree.body), oracleState(viewport, (t) => {
+    const h = new UINode('div'); h.classList.add('host'); const x = textNode('host'); h.appendChild(x); t.hud.appendChild(h); t.hud.style.display = 'none';
+  }), 'hide');
+  tree.hud.style.display = 'block';
+  backend.compute(viewport);
+  assertSameState(collectState(tree.body), oracleState(viewport, (t) => {
+    const h = new UINode('div'); h.classList.add('host'); const x = textNode('host'); h.appendChild(x); t.hud.appendChild(h);
+  }), 'show');
+  assert.equal(host._nodeId, idBefore, '隐藏/显示不改 NodeId');
+  host.classList.add('on');
+  backend.compute(viewport);
+  assertSameState(collectState(tree.body), oracleState(viewport, (t) => {
+    const h = new UINode('div'); h.classList.add('host', 'on'); const x = textNode('host'); h.appendChild(x); t.hud.appendChild(h);
+  }), 'pseudo content change');
+  assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 0);
+  assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  resetGlobals();
+});
+
+test('v2 observer overflow 走同 tree_key Full 自愈并记录 resync', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const { backend, tree } = makeHarness();
+  const viewport = { width: 800, height: 600 };
+  backend.compute(viewport);
+  const before = globalThis.__typoraKernelV2Probe.full;
+  for (let i = 0; i < 4200; i += 1) tree.numText.textContent = 'N' + i;
+  backend.compute(viewport);
+  assert.equal(globalThis.__typoraKernelV2Probe.full, before + 1);
+  assert.equal(globalThis.__typoraKernelV2Probe.resync, 1);
+  assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 0);
+  assertSameState(collectState(tree.body), oracleState(viewport, (t) => { t.numText.textContent = 'N4199'; }), 'overflow full');
+  resetGlobals();
+});
+
+test('回退开关优先级不变：DisableKernelV2 强制 v1 且不触碰 kernel_step', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraDisableKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const { frames, backend, tree } = makeHarness();
+  const viewport = { width: 800, height: 600 };
+  backend.compute(viewport);
+  assert.equal(frames.length, 0, '强制 v1 不得调用 kernel_step');
+  tree.num.textContent = '100';
+  backend.compute(viewport);
+  assert.equal(frames.length, 0);
+  assertSameState(collectState(tree.body), oracleState(viewport, (t) => { t.num.textContent = '100'; }), 'disable v2');
+  resetGlobals();
+});
+
+test('v2 observer 连续 protocol_error 重试一次后回退 v1 并保持可用', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  let corrupt = 0;
+  const wrapped = {
+    memory: api.memory,
+    alloc: (n) => api.alloc(n),
+    result_ptr: () => api.result_ptr(),
+    layout_len: (p, l) => api.layout_len(p, l),
+    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
+    kernel_step: (p, l) => {
+      const out = api.kernel_step(p, l);
+      if (corrupt > 0) {
+        const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+        view[6] = 2;
+        if (corrupt === 1) corrupt = 0;
+      }
+      return out;
+    },
+  };
+  const kernel = createWasmKernel(wrapped);
+  const tree = buildTree();
+  const mirror = buildTree();
+  const backend = createRustBackend({ kernel, measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver });
+  backend.mount(tree.body);
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const viewport = { width: 800, height: 600 };
+  backend.compute(viewport);
+  corrupt = 1;
+  tree.num.textContent = '100';
+  mirror.num.textContent = '100';
+  backend.compute(viewport);
+  applyBoxes(mirror.body, callJson('layout_len', buildRequest(mirror.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  assertSameState(collectState(tree.body), collectState(mirror.body), 'retry once');
+  corrupt = 2;
+  tree.labelText.textContent = 'SCORE2';
+  tree.label._children[0].textContent = 'SCORE2';
+  tree.label.textContent = 'SCORE2';
+  backend.compute(viewport);
+  // oracle for the same final tree state
+  const fresh = buildTree();
+  fresh.num.textContent = '100';
+  fresh.label.textContent = 'SCORE2';
+  applyBoxes(fresh.body, callJson('layout_len', buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  assertSameState(collectState(tree.body), collectState(fresh.body), 'fallback v1');
+  assert.ok(globalThis.__typoraKernelV2Probe.protocol_error >= 2);
+  // subsequent frame uses v1 fallback without corrupting boxes
+  tree.num.textContent = '55';
+  fresh.num.textContent = '55';
+  backend.compute(viewport);
+  applyBoxes(fresh.body, callJson('layout_len', buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  assertSameState(collectState(tree.body), collectState(fresh.body), 'after fallback');
+  resetGlobals();
+});

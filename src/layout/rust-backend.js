@@ -16,6 +16,7 @@
 
 import { evaluateMath, isMathExpression } from '../../compat/src/css/values.js';
 import { svgIntrinsicOf, layoutSvgChildBoxes } from '../page/svg-markup.js';
+import { isKernelV2Enabled } from './wasm-kernel.js';
 
 const TEXT_TAGS = new Set(['#text']);
 
@@ -405,6 +406,23 @@ export function buildRequest(root, viewport, options = {}) {
   const advances = options.advances || null;
   // ::first-line 的计算样式：没有首行规则时返回 null，走无首行的原路径。
   const firstLineStyleOf = options.firstLineStyleOf || null;
+  // L2a observer path: stable NodeId keys + scoped/shallow rebuilds. Defaults keep
+  // the v1/legacy request shape byte-for-byte unchanged.
+  const stableKeys = options.stableKeys === true;
+  const fullHiddenWalk = options.fullHiddenWalk === true;
+  const shallowRequest = options.shallow === true;
+  const nodeKeyFn = typeof options.nodeKey === 'function' ? options.nodeKey : null;
+  const rootParentKey = options.rootParentKey != null ? options.rootParentKey : null;
+  const rootOrderIndex = options.rootOrderIndex != null && Number.isFinite(Number(options.rootOrderIndex)) ? Number(options.rootOrderIndex) : 0;
+  const rootApplyPath = options.rootApplyPath != null ? String(options.rootApplyPath) : null;
+  const rootParentFontPx = options.parentFontPx != null && Number.isFinite(Number(options.parentFontPx)) ? Number(options.parentFontPx) : null;
+  const keyForNode = (node, fallbackPath) => {
+    if (!stableKeys) return fallbackPath;
+    let key = null;
+    if (nodeKeyFn) key = nodeKeyFn(node, fallbackPath);
+    if (key == null && node && Number.isInteger(node._nodeId)) key = 'n' + node._nodeId;
+    return key == null ? fallbackPath : String(key);
+  };
   const nodes = [];
 
   const delta = options.delta || null;
@@ -467,7 +485,8 @@ export function buildRequest(root, viewport, options = {}) {
     }
   };
 
-  const walk = (node, path, parentFontPx = 16, orderIndex = 0) => {
+  const walk = (node, path, parentFontPx = 16, orderIndex = 0, parentKey = null, keyOverride = null) => {
+    const nodeKey = stableKeys ? (keyOverride != null ? String(keyOverride) : keyForNode(node, path)) : path;
     // 继承来的字号必须**显式写下来**：样式里没有 fontSize 时，measure.js 的 fontOf 会退回
     // 16px，而内核按继承到的父级字号排版——同一个元素两套字号。
     // 打砖块的标题就是例子：h1 是 clamp(74px,12vw,136px)（解析成 96px），里面的 span
@@ -487,12 +506,17 @@ export function buildRequest(root, viewport, options = {}) {
     const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
     const hidden = String(style.display || '').trim().toLowerCase() === 'none';
     const entry = {
-      path,
-      parent: parentPathOf(path),
+      path: stableKeys ? nodeKey : path,
+      parent: stableKeys ? parentKey : parentPathOf(path),
       tag: String(node.tagName || node.tag || '').toLowerCase(),
       text: '',
       style
     };
+    if (stableKeys) {
+      entry.applyPath = path;
+      if (Number.isInteger(node._nodeId)) entry.nodeId = node._nodeId;
+      entry.node = node;
+    }
     // 表格跨格：内核 placement 网格需要 colspan/rowspan（属性或 IDL 反射）。
     const spanOf = (value) => {
       const n = Number.parseInt(String(value ?? ''), 10);
@@ -560,7 +584,7 @@ export function buildRequest(root, viewport, options = {}) {
     // 非增量/回退路径仍给后代发骨架条目（只有路径/tag/display:none）：内核对没排到的
     // 节点补零盒，避免判定侧把「没排到」误报成「缺节点」（dom-api 的零尺寸 span）。
     // 增量路径 pruneHiddenDelta=true 时后代完全不发，applyBoxes 统一归零。
-    if (hidden) {
+    if (hidden && !fullHiddenWalk) {
       emit(entry, sig || SKELETON_SIG);
       if (pruneHiddenDelta) return;
       const skeleton = (parentNode, parentPath) => {
@@ -678,15 +702,17 @@ export function buildRequest(root, viewport, options = {}) {
       // 伪元素不是 DOM 子节点：路径写成 parent::before，绘制端按 :: 拆父子。
       if (child.pseudo) {
         const pseudoPath = path + '::' + child.pseudo;
-        childPaths.set(child, [pseudoPath, elementOrder++]);
-        inline.push({ type: 'element', path: pseudoPath });
+        const pseudoKey = stableKeys ? keyForNode(child, pseudoPath) : pseudoPath;
+        childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
+        inline.push({ type: 'element', path: pseudoKey });
         continue;
       }
       const index = (counters.get(tag) || 0) + 1;
       counters.set(tag, index);
       const childPath = path + '/' + tag + '[' + index + ']';
-      childPaths.set(child, [childPath, elementOrder++]);
-      inline.push({ type: 'element', path: childPath });
+      const childKey = stableKeys ? keyForNode(child, childPath) : childPath;
+      childPaths.set(child, [childPath, elementOrder++, childKey]);
+      inline.push({ type: 'element', path: childKey });
     }
     entry.text = texts.join('');
     entry.inline = inline;
@@ -748,7 +774,9 @@ export function buildRequest(root, viewport, options = {}) {
       }
     }
     emit(entry, sig || SKELETON_SIG);
-    for (const [child, [childPath, childOrder]] of childPaths) walk(child, childPath, ownFontPx, childOrder);
+    if (!shallowRequest) {
+      for (const [child, [childPath, childOrder, childKey]] of childPaths) walk(child, childPath, ownFontPx, childOrder, nodeKey, childKey);
+    }
   };
 
   // ---- B15 Gate 2 Stage 1：两阶段 buildRequest（DOM 探针批量预填） ----
@@ -757,7 +785,8 @@ export function buildRequest(root, viewport, options = {}) {
   // 阶段2 批量预填探针缓存，阶段3 按原顺序 finalize 度量/entry 并 emit（emit 顺序 = 原 DFS 先序）。
   // 关闭开关时走上面完全未改动的旧单阶段 walk，逐字节等价。
   const useProbeBatch = typeof options.prefetchMeasures === "function"
-    && globalThis.__typoraDisableMeasureProbeBatch !== true;
+    && globalThis.__typoraDisableMeasureProbeBatch !== true
+    && !stableKeys;
   if (useProbeBatch) {
     const records = [];
     const measureRequests = [];
@@ -1068,12 +1097,102 @@ export function buildRequest(root, viewport, options = {}) {
       emit(entry, sig || SKELETON_SIG);
     }
   } else {
-    walk(root, String(root.tagName || root.tag || 'body').toLowerCase(), rootFontPx);
+    const rootTag = String(root.tagName || root.tag || 'body').toLowerCase();
+    const initialPath = stableKeys && rootApplyPath ? rootApplyPath : rootTag;
+    const initialParentPx = rootParentFontPx != null ? rootParentFontPx : rootFontPx;
+    walk(root, initialPath, initialParentPx, rootOrderIndex, rootParentKey, null);
   }
   return { viewport: { width: viewport.width, height: viewport.height }, nodes };
 }
 
 /** 把内核结果写回树：node.layout 是绘制端与几何 getter 认的形状。 */
+// ---- B18 Step2b L2a: observer-mode (stable NodeId keys) helpers ----
+// These helpers only serve the v2 observer path; the v1/legacy buildRequest path
+// never calls them, so its request bytes and behavior stay unchanged.
+function observerChildrenList(node) {
+  const out = [];
+  for (const child of childrenOf(node)) {
+    if (!child) continue;
+    if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+    const tag = String(child.tagName || child.tag || '').toLowerCase();
+    if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') continue;
+    out.push(child);
+  }
+  return out;
+}
+function observerIsAttached(node, root) {
+  let cursor = node || null;
+  let guard = 0;
+  while (cursor && guard++ < 100000) {
+    if (cursor === root) return true;
+    cursor = cursor.parentElement || null;
+  }
+  return false;
+}
+function observerNodeIsInSubtree(node, ancestor) {
+  let cursor = node || null;
+  let guard = 0;
+  while (cursor && guard++ < 100000) {
+    if (cursor === ancestor) return true;
+    cursor = cursor.parentElement || null;
+  }
+  return false;
+}
+function observerIsInsideSvg(node, root) {
+  let cursor = node;
+  let guard = 0;
+  while (cursor && guard++ < 100000) {
+    const tag = String(cursor.tagName || cursor.tag || '').toLowerCase();
+    if (tag === 'svg' && cursor !== node) return true;
+    if (cursor === root) break;
+    cursor = cursor.parentElement || null;
+  }
+  return false;
+}
+function observerOrderIndex(node) {
+  const parent = node && node.parentElement;
+  if (!parent) return 0;
+  let order = 0;
+  for (const child of observerChildrenList(parent)) {
+    if (child === node) return order;
+    order += 1;
+  }
+  return 0;
+}
+function observerApplyPath(node, root) {
+  if (!node || !root) return null;
+  if (node === root) return String(root.tagName || root.tag || 'body').toLowerCase();
+  const segments = [];
+  let cursor = node;
+  let guard = 0;
+  while (cursor && cursor !== root && guard++ < 100000) {
+    const parent = cursor.parentElement;
+    if (!parent) return null;
+    if (cursor.pseudo) {
+      segments.push('::' + cursor.pseudo);
+      cursor = parent;
+      continue;
+    }
+    const tag = String(cursor.tagName || cursor.tag || '').toLowerCase();
+    let index = 0;
+    let found = false;
+    for (const child of observerChildrenList(parent)) {
+      if (child.pseudo) continue;
+      const childTag = String(child.tagName || child.tag || '').toLowerCase();
+      if (childTag !== tag) continue;
+      index += 1;
+      if (child === cursor) { found = true; break; }
+    }
+    if (!found) index = 1;
+    segments.push('/' + tag + '[' + index + ']');
+    cursor = parent;
+  }
+  if (cursor !== root) return null;
+  let path = String(root.tagName || root.tag || 'body').toLowerCase();
+  for (let index = segments.length - 1; index >= 0; index -= 1) path += segments[index];
+  return path;
+}
+
 export function applyBoxes(root, response) {
   // 被剪掉的隐藏子树不在结果里：先统一归零，避免它们沿用上一次可见时的盒子。
   const reset = (node) => {
@@ -1141,8 +1260,490 @@ export function createRustBackend(options = {}) {
       }
       // 持久 session：只发签名变化的节点，内核合并后整树重排（算法不变）。
       // 任何不一致（内核报错/响应异常）都清掉 session 缓存并退回下方无状态全量路。
+      // B18 Step2b L2a: observer-driven v2 delta. The compat TreeMutationObserver
+      // records the four source classes; this path rebuilds only affected entries
+      // with stable NodeId keys and lets wasm-kernel encode the frozen LK2 ops.
+      const observer = options.treeObserver || null;
+      const observerEligible = isKernelV2Enabled()
+        && !!observer
+        && typeof observer.takeInvalidations === 'function'
+        && kernel.kernelV2Available === true
+        && typeof kernel.layoutDelta === 'function'
+        && !localRoot;
+      if (observerEligible) {
+        try {
+          const state = sessionStateFor(root);
+          let obs = state.observer;
+          if (!obs) {
+            obs = state.observer = {
+              ready: false,
+              live: new Map(),
+              keys: new WeakMap(),
+              keyCounter: 0,
+              lastViewport: null,
+            };
+          }
+          const trace = globalThis.__typoraLayoutTrace;
+          const kernelDetail = trace
+            ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 }
+            : null;
+          const keyOf = (node) => {
+            if (!node) return null;
+            let key = obs.keys.get(node);
+            if (!key) {
+              key = 'k' + (++obs.keyCounter);
+              obs.keys.set(node, key);
+            }
+            return key;
+          };
+          const resolveRootFontPx = () => {
+            let value = options.rootFontSize;
+            try { if (typeof value === 'function') value = value(viewport); } catch { value = null; }
+            const n = Number(value);
+            return Number.isFinite(n) && n > 0 ? n : 16;
+          };
+          const rootFontPx = resolveRootFontPx();
+          const styleOfRaw = options.styleOf || ((node) => node.style || {});
+          const fontPxCache = new WeakMap();
+          const ownFontPxOf = (node) => {
+            if (!node) return rootFontPx;
+            const cached = fontPxCache.get(node);
+            if (cached !== undefined) return cached;
+            let parentPx = rootFontPx;
+            const parent = node.parentElement;
+            if (node !== root && parent) {
+              let underRoot = false;
+              for (let cursor = parent; cursor; cursor = cursor.parentElement) {
+                if (cursor === root) { underRoot = true; break; }
+              }
+              if (underRoot) parentPx = ownFontPxOf(parent);
+            }
+            const raw = styleOfRaw(node) || {};
+            const style = compactStyle(raw, viewport, parentPx, rootFontPx);
+            const parsed = Number.parseFloat(String(style.fontSize ?? ''));
+            const px = Number.isFinite(parsed) && parsed > 0 ? parsed : parentPx;
+            fontPxCache.set(node, px);
+            return px;
+          };
+          const baseOptions = () => ({
+            ...options,
+            stableKeys: true,
+            nodeKey: keyOf,
+            fullHiddenWalk: true,
+            prefetchMeasures: undefined,
+          });
+          const buildFullEntries = () => buildRequest(root, viewport, baseOptions()).nodes;
+          const buildShallow = (node) => {
+            const parent = node === root ? null : node.parentElement;
+            const applyPath = observerApplyPath(node, root);
+            if (!applyPath) return null;
+            const parentFontPx = node === root || !parent ? rootFontPx : ownFontPxOf(parent);
+            const request = buildRequest(node, viewport, {
+              ...baseOptions(),
+              shallow: true,
+              parentFontPx,
+              rootParentKey: parent ? keyOf(parent) : null,
+              rootOrderIndex: node === root ? 0 : observerOrderIndex(node),
+              rootApplyPath: applyPath,
+            });
+            return request.nodes[0] || null;
+          };
+          const buildDeep = (node) => {
+            const parent = node === root ? null : node.parentElement;
+            const applyPath = observerApplyPath(node, root);
+            if (!applyPath) return [];
+            const parentFontPx = node === root || !parent ? rootFontPx : ownFontPxOf(parent);
+            const request = buildRequest(node, viewport, {
+              ...baseOptions(),
+              shallow: false,
+              parentFontPx,
+              rootParentKey: parent ? keyOf(parent) : null,
+              rootOrderIndex: node === root ? 0 : observerOrderIndex(node),
+              rootApplyPath: applyPath,
+            });
+            return request.nodes || [];
+          };
+          const syncLiveEntries = (entries) => {
+            for (const entry of entries) {
+              if (entry && entry.node) obs.live.set(entry.path, entry.node);
+            }
+          };
+          const replaceLiveEntries = (entries) => {
+            obs.live.clear();
+            syncLiveEntries(entries);
+          };
+          const removeLiveSubtree = (rootNode) => {
+            for (const [key, node] of [...obs.live.entries()]) {
+              if (observerNodeIsInSubtree(node, rootNode)) obs.live.delete(key);
+            }
+          };
+          const pushTrace = (fields) => {
+            if (!trace) return;
+            trace.push({
+              buildMs: +(Number(fields.buildMs) || 0).toFixed(2),
+              kernelMs: +(Number(fields.kernelMs) || 0).toFixed(2),
+              applyMs: +(Number(fields.applyMs) || 0).toFixed(2),
+              containerMs: +(Number(fields.containerMs) || 0).toFixed(2),
+              upserts: fields.upserts || 0,
+              nodes: fields.nodes || 0,
+              visitedNodes: fields.visitedNodes || 0,
+              scopeNodes: obs.live.size,
+              removed: fields.removed || 0,
+              reset: fields.reset === true,
+              delta: fields.delta !== false,
+              ...(kernelDetail ? {
+                jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
+                wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),
+                jsonParseMs: +kernelDetail.jsonParseMs.toFixed(2),
+                responseBytes: kernelDetail.responseBytes,
+                responseNodes: kernelDetail.responseNodes,
+                kernelCalls: kernelDetail.kernelCalls,
+              } : {}),
+            });
+          };
+          const runAfterLayout = (checkContainers) => {
+            if (trace) {
+              const started = performance.now();
+              const changed = checkContainers && typeof options.afterLayout === 'function' ? options.afterLayout(root) : false;
+              return { changed, ms: performance.now() - started };
+            }
+            const changed = checkContainers && typeof options.afterLayout === 'function' ? options.afterLayout(root) : false;
+            return { changed, ms: 0 };
+          };
+          const depthFromRoot = (node) => {
+            let depth = 0;
+            let cursor = node;
+            while (cursor && cursor !== root) { depth += 1; cursor = cursor.parentElement || null; }
+            return depth;
+          };
+
+          const runObserverPass = (checkContainers, allowInitialFull) => {
+            const batch = observer.takeInvalidations(root);
+            const records = batch && batch.records ? batch.records : (Array.isArray(batch) ? batch : []);
+            const overflow = batch && batch.overflow === true;
+            const viewportChanged = !obs.lastViewport
+              || obs.lastViewport.width !== viewport.width
+              || obs.lastViewport.height !== viewport.height;
+            if (allowInitialFull && !obs.ready) {
+              const started = trace ? performance.now() : 0;
+              const fullEntries = buildFullEntries();
+              const built = trace ? performance.now() : 0;
+              const response = kernel.layout({
+                tree: state.tree,
+                viewport: { width: viewport.width, height: viewport.height },
+                nodes: fullEntries,
+              }, kernelDetail);
+              const laid = trace ? performance.now() : 0;
+              if (!response || response.error) throw new Error((response && response.error) || 'observer full 无响应');
+              applyBoxes(root, response);
+              const applied = trace ? performance.now() : 0;
+              replaceLiveEntries(fullEntries);
+              obs.ready = true;
+              obs.lastViewport = { width: viewport.width, height: viewport.height };
+              state.sent = true;
+              const container = runAfterLayout(checkContainers);
+              pushTrace({
+                buildMs: built - started,
+                kernelMs: laid - built,
+                applyMs: applied - laid,
+                containerMs: container.ms,
+                upserts: fullEntries.length,
+                nodes: fullEntries.length,
+                visitedNodes: fullEntries.length,
+                reset: true,
+                delta: false,
+              });
+              return container.changed;
+            }
+            if (overflow) {
+              const started = trace ? performance.now() : 0;
+              const fullEntries = buildFullEntries();
+              const built = trace ? performance.now() : 0;
+              const response = kernel.layoutDelta({
+                tree: state.tree,
+                viewport: { width: viewport.width, height: viewport.height },
+                reset: true,
+                remove: [],
+                upsert: fullEntries,
+              }, kernelDetail);
+              const laid = trace ? performance.now() : 0;
+              if (!response || response.error) throw new Error((response && response.error) || 'observer overflow full 无响应');
+              applyBoxes(root, response);
+              const applied = trace ? performance.now() : 0;
+              replaceLiveEntries(fullEntries);
+              obs.lastViewport = { width: viewport.width, height: viewport.height };
+              const container = runAfterLayout(checkContainers);
+              pushTrace({
+                buildMs: built - started,
+                kernelMs: laid - built,
+                applyMs: applied - laid,
+                containerMs: container.ms,
+                upserts: fullEntries.length,
+                nodes: fullEntries.length,
+                visitedNodes: fullEntries.length,
+                reset: true,
+                delta: true,
+              });
+              return container.changed;
+            }
+            if (!records.length && !viewportChanged) {
+              const container = runAfterLayout(checkContainers);
+              return container.changed;
+            }
+
+            const deepRoots = new Set();
+            const shallowTargets = new Set();
+            const structureParents = new Set();
+            const detachedRoots = new Set();
+            let rootMarked = viewportChanged;
+            const addDeep = (node) => {
+              if (!node || node.nodeType === 3) return;
+              if (!observerIsAttached(node, root)) return;
+              if (node === root) { rootMarked = true; return; }
+              deepRoots.add(node);
+            };
+            const addShallow = (node) => {
+              if (!node || node.nodeType === 3) return;
+              if (!observerIsAttached(node, root)) return;
+              shallowTargets.add(node);
+            };
+            const addAncestorsShallow = (node) => {
+              let cursor = node ? node.parentElement : null;
+              while (cursor) {
+                addShallow(cursor);
+                if (cursor === root) break;
+                cursor = cursor.parentElement;
+              }
+            };
+            const addStructureParent = (parent) => {
+              if (!parent || parent.nodeType === 3) return;
+              if (!observerIsAttached(parent, root)) return;
+              structureParents.add(parent);
+              addAncestorsShallow(parent);
+            };
+
+            for (const record of records) {
+              if (!record) continue;
+              if (record.kind === 'viewport') {
+                rootMarked = true;
+                continue;
+              }
+              if (record.kind === 'text') {
+                let target = record.node;
+                if (target && observerIsInsideSvg(target, root)) continue;
+                if (target) {
+                  const tag = String(target.tagName || target.tag || '').toLowerCase();
+                  if (target.nodeType === 3 || tag === '#text') target = target.parentElement;
+                }
+                if (target) addShallow(target);
+                continue;
+              }
+              if (record.kind === 'style') {
+                const node = record.node;
+                if (!node || node.nodeType === 3) continue;
+                if (observerIsInsideSvg(node, root)) continue;
+                if (!observerIsAttached(node, root)) {
+                  // html/ancestor style or CSS-variable changes feed the whole layout root.
+                  if (observerNodeIsInSubtree(root, node)) rootMarked = true;
+                  continue;
+                }
+                if (record.scope === 'root') { rootMarked = true; continue; }
+                if (node.pseudo) { addShallow(node); continue; }
+                if (record.scope === 'parent' && node.parentElement) {
+                  addDeep(node.parentElement);
+                  addAncestorsShallow(node.parentElement);
+                } else if (record.scope === 'subtree' || record.scope === 'parent') {
+                  addDeep(node);
+                  addAncestorsShallow(node.parentElement || node);
+                } else {
+                  addShallow(node);
+                }
+                continue;
+              }
+              if (record.kind === 'structure') {
+                const child = record.child;
+                const recParent = record.parent;
+                if (child && observerIsInsideSvg(child, root)) continue;
+                if (!child) {
+                  if (recParent) addStructureParent(recParent);
+                  continue;
+                }
+                const tag = String(child.tagName || child.tag || '').toLowerCase();
+                const isText = child.nodeType === 3 || tag === '#text';
+                if (isText) {
+                  const currentParent = child.parentElement;
+                  if (currentParent && observerIsAttached(currentParent, root)) addShallow(currentParent);
+                  if (recParent && recParent !== currentParent && observerIsAttached(recParent, root)) addShallow(recParent);
+                  continue;
+                }
+                const attached = observerIsAttached(child, root);
+                const currentParent = child.parentElement || recParent;
+                if (attached) {
+                  if (currentParent && observerIsAttached(currentParent, root)) addStructureParent(currentParent);
+                  if (recParent && recParent !== currentParent && observerIsAttached(recParent, root)) addStructureParent(recParent);
+                } else {
+                  if (recParent && observerIsAttached(recParent, root)) addStructureParent(recParent);
+                  if (obs.live.has(keyOf(child))) detachedRoots.add(child);
+                }
+                continue;
+              }
+            }
+
+            const hasAncestorInSet = (node, set) => {
+              for (let cursor = node.parentElement; cursor; cursor = cursor.parentElement) {
+                if (set.has(cursor)) return true;
+                if (cursor === root) break;
+              }
+              return false;
+            };
+            const deepList = [];
+            if (rootMarked) deepList.push(root);
+            else {
+              for (const node of deepRoots) {
+                if (!observerIsAttached(node, root)) continue;
+                if (hasAncestorInSet(node, deepRoots)) continue;
+                deepList.push(node);
+              }
+            }
+            const deepSet = new Set(deepList);
+            const insideDeepRoot = (node) => {
+              let cursor = node;
+              while (cursor) {
+                if (deepSet.has(cursor)) return true;
+                if (cursor === root) break;
+                cursor = cursor.parentElement || null;
+              }
+              return false;
+            };
+
+            const entries = [];
+            const seenEntryKeys = new Set();
+            const deepCovered = new Set();
+            const addEntries = (list) => {
+              for (const entry of list) {
+                if (!entry || typeof entry.path !== 'string') continue;
+                if (seenEntryKeys.has(entry.path)) continue;
+                seenEntryKeys.add(entry.path);
+                entries.push(entry);
+              }
+            };
+            const addDeepEntries = (node) => {
+              const built = buildDeep(node);
+              for (const entry of built) if (entry && entry.node) deepCovered.add(entry.node);
+              addEntries(built);
+            };
+
+            const orderedParents = [...structureParents].sort((a, b) => depthFromRoot(a) - depthFromRoot(b));
+            for (const parent of orderedParents) {
+              if (!observerIsAttached(parent, root)) continue;
+              if (insideDeepRoot(parent) || deepCovered.has(parent)) continue;
+              const children = observerChildrenList(parent);
+              for (const child of children) {
+                if (!observerIsAttached(child, root)) continue;
+                if (insideDeepRoot(child) || deepCovered.has(child)) continue;
+                if (!obs.live.has(keyOf(child))) addDeepEntries(child);
+              }
+              addEntries([buildShallow(parent)]);
+              for (const child of children) {
+                if (!observerIsAttached(child, root)) continue;
+                if (insideDeepRoot(child) || deepCovered.has(child)) continue;
+                addEntries([buildShallow(child)]);
+              }
+            }
+            for (const deepRoot of deepList) {
+              if (!observerIsAttached(deepRoot, root)) continue;
+              addDeepEntries(deepRoot);
+            }
+            for (const node of shallowTargets) {
+              if (!observerIsAttached(node, root)) continue;
+              if (insideDeepRoot(node) || deepCovered.has(node)) continue;
+              addEntries([buildShallow(node)]);
+            }
+
+            const detachedTop = [];
+            for (const node of detachedRoots) {
+              if (observerIsAttached(node, root)) continue;
+              if (!obs.live.has(keyOf(node))) continue;
+              let ancestorLiveDetached = false;
+              for (let cursor = node.parentElement; cursor; cursor = cursor.parentElement) {
+                if (detachedRoots.has(cursor) && obs.live.has(keyOf(cursor))) {
+                  ancestorLiveDetached = true;
+                  break;
+                }
+              }
+              if (!ancestorLiveDetached) detachedTop.push(node);
+            }
+            const removeList = detachedTop.map((node) => keyOf(node));
+
+            if (!entries.length && !removeList.length && !viewportChanged) {
+              const container = runAfterLayout(checkContainers);
+              return container.changed;
+            }
+
+            const started = trace ? performance.now() : 0;
+            const built = trace ? performance.now() : 0;
+            const response = kernel.layoutDelta({
+              tree: state.tree,
+              viewport: { width: viewport.width, height: viewport.height },
+              reset: false,
+              remove: removeList,
+              upsert: entries,
+            }, kernelDetail);
+            const laid = trace ? performance.now() : 0;
+            if (!response || response.error) throw new Error((response && response.error) || 'observer delta 无响应');
+            applyBoxes(root, response);
+            const applied = trace ? performance.now() : 0;
+            syncLiveEntries(entries);
+            for (const node of detachedTop) removeLiveSubtree(node);
+            obs.lastViewport = { width: viewport.width, height: viewport.height };
+            const container = runAfterLayout(checkContainers);
+            pushTrace({
+              buildMs: built - started,
+              kernelMs: laid - built,
+              applyMs: applied - laid,
+              containerMs: container.ms,
+              upserts: entries.length,
+              nodes: entries.length,
+              visitedNodes: entries.length,
+              removed: removeList.length,
+              reset: false,
+              delta: true,
+            });
+            return container.changed;
+          };
+
+          let changed = runObserverPass(true, true);
+          if (changed) changed = runObserverPass(true, false);
+          if (changed) runObserverPass(false, false);
+          return true;
+        } catch (error) {
+          try {
+            const failing = sessionStateFor(root);
+            if (failing.observer) {
+              failing.observer.ready = false;
+              failing.observer.live.clear();
+            }
+            failing.sent = false;
+            failing.cache.clear();
+            failing.localKey = null;
+          } catch { /* ignore */ }
+          if (globalThis.__typoraLayoutTrace) {
+            globalThis.__typoraLayoutTrace.push({ buildMs: 0, kernelMs: 0, applyMs: 0, nodes: 0, deltaError: String(error && error.message || error) });
+          }
+        }
+      }
+
       if (typeof kernel.layoutDelta === 'function') {
         const state = sessionStateFor(root);
+        if (!observerEligible && state.observer && state.observer.ready) {
+          // Switching back to legacy/localRoot must not splice normal-path entries
+          // on top of the stable-key v2 session; restart with a Full reset.
+          state.observer.ready = false;
+          state.observer.live.clear();
+          state.sent = false;
+          state.cache.clear();
+          state.localKey = null;
+        }
         // 局部根的合成几何/尺寸变了必须让内核 session 重新收到根节点；否则旧合成样式会被沿用。
         if (localRoot) {
           const localKey = [localRoot.x, localRoot.y, localRoot.width, localRoot.height == null ? 'auto' : localRoot.height].join('|');

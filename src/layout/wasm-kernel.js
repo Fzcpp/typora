@@ -685,14 +685,19 @@ export function createWasmKernel(api) {
     return tree;
   }
 
-  function allocateNodeId(tree, path) {
+  function syncEntryNodeId(entry, id) {
+    if (entry && entry.node && Number.isInteger(id)) entry.node._nodeId = id;
+  }
+
+  function allocateNodeId(tree, path, entry = null) {
     let id = tree.pathToId.get(path);
-    if (id !== undefined) return id;
+    if (id !== undefined) { syncEntryNodeId(entry, id); return id; }
     const next = tree.highWater + 1;
     if (next > MAX_NODE_ID) throw new Error("[typora-kernel-v2] NodeId exhausted");
     tree.highWater = next;
     tree.pathToId.set(path, next);
     tree.idToPath.set(next, path);
+    syncEntryNodeId(entry, next);
     return next;
   }
 
@@ -705,9 +710,22 @@ export function createWasmKernel(api) {
     tree.lastLines.delete(path);
   }
 
+  function isTreeSubtreePath(tree, candidatePath, rootPath) {
+    if (candidatePath === rootPath || isInSubtree(candidatePath, rootPath)) return true;
+    let cursor = tree.liveNodes.get(candidatePath) || tree.meta.get(candidatePath);
+    let parent = cursor ? (cursor.parent != null ? cursor.parent : cursor.parentPath) : null;
+    let guard = 0;
+    while (parent != null && guard++ < 100000) {
+      if (parent === rootPath) return true;
+      const parentNode = tree.liveNodes.get(parent) || tree.meta.get(parent);
+      parent = parentNode ? (parentNode.parent != null ? parentNode.parent : parentNode.parentPath) : null;
+    }
+    return false;
+  }
+
   function deleteSubtreeState(tree, rootPath) {
     for (const livePath of [...tree.liveNodes.keys()]) {
-      if (isInSubtree(livePath, rootPath)) {
+      if (isTreeSubtreePath(tree, livePath, rootPath)) {
         tree.liveNodes.delete(livePath);
         const id = tree.pathToId.get(livePath);
         if (id !== undefined) tree.idToPath.delete(id);
@@ -715,7 +733,7 @@ export function createWasmKernel(api) {
       }
     }
     for (const knownPath of [...tree.pathToId.keys()]) {
-      if (isInSubtree(knownPath, rootPath)) clearPathState(tree, knownPath);
+      if (isTreeSubtreePath(tree, knownPath, rootPath)) clearPathState(tree, knownPath);
     }
   }
 
@@ -733,7 +751,9 @@ export function createWasmKernel(api) {
       next.set(node.path, node);
     }
     for (const node of nodes) {
-      if (tree.pathToId.get(node.path) === undefined) allocateNodeId(tree, node.path);
+      const existingId = tree.pathToId.get(node.path);
+      if (existingId === undefined) allocateNodeId(tree, node.path, node);
+      else syncEntryNodeId(node, existingId);
     }
     for (const oldPath of [...tree.liveNodes.keys()]) {
       if (!next.has(oldPath)) removeLivePath(tree, oldPath);
@@ -757,7 +777,7 @@ export function createWasmKernel(api) {
     }
     const removePaths = Array.isArray(delta.remove) ? delta.remove : [];
     for (const path of removePaths) {
-      if (tree.liveNodes.has(path) || [...tree.liveNodes.keys()].some((livePath) => isInSubtree(livePath, path))) {
+      if (tree.liveNodes.has(path) || [...tree.liveNodes.keys()].some((livePath) => isTreeSubtreePath(tree, livePath, path))) {
         deleteSubtreeState(tree, path);
       } else {
         clearPathState(tree, path);
@@ -1089,14 +1109,15 @@ export function createWasmKernel(api) {
     for (const path of tree.liveNodes.keys()) {
       const id = tree.pathToId.get(path);
       if (id === undefined) throw new Error("[typora-kernel-v2] live node missing id for " + path);
-      entries.push({ path, id });
+      const live = tree.liveNodes.get(path);
+      entries.push({ path: live && typeof live.applyPath === "string" ? live.applyPath : path, key: path, id });
     }
     entries.sort((a, b) => a.id - b.id);
     const nodes = [];
-    for (const { path, id } of entries) {
+    for (const { path, key, id } of entries) {
       const box = tree.boxStates.get(id);
       if (!box) throw new Error("[typora-kernel-v2] missing box state for live node id " + id);
-      const lines = tree.lastLines.get(path) || [];
+      const lines = tree.lastLines.get(key) || [];
       nodes.push({
         path,
         rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
@@ -1131,15 +1152,41 @@ export function createWasmKernel(api) {
     return response;
   }
 
+  function remapV1ResponsePaths(tree, response) {
+    if (!response || !Array.isArray(response.nodes)) return response;
+    for (const node of response.nodes) {
+      if (!node) continue;
+      const live = tree.liveNodes.get(node.path);
+      if (live && typeof live.applyPath === "string" && live.applyPath !== node.path) node.path = live.applyPath;
+    }
+    return response;
+  }
+
+  function remapV1RequestResponsePaths(nodes, response) {
+    if (!response || !Array.isArray(response.nodes) || !Array.isArray(nodes)) return response;
+    const map = new Map();
+    for (const node of nodes) {
+      if (node && typeof node.path === "string" && typeof node.applyPath === "string") map.set(node.path, node.applyPath);
+    }
+    if (!map.size) return response;
+    for (const box of response.nodes) {
+      if (!box) continue;
+      const mapped = map.get(box.path);
+      if (mapped && mapped !== box.path) box.path = mapped;
+    }
+    return response;
+  }
+
   function v1FullDeltaResponse(tree, viewport, detail) {
     const nodes = materializeLiveNodes(tree);
-    return v1JsonStep("layout_delta_len", {
+    const response = v1JsonStep("layout_delta_len", {
       tree: tree.key,
       viewport: { width: viewport.width, height: viewport.height },
       reset: true,
       remove: [],
       upsert: nodes,
     }, detail);
+    return remapV1ResponsePaths(tree, response);
   }
 
   function layoutV2(request, detail) {
@@ -1264,11 +1311,12 @@ export function createWasmKernel(api) {
       }
     }
     // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
-    for (const node of newNodes) allocateNodeId(tree, node.path);
+    for (const node of newNodes) allocateNodeId(tree, node.path, node);
     // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
     for (const node of upserts) {
       if (!node || typeof node.path !== "string") continue;
-      if (!tree.pathToId.has(node.path)) allocateNodeId(tree, node.path);
+      if (!tree.pathToId.has(node.path)) allocateNodeId(tree, node.path, node);
+      else syncEntryNodeId(node, tree.pathToId.get(node.path));
       tree.liveNodes.set(node.path, node);
     }
     // 伪节点/旧 path 清理：删除 upsert 中但 meta 缺失的旧残影（正常不会发生）。
@@ -1290,13 +1338,15 @@ export function createWasmKernel(api) {
       localSentTexts.add(textId);
     };
 
-    // 新节点：按深度顺序 InsertNode（父先于子）；记录完整的 meta。
+    // 新节点：按已分配 NodeId 升序 InsertNode（父先于子；内核要求 id 单调 > high_water）。
     const newNodeSet = new Set(newNodes.map((node) => node.path));
     const sortedNew = newNodes.slice().sort((a, b) => {
+      const ia = tree.pathToId.get(a.path);
+      const ib = tree.pathToId.get(b.path);
+      if (ia !== undefined && ib !== undefined && ia !== ib) return ia - ib;
       const da = String(a.path).split("/").length;
       const db = String(b.path).split("/").length;
-      if (da !== db) return da - db;
-      return 0;
+      return da - db;
     });
     for (const node of sortedNew) {
       const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
@@ -1388,6 +1438,17 @@ export function createWasmKernel(api) {
         return response;
     }
 
+    // 本帧只有 paint/no-op 变化（例如 class 切换后 CompiledStyle 未变）：
+    // 不调用 kernel_step，clean/空 op 帧严格 0 内核调用。
+    if (ops.length === 0) {
+      tree.meta = pendingMeta;
+      tree.sentStyles = localSentStyles;
+      tree.sentTexts = localSentTexts;
+      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.initialized = true;
+      return decodedToResponse(tree, { status: 0, flags: 0, boxes: [], lines: [], removedIds: [] });
+    }
+
     // 编码 Delta 帧。
     const buildDelta = () => {
       const started = detail ? now() : 0;
@@ -1476,7 +1537,7 @@ export function createWasmKernel(api) {
         try {
           console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
         } catch { /* ignore */ }
-        return v1JsonStep("layout_len", request, detail);
+        return remapV1RequestResponsePaths(request && request.nodes, v1JsonStep("layout_len", request, detail));
       }
     }
     return v1JsonStep("layout_len", request, detail);
@@ -1513,6 +1574,7 @@ export function createWasmKernel(api) {
   return {
     layout,
     layoutDelta: (typeof api.layout_delta_len === "function" || typeof api.kernel_step === "function") ? layoutDeltaImpl : null,
+    kernelV2Available: typeof api.kernel_step === "function",
   };
 }
 

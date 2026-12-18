@@ -35,6 +35,224 @@ export function mutationEpoch() { return MUTATION_EPOCH; }
 // 祖先链把聚合标记清掉；普通 markDirty 会通过源节点覆盖祖先。
 const DIRTY_AGGREGATE_ROOTS = new Set();
 
+// ---------------------------------------------------------------------------
+// B18 Step2b L2a: TreeMutationObserver - compat-level synchronous invalidation
+// recorder. Write entries append one InvalidationRecord (Text/Style/Structure/
+// Viewport) while updating the retained tree; this is not a full MutationObserver
+// rewrite and does not replace markDirty / layoutPlan. The v2 backend drains a
+// frame batch via takeInvalidations() and maps it onto the frozen LK2 delta op
+// stream; v1 never reads the buffer. The record buffer is bounded: overflow is
+// surfaced to the backend so it can self-heal with a Full frame, never dropped
+// silently.
+const TREE_MUTATION_RECORDS = [];
+const TREE_MUTATION_LIMIT = 4096;
+const TREE_MUTATION_KIND_CODE = { text: 1, style: 2, structure: 3, viewport: 4 };
+let TREE_MUTATION_SEQ = 0;
+let TREE_MUTATION_FRAME = 0;
+let TREE_MUTATION_OVERFLOW = false;
+let TREE_MUTATION_METRICS_REV = 0;
+let TREE_MUTATION_VIEWPORT_GEN = 0;
+const TREE_MUTATION_F32 = new Float32Array(1);
+const TREE_MUTATION_U32 = new Uint32Array(TREE_MUTATION_F32.buffer);
+function treeMutationBitsOfF32(value) {
+  const n = Number(value);
+  TREE_MUTATION_F32[0] = Number.isFinite(n) ? n : 0;
+  return TREE_MUTATION_U32[0];
+}
+function treeMutationDisabled() {
+  return globalThis.__typoraDisableTreeMutationObserver === true;
+}
+function topTreeRootOf(node) {
+  let top = node || null;
+  let guard = 0;
+  while (top && top.parentElement && guard++ < 100000) top = top.parentElement;
+  return top;
+}
+function recordInternalField(record, name, value) {
+  Object.defineProperty(record, name, { value, enumerable: false, configurable: true, writable: true });
+}
+function pushTreeMutation(kind, node, details = {}) {
+  if (treeMutationDisabled()) return null;
+  const kindCode = TREE_MUTATION_KIND_CODE[kind];
+  if (!kindCode) return null;
+  if (TREE_MUTATION_OVERFLOW || TREE_MUTATION_RECORDS.length >= TREE_MUTATION_LIMIT) {
+    TREE_MUTATION_OVERFLOW = true;
+    return null;
+  }
+  const primary = details.node || details.parent || details.child || node || null;
+  const idTarget = primary && Number.isInteger(primary._nodeId)
+    ? primary
+    : (primary && primary.nodeType === 3 && primary.parentElement ? primary.parentElement : null);
+  const record = {
+    seq: ++TREE_MUTATION_SEQ,
+    kind,
+    kindName: kind.charAt(0).toUpperCase() + kind.slice(1),
+    kindCode,
+    nodeId: idTarget && Number.isInteger(idTarget._nodeId) ? idTarget._nodeId : null,
+  };
+  if (details.nodeId != null) record.nodeId = details.nodeId;
+  if (details.op != null) record.op = details.op;
+  if (details.orderIndex != null) record.orderIndex = details.orderIndex;
+  if (details.parentId !== undefined) record.parentId = details.parentId;
+  if (details.childId !== undefined) record.childId = details.childId;
+  if (details.parent && Number.isInteger(details.parent._nodeId)) record.parentId = details.parent._nodeId;
+  if (details.child && Number.isInteger(details.child._nodeId)) record.childId = details.child._nodeId;
+  if (details.scope != null) record.scope = details.scope;
+  if (details.property != null && details.property !== '') record.property = String(details.property);
+  if (details.width != null) record.width = details.width;
+  if (details.height != null) record.height = details.height;
+  if (details.dpr != null) record.dpr = details.dpr;
+  if (details.widthBits != null) record.widthBits = details.widthBits;
+  if (details.heightBits != null) record.heightBits = details.heightBits;
+  if (details.dprBits != null) record.dprBits = details.dprBits;
+  if (details.viewportGen != null) record.viewportGen = details.viewportGen;
+  const anchor = details.node || details.parent || details.child || node || null;
+  recordInternalField(record, 'node', details.node || node || null);
+  recordInternalField(record, 'parent', details.parent || null);
+  recordInternalField(record, 'child', details.child || null);
+  recordInternalField(record, 'topAtRecord', topTreeRootOf(anchor));
+  TREE_MUTATION_RECORDS.push(record);
+  return record;
+}
+function nodeUnderRoot(node, root) {
+  let cursor = node || null;
+  let guard = 0;
+  while (cursor && guard++ < 100000) {
+    if (cursor === root) return true;
+    cursor = cursor.parentElement || null;
+  }
+  return false;
+}
+function recordBelongsToRoot(record, root) {
+  if (!root) return true;
+  if (record.kind === 'viewport') return true;
+  for (const ref of [record.node, record.parent, record.child]) {
+    if (ref && nodeUnderRoot(ref, root)) return true;
+  }
+  const top = record.topAtRecord;
+  if (top && (top === root || nodeUnderRoot(root, top))) return true;
+  return false;
+}
+function recordStyleScopeForProperty(key) {
+  const name = String(key || '');
+  if (!name) return 'self';
+  if (name.startsWith('--')) return 'subtree';
+  if (INHERITED_PROPS.has(name)) return 'subtree';
+  return 'self';
+}
+function stylePropertyNeedsKernelLayout(key) {
+  const name = String(key || '');
+  if (!name) return true;
+  if (name.startsWith('--')) return true;
+  if (ACTIVE_LAYOUT_PROPS.has(name)) return true;
+  return name === 'font' || name === 'transform' || name === 'content' || name === 'visibility';
+}
+function recordStyleMutation(node, property, scope = null) {
+  if (!node || treeMutationDisabled()) return null;
+  const key = property == null ? '' : String(property);
+  // Pure paint inline properties (color/background/opacity/...) compile to the
+  // same kernel style; keep them on the paint track without a kernel record.
+  if (scope == null && key && !stylePropertyNeedsKernelLayout(key)) return null;
+  const resolvedScope = scope || recordStyleScopeForProperty(key);
+  const record = pushTreeMutation('style', node, { scope: resolvedScope, property: key });
+  if (record) node._pendingAutoStyleSkip = true;
+  return record;
+}
+function recordTextMutation(node) {
+  if (!node || treeMutationDisabled()) return null;
+  const record = pushTreeMutation('text', node, { scope: 'self' });
+  if (record) node._pendingAutoStyleSkip = true;
+  return record;
+}
+function recordStructureMutation(parent, child, op, orderIndex = null) {
+  if (!parent || treeMutationDisabled()) return null;
+  const record = pushTreeMutation('structure', parent, { parent, child, op, orderIndex });
+  if (record && child && op !== 'remove') child._pendingAutoStyleSkip = true;
+  return record;
+}
+export function recordViewportInvalidation(width, height, dpr = 1) {
+  if (treeMutationDisabled()) return null;
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  const rawDpr = Number(dpr);
+  const normalizedDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+  TREE_MUTATION_VIEWPORT_GEN += 1;
+  return pushTreeMutation('viewport', null, {
+    width: w,
+    height: h,
+    dpr: normalizedDpr,
+    widthBits: treeMutationBitsOfF32(w),
+    heightBits: treeMutationBitsOfF32(h),
+    dprBits: treeMutationBitsOfF32(normalizedDpr),
+    viewportGen: TREE_MUTATION_VIEWPORT_GEN,
+  });
+}
+export function takeInvalidations(root = null) {
+  const taken = [];
+  const remaining = [];
+  for (const record of TREE_MUTATION_RECORDS) {
+    if (!root || recordBelongsToRoot(record, root)) {
+      taken.push(record);
+      continue;
+    }
+    // Detached fragments mutated before attachment have no root yet; the
+    // upcoming Structure insert rebuilds their full state, so stale records
+    // can be dropped instead of leaking into another tree batch.
+    if (record.topAtRecord == null) continue;
+    remaining.push(record);
+  }
+  TREE_MUTATION_RECORDS.length = 0;
+  for (const record of remaining) TREE_MUTATION_RECORDS.push(record);
+  for (const record of taken) {
+    for (const ref of [record.node, record.child, record.parent]) {
+      if (ref) ref._pendingAutoStyleSkip = false;
+    }
+  }
+  const overflow = TREE_MUTATION_OVERFLOW;
+  if (root || !remaining.length) TREE_MUTATION_OVERFLOW = false;
+  const batch = taken;
+  Object.defineProperties(batch, {
+    records: { value: batch, enumerable: false, configurable: true },
+    overflow: { value: overflow, enumerable: false, configurable: true },
+    frameId: { value: ++TREE_MUTATION_FRAME, enumerable: false, configurable: true },
+    metricsRev: { value: TREE_MUTATION_METRICS_REV, enumerable: false, configurable: true },
+    viewportGen: { value: TREE_MUTATION_VIEWPORT_GEN, enumerable: false, configurable: true },
+    pending: { value: remaining.length, enumerable: false, configurable: true },
+  });
+  return batch;
+}
+export function peekInvalidations(root = null) {
+  const out = [];
+  for (const record of TREE_MUTATION_RECORDS) {
+    if (!root || recordBelongsToRoot(record, root)) out.push(record);
+  }
+  return out;
+}
+export function pendingInvalidationCount(root = null) {
+  let count = 0;
+  for (const record of TREE_MUTATION_RECORDS) {
+    if (!root || recordBelongsToRoot(record, root)) count += 1;
+  }
+  return count;
+}
+export function nodeIdOf(node) {
+  return node && Number.isInteger(node._nodeId) ? node._nodeId : 0;
+}
+export const TreeMutationObserver = {
+  takeInvalidations,
+  peekInvalidations,
+  pendingCount: pendingInvalidationCount,
+  pendingInvalidationCount,
+  nodeIdOf,
+  recordViewport: recordViewportInvalidation,
+  get pending() { return TREE_MUTATION_RECORDS.length; },
+  get overflow() { return TREE_MUTATION_OVERFLOW; },
+  reset() {
+    TREE_MUTATION_RECORDS.length = 0;
+    TREE_MUTATION_OVERFLOW = false;
+  },
+};
+
 // 简单选择器（tag / #id / .class 及后代/子组合器）的结果缓存：这类匹配只依赖
 // 元素结构、id 与 class；这些变化通过版本号整体失效。没有属性/伪类，所以文本与
 // 样式更新不需要失效，HUD 每帧按 id 查询可以稳定命中。
@@ -485,6 +703,7 @@ export class ClassList {
     if (!next.length) return;
     const layout = next.some((name) => LAYOUT_CLASSES.has(name));
     for (const name of next) this.node._classes.add(name);
+    recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
     invalidateSelectorCache();
@@ -494,6 +713,7 @@ export class ClassList {
     if (!next.length) return;
     const layout = next.some((name) => LAYOUT_CLASSES.has(name));
     for (const name of next) this.node._classes.delete(name);
+    recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
     invalidateSelectorCache();
@@ -522,6 +742,7 @@ export class ClassList {
     const next = new Set(String(value || '').split(/\s+/).filter(Boolean));
     const layout = [...this.node._classes, ...next].some((name) => LAYOUT_CLASSES.has(String(name)));
     this.node._classes = next;
+    recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.node.markDirty('style');
     if (layout) this.node.markDirty('layout');
     invalidateSelectorCache();
@@ -625,6 +846,7 @@ export class Style {
         target._values[key] = value;
         // 运行时写入就是真内联：boot 期由规则派生出来的同一个键，从此按内联算。
         target.node._bootRuleKeys?.delete(key);
+        recordStyleMutation(target.node, key);
         target.node.markDirty(ACTIVE_LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
         target.node.invalidateComputed();
         if (spec && from !== undefined && value !== undefined && String(from) !== String(value)) {
@@ -668,6 +890,7 @@ export class Style {
     const key = stylePropKey(name);
     const previous = this._values[key];
     delete this._values[key];
+    recordStyleMutation(this.node, key);
     this.node.markDirty(!LEGACY_LAYOUT_CLASSIFICATION && ACTIVE_LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
     this.node.invalidateComputed();
     return previous ?? '';
@@ -1051,6 +1274,7 @@ function hasFocusWithin(node) {
 
 function invalidateFocusStyles(node) {
   if (!node) return;
+  recordStyleMutation(node, 'focus', FOCUS_AFFECTS_ANCESTORS ? 'root' : 'subtree');
   node.markDirty('style');
   // 只有焦点伪类规则确实改了布局属性（如 width/z-index）才需要重排；只改 outline、
   // box-shadow 等绘制属性时保持 paint-only，避免每次点击都触发整树重排猜测。
@@ -1485,7 +1709,9 @@ export function setContainerSize(node, width, height) {
   const prev = CONTAINER_SIZES.get(node);
   const next = { width: Number(width) || 0, height: Number(height) || 0 };
   CONTAINER_SIZES.set(node, next);
-  return !prev || Math.abs(prev.width - next.width) > 0.01 || Math.abs(prev.height - next.height) > 0.01;
+  const changed = !prev || Math.abs(prev.width - next.width) > 0.01 || Math.abs(prev.height - next.height) > 0.01;
+  if (changed && node) recordStyleMutation(node, 'container-size', 'subtree');
+  return changed;
 }
 
 function containerQueryLength(value) {
@@ -1996,6 +2222,7 @@ function syncPseudo(host, which) {
     if (existing) {
       const index = host._children.indexOf(existing);
       if (index >= 0) host._children.splice(index, 1);
+      recordStructureMutation(host, existing, 'remove');
       existing.parentElement = null;
       invalidateSelectorCache();
     }
@@ -2013,6 +2240,7 @@ function syncPseudo(host, which) {
     if (existing) {
       const index = host._children.indexOf(existing);
       if (index >= 0) host._children.splice(index, 1);
+      recordStructureMutation(host, existing, 'remove');
       existing.parentElement = null;
       invalidateSelectorCache();
     }
@@ -2022,9 +2250,14 @@ function syncPseudo(host, which) {
   if (existing) {
     // A re-matched rule set updates the box in place; the node identity stays so
     // an animation or a cached measurement does not see a brand new element.
+    const styleChanged = JSON.stringify(existing.baseStyle || {}) !== JSON.stringify(style);
+    const oldRun = existing._children.find((child) => child.nodeType === 3) || null;
+    const textChanged = (oldRun ? oldRun._text : '') !== text;
+    if (styleChanged) recordStyleMutation(existing, 'pseudo', 'self');
     existing.baseStyle = style;
     existing._computed = null;
     setPseudoText(existing, text);
+    if (textChanged) recordTextMutation(existing);
     return;
   }
   const node = new UINode('span');
@@ -2036,6 +2269,7 @@ function syncPseudo(host, which) {
   node.parentElement = host;
   if (which === '::before') host._children.unshift(node);
   else host._children.push(node);
+  recordStructureMutation(host, node, 'insert');
   invalidateSelectorCache();
   MUTATION_EPOCH += 1;
   setPseudoText(node, text);
@@ -2849,6 +3083,7 @@ export class UINode {
   set src(value) {
     this.attrs.src = String(value == null ? '' : value);
     // A new source changes the intrinsic size, so the box has to be re-laid out.
+    recordStyleMutation(this, 'src', 'self');
     this.markDirty('layout');
   }
   get ownerDocument() {
@@ -2900,6 +3135,7 @@ export class UINode {
     // #id / :has(#id) 等选择器的计算样式，并可能改变几何。构造函数阶段还未
     // 建立 dirty 槽位，此时只记录值。
     if (this.dirty) {
+      recordStyleMutation(this, 'id', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
       this.markDirty('style');
       this.markDirty('layout');
     }
@@ -2924,6 +3160,7 @@ export class UINode {
     this.attrs.type = next;
     // input[type=range] 等属性选择器规则按 attrs 命中；改动可能改变几何。
     if (this.dirty) {
+      recordStyleMutation(this, 'type', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
       this.markDirty('style');
       this.markDirty('layout');
     }
@@ -3118,6 +3355,7 @@ export class UINode {
                 || (this._paintSource && !this._paintTextSource));
               only._text = text;
               this.lines = [{ ...lines[0], text, end: text.length }];
+              recordTextMutation(this);
               this.markDirty("paint");
               const skipInvalidate = fast && !TEXT_CONTENT_INVALIDATES_COMPUTED;
               if (skipInvalidate) {
@@ -3156,6 +3394,7 @@ export class UINode {
         node.parentElement = this;
         this._children.push(node);
       }
+      recordTextMutation(this);
       this.markDirtyAggregate('layout');
       if (this._children.length) this._children[0].markDirtySource('layout');
       else this.markDirtySource('layout');
@@ -3169,7 +3408,10 @@ export class UINode {
     this._textWidthCache = null;
     this._paintTextSource = false;
     if (this._children.some((child) => child.nodeType !== 3)) invalidateSelectorCache();
-    for (const child of this._children) child.parentElement = null;
+    for (const child of this._children) {
+      if (child.nodeType !== 3) recordStructureMutation(this, child, 'remove');
+      child.parentElement = null;
+    }
     this._children.length = 0;
     if (this.nodeType === 3) {
       this._text = text;
@@ -3185,6 +3427,7 @@ export class UINode {
         this.appendChild(node);
       }
     }
+    recordTextMutation(this);
     this.markDirty('paint');
     this.invalidateComputed();
   }
@@ -3208,6 +3451,7 @@ export class UINode {
       // 只改内存标志并把 display 留在缓存里，盒子就再也回不来。
       if (next) this.attrs.hidden = '';
       else delete this.attrs.hidden;
+      recordStyleMutation(this, 'hidden', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
       this.markDirty('layout');
       this.invalidateComputed();
       if (STYLE_CHANGE_INVALIDATES_ANCESTORS) this.invalidateAncestorComputed();
@@ -3242,6 +3486,7 @@ export class UINode {
     // 新增子节点只把父级标成聚合脏（决定这一帧要不要重排），真正的布局源是新节点。
     // 之前直接对父级 markDirty('layout') 会把 body 当成源：追加一个 fixed 浮层
     // （飞牌）也会被 layoutPlan 判成「必须整页重排」。
+    recordStructureMutation(this, child, 'insert');
     this.markDirtyAggregate('layout');
     child.markDirtySource('layout');
     if (child.nodeType !== 3) invalidateSelectorCache();
@@ -3263,12 +3508,14 @@ export class UINode {
     if (child.nodeType !== 3) invalidateSelectorCache();
     if (FIRST_CHILD_ONLY_STRUCTURE) {
       // inserted before the previous first element child -> it loses :first-child
+      recordStructureMutation(this, child, 'insert');
       this.markDirtyAggregate('layout');
       child.markDirtySource('layout');
       const firstAfter = firstElementChildOfElement(this);
       if (firstBeforeInsert && firstBeforeInsert !== child && firstAfter !== firstBeforeInsert) firstBeforeInsert.markDirty('style');
       return child;
     }
+    recordStructureMutation(this, child, 'insert');
     this.markDirtyAggregate('layout');
     child.markDirtySource('layout');
     if (STRUCTURE_INVALIDATES_COMPUTED) {
@@ -3284,6 +3531,7 @@ export class UINode {
       const wasFirstElement = child && child.nodeType === 1 && !child._pseudo && firstElementChildOfElement(this) === child;
       this._children.splice(index, 1);
       child.parentElement = null;
+      recordStructureMutation(this, child, 'remove', index);
       this.markDirtyAggregate('layout');
       DIRTY_AGGREGATE_ROOTS.add(this);
       MUTATION_EPOCH += 1;
@@ -3443,6 +3691,7 @@ export class UINode {
     // 这类属性变化不影响样式/几何，不能每帧把 .play-ui 标成 layout。
     if (key.startsWith('data-') && !ATTRIBUTE_NAMES.has(key)) return;
     // 属性选择器 / attr() 可能改变几何，沿用保守口径：样式失效且重排一次。
+    recordStyleMutation(this, key, STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.markDirty('style');
     this.markDirty('layout');
   }
@@ -3462,6 +3711,7 @@ export class UINode {
       if (name === 'hidden') this.hidden = false;
     }
     if (String(name).startsWith('data-') && !ATTRIBUTE_NAMES.has(String(name))) return;
+    recordStyleMutation(this, String(name), STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     if (LEGACY_LAYOUT_CLASSIFICATION) {
       this.markDirty('paint');
       this.invalidateComputed();
@@ -3734,6 +3984,24 @@ export class UINode {
 
   /** 真正发生变化的节点：绘制端据此做增量刷新（只重算这些子树）。 */
   markDirtySource(kind = 'paint') {
+    // 显式写入口已经登记失效记录时消费掉抑制标记；未挂显式钩子的布局/样式源
+    // （动画 overlay、滚动、未来遗漏路径）在这里补一条 Style 记录，避免漏标脏。
+    const pendingSkip = this._pendingAutoStyleSkip === true;
+    this._pendingAutoStyleSkip = false;
+    if (!pendingSkip && !treeMutationDisabled() && this.nodeType !== 3 && this.dirty) {
+      if (kind === 'layout') {
+        let scope = 'self';
+        const overlay = this._animatedStyle;
+        if (overlay && typeof overlay === 'object') {
+          for (const key of Object.keys(overlay)) {
+            if (recordStyleScopeForProperty(key) === 'subtree') { scope = 'subtree'; break; }
+          }
+        }
+        pushTreeMutation('style', this, { scope, property: overlay ? 'animation' : 'layout' });
+      } else if (kind === 'style') {
+        pushTreeMutation('style', this, { scope: STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree', property: 'style' });
+      }
+    }
     // 任何非文本更新都会清掉“仅文本刷新”标记；textContent 同宽快路径在 markDirty 之后重新置位。
     MUTATION_EPOCH += 1;
     this._paintTextSource = false;

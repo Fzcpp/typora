@@ -10,7 +10,7 @@
  * 游戏自己的 <canvas>（three 的 #stage）每帧当纹理叠进去。
  */
 import { createRustBackend } from "../layout/rust-backend.js";
-import { createWasmKernel } from "../layout/wasm-kernel.js";
+import { createWasmKernel, isKernelV2Enabled } from "../layout/wasm-kernel.js";
 import { createTextMeasure } from "../text/measure.js";
 import { createRectRenderer, createDeferredRectRenderer, kickRendererPrograms } from "../gl/renderer.js";
 import { createGLContext, wantsGL1 } from "../gl/context.js";
@@ -102,6 +102,10 @@ async function loadCompat(base, bundle) {
       clearDirtyNodes: m.clearDirtyNodes,
       layoutVersion: m.layoutVersion,
       layoutPlan: m.layoutPlan,
+      TreeMutationObserver: m.TreeMutationObserver,
+      takeInvalidations: m.takeInvalidations,
+      pendingInvalidationCount: m.pendingInvalidationCount,
+      recordViewportInvalidation: m.recordViewportInvalidation,
       createInput: m.createInput,
       transformMatrix: m.transformMatrix,
       transformOrigin: m.transformOrigin,
@@ -142,6 +146,10 @@ async function loadCompat(base, bundle) {
     clearDirtyNodes: treeModule.clearDirtyNodes,
     layoutVersion: treeModule.layoutVersion,
     layoutPlan: treeModule.layoutPlan,
+    TreeMutationObserver: treeModule.TreeMutationObserver,
+    takeInvalidations: treeModule.takeInvalidations,
+    pendingInvalidationCount: treeModule.pendingInvalidationCount,
+    recordViewportInvalidation: treeModule.recordViewportInvalidation,
     createInput: eventModule.createInput,
     transformMatrix: transformModule.transformMatrix,
     transformOrigin: transformModule.transformOrigin,
@@ -495,6 +503,7 @@ export async function startTypora(options = {}) {
     } : {}),
     styleOf: styleOfNode,
     rootFontSize: () => rootFontSizePx(),
+    treeObserver: compat.TreeMutationObserver,
     ...(typeof compat.firstLineStyleOf === "function" ? { firstLineStyleOf: compat.firstLineStyleOf } : {}),
     // 容器尺寸回授：登记本趟量到的容器尺寸，变了就失效全树计算样式（后端会重排一趟）。
     ...(hasContainerQueries ? { afterLayout: (layoutRoot) => {
@@ -542,16 +551,34 @@ export async function startTypora(options = {}) {
     return near(box.x, expected.x) && near(box.y, expected.y)
       && near(box.w, expected.w) && near(box.h, expected.h);
   };
+  const observerV2Active = () => isKernelV2Enabled()
+    && kernel.kernelV2Available === true
+    && !!compat.TreeMutationObserver
+    && typeof compat.TreeMutationObserver.takeInvalidations === 'function';
+  const pendingObserverInvalidations = () => {
+    if (!observerV2Active()) return 0;
+    const observer = compat.TreeMutationObserver;
+    return typeof observer.pendingCount === 'function' ? observer.pendingCount(root) : 0;
+  };
   const runPendingLayout = (force) => {
-    if (!force && (!root.dirty || !root.dirty.layout)) return false;
+    const observerPending = pendingObserverInvalidations();
+    if (!force && (!root.dirty || !root.dirty.layout) && observerPending === 0) return false;
     const version = compat.layoutVersion();
-    if (!force && version === syncedLayoutVersion) return false;
+    if (!force && version === syncedLayoutVersion && observerPending === 0) return false;
     const started = performance.now();
     if (force) {
       compat.layout(root, viewport);
       lastLayoutScopes = null;
       lastLayoutSourceNodes = null;
       lastLayoutKind = 'full-forced';
+      lastLayoutWho = layoutLabel(root);
+      lastLayoutSources = '';
+    } else if (observerV2Active()) {
+      // L2a: one tree_key session; the observer batch drives the delta op stream.
+      compat.layout(root, viewport);
+      lastLayoutScopes = null;
+      lastLayoutSourceNodes = null;
+      lastLayoutKind = 'delta';
       lastLayoutWho = layoutLabel(root);
       lastLayoutSources = '';
     } else {
@@ -833,7 +860,8 @@ export async function startTypora(options = {}) {
       // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
       // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次
       // 整棵树的 JSON 往返 + wasm 排版，那是白花的钱。
-      const layoutDirty = forceLayout || Boolean(root.dirty && root.dirty.layout);
+      const observerPendingLayout = pendingObserverInvalidations();
+      const layoutDirty = forceLayout || Boolean(root.dirty && root.dirty.layout) || observerPendingLayout > 0;
       let layoutStart = 0;
       if (layoutDirty) {
         layoutStart = performance.now();
