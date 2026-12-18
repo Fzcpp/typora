@@ -757,10 +757,17 @@ const UA_BOLD = new Set(['b', 'strong', 'th', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'
  */
 const UA_MONOSPACE = new Set(['code', 'kbd', 'samp', 'tt', 'pre']);
 
+const UA_STYLE_CACHE = new Map();
+const UA_STYLE_EMPTY = {};
+
 /** User-agent styles for a tag: an empty object when the tag has none. */
 export function uaStyleFor(tag, attrs = null) {
   const name = String(tag || '').toLowerCase();
-  if (name === '#text') return {};
+  if (name === '#text') return UA_STYLE_EMPTY;
+  const type = attrs && attrs.type ? String(attrs.type).toLowerCase() : '';
+  const cacheKey = name + '\u0000' + type;
+  const cached = UA_STYLE_CACHE.get(cacheKey);
+  if (cached) return cached;
   const style = {};
   if (UA_MARGINS[name]) style.margin = UA_MARGINS[name];
   if (UA_PADDING[name]) style.paddingLeft = UA_PADDING[name];
@@ -773,7 +780,6 @@ export function uaStyleFor(tag, attrs = null) {
   // Chromium's html.css gives checkboxes and radios `margin: 3px 3px 3px 4px`.
   // Without it a `<label>` row lost 4px of leading space and 4px of height, so
   // every checkbox row sat 4px high and 4px left of the reference.
-  const type = attrs && attrs.type ? String(attrs.type).toLowerCase() : '';
   if (name === 'input' && (type === 'checkbox' || type === 'radio')) {
     style.margin = '3px 3px 3px 4px';
   }
@@ -791,6 +797,7 @@ export function uaStyleFor(tag, attrs = null) {
   if (name === 'caption') style.textAlign = 'center';
   if (UA_BOLD.has(name)) style.fontWeight = 700;
   if (UA_MONOSPACE.has(name)) style.fontFamily = 'monospace';
+  UA_STYLE_CACHE.set(cacheKey, style);
   return style;
 }
 
@@ -821,8 +828,9 @@ export class ClassList {
     if (!next.length) return;
     const layout = next.some((name) => LAYOUT_CLASSES.has(name));
     for (const name of next) this.node._classes.add(name);
+    clearRuleCandidateCache(this.node);
     recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
-    this.node.markDirty('style');
+    this.node.markDirty('style', { classChange: next });
     if (layout) this.node.markDirty('layout');
     invalidateSelectorCache();
   }
@@ -831,8 +839,9 @@ export class ClassList {
     if (!next.length) return;
     const layout = next.some((name) => LAYOUT_CLASSES.has(name));
     for (const name of next) this.node._classes.delete(name);
+    clearRuleCandidateCache(this.node);
     recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
-    this.node.markDirty('style');
+    this.node.markDirty('style', { classChange: next });
     if (layout) this.node.markDirty('layout');
     invalidateSelectorCache();
   }
@@ -857,11 +866,16 @@ export class ClassList {
   get length() { return this.node._classes.size; }
   get value() { return [...this.node._classes].join(' '); }
   set value(value) {
+    const previous = this.node._classes;
     const next = new Set(String(value || '').split(/\s+/).filter(Boolean));
-    const layout = [...this.node._classes, ...next].some((name) => LAYOUT_CLASSES.has(String(name)));
+    const changed = [];
+    for (const name of previous) if (!next.has(name)) changed.push(name);
+    for (const name of next) if (!previous.has(name)) changed.push(name);
+    const layout = [...previous, ...next].some((name) => LAYOUT_CLASSES.has(String(name)));
     this.node._classes = next;
+    clearRuleCandidateCache(this.node);
     recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
-    this.node.markDirty('style');
+    this.node.markDirty('style', changed.length ? { classChange: changed } : null);
     if (layout) this.node.markDirty('layout');
     invalidateSelectorCache();
   }
@@ -1497,7 +1511,7 @@ function tokenizeComplex(selector) {
   let relation = null;
   const push = () => {
     const text = buffer.trim();
-    if (text) parts.push({ text, relation: parts.length ? (relation || ' ') : null });
+    if (text) parts.push({ text, relation: parts.length ? (relation || ' ') : null, compound: parseCompound(text) });
     buffer = '';
     relation = null;
   };
@@ -1534,7 +1548,7 @@ function previousElementSibling(node) {
 function matchFrom(node, parts, index) {
   const part = parts[index];
   if (!part) return false;
-  if (!matchCompound(node, parseCompound(part.text))) return false;
+  if (!matchCompound(node, part.compound)) return false;
   if (index === 0) return true;
   const relation = part.relation;
   if (relation === '>') return node.parentElement ? matchFrom(node.parentElement, parts, index - 1) : false;
@@ -1764,7 +1778,14 @@ function addRuleToIndexBucket(bucket, key, rule) {
   if (!list) { list = []; bucket.set(key, list); }
   list.push(rule);
 }
+let ACTIVE_RULES_VERSION = 0;
+const RULE_CANDIDATE_CACHE = new WeakMap();
+function clearRuleCandidateCache(node) {
+  if (node) RULE_CANDIDATE_CACHE.delete(node);
+}
+
 function refreshActiveRuleIndex() {
+  ACTIVE_RULES_VERSION += 1;
   const index = { universal: [], byId: new Map(), byClass: new Map(), byTag: new Map() };
   ACTIVE_RULES.forEach((rule, position) => { if (rule) ACTIVE_RULE_POSITIONS.set(rule, position); });
   for (const rule of ACTIVE_RULES) {
@@ -1797,6 +1818,14 @@ function refreshActiveRuleIndex() {
   ACTIVE_RULE_INDEX = index;
 }
 function candidateRulesForNode(node) {
+  const tag = String(node.tagName || "").toLowerCase();
+  const id = node.id || "";
+  const classSize = node._classes ? node._classes.size : 0;
+  const cached = RULE_CANDIDATE_CACHE.get(node);
+  if (cached && cached.version === ACTIVE_RULES_VERSION && cached.id === id
+    && cached.tag === tag && cached.classSize === classSize) {
+    return cached.rules;
+  }
   const index = ACTIVE_RULE_INDEX;
   const out = [];
   const seen = new Set();
@@ -1811,9 +1840,9 @@ function candidateRulesForNode(node) {
   if (node._classes && node._classes.size) {
     for (const name of node._classes) push(index.byClass.get(name));
   }
-  const tag = String(node.tagName || "").toLowerCase();
   if (tag) push(index.byTag.get(tag));
   if (out.length > 1) out.sort((a, b) => (ACTIVE_RULE_POSITIONS.get(a) ?? 0) - (ACTIVE_RULE_POSITIONS.get(b) ?? 0));
+  RULE_CANDIDATE_CACHE.set(node, { version: ACTIVE_RULES_VERSION, id, tag, classSize, rules: out });
   return out;
 }
 
@@ -1889,9 +1918,14 @@ export function declaresProperty(node, property) {
 
 /** Defaults for element-scoped custom properties, from the :root block. */
 let ACTIVE_VAR_DEFAULTS = {};
+let ACTIVE_VAR_DEFAULTS_COUNT = 0;
+let ACTIVE_VAR_DEFAULTS_VERSION = 0;
+const VARS_DEFAULTS_VERSION = new WeakMap();
 
 export function setActiveVariables(vars) {
   ACTIVE_VAR_DEFAULTS = vars && typeof vars === 'object' ? { ...vars } : {};
+  ACTIVE_VAR_DEFAULTS_COUNT = Object.keys(ACTIVE_VAR_DEFAULTS).length;
+  ACTIVE_VAR_DEFAULTS_VERSION += 1;
   refreshLayoutVarDependencies();
 }
 
@@ -2126,12 +2160,29 @@ function applyElementVariables(computed, vars) {
 
 /** The variables in scope for one element: defaults, ancestors, rules, inline. */
 function variablesFor(node, parentComputed, matched, inline) {
+  const parentVars = parentComputed && parentComputed._vars;
+  let hasOwnVars = false;
+  for (const rule of matched) {
+    if (!rule.vars) continue;
+    for (const _key in rule.vars) { hasOwnVars = true; break; }
+    if (hasOwnVars) break;
+  }
+  if (!hasOwnVars) {
+    for (const key in inline) {
+      if (key.startsWith('--') && inline[key] != null && inline[key] !== '') { hasOwnVars = true; break; }
+    }
+  }
+  if (parentVars && !hasOwnVars && VARS_DEFAULTS_VERSION.get(parentVars) === ACTIVE_VAR_DEFAULTS_VERSION) {
+    return parentVars;
+  }
   const vars = { ...ACTIVE_VAR_DEFAULTS };
-  if (parentComputed && parentComputed._vars) Object.assign(vars, parentComputed._vars);
+  if (parentVars) Object.assign(vars, parentVars);
   for (const rule of matched) if (rule.vars) Object.assign(vars, rule.vars);
-  for (const [key, value] of Object.entries(inline)) {
+  for (const key in inline) {
+    const value = inline[key];
     if (key.startsWith('--') && value != null && value !== '') vars[key] = String(value);
   }
+  VARS_DEFAULTS_VERSION.set(vars, ACTIVE_VAR_DEFAULTS_VERSION);
   return vars;
 }
 /**
@@ -2204,6 +2255,45 @@ function refreshStructuralInvalidation() {
   TEXT_CONTENT_INVALIDATES_COMPUTED = selectors.some((selector) => /:empty|:has\(|::first-letter|::first-line/.test(selector));
   refreshLayoutVarDependencies();
 }
+
+// 类变化 → 可能受影响的「后代主体选择器」索引。仅在无 :has/+~ 规则时启用精确失效：
+// 切换祖先类只会影响匹配这些主体选择器的后代，其余后代的级联输入未变。
+let CLASS_ANCESTOR_RULES = new Map();
+let CLASS_ANCESTOR_WILDCARD = false;
+let CLASS_ANCESTOR_READY = false;
+function rebuildClassDependencies() {
+  const map = new Map();
+  let wildcard = false;
+  const add = (cls, subject) => {
+    let list = map.get(cls);
+    if (!list) { list = []; map.set(cls, list); }
+    list.push(subject);
+  };
+  for (const rule of [...ACTIVE_RULES, ...ACTIVE_PSEUDO_RULES]) {
+    if (!rule) continue;
+    const selector = String(rule.selector || '');
+    if (!selector) continue;
+    if (/\[class\b/i.test(selector)) { wildcard = true; break; }
+    for (const part of splitSelectorList(selector)) {
+      const complex = tokenizeComplex(part);
+      if (complex.length < 2) continue;
+      const subjectText = complex[complex.length - 1].text;
+      const pseudoArgs = subjectText.match(/\([^)]*\)/g);
+      if (pseudoArgs && pseudoArgs.some((arg) => /[\s>+~]/.test(arg))) { wildcard = true; break; }
+      for (let index = 0; index < complex.length - 1; index += 1) {
+        const tokens = complex[index].text.match(/\.([A-Za-z0-9_-]+)/g);
+        if (!tokens) continue;
+        for (const token of tokens) add(token.slice(1), subjectText);
+      }
+    }
+    if (wildcard) break;
+  }
+  const dedup = new Map();
+  for (const [cls, list] of map) dedup.set(cls, [...new Set(list)]);
+  CLASS_ANCESTOR_RULES = dedup;
+  CLASS_ANCESTOR_WILDCARD = wildcard;
+  CLASS_ANCESTOR_READY = true;
+}
 function firstElementChildOfElement(node) {
   for (const child of node._children || []) {
     if (child && child.nodeType === 1 && !child._pseudo) return child;
@@ -2216,6 +2306,7 @@ export function setActiveRules(rules) {
   rebuildLayoutClasses();
   refreshStructuralInvalidation();
   refreshActiveRuleIndex();
+  rebuildClassDependencies();
 }
 
 /** `::before` / `::after` / `::first-line` rules, produced by the same compile pass as the cascade. */
@@ -2228,6 +2319,7 @@ export function setActivePseudoRules(rules) {
   ACTIVE_FIRST_LINE_RULES = ACTIVE_PSEUDO_RULES.filter((rule) => rule && rule.pseudo === '::first-line');
   FIRST_LINE_RULES_VERSION += 1;
   refreshStructuralInvalidation();
+  rebuildClassDependencies();
 }
 
 /**
@@ -2910,6 +3002,8 @@ function listAt(list, index, fallback) {
  */
 function syncCssAnimations(node, computed) {
   const rawName = computed.animationName != null ? computed.animationName : computed.animation;
+  if ((rawName == null || rawName === '') && node._cssAnimationSignature === ''
+    && !(node._cssAnimations && node._cssAnimations.length)) return;
   // Keep `none` entries as index placeholders: the compiler pads every longhand
   // to the same length, and dropping a name here would shift the pairing of
   // durations/delays that follow it.
@@ -2974,6 +3068,13 @@ function syncCssAnimations(node, computed) {
  */
 /** CSS-wide values that must be resolved after the cascade. */
 const CSS_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
+const EMPTY_IMPORTANT_SET = new Set();
+
+function isCssWideKeywordValue(value) {
+  const first = value.charCodeAt(0) | 32;
+  if (first !== 105 && first !== 117 && first !== 114) return false;
+  return CSS_WIDE_KEYWORDS.has(value.trim().toLowerCase());
+}
 
 function resolveCssWideKeywords(computed, parentComputed) {
   for (const key of Object.keys(computed)) {
@@ -3060,8 +3161,15 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     matched.push(cascadeOrder(rule));
   }
   matched.sort(compareCascade);
-  const important = new Set();
-  const bag = node.style && typeof node.style.toJSON === 'function' ? node.style.toJSON() : { ...node.style };
+  let important = null;
+  const addImportant = (name) => {
+    if (!important) important = new Set();
+    important.add(name);
+  };
+  const inlineValues = node.style && node.style._values && typeof node.style._values === 'object'
+    ? node.style._values
+    : null;
+  const bag = inlineValues || (node.style && typeof node.style.toJSON === 'function' ? node.style.toJSON() : { ...node.style });
   // boot 把 UA 表和命中的规则拍平进了 node.style。它们不是内联声明——级联已经在上面
   // 重新算过一遍，再当内联叠一次就等于把规则钉死：加了类（hover/active/选中）压不过
   // boot 时已有的值，去掉类也撤不掉。只有作者内联与运行时写入才算内联。
@@ -3076,34 +3184,40 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   // Element-scoped variables are final once the matched rules and inline bag
   // are known. Use them to expand raw var()-bearing border declarations while
   // applying the cascade, preserving the shorthand-vs-longhand rule order.
-  let hasVars = Object.keys(ACTIVE_VAR_DEFAULTS).length > 0 || !!(parentComputed && parentComputed._vars);
+  let hasVars = ACTIVE_VAR_DEFAULTS_COUNT > 0 || !!(parentComputed && parentComputed._vars);
   if (!hasVars) {
     for (const rule of matched) if (rule.vars && Object.keys(rule.vars).length) { hasVars = true; break; }
   }
   if (!hasVars) {
-    for (const key of Object.keys(inline)) {
+    for (const key in inline) {
       if (key.startsWith('--') && inline[key] != null && inline[key] !== '') { hasVars = true; break; }
     }
   }
   const elementVars = hasVars ? variablesFor(node, parentComputed, matched, inline) : null;
+  let computedHasVar = false;
+  let computedHasWideKeyword = false;
   const applyEntries = (source, trackImportant = false) => {
     if (!source) return;
     const vars = elementVars || {};
     for (const key of Object.keys(source)) {
       const value = source[key];
-      if (typeof value === 'string' && (key === 'border' || RUNTIME_BORDER_SIDES[key]
-        || (value.includes('var(') && RUNTIME_SHORTHAND_KEYS.has(key)))) {
-        // var() 替换后才完整的 color-mix() 必须在解析简写之前展开：parseBorderShorthand
-        // 的颜色提取只看第一个 #hex，会把 color-mix(in srgb, #8cb4d4 72%, #0b111a)
-        // 读成 #8cb4d4（.card.slot-card 的亮蓝边框）。
-        const keys = applyRuntimeShorthand(computed, key, resolveColorMix(substituteVars(value, vars)), key === 'font' ? shorthandFontContext(node) : null);
-        if (keys) {
-          if (trackImportant) for (const name of keys) important.add(name);
-          continue;
+      if (typeof value === 'string') {
+        if (!computedHasVar && value.includes('var(')) computedHasVar = true;
+        if (!computedHasWideKeyword && isCssWideKeywordValue(value)) computedHasWideKeyword = true;
+        if (key === 'border' || RUNTIME_BORDER_SIDES[key]
+          || (value.includes('var(') && RUNTIME_SHORTHAND_KEYS.has(key))) {
+          // var() 替换后才完整的 color-mix() 必须在解析简写之前展开：parseBorderShorthand
+          // 的颜色提取只看第一个 #hex，会把 color-mix(in srgb, #8cb4d4 72%, #0b111a)
+          // 读成 #8cb4d4（.card.slot-card 的亮蓝边框）。
+          const keys = applyRuntimeShorthand(computed, key, resolveColorMix(substituteVars(value, vars)), key === 'font' ? shorthandFontContext(node) : null);
+          if (keys) {
+            if (trackImportant) for (const name of keys) addImportant(name);
+            continue;
+          }
         }
       }
       computed[key] = value;
-      if (trackImportant) important.add(key);
+      if (trackImportant) addImportant(key);
     }
   };
   // UA 默认样式是最低层：b/strong/th/h1-h6 → font-weight:700、button 的 padding/box-sizing/
@@ -3133,7 +3247,7 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     if (rule.style && Object.prototype.hasOwnProperty.call(rule.style, 'color')) hasColorDeclaration = true;
     applyEntries(rule.style, true);
   }
-  for (const key of Object.keys(inline)) important.delete(key);
+  if (important) for (const key in inline) important.delete(key);
 
   // Track whether `color` came from inheritance: CSS animations can animate an
   // ancestor colour, and this node's inheritable colour must follow it.
@@ -3146,7 +3260,7 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   // painter then handed it to canvas, which ignored it and kept whatever
   // fillStyle the previous shape left behind (the selected level card went
   // black after a menu rebuild). Resolve them after the full cascade.
-  resolveCssWideKeywords(computed, parentComputed);
+  if (computedHasWideKeyword) resolveCssWideKeywords(computed, parentComputed);
 
   // `currentColor` is the inherited `color`, which is already final at this
   // point (inheritance + cascade + inline + important have all been applied).
@@ -3157,18 +3271,23 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   // Keep the pre-resolution tokens for every property that uses currentColor;
   // when an animated ancestor/own colour changes, layoutStyleOf re-resolves
   // these without recomputing the whole cascade.
-  const currentColorRaw = {};
+  let currentColorRaw = null;
   for (const key of COLOR_VALUE_KEYS) {
-    if (computed[key] != null && containsCurrentColor(computed[key])) currentColorRaw[key] = computed[key];
-    if (computed[key] != null) computed[key] = resolveCurrentColor(computed[key], currentColor);
+    const value = computed[key];
+    if (value == null) continue;
+    if (containsCurrentColor(value)) {
+      if (!currentColorRaw) currentColorRaw = {};
+      currentColorRaw[key] = value;
+      computed[key] = resolveCurrentColor(value, currentColor);
+    }
   }
 
-  Object.defineProperty(computed, 'important', { value: important, enumerable: false, configurable: true });
+  Object.defineProperty(computed, 'important', { value: important || EMPTY_IMPORTANT_SET, enumerable: false, configurable: true });
   Object.defineProperty(computed, '_inheritsColor', { value: inheritsColor, enumerable: false, configurable: true });
-  if (Object.keys(currentColorRaw).length) Object.defineProperty(computed, '_currentColorRaw', { value: currentColorRaw, enumerable: false, configurable: true });
+  if (currentColorRaw) Object.defineProperty(computed, '_currentColorRaw', { value: currentColorRaw, enumerable: false, configurable: true });
   // Element-scoped custom properties, resolved against this node's cascade.
   if (elementVars) {
-    applyElementVariables(computed, elementVars);
+    if (computedHasVar) applyElementVariables(computed, elementVars);
     Object.defineProperty(computed, '_vars', { value: elementVars, enumerable: false, configurable: true });
   }
   // Reuse the previous computed object when a cascade re-resolution yields
@@ -3312,6 +3431,7 @@ export class UINode {
     const next = value == null ? '' : String(value);
     if (this._id === next) return;
     this._id = next;
+    clearRuleCandidateCache(this);
     invalidateSelectorCache();
     // `id` 是属性反射：运行时直接改 id 与 setAttribute('id') 一样，可能改变
     // #id / :has(#id) 等选择器的计算样式，并可能改变几何。构造函数阶段还未
@@ -4155,14 +4275,77 @@ export class UINode {
     for (const child of this._children) child.invalidateComputed();
   }
 
-  markDirty(kind = 'paint') {
-    this.markDirtySource(kind);
+  /**
+   * 精确类失效（无 :has/+~ 规则时）：只清受后代选择器主体命中的后代子树，
+   * 其余后代仅在自身继承属性或自定义属性确实变化时才级联清除。
+   */
+  invalidateComputedForClassChange(changedClasses) {
+    if (!CLASS_ANCESTOR_READY || STYLE_CHANGE_INVALIDATES_ANCESTORS || CLASS_ANCESTOR_WILDCARD) {
+      this.invalidateComputed();
+      return;
+    }
+    let subjects = null;
+    for (const cls of changedClasses) {
+      const list = CLASS_ANCESTOR_RULES.get(cls);
+      if (!list || !list.length) continue;
+      if (!subjects) subjects = new Set();
+      for (const selector of list) subjects.add(selector);
+    }
+    if (subjects) {
+      const selectorList = [...subjects];
+      const stack = [];
+      for (const child of this._children || []) stack.push(child);
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node) continue;
+        if (node.nodeType === 1 && !node._pseudo) {
+          let hit = false;
+          for (const selector of selectorList) {
+            if (matches(node, selector)) { hit = true; break; }
+          }
+          if (hit) {
+            node.invalidateComputed();
+            continue;
+          }
+        }
+        if (node._children && node._children.length) {
+          for (const child of node._children) stack.push(child);
+        }
+      }
+    }
+    const prev = this._computed;
+    if (prev == null) {
+      this.invalidateComputed();
+      return;
+    }
+    this._computedStale = prev;
+    this._computed = null;
+    this._computedTouched = true;
+    const next = resolveComputedStyle(this, ACTIVE_RULES);
+    if (next === prev) return;
+    let inheritedChanged = false;
+    for (const key of INHERITED_PROPS) {
+      if (next[key] !== prev[key]) { inheritedChanged = true; break; }
+    }
+    if (!inheritedChanged) {
+      const nextVars = next._vars;
+      const prevVars = prev._vars;
+      if (!!nextVars !== !!prevVars) inheritedChanged = true;
+      else if (nextVars && !styleValueEquivalent(nextVars, prevVars)) inheritedChanged = true;
+    }
+    if (inheritedChanged) {
+      for (const child of this._children) child.invalidateComputed();
+    }
+  }
+
+  markDirty(kind = 'paint', detail = null) {
+    this.markDirtySource(kind, detail);
     // 祖先只要聚合标记（决定「这一帧要不要画」），它们不是变化来源。
     if (this.parentElement) this.parentElement.markDirtyAggregate(kind);
   }
 
   /** 真正发生变化的节点：绘制端据此做增量刷新（只重算这些子树）。 */
-  markDirtySource(kind = 'paint') {
+  markDirtySource(kind = 'paint', detail = null) {
     // 显式写入口已经登记失效记录时消费掉抑制标记；未挂显式钩子的布局/样式源
     // （动画 overlay、滚动、未来遗漏路径）在这里补一条 Style 记录，避免漏标脏。
     const pendingSkip = this._pendingAutoStyleSkip === true;
@@ -4197,7 +4380,11 @@ export class UINode {
     // The cascade is cached per node. A class or attribute change has to drop it,
     // otherwise `paint` keeps using the style from before the change: a clicked
     // button toggled its class and the canvas showed the old frame forever.
-    if (kind === 'style') { this._styleSource = true; this.invalidateComputed(); }
+    if (kind === 'style') {
+      this._styleSource = true;
+      if (detail && detail.classChange && detail.classChange.length) this.invalidateComputedForClassChange(detail.classChange);
+      else this.invalidateComputed();
+    }
     this._paintSource = true;
     PAINT_SOURCES.add(this);
   }
