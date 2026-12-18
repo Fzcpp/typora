@@ -17,6 +17,13 @@ import {
   FONT_SIGNATURE_SCHEMA_REV,
   MEASURE_SCHEMA_REV,
 } from "./font-signature.js";
+import { createMeasureProfiler } from "./measure-profiler.js";
+import { createShapingCache, runRecordBytes } from "./shaping-cache.js";
+import { segmentShapingRuns, calibrateSplitSafety } from "./run-segment.js";
+
+const nowMs = () => (typeof performance !== "undefined" && performance && typeof performance.now === "function"
+  ? performance.now()
+  : Date.now());
 
 // text-transform 改的是真正排版的文本：uppercase 比源文本宽（21 字符差 37px）。
 const transformText = (text, mode) => {
@@ -142,8 +149,17 @@ export function createTextMeasure(options = {}) {
   // 回零，内核省略行盒字段、走 canvas 度量兜底。
   const domProbes = options.domProbes !== false;
   const { canvas: measureCanvas, ctx } = createMeasureCanvas();
+  // 旧路径（host 非空 golden/回退开关）保留原 cache；新 host-null 路径使用有界 LRU 三级缓存。
   const cache = new Map();
-  const probes = new Map();
+  const profiler = createMeasureProfiler();
+  const shapingCache = createShapingCache({ profiler });
+  const baseProfilerReset = profiler.reset.bind(profiler);
+  profiler.reset = () => {
+    baseProfilerReset();
+    shapingCache.syncProfiler();
+    return profiler;
+  };
+  const probes = shapingCache.probes;
   // 字体级度量（xHeight / 空格宽）只跟 font+spacing+variant+host 有关，
   // 之前每遇到一段新文本都重新 measureText("x") 和 measureText(" ")。
   const fontMetricsCache = new Map();
@@ -152,6 +168,17 @@ export function createTextMeasure(options = {}) {
   let metricsRev = 0;
   let fontMetricsRev = 0;
   let lastVariantKey = null;
+  const rawCtxMeasureText = ctx.measureText.bind(ctx);
+  ctx.measureText = (value) => {
+    profiler.bump("ctx", "measureTextCalls");
+    const start = nowMs();
+    const metrics = rawCtxMeasureText(value);
+    profiler.bump("ctx", "measureTextMs", nowMs() - start);
+    return metrics;
+  };
+  const newPathEnabled = (host) => !host
+    && globalThis.__typoraDisableShapingCache !== true
+    && globalThis.__typoraDisableFontSignatureV2 !== true;
 
   const hostCacheKey = (meta, host, styleTag, value, sampleFallback, lineHeight, textTransform, kind = "") => {
     if (!meta.enabled) {
@@ -165,6 +192,7 @@ export function createTextMeasure(options = {}) {
     metricsRev += 1;
     fontMetricsRev = metricsRev;
     const meta = { metricsRev, fontMetricsRev, reason: String(reason == null ? "" : reason) };
+    profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
     for (const cb of Array.from(metricsListeners)) {
       try { cb(metricsRev, meta); } catch { /* 监听方失败不影响量测 */ }
     }
@@ -179,6 +207,7 @@ export function createTextMeasure(options = {}) {
       ctx.font = font;
       applyVariantToContext(ctx, variant);
       lastVariantKey = variant.key;
+      profiler.bump("ctx", "fontSwitches");
     }
     if ("letterSpacing" in ctx) ctx.letterSpacing = letterSpacing || "0px";
   };
@@ -257,7 +286,8 @@ export function createTextMeasure(options = {}) {
     if (!domProbes || typeof document === "undefined" || !document.body) return { strutAscent: 0, natural: 0 };
     const key = "p|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + text;
     const cached = probes.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("probe", "hits"); return cached; }
+    profiler.bump("probe", "misses");
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     // 探针只量**一行**：pre 文本里的换行会把探针撑成多行（12px 的 3 行给出 45/48）。
@@ -292,9 +322,10 @@ export function createTextMeasure(options = {}) {
     const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + lineHeight + "|" + text;
     const normalCached = probes.get(normalKey);
     const lineCached = probes.get(lineKey);
-    if (normalCached && lineCached) return { normal: normalCached, line: lineCached };
-    if (normalCached) return { normal: normalCached, line: probeLine(font, lineHeight, text, host, variant, probeStyle) };
-    if (lineCached) return { normal: probe(font, text, host, variant, probeStyle), line: lineCached };
+    if (normalCached && lineCached) { profiler.bump("probe", "hits", 2); return { normal: normalCached, line: lineCached }; }
+    if (normalCached) { profiler.bump("probe", "hits"); return { normal: normalCached, line: probeLine(font, lineHeight, text, host, variant, probeStyle) }; }
+    if (lineCached) { profiler.bump("probe", "hits"); return { normal: probe(font, text, host, variant, probeStyle), line: lineCached }; }
+    profiler.bump("probe", "misses", 2);
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
@@ -323,7 +354,8 @@ export function createTextMeasure(options = {}) {
     if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
     const key = "line|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + lineHeight + "|" + text;
     const cached = probes.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("probe", "hits"); return cached; }
+    profiler.bump("probe", "misses");
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = lineHeight || "normal";
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
@@ -349,7 +381,8 @@ export function createTextMeasure(options = {}) {
     if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, descent: 0 };
     const key = "fontbox|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + text;
     const cached = probes.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("probe", "hits"); return cached; }
+    profiler.bump("probe", "misses");
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     const span = document.createElement("span");
@@ -384,6 +417,424 @@ export function createTextMeasure(options = {}) {
     probes.set(key, value);
     return value;
   };
+  // ---- S2：host-null 生产路径的三级缓存（L0 glyph advance / L1 run shaping / L2 整节点）----
+  const internMeta = (meta) => {
+    const reg = fontRegistry.intern(meta.sig);
+    profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
+    return reg;
+  };
+
+  const metaFromRegistryRecord = (record) => ({
+    enabled: true,
+    font: record.fontString,
+    spacing: record.letterSpacingCss,
+    variant: record.variant,
+    wordSpacing: record.wordSpacingCss,
+    key: record.key,
+    sig: record,
+  });
+
+  const glyphAdvanceOf = (fontSigId, ch, meta) => {
+    const cp = ch.codePointAt(0);
+    const cached = shapingCache.glyphAdvance.get(fontSigId, cp);
+    if (cached !== undefined) {
+      profiler.bump("glyphAdvance", "hits");
+      return cached;
+    }
+    profiler.bump("glyphAdvance", "misses");
+    apply(meta.font, meta.spacing, meta.variant);
+    const advance = ctx.measureText(ch).width;
+    shapingCache.glyphAdvance.set(fontSigId, cp, advance);
+    return advance;
+  };
+
+  const ensureFontMetrics = (fontSigId, meta) => {
+    const cached = shapingCache.fontMetrics.get(fontSigId);
+    if (cached) return cached;
+    const font = meta.font;
+    const spacing = meta.spacing;
+    const variant = meta.variant;
+    apply(font, spacing, variant);
+    apply(font, "0px", variant);
+    const chWidth = ctx.measureText("0").width;
+    apply(font, spacing, variant);
+    const fontMetrics = {
+      xHeight: Number(ctx.measureText("x").actualBoundingBoxAscent) || 0,
+      spaceWidth: ctx.measureText(" ").width,
+      chWidth,
+    };
+    shapingCache.fontMetrics.set(fontSigId, fontMetrics, 256);
+    return fontMetrics;
+  };
+
+  const prefixAdvancesOf = (drawn, meta) => {
+    apply(meta.font, meta.spacing, meta.variant);
+    const out = [];
+    let previous = 0;
+    let consumed = 0;
+    for (const ch of Array.from(drawn)) {
+      consumed += ch.length;
+      const width = ctx.measureText(drawn.slice(0, consumed)).width;
+      out.push(width - previous);
+      previous = width;
+    }
+    return { advances: out, width: previous };
+  };
+
+  const ensureCalibration = (fontSigId, reg, meta) => {
+    if (shapingCache.isCalibrated(fontSigId)) return !shapingCache.isSplitDisabled(fontSigId);
+    const measureWidth = (text) => {
+      apply(meta.font, meta.spacing, meta.variant);
+      return ctx.measureText(text).width;
+    };
+    const safe = calibrateSplitSafety(reg, measureWidth);
+    shapingCache.markCalibrated(fontSigId, safe);
+    if (!safe) profiler.bump("run", "calibrationDisabled", 1);
+    return safe;
+  };
+
+  const computeRunRecord = (fontSigId, runText, meta, runKind = "safe", allowL0 = true) => {
+    const cached = shapingCache.run.get(fontSigId, runText);
+    if (cached) {
+      profiler.bump("run", "hits");
+      return { record: cached, hit: true };
+    }
+    profiler.bump("run", "misses");
+    const scalars = Array.from(runText).length;
+    if (scalars === 0) {
+      const record = { text: runText, width: 0, advances: new Float64Array(0), scalars: 0, kind: runKind, source: "canvas" };
+      shapingCache.run.set(fontSigId, runText, record, runRecordBytes(record));
+      return { record, hit: false };
+    }
+    if (allowL0 && scalars === 1) {
+      const advance = glyphAdvanceOf(fontSigId, runText, meta);
+      const record = { text: runText, width: advance, advances: new Float64Array([advance]), scalars: 1, kind: runKind, source: "canvas" };
+      shapingCache.run.set(fontSigId, runText, record, runRecordBytes(record));
+      return { record, hit: false };
+    }
+    const computed = prefixAdvancesOf(runText, meta);
+    const record = {
+      text: runText,
+      width: computed.width,
+      advances: Float64Array.from(computed.advances),
+      scalars,
+      kind: runKind,
+      source: "canvas",
+    };
+    shapingCache.run.set(fontSigId, runText, record, runRecordBytes(record));
+    return { record, hit: false };
+  };
+
+  const runsAllCachedForValue = (fontSigId, style, value) => {
+    if (!shapingCache.run.entries || !value) return false;
+    const runs = segmentShapingRuns(style || {}, value);
+    if (!runs.length) return false;
+    if (runs.length === 1 && runs[0].kind === "fallback") return shapingCache.run.has(fontSigId, runs[0].text);
+    return runs.every((run) => shapingCache.run.has(fontSigId, run.text));
+  };
+
+  const measureHostlessCached = (style, text, node, options, meta, probeStyle, styleTag) => {
+    const sourceStyle = style && typeof style === "object" ? style : {};
+    const value = text == null ? "" : String(text);
+    const sampleFallback = options.sample || "中Hg";
+    const lineHeight = sourceStyle.lineHeight || "normal";
+    const reg = internMeta(meta);
+    const fontSigId = reg.id;
+    const nodeKey = lineHeight + "\u0000" + sampleFallback + "\u0000" + (probeStyle ? "1" : "0")
+      + "\u0000" + styleTag + "\u0000" + value;
+    const cached = shapingCache.node.get(fontSigId, nodeKey);
+    if (cached) {
+      profiler.bump("node", "hits");
+      return cached;
+    }
+    profiler.bump("node", "misses");
+    const t0 = nowMs();
+    const ctxCallsBefore = profiler.data.ctx.measureTextCalls;
+    const probeMissBefore = profiler.data.probe.misses;
+    let fontMetricsMiss = false;
+    let result;
+    try {
+      const font = meta.font;
+      const spacing = meta.spacing;
+      const variant = meta.variant;
+      const layoutText = transformText(value, sourceStyle.textTransform);
+      apply(font, spacing, variant);
+      const m = ctx.measureText(layoutText || sampleFallback);
+      const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
+      const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
+      const hadFontMetrics = shapingCache.fontMetrics.has(fontSigId);
+      if (!hadFontMetrics) fontMetricsMiss = true;
+      const fontMetrics = ensureFontMetrics(fontSigId, meta);
+      const sample = value.trim() ? value : sampleFallback;
+      let layoutProbe;
+      let lineProbe;
+      if (globalThis.__typoraDisableCombinedMeasureProbe === true) {
+        layoutProbe = probe(font, sample, null, variant, probeStyle);
+        lineProbe = probeLine(font, lineHeight, sample, null, variant, probeStyle);
+      } else {
+        const paired = probePair(font, lineHeight, sample, null, variant, probeStyle);
+        layoutProbe = paired.normal;
+        lineProbe = paired.line;
+      }
+      const boxAscent = ascent;
+      const boxDescent = descent;
+      const trimmed = value.trim();
+      const trimmedText = trimmed !== value ? transformText(trimmed, sourceStyle.textTransform) : null;
+      let trimWidth;
+      if (trimmed === value) trimWidth = m.width;
+      else if (globalThis.__typoraDisableTrimWidth === true) trimWidth = m.width;
+      else if (!trimmed) trimWidth = 0;
+      else {
+        apply(font, spacing, variant);
+        trimWidth = ctx.measureText(trimmedText).width;
+      }
+      result = {
+        width: value ? m.width : 0,
+        ascent: boxAscent,
+        descent: boxDescent,
+        strutAscent: layoutProbe.strutAscent > 0 ? layoutProbe.strutAscent : boxAscent,
+        normalLineHeight: layoutProbe.natural > 0 ? layoutProbe.natural : boxAscent + boxDescent,
+        xHeight: fontMetrics.xHeight,
+        trimWidth,
+        chWidth: fontMetrics.chWidth,
+        spaceWidth: fontMetrics.spaceWidth,
+        lineAscent: lineProbe.ascent,
+        lineBoxHeight: lineProbe.box,
+      };
+      shapingCache.node.set(fontSigId, nodeKey, result, 96 + 2 * value.length);
+    } finally {
+      // 冷 miss 才计时；cache hit 在上方直接返回且不取时钟。
+      const elapsed = nowMs() - t0;
+      profiler.setMax("node", "maxMissMs", elapsed);
+    }
+    const probeMissDelta = profiler.data.probe.misses - probeMissBefore;
+    const ctxCallsDelta = profiler.data.ctx.measureTextCalls - ctxCallsBefore;
+    const allRunsCached = probeMissDelta === 0 && !fontMetricsMiss
+      && runsAllCachedForValue(fontSigId, sourceStyle, value);
+    if (probeMissDelta === 0 && !fontMetricsMiss && allRunsCached) {
+      profiler.noteNodeAssemblyMiss();
+    } else if (probeMissDelta > 0 || fontMetricsMiss || ctxCallsDelta > 0) {
+      profiler.noteColdShapingMiss();
+    }
+    return result;
+  };
+
+  const advancesHostlessCached = (style, text, node, options, meta, probeStyle, styleTag) => {
+    const sourceStyle = style && typeof style === "object" ? style : {};
+    const value = text == null ? "" : String(text);
+    const reg = internMeta(meta);
+    const fontSigId = reg.id;
+    const innerKey = (probeStyle ? styleTag : "") + "\u0000" + value;
+    const cached = shapingCache.advances.get(fontSigId, innerKey);
+    if (cached) {
+      profiler.bump("advances", "hits");
+      return cached;
+    }
+    profiler.bump("advances", "misses");
+    const ctxCallsBefore = profiler.data.ctx.measureTextCalls;
+    const runMissBefore = profiler.data.run.misses;
+    const glyphMissBefore = profiler.data.glyphAdvance.misses;
+    const runs = segmentShapingRuns(sourceStyle, value);
+    const drawn = runs.map((run) => run.text).join("");
+    const scalarCount = Array.from(drawn).length;
+    const wholeFallback = runs.length === 1 && runs[0].kind === "fallback";
+    let out = null;
+    let calibrationFailed = false;
+    let assemblyFailed = false;
+    if (wholeFallback) {
+      if (runs[0].reason !== "empty") profiler.bump("run", "splitFallback");
+      const computed = computeRunRecord(fontSigId, drawn, meta, "fallback", false);
+      out = Array.from(computed.record.advances);
+    } else {
+      const safe = ensureCalibration(fontSigId, reg, meta);
+      if (!safe) {
+        calibrationFailed = true;
+        const computed = computeRunRecord(fontSigId, drawn, meta, "fallback", false);
+        out = Array.from(computed.record.advances);
+      } else {
+        const parts = [];
+        let allHit = true;
+        for (const run of runs) {
+          if (run.text === " " && run.kind === "safe") {
+            const fontMetrics = ensureFontMetrics(fontSigId, meta);
+            allHit = allHit && shapingCache.fontMetrics.has(fontSigId);
+            parts.push({
+              text: run.text,
+              width: fontMetrics.spaceWidth,
+              advances: new Float64Array([fontMetrics.spaceWidth]),
+              scalars: 1,
+              kind: "safe",
+              source: "canvas",
+            });
+            continue;
+          }
+          const computed = computeRunRecord(fontSigId, run.text, meta, "safe", true);
+          if (!computed.hit) allHit = false;
+          parts.push(computed.record);
+        }
+        const assembled = [];
+        let totalScalars = 0;
+        let sumWidth = 0;
+        for (const record of parts) {
+          totalScalars += record.scalars;
+          sumWidth += record.width;
+          for (let i = 0; i < record.advances.length; i += 1) assembled.push(record.advances[i]);
+        }
+        let ok = totalScalars === scalarCount && assembled.length === scalarCount;
+        if (ok && parts.length > 1) {
+          apply(meta.font, meta.spacing, meta.variant);
+          const whole = ctx.measureText(drawn).width;
+          if (sumWidth !== whole && Math.fround(sumWidth) !== Math.fround(whole)) ok = false;
+        }
+        if (ok) {
+          out = assembled;
+        } else {
+          assemblyFailed = true;
+          profiler.bump("run", "assemblyFallback");
+          const computed = prefixAdvancesOf(drawn, meta);
+          out = computed.advances;
+        }
+      }
+    }
+    shapingCache.advances.set(fontSigId, innerKey, out, 48 + 2 * value.length + 8 * out.length);
+    const ctxCallsDelta = profiler.data.ctx.measureTextCalls - ctxCallsBefore;
+    const runMissDelta = profiler.data.run.misses - runMissBefore;
+    const glyphMissDelta = profiler.data.glyphAdvance.misses - glyphMissBefore;
+    if (ctxCallsDelta > 0 && (runMissDelta > 0 || glyphMissDelta > 0 || wholeFallback || calibrationFailed || assemblyFailed)) {
+      profiler.noteColdShapingMiss();
+    }
+    return out;
+  };
+
+  const warmRunsForText = (styleObj, text, meta, reg, stats) => {
+    const value = text == null ? "" : String(text);
+    if (!value || !value.trim()) return;
+    const runs = segmentShapingRuns(styleObj, value);
+    const drawn = runs.map((run) => run.text).join("");
+    if (runs.length === 1 && runs[0].kind === "fallback") {
+      if (runs[0].reason !== "empty") stats.splitFallbacks += 1;
+      const computed = computeRunRecord(reg.id, drawn, meta, "fallback", false);
+      if (computed.hit) stats.runHits += 1;
+      else stats.runWarmed += 1;
+      return;
+    }
+    const safe = ensureCalibration(reg.id, reg, meta);
+    if (!safe) {
+      stats.splitFallbacks += 1;
+      const computed = computeRunRecord(reg.id, drawn, meta, "fallback", false);
+      if (computed.hit) stats.runHits += 1;
+      else stats.runWarmed += 1;
+      return;
+    }
+    for (const run of runs) {
+      const singleScalar = Array.from(run.text).length === 1;
+      const cp = singleScalar ? run.text.codePointAt(0) : null;
+      const hadGlyph = !singleScalar || shapingCache.glyphAdvance.has(reg.id, cp);
+      const computed = computeRunRecord(reg.id, run.text, meta, "safe", true);
+      if (computed.hit) stats.runHits += 1;
+      else stats.runWarmed += 1;
+      if (singleScalar && !hadGlyph) stats.glyphAdvanceWarmed += 1;
+    }
+  };
+
+  const entryStyleObject = (entry) => {
+    if (!entry || typeof entry !== "object") return null;
+    const raw = entry.style != null ? entry.style : entry.styleCss;
+    if (raw && typeof raw === "object") return raw;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object") return parsed;
+        } catch { /* 非 JSON CSS 文本：按默认样式处理 */ }
+      }
+    }
+    return null;
+  };
+
+  const preloadRuns = (entries) => {
+    const list = Array.isArray(entries) ? entries : [];
+    const summary = {
+      runWarmed: 0,
+      glyphAdvanceWarmed: 0,
+      splitFallbacks: 0,
+      runHits: 0,
+      runCacheEntries: 0,
+      texts: 0,
+    };
+    if (globalThis.__typoraDisableShapingCache === true || globalThis.__typoraDisableFontSignatureV2 === true) {
+      summary.runCacheEntries = shapingCache.run.entries;
+      return summary;
+    }
+    for (const entry of list) {
+      if (!entry) continue;
+      const text = entry.text == null ? "" : String(entry.text);
+      if (!text || !text.trim()) continue;
+      const styleObj = entryStyleObject(entry) || {};
+      const meta = styleMetaOf(styleObj);
+      if (!meta.enabled || !meta.sig) continue;
+      const reg = internMeta(meta);
+      warmRunsForText(styleObj, text, meta, reg, summary);
+      summary.texts += 1;
+    }
+    summary.runCacheEntries = shapingCache.run.entries;
+    profiler.bump("preload", "runs", summary.runWarmed);
+    profiler.bump("preload", "entries", list.length);
+    return summary;
+  };
+
+  const preloadGlyphAdvances = (entries) => {
+    const list = Array.isArray(entries) ? entries : [];
+    const summary = { chars: 0, cached: 0, measured: 0 };
+    if (globalThis.__typoraDisableShapingCache === true || globalThis.__typoraDisableFontSignatureV2 === true) {
+      return summary;
+    }
+    const groups = new Map();
+    for (const entry of list) {
+      if (!entry) continue;
+      const text = entry.text == null ? "" : String(entry.text);
+      if (!text) continue;
+      const styleObj = entryStyleObject(entry);
+      let meta = null;
+      let reg = null;
+      if (styleObj) {
+        meta = styleMetaOf(styleObj);
+        if (!meta.enabled || !meta.sig) continue;
+        reg = internMeta(meta);
+      } else if (entry.fontSigId != null) {
+        const existing = fontRegistry.getById(Number(entry.fontSigId));
+        if (!existing) continue;
+        reg = existing;
+        meta = metaFromRegistryRecord(existing);
+      } else {
+        continue;
+      }
+      let group = groups.get(reg.id);
+      if (!group) {
+        group = { fontSigId: reg.id, meta, chars: new Set() };
+        groups.set(reg.id, group);
+      }
+      for (const ch of Array.from(text)) {
+        if (!ch || /\s/.test(ch)) continue;
+        group.chars.add(ch);
+      }
+    }
+    for (const group of groups.values()) {
+      for (const ch of group.chars) {
+        summary.chars += 1;
+        const cp = ch.codePointAt(0);
+        const had = shapingCache.glyphAdvance.has(group.fontSigId, cp);
+        glyphAdvanceOf(group.fontSigId, ch, group.meta);
+        if (had) summary.cached += 1;
+        else summary.measured += 1;
+      }
+    }
+    profiler.bump("preload", "glyphs", summary.measured);
+    profiler.bump("preload", "entries", list.length);
+    return summary;
+  };
+
   /**
    * 量一段文本（text 为空时只给字体度量）。
    * @returns {{width:number, ascent:number, descent:number, strutAscent:number, normalLineHeight:number, xHeight:number, trimWidth:number, spaceWidth:number}}
@@ -393,6 +844,9 @@ export function createTextMeasure(options = {}) {
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
     const meta = styleMetaOf(style || {});
+    if (newPathEnabled(host)) {
+      return measureHostlessCached(style, text, node, options, meta, probeStyle, styleTag);
+    }
     const font = meta.font;
     const spacing = meta.spacing;
     const variant = meta.variant;
@@ -406,7 +860,8 @@ export function createTextMeasure(options = {}) {
     const sigKey = meta.enabled ? meta.key : null;
     const key = hostCacheKey(meta, host, styleTag, value, sampleFallback, lineHeight, textTransform);
     const cached = cache.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("node", "hits"); return cached; }
+    profiler.bump("node", "misses");
     // text-transform 改的是真正排版的文本（uppercase 更宽）：量与步进都用变换后的字符。
     const layoutText = transformText(value, style && style.textTransform);
     apply(font, spacing, variant);
@@ -571,6 +1026,9 @@ export function createTextMeasure(options = {}) {
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
     const meta = styleMetaOf(style || {});
+    if (newPathEnabled(host)) {
+      return advancesHostlessCached(style, text, node, options, meta, probeStyle, styleTag);
+    }
     const font = meta.font;
     const spacing = meta.spacing;
     const variant = meta.variant;
@@ -580,7 +1038,8 @@ export function createTextMeasure(options = {}) {
     const sigKey = meta.enabled ? meta.key : null;
     const key = hostCacheKey(meta, host, styleTag, value, "", "normal", textTransform, "adv|");
     const cached = cache.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("advances", "hits"); return cached; }
+    profiler.bump("advances", "misses");
     // 有真实元素时按**布局**量（与 measure 的宽度共用同一个 layoutRun）。
     // text-transform 改的是真正排版的文本：advances 必须量变换后的字符
     // （text-mechanics 的 .upper 漏了这一步，整行宽 164.83 而非 202.22，字形被压到 0.815 倍）。
@@ -743,7 +1202,11 @@ export function createTextMeasure(options = {}) {
       const wordSpacing = meta.wordSpacing;
       // 与 measure() 完全同构的外层缓存键：命中缓存时 measure 不触碰 probes，无需预取。
       const key = hostCacheKey(meta, host, styleTag, value, sampleFallback, lineHeight, textTransform);
-      if (cache.has(key)) continue;
+      if (newPathEnabled(host) && meta.enabled) {
+        const reg = fontRegistry.intern(meta.sig);
+        const sampleKey = lineHeight + "\u0000" + sampleFallback + "\u0000" + (probeStyle ? "1" : "0") + "\u0000" + styleTag + "\u0000" + value;
+        if (shapingCache.node.has(reg.id, sampleKey)) continue;
+      } else if (cache.has(key)) continue;
       const sample = value.trim() ? value : sampleFallback;
       const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + sample;
       const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + lineHeight + "|" + sample;
@@ -787,12 +1250,18 @@ export function createTextMeasure(options = {}) {
       diag.batchLayouts = (diag.batchLayouts || 0) + layouts;
       diag.batchFallbacks = (diag.batchFallbacks || 0) + fallbacks;
     });
+    profiler.bump("probe", "batchCalls", 1);
+    profiler.bump("probe", "batchItems", doneItems);
+    profiler.bump("probe", "batchLayouts", layouts);
+    profiler.bump("probe", "fallbacks", fallbacks);
+    profiler.bump("probe", "misses", doneItems);
     return doneItems;
   };
 
   const fontSignatureOf = (style) => {
     const signature = canonicalFontSignatureOf(style || {});
     const record = fontRegistry.intern(signature);
+    profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
     return {
       id: record.id,
       fontSigId: record.id,
@@ -809,18 +1278,25 @@ export function createTextMeasure(options = {}) {
       fontSchemaRev: FONT_SIGNATURE_SCHEMA_REV,
     };
   };
+  profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
   return {
     measure,
     advances,
     fontOf,
     prefetchProbes,
+    preloadRuns,
+    preloadGlyphAdvances,
     fontSignatureOf,
+    profiler,
+    shapingCache,
+    get cache() { return shapingCache; },
+    cacheStats() { return shapingCache.stats(); },
     getMetricsRev() { return metricsRev; },
     getFontMetricsRev() { return fontMetricsRev; },
     getMeasureSchemaRev() { return MEASURE_SCHEMA_REV; },
     invalidateFontMetrics(reason) {
       cache.clear();
-      probes.clear();
+      shapingCache.clear();
       fontMetricsCache.clear();
       lastVariantKey = null;
       return bumpMetricsRev(reason == null ? "invalidate" : reason);
@@ -832,7 +1308,7 @@ export function createTextMeasure(options = {}) {
     },
     clear() {
       cache.clear();
-      probes.clear();
+      shapingCache.clear();
       fontMetricsCache.clear();
       lastVariantKey = null;
       bumpMetricsRev("clear");
