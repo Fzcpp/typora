@@ -934,3 +934,179 @@ fn measure_pass_skips_out_of_flow_but_final_oracle_stays_bit_exact() {
     let oracle2 = oracle_snapshot("measure_abs_oracle_delta", vp, &styles2, &texts2, &nodes2);
     assert_snapshot_matches_oracle(&snap, &oracle2, "measure abs delta oracle");
 }
+
+#[test]
+fn batch_insert_same_parent_matches_oracle() {
+    let tree = "d2_batch_same_parent";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    let mut snap = Snapshot::from_full(&full);
+    // 同帧向 card(2) 插入 3 个 leaf，order 乱序 2,0,1；既有子盒 order 0,1,2 并列时按 node_id 稳定排序。
+    let n10 = NodeSpec::plain(10, Some(2), 2, 3, 1);
+    let n11 = NodeSpec::plain(11, Some(2), 0, 3, 1);
+    let n12 = NodeSpec::plain(12, Some(2), 1, 3, 1);
+    let ops = vec![
+        delta_op(0x02, |w| n10.write(w)),
+        delta_op(0x02, |w| n11.write(w)),
+        delta_op(0x02, |w| n12.write(w)),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stats.invalidated, 5, "脏集 = card/body 祖先链 ∪ 3 个新子盒");
+    assert!(out.removed.is_empty());
+    let y = |id: u32| f32::from_bits(out.boxes.iter().find(|b| b.id == id).unwrap().rect[1]);
+    assert!(y(11) < y(12) && y(12) < y(10), "乱序插入后三子应按 order 排列: y11={} y12={} y10={}", y(11), y(12), y(10));
+    snap.apply(&out);
+    let mut nodes = scene_nodes();
+    nodes.extend([n10, n11, n12]);
+    let oracle = oracle_snapshot("d2_batch_same_parent_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle, "batch same parent");
+}
+
+#[test]
+fn batch_insert_two_leaves_shared_ancestor_early_stop() {
+    let tree = "d2_batch_two_leaves";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    let mut snap = Snapshot::from_full(&full);
+    let n10 = NodeSpec::plain(10, Some(2), 3, 3, 1);
+    let n11 = NodeSpec::plain(11, Some(2), 4, 3, 1);
+    let ops = vec![
+        delta_op(0x02, |w| n10.write(w)),
+        delta_op(0x02, |w| n11.write(w)),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stats.invalidated, 4, "两叶共享祖先只计一次: body/card/2 新叶");
+    assert!(out.stats.cache_hits >= 2, "干净兄弟 leaf3/leaf4 边界应命中缓存: {:?}", out.stats);
+    snap.apply(&out);
+    let mut nodes = scene_nodes();
+    nodes.push(n10);
+    nodes.push(n11);
+    let oracle = oracle_snapshot("d2_batch_two_leaves_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle, "two leaves early stop");
+}
+
+#[test]
+fn dirty_ancestor_invariant_survives_remove_move_reset() {
+    let tree = "d2_dirty_invariant";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    let mut snap = Snapshot::from_full(&full);
+    let mut nodes = scene_nodes();
+
+    // 1) 删 leaf4：Remove 路径 dirty.remove 清理被删槽位。
+    let removed = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &[delta_op(0x03, |w| { w.varint(4); })])));
+    assert_eq!(removed.status, 0);
+    assert_eq!(removed.removed, vec![4]);
+    snap.apply(&removed);
+    nodes.retain(|n| n.id != 4);
+    let oracle1 = oracle_snapshot("d2_dirty_invariant_o1", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle1, "after remove");
+
+    // 2) Move leaf3 到 body：测试 move 后旧/新父级早停。
+    let moved = decode(&step(&delta_frame(tree, 3, (640.0, 480.0), &[delta_op(0x04, |w| { w.varint(3); w.varint(1); w.varint(1); })])));
+    assert_eq!(moved.status, 0);
+    snap.apply(&moved);
+    nodes.iter_mut().find(|n| n.id == 3).unwrap().parent = Some(1);
+    nodes.iter_mut().find(|n| n.id == 3).unwrap().order = 1;
+    let oracle2 = oracle_snapshot("d2_dirty_invariant_o2", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle2, "after move");
+
+    // 3) 插新叶到 card：验证删/移后祖先脏不变式下 invalidated 仍精确。
+    let n10 = NodeSpec::plain(10, Some(2), 1, 3, 1);
+    let ins = decode(&step(&delta_frame(tree, 4, (640.0, 480.0), &[delta_op(0x02, |w| n10.write(w))])));
+    assert_eq!(ins.status, 0);
+    assert_eq!(ins.stats.invalidated, 3, "插新叶: card/body + 新叶");
+    snap.apply(&ins);
+    nodes.push(n10);
+    let oracle3 = oracle_snapshot("d2_dirty_invariant_o3", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle3, "after insert");
+
+    // 4) Reset 清空（dirty 清空）→ 空 Delta 被拒 → 同 key Full 重建 → 再插新叶。
+    let reset = decode(&step(&delta_frame(tree, 5, (640.0, 480.0), &[delta_op(0x0B, |_| {})])));
+    assert_eq!(reset.status, 0);
+    assert!(reset.boxes.is_empty() && reset.lines.is_empty());
+    assert_eq!(decode(&step(&delta_frame(tree, 6, (640.0, 480.0), &[]))).status, 2, "Reset 后下一帧必须 Full");
+    let rebuilt = decode(&step(&full_frame(tree, 7, (640.0, 480.0), &[1], &scene_styles(), &scene_texts(), &nodes)));
+    assert_eq!(rebuilt.status, 0);
+    let mut snap2 = Snapshot::from_full(&rebuilt);
+    let oracle4 = oracle_snapshot("d2_dirty_invariant_o4", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap2, &oracle4, "rebuild after reset");
+    let n11 = NodeSpec::plain(11, Some(2), 2, 3, 1);
+    let ins2 = decode(&step(&delta_frame(tree, 8, (640.0, 480.0), &[delta_op(0x02, |w| n11.write(w))])));
+    assert_eq!(ins2.status, 0);
+    assert_eq!(ins2.stats.invalidated, 3, "Reset 后插叶: card/body + 新叶");
+    snap2.apply(&ins2);
+    let mut nodes2 = nodes.clone();
+    nodes2.push(n11);
+    let oracle5 = oracle_snapshot("d2_dirty_invariant_o5", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes2);
+    assert_snapshot_matches_oracle(&snap2, &oracle5, "post reset insert");
+}
+
+#[test]
+fn batch_insert_then_remove_same_frame_matches_oracle() {
+    let tree = "d2_batch_insert_remove";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    let mut snap = Snapshot::from_full(&full);
+    let n10 = NodeSpec::plain(10, Some(2), 3, 3, 1);
+    let n11 = NodeSpec::plain(11, Some(10), 0, 3, 1);
+    let n12 = NodeSpec::plain(12, Some(2), 1, 3, 1);
+    let ops = vec![
+        delta_op(0x02, |w| n10.write(w)),
+        delta_op(0x02, |w| n11.write(w)),
+        delta_op(0x03, |w| { w.varint(4); }),
+        delta_op(0x02, |w| n12.write(w)),
+        delta_op(0x03, |w| { w.varint(10); }),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert_eq!(out.removed, vec![4, 10, 11], "同帧插删：被删兄弟 4 与被删插入子树 10/11");
+    assert_eq!(out.stats.invalidated, 3, "被删插入槽从脏集清出，仅剩 body/card/新叶12");
+    snap.apply(&out);
+    let mut nodes = scene_nodes();
+    nodes.retain(|n| n.id != 4);
+    nodes.push(n12);
+    let oracle = oracle_snapshot("d2_batch_insert_remove_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle, "batch insert remove");
+}
+
+#[test]
+fn batch_insert_midframe_error_rolls_back_exact() {
+    let tree = "d2_batch_rollback";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    let n10 = NodeSpec::plain(10, Some(2), 3, 3, 1);
+    let n11 = NodeSpec::plain(11, Some(10), 0, 3, 1);
+    let n12 = NodeSpec::plain(12, None, 1, 3, 1);
+    let bad = NodeSpec::plain(13, Some(2), 5, 99, 1);
+    let ops = vec![
+        delta_op(0x02, |w| n10.write(w)),
+        delta_op(0x02, |w| n11.write(w)),
+        delta_op(0x02, |w| n12.write(w)),
+        delta_op(0x02, |w| bad.write(w)),
+    ];
+    let failed = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(failed.status, 2, "第 4 插引用未知样式 -> protocol_error");
+    assert!(failed.boxes.is_empty() && failed.lines.is_empty());
+    assert_eq!(decode(&step(&delta_frame(tree, 3, (640.0, 480.0), &[]))).status, 2, "错误后 awaiting_full");
+    // 原 payload Full 自愈：slots/children/roots/high_water/dirty 全量回滚，且 NodeId 10..13 未留下墓碑。
+    let healed = decode(&step(&full_frame(tree, 4, (640.0, 480.0), &[1], &scene_styles(), &scene_texts(), &scene_nodes())));
+    assert_eq!(healed.status, 0, "Full 自愈");
+    assert_eq!(healed.boxes, full.boxes, "回滚后 Full 盒与初始 Full bit 相等");
+    assert_eq!(healed.lines, full.lines, "回滚后 Full 行盒与初始相同");
+    let snap = Snapshot::from_full(&healed);
+    let oracle = oracle_snapshot("d2_batch_rollback_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &scene_nodes());
+    assert_snapshot_matches_oracle(&snap, &oracle, "batch rollback heal");
+    // 回滚后仍可插入先前失败帧使用过的新 NodeId（high_water 已恢复）。
+    let n10b = NodeSpec::plain(10, Some(2), 3, 3, 1);
+    let after = decode(&step(&delta_frame(tree, 5, (640.0, 480.0), &[delta_op(0x02, |w| n10b.write(w))])));
+    assert_eq!(after.status, 0, "回滚后新 NodeId 可再次插入");
+    let mut snap2 = snap;
+    snap2.apply(&after);
+    let mut nodes = scene_nodes();
+    nodes.push(n10b);
+    let oracle2 = oracle_snapshot("d2_batch_rollback_oracle2", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap2, &oracle2, "post rollback insert");
+}

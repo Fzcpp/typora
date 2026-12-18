@@ -185,6 +185,35 @@ fn sort_roots(slots: &[Option<NodeSlot>], roots: &mut Vec<usize>) {
     });
 }
 
+/// 帧内批量插入的延迟排序集合：同帧插入同一 parent 的多个子盒只在帧末排序一次；
+/// 根插入只标记一次，帧末统一 sort_roots。回滚路径仍按 Undo 各自恢复并排序。
+#[derive(Default)]
+struct PendingSorts {
+    parents: Vec<usize>,
+    roots: bool,
+}
+
+impl PendingSorts {
+    fn note_insert(&mut self, parent: Option<usize>) {
+        match parent {
+            Some(slot) => self.parents.push(slot),
+            None => self.roots = true,
+        }
+    }
+
+    fn flush(self, session: &mut V2Session) {
+        let mut parents = self.parents;
+        parents.sort_unstable();
+        parents.dedup();
+        for parent in parents {
+            sort_children_of(&mut session.slots, parent);
+        }
+        if self.roots {
+            sort_roots(&session.slots, &mut session.roots);
+        }
+    }
+}
+
 impl V2Session {
     fn mark_dirty_with_ancestors(&mut self, slot: usize) {
         let mut cursor = Some(slot);
@@ -196,6 +225,26 @@ impl V2Session {
                 Some(node) => node.parent,
                 None => break,
             };
+            if self.dirty.contains(&current) {
+                // 脏⇒祖先脏不变式：当前节点已在脏集中即意味着其祖先链均已标脏，提前结束。
+                #[cfg(debug_assertions)]
+                {
+                    let mut ancestor = parent;
+                    let mut steps = 0usize;
+                    while let Some(ancestor_slot) = ancestor {
+                        debug_assert!(
+                            self.dirty.contains(&ancestor_slot),
+                            "dirty ancestor invariant violated: slot {current} is dirty but ancestor {ancestor_slot} is clean"
+                        );
+                        steps += 1;
+                        if steps > self.slots.len() { break; }
+                        ancestor = self.slots.get(ancestor_slot)
+                            .and_then(|entry| entry.as_ref())
+                            .and_then(|node| node.parent);
+                    }
+                }
+                break;
+            }
             self.dirty.insert(current);
             cursor = parent;
         }
@@ -203,6 +252,9 @@ impl V2Session {
 
     fn mark_dirty_subtree(&mut self, slot: usize) {
         if self.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() { return; }
+        // 先标记祖先链（早期退出依赖脏⇒祖先脏不变式），再标记整棵子树；
+        // 子树内节点的祖先要么在子树路径上、要么是 slot 的祖先，不变式保持成立。
+        self.mark_dirty_with_ancestors(slot);
         let mut stack = vec![slot];
         let mut seen: HashSet<usize> = HashSet::new();
         while let Some(current) = stack.pop() {
@@ -213,7 +265,6 @@ impl V2Session {
             };
             for kid in kids { stack.push(kid); }
         }
-        self.mark_dirty_with_ancestors(slot);
     }
 
     fn mark_subtree_output(&mut self, slot: usize) {
@@ -1313,16 +1364,22 @@ fn apply_delta(
         session.awaiting_full = true;
         return Ok(header_viewport);
     }
+    let ops_count_usize = ops_count as usize;
+    journal.reserve(ops_count_usize);
+    validation.slots.reserve(ops_count_usize);
+    let mut pending_sorts = PendingSorts::default();
+    pending_sorts.parents.reserve(ops_count_usize);
     let mut viewport = header_viewport;
     let mut frame_mark_nodes: HashSet<usize> = HashSet::new();
     let mut frame_mark_templates: HashSet<u32> = HashSet::new();
-    apply_delta_op(session, first_op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, journal, validation)?;
+    apply_delta_op(session, first_op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, &mut pending_sorts, journal, validation)?;
     for _ in 1..ops_count {
         let op = r.u8()?;
         if op == 0x0B { return Err(()); }
-        apply_delta_op(session, op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, journal, validation)?;
+        apply_delta_op(session, op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, &mut pending_sorts, journal, validation)?;
     }
     if r.remaining() != 0 { return Err(()); }
+    pending_sorts.flush(session);
     Ok(viewport)
 }
 
@@ -1335,6 +1392,7 @@ fn apply_delta_op(
     typed_style: bool,
     frame_mark_nodes: &mut HashSet<usize>,
     frame_mark_templates: &mut HashSet<u32>,
+    pending_sorts: &mut PendingSorts,
     journal: &mut Vec<Undo>,
     validation: &mut DeltaValidation,
 ) -> Result<(), ()> {
@@ -1391,13 +1449,13 @@ fn apply_delta_op(
                     if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
                         parent_node.children.push(slot_index);
                     }
-                    sort_children_of(&mut session.slots, parent);
+                    pending_sorts.note_insert(Some(parent));
                     session.mark_dirty_with_ancestors(parent);
                     session.mark_dirty_with_ancestors(slot_index);
                 }
                 None => {
                     session.roots.push(slot_index);
-                    sort_roots(&session.slots, &mut session.roots);
+                    pending_sorts.note_insert(None);
                     session.mark_dirty_with_ancestors(slot_index);
                     session.mark_all_dirty();
                 }
