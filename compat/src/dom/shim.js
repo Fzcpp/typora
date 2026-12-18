@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay, resolvedFontPxOf
+  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay, resolvedFontPxOf, recordViewportInvalidation
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -1151,12 +1151,17 @@ export function installDomShim(platform, root, options = {}) {
 
   /** Update the live viewport (called by the runtime on platform resize). */
   const setViewport = (viewport = {}) => {
+    const prevWidth = live.width;
+    const prevHeight = live.height;
+    const prevPixelRatio = live.pixelRatio;
     if (viewport.width != null) live.width = viewport.width;
     if (viewport.height != null) live.height = viewport.height;
     if (viewport.pixelRatio != null) live.pixelRatio = viewport.pixelRatio;
     if (viewport.reducedMotion != null) mediaEnv.reducedMotion = viewport.reducedMotion === true;
     if (viewport.colorScheme != null) mediaEnv.colorScheme = String(viewport.colorScheme);
     const mediaChanged = setMediaEnvironment({ width: live.width, height: live.height }, mediaEnv);
+    const viewportChanged = mediaChanged || live.width !== prevWidth || live.height !== prevHeight || live.pixelRatio !== prevPixelRatio;
+    if (viewportChanged) recordViewportInvalidation(live.width, live.height, live.pixelRatio);
     if (mediaChanged && root) {
       // @media 命中集合变了：清整树计算样式缓存（含 html 祖先）并标布局源，下一帧按新环境重算/重排。
       try {
