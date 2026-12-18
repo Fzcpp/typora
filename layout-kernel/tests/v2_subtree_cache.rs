@@ -746,3 +746,42 @@ fn display_none_toggle_emits_zero_and_restored_changed_boxes_for_descendants() {
     let oracle_shown = oracle_snapshot("cache_display_shown_oracle", (640.0, 480.0), &styles, &scene_texts(), &nodes);
     assert_snapshot_matches_oracle(&snap, &oracle_shown, "display none show");
 }
+
+#[test]
+fn large_dirty_subtree_keeps_oracle_exact_after_skipped_store() {
+    let tree = "cache_large_dirty";
+    let mut styles = scene_styles();
+    styles.push((5, style_record(&style_pairs("leaf_wide"))));
+    let mut nodes = vec![
+        NodeSpec { tag: "body", ..NodeSpec::plain(1, None, 0, 1, 1) },
+        NodeSpec::plain(2, Some(1), 0, 2, 1),
+    ];
+    for order in 0..300u32 {
+        nodes.push(NodeSpec::plain(10 + order, Some(2), order, 3, 1));
+    }
+    let full = decode(&step(&full_frame(tree, 1, (640.0, 480.0), &[1], &styles, &scene_texts(), &nodes)));
+    assert_eq!(full.status, 0, "large full");
+    let mut snap = Snapshot::from_full(&full);
+
+    // card(2) 子树 >256 节点：Delta 使其 dirty 后跳过普通缓存快照，结果仍必须与 Full oracle 逐 bit 一致。
+    let ops = vec![
+        delta_op(0x09, |w| { w.varint(5); w.buf.extend_from_slice(&style_record(&style_pairs("leaf_wide"))); }),
+        delta_op(0x05, |w| { w.varint(12); w.varint(5); }),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0, "large delta 1");
+    assert!(out.stats.cache_misses >= 1, "dirty card/leaf 至少一次 miss");
+    snap.apply(&out);
+    nodes[4].style_id = 5; // node_id 12
+    let oracle = oracle_snapshot("cache_large_dirty_oracle1", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle, "large dirty delta 1");
+
+    // 后续帧继续改动另一个 leaf：上一帧被跳过的圈 card 快照不得留下陈旧变体。
+    let ops2 = vec![delta_op(0x05, |w| { w.varint(13); w.varint(5); })];
+    let out2 = decode(&step(&delta_frame(tree, 3, (640.0, 480.0), &ops2)));
+    assert_eq!(out2.status, 0, "large delta 2");
+    snap.apply(&out2);
+    nodes[5].style_id = 5; // node_id 13
+    let oracle2 = oracle_snapshot("cache_large_dirty_oracle2", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle2, "large dirty delta 2");
+}
