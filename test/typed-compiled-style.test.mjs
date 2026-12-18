@@ -112,8 +112,6 @@ async function freshCaptureKernel(options = {}) {
     memory: api.memory,
     alloc: (n) => api.alloc(n),
     result_ptr: () => api.result_ptr(),
-    layout_len: (p, l) => api.layout_len(p, l),
-    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
     kernel_step: (p, l) => {
       const input = new Uint8Array(api.memory.buffer, p, l).slice();
       const out = api.kernel_step(p, l);

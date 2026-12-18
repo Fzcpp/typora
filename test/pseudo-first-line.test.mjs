@@ -4,20 +4,13 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-function call(fnName, payload) {
-  const input = encoder.encode(JSON.stringify(payload));
-  const pointer = api.alloc(input.length);
-  new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-  const length = api[fnName](pointer, input.length);
-  return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
-}
+const kernel = createWasmKernel(api, { forceV2: true });
 
 // 与 #151 同几何的替身度量：基础 22px/32px（ascent 24），首行 36px/46px（ascent 37）。
 const probeCalls = [];
@@ -75,7 +68,7 @@ test('::first-line：首行按首行样式断行并撑起首行行盒，后续�
   assert.equal(textEntry.firstLine.advances.length, 59);
   assert.ok(probeCalls.some((callInfo) => callInfo.first && callInfo.text && callInfo.style.fontSize === '36px'), '首行度量应以 styleProbe 量首行样式');
 
-  const response = call('layout_len', request);
+  const response = kernel.layout(request);
   assert.ok(!response.error, response.error);
   applyBoxes(t.body, response);
   assert.deepEqual([t.lead.layout.x, t.lead.layout.y, t.lead.layout.w, t.lead.layout.h], [24, 24, 640, 110]);
@@ -95,7 +88,7 @@ test('::first-line：options.firstLineStyleOf 回调与节点字段等价；无�
     advances: stubAdvances,
     firstLineStyleOf: (target) => (target === t.lead ? firstStyle : null)
   });
-  const response = call('layout_len', request);
+  const response = kernel.layout(request);
   assert.ok(!response.error, response.error);
   applyBoxes(t.body, response);
   assert.deepEqual([t.lead.layout.x, t.lead.layout.y, t.lead.layout.w, t.lead.layout.h], [24, 24, 640, 110]);
@@ -105,7 +98,7 @@ test('::first-line：options.firstLineStyleOf 回调与节点字段等价；无�
   const plain = buildTree(false);
   const plainRequest = buildRequest(plain.body, { width: 800, height: 600 }, { measure: stubMeasure, advances: stubAdvances });
   assert.ok(!plainRequest.nodes.some((entry) => entry.firstLine), '无首行样式不发送 firstLine');
-  const plainResponse = call('layout_len', plainRequest);
+  const plainResponse = kernel.layout(plainRequest);
   applyBoxes(plain.body, plainResponse);
   assert.deepEqual([plain.lead.layout.x, plain.lead.layout.y, plain.lead.layout.w, plain.lead.layout.h], [24, 24, 640, 96]);
   assert.equal(plain.lead.lines.length, 3);

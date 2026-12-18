@@ -5,6 +5,7 @@
  *   - 默认 v1：__typoraKernelV2 未置 true 时全部走旧 JSON ABI（layout_len/layout_delta_len），行为与主线一致。
  *   - A2 臂：globalThis.__typoraKernelV2 === true 且 api.kernel_step 存在时走 v2 二进制帧。
  *   - 回退优先级：globalThis.__typoraDisableKernelV2 === true 强制 v1（高于 __typoraKernelV2）。
+ *   - 测试/工具显式 opt-in：createWasmKernel(api, { forceV2: true }) 实例级强制 v2 二进制帧（不读写上述全局开关）。
  *   - 状态 1(resync_needed)/2(protocol_error) 或输出不合法：同 tree_key/NodeId 自动发一次 Full 帧自愈；
  *     再次失败且 v1 可用则回退 v1 并记录（每实例经 console.warn 一次）。
  *
@@ -920,6 +921,7 @@ export function createWasmKernel(api, options = {}) {
     throw new Error("[typora-kernel-v2] 需要 wasm exports（alloc/result_ptr）");
   }
   const textRegistry = options && options.textRegistry && typeof options.textRegistry === "object" ? options.textRegistry : null;
+  const forceV2 = !!(options && options.forceV2 === true);
   const trees = new Map();
   let frameCounter = 0;
   let warnedFallback = false;
@@ -2060,7 +2062,7 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function layout(request, detail) {
-    if (isKernelV2Enabled() && typeof api.kernel_step === "function") {
+    if ((forceV2 || isKernelV2Enabled()) && typeof api.kernel_step === "function") {
       try {
         return layoutV2(request, detail);
       } catch (error) {
@@ -2075,18 +2077,20 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function layoutDeltaImpl(delta, detail) {
-    const wanted = isKernelV2Enabled() && typeof api.kernel_step === "function";
+    const wanted = (forceV2 || isKernelV2Enabled()) && typeof api.kernel_step === "function";
     if (!wanted) return layoutDeltaV1(delta, detail);
     const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
     const tree = trees.get(treeKey);
-    if (!tree || !tree.initialized) {
-      if (!(delta && delta.reset === true)) {
+    if (!forceV2) {
+      if (!tree || !tree.initialized) {
+        if (!(delta && delta.reset === true)) {
+          return layoutDeltaV1(delta, detail);
+        }
+      } else if (tree.forceV1) {
+        return layoutDeltaV1(delta, detail);
+      } else if (!isKernelV2Enabled()) {
         return layoutDeltaV1(delta, detail);
       }
-    } else if (tree.forceV1) {
-      return layoutDeltaV1(delta, detail);
-    } else if (!isKernelV2Enabled()) {
-      return layoutDeltaV1(delta, detail);
     }
     try {
       return layoutDeltaV2(delta, detail);

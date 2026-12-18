@@ -12,15 +12,40 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+function withoutGlobalProbe(fn) {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, '__typoraKernelV2Probe');
+  const saved = had ? globalThis.__typoraKernelV2Probe : undefined;
+  delete globalThis.__typoraKernelV2Probe;
+  try { return fn(); } finally {
+    if (had) globalThis.__typoraKernelV2Probe = saved;
+    else delete globalThis.__typoraKernelV2Probe;
+  }
+}
 
-function callJson(fnName, payload) {
-  const input = encoder.encode(JSON.stringify(payload));
-  const pointer = api.alloc(input.length);
-  new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-  const length = api[fnName](pointer, input.length);
-  return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
+let oracleFullSeq = 0;
+function oracleLayoutFull(request) {
+  return withoutGlobalProbe(() => {
+    const kernel = createWasmKernel(api, { forceV2: true });
+    return kernel.layout({ ...request, tree: 'oracle_full_' + (++oracleFullSeq) });
+  });
+}
+
+function legacyApiWith(overrides = {}) {
+  const wrapper = {};
+  for (const key of Object.keys(api)) {
+    if (key === 'kernel_step') continue;
+    wrapper[key] = api[key];
+  }
+  return Object.assign(wrapper, overrides);
+}
+
+function createLegacyOracleKernel(options = {}) {
+  const kernel = createWasmKernel(api, { ...options, forceV2: true });
+  return {
+    layout: (request, detail) => withoutGlobalProbe(() => kernel.layout(request, detail)),
+    layoutDelta: (delta, detail) => withoutGlobalProbe(() => kernel.layoutDelta(delta, detail)),
+    kernelV2Available: false,
+  };
 }
 
 const f32Scratch = new Float32Array(1);
@@ -143,28 +168,19 @@ function collectBoxes(root) {
 }
 
 const measureOptions = { measure, advances };
-const v1Kernel = {
-  layout: (request) => callJson('layout_len', request),
-  layoutDelta: (delta) => callJson('layout_delta_len', delta),
-};
 
 test('默认与回退开关走 v1 JSON 路径且不触碰 kernel_step', () => {
   resetGlobals();
   let kernelStepCalls = 0;
-  const wrappedApi = {
-    memory: api.memory,
-    alloc: (...args) => api.alloc(...args),
-    result_ptr: () => api.result_ptr(),
-    layout_len: (...args) => api.layout_len(...args),
-    layout_delta_len: (...args) => api.layout_delta_len(...args),
+  const wrappedApi = legacyApiWith({
     kernel_step: (...args) => { kernelStepCalls += 1; return api.kernel_step(...args); },
-  };
+  });
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
-  const expected = callJson('layout_len', request);
+  const expected = oracleLayoutFull(request);
   const kernel = createWasmKernel(wrappedApi);
   const actual = kernel.layout({ ...request, tree: 'js_flag_v1' });
-  assert.equal(kernelStepCalls, 0, '默认应走 layout_len');
+  assert.equal(kernelStepCalls, 0, '默认应走 v1 路径');
   assert.equal(globalThis.__typoraKernelV2Probe, undefined, '探针默认关不得创建全局对象');
   assertResponsesEqual(actual, expected, 'default v1');
 
@@ -177,11 +193,72 @@ test('默认与回退开关走 v1 JSON 路径且不触碰 kernel_step', () => {
   resetGlobals();
 });
 
-test('__typoraKernelV2=true 走 v2 Full 且与 v1 逐盒一致，探针按约定计数', () => {
+test('forceV2：实例级强制 v2 绕过全局开关且不写全局；默认实例仍 v1；Disable 优先级不变', () => {
   resetGlobals();
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
-  const reference = callJson('layout_len', request);
+  const expected = oracleLayoutFull(request);
+
+  // 默认实例仍走 v1：legacy wrapper 提供旧导出，仅用 kernel_step 计数证明未触碰 v2 传输。
+  let defaultStepCalls = 0;
+  const defaultApi = legacyApiWith({
+    kernel_step: (...args) => { defaultStepCalls += 1; return api.kernel_step(...args); },
+  });
+  const defaultKernel = createWasmKernel(defaultApi);
+  const defaultResponse = defaultKernel.layout({ ...request, tree: 'm1_default_v1' });
+  assert.equal(defaultStepCalls, 0, '默认实例仍走 v1，不触碰 kernel_step');
+  assertResponsesEqual(defaultResponse, expected, 'default v1 matches v2 full oracle');
+  assert.equal(globalThis.__typoraKernelV2, undefined, '默认实例不得写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '默认实例不得写 __typoraDisableKernelV2');
+
+  // forceV2 实例：不读全局开关、走 kernel_step（v2 Full），且不污染默认态。
+  let forceStepCalls = 0;
+  const forbiddenExportsCalled = [];
+  const allowedExports = new Set(['memory', 'alloc', 'result_ptr', 'kernel_step']);
+  const forceApi = new Proxy({
+    memory: api.memory,
+    alloc: (...args) => api.alloc(...args),
+    result_ptr: () => api.result_ptr(),
+    kernel_step: (...args) => { forceStepCalls += 1; return api.kernel_step(...args); },
+  }, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && !allowedExports.has(prop)) {
+        return (...args) => { forbiddenExportsCalled.push(prop); return api[prop](...args); };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  globalThis.__typoraKernelV2Probe = {};
+  const forceKernel = createWasmKernel(forceApi, { forceV2: true });
+  assert.equal(globalThis.__typoraKernelV2, undefined, 'forceV2 构造不得写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, undefined, 'forceV2 构造不得写 __typoraDisableKernelV2');
+  const forced = forceKernel.layout({ ...request, tree: 'm1_force_v2' });
+  assertResponsesEqual(forced, expected, 'forceV2 full');
+  assert.equal(forceStepCalls, 1, 'forceV2 必须经 kernel_step');
+  assert.deepEqual(forbiddenExportsCalled, [], 'forceV2 对旧 ABI 导出调用计数 0');
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  assert.equal(globalThis.__typoraKernelV2, undefined, 'forceV2 layout 调用不得写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, undefined, 'forceV2 layout 调用不得写 __typoraDisableKernelV2');
+
+  // Disable 优先级不变（高于 __typoraKernelV2）；forceV2 实例在 Disable 下仍经 kernel_step 且不改写全局。
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraDisableKernelV2 = true;
+  assert.equal(isKernelV2Enabled(), false, 'Disable 优先级高于 KernelV2');
+  const beforeCalls = forceStepCalls;
+  const forcedDisabled = forceKernel.layout({ ...request, tree: 'm1_force_v2_disabled' });
+  assert.equal(forceStepCalls, beforeCalls + 1, 'forceV2 在 Disable 下仍经 kernel_step');
+  assert.deepEqual(forbiddenExportsCalled, [], 'Disable 下 forceV2 对旧 ABI 导出调用计数仍为 0');
+  assert.equal(globalThis.__typoraKernelV2, true, 'forceV2 不得改写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, true, 'forceV2 不得改写 __typoraDisableKernelV2');
+  assertResponsesEqual(forcedDisabled, expected, 'forceV2 under disable');
+  resetGlobals();
+});
+
+test('__typoraKernelV2=true 走 v2 Full 与 oracle 逐盒一致，探针按约定计数', () => {
+  resetGlobals();
+  const tree = buildHudTree();
+  const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
+  const reference = oracleLayoutFull(request);
   globalThis.__typoraKernelV2 = true;
   const kernel = createWasmKernel(api);
   const first = kernel.layout({ ...request, tree: 'js_full_match' });
@@ -207,7 +284,7 @@ test('v2 Delta 路径：文本/样式/隐藏显示/结构增删改序/视口变�
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const v2Kernel = createWasmKernel(api);
-  const v1Backend = createRustBackend({ kernel: v1Kernel, ...measureOptions });
+  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
   const v1Tree = buildHudTree();
   const v2Tree = buildHudTree();
@@ -240,7 +317,7 @@ test('v2 Delta 路径：文本/样式/隐藏显示/结构增删改序/视口变�
 
   const v1Struct = buildStructTree();
   const v2Struct = buildStructTree();
-  const v1StructBackend = createRustBackend({ kernel: v1Kernel, ...measureOptions });
+  const v1StructBackend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2StructBackend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
   v1StructBackend.mount(v1Struct.body);
   v2StructBackend.mount(v2Struct.body);
@@ -276,7 +353,7 @@ test('附加字段变化触发 Full 自愈并保持逐盒一致', () => {
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const v2Kernel = createWasmKernel(api);
-  const v1Backend = createRustBackend({ kernel: v1Kernel, ...measureOptions });
+  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
   const v1Tree = buildStructTree();
   const v2Tree = buildStructTree();
@@ -305,12 +382,8 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   let corruptMode = 0; // 0 正常，1 仅破坏下一帧输出状态，2 持续破坏
-  const wrappedApi = {
-    memory: api.memory,
-    alloc: (...args) => api.alloc(...args),
-    result_ptr: () => api.result_ptr(),
-    layout_len: (...args) => api.layout_len(...args),
-    layout_delta_len: (...args) => api.layout_delta_len(...args),
+  // Stage M 仍保留 v1 fallback 语义（Stage J 改口径）：旧导出经 legacy wrapper 提供。
+  const wrappedApi = legacyApiWith({
     kernel_step: (pointer, length) => {
       const out = api.kernel_step(pointer, length);
       if (corruptMode !== 0) {
@@ -320,9 +393,9 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
       }
       return out;
     },
-  };
+  });
   const v2Kernel = createWasmKernel(wrappedApi);
-  const v1Backend = createRustBackend({ kernel: v1Kernel, ...measureOptions });
+  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
   const v1Tree = buildHudTree();
   const v2Tree = buildHudTree();
@@ -387,12 +460,12 @@ test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
   )) };
   const removed = kernel.layout({ ...requestRemoved, tree: 'js_lifecycle' });
   assert.equal(new Map(removed.nodes.map((node) => [node.path, node])).has('body/div[1]/div[1]'), false);
-  const v1Removed = callJson('layout_len', requestRemoved);
+  const v1Removed = oracleLayoutFull(requestRemoved);
   assertResponsesEqual(removed, v1Removed, 'removed full');
 
   const readdedRequest = { ...requestA, tree: 'js_lifecycle' };
   const readded = kernel.layout(readdedRequest);
-  const v1Readded = callJson('layout_len', { ...requestA });
+  const v1Readded = oracleLayoutFull(requestA);
   assertResponsesEqual(readded, v1Readded, 'readded full');
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 4, full: 4, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   resetGlobals();
@@ -446,8 +519,6 @@ test('decodedToResponse 不变量错误走 R5 结构化通道，不落入 v1 fal
     memory: api.memory,
     alloc: (...args) => api.alloc(...args),
     result_ptr: () => api.result_ptr(),
-    layout_len: (...args) => { v1FallbackCalls += 1; return api.layout_len(...args); },
-    layout_delta_len: (...args) => api.layout_delta_len(...args),
     kernel_step: (pointer, length) => {
       const out = api.kernel_step(pointer, length);
       if (corruptOnce) {
@@ -505,8 +576,6 @@ test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta
     memory: api.memory,
     alloc: (...args) => api.alloc(...args),
     result_ptr: () => api.result_ptr(),
-    layout_len: (...args) => { v1FallbackCalls += 1; return api.layout_len(...args); },
-    layout_delta_len: (...args) => api.layout_delta_len(...args),
     kernel_step: (pointer, length) => {
       const out = api.kernel_step(pointer, length);
       if (corruptNextDelta) {
@@ -615,8 +684,6 @@ test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle �
       memory: exp.memory,
       alloc: (...args) => exp.alloc(...args),
       result_ptr: () => exp.result_ptr(),
-      layout_len: (...args) => exp.layout_len(...args),
-      layout_delta_len: (...args) => exp.layout_delta_len(...args),
       kernel_step: (pointer, length) => {
         frames.push(Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length)));
         return exp.kernel_step(pointer, length);
@@ -873,7 +940,7 @@ test('Gate B ops-bundle：缓存复用与 metricsRev 变化/同路径重建后 v
   let metricsRev = 7;
   const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev });
   const v2Kernel = createWasmKernel(api, { textRegistry: registry, getMetricsRev: () => metricsRev });
-  const v1Backend = createRustBackend({ kernel: v1Kernel, ...measureOptions });
+  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
   const v1Tree = buildHudTree();
   const v2Tree = buildHudTree();

@@ -119,22 +119,13 @@ for (const id of cases) {
       const bytes = await fetch(typoraBase + "/layout-kernel/target/wasm32-unknown-unknown/release/layout_kernel.wasm").then((response) => response.arrayBuffer());
       const { instance } = await WebAssembly.instantiate(bytes, {});
       const api = instance.exports;
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      const kernel = {
-        layout(request) {
-          const input = encoder.encode(JSON.stringify(request));
-          const pointer = api.alloc(input.length);
-          new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-          const length = api.layout_len(pointer, input.length);
-          return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
-        }
-      };
+      const { createWasmKernel } = await import(typoraBase + "/src/layout/wasm-kernel.js");
+      const wasmKernel = createWasmKernel(api, { forceV2: true });
       const request = buildRequest(rootNode, viewport, {
         measure: (style, text, node, options) => measure.measure(style, text, node, options),
         advances: (style, text) => measure.advances(style, text)
       });
-      const response = kernel.layout(request);
+      const response = wasmKernel.layout({ ...request, tree: "runtime-cascade" });
       applyBoxes(rootNode, response);
       const out = [];
       const walk = (node, nodePath) => {
