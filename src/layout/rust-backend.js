@@ -16,7 +16,7 @@
 
 import { evaluateMath, isMathExpression } from '../../compat/src/css/values.js';
 import { svgIntrinsicOf, layoutSvgChildBoxes } from '../page/svg-markup.js';
-import { isKernelV2Enabled } from './wasm-kernel.js';
+import { isKernelV2Enabled, bumpKernelV2Probe } from './wasm-kernel.js';
 
 const TEXT_TAGS = new Set(['#text']);
 
@@ -538,6 +538,7 @@ export function buildRequest(root, viewport, options = {}) {
     let sig = null;
     if (delta) {
       delta.visited.add(path);
+      bumpKernelV2Probe('sigVisits');
       sig = {
         rawStyle,
         firstStyle: rawFirst || null,
@@ -990,6 +991,7 @@ export function buildRequest(root, viewport, options = {}) {
       let sig = null;
       if (delta) {
         delta.visited.add(path);
+        bumpKernelV2Probe('sigVisits');
         sig = {
           rawStyle,
           firstStyle: rawFirst || null,

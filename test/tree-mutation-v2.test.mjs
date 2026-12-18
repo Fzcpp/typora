@@ -8,7 +8,7 @@ import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 import { createV2MetricsRevisionController } from '../src/page/boot.js';
 import { createRustBackend, buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
 import {
-  UINode, layoutStyleOf, TreeMutationObserver, setActiveRules, setActivePseudoRules,
+  UINode, layoutStyleOf, TreeMutationObserver, setActiveRules, setActivePseudoRules, setActiveVariables,
   setTextWidthHook, takeInvalidations, pendingInvalidationCount, recordViewportInvalidation,
 } from '../compat/src/ui/tree.js';
 import { installDomShim } from '../compat/src/dom/shim.js';
@@ -339,7 +339,7 @@ test('v2 observer 四类写入口 → 增量 op → 只含变化盒，与 Full o
   const mirror = buildTree();
   const viewport = { width: 800, height: 600 };
   backend.compute(viewport);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 });
   assert.ok(Number.isInteger(tree.body._nodeId) && tree.body._nodeId > 0);
   const staticId = tree.staticBox._nodeId;
   const labelId = tree.label._nodeId;
@@ -823,6 +823,147 @@ test('v2 observer 整批重渲染手牌：孙子节点随祖先子树清除，�
     resetGlobals();
     setActiveRules([]);
     setActivePseudoRules([]);
+    TreeMutationObserver.reset();
+  }
+});
+
+// P0-2：--p 只参与 ::after 的 transform: scaleX(...)（纯绘制），每帧写入不得驱动
+// observer 内核失效、TextBatch 或 kernel_step；布局变量仍须正常触发增量。
+// 同时验证 sigVisits 独立探针在 v2 observer 路径严格为 0。
+test('v2 observer 纯绘制 CSS 变量不触发失效：clean 帧 0 TextBatch/0 kernel_step/sigVisits=0', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  globalThis.__typoraLayoutTrace = [];
+  const css = compileCSS([
+    '.bar i::after { content: ""; transform: scaleX(var(--p, 0)); }',
+    '.box { width: var(--w, 20px); }',
+    '.t { transform: var(--t); }'
+  ].join(' '));
+  setActiveRules(css.rules);
+  setActivePseudoRules(css.pseudoRules);
+  setActiveVariables({});
+  TreeMutationObserver.reset();
+  const body = new UINode('body');
+  body.style.width = '800px';
+  body.style.fontSize = '14px';
+  body.style.lineHeight = '20px';
+  const barWrap = new UINode('div');
+  barWrap.classList.add('bar');
+  barWrap.style.display = 'block';
+  const bar = new UINode('i');
+  bar.style.display = 'block';
+  bar.style.width = '160px';
+  bar.style.height = '10px';
+  barWrap.appendChild(bar);
+  body.appendChild(barWrap);
+  const box = new UINode('div');
+  box.classList.add('box');
+  box.style.display = 'block';
+  box.appendChild(textNode('x'));
+  body.appendChild(box);
+  const t = new UINode('div');
+  t.classList.add('t');
+  t.style.display = 'block';
+  t.style.width = '100px';
+  t.style.height = '30px';
+  body.appendChild(t);
+  const viewport = { width: 800, height: 600 };
+  const counts = { batches: 0, requests: 0 };
+  const textBatchStub = {
+    createBatch() {
+      counts.batches += 1;
+      const applies = [];
+      let requests = 0;
+      return {
+        request(style, text, node, opts) {
+          requests += 1;
+          counts.requests += 1;
+          return { result: { metrics: measure(style, text, node, opts), advances: advances(style, text, node, opts) } };
+        },
+        addApply(fn) { applies.push(fn); },
+        finalize() {
+          for (const fn of applies) fn();
+          return { source: 'text-batch', requests, uniqueRequests: requests, preloadHits: 0, beginCalls: 0, beginHits: 0, misses: 0, prefetchCalls: 0, finalizeCalls: 0 };
+        },
+      };
+    },
+  };
+  const kernel = createWasmKernel(api);
+  const backend = createRustBackend({ kernel, measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver, textBatch: textBatchStub });
+  backend.mount(body);
+  try {
+    backend.compute(viewport);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.sigVisits, 0, 'v2 observer Full 不得做 JS 签名遍历');
+    const before = {
+      frames: globalThis.__typoraKernelV2Probe.frames,
+      delta: globalThis.__typoraKernelV2Probe.delta,
+      batches: counts.batches,
+      requests: counts.requests,
+      trace: globalThis.__typoraLayoutTrace.length,
+    };
+
+    // 连续两帧写纯绘制 --p：不得留下 observer 记录，也不得创建 batch / kernel / trace。
+    bar.style.setProperty('--p', '0.35');
+    assert.equal(pendingInvalidationCount(), 0, '纯绘制 --p 写入不得产生 observer 记录');
+    backend.compute(viewport);
+    bar.style.setProperty('--p', '0.9');
+    assert.equal(pendingInvalidationCount(), 0, '重复写 --p 仍不得产生 observer 记录');
+    backend.compute(viewport);
+    assert.equal(counts.batches, before.batches, 'clean 帧 0 TextBatch batch');
+    assert.equal(counts.requests, before.requests, 'clean 帧 0 TextBatch request');
+    assert.equal(globalThis.__typoraKernelV2Probe.frames, before.frames, 'clean 帧 0 kernel_step');
+    assert.equal(globalThis.__typoraKernelV2Probe.delta, before.delta, 'clean 帧不得发 delta');
+    assert.equal(globalThis.__typoraLayoutTrace.length, before.trace, 'clean 帧不得写 layout trace');
+    assert.equal(globalThis.__typoraKernelV2Probe.sigVisits, 0, 'clean 帧 sigVisits 严格 0');
+
+    // 布局相关变量 --w 仍必须记录并更新几何。
+    box.style.setProperty('--w', '180px');
+    assert.ok(pendingInvalidationCount() > 0, '布局变量 --w 写入必须产生 observer 记录');
+    backend.compute(viewport);
+    assert.equal(globalThis.__typoraKernelV2Probe.delta, before.delta + 1, '--w 应走一帧 delta');
+    assert.equal(Math.round(box.layout.w), 180, '--w 必须驱动宽度更新');
+    assert.equal(globalThis.__typoraKernelV2Probe.sigVisits, 0, 'v2 observer delta 仍不得做 JS 签名遍历');
+    const oracle = new UINode('body');
+    oracle.style.width = '800px';
+    oracle.style.fontSize = '14px';
+    oracle.style.lineHeight = '20px';
+    const oracleBarWrap = new UINode('div');
+    oracleBarWrap.classList.add('bar');
+    oracleBarWrap.style.display = 'block';
+    const oracleBar = new UINode('i');
+    oracleBar.style.display = 'block';
+    oracleBar.style.width = '160px';
+    oracleBar.style.height = '10px';
+    oracleBar.style.setProperty('--p', '0.9');
+    oracleBarWrap.appendChild(oracleBar);
+    oracle.appendChild(oracleBarWrap);
+    const oracleBox = new UINode('div');
+    oracleBox.classList.add('box');
+    oracleBox.style.display = 'block';
+    oracleBox.appendChild(textNode('x'));
+    oracleBox.style.setProperty('--w', '180px');
+    oracle.appendChild(oracleBox);
+    const oracleT = new UINode('div');
+    oracleT.classList.add('t');
+    oracleT.style.display = 'block';
+    oracleT.style.width = '100px';
+    oracleT.style.height = '30px';
+    oracle.appendChild(oracleT);
+    applyBoxes(oracle, callJson('layout_len', buildRequest(oracle, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    assertSameState(collectState(body), collectState(oracle), 'var layout delta');
+
+    // transform 值本身是裸 var() 时可能切换 none/函数列表（包含块），仍按布局相关记录。
+    t.style.setProperty('--t', 'none');
+    assert.ok(pendingInvalidationCount() > 0, '裸 transform var 可能翻转 transformContainingBlock，必须记录');
+    resetGlobals();
+  } finally {
+    resetGlobals();
+    delete globalThis.__typoraLayoutTrace;
+    setActiveRules([]);
+    setActivePseudoRules([]);
+    setActiveVariables({});
     TreeMutationObserver.reset();
   }
 });

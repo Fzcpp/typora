@@ -81,7 +81,7 @@ function probeForBump() {
   let probe = globalThis.__typoraKernelV2Probe;
   if (!probe) return null;
   if (probe === true) {
-    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0 };
+    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 };
     globalThis.__typoraKernelV2Probe = probe;
     return probe;
   }
@@ -93,15 +93,22 @@ function probeForBump() {
       probe.resync = 0;
       probe.protocol_error = 0;
     }
+    if (!("sigVisits" in probe)) probe.sigVisits = 0;
     return probe;
   }
   return null;
 }
 
-function probeBump(name) {
+export function bumpKernelV2Probe(name, amount = 1) {
   const probe = probeForBump();
-  if (!probe) return;
-  probe[name] = (Number(probe[name]) || 0) + 1;
+  if (!probe) return 0;
+  const next = (Number(probe[name]) || 0) + amount;
+  probe[name] = next;
+  return next;
+}
+
+function probeBump(name) {
+  bumpKernelV2Probe(name);
 }
 
 class ByteWriter {
