@@ -81,7 +81,7 @@ function probeForBump() {
   let probe = globalThis.__typoraKernelV2Probe;
   if (!probe) return null;
   if (probe === true) {
-    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 };
+    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 };
     globalThis.__typoraKernelV2Probe = probe;
     return probe;
   }
@@ -95,6 +95,7 @@ function probeForBump() {
     }
     if (!("sigVisits" in probe)) probe.sigVisits = 0;
     if (!("fallbackCount" in probe)) probe.fallbackCount = 0;
+    if (!("decodeErrors" in probe)) probe.decodeErrors = 0;
     return probe;
   }
   return null;
@@ -1090,13 +1091,13 @@ export function createWasmKernel(api, options = {}) {
 
   function resolveInlineId(tree, path) {
     const id = tree.pathToId.get(path);
-    if (id === undefined) throw new Error("[typora-kernel-v2] missing node id for inline path " + String(path));
+    if (id === undefined) throw invariantError("state_invariant", "missing node id for inline path " + String(path));
     return id;
   }
 
   function prepareNodePayload(tree, node) {
     const id = tree.pathToId.get(node.path);
-    if (id === undefined) throw new Error("[typora-kernel-v2] missing node id for " + String(node.path));
+    if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
     const nodeStyle = node.style || {};
     const styleSig = styleSignature(nodeStyle);
     const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig);
@@ -1114,7 +1115,7 @@ export function createWasmKernel(api, options = {}) {
     const bundleKey = interned.bundleKey;
     const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
     if (node.parent != null && parentId === undefined) {
-      throw new Error("[typora-kernel-v2] missing parent node id for " + String(node.parent));
+      throw invariantError("state_invariant", "missing parent node id for " + String(node.parent));
     }
     const intrinsic = Array.isArray(node.intrinsic) && node.intrinsic.length >= 2
       ? [f32Of(node.intrinsic[0]), f32Of(node.intrinsic[1])]
@@ -1261,6 +1262,15 @@ export function createWasmKernel(api, options = {}) {
     warnedFallback = true;
     try {
       console.warn("[typora-kernel-v2] v2 内核连续协议错误，回退 v1: " + String(error && error.message ? error.message : error));
+    } catch { /* ignore */ }
+  }
+
+  let warnedStepFailure = false;
+  function logStepFailure(error) {
+    if (warnedStepFailure) return;
+    warnedStepFailure = true;
+    try {
+      console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
     } catch { /* ignore */ }
   }
 
@@ -1440,12 +1450,17 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function decodedToResponseTimed(tree, decoded, detail) {
-    if (!detail) return decodedToResponse(tree, decoded);
-    const started = now();
+    const started = detail ? now() : 0;
     try {
       return decodedToResponse(tree, decoded);
+    } catch (error) {
+      if (error && error.kind === "decode_invariant") {
+        probeBump("decodeErrors");
+        if (detail) detail.decodeErrors = (detail.decodeErrors || 0) + 1;
+      }
+      throw error;
     } finally {
-      detail.materializeMs = (detail.materializeMs || 0) + (now() - started);
+      if (detail) detail.materializeMs = (detail.materializeMs || 0) + (now() - started);
     }
   }
 
@@ -1675,7 +1690,7 @@ export function createWasmKernel(api, options = {}) {
     for (const node of sortedNew) {
       const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
       if (node.parent != null && parentId === undefined) {
-        throw new Error("[typora-kernel-v2] new node missing parent " + String(node.parent));
+        throw invariantError("state_invariant", "new node missing parent " + String(node.parent));
       }
       const prepared = prepareNodePayload(tree, node);
       ensureStyleOp(prepared.record.styleId);
@@ -1884,11 +1899,9 @@ export function createWasmKernel(api, options = {}) {
         return layoutV2(request, detail);
       } catch (error) {
         if (error && error.needsFullRebuild === true) throw error;
-probeBump("fallbackCount");
+        probeBump("fallbackCount");
         if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
-        try {
-          console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
-        } catch { /* ignore */ }
+        logStepFailure(error);
         return remapV1RequestResponsePaths(request && request.nodes, v1JsonStep("layout_len", request, detail));
       }
     }
@@ -1913,11 +1926,9 @@ probeBump("fallbackCount");
       return layoutDeltaV2(delta, detail);
     } catch (error) {
       if (error && error.needsFullRebuild === true) throw error;
-probeBump("fallbackCount");
+      probeBump("fallbackCount");
       if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
-      try {
-        console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
-      } catch { /* ignore */ }
+      logStepFailure(error);
       const t = treeFor(treeKey);
       t.v2Used = true;
       applyDeltaToLiveNodes(t, delta);

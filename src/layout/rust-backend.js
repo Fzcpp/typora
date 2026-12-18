@@ -1522,7 +1522,30 @@ function kernelTimingTraceFields(detail) {
 
 export function createRustBackend(options = {}) {
   let root = null;
+  let warnedObserverRecovery = false;
   const textBatchScheduler = options.textBatch && typeof options.textBatch.createBatch === 'function' ? options.textBatch : null;
+  const isRecoverableObserverError = (error) => !!(error && error.needsFullRebuild === true
+    && (error.kind === 'decode_invariant' || error.kind === 'state_invariant'));
+  const warnObserverRecoveryOnce = (error) => {
+    if (warnedObserverRecovery) return;
+    warnedObserverRecovery = true;
+    try {
+      console.warn("[typora-kernel-v2] observer decode/state invariant, rebuilding Full from DOM: " + String(error && error.message ? error.message : error));
+    } catch { /* ignore */ }
+  };
+  const resetObserverSessionState = (state) => {
+    try {
+      if (state && state.observer) {
+        state.observer.ready = false;
+        state.observer.live.clear();
+      }
+      if (state) {
+        state.sent = false;
+        state.cache.clear();
+        state.localKey = null;
+      }
+    } catch { /* ignore */ }
+  };
   return {
     kind: 'rust',
     // 同步后端：wasm 内核随调用就位，没有异步 init。少了这面旗，布局注册表会认为它
@@ -1545,13 +1568,20 @@ export function createRustBackend(options = {}) {
       // records the four source classes; this path rebuilds only affected entries
       // with stable NodeId keys and lets wasm-kernel encode the frozen LK2 ops.
       const observer = options.treeObserver || null;
-      const observerEligible = isKernelV2Enabled()
+      const baseObserverEligible = isKernelV2Enabled()
         && !!observer
         && typeof observer.takeInvalidations === 'function'
         && kernel.kernelV2Available === true
         && typeof kernel.layoutDelta === 'function'
         && !localRoot;
+      const observerPreviewState = baseObserverEligible ? sessionStateFor(root) : null;
+      const observerEligible = baseObserverEligible
+        && !(observerPreviewState && observerPreviewState.observer && observerPreviewState.observer.failed === true);
       if (observerEligible) {
+        const maxObserverRecovery = 2;
+        let recoveryAttempts = 0;
+        let recoveryCounted = false;
+        for (let attempt = 0; attempt <= maxObserverRecovery; attempt += 1) {
         try {
           const state = sessionStateFor(root);
           let obs = state.observer;
@@ -2038,19 +2068,42 @@ export function createRustBackend(options = {}) {
           if (changed) runObserverPass(false, false);
           return true;
         } catch (error) {
-          try {
-            const failing = sessionStateFor(root);
-            if (failing.observer) {
-              failing.observer.ready = false;
-              failing.observer.live.clear();
+          const failing = sessionStateFor(root);
+          resetObserverSessionState(failing);
+          const recoverable = isRecoverableObserverError(error);
+          if (recoverable && recoveryAttempts < maxObserverRecovery) {
+            recoveryAttempts += 1;
+            if (!recoveryCounted) {
+              recoveryCounted = true;
+              bumpKernelV2Probe('fallbackCount');
             }
-            failing.sent = false;
-            failing.cache.clear();
-            failing.localKey = null;
-          } catch { /* ignore */ }
+            warnObserverRecoveryOnce(error);
+            if (globalThis.__typoraLayoutTrace) {
+              globalThis.__typoraLayoutTrace.push({
+                buildMs: 0, kernelMs: 0, applyMs: 0, nodes: 0,
+                deltaError: String(error && error.message || error),
+                recoveryAttempt: recoveryAttempts,
+                fallbackCount: 1,
+              });
+            }
+            // Next attempt starts from a clean observer session: obs.ready=false +
+            // obs.live cleared, so runObserverPass(true, true) rebuilds Full entries
+            // from the DOM snapshot and kernel.layout reconciles JS liveNodes.
+            continue;
+          }
+          if (recoverable) {
+            if (!recoveryCounted) {
+              recoveryCounted = true;
+              bumpKernelV2Probe('fallbackCount');
+            }
+            warnObserverRecoveryOnce(error);
+            try { if (failing.observer) failing.observer.failed = true; } catch { /* ignore */ }
+          }
           if (globalThis.__typoraLayoutTrace) {
             globalThis.__typoraLayoutTrace.push({ buildMs: 0, kernelMs: 0, applyMs: 0, nodes: 0, deltaError: String(error && error.message || error) });
           }
+          break;
+        }
         }
       }
 
