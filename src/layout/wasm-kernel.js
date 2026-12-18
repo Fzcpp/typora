@@ -1,13 +1,13 @@
 /**
- * B18 Step2a：wasm 布局内核的唯一 ABI 边界（v1 JSON 回退 + v2 LK2/LKO2 二进制帧）。
+ * B18 Step2a：wasm 布局内核的唯一 ABI 边界（LK2/LKO2 二进制帧）。
  *
- * 过渡开关（§11.2 I11）：
- *   - 默认 v1：__typoraKernelV2 未置 true 时全部走旧 JSON ABI（layout_len/layout_delta_len），行为与主线一致。
- *   - A2 臂：globalThis.__typoraKernelV2 === true 且 api.kernel_step 存在时走 v2 二进制帧。
- *   - 回退优先级：globalThis.__typoraDisableKernelV2 === true 强制 v1（高于 __typoraKernelV2）。
- *   - 测试/工具显式 opt-in：createWasmKernel(api, { forceV2: true }) 实例级强制 v2 二进制帧（不读写上述全局开关）。
+ * 传输与开关（Gate A Stage J）：
+ *   - layout()/layoutDelta() 统一经 api.kernel_step 二进制帧（Full/Delta）；旧 JSON 包装与回退已删除。
+ *   - 全局门控：globalThis.__typoraDisableKernelV2 === true 仍优先于 __typoraKernelV2，控制 observer/prewarm/delta 特性；
+ *     不再选择 JSON 传输，legacy 非 observer 路径同样经 kernel_step 传输。
+ *   - 测试/工具显式 opt-in：createWasmKernel(api, { forceV2: true }) 实例级兼容标记保留（不读写上述全局开关）。
  *   - 状态 1(resync_needed)/2(protocol_error) 或输出不合法：同 tree_key/NodeId 自动发一次 Full 帧自愈；
- *     再次失败且 v1 可用则回退 v1 并记录（每实例经 console.warn 一次）。
+ *     再次失败抛结构化 V2_DECODE_INVARIANT / V2_STATE_INVARIANT（needsFullRebuild=true）。
  *
  * 探针（默认关，开启时每帧 O(1) 自增，目标开销 <2%）：
  *   globalThis.__typoraKernelV2Probe = true 或 {frames,full,delta,resync,protocol_error}
@@ -60,7 +60,6 @@ export function isTypedCompiledStyleEnabled() {
 }
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 const textDecoderFatal = new TextDecoder("utf-8", { fatal: true });
 const f32Scratch = new Float32Array(1);
 const u32Scratch = new Uint32Array(f32Scratch.buffer);
@@ -1032,10 +1031,9 @@ export function createWasmKernel(api, options = {}) {
     throw new Error("[typora-kernel-v2] 需要 wasm exports（alloc/result_ptr）");
   }
   const textRegistry = options && options.textRegistry && typeof options.textRegistry === "object" ? options.textRegistry : null;
-  const forceV2 = !!(options && options.forceV2 === true);
+  // options.forceV2 为 Stage M 迁移期实例级兼容标记；Stage J 后传输统一经 kernel_step，不再需要分支。
   const trees = new Map();
   let frameCounter = 0;
-  let warnedFallback = false;
   const lastTemplateStats = { hits: 0, misses: 0, entries: 0, bytes: 0 };
   const totalTemplateStats = { hits: 0, misses: 0, frames: 0 };
   function recordTemplateStats(decoded) {
@@ -1095,10 +1093,6 @@ export function createWasmKernel(api, options = {}) {
       lastLineRevs: new Map(),
       lastLines: new Map(),
       initialized: false,
-      v2Used: false,
-      v1Synced: false,
-      forceV1: false,
-      needsV2Resync: false,
       lastViewport: null,
     };
   }
@@ -1509,25 +1503,17 @@ export function createWasmKernel(api, options = {}) {
     }
   }
 
-  function logFallback(error) {
-    if (warnedFallback) return;
-    warnedFallback = true;
-    try {
-      console.warn("[typora-kernel-v2] v2 内核连续协议错误，回退 v1: " + String(error && error.message ? error.message : error));
-    } catch { /* ignore */ }
-  }
-
   let warnedStepFailure = false;
   function logStepFailure(error) {
     if (warnedStepFailure) return;
     warnedStepFailure = true;
     try {
-      console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
+      console.warn("[typora-kernel-v2] kernel step failure: " + String(error && error.message ? error.message : error));
     } catch { /* ignore */ }
   }
 
   // R5 结构化错误契约：decode/state 不变量失败经 error.kind/code/needsFullRebuild 上抛，
-  // 由调用方走 Full 重建恢复，不落入 v1 fallback。
+  // 由调用方走 Full 重建恢复，不落入旧 JSON fallback。
   function invariantError(kind, message) {
     const error = new Error("[typora-kernel-v2] " + message);
     error.code = kind === "decode_invariant" ? "V2_DECODE_INVARIANT" : "V2_STATE_INVARIANT";
@@ -1537,7 +1523,7 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function sendV2(tree, options) {
-    const { kind, buildInitial, buildFull, detail, fallback, initialResync } = options;
+    const { kind, buildInitial, buildFull, detail, initialResync } = options;
     if (initialResync) probeBump("resync");
     let built = null;
     const runInitial = () => runStep(() => {
@@ -1558,11 +1544,11 @@ export function createWasmKernel(api, options = {}) {
       return { ok: true, frame: "retry", built, decoded: retry.decoded };
     }
     if (retry.malformed || (retry.decoded && retry.decoded.status === 2)) probeBump("protocol_error");
-    tree.forceV1 = true;
-    probeBump("fallbackCount");
-    if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
-    logFallback((retry.error || first.error || (retry.decoded && retry.decoded.status) || (first.decoded && first.decoded.status)));
-    return { ok: false, frame: "fallback", built, response: fallback() };
+    const malformed = !!(retry.malformed || first.malformed);
+    const reason = retry.error || first.error;
+    const status = (retry.decoded && retry.decoded.status) || (first.decoded && first.decoded.status);
+    const suffix = reason ? ": " + String(reason && reason.message ? reason.message : reason) : (status ? " (status " + status + ")" : "");
+    throw invariantError(malformed ? "decode_invariant" : "state_invariant", "kernel_step failed after Full retry" + suffix);
   }
 
   function commitFull(tree, built, viewport) {
@@ -1571,9 +1557,6 @@ export function createWasmKernel(api, options = {}) {
     tree.sentTexts = built.sentTexts;
     tree.lastViewport = { width: viewport.width, height: viewport.height };
     tree.initialized = true;
-    tree.v2Used = true;
-    tree.needsV2Resync = false;
-    tree.v1Synced = false;
   }
 
   function linesCopy(entry) {
@@ -1716,71 +1699,9 @@ export function createWasmKernel(api, options = {}) {
     }
   }
 
-  function v1JsonStep(fnName, payload, detail) {
-    const encoder = textEncoder;
-    const decoder = textDecoder;
-    let t0 = 0, t1 = 0, t2 = 0;
-    if (detail) t0 = now();
-    const input = encoder.encode(JSON.stringify(payload));
-    if (detail) t1 = now();
-    const pointer = api.alloc(input.length);
-    new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-    const length = api[fnName](pointer, input.length);
-    if (detail) t2 = now();
-    const text = decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length));
-    const response = JSON.parse(text);
-    if (detail) {
-      const t3 = now();
-      detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (t1 - t0);
-      detail.wasmCallMs = (detail.wasmCallMs || 0) + (t2 - t1);
-      detail.jsonParseMs = (detail.jsonParseMs || 0) + (t3 - t2);
-      detail.responseBytes = (detail.responseBytes || 0) + length;
-      detail.kernelCalls = (detail.kernelCalls || 0) + 1;
-    }
-    return response;
-  }
-
-  function remapV1ResponsePaths(tree, response) {
-    if (!response || !Array.isArray(response.nodes)) return response;
-    for (const node of response.nodes) {
-      if (!node) continue;
-      const live = tree.liveNodes.get(node.path);
-      if (live && typeof live.applyPath === "string" && live.applyPath !== node.path) node.path = live.applyPath;
-    }
-    return response;
-  }
-
-  function remapV1RequestResponsePaths(nodes, response) {
-    if (!response || !Array.isArray(response.nodes) || !Array.isArray(nodes)) return response;
-    const map = new Map();
-    for (const node of nodes) {
-      if (node && typeof node.path === "string" && typeof node.applyPath === "string") map.set(node.path, node.applyPath);
-    }
-    if (!map.size) return response;
-    for (const box of response.nodes) {
-      if (!box) continue;
-      const mapped = map.get(box.path);
-      if (mapped && mapped !== box.path) box.path = mapped;
-    }
-    return response;
-  }
-
-  function v1FullDeltaResponse(tree, viewport, detail) {
-    const nodes = materializeLiveNodes(tree);
-    const response = v1JsonStep("layout_delta_len", {
-      tree: tree.key,
-      viewport: { width: viewport.width, height: viewport.height },
-      reset: true,
-      remove: [],
-      upsert: nodes,
-    }, detail);
-    return remapV1ResponsePaths(tree, response);
-  }
-
   function layoutV2(request, detail) {
     const treeKey = String(request && request.tree != null && request.tree !== "" ? request.tree : "default");
     const tree = treeFor(treeKey);
-    tree.v2Used = true;
     const viewport = normalizeViewport(request && request.viewport);
     reconcileFullLiveNodes(tree, Array.isArray(request && request.nodes) ? request.nodes : []);
     const initialResync = false;
@@ -1790,39 +1711,18 @@ export function createWasmKernel(api, options = {}) {
       buildInitial: () => buildFullFrame(tree, viewport, detail),
       buildFull: () => buildFullFrame(tree, viewport, detail),
       detail,
-      fallback: () => v1JsonStep("layout_len", request, detail),
     });
-    if (!result.ok) {
-      tree.forceV1 = true;
-      return result.response;
-    }
     const response = decodedToResponseTimed(tree, result.decoded, detail);
     commitFull(tree, result.built, viewport);
-    return response;
-  }
-
-  function layoutDeltaV1(delta, detail) {
-    const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
-    const tree = trees.get(treeKey);
-    if (!tree || !tree.v2Used) {
-      return v1JsonStep("layout_delta_len", delta, detail);
-    }
-    // 该 tree 曾走过 v2：保持逻辑 live 树同步，再用 v1 全量 delta（reset）返回完整盒。
-    applyDeltaToLiveNodes(tree, delta);
-    const viewport = normalizeViewport(delta && delta.viewport);
-    tree.needsV2Resync = true;
-    const response = v1FullDeltaResponse(tree, viewport, detail);
-    tree.v1Synced = true;
     return response;
   }
 
   function layoutDeltaV2(delta, detail) {
     const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
     const tree = treeFor(treeKey);
-    tree.v2Used = true;
     const viewport = normalizeViewport(delta && delta.viewport);
 
-    if (delta.reset === true || !tree.initialized || tree.needsV2Resync) {
+    if (delta.reset === true || !tree.initialized) {
       const explicitReset = delta.reset === true;
       if (explicitReset) {
         reconcileFullLiveNodes(tree, Array.isArray(delta.upsert) ? delta.upsert : []);
@@ -1837,16 +1737,10 @@ export function createWasmKernel(api, options = {}) {
         buildInitial: () => buildFullFrame(tree, viewport, detail),
         buildFull: () => buildFullFrame(tree, viewport, detail),
         detail,
-        fallback: () => v1FullDeltaResponse(tree, viewport, detail),
       });
-      if (!result.ok) {
-        tree.forceV1 = true;
-        tree.v1Synced = true;
-        return result.response;
-      }
       const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
-        return response;
+      return response;
     }
 
     const opsPrepStarted = detail ? now() : 0;
@@ -2106,16 +2000,10 @@ export function createWasmKernel(api, options = {}) {
         buildInitial: () => buildFullFrame(tree, viewport, detail),
         buildFull: () => buildFullFrame(tree, viewport, detail),
         detail,
-        fallback: () => v1FullDeltaResponse(tree, viewport, detail),
       });
-      if (!result.ok) {
-        tree.forceV1 = true;
-        tree.v1Synced = true;
-        return result.response;
-      }
       const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
-        return response;
+      return response;
     }
 
     // 本帧只有 paint/no-op 变化（例如 class 切换后 CompiledStyle 未变）：
@@ -2193,13 +2081,7 @@ export function createWasmKernel(api, options = {}) {
       buildInitial: buildDelta,
       buildFull: () => buildFullFrame(tree, viewport, detail),
       detail,
-      fallback: () => v1FullDeltaResponse(tree, viewport, detail),
     });
-    if (!result.ok) {
-      tree.forceV1 = true;
-      tree.v1Synced = true;
-      return result.response;
-    }
     const response = decodedToResponseTimed(tree, result.decoded, detail);
     if (result.frame === "retry") {
       commitFull(tree, result.built, viewport);
@@ -2214,35 +2096,23 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function layout(request, detail) {
-    if ((forceV2 || isKernelV2Enabled()) && typeof api.kernel_step === "function") {
-      try {
-        return layoutV2(request, detail);
-      } catch (error) {
-        if (error && error.needsFullRebuild === true) throw error;
-        probeBump("fallbackCount");
-        if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
-        logStepFailure(error);
-        return remapV1RequestResponsePaths(request && request.nodes, v1JsonStep("layout_len", request, detail));
-      }
+    if (typeof api.kernel_step !== "function") {
+      throw new Error("[typora-kernel-v2] kernel_step unavailable");
     }
-    return v1JsonStep("layout_len", request, detail);
+    try {
+      return layoutV2(request, detail);
+    } catch (error) {
+      if (error && error.needsFullRebuild === true) throw error;
+      probeBump("fallbackCount");
+      if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
+      logStepFailure(error);
+      throw error;
+    }
   }
 
   function layoutDeltaImpl(delta, detail) {
-    const wanted = (forceV2 || isKernelV2Enabled()) && typeof api.kernel_step === "function";
-    if (!wanted) return layoutDeltaV1(delta, detail);
-    const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
-    const tree = trees.get(treeKey);
-    if (!forceV2) {
-      if (!tree || !tree.initialized) {
-        if (!(delta && delta.reset === true)) {
-          return layoutDeltaV1(delta, detail);
-        }
-      } else if (tree.forceV1) {
-        return layoutDeltaV1(delta, detail);
-      } else if (!isKernelV2Enabled()) {
-        return layoutDeltaV1(delta, detail);
-      }
+    if (typeof api.kernel_step !== "function") {
+      throw new Error("[typora-kernel-v2] kernel_step unavailable");
     }
     try {
       return layoutDeltaV2(delta, detail);
@@ -2251,11 +2121,7 @@ export function createWasmKernel(api, options = {}) {
       probeBump("fallbackCount");
       if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
       logStepFailure(error);
-      const t = treeFor(treeKey);
-      t.v2Used = true;
-      applyDeltaToLiveNodes(t, delta);
-      t.needsV2Resync = true;
-      return v1FullDeltaResponse(t, normalizeViewport(delta && delta.viewport), detail);
+      throw error;
     }
   }
 
@@ -2379,7 +2245,7 @@ export function createWasmKernel(api, options = {}) {
 
   return {
     layout,
-    layoutDelta: (typeof api.layout_delta_len === "function" || typeof api.kernel_step === "function") ? layoutDeltaImpl : null,
+    layoutDelta: typeof api.kernel_step === "function" ? layoutDeltaImpl : null,
     kernelV2Available: typeof api.kernel_step === "function",
     warmTemplateFrame,
     resetWarmTree,
