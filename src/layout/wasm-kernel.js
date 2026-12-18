@@ -509,6 +509,14 @@ export function encodeTextBundleBytes(bundle) {
   return w.finish();
 }
 
+function textMetricsRevOf(node, defaultMetricsRev = 0) {
+  const source = node || {};
+  const rawRev = source.metricsRev != null
+    ? source.metricsRev
+    : (source.textMetricsRev != null ? source.textMetricsRev : defaultMetricsRev);
+  return uintOf(rawRev == null ? 0 : rawRev) >>> 0;
+}
+
 function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0) {
   const source = node || {};
   let inline = null;
@@ -524,43 +532,141 @@ function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0) {
       return normalizeInlineTextEntry(entry);
     });
   }
-  const rawRev = source.metricsRev != null
-    ? source.metricsRev
-    : (source.textMetricsRev != null ? source.textMetricsRev : defaultMetricsRev);
   return {
     text: source.text == null ? "" : String(source.text),
     inline,
     textMetrics: source.textMetrics ? normalizeTextMetrics(source.textMetrics) : null,
     fontMetrics: source.fontMetrics ? normalizeFontMetrics(source.fontMetrics) : null,
-    metricsRev: uintOf(rawRev == null ? 0 : rawRev) >>> 0,
+    metricsRev: textMetricsRevOf(source, defaultMetricsRev),
   };
 }
 
-function sameBundleValue(a, b) {
-  if (Object.is(a, b)) return true;
-  if (a == null || b == null) return false;
-  if (typeof a !== "object" || typeof b !== "object") return false;
-  const aArr = Array.isArray(a);
-  if (aArr !== Array.isArray(b)) return false;
-  if (aArr) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) if (!sameBundleValue(a[i], b[i])) return false;
-    return true;
-  }
-  const ak = Object.keys(a);
-  const bk = Object.keys(b);
-  if (ak.length !== bk.length) return false;
-  for (const key of ak) {
-    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
-    if (!sameBundleValue(a[key], b[key])) return false;
+function sameF32As(source, key, expected) {
+  return Object.is(f32Of(source[key]), expected);
+}
+
+function sameOptF32As(source, key, expected) {
+  const value = source[key];
+  if (value == null) return expected == null;
+  return expected != null && Object.is(f32Of(value), expected);
+}
+
+function sameF32ArrayAs(values, expected) {
+  if (!Array.isArray(values)) return expected == null;
+  if (!Array.isArray(expected) || values.length !== expected.length) return false;
+  for (let index = 0; index < values.length; index += 1) {
+    const hasValue = Object.prototype.hasOwnProperty.call(values, index);
+    const hasExpected = Object.prototype.hasOwnProperty.call(expected, index);
+    if (hasValue !== hasExpected) return false;
+    if (hasValue && !Object.is(f32Of(values[index]), expected[index])) return false;
   }
   return true;
 }
-function textBundleEquals(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (a.text !== b.text || a.metricsRev !== b.metricsRev) return false;
-  return sameBundleValue(a, b);
+
+function sameFirstLineAs(firstLine, expected) {
+  if (firstLine == null) return expected == null;
+  if (expected == null) return false;
+  const source = firstLine || {};
+  return sameF32As(source, "width", expected.width)
+    && sameF32As(source, "ascent", expected.ascent)
+    && sameF32As(source, "descent", expected.descent)
+    && sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)
+    && sameOptF32As(source, "trimWidth", expected.trimWidth)
+    && sameF32As(source, "strutAscent", expected.strutAscent)
+    && sameOptF32As(source, "naturalLineHeight", expected.naturalLineHeight)
+    && sameF32As(source, "lineAscent", expected.lineAscent)
+    && sameF32As(source, "lineBoxHeight", expected.lineBoxHeight)
+    && sameF32ArrayAs(source.advances, expected.advances);
+}
+
+function sameInlineTextEntry(entry, expected) {
+  if (!expected || expected.kind !== "text") return false;
+  const source = entry || {};
+  if (!Object.is(f32Of(source.width), expected.width)) return false;
+  if (!Object.is(f32Of(source.ascent), expected.ascent)) return false;
+  if (!Object.is(f32Of(source.descent), expected.descent)) return false;
+  if (!sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)) return false;
+  if (!sameOptF32As(source, "trimWidth", expected.trimWidth)) return false;
+  if (!Object.is(f32Of(source.strutAscent), expected.strutAscent)) return false;
+  if ((source.text == null ? null : String(source.text)) !== expected.text) return false;
+  if ((source.textOffset == null ? null : uintOf(source.textOffset)) !== expected.textOffset) return false;
+  if (!sameF32ArrayAs(source.advances, expected.advances)) return false;
+  if (!Object.is(f32Of(source.lineAscent), expected.lineAscent)) return false;
+  if (!Object.is(f32Of(source.lineBoxHeight), expected.lineBoxHeight)) return false;
+  if ((source.advanceOnly === true) !== expected.advanceOnly) return false;
+  if (!sameOptF32As(source, "naturalLineHeight", expected.naturalLineHeight)) return false;
+  return sameFirstLineAs(source.firstLine, expected.firstLine);
+}
+
+function sameTextMetricsAs(raw, expected) {
+  if (!raw) return expected == null;
+  if (!expected) return false;
+  const source = raw || {};
+  return sameF32As(source, "width", expected.width)
+    && sameF32As(source, "ascent", expected.ascent)
+    && sameF32As(source, "descent", expected.descent)
+    && sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)
+    && sameF32As(source, "xHeight", expected.xHeight)
+    && sameF32As(source, "strutAscent", expected.strutAscent)
+    && sameF32As(source, "lineAscent", expected.lineAscent)
+    && sameF32As(source, "lineBoxHeight", expected.lineBoxHeight);
+}
+
+function sameFontMetricsAs(raw, expected) {
+  if (!raw) return expected == null;
+  if (!expected) return false;
+  const source = raw || {};
+  return sameF32As(source, "ascent", expected.ascent)
+    && sameF32As(source, "descent", expected.descent)
+    && sameF32As(source, "strutAscent", expected.strutAscent)
+    && sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)
+    && sameF32As(source, "lineAscent", expected.lineAscent)
+    && sameF32As(source, "lineBoxHeight", expected.lineBoxHeight)
+    && sameOptF32As(source, "primaryNormalLineHeight", expected.primaryNormalLineHeight)
+    && sameOptF32As(source, "primaryLineAscent", expected.primaryLineAscent);
+}
+
+// 轻量等价校验：直接按 buildTextBundle 的规范化规则逐字段比对新请求与旧 bundle，
+// 命中即复用旧 bundleId/bundleKey，跳过 buildTextBundle 分配与递归 textBundleEquals。
+// 返回 false 为保守结论（不确定时交回 build+registry canonical key 路径）。
+function textSourceMatchesBundle(node, bundle, resolveNodeId, defaultMetricsRev = 0) {
+  if (!bundle) return false;
+  const source = node || {};
+  const text = source.text == null ? "" : String(source.text);
+  if (text !== bundle.text) return false;
+  if (textMetricsRevOf(source, defaultMetricsRev) !== bundle.metricsRev) return false;
+  if (!Array.isArray(source.inline)) {
+    if (bundle.inline != null) return false;
+  } else {
+    if (!Array.isArray(bundle.inline) || source.inline.length !== bundle.inline.length) return false;
+    for (let index = 0; index < source.inline.length; index += 1) {
+      const entry = source.inline[index];
+      const expected = bundle.inline[index];
+      if (entry && entry.type === "element") {
+        const id = resolveNodeId(entry.path);
+        if (!Number.isInteger(id) || id <= 0 || id > MAX_NODE_ID) {
+          throw new Error("[typora-kernel-v2] inline element path missing node id: " + String(entry.path));
+        }
+        if (!expected || expected.kind !== "element" || expected.nodeId !== id) return false;
+      } else if (!sameInlineTextEntry(entry, expected)) {
+        return false;
+      }
+    }
+  }
+  if (!sameTextMetricsAs(source.textMetrics, bundle.textMetrics)) return false;
+  if (!sameFontMetricsAs(source.fontMetrics, bundle.fontMetrics)) return false;
+  return true;
+}
+
+function cachedTextSourceMatches(meta, node, metricsRev, nodeIdEpoch) {
+  if (!meta || meta.textCacheRev === undefined) return false;
+  if (meta.textCacheRev !== metricsRev || meta.textCacheEpoch !== nodeIdEpoch) return false;
+  if (node.text !== meta.textCacheText) {
+    if (!(node.text == null && meta.textCacheText == null)) return false;
+  }
+  return node.inline === meta.textCacheInline
+    && node.textMetrics === meta.textCacheTextMetrics
+    && node.fontMetrics === meta.textCacheFontMetrics;
 }
 
 function encodeStyleTaggedValue(w, value, key) {
@@ -871,6 +977,7 @@ export function createWasmKernel(api, options = {}) {
       sentStyles: new Set(),
       sentTexts: new Set(),
       meta: new Map(),
+      nodeIdEpoch: 0,
       boxStates: new Map(),
       lastLineRevs: new Map(),
       lastLines: new Map(),
@@ -910,7 +1017,10 @@ export function createWasmKernel(api, options = {}) {
 
   function clearPathState(tree, path) {
     const knownId = tree.pathToId.get(path);
-    if (knownId !== undefined) tree.boxStates.delete(knownId);
+    if (knownId !== undefined) {
+      tree.boxStates.delete(knownId);
+      tree.nodeIdEpoch = (tree.nodeIdEpoch || 0) + 1;
+    }
     tree.pathToId.delete(path);
     tree.meta.delete(path);
     tree.lastLineRevs.delete(path);
@@ -1653,6 +1763,15 @@ export function createWasmKernel(api, options = {}) {
     }
 
     const upserts = Array.isArray(delta.upsert) ? delta.upsert : [];
+    if (detail) {
+      detail.upserts = (detail.upserts || 0) + upserts.length;
+      detail.textChanged = detail.textChanged || 0;
+      detail.textBuilds = detail.textBuilds || 0;
+      detail.textReuseHits = detail.textReuseHits || 0;
+      detail.textRefHits = detail.textRefHits || 0;
+      detail.textCompareHits = detail.textCompareHits || 0;
+      detail.textCompareSkipped = detail.textCompareSkipped || 0;
+    }
     const oldEntries = new Map();
     const newNodes = [];
     for (const node of upserts) {
@@ -1715,6 +1834,7 @@ export function createWasmKernel(api, options = {}) {
     }
 
     // 既有节点：移动/样式/文本/附加字段差异。
+    const resolveInlinePath = (path) => resolveInlineId(tree, path);
     for (const node of upserts) {
       if (!node || typeof node.path !== "string") continue;
       if (newNodeSet.has(node.path)) continue;
@@ -1752,11 +1872,35 @@ export function createWasmKernel(api, options = {}) {
           ops.push({ op: OP_SET_STYLE, nodeId: tree.pathToId.get(node.path), styleId });
         }
       }
-      const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev());
+      const defaultMetricsRev = currentMetricsRev();
+      const metricsRev = textMetricsRevOf(node, defaultMetricsRev);
+      const oldBundle = oldMeta.bundleId != null ? tree.textById.get(oldMeta.bundleId) : undefined;
+      let bundle = null;
+      let bundleUnchanged = false;
+      if (oldBundle) {
+        // Gate B deck 切口1：先命中按节点缓存的引用与轻量键；未命中时才按规范化字段对旧 bundle
+        // 做轻量等价校验。任一命中都复用旧 bundleId/bundleKey，跳过 buildTextBundle 分配与
+        // 递归深比较；未命中才走 build + registry canonical key。
+        if (cachedTextSourceMatches(oldMeta, node, metricsRev, tree.nodeIdEpoch)) {
+          bundleUnchanged = true;
+          if (detail) detail.textRefHits = (detail.textRefHits || 0) + 1;
+        } else if (textSourceMatchesBundle(node, oldBundle, resolveInlinePath, defaultMetricsRev)) {
+          bundleUnchanged = true;
+          if (detail) detail.textCompareHits = (detail.textCompareHits || 0) + 1;
+        }
+        if (detail) detail.textCompareSkipped = (detail.textCompareSkipped || 0) + 1;
+      }
+      if (!bundleUnchanged) {
+        bundle = buildTextBundle(node, resolveInlinePath, defaultMetricsRev);
+        if (detail) {
+          detail.textChanged = (detail.textChanged || 0) + 1;
+          detail.textBuilds = (detail.textBuilds || 0) + 1;
+        }
+      } else if (detail) {
+        detail.textReuseHits = (detail.textReuseHits || 0) + 1;
+      }
       let bundleKey = oldMeta.bundleKey;
       let textId = oldMeta.bundleId;
-      const oldBundle = oldMeta.bundleId != null ? tree.textById.get(oldMeta.bundleId) : undefined;
-      const bundleUnchanged = !!(oldBundle && textBundleEquals(oldBundle, bundle));
       if (textRegistry) {
         // Wire meta cache: reuse the previous TextId without re-encoding canonical bytes
         // when the bundle is structurally identical. With a registry we never build the
@@ -1791,6 +1935,12 @@ export function createWasmKernel(api, options = {}) {
         extraKey: newExtraKey,
         order: newOrder,
         parentPath: newParentPath,
+        textCacheEpoch: tree.nodeIdEpoch,
+        textCacheRev: metricsRev,
+        textCacheText: node.text,
+        textCacheInline: node.inline,
+        textCacheTextMetrics: node.textMetrics,
+        textCacheFontMetrics: node.fontMetrics,
       });
     }
 

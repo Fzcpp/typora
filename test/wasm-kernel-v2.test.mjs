@@ -693,3 +693,230 @@ test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle �
     if (prevDisable !== undefined) globalThis.__typoraDisableKernelV2 = prevDisable;
   }
 });
+
+test('Gate B ops-bundle：文本引用缓存复用与全量构建一致，不同文本不串扰，metricsRev 失效重算可计数', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  const viewport = { width: 800, height: 600 };
+  const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev: 7 });
+  const internLog = [];
+  const origIntern = registry.internBundle.bind(registry);
+  registry.internBundle = (bundle) => {
+    const interned = origIntern(bundle);
+    internLog.push({
+      textId: interned.textId,
+      created: interned.created,
+      text: bundle.text,
+      metricsRev: bundle.metricsRev,
+      canonicalHex: Buffer.from(interned.canonicalBytes).toString('hex'),
+    });
+    return interned;
+  };
+  const captureHex = (run) => {
+    const out = [];
+    const registryRun = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev: 7 });
+    const orig = registryRun.internBundle.bind(registryRun);
+    registryRun.internBundle = (bundle) => {
+      const interned = orig(bundle);
+      out.push(Buffer.from(interned.canonicalBytes).toString('hex'));
+      return interned;
+    };
+    const kernelRun = createWasmKernel(api, { textRegistry: registryRun });
+    run(kernelRun);
+    return out;
+  };
+  try {
+    const kernel = createWasmKernel(api, { textRegistry: registry });
+    const tree = buildHudTree();
+    tree.label.firstLineStyle = { fontSize: '16px', lineHeight: 'normal' };
+    const requestOptions = { ...measureOptions, firstLineStyleOf: (node) => (node && node.firstLineStyle) || null };
+    const fullReq = buildRequest(tree.body, viewport, requestOptions);
+    const full = kernel.layout({ ...fullReq, tree: 'deck_ops_bundle' });
+    assert.equal(full.nodes.length, fullReq.nodes.length);
+    const baselineHex = internLog.map((entry) => entry.canonicalHex).sort();
+    const baselineTextIds = new Set(internLog.map((entry) => entry.textId));
+    const nodeCount = fullReq.nodes.length;
+    assert.equal(internLog.length, nodeCount, 'Full 构建每个节点各 intern 一次');
+
+    // 1) 首次 Delta（样式变化、文本未变）：精确轻量校验命中，跳过 buildTextBundle 与递归比较。
+    internLog.length = 0;
+    tree.num.style = { ...tree.num.style, marginTop: '12px' };
+    const req1 = buildRequest(tree.body, viewport, requestOptions);
+    const detail1 = {};
+    const delta1 = kernel.layoutDelta({ tree: 'deck_ops_bundle', viewport, reset: false, remove: [], upsert: req1.nodes }, detail1);
+    assert.equal(delta1.delta, true);
+    assert.ok(delta1.nodes.some((node) => node.path === 'body/div[1]/div[2]'), '样式变化节点应物化');
+    assert.equal(detail1.upserts, nodeCount);
+    assert.equal(detail1.textChanged, 0);
+    assert.equal(detail1.textBuilds, 0);
+    assert.equal(detail1.textReuseHits, nodeCount);
+    assert.equal(detail1.textCompareHits, nodeCount);
+    assert.equal(detail1.textRefHits || 0, 0);
+    assert.equal(detail1.textCompareSkipped, nodeCount);
+    assert.equal(internLog.length, 0, '文本未变不应重新 intern/编码 canonical bytes');
+
+    // 2) 复用同一批节点引用（只改非文本 style）：引用缓存直接命中，跳过字段比较。
+    internLog.length = 0;
+    const refNode = req1.nodes.find((node) => node.path === 'body/div[1]/div[2]');
+    refNode.style = { ...refNode.style, paddingTop: '1px' };
+    const detail2 = {};
+    const delta2 = kernel.layoutDelta({ tree: 'deck_ops_bundle', viewport, reset: false, remove: [], upsert: req1.nodes }, detail2);
+    assert.equal(delta2.delta, true);
+    assert.equal(detail2.upserts, nodeCount);
+    assert.equal(detail2.textChanged, 0);
+    assert.equal(detail2.textBuilds, 0);
+    assert.equal(detail2.textReuseHits, nodeCount);
+    assert.equal(detail2.textRefHits, nodeCount);
+    assert.equal(detail2.textCompareHits || 0, 0);
+    assert.equal(detail2.textCompareSkipped, nodeCount);
+    assert.equal(internLog.length, 0);
+    // 复用结果与新请求逐字节一致：用同状态新树走全量构建，canonical bytes 应等于基线 bundle 集。
+    const currentHex = captureHex((freshKernel) => {
+      const freshReq = buildRequest(tree.body, viewport, requestOptions);
+      freshKernel.layout({ ...freshReq, tree: 'deck_ops_bundle_fresh_ref' });
+    }).sort();
+    assert.deepEqual(currentHex, baselineHex, '样式变化不改变文本 bundle，缓存复用应与全量构建逐字节一致');
+
+    // 3) 仅 label 文本变化：仅该节点重建，其他节点复用且不串扰。
+    internLog.length = 0;
+    tree.labelText.text = 'SCORE2';
+    tree.labelText.textContent = 'SCORE2';
+    const req2 = buildRequest(tree.body, viewport, requestOptions);
+    const detail3 = {};
+    const delta3 = kernel.layoutDelta({ tree: 'deck_ops_bundle', viewport, reset: false, remove: [], upsert: req2.nodes }, detail3);
+    assert.equal(delta3.delta, true);
+    assert.equal(detail3.upserts, nodeCount);
+    assert.equal(detail3.textChanged, 1);
+    assert.equal(detail3.textBuilds, 1);
+    assert.equal(detail3.textReuseHits, nodeCount - 1);
+    assert.equal(detail3.textRefHits || 0, 0);
+    assert.equal(detail3.textCompareHits, nodeCount - 1);
+    assert.equal(detail3.textCompareSkipped, nodeCount);
+    assert.equal(internLog.length, 1, '仅变化文本节点进入 registry');
+    assert.equal(internLog[0].text, 'SCORE2');
+    assert.equal(internLog[0].created, true);
+    assert.equal(internLog[0].metricsRev, 7);
+    assert.ok(!baselineTextIds.has(internLog[0].textId), '新文本必须分配新 TextId');
+    const changedHex = internLog[0].canonicalHex;
+    const controlHex = captureHex((freshKernel) => {
+      const freshReq = buildRequest(tree.body, viewport, requestOptions);
+      freshKernel.layout({ ...freshReq, tree: 'deck_ops_bundle_fresh_text' });
+    }).sort();
+    const baseCounts = new Map();
+    for (const hex of baselineHex) baseCounts.set(hex, (baseCounts.get(hex) || 0) + 1);
+    const controlCounts = new Map();
+    for (const hex of controlHex) controlCounts.set(hex, (controlCounts.get(hex) || 0) + 1);
+    let addedCount = 0;
+    let removedCount = 0;
+    for (const key of new Set([...baseCounts.keys(), ...controlCounts.keys()])) {
+      const deltaCount = (controlCounts.get(key) || 0) - (baseCounts.get(key) || 0);
+      if (deltaCount > 0) addedCount += deltaCount;
+      else removedCount -= deltaCount;
+    }
+    assert.equal(addedCount, 1, '全量构建只应新增 1 个 bundle');
+    assert.equal(removedCount, 1, '全量构建只应替换 1 个 bundle');
+    assert.ok(controlCounts.has(changedHex), '缓存路径 intern 的 bundle 应与全量构建一致');
+
+    // 4) metricsRev 变化：所有 bundle 重算，不复用旧 metricsRev。
+    internLog.length = 0;
+    registry.setMetricsRev(8);
+    const req3 = buildRequest(tree.body, viewport, requestOptions);
+    const detail4 = {};
+    const delta4 = kernel.layoutDelta({ tree: 'deck_ops_bundle', viewport, reset: false, remove: [], upsert: req3.nodes }, detail4);
+    assert.equal(delta4.delta, true);
+    assert.equal(detail4.upserts, nodeCount);
+    assert.equal(detail4.textChanged, nodeCount);
+    assert.equal(detail4.textBuilds, nodeCount);
+    assert.equal(detail4.textReuseHits || 0, 0);
+    assert.equal(detail4.textRefHits || 0, 0);
+    assert.equal(detail4.textCompareHits || 0, 0);
+    assert.equal(detail4.textCompareSkipped, nodeCount);
+    assert.equal(internLog.length, nodeCount);
+    assert.ok(internLog.every((entry) => entry.metricsRev === 8 && entry.created === true), 'metricsRev 变化必须生成新 bundle');
+    assert.ok(internLog.every((entry) => !baselineTextIds.has(entry.textId)), '重算后的 TextId 不得复用旧号');
+
+    // 新 metricsRev 下的引用缓存应继续命中。
+    internLog.length = 0;
+    const refNode3 = req3.nodes.find((node) => node.path === 'body/div[1]/div[2]');
+    refNode3.style = { ...refNode3.style, paddingTop: '2px' };
+    const detail5 = {};
+    const delta5 = kernel.layoutDelta({ tree: 'deck_ops_bundle', viewport, reset: false, remove: [], upsert: req3.nodes }, detail5);
+    assert.equal(delta5.delta, true);
+    assert.equal(detail5.textChanged, 0);
+    assert.equal(detail5.textBuilds, 0);
+    assert.equal(detail5.textRefHits, nodeCount);
+    assert.equal(detail5.textReuseHits, nodeCount);
+    assert.equal(internLog.length, 0);
+
+    // 5) 指标失效（invalidateMetrics）后再次变更 metricsRev：必须重算而非复用旧缓存。
+    internLog.length = 0;
+    registry.invalidateMetrics('font-metrics-invalidated');
+    registry.setMetricsRev(9);
+    const req4 = buildRequest(tree.body, viewport, requestOptions);
+    const detail6 = {};
+    const delta6 = kernel.layoutDelta({ tree: 'deck_ops_bundle', viewport, reset: false, remove: [], upsert: req4.nodes }, detail6);
+    assert.equal(delta6.delta, true);
+    assert.equal(detail6.textChanged, nodeCount);
+    assert.equal(detail6.textBuilds, nodeCount);
+    assert.equal(detail6.textReuseHits || 0, 0);
+    assert.equal(internLog.length, nodeCount);
+    assert.ok(internLog.every((entry) => entry.metricsRev === 9 && entry.created === true));
+  } finally {
+    resetGlobals();
+  }
+});
+
+test('Gate B ops-bundle：缓存复用与 metricsRev 变化/同路径重建后 v1/v2 逐盒一致', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  const viewport = { width: 800, height: 600 };
+  let metricsRev = 7;
+  const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev });
+  const v2Kernel = createWasmKernel(api, { textRegistry: registry, getMetricsRev: () => metricsRev });
+  const v1Backend = createRustBackend({ kernel: v1Kernel, ...measureOptions });
+  const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
+  const v1Tree = buildHudTree();
+  const v2Tree = buildHudTree();
+  v1Backend.mount(v1Tree.body);
+  v2Backend.mount(v2Tree.body);
+  const step = (label, mutate) => {
+    if (mutate) mutate(v1Tree, v2Tree);
+    v1Backend.compute(viewport);
+    v2Backend.compute(viewport);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+  };
+  try {
+    step('initial', null);
+    step('style-only 1', (a, b) => { for (const tree of [a, b]) tree.num.style = { ...tree.num.style, marginTop: '12px' }; });
+    step('style-only 2', (a, b) => { for (const tree of [a, b]) tree.label.style = { ...tree.label.style, paddingTop: '2px' }; });
+    step('label text', (a, b) => {
+      for (const tree of [a, b]) {
+        tree.labelText.text = 'SCORE2';
+        tree.labelText.textContent = 'SCORE2';
+      }
+    });
+    step('num text', (a, b) => {
+      for (const tree of [a, b]) {
+        tree.numText.text = '12345';
+        tree.numText.textContent = '12345';
+      }
+    });
+    metricsRev = 9;
+    registry.setMetricsRev(9);
+    step('metricsRev 9 + style', (a, b) => { for (const tree of [a, b]) tree.num.style = { ...tree.num.style, marginLeft: '3px' }; });
+    step('remove label', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.splice(tree.hud.children.indexOf(tree.label), 1);
+    });
+    step('readd label same path', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.unshift(tree.label);
+    });
+    step('post-readd num text', (a, b) => {
+      for (const tree of [a, b]) {
+        tree.numText.text = '7';
+        tree.numText.textContent = '7';
+      }
+    });
+  } finally {
+    resetGlobals();
+  }
+});
