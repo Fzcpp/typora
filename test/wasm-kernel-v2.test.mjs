@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createWasmKernel, isKernelV2Enabled } from '../src/layout/wasm-kernel.js';
 import { buildRequest, applyBoxes, createRustBackend } from '../src/layout/rust-backend.js';
+import { createTextRegistry, viewportBitsOf } from '../src/layout/text-registry.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
@@ -556,4 +557,139 @@ test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta
   assert.equal(v1FallbackCalls, 0, '结构化错误不得落入 v1 fallback');
   assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 1);
   resetGlobals();
+});
+
+test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle 路径 full/delta 逐字节一致', async () => {
+  resetGlobals();
+  const prevV2 = globalThis.__typoraKernelV2;
+  const prevDisable = globalThis.__typoraDisableKernelV2;
+  globalThis.__typoraKernelV2 = true;
+  delete globalThis.__typoraDisableKernelV2;
+  delete globalThis.__typoraKernelV2Probe;
+
+  const VP = { width: 500, height: 400 };
+  const buildRichTree = (next = false) => {
+    const label = el('div', { fontSize: '14px', lineHeight: '18px', display: 'inline-block' }, [], textOf(next ? 'SCORE2' : 'SCORE'));
+    label.firstLineStyle = { fontSize: '16px', lineHeight: 'normal' };
+    const num = el('div', { fontSize: '14px', lineHeight: '18px', display: 'inline-block' }, [], textOf(next ? '99' : '12'));
+    const empty = el('div', { width: '20px', height: '10px' }, [], null);
+    const children = next
+      ? [label, num, empty, el('div', { width: '12px', height: '12px' }, [], textOf('X'))]
+      : [label, num, empty];
+    const hud = el('div', { display: 'block', padding: '8px', fontSize: '14px', lineHeight: '20px' }, children, textOf(next ? 'HUD2 ' : 'HUD '));
+    const body = el('body', { width: '500px', height: '400px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [hud]);
+    return { body, hud, label, num, empty };
+  };
+  const decorate = (request, phase) => {
+    const byPath = new Map(request.nodes.map((node) => [node.path, node]));
+    const hud = byPath.get('body/div[1]');
+    const label = byPath.get('body/div[1]/div[1]');
+    const num = byPath.get('body/div[1]/div[2]');
+    const empty = byPath.get('body/div[1]/div[3]');
+    const extra = byPath.get('body/div[1]/div[4]') || null;
+    assert.ok(hud && label && num && empty, 'rich fixture nodes must exist');
+    const full = phase === 'full';
+    label.metricsRev = full ? 7 : 9;
+    hud.metricsRev = full ? 13 : 17;
+    num.metricsRev = full ? 5 : 11;
+    empty.text = '';
+    empty.inline = null;
+    empty.textMetrics = null;
+    empty.fontMetrics = null;
+    empty.metricsRev = full ? 19 : 29;
+    if (extra) extra.metricsRev = 23;
+    return { hud, label, num, empty, extra };
+  };
+  const buildRequestForPhase = (next, phase) => {
+    const tree = buildRichTree(next);
+    const request = buildRequest(tree.body, VP, {
+      ...measureOptions,
+      firstLineStyleOf: (node) => (node && node.firstLineStyle) || null,
+    });
+    const entries = decorate(request, phase);
+    return { request, entries };
+  };
+  const wrapCaptureApi = (instance, frames) => {
+    const exp = instance.exports;
+    return {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      layout_len: (...args) => exp.layout_len(...args),
+      layout_delta_len: (...args) => exp.layout_delta_len(...args),
+      kernel_step: (pointer, length) => {
+        frames.push(Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length)));
+        return exp.kernel_step(pointer, length);
+      },
+    };
+  };
+  const newRegistry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+  const oldRegistry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+  let newBytesReturned = 0;
+  const origNewIntern = newRegistry.internBundle.bind(newRegistry);
+  newRegistry.internBundle = (bundle) => {
+    const interned = origNewIntern(bundle);
+    if (interned && interned.canonicalBytes instanceof Uint8Array) newBytesReturned += 1;
+    return interned;
+  };
+  const origOldIntern = oldRegistry.internBundle.bind(oldRegistry);
+  oldRegistry.internBundle = (bundle) => {
+    const interned = origOldIntern(bundle);
+    // 强制走 getOrCreateTextId 的 bytes=null 分支，即旧 encodeTextBundle 路径。
+    return { textId: interned.textId, key: interned.key, created: interned.created };
+  };
+  const run = async (registry, frames) => {
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const kernel = createWasmKernel(wrapCaptureApi(instance, frames), { textRegistry: registry });
+    globalThis.__typoraKernelV2Probe = {};
+    const first = buildRequestForPhase(false, 'full');
+    const fullResponse = kernel.layout({ ...first.request, tree: 'a1_wire_byte_equal' });
+    const second = buildRequestForPhase(true, 'delta');
+    const deltaResponse = kernel.layoutDelta({
+      tree: 'a1_wire_byte_equal', viewport: VP, reset: false, remove: [], upsert: second.request.nodes,
+    });
+    const probe = { ...globalThis.__typoraKernelV2Probe };
+    delete globalThis.__typoraKernelV2Probe;
+    return { fullResponse, deltaResponse, probe, first: first.entries, second: second.entries };
+  };
+  try {
+    const framesNew = [];
+    const framesOld = [];
+    const newRun = await run(newRegistry, framesNew);
+    const oldRun = await run(oldRegistry, framesOld);
+
+    // 夹具覆盖：inline 同时含 element/text、firstLine、textMetrics/fontMetrics、空文本、非零 metricsRev。
+    assert.ok(newRun.first.label.firstLine, 'firstLine 必须进入 request');
+    assert.ok(newRun.first.label.inline.some((entry) => entry.type === 'text'), 'inline 需含 text 元素');
+    assert.ok(newRun.first.hud.inline.some((entry) => entry.type === 'text'), 'hud inline 需含 text 元素');
+    assert.ok(newRun.first.hud.inline.some((entry) => entry.type === 'element'), 'hud inline 需含 element 元素');
+    assert.ok(newRun.first.label.textMetrics && newRun.first.label.fontMetrics, '需含 textMetrics/fontMetrics');
+    assert.equal(newRun.first.empty.text, '');
+    assert.equal(newRun.first.empty.inline, null);
+    assert.equal(newRun.first.empty.textMetrics, null);
+    assert.equal(newRun.first.empty.fontMetrics, null);
+    assert.equal(newRun.first.empty.metricsRev, 19, '空文本 bundle 需带非零 metricsRev');
+    assert.equal(newRun.first.label.metricsRev, 7);
+    assert.ok(newRun.second.extra, 'Delta 阶段需插入新节点覆盖 ensureTextOp(bytes)');
+    assert.equal(newRun.second.empty.metricsRev, 29, 'Delta 阶段空文本 bundle metricsRev 需变化');
+    assert.notEqual(newRun.second.label.metricsRev, newRun.first.label.metricsRev);
+
+    assert.ok(newBytesReturned > 0, '新路径必须拿到 canonicalBytes');
+    assert.ok(newRun.probe.full >= 1 && newRun.probe.delta >= 1, '需实际覆盖 Full 与 Delta 帧');
+    assert.equal(newRun.probe.resync, 0, '夹具不应触发 resync/full 自愈');
+    assert.equal(newRun.probe.protocol_error, 0, '新路径不得产生协议错误');
+    assert.equal(oldRun.probe.resync, 0, '旧路径夹具不应触发 resync');
+    assert.equal(framesNew.length, framesOld.length, '新旧路径帧数必须一致');
+    assert.ok(framesNew.length >= 2, '至少应有 Full + Delta 两帧');
+    for (let index = 0; index < framesNew.length; index += 1) {
+      assert.deepEqual(framesNew[index], framesOld[index], 'frame ' + index + ' bytes must match old encode path');
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(newRun.fullResponse)), JSON.parse(JSON.stringify(oldRun.fullResponse)), 'full 响应一致');
+    assert.deepEqual(JSON.parse(JSON.stringify(newRun.deltaResponse)), JSON.parse(JSON.stringify(oldRun.deltaResponse)), 'delta 响应一致');
+  } finally {
+    delete globalThis.__typoraKernelV2Probe;
+    resetGlobals();
+    if (prevV2 !== undefined) globalThis.__typoraKernelV2 = prevV2;
+    if (prevDisable !== undefined) globalThis.__typoraDisableKernelV2 = prevDisable;
+  }
 });
