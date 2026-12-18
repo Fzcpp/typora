@@ -318,18 +318,9 @@ function encodeLko2Frame(frame) {
   return Uint8Array.from(bytes);
 }
 
-function wrapLegacyApi(overrides = {}) {
-  const wrapper = {};
-  for (const key of Object.keys(api)) {
-    if (key === 'kernel_step') continue;
-    wrapper[key] = api[key];
-  }
-  return Object.assign(wrapper, overrides);
-}
-
-function makeHarness({ legacyExports = false } = {}) {
+function makeHarness() {
   const frames = [];
-  const wrapped = legacyExports ? wrapLegacyApi() : {
+  const wrapped = {
     memory: api.memory,
     alloc: (n) => api.alloc(n),
     result_ptr: () => api.result_ptr(),
@@ -602,26 +593,69 @@ test('v2 observer overflow 走同 tree_key Full 自愈并记录 resync', () => {
   resetGlobals();
 });
 
-test('回退开关优先级不变：DisableKernelV2 强制 v1 且不触碰 kernel_step', () => {
+test('Stage J 定版：Disable 优先级不变、observer 关闭且 legacy 经 kernel_step 出盒与 oracle 逐 bit 一致', () => {
   resetGlobals();
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraDisableKernelV2 = true;
+  assert.equal(isKernelV2Enabled(), false, '① Disable 优先级高于 __typoraKernelV2');
   globalThis.__typoraKernelV2Probe = {};
   setActiveRules([]);
   setActivePseudoRules([]);
   TreeMutationObserver.reset();
-  const { frames, backend, tree } = makeHarness({ legacyExports: true });
+  const { frames, backend, tree } = makeHarness();
   const viewport = { width: 800, height: 600 };
   backend.compute(viewport);
-  assert.equal(frames.length, 0, '强制 v1 不得调用 kernel_step');
+  assert.equal(frames.length, 1, 'Disable 下 legacy 仍经 kernel_step 传输首帧');
+  assert.equal(parseLk2Frame(frames[0].input).kind, 'full', '首帧应为 Full 帧');
+  assert.equal(parseLko2Frame(frames[0].output).status, 0);
+  assert.equal(tree.body._nodeId, undefined, '② observer 未启用：未分配稳定 NodeId');
+  assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+  assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 0);
+  assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0);
+  assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 0);
+  assert.ok(globalThis.__typoraKernelV2Probe.sigVisits > 0, 'legacy rust-backend 仍走签名构建路径（非 observer）');
+
   tree.num.textContent = '100';
   backend.compute(viewport);
-  assert.equal(frames.length, 0);
-  assertSameState(collectState(tree.body), oracleState(viewport, (t) => { t.num.textContent = '100'; }), 'disable v2');
+  assert.equal(frames.length, 2, '增量应再发一帧');
+  assert.equal(parseLk2Frame(frames[1].input).kind, 'delta', '增量应走 Delta 帧');
+  assert.equal(parseLko2Frame(frames[1].output).status, 0);
+  assert.equal(globalThis.__typoraKernelV2Probe.frames, 2);
+  assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+  assert.equal(globalThis.__typoraKernelV2Probe.delta, 1);
+  assert.equal(tree.body._nodeId, undefined, 'observer 全程未启用');
+  assertSameState(collectState(tree.body), oracleState(viewport, (t) => { t.num.textContent = '100'; }), 'disable v2 legacy transport');
+
+  // ③ 直接 kernel.layout/layoutDelta 在 Disable 下亦走 kernel_step v2 Full/Delta，且不做 JS 签名遍历。
+  const directTree = buildTree();
+  const directKernel = createWasmKernel(api);
+  globalThis.__typoraKernelV2Probe = {};
+  const directRequest = buildRequest(directTree.body, viewport, { ...measureOptions, styleOf: layoutStyleOf });
+  const directFull = directKernel.layout({ ...directRequest, tree: 'stage_j_disable_direct' });
+  assert.notEqual(directFull.delta, true, 'layout 应返回 Full 快照');
+  assert.equal(globalThis.__typoraKernelV2Probe.frames, 1);
+  assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+  assert.equal(globalThis.__typoraKernelV2Probe.sigVisits, 0, 'kernel_step 直连传输不做 JS 签名遍历');
+  applyBoxes(directTree.body, directFull);
+  assertSameState(collectState(directTree.body), oracleState(viewport, null), 'direct disable full');
+
+  directTree.num.textContent = '100';
+  const nextRequest = buildRequest(directTree.body, viewport, { ...measureOptions, styleOf: layoutStyleOf });
+  const directDelta = directKernel.layoutDelta({
+    tree: 'stage_j_disable_direct', viewport, reset: false, remove: [], upsert: nextRequest.nodes,
+  });
+  assert.equal(directDelta.delta, true, '后续 layoutDelta 应返回稀疏 Delta');
+  assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+  assert.equal(globalThis.__typoraKernelV2Probe.delta, 1);
+  assert.equal(globalThis.__typoraKernelV2Probe.sigVisits, 0, 'layoutDelta 直连传输不做 JS 签名遍历');
+  applyBoxes(directTree.body, directDelta);
+  assertSameState(collectState(directTree.body), oracleState(viewport, (t) => { t.num.textContent = '100'; }), 'direct disable delta');
+  assert.equal(globalThis.__typoraKernelV2, true, '不得改写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, true, '不得改写 __typoraDisableKernelV2');
   resetGlobals();
 });
 
-test('Stage M forceV2 与 Disable 定版口径：优先级不变、forceV2 仍经 kernel_step、observer 关闭', () => {
+test('Stage J forceV2 兼容与 Disable 定版口径：优先级不变、forceV2 仍经 kernel_step、observer 关闭', () => {
   resetGlobals();
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraDisableKernelV2 = true;
@@ -661,21 +695,25 @@ test('Stage M forceV2 与 Disable 定版口径：优先级不变、forceV2 仍�
   resetGlobals();
 });
 
-test('v2 observer 连续 protocol_error 重试一次后回退 v1 并保持可用', () => {
+test('Stage J R5：observer 单次 protocol_error 同帧自愈；连续失败达上限落 observer.failed/legacy 传输，恢复后继续出盒', () => {
   resetGlobals();
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
+  globalThis.__typoraLayoutTrace = [];
   let corrupt = 0;
-  // Stage M 仍保留 v1 fallback 语义（Stage J 改口径）：旧导出经真实 wasm 导出值复制提供，测试源不直写旧 ABI 名。
-  const wrapped = wrapLegacyApi();
-  wrapped.kernel_step = (p, l) => {
-    const out = api.kernel_step(p, l);
-    if (corrupt > 0) {
-      const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
-      view[6] = 2;
-      if (corrupt === 1) corrupt = 0;
-    }
-    return out;
+  const wrapped = {
+    memory: api.memory,
+    alloc: (n) => api.alloc(n),
+    result_ptr: () => api.result_ptr(),
+    kernel_step: (p, l) => {
+      const out = api.kernel_step(p, l);
+      if (corrupt > 0) {
+        const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+        view[6] = 2;
+        if (corrupt === 1) corrupt = 0;
+      }
+      return out;
+    },
   };
   const kernel = createWasmKernel(wrapped);
   const tree = buildTree();
@@ -686,32 +724,73 @@ test('v2 observer 连续 protocol_error 重试一次后回退 v1 并保持可用
   setActivePseudoRules([]);
   TreeMutationObserver.reset();
   const viewport = { width: 800, height: 600 };
-  backend.compute(viewport);
-  corrupt = 1;
-  tree.num.textContent = '100';
-  mirror.num.textContent = '100';
-  backend.compute(viewport);
-  applyBoxes(mirror.body, oracleLayoutFull(buildRequest(mirror.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
-  assertSameState(collectState(tree.body), collectState(mirror.body), 'retry once');
-  corrupt = 2;
-  tree.labelText.textContent = 'SCORE2';
-  tree.label._children[0].textContent = 'SCORE2';
-  tree.label.textContent = 'SCORE2';
-  backend.compute(viewport);
-  // oracle for the same final tree state
-  const fresh = buildTree();
-  fresh.num.textContent = '100';
-  fresh.label.textContent = 'SCORE2';
-  applyBoxes(fresh.body, oracleLayoutFull(buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
-  assertSameState(collectState(tree.body), collectState(fresh.body), 'fallback v1');
-  assert.ok(globalThis.__typoraKernelV2Probe.protocol_error >= 2);
-  // subsequent frame uses v1 fallback without corrupting boxes
-  tree.num.textContent = '55';
-  fresh.num.textContent = '55';
-  backend.compute(viewport);
-  applyBoxes(fresh.body, oracleLayoutFull(buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
-  assertSameState(collectState(tree.body), collectState(fresh.body), 'after fallback');
-  resetGlobals();
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.map(String).join(' ')); };
+  try {
+    backend.compute(viewport);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.sigVisits, 0, 'observer Full 不做 legacy 签名遍历');
+
+    corrupt = 1;
+    tree.num.textContent = '100';
+    mirror.num.textContent = '100';
+    backend.compute(viewport);
+    applyBoxes(mirror.body, oracleLayoutFull(buildRequest(mirror.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    assertSameState(collectState(tree.body), collectState(mirror.body), 'retry once');
+    assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 1, '单次 status2 同帧 Full 重试成功');
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0, '单次自愈不计 observer fallback');
+    assert.equal(globalThis.__typoraKernelV2Probe.sigVisits, 0, 'observer 路径 sigVisits 保持 0');
+    assert.equal(warnings.length, 0, '单次自愈不产生恢复告警');
+
+    corrupt = 2;
+    tree.labelText.textContent = 'SCORE2';
+    tree.label._children[0].textContent = 'SCORE2';
+    tree.label.textContent = 'SCORE2';
+    let caught = null;
+    try { backend.compute(viewport); } catch (error) { caught = error; }
+    assert.ok(caught, '持续 protocol_error 必须向调用方抛结构化错误');
+    assert.equal(caught.kind, 'state_invariant');
+    assert.equal(caught.code, 'V2_STATE_INVARIANT');
+    assert.equal(caught.needsFullRebuild, true);
+    const probe = globalThis.__typoraKernelV2Probe;
+    assert.equal(probe.fallbackCount, 1, 'observer 一轮恢复只计一次 fallbackCount');
+    assert.equal(warnings.length, 1, 'observer 恢复告警限一次');
+    assert.ok(warnings[0].includes('observer decode/state invariant'), '告警应说明结构化恢复');
+    const recoveryTraces = globalThis.__typoraLayoutTrace.filter((entry) => entry.recoveryAttempt);
+    assert.deepEqual(recoveryTraces.map((entry) => entry.recoveryAttempt), [1, 2], 'observer 最多 2 次 Full 重建后 failed');
+
+    // 清除 corruption：observer 已 failed，后续走 legacy 非 observer v2 传输，Full/Delta 均正常出盒。
+    corrupt = 0;
+    tree.num.textContent = '55';
+    const beforeRecovery = { full: probe.full, delta: probe.delta };
+    backend.compute(viewport);
+    const fresh = buildTree();
+    fresh.num.textContent = '55';
+    fresh.label.textContent = 'SCORE2';
+    applyBoxes(fresh.body, oracleLayoutFull(buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    assertSameState(collectState(tree.body), collectState(fresh.body), 'legacy full after observer failed');
+    assert.equal(probe.full, beforeRecovery.full + 1, '恢复后首帧经 legacy Full 传输');
+    assert.equal(probe.fallbackCount, 1, '回落 legacy 不重复累计 fallbackCount');
+    assert.equal(warnings.length, 1, '恢复后不重复告警');
+    assert.ok(probe.sigVisits > 0, '恢复后走 legacy 签名构建路径');
+
+    tree.num.textContent = '66';
+    fresh.num.textContent = '66';
+    applyBoxes(fresh.body, oracleLayoutFull(buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    backend.compute(viewport);
+    assert.equal(probe.delta, beforeRecovery.delta + 1, '恢复后增量经 legacy Delta 传输');
+    assertSameState(collectState(tree.body), collectState(fresh.body), 'legacy delta after observer failed');
+    assert.equal(probe.fallbackCount, 1);
+    assert.equal(warnings.length, 1);
+  } finally {
+    console.warn = originalWarn;
+    delete globalThis.__typoraLayoutTrace;
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+    TreeMutationObserver.reset();
+  }
 });
 
 test('metricsRev 失效闭环：observer 同 tree_key/NodeId Full 重测，resync=0 且几何与 oracle 一致', () => {

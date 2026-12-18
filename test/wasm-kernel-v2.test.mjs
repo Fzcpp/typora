@@ -30,13 +30,33 @@ function oracleLayoutFull(request) {
   });
 }
 
-function legacyApiWith(overrides = {}) {
-  const wrapper = {};
-  for (const key of Object.keys(api)) {
-    if (key === 'kernel_step') continue;
-    wrapper[key] = api[key];
-  }
-  return Object.assign(wrapper, overrides);
+function trackedWasmApi(onStep = null) {
+  const allowedExports = new Set(['memory', 'alloc', 'result_ptr', 'kernel_step']);
+  const forbiddenExportsCalled = [];
+  let stepCalls = 0;
+  const target = {
+    memory: api.memory,
+    alloc: (...args) => api.alloc(...args),
+    result_ptr: () => api.result_ptr(),
+    kernel_step: (pointer, length) => {
+      stepCalls += 1;
+      const out = api.kernel_step(pointer, length);
+      if (onStep) onStep(out, pointer, length);
+      return out;
+    },
+  };
+  const wrapped = new Proxy(target, {
+    get(t, prop, receiver) {
+      if (typeof prop === 'string' && !allowedExports.has(prop)) {
+        return (...args) => {
+          forbiddenExportsCalled.push(prop);
+          return typeof api[prop] === 'function' ? api[prop](...args) : api[prop];
+        };
+      }
+      return Reflect.get(t, prop, receiver);
+    },
+  });
+  return { api: wrapped, forbiddenExportsCalled, getStepCalls: () => stepCalls };
 }
 
 function createLegacyOracleKernel(options = {}) {
@@ -169,73 +189,63 @@ function collectBoxes(root) {
 
 const measureOptions = { measure, advances };
 
-test('默认与回退开关走 v1 JSON 路径且不触碰 kernel_step', () => {
+test('Stage J：默认与 Disable 均经 kernel_step v2 传输，Disable 优先级不变', () => {
   resetGlobals();
-  let kernelStepCalls = 0;
-  const wrappedApi = legacyApiWith({
-    kernel_step: (...args) => { kernelStepCalls += 1; return api.kernel_step(...args); },
-  });
+  const tracked = trackedWasmApi();
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
   const expected = oracleLayoutFull(request);
-  const kernel = createWasmKernel(wrappedApi);
-  const actual = kernel.layout({ ...request, tree: 'js_flag_v1' });
-  assert.equal(kernelStepCalls, 0, '默认应走 v1 路径');
+  const kernel = createWasmKernel(tracked.api);
+  assert.equal(kernel.kernelV2Available, true);
+  assert.equal(typeof kernel.layoutDelta, 'function');
+  const actual = kernel.layout({ ...request, tree: 'js_flag_default' });
+  assert.equal(tracked.getStepCalls(), 1, '默认应经 kernel_step Full');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], '默认路径对旧 ABI 导出调用计数 0');
   assert.equal(globalThis.__typoraKernelV2Probe, undefined, '探针默认关不得创建全局对象');
-  assertResponsesEqual(actual, expected, 'default v1');
+  assertResponsesEqual(actual, expected, 'default v2 transport');
+  assert.equal(globalThis.__typoraKernelV2, undefined, '默认调用不得写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '默认调用不得写 __typoraDisableKernelV2');
 
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraDisableKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
   assert.equal(isKernelV2Enabled(), false, 'DisableKernelV2 优先级高于 KernelV2');
-  const disabled = kernel.layout({ ...request, tree: 'js_flag_v1_disabled' });
-  assert.equal(kernelStepCalls, 0, '回退开关强制 v1');
-  assertResponsesEqual(disabled, expected, 'disable override');
+  const disabled = kernel.layout({ ...request, tree: 'js_flag_disabled' });
+  assert.equal(tracked.getStepCalls(), 2, 'Disable 下仍经 kernel_step（不再回退 JSON）');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], 'Disable 路径对旧 ABI 导出调用计数 0');
+  assertResponsesEqual(disabled, expected, 'disable override v2 transport');
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  assert.equal(globalThis.__typoraKernelV2, true, '不得改写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, true, '不得改写 __typoraDisableKernelV2');
   resetGlobals();
 });
 
-test('forceV2：实例级强制 v2 绕过全局开关且不写全局；默认实例仍 v1；Disable 优先级不变', () => {
+test('forceV2：实例级兼容标记不读写全局；默认实例同样经 kernel_step；Disable 优先级不变', () => {
   resetGlobals();
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
   const expected = oracleLayoutFull(request);
 
-  // 默认实例仍走 v1：legacy wrapper 提供旧导出，仅用 kernel_step 计数证明未触碰 v2 传输。
-  let defaultStepCalls = 0;
-  const defaultApi = legacyApiWith({
-    kernel_step: (...args) => { defaultStepCalls += 1; return api.kernel_step(...args); },
-  });
-  const defaultKernel = createWasmKernel(defaultApi);
-  const defaultResponse = defaultKernel.layout({ ...request, tree: 'm1_default_v1' });
-  assert.equal(defaultStepCalls, 0, '默认实例仍走 v1，不触碰 kernel_step');
-  assertResponsesEqual(defaultResponse, expected, 'default v1 matches v2 full oracle');
+  // 默认实例（无全局开关）同样经 kernel_step Full，不得触碰旧 ABI 导出。
+  const defaultTracked = trackedWasmApi();
+  const defaultKernel = createWasmKernel(defaultTracked.api);
+  const defaultResponse = defaultKernel.layout({ ...request, tree: 'm1_default_v2' });
+  assert.equal(defaultTracked.getStepCalls(), 1, '默认实例经 kernel_step 传输');
+  assert.deepEqual(defaultTracked.forbiddenExportsCalled, [], '默认实例对旧 ABI 导出调用计数 0');
+  assertResponsesEqual(defaultResponse, expected, 'default v2 transport matches full oracle');
   assert.equal(globalThis.__typoraKernelV2, undefined, '默认实例不得写 __typoraKernelV2');
   assert.equal(globalThis.__typoraDisableKernelV2, undefined, '默认实例不得写 __typoraDisableKernelV2');
 
-  // forceV2 实例：不读全局开关、走 kernel_step（v2 Full），且不污染默认态。
-  let forceStepCalls = 0;
-  const forbiddenExportsCalled = [];
-  const allowedExports = new Set(['memory', 'alloc', 'result_ptr', 'kernel_step']);
-  const forceApi = new Proxy({
-    memory: api.memory,
-    alloc: (...args) => api.alloc(...args),
-    result_ptr: () => api.result_ptr(),
-    kernel_step: (...args) => { forceStepCalls += 1; return api.kernel_step(...args); },
-  }, {
-    get(target, prop, receiver) {
-      if (typeof prop === 'string' && !allowedExports.has(prop)) {
-        return (...args) => { forbiddenExportsCalled.push(prop); return api[prop](...args); };
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
+  // forceV2 实例：兼容标记保留、不读全局开关、经 kernel_step Full，且不污染默认态。
+  const forceTracked = trackedWasmApi();
   globalThis.__typoraKernelV2Probe = {};
-  const forceKernel = createWasmKernel(forceApi, { forceV2: true });
+  const forceKernel = createWasmKernel(forceTracked.api, { forceV2: true });
   assert.equal(globalThis.__typoraKernelV2, undefined, 'forceV2 构造不得写 __typoraKernelV2');
   assert.equal(globalThis.__typoraDisableKernelV2, undefined, 'forceV2 构造不得写 __typoraDisableKernelV2');
   const forced = forceKernel.layout({ ...request, tree: 'm1_force_v2' });
   assertResponsesEqual(forced, expected, 'forceV2 full');
-  assert.equal(forceStepCalls, 1, 'forceV2 必须经 kernel_step');
-  assert.deepEqual(forbiddenExportsCalled, [], 'forceV2 对旧 ABI 导出调用计数 0');
+  assert.equal(forceTracked.getStepCalls(), 1, 'forceV2 必须经 kernel_step');
+  assert.deepEqual(forceTracked.forbiddenExportsCalled, [], 'forceV2 对旧 ABI 导出调用计数 0');
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   assert.equal(globalThis.__typoraKernelV2, undefined, 'forceV2 layout 调用不得写 __typoraKernelV2');
   assert.equal(globalThis.__typoraDisableKernelV2, undefined, 'forceV2 layout 调用不得写 __typoraDisableKernelV2');
@@ -244,10 +254,10 @@ test('forceV2：实例级强制 v2 绕过全局开关且不写全局；默认实
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraDisableKernelV2 = true;
   assert.equal(isKernelV2Enabled(), false, 'Disable 优先级高于 KernelV2');
-  const beforeCalls = forceStepCalls;
+  const beforeCalls = forceTracked.getStepCalls();
   const forcedDisabled = forceKernel.layout({ ...request, tree: 'm1_force_v2_disabled' });
-  assert.equal(forceStepCalls, beforeCalls + 1, 'forceV2 在 Disable 下仍经 kernel_step');
-  assert.deepEqual(forbiddenExportsCalled, [], 'Disable 下 forceV2 对旧 ABI 导出调用计数仍为 0');
+  assert.equal(forceTracked.getStepCalls(), beforeCalls + 1, 'forceV2 在 Disable 下仍经 kernel_step');
+  assert.deepEqual(forceTracked.forbiddenExportsCalled, [], 'Disable 下 forceV2 对旧 ABI 导出调用计数仍为 0');
   assert.equal(globalThis.__typoraKernelV2, true, 'forceV2 不得改写 __typoraKernelV2');
   assert.equal(globalThis.__typoraDisableKernelV2, true, 'forceV2 不得改写 __typoraDisableKernelV2');
   assertResponsesEqual(forcedDisabled, expected, 'forceV2 under disable');
@@ -377,24 +387,19 @@ test('附加字段变化触发 Full 自愈并保持逐盒一致', () => {
   resetGlobals();
 });
 
-test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续可用', () => {
+test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
   resetGlobals();
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
-  let corruptMode = 0; // 0 正常，1 仅破坏下一帧输出状态，2 持续破坏
-  // Stage M 仍保留 v1 fallback 语义（Stage J 改口径）：旧导出经 legacy wrapper 提供。
-  const wrappedApi = legacyApiWith({
-    kernel_step: (pointer, length) => {
-      const out = api.kernel_step(pointer, length);
-      if (corruptMode !== 0) {
-        const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
-        view[6] = 2; // LKO2 header: magic(4)+version(2)+status(1)
-        if (corruptMode === 1) corruptMode = 0;
-      }
-      return out;
-    },
+  let corruptNextFrame = false;
+  const tracked = trackedWasmApi((out) => {
+    if (corruptNextFrame) {
+      corruptNextFrame = false;
+      const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+      view[6] = 2; // LKO2 header: magic(4)+version(2)+status(1)
+    }
   });
-  const v2Kernel = createWasmKernel(wrappedApi);
+  const v2Kernel = createWasmKernel(tracked.api);
   const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
   const v1Tree = buildHudTree();
@@ -411,7 +416,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
   step('init', null);
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 8, fallbackCount: 0, decodeErrors: 0 });
 
-  corruptMode = 1;
+  corruptNextFrame = true;
   step('retry once', (a, b) => {
     for (const tree of [a, b]) {
       tree.labelText.text = 'HELLO';
@@ -419,24 +424,46 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
     }
   });
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 2, delta: 1, resync: 1, protocol_error: 1, sigVisits: 16, fallbackCount: 0, decodeErrors: 0 });
+  assert.equal(tracked.getStepCalls(), 3, '仅 Delta 初始帧 + 同帧 Full 重试');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], '不得调用旧 ABI 导出');
+  resetGlobals();
+});
 
-  corruptMode = 2;
-  step('fallback v1', (a, b) => {
-    for (const tree of [a, b]) {
-      tree.labelText.text = 'WORLD';
-      tree.labelText.textContent = 'WORLD';
+test('状态 2 连续失败抛结构化 V2_STATE_INVARIANT，不回退旧响应且恢复后可重建', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  let corrupt = true;
+  const tracked = trackedWasmApi((out) => {
+    if (corrupt) {
+      const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+      view[6] = 2; // LKO2 header: magic(4)+version(2)+status(1)
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 24, fallbackCount: 1, decodeErrors: 0 });
+  const kernel = createWasmKernel(tracked.api);
+  const tree = buildHudTree();
+  const viewport = { width: 800, height: 600 };
+  const request = buildRequest(tree.body, viewport, measureOptions);
+  let returned = false;
+  let caught = null;
+  try {
+    kernel.layout({ ...request, tree: 'state2_persistent' });
+    returned = true;
+  } catch (error) { caught = error; }
+  assert.equal(returned, false, '连续失败不得返回旧响应');
+  assert.ok(caught, '连续失败必须抛结构化错误');
+  assert.equal(caught.kind, 'state_invariant');
+  assert.equal(caught.code, 'V2_STATE_INVARIANT');
+  assert.equal(caught.needsFullRebuild, true);
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 2, full: 2, delta: 0, resync: 1, protocol_error: 2, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  assert.equal(tracked.getStepCalls(), 2, '仅初始 Full + 同帧 Full 重试');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], '不得调用旧 ABI 导出');
 
-  corruptMode = 0;
-  step('after fallback stays v1', (a, b) => {
-    for (const tree of [a, b]) {
-      tree.labelText.text = 'AGAIN';
-      tree.labelText.textContent = 'AGAIN';
-    }
-  });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 32, fallbackCount: 1, decodeErrors: 0 });
+  corrupt = false;
+  const recovered = kernel.layout({ ...request, tree: 'state2_persistent' });
+  assertResponsesEqual(recovered, oracleLayoutFull(request), 'recovered after persistent status2');
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 3, delta: 0, resync: 1, protocol_error: 2, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  assert.equal(tracked.getStepCalls(), 3);
   resetGlobals();
 });
 
@@ -510,10 +537,9 @@ test('v2 Delta 稀疏响应：只物化 changed/removed，不再回传整棵 nod
   resetGlobals();
 });
 
-test('decodedToResponse 不变量错误走 R5 结构化通道，不落入 v1 fallback', () => {
+test('decodedToResponse 不变量错误走 R5 结构化通道，不回退旧响应', () => {
   resetGlobals();
   globalThis.__typoraKernelV2 = true;
-  let v1FallbackCalls = 0;
   let corruptOnce = true;
   const wrapped = {
     memory: api.memory,
@@ -542,7 +568,7 @@ test('decodedToResponse 不变量错误走 R5 结构化通道，不落入 v1 fal
   assert.equal(error.kind, 'decode_invariant');
   assert.equal(error.code, 'V2_DECODE_INVARIANT');
   assert.equal(error.needsFullRebuild, true);
-  assert.equal(v1FallbackCalls, 0, '结构化错误不得落入 v1 fallback');
+  assert.deepEqual(Object.keys(wrapped).sort(), ['alloc', 'kernel_step', 'memory', 'result_ptr'], '仅暴露 kernel_step ABI，无旧导出');
   resetGlobals();
 });
 
@@ -571,7 +597,6 @@ test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta
   assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 0);
 
   let corruptNextDelta = true;
-  let v1FallbackCalls = 0;
   const wrapped = {
     memory: api.memory,
     alloc: (...args) => api.alloc(...args),
@@ -623,7 +648,7 @@ test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta
   assert.equal(caught.needsFullRebuild, true);
   assert.equal(errorDetail.decodeErrors, 1, '计时包装须在 decode_invariant 时计 decodeErrors');
   assert.equal(typeof errorDetail.materializeMs, 'number', '错误帧 finally 也须记录 materializeMs');
-  assert.equal(v1FallbackCalls, 0, '结构化错误不得落入 v1 fallback');
+  assert.deepEqual(Object.keys(wrapped).sort(), ['alloc', 'kernel_step', 'memory', 'result_ptr'], '仅暴露 kernel_step ABI，无旧导出');
   assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 1);
   resetGlobals();
 });
@@ -1014,8 +1039,6 @@ test('Gate B ops-style：样式签名引用复用与全量重算逐帧逐字节�
       memory: exp.memory,
       alloc: (...args) => exp.alloc(...args),
       result_ptr: () => exp.result_ptr(),
-      layout_len: (...args) => exp.layout_len(...args),
-      layout_delta_len: (...args) => exp.layout_delta_len(...args),
       kernel_step: (pointer, length) => {
         frames.push(Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length)));
         return exp.kernel_step(pointer, length);
