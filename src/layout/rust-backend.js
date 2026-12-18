@@ -60,31 +60,32 @@ const LENGTH_KEYS = new Set([
  * 计算样式 → 内核认的字符串表。数字按 px 处理（兼容层的 Style 存的可能是数也可能是串）。
  * @param {object} style
  */
+const STYLE_KEYS = [
+  'display', 'position', 'boxSizing', 'overflow', 'visibility', 'opacity', 'zIndex',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+  'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
+  'top', 'right', 'bottom', 'left',
+  'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing',
+  'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'containerType', 'containerName',
+  'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
+  // 内核读、但原来没映射的四条：漏了它们运行时等于永远走默认值。
+  'textIndent', 'direction', 'aspectRatio', 'webkitLineClamp',
+  'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignContent', 'alignItems', 'alignSelf', 'justifySelf',
+  'flexGrow', 'flexShrink', 'flexBasis', 'order',
+  'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd',
+  'gridAutoRows', 'gridAutoColumns', 'gridTemplateAreas', 'gridArea', 'gridAutoFlow',
+  // 匿名网格项要按 justify-items 摆（filter-drop-shadow 的 .chip 靠它水平居中）。
+  'justifyItems',
+  'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap',
+  'columnCount', 'columnWidth', 'columns', 'columnFill',
+  'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide'
+];
+
 export function styleFor(style = {}) {
-  const KEYS = [
-    'display', 'position', 'boxSizing', 'overflow', 'visibility', 'opacity', 'zIndex',
-    'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
-    'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
-    'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
-    'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
-    'top', 'right', 'bottom', 'left',
-    'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing',
-    'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'containerType', 'containerName',
-    'textAlign', 'whiteSpace', 'verticalAlign', 'textTransform',
-    // 内核读、但原来没映射的四条：漏了它们运行时等于永远走默认值。
-    'textIndent', 'direction', 'aspectRatio', 'webkitLineClamp',
-    'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignContent', 'alignItems', 'alignSelf', 'justifySelf',
-    'flexGrow', 'flexShrink', 'flexBasis', 'order',
-    'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd',
-    'gridAutoRows', 'gridAutoColumns', 'gridTemplateAreas', 'gridArea', 'gridAutoFlow',
-    // 匿名网格项要按 justify-items 摆（filter-drop-shadow 的 .chip 靠它水平居中）。
-    'justifyItems',
-    'gridRowStart', 'gridRowEnd', 'rowGap', 'columnGap', 'gap',
-    'columnCount', 'columnWidth', 'columns', 'columnFill',
-    'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide'
-  ];
   const out = {};
-  for (const key of KEYS) {
+  for (const key of STYLE_KEYS) {
     const value = style[key];
     if (value == null || value === '') continue;
     // 只有长度类属性才补 px：兼容层的计算样式存数字，给 fontWeight/opacity 也补 px 会
@@ -335,6 +336,70 @@ function shallowSigOf(node) {
   return parts.join("\x01");
 }
 
+// Observer 侧 entry 签名：除直系文本/标签外还纳入稳定子键，父键/orderIndex，
+// 避免新节点替换、移动或排序变化被误判为未变而跳过重发。
+function observerChildSigOf(node, path, keyForNode) {
+  const parts = [];
+  const counters = new Map();
+  for (const child of childrenOf(node)) {
+    if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+    const tag = String(child.tagName || child.tag || "").toLowerCase();
+    if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') {
+      parts.push("T" + String(child.text == null ? (child.nodeValue || child.textContent || "") : child.text));
+      continue;
+    }
+    if (child.pseudo) {
+      const pseudoPath = path + "::" + child.pseudo;
+      parts.push("P" + child.pseudo + "#" + keyForNode(child, pseudoPath));
+      continue;
+    }
+    const index = (counters.get(tag) || 0) + 1;
+    counters.set(tag, index);
+    const childPath = path + "/" + tag + "[" + index + "]";
+    parts.push("E" + tag + "#" + keyForNode(child, childPath));
+  }
+  return parts.join("\x01");
+}
+
+function normalizedLayoutStyleValue(key, value) {
+  if (value == null || value === '') return '';
+  if (typeof value !== 'number') return String(value);
+  if (key === 'lineHeight') return value >= 4 ? value + 'px' : String(value);
+  return LENGTH_KEYS.has(key) ? value + 'px' : String(value);
+}
+
+// 只比较内核 entry 真正消费的样式键：仅绘制属性（background/boxShadow/--p 等）
+// 变化时 compactStyle 输出与 entry 逐字段不变，无需重建/重发。
+function styleObjectsLayoutEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  for (const key of STYLE_KEYS) {
+    const av = a[key];
+    const bv = b[key];
+    if (av === bv) continue;
+    if (normalizedLayoutStyleValue(key, av) !== normalizedLayoutStyleValue(key, bv)) return false;
+  }
+  return true;
+}
+
+function observerEntrySigEqual(a, b) {
+  return !!a && !!b
+    && (a.rawStyle === b.rawStyle || styleObjectsLayoutEqual(a.rawStyle, b.rawStyle))
+    && (a.firstStyle === b.firstStyle || styleObjectsLayoutEqual(a.firstStyle, b.firstStyle))
+    && a.parentFontPx === b.parentFontPx
+    && a.rootFontPx === b.rootFontPx
+    && a.vw === b.vw
+    && a.vh === b.vh
+    && a.childSig === b.childSig
+    && a.tag === b.tag
+    && a.parentKey === b.parentKey
+    && a.orderIndex === b.orderIndex
+    && a.intrinsicKey === b.intrinsicKey
+    && a.spanKey === b.spanKey
+    && a.transformKey === b.transformKey
+    && a.svgKey === b.svgKey;
+}
+
 export function compactStyle(source, viewport, parentFontPx, rootFontPx = 16) {
   const width = Number(viewport.width) || 0;
   const height = Number(viewport.height) || 0;
@@ -426,6 +491,12 @@ export function buildRequest(root, viewport, options = {}) {
     return key == null ? fallbackPath : String(key);
   };
   const nodes = [];
+  const entrySigCache = options.entrySigCache instanceof Map ? options.entrySigCache : null;
+  const sigCheck = options.sigCheck !== false;
+  const spanOfValue = (value) => {
+    const n = Number.parseInt(String(value ?? ''), 10);
+    return Number.isFinite(n) && n > 1 ? n : 1;
+  };
 
   const delta = options.delta || null;
   // 真实根字号（html 的 font-size，按实时视口求值）：rem 与继承 base 字号都以它为准。
@@ -469,7 +540,7 @@ export function buildRequest(root, viewport, options = {}) {
     }
   };
   // entry 干净时仍要下探子节点（子孙可能单独变了）：按同序续走 walk 即可，无需建本节点 entry。
-  const descendLight = (node, path, parentFontPx) => {
+  const descendLight = (node, path, parentFontPx, parentKey = null) => {
     const counters = new Map();
     let order = 0;
     for (const child of childrenOf(node)) {
@@ -478,12 +549,12 @@ export function buildRequest(root, viewport, options = {}) {
       if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
       const childOrder = order++;
       if (child.pseudo) {
-        walk(child, path + '::' + child.pseudo, parentFontPx, childOrder);
+        walk(child, path + '::' + child.pseudo, parentFontPx, childOrder, parentKey);
         continue;
       }
       const index = (counters.get(childTag) || 0) + 1;
       counters.set(childTag, index);
-      walk(child, path + '/' + childTag + '[' + index + ']', parentFontPx, childOrder);
+      walk(child, path + '/' + childTag + '[' + index + ']', parentFontPx, childOrder, parentKey);
     }
   };
 
@@ -498,8 +569,50 @@ export function buildRequest(root, viewport, options = {}) {
     const rawStyle = styleOf(node) || {};
     // transform 非 none 的祖先为 fixed 后代建立包含块（内核只读这个布尔标志决定包含块链）。
     const transformContainingBlock = hasTransformContainingBlock(rawStyle, node);
-    const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
     const rawFirst = firstLineStyleOf ? firstLineStyleOf(node) : (node.firstLineStyle || null);
+    const nodeTag = String(node.tagName || node.tag || '').toLowerCase();
+    const colSpan = spanOfValue(node.colSpan ?? node.attrs?.colspan ?? node.attrs?.colSpan);
+    const rowSpan = spanOfValue(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
+    const intrinsic = node.intrinsicSize;
+    const hasIntrinsic = !!(intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0);
+    const svgSigKey = nodeTag === 'svg'
+      ? JSON.stringify([
+        svgAttrValue(node.attrs, 'width') || "",
+        svgAttrValue(node.attrs, 'height') || "",
+        svgAttrValue(node.attrs, 'viewBox') || ""
+      ])
+      : "";
+    // Observer 增量缓存：签名一致则整条 entry 与上次发送逐字段相同，跳过样式压缩、
+    // 内联/度量与序列化，只继续下探子节点（子节点可能单独变化）。
+    let observerSig = null;
+    if (entrySigCache && stableKeys && !delta) {
+      observerSig = {
+        rawStyle,
+        firstStyle: rawFirst || null,
+        parentFontPx,
+        rootFontPx,
+        vw: viewport.width,
+        vh: viewport.height,
+        childSig: observerChildSigOf(node, path, keyForNode),
+        tag: nodeTag,
+        parentKey,
+        orderIndex,
+        intrinsicKey: hasIntrinsic ? Number(intrinsic.width) + "x" + Number(intrinsic.height) : "",
+        spanKey: colSpan + "," + rowSpan,
+        transformKey: transformContainingBlock ? "1" : "",
+        svgKey: svgSigKey,
+        hidden: false,
+        ownFontPx: parentFontPx,
+      };
+      const cachedSig = entrySigCache.get(nodeKey);
+      if (sigCheck && observerEntrySigEqual(cachedSig, observerSig)) {
+        cachedSig.rawStyle = observerSig.rawStyle;
+        cachedSig.firstStyle = observerSig.firstStyle;
+        if (nodeTag !== 'svg') descendLight(node, path, cachedSig.ownFontPx, nodeKey);
+        return;
+      }
+    }
+    const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
     const firstStyle = rawFirst
       ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx, rootFontPx)
       : null;
@@ -507,10 +620,14 @@ export function buildRequest(root, viewport, options = {}) {
     // 子节点的 em 基准：本节点解析后的字号；样式里没有字号就沿用父级（继承）。
     const ownFontPx = Number.isFinite(parsedOwn) && parsedOwn > 0 ? parsedOwn : parentFontPx;
     const hidden = String(style.display || '').trim().toLowerCase() === 'none';
+    if (observerSig) {
+      observerSig.hidden = hidden;
+      observerSig.ownFontPx = ownFontPx;
+    }
     const entry = {
       path: stableKeys ? nodeKey : path,
       parent: stableKeys ? parentKey : parentPathOf(path),
-      tag: String(node.tagName || node.tag || '').toLowerCase(),
+      tag: nodeTag,
       text: '',
       style
     };
@@ -520,19 +637,15 @@ export function buildRequest(root, viewport, options = {}) {
       entry.node = node;
     }
     // 表格跨格：内核 placement 网格需要 colspan/rowspan（属性或 IDL 反射）。
-    const spanOf = (value) => {
-      const n = Number.parseInt(String(value ?? ''), 10);
-      return Number.isFinite(n) && n > 1 ? n : 1;
-    };
-    entry.colSpan = spanOf(node.colSpan ?? node.attrs?.colspan ?? node.attrs?.colSpan);
-    entry.rowSpan = spanOf(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
+    entry.colSpan = colSpan;
+    entry.rowSpan = rowSpan;
     entry.orderIndex = orderIndex;
     if (transformContainingBlock) entry.transformContainingBlock = true;
     // replaced 元素（canvas 缓冲、img）的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸。
-    const intrinsic = node.intrinsicSize;
-    if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
+    if (hasIntrinsic) {
       entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
     }
+    if (observerSig) entrySigCache.set(nodeKey, observerSig);
     // 增量剪枝：签名全等 = 全量请求里这条 entry 一字不差，跳过构建与发送，
     // 只下探子孙（它们可能单独变了）。display:none 子树走骨架枚举。
     let sig = null;
@@ -1538,6 +1651,7 @@ export function createRustBackend(options = {}) {
       if (state && state.observer) {
         state.observer.ready = false;
         state.observer.live.clear();
+        if (state.observer.sigCache) state.observer.sigCache.clear();
       }
       if (state) {
         state.sent = false;
@@ -1589,6 +1703,7 @@ export function createRustBackend(options = {}) {
             obs = state.observer = {
               ready: false,
               live: new Map(),
+              sigCache: new Map(),
               keys: new WeakMap(),
               keyCounter: 0,
               lastViewport: null,
@@ -1638,15 +1753,21 @@ export function createRustBackend(options = {}) {
             fontPxCache.set(node, px);
             return px;
           };
-          const baseOptions = (batch) => ({
+          const baseOptions = (batch, extra = null) => ({
             ...options,
             stableKeys: true,
             nodeKey: keyOf,
             fullHiddenWalk: true,
             prefetchMeasures: undefined,
+            entrySigCache: obs.sigCache,
             ...(batch ? { textBatch: batch, deferMeasures: true } : {}),
+            ...(extra || {}),
           });
-          const buildFullEntries = (batch) => buildRequest(root, viewport, baseOptions(batch)).nodes;
+          const buildFullEntries = (batch) => {
+            const sigMap = new Map();
+            obs.sigCache = sigMap;
+            return buildRequest(root, viewport, baseOptions(batch, { entrySigCache: sigMap, sigCheck: false })).nodes;
+          };
           const buildShallow = (node, batch) => {
             const parent = node === root ? null : node.parentElement;
             const applyPath = observerApplyPath(node, root);
@@ -1688,7 +1809,10 @@ export function createRustBackend(options = {}) {
           };
           const removeLiveSubtree = (rootNode) => {
             for (const [key, node] of [...obs.live.entries()]) {
-              if (observerNodeIsInSubtree(node, rootNode)) obs.live.delete(key);
+              if (observerNodeIsInSubtree(node, rootNode)) {
+                obs.live.delete(key);
+                if (obs.sigCache) obs.sigCache.delete(key);
+              }
             }
           };
           const pushTrace = (fields) => {
