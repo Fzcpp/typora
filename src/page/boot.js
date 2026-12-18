@@ -19,7 +19,7 @@ import { createGLContext, wantsGL1 } from "../gl/context.js";
 import { createScenePainter } from "./scene.js";
 import { svgStyleTextOf } from "./svg-markup.js";
 import { cssStyleOf, createViewportStyleCache } from "./css.js";
-import { resolveViewportUnits } from "../layout/rust-backend.js";
+import { buildRequest, resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
 import { createBackgroundImageRegistry } from "./background-images.js";
 import { inflateGzip } from "./inflate.js";
@@ -157,6 +157,189 @@ async function loadCompat(base, bundle) {
     transformOrigin: transformModule.transformOrigin,
     tickAnimations: animationModule.tickAnimations,
 
+  };
+}
+
+/**
+ * B18 Step2c C4：v2 prewarm P3 的模板 warm 真控制器（从 boot 闭包抽出以便单测）。
+ * 只消费 manifest snapshot.template + stylesFor，构造纯数据树 → buildRequest/TextBatch →
+ * kernel.warmTemplateFrame(独立 warm tree_key) → Reset；不读写 live DOM/UINode、不调用 applyBoxes。
+ */
+export function createV2TemplateWarmController(options = {}) {
+  const measure = options.measure;
+  const textBatch = options.textBatch || null;
+  const kernel = options.kernel;
+  const viewport = options.viewport || { width: 0, height: 0 };
+  const getRootFontSize = typeof options.getRootFontSize === "function" ? options.getRootFontSize : () => 16;
+  const platformName = String(options.platformName || "web");
+  const checkKernelV2 = typeof options.isKernelV2Enabled === "function" ? options.isKernelV2Enabled : () => isKernelV2Enabled();
+  const getFontsReady = typeof options.getFontsReady === "function" ? options.getFontsReady : () => {
+    try {
+      const fonts = typeof document !== "undefined" && document.fonts ? document.fonts : null;
+      return !fonts || fonts.status === "loaded";
+    } catch { return true; }
+  };
+  const getPrewarmDisabled = typeof options.getPrewarmDisabled === "function" ? options.getPrewarmDisabled : () => globalThis.__typoraDisablePrewarm === true;
+  const getTemplateDisabled = typeof options.getTemplateDisabled === "function" ? options.getTemplateDisabled : () => globalThis.__typoraDisableTemplateCache === true;
+  const getTextBatchDisabled = typeof options.getTextBatchDisabled === "function" ? options.getTextBatchDisabled : () => globalThis.__typoraDisableTextBatch === true;
+
+  let warmSeq = 0;
+  const pendingTemplateWarm = [];
+
+  const fontsReady = () => {
+    try { return !!getFontsReady(); } catch { return true; }
+  };
+
+  const buildWarmTreeFromTemplate = (node, stylesFor) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.kind === "text") {
+      const text = String(node.text == null ? "" : node.text);
+      return { nodeType: 3, tagName: "#text", tag: "#text", text, nodeValue: text, textContent: text, style: {}, children: [], childNodes: [] };
+    }
+    if (node.kind === "element" && node.node && Array.isArray(node.content) === false) {
+      // 容错：允许外层包 {kind:'element', node:{...}} 的单层包装
+      return buildWarmTreeFromTemplate({ ...node.node, kind: "element" }, stylesFor);
+    }
+    const resolved = node.styleRef != null && typeof stylesFor === "function" ? stylesFor(node.styleRef) : null;
+    const raw = resolved && resolved.raw ? { ...resolved.raw } : {};
+    const firstResolved = node.firstLineStyleRef != null && typeof stylesFor === "function" ? stylesFor(node.firstLineStyleRef) : null;
+    const firstRaw = firstResolved && firstResolved.raw ? { ...firstResolved.raw } : null;
+    const flags = node.flags && typeof node.flags === "object" ? node.flags : {};
+    const kids = [];
+    for (const part of Array.isArray(node.content) ? node.content : []) {
+      if (!part) continue;
+      if (part.kind === "text") {
+        const text = String(part.text == null ? "" : part.text);
+        if (!text) continue;
+        kids.push({ nodeType: 3, tagName: "#text", tag: "#text", text, nodeValue: text, textContent: text, style: {}, children: [], childNodes: [] });
+      } else if (part.kind === "element") {
+        const child = buildWarmTreeFromTemplate(part.node || part, stylesFor);
+        if (child) kids.push(child);
+      }
+    }
+    const tag = String(node.tag || "div").toLowerCase();
+    const intrinsic = Array.isArray(flags.intrinsic) && flags.intrinsic.length >= 2
+      && Number(flags.intrinsic[0]) > 0 && Number(flags.intrinsic[1]) > 0
+      ? { width: Number(flags.intrinsic[0]), height: Number(flags.intrinsic[1]) } : null;
+    return {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      tag,
+      style: raw,
+      firstLineStyle: firstRaw,
+      colSpan: Number.isFinite(Number(flags.colSpan)) ? Number(flags.colSpan) : 1,
+      rowSpan: Number.isFinite(Number(flags.rowSpan)) ? Number(flags.rowSpan) : 1,
+      intrinsicSize: intrinsic,
+      transformContainingBlock: flags.transformCB === true,
+      children: kids,
+      childNodes: kids,
+      _children: kids,
+      text: "",
+    };
+  };
+
+  const warmTemplateState = (state, entries, stylesFor) => {
+    if (!state || !state.template || !state.template.root) return { ok: false, skipped: "no-template" };
+    if (platformName === "wx") return { ok: false, skipped: "wx" };
+    if (getPrewarmDisabled()) return { ok: false, skipped: "disabled-prewarm" };
+    if (getTemplateDisabled()) return { ok: false, skipped: "disabled-template-cache" };
+    if (!kernel || !checkKernelV2() || kernel.kernelV2Available !== true || typeof kernel.warmTemplateFrame !== "function") {
+      return { ok: false, skipped: "no-v2-kernel" };
+    }
+    const template = state.template;
+    const marks = Array.isArray(template.marks) ? template.marks.slice(0, 64) : [];
+    if (!marks.length) return { ok: false, skipped: "no-template-marks" };
+    const stateViewport = Array.isArray(state.viewport)
+      ? { width: Number(state.viewport[0]), height: Number(state.viewport[1]) }
+      : (state.viewport && typeof state.viewport === "object" ? state.viewport : null);
+    if (stateViewport && (viewportBitsOf(stateViewport) !== viewportBitsOf(viewport))) {
+      return { ok: false, skipped: "viewport-mismatch" };
+    }
+    if (!fontsReady()) {
+      try { pendingTemplateWarm.push({ state, entries, stylesFor }); } catch { /* ignore */ }
+      return { ok: false, skipped: "fonts-not-ready", pending: true };
+    }
+    try {
+      const rootTree = buildWarmTreeFromTemplate(template.root, stylesFor);
+      if (!rootTree) return { ok: false, skipped: "bad-template-tree" };
+      const revBefore = measure.getMetricsRev();
+      const useBatch = !getTextBatchDisabled() && textBatch && typeof textBatch.createBatch === "function";
+      const batch = useBatch ? textBatch.createBatch() : null;
+      const request = buildRequest(rootTree, viewport, {
+        rootFontSize: getRootFontSize(),
+        measure: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
+        advances: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
+        styleOf: (node) => (node && node.style) || {},
+        firstLineStyleOf: (node) => (node && node.firstLineStyle) || null,
+        fullHiddenWalk: true,
+        ...(batch ? { textBatch: batch, deferMeasures: true } : {}),
+      });
+      if (batch) batch.finalize();
+      const templateEntries = Array.isArray(request.nodes) ? request.nodes : [];
+      const stateIndexRaw = Number(state.stateIndex);
+      const stateIndex = Number.isFinite(stateIndexRaw) && stateIndexRaw >= 0
+        ? Math.trunc(stateIndexRaw) : Math.max(0, (Number(state.templateId) || 1) - 1);
+      const templateMarks = [];
+      let ordinal = 0;
+      for (const markIndexRaw of marks) {
+        const markIndex = Number(markIndexRaw);
+        if (!Number.isInteger(markIndex) || markIndex < 0 || markIndex >= templateEntries.length) continue;
+        ordinal += 1;
+        const templateId = stateIndex * 64 + ordinal;
+        if (templateId <= 0) continue;
+        templateMarks.push({ path: templateEntries[markIndex].path, templateId });
+      }
+      if (!templateMarks.length) return { ok: false, skipped: "no-template-marks" };
+      warmSeq += 1;
+      const warmKey = "warm:" + warmSeq + ":" + String(state.id || "state") + ":" + String(state.templateId || 1);
+      const warm = kernel.warmTemplateFrame({
+        treeKey: warmKey,
+        viewport: { width: viewport.width, height: viewport.height },
+        entries: templateEntries,
+        templateMarks,
+        disableTemplate: getTemplateDisabled(),
+      });
+      const reset = kernel.resetWarmTree ? kernel.resetWarmTree(warmKey, { width: viewport.width, height: viewport.height }) : null;
+      if (measure.getMetricsRev() !== revBefore) {
+        return { ok: false, skipped: "metrics-rev-changed" };
+      }
+      if (!warm || warm.ok !== true) {
+        return { ok: false, error: (warm && warm.error) || (warm ? ("kernel status " + warm.status) : "warmTemplateFrame failed") };
+      }
+      return {
+        ok: true,
+        warmKey,
+        warmNodes: templateEntries.length,
+        marks: templateMarks.length,
+        templateHits: Number(warm.templateHits) || 0,
+        templateMisses: Number(warm.templateMisses) || 0,
+        templateEntries: Number(warm.templateEntries) || 0,
+        templateBytes: Number(warm.templateBytes) || 0,
+        resetOk: !!(reset && reset.ok === true),
+        resetEntries: reset ? Number(reset.templateEntries) || 0 : 0,
+        resetBytes: reset ? Number(reset.templateBytes) || 0 : 0,
+      };
+    } catch (error) {
+      return { ok: false, error: String(error && error.message ? error.message : error) };
+    }
+  };
+
+  const replayPendingTemplateWarm = () => {
+    const results = [];
+    if (!fontsReady() || !pendingTemplateWarm.length) return results;
+    const pending = pendingTemplateWarm.splice(0, pendingTemplateWarm.length);
+    for (const item of pending) {
+      const res = warmTemplateState(item.state, item.entries, item.stylesFor);
+      results.push(res);
+    }
+    return results;
+  };
+
+  return {
+    warmTemplateState,
+    fontsReady,
+    replayPendingTemplateWarm,
+    get pendingTemplateWarm() { return pendingTemplateWarm.length; },
   };
 }
 
@@ -788,11 +971,26 @@ export async function startTypora(options = {}) {
     let metricsSeen = 0;
     let preloadAccepted = 0;
     let preloadRejected = 0;
+    const templateWarmController = createV2TemplateWarmController({
+      measure,
+      textBatch,
+      kernel,
+      viewport,
+      getRootFontSize: () => rootFontSizePx(),
+      platformName: platform.name,
+      isKernelV2Enabled: () => isKernelV2Enabled(),
+    });
+
     return {
       enabled: isKernelV2Enabled() && kernel.kernelV2Available === true,
       registry: textRegistry,
       textBatch,
       preloaded,
+      warmTemplateState: templateWarmController.warmTemplateState,
+      fontsReady: templateWarmController.fontsReady,
+      replayPendingTemplateWarm: templateWarmController.replayPendingTemplateWarm,
+      get pendingTemplateWarm() { return templateWarmController.pendingTemplateWarm; },
+      getTemplateStats() { return typeof kernel.getTemplateStats === "function" ? kernel.getTemplateStats() : null; },
       onTextMetric(record) {
         if (!record || typeof record !== "object") return;
         metricsSeen += 1;

@@ -68,8 +68,23 @@ await page.waitForTimeout(400);
 
 const STYLE_KEYS = [
   'display', 'visibility', 'whiteSpace',
+  // B18 Step2c C4：模板布局与文本形需要与 live compactStyle 同源的全部布局键（paint 键继续保留给 P2）。
+  'position', 'boxSizing', 'overflow', 'opacity', 'zIndex',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+  'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight',
+  'top', 'right', 'bottom', 'left', 'transform',
   'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'lineHeight', 'letterSpacing', 'wordSpacing',
   'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'textTransform',
+  'textAlign', 'whiteSpace', 'verticalAlign', 'textIndent', 'direction',
+  'containerType', 'containerName', 'aspectRatio', 'webkitLineClamp',
+  'float', 'clear', 'flexDirection', 'flexWrap', 'justifyContent', 'alignContent', 'alignItems', 'alignSelf', 'justifySelf',
+  'flexGrow', 'flexShrink', 'flexBasis', 'order',
+  'gridTemplateColumns', 'gridTemplateRows', 'gridColumnStart', 'gridColumnEnd', 'gridAutoRows', 'gridAutoColumns',
+  'gridTemplateAreas', 'gridArea', 'gridAutoFlow', 'justifyItems', 'gridRowStart', 'gridRowEnd',
+  'rowGap', 'columnGap', 'gap', 'columnCount', 'columnWidth', 'columns', 'columnFill',
+  'borderCollapse', 'borderSpacing', 'tableLayout', 'captionSide',
   'color', 'backgroundColor', 'backgroundImage', 'backgroundClip', 'background',
   'WebkitTextFillColor', 'webkitTextFillColor', 'textFillColor',
   'WebkitTextStrokeWidth', 'webkitTextStrokeWidth', 'WebkitTextStrokeColor', 'webkitTextStrokeColor', 'textStroke',
@@ -235,7 +250,89 @@ const captureState = async (id, step, rootSelector) => {
       for (const kid of node._children || []) if (kid && kid.nodeType === 1 && !kid._pseudo) collectSnap(kid);
     };
     if (snapRoot) collectSnap(snapRoot);
-    return { id, step, viewport, snapshot: { rootSelector, dom: snap }, texts, containers: [], dynamicTexts: dynamicStyles.size ? [{ family: 'digits', format: '0-10' }, { family: 'timer', format: 'm:ss' }] : [], styles, dynamicStyles: Array.from(dynamicStyles), symbols: Array.from(symbols), cjk: Array.from(cjk), latin: Array.from(latin), assets: Array.from(assets) };
+
+    // B18 Step2c C4：可选 snapshot.template（嵌套树 + styleRef + 静态子树 marks）。
+    const templateRootNode = snapRoot || rootNode;
+    const TIMER_TEXT_RE = /^\s*\d+:\d+\s*$/;
+    const buildTemplateNode = (node, parentFontPx) => {
+      if (!node || node.nodeType !== 1) return null;
+      const tag = String(node.tagName || node.tag || 'div').toLowerCase();
+      const computed = node._computed || {};
+      const ownFont = fontSizePxOf(computed.fontSize, parentFontPx);
+      const styleRef = makeStyle(computed, parentFontPx);
+      const nodeId = String(node.id || '');
+      let dynamic = dynamicIds.test(nodeId);
+      const content = [];
+      if (tag !== 'svg') {
+        for (const kid of node._children || []) {
+          if (!kid || kid._pseudo) continue;
+          if (kid.nodeType === 3 || kid.tagName === '#TEXT' || kid.tag === '#text') {
+            const raw = kid._text != null ? kid._text : (kid.nodeValue != null ? kid.nodeValue : (kid.textContent != null ? kid.textContent : ''));
+            const text = String(raw == null ? '' : raw);
+            if (!text) continue;
+            if (TIMER_TEXT_RE.test(text)) dynamic = true;
+            content.push({ kind: 'text', text });
+          } else if (kid.nodeType === 1) {
+            const child = buildTemplateNode(kid, ownFont);
+            if (child) { if (child.dynamic) dynamic = true; content.push({ kind: 'element', node: child }); }
+          }
+        }
+      }
+      const spanOf = (v) => { const n = Number.parseInt(String(v == null ? '' : v), 10); return Number.isFinite(n) && n > 1 ? n : 1; };
+      const transformRaw = computed && computed.transform != null ? String(computed.transform).trim().toLowerCase() : '';
+      const intrinsicRaw = node.intrinsicSize;
+      const intrinsic = intrinsicRaw && Number(intrinsicRaw.width) > 0 && Number(intrinsicRaw.height) > 0
+        ? [Number(intrinsicRaw.width), Number(intrinsicRaw.height)] : null;
+      return {
+        kind: 'element', tag, styleRef, firstLineStyleRef: null,
+        flags: {
+          colSpan: spanOf(node.colSpan ?? (node.attrs && node.attrs.colspan) ?? (node.attrs && node.attrs.colSpan)),
+          rowSpan: spanOf(node.rowSpan ?? (node.attrs && node.attrs.rowspan) ?? (node.attrs && node.attrs.rowSpan)),
+          transformCB: !!transformRaw && transformRaw !== 'none',
+          intrinsic,
+        },
+        dynamic,
+        content,
+      };
+    };
+    const templateTree = templateRootNode ? buildTemplateNode(templateRootNode, 16) : null;
+    let template = null;
+    if (templateTree) {
+      const infos = [];
+      const analyze = (tn, depth, parentDisp) => {
+        const idx = infos.length;
+        const st = styles[tn.styleRef] || {};
+        const disp = String(st.display || 'block').trim().toLowerCase();
+        const pos = String(st.position || 'static').trim().toLowerCase();
+        const overflow = String(st.overflow || 'visible').trim().toLowerCase();
+        const floatVal = String(st.float || 'none').trim().toLowerCase();
+        const info = {
+          idx, tn, depth, count: 1, dynamic: tn.dynamic === true, hasAbs: pos === 'absolute' || pos === 'fixed',
+          hasGrid: disp.includes('grid'), disp,
+          bfcLike: (overflow !== '' && overflow !== 'visible') || floatVal !== 'none' || disp.includes('flex') || disp.includes('grid')
+            || disp.includes('inline-block') || disp.includes('inline-table') || disp === 'flow-root' || disp === 'table-cell'
+            || parentDisp.includes('flex') || parentDisp.includes('grid'),
+        };
+        infos.push(info);
+        for (const part of tn.content) {
+          if (part && part.kind === 'element' && part.node) {
+            const childInfo = analyze(part.node, depth + 1, disp);
+            info.count += childInfo.count;
+            info.dynamic = info.dynamic || childInfo.dynamic;
+            info.hasAbs = info.hasAbs || childInfo.hasAbs;
+            info.hasGrid = info.hasGrid || childInfo.hasGrid;
+          }
+        }
+        return info;
+      };
+      analyze(templateTree, 0, '');
+      const eligible = infos.filter((info) => !info.dynamic && !info.hasAbs && !info.hasGrid && info.disp !== 'none' && info.bfcLike);
+      const pool = eligible.length ? eligible : infos.filter((info) => !info.dynamic && !info.hasAbs && !info.hasGrid && info.disp !== 'none');
+      const chosen = pool.slice().sort((a, b) => (b.count - a.count) || (a.idx - b.idx)).slice(0, 64);
+      const marks = chosen.map((info) => info.idx).sort((a, b) => a - b);
+      template = { version: 1, root: templateTree, marks };
+    }
+    return { id, step, viewport, snapshot: { rootSelector, dom: snap, template }, texts, containers: [], dynamicTexts: dynamicStyles.size ? [{ family: 'digits', format: '0-10' }, { family: 'timer', format: 'm:ss' }] : [], styles, dynamicStyles: Array.from(dynamicStyles), symbols: Array.from(symbols), cjk: Array.from(cjk), latin: Array.from(latin), assets: Array.from(assets) };
   }, { id, step, rootSelector, viewport: [width, height], styleKeys: STYLE_KEYS });
   if (data.error) throw new Error(data.error);
   const refMap = new Map();
@@ -248,13 +345,28 @@ const captureState = async (id, step, rootSelector) => {
   const mapRef = (value) => refMap.get(String(value)) || String(value);
   const remappedTexts = (data.texts || []).map((entry) => ({ ...entry, styleRef: mapRef(entry.styleRef) }));
   const remappedDynamic = (data.dynamicStyles || []).map(mapRef);
-  manifest.states.push({ id, step, viewport: [width, height], snapshot: data.snapshot, texts: remappedTexts, containers: data.containers, dynamicTexts: data.dynamicTexts });
+  const remapTemplateNode = (node) => {
+    if (!node) return null;
+    return {
+      ...node,
+      styleRef: mapRef(node.styleRef),
+      firstLineStyleRef: node.firstLineStyleRef ? mapRef(node.firstLineStyleRef) : null,
+      content: (node.content || []).map((part) => (part && part.kind === 'element'
+        ? { ...part, node: remapTemplateNode(part.node) }
+        : { ...part })),
+    };
+  };
+  const remappedTemplate = data.snapshot && data.snapshot.template && data.snapshot.template.root
+    ? { version: 1, root: remapTemplateNode(data.snapshot.template.root), marks: Array.isArray(data.snapshot.template.marks) ? data.snapshot.template.marks.slice(0, 64) : [] }
+    : null;
+  const remappedSnapshot = { rootSelector: data.snapshot ? data.snapshot.rootSelector : null, dom: data.snapshot ? data.snapshot.dom : [], ...(remappedTemplate ? { template: remappedTemplate } : {}) };
+  manifest.states.push({ id, step, viewport: [width, height], snapshot: remappedSnapshot, texts: remappedTexts, containers: data.containers, dynamicTexts: data.dynamicTexts });
   for (const rr of remappedDynamic) allDynamic.add(rr);
   for (const s of data.symbols || []) allSymbols.add(s);
   for (const c of data.cjk || []) allCjk.add(c);
   for (const l of data.latin || []) allLatin.add(l);
   for (const a of data.assets || []) allAssets.add(a);
-  capturedStates.push({ id, texts: data.texts.length, styles: Object.keys(data.styles).length, snap: data.snapshot.dom.length });
+  capturedStates.push({ id, texts: data.texts.length, styles: Object.keys(data.styles).length, snap: data.snapshot.dom.length, marks: remappedTemplate ? remappedTemplate.marks.length : 0 });
   return data;
 };
 
@@ -294,7 +406,7 @@ const report = {
   out: outFile, bytes: Buffer.byteLength(json, 'utf8'), states: manifest.states.length,
   texts: manifest.states.reduce((n, st) => n + st.texts.length, 0), styles: Object.keys(manifest.styles).length,
   dynamicStyles: manifest.dynamicStyles.length, pageErrors,
-  perState: manifest.states.map((st) => ({ id: st.id, texts: st.texts.length, snap: st.snapshot.dom.length })),
+  perState: manifest.states.map((st) => ({ id: st.id, texts: st.texts.length, snap: st.snapshot.dom.length, marks: st.snapshot.template ? st.snapshot.template.marks.length : 0 })),
 };
 console.log('[warm-manifest] ' + JSON.stringify(report));
 await browser.close();
