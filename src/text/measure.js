@@ -10,6 +10,14 @@
  * 同一 (font, text) 只量一次。
  */
 
+import {
+  fontSignatureOf as canonicalFontSignatureOf,
+  createFontSignatureRegistry,
+  legacyFontOf,
+  FONT_SIGNATURE_SCHEMA_REV,
+  MEASURE_SCHEMA_REV,
+} from "./font-signature.js";
+
 // text-transform 改的是真正排版的文本：uppercase 比源文本宽（21 字符差 37px）。
 const transformText = (text, mode) => {
   const value = String(text == null ? "" : text);
@@ -98,12 +106,32 @@ export function applyVariantToContext(ctx, variant) {
 }
 
 export function fontOf(style = {}) {
-  const family = style.fontFamily ? String(style.fontFamily) : "sans-serif";
-  const size = style.fontSize ? String(style.fontSize) : "16px";
-  const weight = style.fontWeight ? String(style.fontWeight) : "400";
-  const italic = style.fontStyle && style.fontStyle !== "normal" ? String(style.fontStyle) + " " : "";
-  return italic + weight + " " + size + " " + family;
+  if (globalThis.__typoraDisableFontSignatureV2 === true) return legacyFontOf(style);
+  return canonicalFontSignatureOf(style || {}).fontString;
 }
+
+// S1 字体签名规范化：旧缓存仍保留 Map 形态，但键里的字体部分改由规范签名提供；
+// __typoraDisableFontSignatureV2=true 时逐字回退旧的 font/spacing/variant 拼接语义。
+const styleMetaOf = (style) => {
+  const source = style && typeof style === "object" ? style : {};
+  if (globalThis.__typoraDisableFontSignatureV2 === true) {
+    const font = legacyFontOf(source);
+    const spacing = source.letterSpacing && source.letterSpacing !== "normal" ? String(source.letterSpacing) : "0px";
+    const variant = variantOf(source);
+    const wordSpacing = source.wordSpacing && source.wordSpacing !== "normal" ? String(source.wordSpacing) : "0px";
+    return { enabled: false, font, spacing, variant, wordSpacing, key: "" };
+  }
+  const sig = canonicalFontSignatureOf(source);
+  return {
+    enabled: true,
+    font: sig.fontString,
+    spacing: sig.letterSpacingCss,
+    variant: sig.variant,
+    wordSpacing: sig.wordSpacingCss,
+    key: sig.key,
+    sig,
+  };
+};
 
 /**
  * @param {{ sample?: string }} [options] 探针文本（默认带一个 CJK 字）
@@ -119,7 +147,29 @@ export function createTextMeasure(options = {}) {
   // 字体级度量（xHeight / 空格宽）只跟 font+spacing+variant+host 有关，
   // 之前每遇到一段新文本都重新 measureText("x") 和 measureText(" ")。
   const fontMetricsCache = new Map();
+  const fontRegistry = createFontSignatureRegistry();
+  const metricsListeners = new Set();
+  let metricsRev = 0;
+  let fontMetricsRev = 0;
   let lastVariantKey = null;
+
+  const hostCacheKey = (meta, host, styleTag, value, sampleFallback, lineHeight, textTransform, kind = "") => {
+    if (!meta.enabled) {
+      return kind + meta.font + "|" + meta.spacing + "|" + meta.variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
+        + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + meta.wordSpacing;
+    }
+    return kind + meta.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
+      + "|lh|" + lineHeight;
+  };
+  const bumpMetricsRev = (reason) => {
+    metricsRev += 1;
+    fontMetricsRev = metricsRev;
+    const meta = { metricsRev, fontMetricsRev, reason: String(reason == null ? "" : reason) };
+    for (const cb of Array.from(metricsListeners)) {
+      try { cb(metricsRev, meta); } catch { /* 监听方失败不影响量测 */ }
+    }
+    return meta;
+  };
 
   const apply = (font, letterSpacing, variant = NORMAL_VARIANT) => {
     // variant 变了必须重设 ctx.font：元素样式只在设 font 那一刻被吃进去，
@@ -342,18 +392,19 @@ export function createTextMeasure(options = {}) {
     const host = node && node.host ? node.host : null;
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const font = fontOf(style || {});
-    const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
-    const variant = variantOf(style || {});
+    const meta = styleMetaOf(style || {});
+    const font = meta.font;
+    const spacing = meta.spacing;
+    const variant = meta.variant;
     const value = text == null ? "" : String(text);
     const sampleFallback = options.sample || "中Hg";
     // 影响缓存结果的样式输入：行盒高低、变换后的宽度与词间距都必须进键，
     // 否则同一元素切换 class/动画改这些属性会命中旧度量。
     const lineHeight = (style && style.lineHeight) || "normal";
     const textTransform = style && style.textTransform ? String(style.textTransform) : "none";
-    const wordSpacing = style && style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
-    const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
-      + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + wordSpacing;
+    const wordSpacing = meta.wordSpacing;
+    const sigKey = meta.enabled ? meta.key : null;
+    const key = hostCacheKey(meta, host, styleTag, value, sampleFallback, lineHeight, textTransform);
     const cached = cache.get(key);
     if (cached) return cached;
     // text-transform 改的是真正排版的文本（uppercase 更宽）：量与步进都用变换后的字符。
@@ -362,12 +413,14 @@ export function createTextMeasure(options = {}) {
     const m = ctx.measureText(layoutText || sampleFallback);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    const fontKey = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|ws|" + wordSpacing;
+    const fontKey = meta.enabled
+      ? meta.key + "|" + hostKey(host) + styleTag
+      : font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|ws|" + wordSpacing;
     let fontMetrics = fontMetricsCache.get(fontKey);
     if (!fontMetrics) {
-      const runSpace = layoutRun(font, spacing, host, " ", variant, wordSpacing, probeStyle);
+      const runSpace = layoutRun(font, spacing, host, " ", variant, wordSpacing, probeStyle, sigKey);
       // ch 单位 = 当前 computed font 的 "0" glyph advance（CSS Values 4），与 letter-spacing/word-spacing 无关。
-      const runZero = layoutRun(font, "0px", host, "0", variant, "0px", probeStyle);
+      const runZero = layoutRun(font, "0px", host, "0", variant, "0px", probeStyle, sigKey);
       let chWidth = 0;
       if (runZero) {
         chWidth = runZero.width;
@@ -410,11 +463,11 @@ export function createTextMeasure(options = {}) {
     const trimmed = value.trim();
     // 宽度也按**布局**量（有元素上下文时）：canvas 只吃显式字体串，与布局不同源
     // （默认族段落整行 177.67 对 185.11；inline-flex-trim 的行宽差 0.74px）。
-    const run = value ? layoutRun(font, spacing, host, layoutText, variant, wordSpacing, probeStyle) : null;
+    const run = value ? layoutRun(font, spacing, host, layoutText, variant, wordSpacing, probeStyle, sigKey) : null;
     const layoutWidth = run ? run.width : 0;
     const trimmedText = trimmed !== value ? transformText(trimmed, style && style.textTransform) : null;
     const trimRun = trimmedText
-      ? layoutRun(font, spacing, host, trimmedText, variant, wordSpacing, probeStyle)
+      ? layoutRun(font, spacing, host, trimmedText, variant, wordSpacing, probeStyle, sigKey)
       : null;
     let trimWidth;
     if (trimmed === value) {
@@ -455,10 +508,12 @@ export function createTextMeasure(options = {}) {
    * 按布局量一段文字：宽度 + 逐字符步进（同一宿主、同一字体上下文）。
    * 没有元素上下文（或容器放不进可布局块）时返回 null，调用方退回 canvas。
    */
-  const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT, wordSpacing = "0px", probeStyle = null) => {
+  const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT, wordSpacing = "0px", probeStyle = null, sigKey = null) => {
     const value = text == null ? "" : String(text);
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const key = "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|ws|" + wordSpacing;
+    const key = sigKey
+      ? "run|" + sigKey + "|" + hostKey(host) + styleTag + "|" + value
+      : "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|ws|" + wordSpacing;
     if (cache.has(key)) return cache.get(key);
     if (!domProbes) return null;
     if (typeof document === "undefined" || !document.body || typeof document.createRange !== "function"
@@ -515,21 +570,22 @@ export function createTextMeasure(options = {}) {
     const host = node && node.host ? node.host : null;
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const font = fontOf(style || {});
-    const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
-    const variant = variantOf(style || {});
+    const meta = styleMetaOf(style || {});
+    const font = meta.font;
+    const spacing = meta.spacing;
+    const variant = meta.variant;
     const value = text == null ? "" : String(text);
     const textTransform = style && style.textTransform ? String(style.textTransform) : "none";
-    const wordSpacing = style && style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
-    const key = "adv|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value
-      + "|tt|" + textTransform + "|ws|" + wordSpacing;
+    const wordSpacing = meta.wordSpacing;
+    const sigKey = meta.enabled ? meta.key : null;
+    const key = hostCacheKey(meta, host, styleTag, value, "", "normal", textTransform, "adv|");
     const cached = cache.get(key);
     if (cached) return cached;
     // 有真实元素时按**布局**量（与 measure 的宽度共用同一个 layoutRun）。
     // text-transform 改的是真正排版的文本：advances 必须量变换后的字符
     // （text-mechanics 的 .upper 漏了这一步，整行宽 164.83 而非 202.22，字形被压到 0.815 倍）。
     const drawn = transformText(value, style && style.textTransform);
-    const run = layoutRun(font, spacing, host, drawn, variant, wordSpacing, probeStyle);
+    const run = layoutRun(font, spacing, host, drawn, variant, wordSpacing, probeStyle, sigKey);
     if (run) {
       cache.set(key, run.advances);
       return run.advances;
@@ -676,17 +732,17 @@ export function createTextMeasure(options = {}) {
       const opts = request.options && typeof request.options === "object" ? request.options : {};
       const probeStyle = opts.styleProbe && typeof style === "object" ? style : null;
       const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-      const font = fontOf(style);
-      const spacing = style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
-      const variant = variantOf(style);
+      const meta = styleMetaOf(style);
+      const font = meta.font;
+      const spacing = meta.spacing;
+      const variant = meta.variant;
       const value = request.text == null ? "" : String(request.text);
       const sampleFallback = opts.sample || "中Hg";
       const lineHeight = style.lineHeight || "normal";
       const textTransform = style.textTransform ? String(style.textTransform) : "none";
-      const wordSpacing = style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
+      const wordSpacing = meta.wordSpacing;
       // 与 measure() 完全同构的外层缓存键：命中缓存时 measure 不触碰 probes，无需预取。
-      const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
-        + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + wordSpacing;
+      const key = hostCacheKey(meta, host, styleTag, value, sampleFallback, lineHeight, textTransform);
       if (cache.has(key)) continue;
       const sample = value.trim() ? value : sampleFallback;
       const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + sample;
@@ -734,7 +790,54 @@ export function createTextMeasure(options = {}) {
     return doneItems;
   };
 
-  return { measure, advances, fontOf, prefetchProbes, clear() { cache.clear(); probes.clear(); fontMetricsCache.clear(); } };
+  const fontSignatureOf = (style) => {
+    const signature = canonicalFontSignatureOf(style || {});
+    const record = fontRegistry.intern(signature);
+    return {
+      id: record.id,
+      fontSigId: record.id,
+      key: record.key,
+      fontSigKey: record.key,
+      fontString: record.fontString,
+      variant: record.variant,
+      direction: record.direction,
+      fields: record.fields,
+      tags: record.tags,
+      metricsRev,
+      fontMetricsRev,
+      schemaRev: MEASURE_SCHEMA_REV,
+      fontSchemaRev: FONT_SIGNATURE_SCHEMA_REV,
+    };
+  };
+  return {
+    measure,
+    advances,
+    fontOf,
+    prefetchProbes,
+    fontSignatureOf,
+    getMetricsRev() { return metricsRev; },
+    getFontMetricsRev() { return fontMetricsRev; },
+    getMeasureSchemaRev() { return MEASURE_SCHEMA_REV; },
+    invalidateFontMetrics(reason) {
+      cache.clear();
+      probes.clear();
+      fontMetricsCache.clear();
+      lastVariantKey = null;
+      return bumpMetricsRev(reason == null ? "invalidate" : reason);
+    },
+    onMetricsRevChange(cb) {
+      if (typeof cb !== "function") return () => {};
+      metricsListeners.add(cb);
+      return () => { metricsListeners.delete(cb); };
+    },
+    clear() {
+      cache.clear();
+      probes.clear();
+      fontMetricsCache.clear();
+      lastVariantKey = null;
+      bumpMetricsRev("clear");
+    },
+  };
 }
 
 export default createTextMeasure;

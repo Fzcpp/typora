@@ -15,8 +15,10 @@
 
 import { parseColorAlpha } from "../background.js";
 import { variantOf, applyVariantToCanvas, applyVariantToContext, NORMAL_VARIANT } from "./measure.js";
+import { fontOf, letterSpacingOf } from "./font-signature.js";
 
 export { variantOf, variantKeyOf } from "./measure.js";
+export { fontOf, letterSpacingOf };
 
 /**
  * SDF 混合开关：globalThis.__typoraGlyphSDF（S1 生产语义默认混合自动）。
@@ -333,15 +335,6 @@ const trueHalfBaseline = (line, font, baseline) => {
   return TRUE_HALF_KEYS.has(font + "|" + (Math.round(baseline * 100) / 100));
 };
 
-/** 计算样式 → canvas font 字符串。 */
-export function fontOf(style = {}) {
-  const family = style.fontFamily ? String(style.fontFamily) : "sans-serif";
-  const size = style.fontSize ? String(style.fontSize) : "16px";
-  const weight = style.fontWeight ? String(style.fontWeight) : "400";
-  const italic = style.fontStyle && style.fontStyle !== "normal" ? String(style.fontStyle) + " " : "";
-  return italic + weight + " " + size + " " + family;
-}
-
 /** text-transform：直接影响字形与步进，必须在排版前换掉文本。 */
 export function applyTextTransform(text, transform) {
   const kind = String(transform || "none");
@@ -362,12 +355,6 @@ export function applyTextTransform(text, transform) {
     return out;
   }
   return text;
-}
-
-export function letterSpacingOf(style = {}) {
-  const raw = style.letterSpacing;
-  if (!raw || raw === "normal") return "0px";
-  return String(raw);
 }
 
 // 颜色烘进图集后，贴块在着色器里只能按白色 tint：再乘一次文字色会把 rgb 与 alpha 都平方。

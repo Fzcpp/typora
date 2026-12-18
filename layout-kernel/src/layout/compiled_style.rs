@@ -174,6 +174,688 @@ fn cached_edge_value(raw: &str, ch_width: f32) -> Option<f32> {
     Some(style::resolved(raw, 0.0, 0.0, ch_width).unwrap_or(0.0))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FsPx {
+    Resolved(u32),
+    Raw(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FsField<T> {
+    Value(T),
+    Raw(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FsStyleField {
+    /// 0 = normal, 1 = italic, 2 = oblique, 3 = raw unresolved
+    kind: u8,
+    angle_bits: Option<u32>,
+    raw: String,
+}
+
+impl FsStyleField {
+    fn normal() -> Self {
+        Self { kind: 0, angle_bits: None, raw: String::new() }
+    }
+}
+
+/// 字体 shaping 签名：字段语义与 src/text/font-signature.js 的 L2FS1 元组 1:1。
+/// key 是 UTF-8 规范 JSON tuple（无 "|" 拼接），与 JS FontSignature.key / keyBytes 同字节。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FontSignature {
+    pub(crate) family: Vec<String>,
+    pub(crate) size_bits: Option<u32>,
+    pub(crate) size_raw: String,
+    pub(crate) weight: Option<u16>,
+    pub(crate) weight_raw: String,
+    pub(crate) style_kind: u8,
+    pub(crate) style_angle_bits: Option<u32>,
+    pub(crate) style_raw: String,
+    pub(crate) stretch_bits: Option<u32>,
+    pub(crate) stretch_raw: String,
+    pub(crate) letter_spacing_bits: Option<u32>,
+    pub(crate) letter_spacing_raw: String,
+    pub(crate) word_spacing_bits: Option<u32>,
+    pub(crate) word_spacing_raw: String,
+    pub(crate) text_transform: String,
+    pub(crate) text_transform_raw: String,
+    pub(crate) variant_numeric: Vec<String>,
+    pub(crate) variant_numeric_raw: String,
+    pub(crate) feature_entries: Vec<(String, String)>,
+    pub(crate) feature_raw: String,
+    pub(crate) kerning: String,
+    pub(crate) kerning_raw: String,
+    pub(crate) direction: String,
+    pub(crate) direction_raw: String,
+    pub(crate) extra: Vec<String>,
+    pub(crate) optional: Vec<String>,
+    pub(crate) unresolved: Vec<String>,
+    pub(crate) unsupported: Vec<String>,
+    pub(crate) key: Vec<u8>,
+}
+
+fn fs_trim_collapse(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn fs_is_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() { return false; }
+    let mut i = 0usize;
+    if bytes[i] == b'+' || bytes[i] == b'-' { i += 1; }
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; digits += 1; }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; digits += 1; }
+    }
+    if digits == 0 { return false; }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') { i += 1; }
+        let mut exp_digits = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; exp_digits += 1; }
+        if exp_digits == 0 { return false; }
+    }
+    i == bytes.len()
+}
+
+fn fs_parse_number(text: &str) -> Option<f64> {
+    if !fs_is_number(text) { return None; }
+    text.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn fs_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn fs_parse_px(raw: &str) -> FsPx {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() { return FsPx::Raw(String::new()); }
+    let lower = normalized.to_ascii_lowercase();
+    let number_part = if lower.ends_with("px") {
+        let prefix = normalized[..normalized.len() - 2].trim();
+        if fs_is_number(prefix) { Some(prefix) } else { None }
+    } else if fs_is_number(&normalized) {
+        Some(normalized.as_str())
+    } else {
+        None
+    };
+    if let Some(text) = number_part {
+        if let Some(number) = fs_parse_number(text) {
+            return FsPx::Resolved(fs_f32_bits(number as f32));
+        }
+    }
+    FsPx::Raw(normalized)
+}
+
+fn fs_is_generic_family(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+            | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "math" | "emoji" | "fangsong"
+    )
+}
+
+fn fs_parse_family(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut buffer = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                buffer.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+                i += 1;
+                continue;
+            }
+            buffer.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            parts.push(buffer);
+            buffer = String::new();
+            i += 1;
+            continue;
+        }
+        buffer.push(ch);
+        i += 1;
+    }
+    parts.push(buffer);
+    let mut tokens = Vec::new();
+    for part in parts {
+        let token = fs_trim_collapse(&part);
+        if token.is_empty() { continue; }
+        if fs_is_generic_family(&token) {
+            tokens.push(token.to_ascii_lowercase());
+        } else {
+            tokens.push(token);
+        }
+    }
+    if tokens.is_empty() { tokens.push("sans-serif".to_string()); }
+    tokens
+}
+
+fn fs_parse_weight(raw: &str) -> FsField<u16> {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() { return FsField::Value(400); }
+    let lower = normalized.to_ascii_lowercase();
+    if lower == "normal" { return FsField::Value(400); }
+    if lower == "bold" { return FsField::Value(700); }
+    if let Some(number) = fs_parse_number(&normalized) {
+        let clamped = (number.round() as i64).clamp(1, 1000) as u16;
+        return FsField::Value(clamped);
+    }
+    FsField::Raw(normalized)
+}
+
+fn fs_parse_angle_bits(raw: &str) -> Option<u32> {
+    let normalized = fs_trim_collapse(raw);
+    let lower = normalized.to_ascii_lowercase();
+    let suffixes = [("deg", 1u8), ("grad", 2), ("rad", 3), ("turn", 4)];
+    for (suffix, kind) in suffixes {
+        if lower.ends_with(suffix) {
+            let prefix = normalized[..normalized.len() - suffix.len()].trim();
+            let number = fs_parse_number(prefix)?;
+            let degrees = match kind {
+                1 => number,
+                2 => number * 0.9,
+                3 => number * 180.0 / std::f64::consts::PI,
+                _ => number * 360.0,
+            };
+            return Some(fs_f32_bits(degrees as f32));
+        }
+    }
+    None
+}
+
+fn fs_parse_style(raw: &str) -> FsStyleField {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() { return FsStyleField::normal(); }
+    let lower = normalized.to_ascii_lowercase();
+    if lower == "normal" {
+        return FsStyleField::normal();
+    }
+    if lower == "italic" {
+        return FsStyleField { kind: 1, angle_bits: None, raw: String::new() };
+    }
+    if lower == "oblique" {
+        return FsStyleField { kind: 2, angle_bits: None, raw: String::new() };
+    }
+    if lower.starts_with("oblique") {
+        let rest = normalized[7..].trim();
+        if !rest.is_empty() {
+            if let Some(bits) = fs_parse_angle_bits(rest) {
+                return FsStyleField { kind: 2, angle_bits: Some(bits), raw: String::new() };
+            }
+        }
+    }
+    FsStyleField { kind: 3, angle_bits: None, raw: normalized }
+}
+
+fn fs_parse_stretch(raw: &str) -> FsField<u32> {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() { return FsField::Value(fs_f32_bits(100.0)); }
+    let lower = normalized.to_ascii_lowercase();
+    let keyword = match lower.as_str() {
+        "ultra-condensed" => Some(50.0f64),
+        "extra-condensed" => Some(62.5),
+        "condensed" => Some(75.0),
+        "semi-condensed" => Some(87.5),
+        "normal" => Some(100.0),
+        "semi-expanded" => Some(112.5),
+        "expanded" => Some(125.0),
+        "extra-expanded" => Some(150.0),
+        "ultra-expanded" => Some(200.0),
+        _ => None,
+    };
+    if let Some(value) = keyword {
+        return FsField::Value(fs_f32_bits(value as f32));
+    }
+    if lower.ends_with('%') {
+        let prefix = normalized[..normalized.len() - 1].trim();
+        if let Some(number) = fs_parse_number(prefix) {
+            return FsField::Value(fs_f32_bits(number as f32));
+        }
+    }
+    FsField::Raw(normalized)
+}
+
+fn fs_parse_spacing(raw: &str) -> FsField<u32> {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
+        return FsField::Value(0);
+    }
+    match fs_parse_px(&normalized) {
+        FsPx::Resolved(bits) => FsField::Value(bits),
+        FsPx::Raw(raw) => FsField::Raw(raw),
+    }
+}
+
+fn fs_parse_enum(raw: &str, default: &str, allowed: &[&str]) -> FsField<String> {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() {
+        return FsField::Value(default.to_string());
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if allowed.iter().any(|item| *item == lower) {
+        return FsField::Value(lower);
+    }
+    FsField::Raw(normalized)
+}
+
+fn fs_parse_variant_numeric(raw: &str) -> (Vec<String>, bool, String) {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
+        return (Vec::new(), false, String::new());
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut unresolved = false;
+    for token in normalized.to_ascii_lowercase().split_whitespace() {
+        if token == "normal" {
+            unresolved = true;
+            continue;
+        }
+        let mapped = match token {
+            "tnum" => "tabular-nums",
+            "lnum" => "lining-nums",
+            "onum" => "oldstyle-nums",
+            "pnum" => "proportional-nums",
+            "zero" => "slashed-zero",
+            "ordn" => "ordinal",
+            "frac" => "diagonal-fractions",
+            "afrc" => "stacked-fractions",
+            other => other,
+        };
+        if !matches!(
+            mapped,
+            "ordinal" | "slashed-zero" | "lining-nums" | "oldstyle-nums" | "proportional-nums"
+                | "tabular-nums" | "diagonal-fractions" | "stacked-fractions" | "small-caps"
+        ) {
+            unresolved = true;
+        }
+        tokens.push(mapped.to_string());
+    }
+    tokens.sort();
+    tokens.dedup();
+    let raw = if unresolved { normalized } else { String::new() };
+    (tokens, unresolved, raw)
+}
+
+fn fs_normalize_feature_value(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "on" || lower == "1" { return Some("1".to_string()); }
+    if lower == "off" || lower == "0" { return Some("0".to_string()); }
+    if lower.parse::<i64>().is_ok() {
+        return Some(lower.parse::<i64>().unwrap().to_string());
+    }
+    None
+}
+
+fn fs_is_signed_integer(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() { return false; }
+    let start = if bytes[0] == b'+' || bytes[0] == b'-' { 1 } else { 0 };
+    if start >= bytes.len() { return false; }
+    bytes[start..].iter().all(|byte| byte.is_ascii_digit())
+}
+
+fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
+    let normalized = fs_trim_collapse(raw);
+    if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
+        return FsField::Value(Vec::new());
+    }
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut unresolved = false;
+    for part in normalized.split(',') {
+        let piece = part.trim();
+        if piece.is_empty() { continue; }
+        let chars: Vec<char> = piece.chars().collect();
+        let first = chars[0];
+        let (tag, rest) = if first == '"' || first == '\'' {
+            let close = chars.iter().skip(1).position(|&ch| ch == first);
+            match close {
+                Some(offset) => {
+                    let close_index = offset + 1;
+                    let tag: String = chars[1..close_index].iter().collect();
+                    let rest: String = chars[close_index + 1..].iter().collect();
+                    (tag, rest.trim().to_string())
+                }
+                None => { unresolved = true; break; }
+            }
+        } else {
+            let mut split = piece.splitn(2, char::is_whitespace);
+            let tag = split.next().unwrap_or("").to_string();
+            let rest = split.next().unwrap_or("").trim().to_string();
+            (tag, rest)
+        };
+        if tag.is_empty() || tag.chars().any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
+            || tag.contains('\'')
+        {
+            unresolved = true;
+            break;
+        }
+        let value = if rest.is_empty() {
+            "1".to_string()
+        } else if fs_is_signed_integer(rest.trim()) {
+            fs_normalize_feature_value(rest.trim()).unwrap_or_default()
+        } else {
+            match fs_normalize_feature_value(&rest) {
+                Some(value) => value,
+                None => { unresolved = true; break; }
+            }
+        };
+        if value.is_empty() { unresolved = true; break; }
+        map.insert(tag, value);
+    }
+    if unresolved {
+        return FsField::Raw(normalized);
+    }
+    FsField::Value(map.into_iter().collect())
+}
+
+fn fs_push_quote(out: &mut String, text: &str) {
+    out.push('"');
+    for unit in text.encode_utf16() {
+        if unit == 0x22 {
+            out.push_str("\\\"");
+        } else if unit == 0x5c {
+            out.push_str("\\\\");
+        } else if (0x20..=0x7e).contains(&unit) {
+            out.push(unit as u8 as char);
+        } else {
+            out.push_str(&format!("\\u{:04x}", unit));
+        }
+    }
+    out.push('"');
+}
+
+fn fs_push_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 { out.push(','); }
+        fs_push_quote(out, item);
+    }
+    out.push(']');
+}
+
+fn fs_push_tagged_bits(out: &mut String, tag: &str, field: &FsField<u32>) {
+    match field {
+        FsField::Value(bits) => {
+            out.push_str("[\"");
+            out.push_str(tag);
+            out.push_str("\",");
+            out.push_str(&bits.to_string());
+            out.push(']');
+        }
+        FsField::Raw(raw) => {
+            out.push_str("[\"raw\",");
+            fs_push_quote(out, raw);
+            out.push(']');
+        }
+    }
+}
+
+fn fs_push_weight_rep(out: &mut String, field: &FsField<u16>) {
+    match field {
+        FsField::Value(weight) => {
+            out.push_str("[\"w\",");
+            out.push_str(&weight.to_string());
+            out.push(']');
+        }
+        FsField::Raw(raw) => {
+            out.push_str("[\"raw\",");
+            fs_push_quote(out, raw);
+            out.push(']');
+        }
+    }
+}
+
+fn fs_push_style_rep(out: &mut String, field: &FsStyleField) {
+    match field.kind {
+        0 => out.push_str("[\"n\"]"),
+        1 => out.push_str("[\"i\"]"),
+        2 => {
+            if let Some(bits) = field.angle_bits {
+                out.push_str("[\"o\",");
+                out.push_str(&bits.to_string());
+                out.push(']');
+            } else {
+                out.push_str("[\"o\"]");
+            }
+        }
+        _ => {
+            out.push_str("[\"raw\",");
+            fs_push_quote(out, &field.raw);
+            out.push(']');
+        }
+    }
+}
+
+fn fs_push_keyword_rep(out: &mut String, field: &FsField<String>) {
+    match field {
+        FsField::Value(value) => fs_push_quote(out, value),
+        FsField::Raw(raw) => {
+            out.push_str("[\"raw\",");
+            fs_push_quote(out, raw);
+            out.push_str("]");
+        }
+    }
+}
+
+fn fs_push_feature_rep(out: &mut String, field: &FsField<Vec<(String, String)>>) {
+    match field {
+        FsField::Value(entries) => {
+            out.push_str("[\"entries\"");
+            for (tag, value) in entries {
+                out.push(',');
+                fs_push_quote(out, &format!("{} {}", tag, value));
+            }
+            out.push(']');
+        }
+        FsField::Raw(raw) => {
+            out.push_str("[\"raw\",");
+            fs_push_quote(out, raw);
+            out.push(']');
+        }
+    }
+}
+
+fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
+    let family = fs_parse_family(style.get(Field::FontFamily));
+    let size_raw_input = fs_trim_collapse(style.get(Field::FontSize));
+    let size_field = if size_raw_input.is_empty() {
+        FsField::Value(fs_f32_bits(16.0))
+    } else {
+        match fs_parse_px(&size_raw_input) {
+            FsPx::Resolved(bits) => FsField::Value(bits),
+            FsPx::Raw(raw) => FsField::Raw(raw),
+        }
+    };
+    let weight_field = fs_parse_weight(style.get(Field::FontWeight));
+    let style_field = fs_parse_style(style.get(Field::FontStyle));
+    let stretch_field = fs_parse_stretch(style.get(Field::FontStretch));
+    let letter_spacing_field = fs_parse_spacing(style.get(Field::LetterSpacing));
+    let word_spacing_field = fs_parse_spacing(style.get(Field::WordSpacing));
+    let text_transform = fs_parse_enum(
+        style.get(Field::TextTransform),
+        "none",
+        &["none", "uppercase", "lowercase", "capitalize"],
+    );
+    let (variant_numeric, variant_numeric_unresolved, variant_numeric_raw) =
+        fs_parse_variant_numeric(style.get(Field::FontVariantNumeric));
+    let feature_field = fs_parse_features(style.get(Field::FontFeatureSettings));
+    let kerning = fs_parse_enum(style.get(Field::FontKerning), "auto", &["auto", "normal", "none"]);
+    let direction = fs_parse_enum(style.get(Field::Direction), "ltr", &["ltr", "rtl"]);
+
+    let mut extra: Vec<String> = Vec::new();
+    let mut optional: Vec<String> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    let writing_mode = fs_trim_collapse(style.raw("writingMode")).to_ascii_lowercase();
+    if !writing_mode.is_empty() && writing_mode != "horizontal-tb" {
+        extra.push(format!("writingMode={}", writing_mode));
+    }
+    let text_orientation = fs_trim_collapse(style.raw("textOrientation")).to_ascii_lowercase();
+    if !text_orientation.is_empty() && text_orientation != "mixed" {
+        extra.push(format!("textOrientation={}", text_orientation));
+    }
+    let unicode_bidi = fs_trim_collapse(style.raw("unicodeBidi")).to_ascii_lowercase();
+    if !unicode_bidi.is_empty() && unicode_bidi != "normal" {
+        extra.push(format!("unicodeBidi={}", unicode_bidi));
+    }
+    extra.sort();
+    let lang = fs_trim_collapse(style.raw("lang"));
+    if !lang.is_empty() {
+        optional.push(format!("lang={}", lang.to_ascii_lowercase()));
+        unsupported.push("lang".to_string());
+    }
+    let optical_sizing = fs_trim_collapse(style.raw("opticalSizing")).to_ascii_lowercase();
+    if !optical_sizing.is_empty() && optical_sizing != "auto" {
+        optional.push(format!("opticalSizing={}", optical_sizing));
+        unsupported.push("opticalSizing".to_string());
+    }
+    let variation_settings = fs_trim_collapse(style.raw("variationSettings")).to_ascii_lowercase();
+    if !variation_settings.is_empty() {
+        optional.push(format!("variationSettings={}", variation_settings));
+        unsupported.push("variationSettings".to_string());
+    }
+    let synthesis = fs_trim_collapse(style.raw("synthesis")).to_ascii_lowercase();
+    if !synthesis.is_empty() && synthesis != "weight style" {
+        optional.push(format!("synthesis={}", synthesis));
+        unsupported.push("synthesis".to_string());
+    }
+    optional.sort();
+    unsupported.sort();
+
+    let mut unresolved: Vec<String> = Vec::new();
+    if matches!(size_field, FsField::Raw(_)) { unresolved.push("size".to_string()); }
+    if matches!(weight_field, FsField::Raw(_)) { unresolved.push("weight".to_string()); }
+    if style_field.kind == 3 { unresolved.push("style".to_string()); }
+    if matches!(stretch_field, FsField::Raw(_)) { unresolved.push("stretch".to_string()); }
+    if matches!(letter_spacing_field, FsField::Raw(_)) { unresolved.push("letterSpacing".to_string()); }
+    if matches!(word_spacing_field, FsField::Raw(_)) { unresolved.push("wordSpacing".to_string()); }
+    if matches!(text_transform, FsField::Raw(_)) { unresolved.push("textTransform".to_string()); }
+    if variant_numeric_unresolved { unresolved.push("variantNumeric".to_string()); }
+    if matches!(feature_field, FsField::Raw(_)) { unresolved.push("featureSettings".to_string()); }
+    if matches!(kerning, FsField::Raw(_)) { unresolved.push("kerning".to_string()); }
+    if matches!(direction, FsField::Raw(_)) { unresolved.push("direction".to_string()); }
+    unresolved.sort();
+
+    let mut key = String::from("[\"L2FS1\",");
+    fs_push_str_array(&mut key, &family);
+    key.push(',');
+    fs_push_tagged_bits(&mut key, "px", &size_field);
+    key.push(',');
+    fs_push_weight_rep(&mut key, &weight_field);
+    key.push(',');
+    fs_push_style_rep(&mut key, &style_field);
+    key.push(',');
+    fs_push_tagged_bits(&mut key, "pct", &stretch_field);
+    key.push(',');
+    fs_push_tagged_bits(&mut key, "px", &letter_spacing_field);
+    key.push(',');
+    fs_push_tagged_bits(&mut key, "px", &word_spacing_field);
+    key.push(',');
+    fs_push_keyword_rep(&mut key, &text_transform);
+    key.push(',');
+    fs_push_str_array(&mut key, &variant_numeric);
+    key.push(',');
+    fs_push_feature_rep(&mut key, &feature_field);
+    key.push(',');
+    fs_push_keyword_rep(&mut key, &kerning);
+    key.push(',');
+    fs_push_keyword_rep(&mut key, &direction);
+    key.push(',');
+    fs_push_str_array(&mut key, &extra);
+    key.push(',');
+    fs_push_str_array(&mut key, &optional);
+    key.push(']');
+
+    let (size_bits, size_raw) = match &size_field {
+        FsField::Value(bits) => (Some(*bits), String::new()),
+        FsField::Raw(raw) => (None, raw.clone()),
+    };
+    let (weight, weight_raw) = match &weight_field {
+        FsField::Value(value) => (Some(*value), String::new()),
+        FsField::Raw(raw) => (None, raw.clone()),
+    };
+    let (stretch_bits, stretch_raw) = match &stretch_field {
+        FsField::Value(bits) => (Some(*bits), String::new()),
+        FsField::Raw(raw) => (None, raw.clone()),
+    };
+    let (letter_spacing_bits, letter_spacing_raw) = match &letter_spacing_field {
+        FsField::Value(bits) => (Some(*bits), String::new()),
+        FsField::Raw(raw) => (None, raw.clone()),
+    };
+    let (word_spacing_bits, word_spacing_raw) = match &word_spacing_field {
+        FsField::Value(bits) => (Some(*bits), String::new()),
+        FsField::Raw(raw) => (None, raw.clone()),
+    };
+    let (text_transform_value, text_transform_raw) = match &text_transform {
+        FsField::Value(value) => (value.clone(), String::new()),
+        FsField::Raw(raw) => (raw.clone(), raw.clone()),
+    };
+    let (feature_entries, feature_raw) = match &feature_field {
+        FsField::Value(entries) => (entries.clone(), String::new()),
+        FsField::Raw(raw) => (Vec::new(), raw.clone()),
+    };
+    let (kerning_value, kerning_raw) = match &kerning {
+        FsField::Value(value) => (value.clone(), String::new()),
+        FsField::Raw(raw) => (raw.clone(), raw.clone()),
+    };
+    let (direction_value, direction_raw) = match &direction {
+        FsField::Value(value) => (value.clone(), String::new()),
+        FsField::Raw(raw) => (raw.clone(), raw.clone()),
+    };
+
+    FontSignature {
+        family,
+        size_bits,
+        size_raw,
+        weight,
+        weight_raw,
+        style_kind: style_field.kind,
+        style_angle_bits: style_field.angle_bits,
+        style_raw: style_field.raw,
+        stretch_bits,
+        stretch_raw,
+        letter_spacing_bits,
+        letter_spacing_raw,
+        word_spacing_bits,
+        word_spacing_raw,
+        text_transform: text_transform_value,
+        text_transform_raw,
+        variant_numeric,
+        variant_numeric_raw,
+        feature_entries,
+        feature_raw,
+        kerning: kerning_value,
+        kerning_raw,
+        direction: direction_value,
+        direction_raw,
+        extra,
+        optional,
+        unresolved,
+        unsupported,
+        key: key.into_bytes(),
+    }
+}
+
 /// 编译后的节点样式：布局热读键为定长字段（trim 后原文），长度/边距/字号/ch 在编译期预解析；
 /// `raw_pairs` 只用于 SetStyle 的 changed_mask 权威对拍与未编译键兜底，热路径不触碰。
 #[derive(Clone)]
@@ -185,6 +867,7 @@ pub struct CompiledStyle {
     border_px: [Option<f32>; 4],
     ch_width: f32,
     font_size_pre: Option<f32>,
+    font_signature: FontSignature,
     raw_pairs: Vec<(Box<str>, StyleRaw)>,
 }
 
@@ -258,6 +941,7 @@ impl CompiledStyle {
             border_px: [None; 4],
             ch_width: 0.0,
             font_size_pre: None,
+            font_signature: FontSignature::default(),
             raw_pairs,
         };
         style.finish_compile();
@@ -322,7 +1006,13 @@ impl CompiledStyle {
         } else {
             style::resolved(raw_font, 16.0, 16.0, ch_width).filter(|size| *size > 0.0)
         };
+        let signature = compile_font_signature(self);
+        self.font_signature = signature;
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn font_signature(&self) -> &FontSignature { &self.font_signature }
+    pub(crate) fn font_signature_key(&self) -> &[u8] { &self.font_signature.key }
 
     pub(super) fn ch_width(&self) -> f32 { self.ch_width }
     pub(super) fn font_size_pre(&self) -> Option<f32> { self.font_size_pre }
