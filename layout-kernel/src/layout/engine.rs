@@ -129,17 +129,25 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// 只覆盖盒子、保留已排出来的行盒：表格格内由 layout_box 排好文字后，
     /// table_layout 还要按列宽/行高再调一次盒子，直接 record 会把行盒清掉。
+    pub(super) fn mark_touched(&mut self, index: usize) {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.mark_touched(index);
+        }
+    }
+
     pub(super) fn record_keep_lines(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
         let lines = self.out[index]
             .as_ref()
             .map(|entry| entry.lines.clone())
             .unwrap_or_default();
         self.out[index] = Some(BoxRecord { rect, content, lines });
+        self.mark_touched(index);
     }
 
     pub(super) fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
         let lines = self.lines_of.remove(&index).unwrap_or_default();
         self.out[index] = Some(BoxRecord { rect, content, lines });
+        self.mark_touched(index);
     }
 
     pub(super) fn margin_edges(&self, index: usize, style_value: &CompiledStyle, basis: f32, font: f32) -> Edges {

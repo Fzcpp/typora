@@ -367,13 +367,9 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         out_of_flow_cache: HashMap::new(),
         cache,
     };
+    // display:none 节点不进入排版（父容器跳过 / 根跳过），输出层按无盒记录零盒；
+    // 不再每帧全量扫描 live_slots 预写零记录（R1 去 O(N) 固定成本）。
     let live_slots = source.live_slots();
-    for index in live_slots {
-        let index = *index;
-        if engine.is_display_none(index) {
-            engine.record(index, [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]);
-        }
-    }
     let viewport_base = [0.0, 0.0, viewport.width, viewport.height];
     let roots = source.roots();
     for root in roots {

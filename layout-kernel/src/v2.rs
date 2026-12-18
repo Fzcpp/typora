@@ -81,19 +81,19 @@ pub const STYLE_CONTAINER: u16 = 0x0100;
 pub const STYLE_FIRST_LINE: u16 = 0x0200;
 const INHERITED_MASK: u16 = STYLE_FONT | STYLE_TEXT;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct FirstLineRef {
     style_id: u32,
     font_metrics: Option<FontMetrics>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct SlotFirstLine {
     style_idx: usize,
     font_metrics: Option<FontMetrics>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TextBundle {
     text: String,
     inline: Option<Vec<InlineEntry>>,
@@ -103,7 +103,7 @@ struct TextBundle {
 }
 
 /// 稳定 NodeSlot：索引即槽位（append-only 不复用，NodeId 单调故槽序与 NodeId 序一致）。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct NodeSlot {
     node_id: u32,
     parent: Option<usize>,
@@ -150,6 +150,8 @@ struct V2Session {
     pending_removed: Vec<u32>,
     /// 本帧失效传播（槽位下标）：变更节点 + 祖先；子树缓存按稳定槽位下标命中/失效。
     dirty: HashSet<usize>,
+    /// 本帧仅需进入稀疏输出候选、但不强制缓存失效的槽位（display:none 切换的后代）。
+    force_output: HashSet<usize>,
     subtree_cache: HashMap<usize, CachedSubtree>,
     last_viewport: Option<Viewport3>,
     /// Step2c：本 tree_key 会话的 warm/live 模式（首次帧定 mode；混用 protocol_error）。
@@ -212,6 +214,21 @@ impl V2Session {
             for kid in kids { stack.push(kid); }
         }
         self.mark_dirty_with_ancestors(slot);
+    }
+
+    fn mark_subtree_output(&mut self, slot: usize) {
+        if self.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() { return; }
+        let mut stack = vec![slot];
+        let mut seen: HashSet<usize> = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) { continue; }
+            self.force_output.insert(current);
+            let kids = match self.slots.get(current).and_then(|entry| entry.as_ref()) {
+                Some(node) => node.children.clone(),
+                None => continue,
+            };
+            for kid in kids { stack.push(kid); }
+        }
     }
 
     fn mark_all_dirty(&mut self) {
@@ -588,23 +605,39 @@ pub fn style_changed_mask(old: &Value, new: &Value) -> u16 {
     mask & STYLE_ALL
 }
 
-fn validate_live_refs(session: &V2Session) -> Result<(), ()> {
-    for slot in session.slots.iter().flatten() {
-        if slot.style_idx >= session.styles.len() { return Err(()); }
-        if let Some(first) = &slot.first_line {
-            if first.style_idx >= session.styles.len() { return Err(()); }
-        }
-        let bundle = session.texts.get(&slot.text_ref).ok_or(())?;
-        if let Some(inline) = &bundle.inline {
-            for entry in inline {
-                if let InlineEntry::Element { path } = entry {
-                    let id = parse_node_path(path).ok_or(())?;
-                    if !session.id_to_slot.contains_key(&id) { return Err(()); }
-                }
+fn validate_slot_refs(session: &V2Session, slot_index: usize) -> Result<(), ()> {
+    let Some(slot) = session.slots.get(slot_index).and_then(|entry| entry.as_ref()) else {
+        return Ok(());
+    };
+    if slot.style_idx >= session.styles.len() { return Err(()); }
+    if let Some(first) = &slot.first_line {
+        if first.style_idx >= session.styles.len() { return Err(()); }
+    }
+    let bundle = session.texts.get(&slot.text_ref).ok_or(())?;
+    if let Some(inline) = &bundle.inline {
+        for entry in inline {
+            if let InlineEntry::Element { path } = entry {
+                let id = parse_node_path(path).ok_or(())?;
+                if !session.id_to_slot.contains_key(&id) { return Err(()); }
             }
         }
     }
     Ok(())
+}
+
+fn validate_live_refs(session: &V2Session) -> Result<(), ()> {
+    for slot_index in 0..session.slots.len() {
+        validate_slot_refs(session, slot_index)?;
+    }
+    Ok(())
+}
+
+/// R1：Delta 仅复核本帧改变引用/插入的槽位；涉及 RemoveSubtree 时仍全量复核
+/// （删除可能让其他活节点的 inline element 引用悬空）。语义与每帧全量校验一致。
+#[derive(Default)]
+struct DeltaValidation {
+    slots: Vec<usize>,
+    full_scan: bool,
 }
 
 struct OutBox { id: u32, flags: u8, rect: [f32; 4], content: [f32; 4] }
@@ -701,12 +734,50 @@ impl<'a> LayoutSource<'a> for V2Source<'a> {
     }
 }
 
+fn line_sig_eq(previous: &[LineSig], lines: &[LineBox]) -> bool {
+    if previous.len() != lines.len() { return false; }
+    previous.iter().zip(lines.iter()).all(|(prev, line)| {
+        prev.start == line.start
+            && prev.end == line.end
+            && prev.x == line.x.to_bits()
+            && prev.width == line.width.to_bits()
+            && prev.baseline == line.baseline.to_bits()
+    })
+}
+
+fn update_line_state(session: &mut V2Session, id: u32, lines: &[LineBox]) -> (bool, u32) {
+    match session.line_states.get(&id) {
+        Some(previous) => {
+            if line_sig_eq(&previous.lines, lines) {
+                return (false, previous.rev);
+            }
+            let rev = previous.rev.wrapping_add(1);
+            let sig = line_sig(lines);
+            if let Some(state) = session.line_states.get_mut(&id) {
+                state.rev = rev;
+                state.lines = sig;
+            }
+            (true, rev)
+        }
+        None => {
+            let sig = line_sig(lines);
+            let changed = !sig.is_empty();
+            session.line_states.insert(id, LineState { rev: 0, lines: sig });
+            (changed, 0)
+        }
+    }
+}
+
 fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: bool, disable_template: bool) -> Result<OutputData, ()> {
-    let invalidated_nodes = session.dirty.iter()
+    let dirty = std::mem::take(&mut session.dirty);
+    let forced_output = std::mem::take(&mut session.force_output);
+    let invalidated_nodes = dirty.iter()
         .filter(|slot| session.slots.get(**slot).and_then(|entry| entry.as_ref()).is_some())
         .count().min(u32::MAX as usize) as u32;
     let before_template = v2_template::stats();
-    let mut cache = LayoutCache::new(std::mem::take(&mut session.dirty), std::mem::take(&mut session.subtree_cache));
+    let mut candidates: HashSet<usize> = if full_snapshot { HashSet::new() } else { dirty.clone() };
+    if !full_snapshot { candidates.extend(forced_output); }
+    let mut cache = LayoutCache::new(dirty, std::mem::take(&mut session.subtree_cache));
     let template_mode = if session.warm == Some(true) {
         TemplateMode::Warm(session.marks.clone())
     } else {
@@ -727,64 +798,59 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
     let after_template = v2_template::stats();
     let template_hits = after_template.hits.saturating_sub(before_template.hits).min(u32::MAX as u64) as u32;
     let template_misses = after_template.misses.saturating_sub(before_template.misses).min(u32::MAX as u64) as u32;
-    let (entries, cache_hits, cache_misses, reflow_nodes) = cache_out.expect("cached layout returns cache").into_parts();
+    let (entries, cache_hits, cache_misses, reflow_nodes, touched) = cache_out.expect("cached layout returns cache").into_parts();
     session.subtree_cache = entries;
-    let mut all_boxes: Vec<OutBox> = Vec::with_capacity(session.live_slots.len());
-    let mut all_lines: Vec<OutLine> = Vec::with_capacity(session.live_slots.len());
-    let mut line_changed: Vec<bool> = Vec::with_capacity(session.live_slots.len());
-    let mut next_boxes: HashMap<u32, ([f32; 4], [f32; 4])> = HashMap::with_capacity(session.live_slots.len());
-    let mut next_states: HashMap<u32, LineState> = HashMap::with_capacity(session.live_slots.len());
-    for slot_index in &session.live_slots {
-        let slot = session.slots[*slot_index].as_ref().ok_or(())?;
-        let id = slot.node_id;
-        let (rect, content, lines) = match &out_boxes[*slot_index] {
-            Some(record) => (record.rect, record.content, record.lines.clone()),
-            None => ([0.0; 4], [0.0; 4], Vec::new()),
-        };
-        let sig = line_sig(&lines);
-        let (state, changed) = match session.line_states.get(&id) {
-            Some(previous) => {
-                let differs = previous.lines != sig;
-                let rev = if differs { previous.rev.wrapping_add(1) } else { previous.rev };
-                (LineState { rev, lines: sig.clone() }, differs)
-            }
-            None => (LineState { rev: 0, lines: sig.clone() }, !sig.is_empty()),
-        };
-        all_lines.push(OutLine { id, rev: state.rev, lines });
-        line_changed.push(changed);
-        next_states.insert(id, state);
-        all_boxes.push(OutBox { id, flags: BOX_FLAG_RECT | BOX_FLAG_CONTENT, rect, content });
-        next_boxes.insert(id, (rect, content));
-    }
-    let mut boxes = Vec::new();
-    let mut lines_out = Vec::new();
-    let mut removed_ids = Vec::new();
+    let mut boxes: Vec<OutBox> = Vec::new();
+    let mut lines_out: Vec<OutLine> = Vec::new();
+    let mut removed_ids: Vec<u32> = Vec::new();
     if full_snapshot {
-        boxes = all_boxes;
-        lines_out = all_lines;
+        boxes.reserve(session.live_slots.len());
+        lines_out.reserve(session.live_slots.len());
+        let live_count = session.live_slots.len();
+        for position in 0..live_count {
+            let slot_index = session.live_slots[position];
+            let id = session.slots[slot_index].as_ref().ok_or(())?.node_id;
+            let (rect, content, lines_ref) = match out_boxes.get(slot_index).and_then(|entry| entry.as_ref()) {
+                Some(record) => (record.rect, record.content, record.lines.as_slice()),
+                None => ([0.0; 4], [0.0; 4], &[][..]),
+            };
+            let (_changed, rev) = update_line_state(session, id, lines_ref);
+            lines_out.push(OutLine { id, rev, lines: lines_ref.to_vec() });
+            boxes.push(OutBox { id, flags: BOX_FLAG_RECT | BOX_FLAG_CONTENT, rect, content });
+            session.last_boxes.insert(id, (rect, content));
+        }
     } else {
         removed_ids = std::mem::take(&mut session.pending_removed);
         removed_ids.sort_unstable();
         removed_ids.dedup();
-        for item in &all_boxes {
-            let mut flags = 0u8;
-            match session.last_boxes.get(&item.id) {
+        candidates.extend(touched.into_iter());
+        let mut ordered: Vec<usize> = candidates.into_iter().collect();
+        ordered.sort_unstable();
+        for slot_index in ordered {
+            let Some(slot) = session.slots.get(slot_index).and_then(|entry| entry.as_ref()) else { continue; };
+            let id = slot.node_id;
+            let record = out_boxes.get(slot_index).and_then(|entry| entry.as_ref());
+            let (rect, content) = record.map(|item| (item.rect, item.content)).unwrap_or(([0.0; 4], [0.0; 4]));
+            let flags = match session.last_boxes.get(&id) {
                 Some((prev_rect, prev_content)) => {
-                    if !same_f32_4(prev_rect, &item.rect) { flags |= BOX_FLAG_RECT; }
-                    if !same_f32_4(prev_content, &item.content) { flags |= BOX_FLAG_CONTENT; }
+                    let mut value = 0u8;
+                    if !same_f32_4(prev_rect, &rect) { value |= BOX_FLAG_RECT; }
+                    if !same_f32_4(prev_content, &content) { value |= BOX_FLAG_CONTENT; }
+                    value
                 }
-                None => flags = BOX_FLAG_RECT | BOX_FLAG_CONTENT,
-            }
+                None => BOX_FLAG_RECT | BOX_FLAG_CONTENT,
+            };
             if flags != 0 {
-                boxes.push(OutBox { id: item.id, flags, rect: item.rect, content: item.content });
+                boxes.push(OutBox { id, flags, rect, content });
+                session.last_boxes.insert(id, (rect, content));
             }
-        }
-        for (index, item) in all_lines.into_iter().enumerate() {
-            if line_changed[index] { lines_out.push(item); }
+            let lines_ref = record.map(|item| item.lines.as_slice()).unwrap_or(&[]);
+            let (changed, rev) = update_line_state(session, id, lines_ref);
+            if changed {
+                lines_out.push(OutLine { id, rev, lines: lines_ref.to_vec() });
+            }
         }
     }
-    session.line_states = next_states;
-    session.last_boxes = next_boxes;
     session.last_viewport = Some(*viewport);
     Ok(OutputData { boxes, lines: lines_out, removed: removed_ids, invalidated_nodes, reflow_nodes, cache_hits, cache_misses, template_hits, template_misses })
 }
@@ -864,6 +930,26 @@ fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>, full_sn
 
 fn encode_error(frame_id: u32, status: u8) -> Vec<u8> {
     encode_output(status, frame_id, None, true)
+}
+
+/// R1/P1-6：Full 重建只在布局输入与上一帧逐字段一致且视口未变时接管旧的子树缓存。
+/// 结构/风格/文本/firstLine/meta/marks/roots 任一变化（含 extraKey 变化强制 Full 的
+/// firstLine/transformContainingBlock）都保守丢弃，避免按稳定槽位复用到失配子树。
+fn cache_compatible(previous: &V2Session, next: &V2Session, viewport: &Viewport3) -> bool {
+    if previous.warm != next.warm { return false; }
+    if previous.slots != next.slots { return false; }
+    if previous.roots != next.roots { return false; }
+    if previous.live_slots != next.live_slots { return false; }
+    if previous.styles != next.styles { return false; }
+    if previous.style_ids != next.style_ids { return false; }
+    if previous.texts != next.texts { return false; }
+    if previous.marks != next.marks { return false; }
+    match previous.last_viewport {
+        Some(last) => last.width.to_bits() == viewport.width.to_bits()
+            && last.height.to_bits() == viewport.height.to_bits()
+            && last.dpr.to_bits() == viewport.dpr.to_bits(),
+        None => false,
+    }
 }
 
 fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool, typed_style: bool) -> Result<V2Session, ()> {
@@ -1032,6 +1118,7 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool,
         last_boxes: HashMap::new(),
         pending_removed: Vec::new(),
         dirty: HashSet::new(),
+        force_output: HashSet::new(),
         subtree_cache: HashMap::new(),
         last_viewport: None,
         warm: Some(warm),
@@ -1046,7 +1133,158 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool,
     Ok(session)
 }
 
-fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Reader, warm: bool, typed_style: bool) -> Result<Viewport3, ()> {
+/// R1：Delta 原地事务撤销日志。大对象（NodeSlot/LineState/CachedSubtree/整表）
+/// 通过 move 进入日志，出错逆序回放；成功帧直接丢弃，不再深拷贝 V2Session。
+enum Undo {
+    Inserted { slot: usize, node_id: u32, parent: Option<usize>, old_high_water: u32 },
+    RemovedSubtree {
+        slots: Vec<(usize, NodeSlot)>,
+        line_states: Vec<(u32, LineState)>,
+        last_boxes: Vec<(u32, ([f32; 4], [f32; 4]))>,
+        marks: Vec<(usize, u32)>,
+        cache: Vec<(usize, CachedSubtree)>,
+        parent: Option<usize>,
+    },
+    Moved { slot: usize, old_parent: Option<usize>, old_order: u32 },
+    SetStyle { slot: usize, old_style_idx: usize },
+    SetText { slot: usize, old_text_ref: u32 },
+    Order { parent: Option<usize>, old_orders: Vec<(usize, u32)> },
+    AddedStyle { style_id: u32 },
+    AddedText { text_id: u32 },
+    Mark { slot: usize, previous: Option<u32> },
+    CacheCleared(HashMap<usize, CachedSubtree>),
+}
+
+fn rollback_delta(session: &mut V2Session, journal: Vec<Undo>) {
+    for entry in journal.into_iter().rev() {
+        match entry {
+            Undo::Inserted { slot, node_id, parent, old_high_water } => {
+                match parent {
+                    Some(parent_slot) => {
+                        if let Some(Some(parent_node)) = session.slots.get_mut(parent_slot) {
+                            parent_node.children.retain(|kid| *kid != slot);
+                        }
+                        sort_children_of(&mut session.slots, parent_slot);
+                    }
+                    None => {
+                        session.roots.retain(|root| *root != slot);
+                        sort_roots(&session.slots, &mut session.roots);
+                    }
+                }
+                session.id_to_slot.remove(&node_id);
+                session.live_slots.retain(|item| *item != slot);
+                debug_assert_eq!(slot + 1, session.slots.len(), "insert undo slot must be last");
+                session.slots.truncate(slot);
+                session.high_water = old_high_water;
+            }
+            Undo::RemovedSubtree { slots, line_states, last_boxes, marks, cache, parent } => {
+                let mut restored: Vec<(usize, Option<usize>)> = Vec::with_capacity(slots.len());
+                for (slot, node) in slots {
+                    let id = node.node_id;
+                    let node_parent = node.parent;
+                    session.slots[slot] = Some(node);
+                    session.id_to_slot.insert(id, slot);
+                    session.live_slots.push(slot);
+                    restored.push((slot, node_parent));
+                }
+                session.live_slots.sort_unstable();
+                for (node_id, state) in line_states { session.line_states.insert(node_id, state); }
+                for (node_id, boxes) in last_boxes { session.last_boxes.insert(node_id, boxes); }
+                for (slot, template_id) in marks { session.marks.insert(slot, template_id); }
+                for (slot, item) in cache { session.subtree_cache.insert(slot, item); }
+                match parent {
+                    Some(parent_slot) => {
+                        if let Some(Some(parent_node)) = session.slots.get_mut(parent_slot) {
+                            for (slot, node_parent) in &restored {
+                                if *node_parent == Some(parent_slot) { parent_node.children.push(*slot); }
+                            }
+                        }
+                        sort_children_of(&mut session.slots, parent_slot);
+                    }
+                    None => {
+                        for (slot, node_parent) in &restored {
+                            if node_parent.is_none() { session.roots.push(*slot); }
+                        }
+                        sort_roots(&session.slots, &mut session.roots);
+                    }
+                }
+            }
+            Undo::Moved { slot, old_parent, old_order } => {
+                let current_parent = session.slots.get(slot)
+                    .and_then(|entry| entry.as_ref())
+                    .and_then(|node| node.parent);
+                match current_parent {
+                    Some(parent) => {
+                        if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
+                            parent_node.children.retain(|kid| *kid != slot);
+                        }
+                        sort_children_of(&mut session.slots, parent);
+                    }
+                    None => {
+                        session.roots.retain(|root| *root != slot);
+                        sort_roots(&session.slots, &mut session.roots);
+                    }
+                }
+                if let Some(Some(node)) = session.slots.get_mut(slot) {
+                    node.parent = old_parent;
+                    node.order = old_order;
+                }
+                match old_parent {
+                    Some(parent) => {
+                        if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
+                            parent_node.children.push(slot);
+                        }
+                        sort_children_of(&mut session.slots, parent);
+                    }
+                    None => {
+                        session.roots.push(slot);
+                        sort_roots(&session.slots, &mut session.roots);
+                    }
+                }
+            }
+            Undo::SetStyle { slot, old_style_idx } => {
+                if let Some(Some(node)) = session.slots.get_mut(slot) { node.style_idx = old_style_idx; }
+            }
+            Undo::SetText { slot, old_text_ref } => {
+                if let Some(Some(node)) = session.slots.get_mut(slot) { node.text_ref = old_text_ref; }
+            }
+            Undo::Order { parent, old_orders } => {
+                for (slot, old_order) in old_orders {
+                    if let Some(Some(node)) = session.slots.get_mut(slot) { node.order = old_order; }
+                }
+                match parent {
+                    Some(parent_slot) => sort_children_of(&mut session.slots, parent_slot),
+                    None => sort_roots(&session.slots, &mut session.roots),
+                }
+            }
+            Undo::AddedStyle { style_id } => {
+                if session.style_ids.remove(&style_id).is_some() { session.styles.pop(); }
+            }
+            Undo::AddedText { text_id } => { session.texts.remove(&text_id); }
+            Undo::Mark { slot, previous } => {
+                match previous {
+                    Some(template_id) => { session.marks.insert(slot, template_id); }
+                    None => { session.marks.remove(&slot); }
+                }
+            }
+            Undo::CacheCleared(map) => { session.subtree_cache = map; }
+        }
+    }
+    // 成功帧提交后 dirty/pending_removed 必为空（produce_output 消费），回滚直接清空即可。
+    session.dirty.clear();
+    session.force_output.clear();
+    session.pending_removed.clear();
+}
+
+fn apply_delta(
+    session: &mut V2Session,
+    header_viewport: Viewport3,
+    r: &mut Reader,
+    warm: bool,
+    typed_style: bool,
+    journal: &mut Vec<Undo>,
+    validation: &mut DeltaValidation,
+) -> Result<Viewport3, ()> {
     let ops_count = r.count()?;
     if ops_count == 0 {
         if r.remaining() != 0 { return Err(()); }
@@ -1068,6 +1306,7 @@ fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Read
         session.last_boxes.clear();
         session.pending_removed.clear();
         session.dirty.clear();
+        session.force_output.clear();
         session.subtree_cache.clear();
         session.marks.clear();
         session.last_viewport = None;
@@ -1077,11 +1316,11 @@ fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Read
     let mut viewport = header_viewport;
     let mut frame_mark_nodes: HashSet<usize> = HashSet::new();
     let mut frame_mark_templates: HashSet<u32> = HashSet::new();
-    apply_delta_op(session, first_op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates)?;
+    apply_delta_op(session, first_op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, journal, validation)?;
     for _ in 1..ops_count {
         let op = r.u8()?;
         if op == 0x0B { return Err(()); }
-        apply_delta_op(session, op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates)?;
+        apply_delta_op(session, op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, journal, validation)?;
     }
     if r.remaining() != 0 { return Err(()); }
     Ok(viewport)
@@ -1096,6 +1335,8 @@ fn apply_delta_op(
     typed_style: bool,
     frame_mark_nodes: &mut HashSet<usize>,
     frame_mark_templates: &mut HashSet<u32>,
+    journal: &mut Vec<Undo>,
+    validation: &mut DeltaValidation,
 ) -> Result<(), ()> {
     match op {
         0x01 => {
@@ -1116,12 +1357,20 @@ fn apply_delta_op(
                 None => None,
             };
             let parent_slot = match node.parent {
-                Some(parent) => Some(*session.id_to_slot.get(&parent).ok_or(())?),
+                Some(parent) => {
+                    let slot = *session.id_to_slot.get(&parent).ok_or(())?;
+                    if session.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() { return Err(()); }
+                    Some(slot)
+                }
                 None => None,
             };
+            let node_id = node.id;
             let slot_index = session.slots.len();
+            let old_high_water = session.high_water;
+            validation.slots.push(slot_index);
+            journal.push(Undo::Inserted { slot: slot_index, node_id, parent: parent_slot, old_high_water });
             session.slots.push(Some(NodeSlot {
-                node_id: node.id,
+                node_id,
                 parent: parent_slot,
                 children: Vec::new(),
                 order: node.order,
@@ -1134,12 +1383,14 @@ fn apply_delta_op(
                 intrinsic: node.intrinsic,
                 first_line,
             }));
-            session.id_to_slot.insert(node.id, slot_index);
-            session.high_water = node.id;
+            session.id_to_slot.insert(node_id, slot_index);
+            session.high_water = node_id;
             session.live_slots.push(slot_index);
             match parent_slot {
                 Some(parent) => {
-                    session.slots[parent].as_mut().ok_or(())?.children.push(slot_index);
+                    if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
+                        parent_node.children.push(slot_index);
+                    }
                     sort_children_of(&mut session.slots, parent);
                     session.mark_dirty_with_ancestors(parent);
                     session.mark_dirty_with_ancestors(slot_index);
@@ -1155,7 +1406,8 @@ fn apply_delta_op(
         0x03 => {
             let node_id = r.varint()?;
             let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
-            let removed_parent = session.slots[slot_index].as_ref().ok_or(())?.parent;
+            validation.full_scan = true;
+            let removed_parent = session.slots.get(slot_index).and_then(|entry| entry.as_ref()).ok_or(())?.parent;
             let mut removed: Vec<usize> = vec![slot_index];
             let mut index = 0usize;
             while index < removed.len() {
@@ -1165,17 +1417,32 @@ fn apply_delta_op(
                 for kid in kids { if !removed.contains(&kid) { removed.push(kid); } }
             }
             let removed_set: HashSet<usize> = removed.iter().copied().collect();
+            let mut undo_slots: Vec<(usize, NodeSlot)> = Vec::with_capacity(removed.len());
+            let mut undo_line_states: Vec<(u32, LineState)> = Vec::new();
+            let mut undo_last_boxes: Vec<(u32, ([f32; 4], [f32; 4]))> = Vec::new();
+            let mut undo_marks: Vec<(usize, u32)> = Vec::new();
+            let mut undo_cache: Vec<(usize, CachedSubtree)> = Vec::new();
             for slot in &removed {
                 if let Some(node) = session.slots[*slot].take() {
-                    session.id_to_slot.remove(&node.node_id);
-                    session.line_states.remove(&node.node_id);
-                    session.last_boxes.remove(&node.node_id);
-                    session.pending_removed.push(node.node_id);
+                    let id = node.node_id;
+                    session.id_to_slot.remove(&id);
+                    if let Some(state) = session.line_states.remove(&id) { undo_line_states.push((id, state)); }
+                    if let Some(boxes) = session.last_boxes.remove(&id) { undo_last_boxes.push((id, boxes)); }
+                    session.pending_removed.push(id);
+                    undo_slots.push((*slot, node));
                 }
                 session.dirty.remove(slot);
-                session.subtree_cache.remove(slot);
+                if let Some(entry) = session.subtree_cache.remove(slot) { undo_cache.push((*slot, entry)); }
+                if let Some(template_id) = session.marks.remove(slot) { undo_marks.push((*slot, template_id)); }
             }
-            for slot in &removed { session.marks.remove(slot); }
+            journal.push(Undo::RemovedSubtree {
+                slots: undo_slots,
+                line_states: undo_line_states,
+                last_boxes: undo_last_boxes,
+                marks: undo_marks,
+                cache: undo_cache,
+                parent: removed_parent,
+            });
             session.live_slots.retain(|slot| !removed_set.contains(slot));
             match removed_parent {
                 Some(parent) => {
@@ -1200,11 +1467,15 @@ fn apply_delta_op(
                 return Err(());
             } else { Some(new_parent_raw) };
             let slot_index = match session.id_to_slot.get(&node_id).copied() {
-                Some(slot) if session.slots[slot].is_some() => slot,
+                Some(slot) if session.slots.get(slot).and_then(|entry| entry.as_ref()).is_some() => slot,
                 _ => return Err(()),
             };
             let new_parent_slot = match new_parent {
-                Some(parent_id) => Some(*session.id_to_slot.get(&parent_id).ok_or(())?),
+                Some(parent_id) => {
+                    let slot = *session.id_to_slot.get(&parent_id).ok_or(())?;
+                    if session.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() { return Err(()); }
+                    Some(slot)
+                }
                 None => None,
             };
             if let Some(parent_slot) = new_parent_slot {
@@ -1218,6 +1489,8 @@ fn apply_delta_op(
                 }
             }
             let old_parent = session.slots[slot_index].as_ref().ok_or(())?.parent;
+            let old_order = session.slots[slot_index].as_ref().ok_or(())?.order;
+            journal.push(Undo::Moved { slot: slot_index, old_parent, old_order });
             match old_parent {
                 Some(parent) => {
                     if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
@@ -1226,13 +1499,14 @@ fn apply_delta_op(
                 }
                 None => { session.roots.retain(|root| *root != slot_index); }
             }
-            {
-                let node = session.slots[slot_index].as_mut().ok_or(())?;
+            if let Some(Some(node)) = session.slots.get_mut(slot_index) {
                 node.parent = new_parent_slot;
                 node.order = new_order;
             }
             if let Some(parent_slot) = new_parent_slot {
-                session.slots[parent_slot].as_mut().ok_or(())?.children.push(slot_index);
+                if let Some(Some(parent_node)) = session.slots.get_mut(parent_slot) {
+                    parent_node.children.push(slot_index);
+                }
                 sort_children_of(&mut session.slots, parent_slot);
             } else {
                 session.roots.push(slot_index);
@@ -1249,10 +1523,20 @@ fn apply_delta_op(
             if style_id == 0 { return Err(()); }
             let new_style_idx = *session.style_ids.get(&style_id).ok_or(())?;
             let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
-            let old_style_idx = session.slots[slot_index].as_ref().ok_or(())?.style_idx;
+            let old_style_idx = session.slots.get(slot_index).and_then(|entry| entry.as_ref()).ok_or(())?.style_idx;
             let changed_mask = session.styles[old_style_idx].changed_mask(&session.styles[new_style_idx]);
-            session.slots[slot_index].as_mut().ok_or(())?.style_idx = new_style_idx;
-            if changed_mask != 0 {
+            let old_display_none = session.styles[old_style_idx].display() == "none";
+            let new_display_none = session.styles[new_style_idx].display() == "none";
+            journal.push(Undo::SetStyle { slot: slot_index, old_style_idx });
+            if let Some(Some(node)) = session.slots.get_mut(slot_index) {
+                node.style_idx = new_style_idx;
+            }
+            if old_display_none != new_display_none {
+                // 隐藏/显示切换：布局会跳过 display:none 子树，后代不会被 record/touch；
+                // 只把后代加入稀疏输出候选（force_output），不强制其缓存失效（保持缓存命中与模板口径）。
+                session.mark_dirty_with_ancestors(slot_index);
+                session.mark_subtree_output(slot_index);
+            } else if changed_mask != 0 {
                 if changed_mask & INHERITED_MASK != 0 {
                     session.mark_dirty_subtree(slot_index);
                 } else {
@@ -1265,7 +1549,12 @@ fn apply_delta_op(
             let text_ref = r.varint()?;
             if !session.texts.contains_key(&text_ref) { return Err(()); }
             let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
-            session.slots[slot_index].as_mut().ok_or(())?.text_ref = text_ref;
+            let old_text_ref = session.slots.get(slot_index).and_then(|entry| entry.as_ref()).ok_or(())?.text_ref;
+            journal.push(Undo::SetText { slot: slot_index, old_text_ref });
+            validation.slots.push(slot_index);
+            if let Some(Some(node)) = session.slots.get_mut(slot_index) {
+                node.text_ref = text_ref;
+            }
             session.mark_dirty_with_ancestors(slot_index);
         }
         0x07 => {
@@ -1299,14 +1588,24 @@ fn apply_delta_op(
             sorted_expected.sort_unstable();
             if sorted_ids != sorted_expected { return Err(()); }
             let mut slot_ids: Vec<usize> = Vec::with_capacity(ids.len());
-            for (position, id) in ids.iter().enumerate() {
+            let mut old_orders: Vec<(usize, u32)> = Vec::with_capacity(ids.len());
+            for id in &ids {
                 let slot = *session.id_to_slot.get(id).ok_or(())?;
-                session.slots[slot].as_mut().ok_or(())?.order = position as u32;
+                let old_order = session.slots.get(slot).and_then(|entry| entry.as_ref()).ok_or(())?.order;
                 slot_ids.push(slot);
+                old_orders.push((slot, old_order));
+            }
+            journal.push(Undo::Order { parent: parent_slot, old_orders });
+            for (position, slot) in slot_ids.iter().enumerate() {
+                if let Some(Some(node)) = session.slots.get_mut(*slot) {
+                    node.order = position as u32;
+                }
             }
             match parent_slot {
                 Some(parent) => {
-                    session.slots[parent].as_mut().ok_or(())?.children = slot_ids;
+                    if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
+                        parent_node.children = slot_ids;
+                    }
                     sort_children_of(&mut session.slots, parent);
                     session.mark_dirty_with_ancestors(parent);
                 }
@@ -1329,7 +1628,10 @@ fn apply_delta_op(
                 }
             } else {
                 session.mark_all_dirty();
-                if kind == 0 || kind == 8 { session.subtree_cache.clear(); }
+                if kind == 0 || kind == 8 {
+                    let cleared = std::mem::take(&mut session.subtree_cache);
+                    journal.push(Undo::CacheCleared(cleared));
+                }
             }
         }
         0x09 => {
@@ -1342,6 +1644,7 @@ fn apply_delta_op(
                 let style_idx = session.styles.len();
                 session.styles.push(style);
                 session.style_ids.insert(style_id, style_idx);
+                journal.push(Undo::AddedStyle { style_id });
             }
         }
         0x0A => {
@@ -1359,6 +1662,7 @@ fn apply_delta_op(
                 }
             } else {
                 session.texts.insert(text_id, bundle);
+                journal.push(Undo::AddedText { text_id });
             }
         }
         0x0D => {
@@ -1369,7 +1673,8 @@ fn apply_delta_op(
             let slot = *session.id_to_slot.get(&node_id).ok_or(())?;
             if session.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() { return Err(()); }
             if !frame_mark_nodes.insert(slot) || !frame_mark_templates.insert(template_id) { return Err(()); }
-            session.marks.insert(slot, template_id);
+            let previous = session.marks.insert(slot, template_id);
+            journal.push(Undo::Mark { slot, previous });
         }
         _ => return Err(()),
     }
@@ -1409,9 +1714,15 @@ pub fn step(input: &[u8]) -> Vec<u8> {
     v2_template::note_viewport(header_viewport.width, header_viewport.height, header_viewport.dpr);
     match kind {
         FrameKind::Full => {
-            let previous = SESSIONS.with(|slot| slot.borrow().get(&tree_key).cloned());
+            let mut previous = SESSIONS.with(|slot| slot.borrow_mut().remove(&tree_key));
             let result = (|| -> Result<(V2Session, OutputData), ()> {
                 let mut session = build_session_from_full(previous.as_ref(), &mut r, warm_flag, typed_style)?;
+                if let Some(prev) = previous.as_mut() {
+                    if cache_compatible(prev, &session, &header_viewport) {
+                        // 输入逐字段一致：直接 move 旧子树缓存，避免 Full 后冷缓存与克隆。
+                        session.subtree_cache = std::mem::take(&mut prev.subtree_cache);
+                    }
+                }
                 let output = produce_output(&mut session, &header_viewport, true, disable_template)?;
                 Ok((session, output))
             })();
@@ -1421,60 +1732,86 @@ pub fn step(input: &[u8]) -> Vec<u8> {
                     encode_output(STATUS_OK, frame_id, Some(&output), true)
                 }
                 Err(()) => {
-                    if previous.is_some() {
-                        SESSIONS.with(|slot| {
-                            if let Some(existing) = slot.borrow_mut().get_mut(&tree_key) {
-                                existing.awaiting_full = true;
-                            }
-                        });
+                    if let Some(mut prev) = previous {
+                        prev.awaiting_full = true;
+                        SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, prev); });
                     }
                     encode_error(frame_id, STATUS_PROTOCOL_ERROR)
                 }
             }
         }
         FrameKind::Delta => {
-            let previous = SESSIONS.with(|slot| slot.borrow().get(&tree_key).cloned());
-            let Some(previous) = previous else {
+            let Some(mut session) = SESSIONS.with(|slot| slot.borrow_mut().remove(&tree_key)) else {
                 return encode_error(frame_id, STATUS_RESYNC);
             };
-            if previous.awaiting_full {
+            if session.awaiting_full {
+                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
                 return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
             }
-            let result = (|| -> Result<(V2Session, OutputData), ()> {
-                if previous.warm != Some(warm_flag) { return Err(()); }
-                let mut session = previous.clone();
-                let viewport = apply_delta(&mut session, header_viewport, &mut r, warm_flag, typed_style)?;
-                if session.awaiting_full {
-                    // Reset 帧：清空后返回空 full snapshot（下一帧必须 Full）。
-                    return Ok((session, OutputData { boxes: Vec::new(), lines: Vec::new(), removed: Vec::new(), invalidated_nodes: 1, reflow_nodes: 0, cache_hits: 0, cache_misses: 0, template_hits: 0, template_misses: 0 }));
-                }
-                validate_live_refs(&session)?;
-                let viewport_changed = session.last_viewport.map_or(true, |previous| {
-                    previous.width.to_bits() != viewport.width.to_bits()
-                        || previous.height.to_bits() != viewport.height.to_bits()
-                        || previous.dpr.to_bits() != viewport.dpr.to_bits()
-                });
-                if viewport_changed {
-                    session.mark_all_dirty();
-                    session.subtree_cache.clear();
-                }
-                let output = produce_output(&mut session, &viewport, false, disable_template)?;
-                Ok((session, output))
-            })();
-            match result {
-                Ok((session, output)) => {
-                    SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, session); });
-                    encode_output(STATUS_OK, frame_id, Some(&output), false)
-                }
-                Err(()) => {
-                    SESSIONS.with(|slot| {
-                        if let Some(existing) = slot.borrow_mut().get_mut(&tree_key) {
-                            existing.awaiting_full = true;
-                        }
-                    });
-                    encode_error(frame_id, STATUS_PROTOCOL_ERROR)
-                }
+            if session.warm != Some(warm_flag) {
+                session.awaiting_full = true;
+                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
+                return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
             }
+            let mut journal: Vec<Undo> = Vec::new();
+            let mut validation = DeltaValidation::default();
+            let viewport = match apply_delta(&mut session, header_viewport, &mut r, warm_flag, typed_style, &mut journal, &mut validation) {
+                Ok(viewport) => viewport,
+                Err(()) => {
+                    rollback_delta(&mut session, journal);
+                    session.awaiting_full = true;
+                    SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
+                    return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+                }
+            };
+            if session.awaiting_full {
+                // Reset 帧：清空后返回空 full snapshot（下一帧必须 Full）。
+                let output = OutputData {
+                    boxes: Vec::new(),
+                    lines: Vec::new(),
+                    removed: Vec::new(),
+                    invalidated_nodes: 1,
+                    reflow_nodes: 0,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                    template_hits: 0,
+                    template_misses: 0,
+                };
+                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
+                return encode_output(STATUS_OK, frame_id, Some(&output), false);
+            }
+            let refs_valid = if validation.full_scan {
+                validate_live_refs(&session).is_ok()
+            } else {
+                validation.slots.iter().all(|slot| validate_slot_refs(&session, *slot).is_ok())
+            };
+            if !refs_valid {
+                rollback_delta(&mut session, journal);
+                session.awaiting_full = true;
+                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
+                return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+            }
+            let viewport_changed = session.last_viewport.map_or(true, |previous| {
+                previous.width.to_bits() != viewport.width.to_bits()
+                    || previous.height.to_bits() != viewport.height.to_bits()
+                    || previous.dpr.to_bits() != viewport.dpr.to_bits()
+            });
+            if viewport_changed {
+                session.mark_all_dirty();
+                let cleared = std::mem::take(&mut session.subtree_cache);
+                journal.push(Undo::CacheCleared(cleared));
+            }
+            let output = match produce_output(&mut session, &viewport, false, disable_template) {
+                Ok(output) => output,
+                Err(()) => {
+                    rollback_delta(&mut session, journal);
+                    session.awaiting_full = true;
+                    SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
+                    return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+                }
+            };
+            SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, session); });
+            encode_output(STATUS_OK, frame_id, Some(&output), false)
         }
     }
 }

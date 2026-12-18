@@ -175,6 +175,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
             for node in members {
+                engine.mark_touched(node);
                 if let Some(entry) = engine.out[node].as_mut() {
                     entry.rect[0] += dx;
                     entry.rect[1] += dy;

@@ -15,6 +15,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if node == root {
                 continue;
             }
+            self.mark_touched(node);
             if let Some(entry) = self.out[node].as_mut() {
                 entry.rect[0] += dx;
                 entry.rect[1] += dy;

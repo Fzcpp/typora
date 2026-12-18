@@ -92,6 +92,10 @@ pub struct CachedSubtree {
     origin_abs_y: f32,
     origin_rel_x: f32,
     origin_rel_y: f32,
+    /// R1：上一次恢复时的平移目标（内容原点）。目标不变且键相等时整棵子树几何与上帧逐 bit 相同，
+    /// 恢复无需把所有节点标 touched（避免 parent 重排把全部干净缓存边界变成输出候选）。
+    last_target_x: f32,
+    last_target_y: f32,
     laid_rect_rel: [f32; 4],
     laid_content_rel: [f32; 4],
     bottom_margin: f32,
@@ -120,6 +124,7 @@ struct PendingTemplate {
 /// 每帧交给内核的失效集合 + 跨帧复用的子树缓存（键 = 稳定 slot 下标）。
 pub struct LayoutCache {
     pub(super) dirty: HashSet<usize>,
+    touched: HashSet<usize>,
     entries: HashMap<usize, CachedSubtree>,
     hits: u32,
     misses: u32,
@@ -131,7 +136,7 @@ pub struct LayoutCache {
 impl LayoutCache {
     pub fn new(dirty: HashSet<usize>, entries: HashMap<usize, CachedSubtree>) -> Self {
         Self {
-            dirty, entries, hits: 0, misses: 0, reflow_nodes: 0,
+            dirty, touched: HashSet::new(), entries, hits: 0, misses: 0, reflow_nodes: 0,
             template_mode: TemplateMode::Off, template_disable: false,
         }
     }
@@ -141,8 +146,12 @@ impl LayoutCache {
         self.template_disable = disable;
     }
 
-    pub fn into_parts(self) -> (HashMap<usize, CachedSubtree>, u32, u32, u32) {
-        (self.entries, self.hits, self.misses, self.reflow_nodes)
+    pub(super) fn mark_touched(&mut self, index: usize) {
+        self.touched.insert(index);
+    }
+
+    pub fn into_parts(self) -> (HashMap<usize, CachedSubtree>, u32, u32, u32, HashSet<usize>) {
+        (self.entries, self.hits, self.misses, self.reflow_nodes, self.touched)
     }
 
     pub fn entry_count(&self) -> usize { self.entries.len() }
@@ -229,7 +238,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             None => false,
         };
         if ordinary_hit {
-            let entry = match self.cache.as_mut().and_then(|cache| cache.entries.remove(&index)) {
+            let mut entry = match self.cache.as_mut().and_then(|cache| cache.entries.remove(&index)) {
                 Some(entry) => entry,
                 None => return CacheLookup::None,
             };
@@ -238,7 +247,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 (border_x + entry.origin_rel_x, border_y + entry.origin_rel_y)
             };
-            let laid = self.restore_cached(&entry, target_x, target_y);
+            let shifted = entry.last_target_x.to_bits() != target_x.to_bits()
+                || entry.last_target_y.to_bits() != target_y.to_bits();
+            let laid = self.restore_cached(&entry, target_x, target_y, shifted);
+            entry.last_target_x = target_x;
+            entry.last_target_y = target_y;
             if let Some(cache) = self.cache.as_mut() {
                 cache.hits = cache.hits.saturating_add(1);
                 cache.entries.insert(index, entry);
@@ -302,9 +315,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         CacheLookup::Store(CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: pending_template })
     }
 
-    fn restore_cached(&mut self, entry: &CachedSubtree, target_x: f32, target_y: f32) -> Laid {
+    fn restore_cached(&mut self, entry: &CachedSubtree, target_x: f32, target_y: f32, touch: bool) -> Laid {
         for node in &entry.nodes {
             let index = node.index;
+            if touch { self.mark_touched(index); }
             if node.has_out {
                 let rect = [
                     node.rect_rel[0] + target_x,
@@ -377,6 +391,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     fn restore_template(&mut self, indices: &[usize], entry: &TemplateEntry, target_x: f32, target_y: f32) -> Option<Laid> {
         if indices.len() != entry.nodes.len() { return None; }
         for (position, index) in indices.iter().copied().enumerate() {
+            self.mark_touched(index);
             let node = &entry.nodes[position];
             if node.has_out {
                 let rect = [
@@ -560,7 +575,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if let Some(cache) = self.cache.as_mut() {
             cache.entries.insert(index, CachedSubtree {
                 key, absolute, origin_abs_x: origin_x, origin_abs_y: origin_y,
-                origin_rel_x, origin_rel_y, laid_rect_rel, laid_content_rel,
+                origin_rel_x, origin_rel_y,
+                last_target_x: origin_x, last_target_y: origin_y,
+                laid_rect_rel, laid_content_rel,
                 bottom_margin: laid.bottom_margin, nodes,
             });
         }
