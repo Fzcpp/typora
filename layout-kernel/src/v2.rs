@@ -9,11 +9,14 @@
 //!
 //! 字节格式（全部小端；varint = 无符号 LEB128 最多 5 字节；f32 = IEEE-754 bits；str = varint 字节长 + UTF-8；
 //! opt = u8 0/1 + 值）：
-//!   Header: magic "LK2\0"(4) | version u16=2 | kind u8(0=Full,1=Delta) | flags u8(0x01 warm,0x02 disable_template) |
+//!   Header: magic "LK2\0"(4) | version u16=2 | kind u8(0=Full,1=Delta) | flags u8(0x01 warm,0x02 disable_template,0x04 typed_style) |
 //!           frame_id u32 | viewport {width f32, height f32, dpr f32} | tree_key str
 //!   Full body: root_count varint, root_ids[varint]...; style_count varint, (style_id varint, StyleRecord)...;
 //!              text_count varint, (text_id varint, TextBundle)...; node_count varint, NodeRecord...
-//!   StyleRecord: count varint, (key str, tag u8[0=null,1=str,2=f64le,3=bool] + value)...
+//!   StyleRecord: legacy(count varint, (key str, tag u8[0=null,1=str,2=f64le,3=bool] + value)...)
+//!     | typed(flags 0x04): marker u8=0xFF, schema_rev u8=2, font_metrics_id u32, known_count varint,
+//!       (field_index varint asc, TaggedValue)..., extra_count varint, (key str, TaggedValue)...;
+//!       TaggedValue = tag u8[0=null,1=str,2=f64le,3=bool] + value
 //!   NodeRecord: node_id varint, parent_id varint(0xFFFF_FFFF=root), order varint, style_id varint, text_ref varint,
 //!               tag str, col_span varint, row_span varint, flags u8(bit0 intrinsic,bit1 first_line,bit2 transform_cb;
 //!               bits3..7=0), [intrinsic_w f32, intrinsic_h f32], [first_line_style_id varint, font_metrics opt]
@@ -39,7 +42,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::input::{FirstLineText, FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport};
-use crate::layout::{run_layout_source, CachedSubtree, CompiledStyle, LayoutCache, LayoutSource, StyleRaw, TemplateMode};
+use crate::layout::{
+    run_layout_source, style_field_index, style_field_key, CachedSubtree, CompiledStyle, LayoutCache,
+    LayoutSource, StyleRaw, TemplateMode, STYLE_FIELD_COUNT,
+};
 use crate::v2_template;
 
 const MAGIC_IN: &[u8; 4] = b"LK2\0";
@@ -48,6 +54,10 @@ const VERSION: u16 = 2;
 const ROOT_SENTINEL: u32 = 0xFFFF_FFFF;
 const FLAG_WARM_TEMPLATE: u8 = 0x01;
 const FLAG_DISABLE_TEMPLATE: u8 = 0x02;
+const FLAG_TYPED_STYLE: u8 = 0x04;
+/// C6 typed CompiledStyle wire schema 版本（与 v2_template::TEMPLATE_STYLE_SCHEMA_REV 同步递增）。
+pub const STYLE_SCHEMA_REV: u8 = 2;
+const STYLE_TYPED_MARKER: u8 = 0xFF;
 const NODE_FLAG_INTRINSIC: u8 = 0x01;
 const NODE_FLAG_FIRST_LINE: u8 = 0x02;
 const NODE_FLAG_TRANSFORM_CB: u8 = 0x04;
@@ -312,29 +322,74 @@ fn decode_opt_f32_array(r: &mut Reader) -> Result<Option<Vec<f32>>, ()> {
     Ok(Some(out))
 }
 
-fn decode_style(r: &mut Reader) -> Result<CompiledStyle, ()> {
+fn decode_style_value(r: &mut Reader) -> Result<StyleRaw, ()> {
+    let tag = r.u8()?;
+    match tag {
+        0 => Ok(StyleRaw::Null),
+        1 => Ok(StyleRaw::Str(r.string()?.into_boxed_str())),
+        2 => {
+            let bits = r.u64le()?;
+            let number = f64::from_bits(bits);
+            if !number.is_finite() { return Err(()); }
+            Ok(StyleRaw::Num(number))
+        }
+        3 => Ok(StyleRaw::Bool(r.bool_()?)),
+        _ => Err(()),
+    }
+}
+
+fn decode_style_legacy(r: &mut Reader) -> Result<CompiledStyle, ()> {
     let count = r.count()?;
     let mut seen: HashSet<String> = HashSet::with_capacity(count);
     let mut entries: Vec<(Box<str>, StyleRaw)> = Vec::with_capacity(count);
     for _ in 0..count {
         let key = r.string()?;
         if !seen.insert(key.clone()) { return Err(()); }
-        let tag = r.u8()?;
-        let value = match tag {
-            0 => StyleRaw::Null,
-            1 => StyleRaw::Str(r.string()?.into_boxed_str()),
-            2 => {
-                let bits = r.u64le()?;
-                let number = f64::from_bits(bits);
-                if !number.is_finite() { return Err(()); }
-                StyleRaw::Num(number)
-            }
-            3 => StyleRaw::Bool(r.bool_()?),
-            _ => return Err(()),
-        };
+        let value = decode_style_value(r)?;
         entries.push((key.into_boxed_str(), value));
     }
     Ok(CompiledStyle::from_entries(entries))
+}
+
+fn decode_style_typed(r: &mut Reader) -> Result<CompiledStyle, ()> {
+    if r.u8()? != STYLE_TYPED_MARKER { return Err(()); }
+    if r.u8()? != STYLE_SCHEMA_REV { return Err(()); }
+    let wire_font_metrics_id = r.u32le()?;
+    let field_count = r.count()?;
+    if field_count > STYLE_FIELD_COUNT { return Err(()); }
+    let mut entries: Vec<(Box<str>, StyleRaw)> = Vec::with_capacity(field_count);
+    let mut last_index: Option<usize> = None;
+    for _ in 0..field_count {
+        let index = r.varint()? as usize;
+        if index >= STYLE_FIELD_COUNT { return Err(()); }
+        if let Some(last) = last_index {
+            if index <= last { return Err(()); }
+        }
+        last_index = Some(index);
+        let key = style_field_key(index).ok_or(())?;
+        let value = decode_style_value(r)?;
+        entries.push((key.into(), value));
+    }
+    let extra_count = r.count()?;
+    let mut seen_extra: HashSet<String> = HashSet::with_capacity(extra_count);
+    for _ in 0..extra_count {
+        let key = r.string()?;
+        if style_field_index(&key).is_some() { return Err(()); }
+        if !seen_extra.insert(key.clone()) { return Err(()); }
+        let value = decode_style_value(r)?;
+        entries.push((key.into_boxed_str(), value));
+    }
+    let style = CompiledStyle::from_entries(entries);
+    let computed = style.font_metrics_id();
+    if wire_font_metrics_id != computed {
+        // 缺省 0 仅允许真正空样式（其余非默认样式 0 或任意不匹配都必须 protocol_error）。
+        if !(wire_font_metrics_id == 0 && style.is_empty()) { return Err(()); }
+    }
+    Ok(style)
+}
+
+fn decode_style(r: &mut Reader, typed_style: bool) -> Result<CompiledStyle, ()> {
+    if typed_style { decode_style_typed(r) } else { decode_style_legacy(r) }
 }
 
 fn decode_font_metrics(r: &mut Reader) -> Result<FontMetrics, ()> {
@@ -491,7 +546,7 @@ fn style_key_mask(key: &str) -> Option<u16> {
     let mask = match key {
         "fontSize" | "lineHeight" | "letterSpacing" | "wordSpacing" | "textTransform" | "fontFamily"
         | "fontWeight" | "fontStyle" | "fontStretch" | "fontVariantNumeric" | "fontFeatureSettings"
-        | "fontKerning" | "direction" => STYLE_FONT,
+        | "fontKerning" | "direction" | "font_metrics_id" => STYLE_FONT,
         "whiteSpace" | "textAlign" | "textIndent" => STYLE_TEXT,
         "display" | "position" | "boxSizing" | "width" | "height" | "minWidth" | "minHeight"
         | "maxWidth" | "maxHeight" | "marginTop" | "marginRight" | "marginBottom" | "marginLeft"
@@ -811,7 +866,7 @@ fn encode_error(frame_id: u32, status: u8) -> Vec<u8> {
     encode_output(status, frame_id, None, true)
 }
 
-fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool) -> Result<V2Session, ()> {
+fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool, typed_style: bool) -> Result<V2Session, ()> {
     if let Some(previous) = prev {
         if previous.warm != Some(warm) { return Err(()); }
     }
@@ -828,7 +883,7 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool)
     for _ in 0..style_count {
         let style_id = r.varint()?;
         if style_id == 0 { return Err(()); }
-        let style = decode_style(r)?;
+        let style = decode_style(r, typed_style)?;
         if style_ids.insert(style_id, styles.len()).is_some() { return Err(()); }
         styles.push(style);
     }
@@ -991,7 +1046,7 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool)
     Ok(session)
 }
 
-fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Reader, warm: bool) -> Result<Viewport3, ()> {
+fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Reader, warm: bool, typed_style: bool) -> Result<Viewport3, ()> {
     let ops_count = r.count()?;
     if ops_count == 0 {
         if r.remaining() != 0 { return Err(()); }
@@ -1022,11 +1077,11 @@ fn apply_delta(session: &mut V2Session, header_viewport: Viewport3, r: &mut Read
     let mut viewport = header_viewport;
     let mut frame_mark_nodes: HashSet<usize> = HashSet::new();
     let mut frame_mark_templates: HashSet<u32> = HashSet::new();
-    apply_delta_op(session, first_op, &mut viewport, r, warm, &mut frame_mark_nodes, &mut frame_mark_templates)?;
+    apply_delta_op(session, first_op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates)?;
     for _ in 1..ops_count {
         let op = r.u8()?;
         if op == 0x0B { return Err(()); }
-        apply_delta_op(session, op, &mut viewport, r, warm, &mut frame_mark_nodes, &mut frame_mark_templates)?;
+        apply_delta_op(session, op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates)?;
     }
     if r.remaining() != 0 { return Err(()); }
     Ok(viewport)
@@ -1038,6 +1093,7 @@ fn apply_delta_op(
     viewport: &mut Viewport3,
     r: &mut Reader,
     warm: bool,
+    typed_style: bool,
     frame_mark_nodes: &mut HashSet<usize>,
     frame_mark_templates: &mut HashSet<u32>,
 ) -> Result<(), ()> {
@@ -1279,7 +1335,7 @@ fn apply_delta_op(
         0x09 => {
             let style_id = r.varint()?;
             if style_id == 0 { return Err(()); }
-            let style = decode_style(r)?;
+            let style = decode_style(r, typed_style)?;
             if let Some(existing) = session.style_ids.get(&style_id) {
                 if session.styles[*existing] != style { return Err(()); }
             } else {
@@ -1337,7 +1393,7 @@ pub fn step(input: &[u8]) -> Vec<u8> {
         if version != VERSION { return Err(()); }
         let kind = match r.u8()? { 0 => FrameKind::Full, 1 => FrameKind::Delta, _ => return Err(()) };
         let flags = r.u8()?;
-        if flags & !(FLAG_WARM_TEMPLATE | FLAG_DISABLE_TEMPLATE) != 0 { return Err(()); }
+        if flags & !(FLAG_WARM_TEMPLATE | FLAG_DISABLE_TEMPLATE | FLAG_TYPED_STYLE) != 0 { return Err(()); }
         frame_id = r.u32le()?;
         let viewport = Viewport3 { width: r.f32le()?, height: r.f32le()?, dpr: r.f32le()? };
         let tree_key = r.string()?;
@@ -1349,12 +1405,13 @@ pub fn step(input: &[u8]) -> Vec<u8> {
     };
     let warm_flag = flags & FLAG_WARM_TEMPLATE != 0;
     let disable_template = flags & FLAG_DISABLE_TEMPLATE != 0;
+    let typed_style = flags & FLAG_TYPED_STYLE != 0;
     v2_template::note_viewport(header_viewport.width, header_viewport.height, header_viewport.dpr);
     match kind {
         FrameKind::Full => {
             let previous = SESSIONS.with(|slot| slot.borrow().get(&tree_key).cloned());
             let result = (|| -> Result<(V2Session, OutputData), ()> {
-                let mut session = build_session_from_full(previous.as_ref(), &mut r, warm_flag)?;
+                let mut session = build_session_from_full(previous.as_ref(), &mut r, warm_flag, typed_style)?;
                 let output = produce_output(&mut session, &header_viewport, true, disable_template)?;
                 Ok((session, output))
             })();
@@ -1386,7 +1443,7 @@ pub fn step(input: &[u8]) -> Vec<u8> {
             let result = (|| -> Result<(V2Session, OutputData), ()> {
                 if previous.warm != Some(warm_flag) { return Err(()); }
                 let mut session = previous.clone();
-                let viewport = apply_delta(&mut session, header_viewport, &mut r, warm_flag)?;
+                let viewport = apply_delta(&mut session, header_viewport, &mut r, warm_flag, typed_style)?;
                 if session.awaiting_full {
                     // Reset 帧：清空后返回空 full snapshot（下一帧必须 Full）。
                     return Ok((session, OutputData { boxes: Vec::new(), lines: Vec::new(), removed: Vec::new(), invalidated_nodes: 1, reflow_nodes: 0, cache_hits: 0, cache_misses: 0, template_hits: 0, template_misses: 0 }));
@@ -1437,6 +1494,12 @@ mod tests {
         assert_eq!(style_changed_mask(&old, &new_font), STYLE_FONT);
         let paint_only = serde_json::json!({"display":"block","width":"100px","fontSize":"12px","opacity":"0.2"});
         assert_eq!(style_changed_mask(&old, &paint_only), 0);
+    }
+
+    #[test]
+    fn style_schema_rev_matches_template_constraint_rev() {
+        assert_eq!(STYLE_SCHEMA_REV, 2);
+        assert_eq!(crate::v2_template::TEMPLATE_STYLE_SCHEMA_REV, STYLE_SCHEMA_REV as u32);
     }
 
     #[test]

@@ -856,6 +856,27 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     }
 }
 
+pub(crate) const STYLE_FIELD_COUNT: usize = FIELD_COUNT;
+
+/// Field 枚举 → 规范 style key（typed CompiledStyle 解码用）。
+pub(crate) fn style_field_key(index: usize) -> Option<&'static str> {
+    FIELD_SPECS.get(index).map(|(_, key)| *key)
+}
+
+/// 规范 style key → Field 枚举下标（JS/Rust 键表一致性由跨语言测试守护）。
+pub(crate) fn style_field_index(key: &str) -> Option<usize> { field_index(key) }
+
+/// 确定性 32 位 FNV-1a（与 JS font-signature.js::fnv1a32Bytes 同实现；空 key 返回 0 保留给缺省）。
+pub(crate) fn fnv1a32(bytes: &[u8]) -> u32 {
+    if bytes.is_empty() { return 0; }
+    let mut hash: u32 = 0x811c9dc5;
+    for byte in bytes {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    hash
+}
+
 /// 编译后的节点样式：布局热读键为定长字段（trim 后原文），长度/边距/字号/ch 在编译期预解析；
 /// `raw_pairs` 只用于 SetStyle 的 changed_mask 权威对拍与未编译键兜底，热路径不触碰。
 #[derive(Clone)]
@@ -868,6 +889,7 @@ pub struct CompiledStyle {
     ch_width: f32,
     font_size_pre: Option<f32>,
     font_signature: FontSignature,
+    font_metrics_id: u32,
     raw_pairs: Vec<(Box<str>, StyleRaw)>,
 }
 
@@ -942,6 +964,7 @@ impl CompiledStyle {
             ch_width: 0.0,
             font_size_pre: None,
             font_signature: FontSignature::default(),
+            font_metrics_id: 0,
             raw_pairs,
         };
         style.finish_compile();
@@ -1007,12 +1030,15 @@ impl CompiledStyle {
             style::resolved(raw_font, 16.0, 16.0, ch_width).filter(|size| *size > 0.0)
         };
         let signature = compile_font_signature(self);
+        self.font_metrics_id = fnv1a32(&signature.key);
         self.font_signature = signature;
     }
 
     #[allow(dead_code)]
     pub(crate) fn font_signature(&self) -> &FontSignature { &self.font_signature }
     pub(crate) fn font_signature_key(&self) -> &[u8] { &self.font_signature.key }
+    pub(crate) fn font_metrics_id(&self) -> u32 { self.font_metrics_id }
+    pub(crate) fn is_empty(&self) -> bool { self.raw_pairs.is_empty() }
 
     /// Step2c TemplateKey 结构规范字节：raw_pairs 逐键（BTreeMap→key 升序）编码 + font_signature_key。
     /// 数值 -0.0 归一为 +0.0（仅键）；未知键保留（StyleRaw::Other 用 tag=4 兜底）。
@@ -1102,7 +1128,7 @@ impl CompiledStyle {
 
     /// 与旧 `style_changed_mask(&Value,&Value)` 等价的权威 changed_mask（按原始键值对逐键对拍）。
     pub(crate) fn changed_mask(&self, next: &CompiledStyle) -> u16 {
-        let mut mask = 0u16;
+        let mut mask = if self.font_metrics_id != next.font_metrics_id { style::MASK_FONT } else { 0u16 };
         let (mut i, mut j) = (0usize, 0usize);
         while i < self.raw_pairs.len() || j < next.raw_pairs.len() {
             let (key, changed) = if j >= next.raw_pairs.len() {
@@ -1134,5 +1160,36 @@ impl CompiledStyle {
             }
         }
         mask & style::MASK_ALL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style(value: serde_json::Value) -> CompiledStyle {
+        CompiledStyle::from_value(&value)
+    }
+
+    #[test]
+    fn font_metrics_id_matches_canonical_key_and_mask_rules() {
+        let base = style(serde_json::json!({ "fontSize": "12px", "lineHeight": "20px", "opacity": "1" }));
+        assert_eq!(base.font_metrics_id(), fnv1a32(base.font_signature_key()));
+        assert_ne!(base.font_metrics_id(), 0);
+
+        // lineHeight 改变 → STYLE_FONT，但不属于 FontSignature，font_metrics_id 不变
+        let lh = style(serde_json::json!({ "fontSize": "12px", "lineHeight": "26px", "opacity": "1" }));
+        assert_eq!(lh.font_metrics_id(), base.font_metrics_id());
+        assert_eq!(base.changed_mask(&lh) & style::MASK_FONT, style::MASK_FONT);
+
+        // fontSize 改变 → font_metrics_id 与 STYLE_FONT 同步变化
+        let fs = style(serde_json::json!({ "fontSize": "16px", "lineHeight": "20px", "opacity": "1" }));
+        assert_ne!(fs.font_metrics_id(), base.font_metrics_id());
+        assert_eq!(base.changed_mask(&fs), style::MASK_FONT);
+
+        // paint-only 变化 → changed_mask 0 且 font_metrics_id 不变
+        let paint = style(serde_json::json!({ "fontSize": "12px", "lineHeight": "20px", "opacity": "0.5" }));
+        assert_eq!(paint.font_metrics_id(), base.font_metrics_id());
+        assert_eq!(base.changed_mask(&paint), 0);
     }
 }

@@ -286,7 +286,7 @@ pub fn key_mask(key: &str) -> Option<u16> {
     let mask = match key {
         "fontSize" | "lineHeight" | "letterSpacing" | "wordSpacing" | "textTransform" | "fontFamily"
         | "fontWeight" | "fontStyle" | "fontStretch" | "fontVariantNumeric" | "fontFeatureSettings"
-        | "fontKerning" | "direction" => MASK_FONT,
+        | "fontKerning" | "direction" | "font_metrics_id" => MASK_FONT,
         "whiteSpace" | "textAlign" | "textIndent" => MASK_TEXT,
         "display" | "position" | "boxSizing" | "width" | "height" | "minWidth" | "minHeight"
         | "maxWidth" | "maxHeight" | "marginTop" | "marginRight" | "marginBottom" | "marginLeft"

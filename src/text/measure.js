@@ -1560,6 +1560,7 @@ export function createTextMeasure(options = {}) {
       fontSigId: record.id,
       key: record.key,
       fontSigKey: record.key,
+      hash32: record.hash32,
       fontString: record.fontString,
       variant: record.variant,
       direction: record.direction,

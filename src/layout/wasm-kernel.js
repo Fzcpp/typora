@@ -26,7 +26,11 @@
  *     0x08 Invalidate(kind,has_node,[node_id]); 0x09 UpsertStyle(style_id,StyleRecord);
  *     0x0A UpsertText(text_id,TextBundle); 0x0B Reset（仅可为唯一 op）
  * LKO2 wire：见 layout-kernel/src/v2.rs 顶部注释；Step2a 输出固定 full_snapshot。
+ * Step2c C6：帧 flags bit2(0x04)=typed CompiledStyle；默认发 typed（含 font_metrics_id FNV-1a32），
+ * __typoraDisableTypedCompiledStyle=true 回退 key/value StyleRecord；同一帧不混用两种格式。
  */
+import { fontSignatureOf } from "../text/font-signature.js";
+
 const ROOT_SENTINEL = 0xFFFFFFFF;
 const MAX_NODE_ID = 0xFFFFFFFE;
 const LK2_MAGIC = [0x4c, 0x4b, 0x32, 0x00];
@@ -45,6 +49,14 @@ const OP_UPSERT_TEXT = 0x0A;
 const OP_RESET = 0x0B;
 const FRAME_WARM_TEMPLATE = 0x01;
 const FRAME_DISABLE_TEMPLATE = 0x02;
+const FRAME_TYPED_STYLE = 0x04;
+export const STYLE_SCHEMA_REV = 2;
+const STYLE_TYPED_MARKER = 0xFF;
+export const STYLE_FIELD_KEYS = Object.freeze(["display","position","boxSizing","width","height","minWidth","minHeight","maxWidth","maxHeight","marginTop","marginRight","marginBottom","marginLeft","paddingTop","paddingRight","paddingBottom","paddingLeft","borderTopWidth","borderRightWidth","borderBottomWidth","borderLeftWidth","top","right","bottom","left","float","clear","overflow","overflowX","flexDirection","flexWrap","flexGrow","flexShrink","flexBasis","justifyContent","justifyItems","alignItems","alignSelf","alignContent","justifySelf","order","rowGap","columnGap","gap","columnCount","columnWidth","columnFill","columns","gridTemplateColumns","gridTemplateRows","gridTemplateAreas","gridAutoFlow","gridAutoColumns","gridAutoRows","gridColumnStart","gridColumnEnd","gridRowStart","gridRowEnd","gridArea","gridColumn","gridRow","tableLayout","borderCollapse","borderSpacing","captionSide","containerType","containerName","aspectRatio","webkitLineClamp","fontSize","lineHeight","letterSpacing","wordSpacing","textTransform","textAlign","textIndent","whiteSpace","direction","fontFamily","fontWeight","fontStyle","fontStretch","fontVariantNumeric","fontFeatureSettings","fontKerning","verticalAlign","chWidth","opacity","visibility","zIndex"]);
+const STYLE_FIELD_INDEX = new Map(STYLE_FIELD_KEYS.map((key, index) => [key, index]));
+export function isTypedCompiledStyleEnabled() {
+  return globalThis.__typoraDisableTypedCompiledStyle !== true;
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -495,31 +507,78 @@ function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0) {
   };
 }
 
-function encodeStyleRecord(w, style) {
+function encodeStyleTaggedValue(w, value, key) {
+  if (value === null) {
+    w.u8(0);
+  } else if (typeof value === "string") {
+    w.u8(1);
+    w.str(value);
+  } else if (typeof value === "number") {
+    if (Number.isFinite(value)) {
+      w.u8(2);
+      w.f64(value);
+    } else {
+      w.u8(0);
+    }
+  } else if (typeof value === "boolean") {
+    w.u8(3);
+    w.bool(value);
+  } else {
+    throw new Error("[typora-kernel-v2] unsupported style value for " + key);
+  }
+}
+
+/**
+ * C6 typed CompiledStyle 的 font_metrics_id：按 Rust CompiledStyle 同语义仅取字符串值构造，
+ * 由 fontSignatureOf(...).hash32（FNV-1a32 canonical key bytes）给出。
+ */
+function styleFontMetricsIdOf(source, keys) {
+  const fontStyle = {};
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "string") fontStyle[key] = value;
+  }
+  return fontSignatureOf(fontStyle).hash32 >>> 0;
+}
+
+function encodeStyleRecordTyped(w, style) {
+  const source = style && typeof style === "object" ? style : {};
+  const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
+  const known = [];
+  const extras = [];
+  for (const key of keys) {
+    const index = STYLE_FIELD_INDEX.get(key);
+    if (index !== undefined) known.push({ index, key, value: source[key] });
+    else extras.push({ key, value: source[key] });
+  }
+  known.sort((a, b) => a.index - b.index);
+  extras.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  w.u8(STYLE_TYPED_MARKER);
+  w.u8(STYLE_SCHEMA_REV);
+  w.u32le(styleFontMetricsIdOf(source, keys));
+  w.varint(known.length);
+  for (const entry of known) {
+    w.varint(entry.index);
+    encodeStyleTaggedValue(w, entry.value, entry.key);
+  }
+  w.varint(extras.length);
+  for (const entry of extras) {
+    w.str(entry.key);
+    encodeStyleTaggedValue(w, entry.value, entry.key);
+  }
+}
+
+function encodeStyleRecord(w, style, typedStyle = isTypedCompiledStyleEnabled()) {
+  if (typedStyle) {
+    encodeStyleRecordTyped(w, style);
+    return;
+  }
   const source = style && typeof style === "object" ? style : {};
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
   w.varint(keys.length);
   for (const key of keys) {
     w.str(key);
-    const value = source[key];
-    if (value === null) {
-      w.u8(0);
-    } else if (typeof value === "string") {
-      w.u8(1);
-      w.str(value);
-    } else if (typeof value === "number") {
-      if (Number.isFinite(value)) {
-        w.u8(2);
-        w.f64(value);
-      } else {
-        w.u8(0);
-      }
-    } else if (typeof value === "boolean") {
-      w.u8(3);
-      w.bool(value);
-    } else {
-      throw new Error("[typora-kernel-v2] unsupported style value for " + key);
-    }
+    encodeStyleTaggedValue(w, source[key], key);
   }
 }
 
@@ -1018,14 +1077,17 @@ export function createWasmKernel(api, options = {}) {
     }
     const frameId = nextFrameId();
     const w = new ByteWriter();
-    const headerFlags = (Number(frameOptions.flags) || 0) | (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0);
+    const typedStyle = isTypedCompiledStyleEnabled();
+    const headerFlags = (Number(frameOptions.flags) || 0)
+      | (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0)
+      | (typedStyle ? FRAME_TYPED_STYLE : 0);
     writeHeader(w, 0, headerFlags, frameId, viewport, tree.key);
     w.varint(roots.length);
     for (const id of roots) w.varint(id);
     w.varint(usedStyles.size);
     for (const [styleId, style] of usedStyles) {
       w.varint(styleId);
-      encodeStyleRecord(w, style);
+      encodeStyleRecord(w, style, typedStyle);
     }
     w.varint(usedTexts.size);
     for (const [textId, bundle] of usedTexts) {
@@ -1570,7 +1632,9 @@ export function createWasmKernel(api, options = {}) {
       const started = detail ? now() : 0;
       const frameId = nextFrameId();
       const w = new ByteWriter();
-      const deltaFlags = globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0;
+      const typedStyle = isTypedCompiledStyleEnabled();
+      const deltaFlags = (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0)
+        | (typedStyle ? FRAME_TYPED_STYLE : 0);
       writeHeader(w, 1, deltaFlags, frameId, viewport, tree.key);
       w.varint(ops.length);
       for (const op of ops) {
@@ -1607,7 +1671,7 @@ export function createWasmKernel(api, options = {}) {
           }
         } else if (op.op === OP_UPSERT_STYLE) {
           w.varint(op.styleId);
-          encodeStyleRecord(w, op.style);
+          encodeStyleRecord(w, op.style, typedStyle);
         } else if (op.op === OP_UPSERT_TEXT) {
           w.varint(op.textId);
           encodeTextBundle(w, op.bundle);
