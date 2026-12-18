@@ -13,7 +13,7 @@ use crate::input::{FontMetrics, InlineEntry, TextMetrics};
 use crate::layout::{CompiledStyle, LayoutSource};
 
 pub(crate) const TEMPLATE_ENGINE_REV: u32 = 2;
-pub(crate) const TEMPLATE_STYLE_SCHEMA_REV: u32 = 1;
+pub(crate) const TEMPLATE_STYLE_SCHEMA_REV: u32 = 2;
 pub(crate) const TEMPLATE_CANONICAL_VERSION: u32 = 1;
 pub(crate) const TEMPLATE_MAX_ENTRIES: usize = 512;
 pub(crate) const TEMPLATE_MAX_BYTES: usize = 2 * 1024 * 1024;

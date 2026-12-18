@@ -2,7 +2,7 @@
 //! 与 JS test/font-signature.test.mjs 共用 test/font-signature-vectors.json，
 //! 逐向量断言 CompiledStyle 的规范 key 字节与 JS FontSignature.key 完全一致。
 
-use layout_kernel::layout::font_signature_key_of_style_json;
+use layout_kernel::layout::{font_metrics_id_of_key, font_metrics_id_of_style_json, font_signature_key_of_style_json};
 use layout_kernel::style;
 use layout_kernel::v2::{self, STYLE_ALL, STYLE_FONT, STYLE_TEXT};
 use serde_json::Value;
@@ -32,7 +32,16 @@ fn font_signature_vectors_match_js_key_bytes() {
         );
         assert_eq!(bytes, expected, "raw key bytes mismatch for vector {}", name);
         assert!(!bytes.contains(&b'|'), "canonical key must not use pipe concat ({})", name);
+        let expected_hash = vector["hash32"].as_u64().expect("vector hash32") as u32;
+        assert_eq!(font_metrics_id_of_key(&bytes), expected_hash, "font_metrics_id mismatch for vector {}", name);
+        assert_eq!(
+            font_metrics_id_of_style_json(&style_json),
+            Some(expected_hash),
+            "compiled style font_metrics_id mismatch for vector {}",
+            name
+        );
     }
+    assert_eq!(font_metrics_id_of_key(&[]), 0, "empty canonical key hash reserved as 0");
 }
 
 #[test]
@@ -106,6 +115,10 @@ fn font_field_changed_mask_is_font_and_preserves_10_bit_policy() {
     unknown["someFutureFontKey"] = serde_json::json!("x");
     assert_eq!(v2::style_changed_mask(&base, &unknown), STYLE_ALL);
     assert_eq!(style::key_mask("someFutureFontKey"), None);
+    let mut fm = base.clone();
+    fm["font_metrics_id"] = serde_json::json!(123u32);
+    assert_eq!(v2::style_changed_mask(&base, &fm), STYLE_FONT, "font_metrics_id 变化按 STYLE_FONT");
+    assert_eq!(style::key_mask("font_metrics_id"), Some(style::MASK_FONT));
     assert_eq!(STYLE_ALL, 0x03FF);
     assert_eq!(STYLE_ALL & !0x03FF, 0);
     assert_eq!(font_signature_key_of_style_json("not json"), None);

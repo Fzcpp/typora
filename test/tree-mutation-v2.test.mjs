@@ -159,15 +159,28 @@ function skipTextBundle(r) {
   if (r.u8()) skipFontMetrics(r);
   r.u32(); // Step2c: bundle-level metrics_rev
 }
-function skipStyleRecord(r) {
+function skipStyleValue(r) {
+  const tag = r.u8();
+  if (tag === 1) r.str();
+  else if (tag === 2) { for (let k = 0; k < 8; k += 1) r.u8(); }
+  else if (tag === 3) r.u8();
+  else if (tag !== 0) throw new Error('bad style tag');
+}
+function skipStyleRecord(r, typedStyle = false) {
+  if (typedStyle) {
+    assert.equal(r.u8(), 0xFF, 'typed style marker');
+    assert.equal(r.u8(), 2, 'typed style schema rev');
+    r.u32();
+    const fields = r.varint();
+    for (let i = 0; i < fields; i += 1) { r.varint(); skipStyleValue(r); }
+    const extras = r.varint();
+    for (let i = 0; i < extras; i += 1) { r.str(); skipStyleValue(r); }
+    return;
+  }
   const count = r.varint();
   for (let i = 0; i < count; i += 1) {
     r.str();
-    const tag = r.u8();
-    if (tag === 1) r.str();
-    else if (tag === 2) { for (let k = 0; k < 8; k += 1) r.u8(); }
-    else if (tag === 3) r.u8();
-    else if (tag !== 0) throw new Error('bad style tag');
+    skipStyleValue(r);
   }
 }
 function readNodeRecord(r) {
@@ -189,7 +202,8 @@ function parseLk2Frame(input) {
   const frameId = r.u32();
   r.f32(); r.f32(); r.f32();
   const treeKey = r.str();
-  const out = { kind: kind === 0 ? 'full' : 'delta', flags, frameId, treeKey, ops: [] };
+  const typedStyle = (flags & 0x04) !== 0;
+  const out = { kind: kind === 0 ? 'full' : 'delta', flags, frameId, treeKey, typedStyle, ops: [] };
   if (kind === 0) return out;
   const count = r.varint();
   for (let i = 0; i < count; i += 1) {
@@ -202,7 +216,7 @@ function parseLk2Frame(input) {
     else if (op === 0x06) out.ops.push({ op, nodeId: r.varint(), textId: r.varint() });
     else if (op === 0x07) { const parentId = r.varint(); const n = r.varint(); const ids = []; for (let k = 0; k < n; k += 1) ids.push(r.varint()); out.ops.push({ op, parentId, childIds: ids }); }
     else if (op === 0x08) { const invKind = r.u8(); const hasNode = r.u8(); const nodeId = hasNode ? r.varint() : null; out.ops.push({ op, invKind, nodeId }); }
-    else if (op === 0x09) { const styleId = r.varint(); skipStyleRecord(r); out.ops.push({ op, styleId }); }
+    else if (op === 0x09) { const styleId = r.varint(); skipStyleRecord(r, typedStyle); out.ops.push({ op, styleId }); }
     else if (op === 0x0A) { const textId = r.varint(); skipTextBundle(r); out.ops.push({ op, textId }); }
     else if (op === 0x0B) out.ops.push({ op });
     else throw new Error('unknown op ' + op);

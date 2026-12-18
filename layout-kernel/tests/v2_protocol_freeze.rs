@@ -3,7 +3,8 @@
 //! Full 输出与 v1 layout::run_nodes 逐盒/逐行 bit 精确比较。
 
 use layout_kernel::input::{FontMetrics, InlineEntry, LineBox, Node, TextMetrics, Viewport};
-use layout_kernel::v2::step;
+use layout_kernel::v2::{step, STYLE_SCHEMA_REV};
+use layout_kernel::layout::{font_metrics_id_of_style_json, style_field_index_of};
 use layout_kernel::{layout, style};
 use serde_json::Value;
 
@@ -143,11 +144,11 @@ impl NodeSpec {
     }
 }
 
-fn header(w: &mut W, kind: u8, frame_id: u32, viewport: (f32, f32), tree: &str) {
+fn header_with_flags(w: &mut W, kind: u8, flags: u8, frame_id: u32, viewport: (f32, f32), tree: &str) {
     w.buf.extend_from_slice(b"LK2\0");
     w.u16(2);
     w.u8(kind);
-    w.u8(0);
+    w.u8(flags);
     w.u32le(frame_id);
     w.f32(viewport.0);
     w.f32(viewport.1);
@@ -155,9 +156,17 @@ fn header(w: &mut W, kind: u8, frame_id: u32, viewport: (f32, f32), tree: &str) 
     w.string(tree);
 }
 
+fn header(w: &mut W, kind: u8, frame_id: u32, viewport: (f32, f32), tree: &str) {
+    header_with_flags(w, kind, 0, frame_id, viewport, tree);
+}
+
 fn full_frame(tree: &str, frame_id: u32, viewport: (f32, f32), roots: &[u32], styles: &[(u32, Vec<u8>)], texts: &[(u32, Vec<u8>)], nodes: &[NodeSpec]) -> Vec<u8> {
+    full_frame_flags(tree, frame_id, 0, viewport, roots, styles, texts, nodes)
+}
+
+fn full_frame_flags(tree: &str, frame_id: u32, flags: u8, viewport: (f32, f32), roots: &[u32], styles: &[(u32, Vec<u8>)], texts: &[(u32, Vec<u8>)], nodes: &[NodeSpec]) -> Vec<u8> {
     let mut w = W::new();
-    header(&mut w, 0, frame_id, viewport, tree);
+    header_with_flags(&mut w, 0, flags, frame_id, viewport, tree);
     w.varint(roots.len() as u32);
     for id in roots { w.varint(*id); }
     w.varint(styles.len() as u32);
@@ -170,17 +179,21 @@ fn full_frame(tree: &str, frame_id: u32, viewport: (f32, f32), roots: &[u32], st
 }
 
 fn delta_frame(tree: &str, frame_id: u32, viewport: (f32, f32), ops: &[Vec<u8>]) -> Vec<u8> {
+    delta_frame_flags(tree, frame_id, 0, viewport, ops)
+}
+
+fn delta_frame_flags(tree: &str, frame_id: u32, flags: u8, viewport: (f32, f32), ops: &[Vec<u8>]) -> Vec<u8> {
     let mut w = W::new();
-    header(&mut w, 1, frame_id, viewport, tree);
+    header_with_flags(&mut w, 1, flags, frame_id, viewport, tree);
     w.varint(ops.len() as u32);
     for op in ops { w.buf.extend_from_slice(op); }
     w.finish()
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct BoxOut { id: u32, flags: u8, rect: [f32; 4], content: [f32; 4] }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct LineOut { id: u32, rev: u32, lines: Vec<(u32, u32, f32, f32, f32)> }
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -786,4 +799,104 @@ fn style_changed_mask_is_authoritative_and_paint_only_ignored() {
     assert_eq!(mask, layout_kernel::v2::STYLE_BOX | layout_kernel::v2::STYLE_FLEX);
     assert_eq!(layout_kernel::v2::style_changed_mask(&Value::Null, &old), layout_kernel::v2::STYLE_ALL);
     assert_eq!(style::text_of(&old, "display"), "block");
+}
+
+fn typed_style_record(pairs: &[(&str, &str)], override_font_id: Option<u32>, schema: u8, marker: u8) -> Vec<u8> {
+    let mut map = serde_json::Map::new();
+    for (key, value) in pairs { map.insert((*key).to_string(), Value::String((*value).to_string())); }
+    let style_json = serde_json::to_string(&Value::Object(map)).expect("style json");
+    let font_id = override_font_id.unwrap_or_else(|| font_metrics_id_of_style_json(&style_json).expect("font id"));
+    let mut known: Vec<(usize, &str, &str)> = Vec::new();
+    let mut extras: Vec<(&str, &str)> = Vec::new();
+    for (key, value) in pairs {
+        match style_field_index_of(key) {
+            Some(index) => known.push((index, *key, *value)),
+            None => extras.push((*key, *value)),
+        }
+    }
+    known.sort_by_key(|item| item.0);
+    extras.sort_by_key(|item| item.0);
+    let mut w = W::new();
+    w.u8(marker);
+    w.u8(schema);
+    w.u32le(font_id);
+    w.varint(known.len() as u32);
+    for (index, _, value) in &known { w.varint(*index as u32); w.u8(1); w.string(value); }
+    w.varint(extras.len() as u32);
+    for (key, value) in &extras { w.string(key); w.u8(1); w.string(value); }
+    w.finish()
+}
+
+fn typed_base_styles() -> Vec<(u32, Vec<u8>)> {
+    vec![
+        (1, typed_style_record(&style_pairs("body"), None, STYLE_SCHEMA_REV, 0xFF)),
+        (2, typed_style_record(&style_pairs("box"), None, STYLE_SCHEMA_REV, 0xFF)),
+        (3, typed_style_record(&style_pairs("leaf"), None, STYLE_SCHEMA_REV, 0xFF)),
+        (4, typed_style_record(&style_pairs("label"), None, STYLE_SCHEMA_REV, 0xFF)),
+    ]
+}
+
+#[test]
+fn typed_compiled_style_parity_and_protocol_errors() {
+    let vp = (640.0, 480.0);
+    let texts = base_texts();
+    let nodes = base_nodes();
+    let legacy = decode(&step(&full_frame("typed_legacy", 1, vp, &[1], &base_styles(), &texts, &nodes)));
+    assert_eq!(legacy.status, 0);
+    let typed = decode(&step(&full_frame_flags("typed_frame", 1, 0x04, vp, &[1], &typed_base_styles(), &texts, &nodes)));
+    assert_eq!(typed.status, 0, "typed CompiledStyle frame 必须成功");
+    assert_eq!(typed.boxes, legacy.boxes, "typed 与 legacy 输出盒逐 bit 一致");
+    assert_eq!(typed.lines, legacy.lines, "typed 与 legacy 输出行盒逐 bit 一致");
+
+    // typed delta：UpsertStyle 同帧全部为 typed；未知键（extra）保留并参与 font_metrics_id
+    let mut full_extra_styles = typed_base_styles();
+    let mut extra_pairs = style_pairs("leaf");
+    extra_pairs.push(("writingMode", "vertical-rl"));
+    full_extra_styles.push((5, typed_style_record(&extra_pairs, None, STYLE_SCHEMA_REV, 0xFF)));
+    let setup_typed = decode(&step(&full_frame_flags("typed_delta", 1, 0x04, vp, &[1], &full_extra_styles, &texts, &nodes)));
+    assert_eq!(setup_typed.status, 0);
+    let mut upsert = W::new();
+    upsert.u8(0x09);
+    upsert.varint(6);
+    upsert.buf.extend_from_slice(&typed_style_record(&style_pairs("label_large"), None, STYLE_SCHEMA_REV, 0xFF));
+    let typed_delta = decode(&step(&delta_frame_flags("typed_delta", 2, 0x04, vp, &[upsert.finish()])));
+    assert_eq!(typed_delta.status, 0, "typed delta UpsertStyle 成功");
+    // legacy 与 typed 携带同一未知键样式输出一致
+    let mut legacy_extra = base_styles();
+    let mut extra_record = W::new();
+    extra_record.varint(extra_pairs.len() as u32);
+    for (key, value) in &extra_pairs { extra_record.string(key); extra_record.u8(1); extra_record.string(value); }
+    legacy_extra.push((5, extra_record.finish()));
+    let legacy_extra_out = decode(&step(&full_frame("legacy_extra", 1, vp, &[1], &legacy_extra, &texts, &nodes)));
+    let typed_extra_out = decode(&step(&full_frame_flags("typed_extra", 1, 0x04, vp, &[1], &full_extra_styles, &texts, &nodes)));
+    assert_eq!(legacy_extra_out.status, 0);
+    assert_eq!(typed_extra_out.status, 0);
+    assert_eq!(typed_extra_out.boxes, legacy_extra_out.boxes);
+
+    // 空样式缺省 font_metrics_id=0 允许；非空样式 0 必须 protocol_error
+    let mut empty_upsert = W::new();
+    empty_upsert.u8(0x09);
+    empty_upsert.varint(7);
+    empty_upsert.buf.extend_from_slice(&typed_style_record(&[], Some(0), STYLE_SCHEMA_REV, 0xFF));
+    assert_eq!(decode(&step(&delta_frame_flags("typed_delta", 3, 0x04, vp, &[empty_upsert.finish()]))).status, 0);
+    let with_bad_style = |record: Vec<u8>| -> Vec<(u32, Vec<u8>)> {
+        let mut styles = typed_base_styles();
+        styles[0] = (1, record);
+        styles
+    };
+    let bad_zero = typed_style_record(&style_pairs("leaf"), Some(0), STYLE_SCHEMA_REV, 0xFF);
+    assert_error_status(&step(&full_frame_flags("bad_zero", 1, 0x04, vp, &[1], &with_bad_style(bad_zero), &texts, &nodes)), 2, "non-default font_metrics_id=0");
+    // font_metrics_id 与重算不匹配
+    let bad_id = typed_style_record(&style_pairs("leaf"), Some(12345), STYLE_SCHEMA_REV, 0xFF);
+    assert_error_status(&step(&full_frame_flags("bad_id", 1, 0x04, vp, &[1], &with_bad_style(bad_id), &texts, &nodes)), 2, "font_metrics_id mismatch");
+    // style schema / marker 不匹配
+    let bad_schema = typed_style_record(&style_pairs("leaf"), None, 1, 0xFF);
+    assert_error_status(&step(&full_frame_flags("bad_schema", 1, 0x04, vp, &[1], &with_bad_style(bad_schema), &texts, &nodes)), 2, "style schema mismatch");
+    let bad_marker = typed_style_record(&style_pairs("leaf"), None, STYLE_SCHEMA_REV, 0xFE);
+    assert_error_status(&step(&full_frame_flags("bad_marker", 1, 0x04, vp, &[1], &with_bad_style(bad_marker), &texts, &nodes)), 2, "typed marker mismatch");
+    // 同帧混用两种 StyleRecord 格式必须 protocol_error
+    assert_error_status(&step(&full_frame_flags("mix_typed", 1, 0x04, vp, &[1], &base_styles(), &texts, &nodes)), 2, "legacy record under typed flag");
+    let mut mixed_styles = base_styles();
+    mixed_styles[0] = (1, typed_style_record(&style_pairs("body"), None, STYLE_SCHEMA_REV, 0xFF));
+    assert_error_status(&step(&full_frame("mix_legacy", 1, vp, &[1], &mixed_styles, &texts, &nodes)), 2, "typed record under legacy flag");
 }

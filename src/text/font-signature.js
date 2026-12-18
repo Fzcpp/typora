@@ -12,6 +12,17 @@
 export const FONT_SIGNATURE_SCHEMA_REV = 1;
 export const MEASURE_SCHEMA_REV = 2;
 
+/** 确定性 32 位 FNV-1a：供 font_metrics_id / typed CompiledStyle 跨语言校验（空字节返回 0 保留给缺省）。 */
+export function fnv1a32Bytes(bytes) {
+  if (!bytes || bytes.length === 0) return 0;
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < bytes.length; index += 1) {
+    hash ^= bytes[index] & 0xff;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
 const F32 = new Float32Array(1);
 const U32 = new Uint32Array(F32.buffer);
 
@@ -622,6 +633,7 @@ export function fontSignatureOf(style = {}) {
   ];
   const key = canonicalJsonValue(keyTuple);
   const keyBytes = utf8BytesOfAscii(key);
+  const hash32 = fnv1a32Bytes(keyBytes);
 
   let stylePrefix = '';
   if (resolvedStyle.resolved) {
@@ -673,6 +685,7 @@ export function fontSignatureOf(style = {}) {
     schemaRev: FONT_SIGNATURE_SCHEMA_REV,
     key,
     keyBytes,
+    hash32,
     keyTuple,
     fontString,
     variant,

@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   fontSignatureOf,
   fontSignatureKey,
+  fnv1a32Bytes,
   canonicalPx,
   shortestF32Text,
   f32BitsOf,
@@ -34,6 +35,9 @@ test('font-signature vectors：JS 规范 key 字节与向量逐项一致（无 |
     assert.equal(signature.key, vector.key, 'key mismatch for ' + vector.name);
     assert.deepEqual(Array.from(signature.keyBytes), Array.from(Buffer.from(vector.key, 'utf8')), 'keyBytes mismatch for ' + vector.name);
     assert.equal(fontSignatureKey(vector.style), vector.key);
+    assert.equal(typeof signature.hash32, 'number');
+    assert.equal(signature.hash32, vector.hash32, 'hash32 mismatch for ' + vector.name);
+    assert.equal(fnv1a32Bytes(Buffer.from(vector.key, 'utf8')), vector.hash32, 'fnv1a32Bytes mismatch for ' + vector.name);
     assert.equal(Object.prototype.hasOwnProperty.call(signature, 'key'), true);
     assert.ok(!signature.key.includes('||'), 'key must not contain legacy concatenation markers');
 
@@ -200,6 +204,11 @@ after(() => {
   if (prev !== undefined) delete globalThis.__typoraDisableFontSignatureV2;
 });
 
+test('fnv1a32Bytes：空字节保留 0，跨语言 hash 与 key 同步', () => {
+  assert.equal(fnv1a32Bytes(new Uint8Array(0)), 0);
+  assert.equal(fnv1a32Bytes(Buffer.from('abc', 'utf8')), 0x1a47e90b);
+});
+
 const totalCanvasCalls = () => createdContexts.reduce((sum, ctx) => sum + (ctx._calls || 0), 0);
 const wrapCtxCounters = () => {
   for (const ctx of createdContexts) {
@@ -220,6 +229,9 @@ test('measure 实例：fontSignatureOf/getMetricsRev/invalidate/onMetricsRevChan
   assert.equal(sig.id, sig.fontSigId);
   assert.equal(sig.id, sig2.id);
   assert.equal(sig.key, fontSignatureOf(style).key);
+  assert.equal(sig.hash32, fontSignatureOf(style).hash32, 'measure.fontSignatureOf 透出 hash32');
+  assert.equal(sig.hash32, sig2.hash32);
+  assert.ok(Number.isInteger(sig.hash32) && sig.hash32 > 0);
   assert.equal(sig.fontString, '400 10px TestFont');
   assert.equal(sig.schemaRev, MEASURE_SCHEMA_REV);
   assert.equal(sig.schemaRev, 2);
