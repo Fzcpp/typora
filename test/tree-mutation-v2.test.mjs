@@ -967,3 +967,65 @@ test('v2 observer 纯绘制 CSS 变量不触发失效：clean 帧 0 TextBatch/0 
     TreeMutationObserver.reset();
   }
 });
+test('applyBoxes 稀疏 Delta：稳定 key→节点增量回写，不 reset 未变节点', () => {
+  const body = new UINode('body');
+  const left = new UINode('div');
+  const right = new UINode('div');
+  const removed = new UINode('span');
+  body.appendChild(left);
+  body.appendChild(right);
+  body.appendChild(removed);
+  const box = (w) => ({ x: 1, y: 2, w, h: 3 });
+  body.layout = box(100); body.contentLayout = box(90); body.lines = [{ start: 0, end: 1, x: 4, width: 5, baseline: 6 }];
+  left.layout = box(10); left.contentLayout = box(9); left.lines = [{ start: 0, end: 1, x: 1, width: 2, baseline: 3 }];
+  right.layout = box(20); right.contentLayout = box(19); right.lines = [];
+  removed.layout = box(30); removed.contentLayout = box(29); removed.lines = [{ start: 0, end: 1, x: 7, width: 8, baseline: 9 }];
+  const nodeByKey = new Map([['k-body', body], ['k-left', left], ['k-right', right], ['k-removed', removed]]);
+  const response = {
+    delta: true,
+    nodes: [{ path: 'body/div[1]', key: 'k-left', rect: [5, 6, 7, 8], content: [1, 2, 3, 4], lines: [{ start: 0, end: 2, x: 2, width: 4, baseline: 5 }] }],
+    removed: ['k-removed'],
+  };
+  const applied = applyBoxes(body, response, { nodeByKey });
+  assert.equal(applied, 1);
+  assert.deepEqual(left.layout, { x: 5, y: 6, w: 7, h: 8 });
+  assert.deepEqual(left.contentLayout, { x: 1, y: 2, w: 3, h: 4 });
+  assert.deepEqual(left.lines, [{ start: 0, end: 2, x: 2, width: 4, baseline: 5 }]);
+  assert.deepEqual(right.layout, box(20), '未变 right 不得被全树 reset');
+  assert.deepEqual(body.layout, box(100), '未变 body 不得被全树 reset');
+  assert.deepEqual(removed.layout, { x: 0, y: 0, w: 0, h: 0 });
+  assert.deepEqual(removed.contentLayout, { x: 0, y: 0, w: 0, h: 0 });
+  assert.deepEqual(removed.lines, []);
+  // 空 sparse delta（如 paint-only 帧）不得清空既有盒。
+  assert.equal(applyBoxes(body, { delta: true, nodes: [], removed: [] }, { nodeByKey }), 0);
+  assert.deepEqual(left.layout, { x: 5, y: 6, w: 7, h: 8 });
+  assert.deepEqual(right.layout, box(20));
+});
+
+test('applyBoxes 稀疏 Delta 无稳定映射时按路径局部解析并归零 removed 子树', () => {
+  const body = new UINode('body');
+  const first = new UINode('div');
+  const second = new UINode('div');
+  const child = new UINode('span');
+  second.appendChild(child);
+  body.appendChild(first);
+  body.appendChild(second);
+  first.layout = { x: 1, y: 2, w: 3, h: 4 };
+  second.layout = { x: 5, y: 6, w: 7, h: 8 };
+  second.contentLayout = { x: 1, y: 1, w: 5, h: 6 };
+  child.layout = { x: 9, y: 9, w: 9, h: 9 };
+  const applied = applyBoxes(body, {
+    delta: true,
+    nodes: [{ path: 'body/div[2]', key: 'body/div[2]', rect: [10, 20, 30, 40], content: [2, 3, 4, 5], lines: [] }],
+    removed: [],
+  });
+  assert.equal(applied, 1);
+  assert.deepEqual(second.layout, { x: 10, y: 20, w: 30, h: 40 });
+  assert.deepEqual(second.contentLayout, { x: 2, y: 3, w: 4, h: 5 });
+  assert.deepEqual(first.layout, { x: 1, y: 2, w: 3, h: 4 }, '未变 first 不得被 reset');
+  applyBoxes(body, { delta: true, nodes: [], removed: ['body/div[2]'] });
+  assert.deepEqual(second.layout, { x: 0, y: 0, w: 0, h: 0 });
+  assert.deepEqual(second.contentLayout, { x: 0, y: 0, w: 0, h: 0 });
+  assert.deepEqual(child.layout, { x: 0, y: 0, w: 0, h: 0 }, 'removed 子树后代一并归零');
+  assert.deepEqual(first.layout, { x: 1, y: 2, w: 3, h: 4 });
+});
