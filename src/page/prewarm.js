@@ -21,6 +21,7 @@
  */
 
 import { buildRequest, compactStyle, resolveViewportUnits } from '../layout/rust-backend.js';
+import { styleCompactKeyOf, viewportBitsOf } from '../layout/text-registry.js';
 import { cssStyleOf } from './css.js';
 
 export const PREWARM_MANIFEST_SCHEMA = 'b17-warm-manifest-v1';
@@ -734,9 +735,12 @@ export function createPrewarm(options = {}) {
       if (typeof options.v2Adapter === 'object' && options.v2Adapter && typeof options.v2Adapter.onTextMetric === 'function') {
         try {
           const record = { styleRef: item.styleRef, text: item.text, metrics, advances: adv };
+          record.styleCompactKey = styleCompactKeyOf(styles.css);
+          record.viewportBits = viewportBitsOf(options.viewport);
           if (sigInfo) {
             record.fontSigId = sigInfo.id;
             record.fontSigKey = sigInfo.key;
+            record.variant = sigInfo.variant;
             record.metricsRev = sigInfo.metricsRev;
           }
           if (preloadRes && preloadRes.runWarmed != null) record.runEntries = preloadRes.runWarmed;

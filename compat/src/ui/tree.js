@@ -170,6 +170,15 @@ function recordStructureMutation(parent, child, op, orderIndex = null) {
   if (record && child && op !== 'remove') child._pendingAutoStyleSkip = true;
   return record;
 }
+export function bumpMetricsRev(rev) {
+  const number = Number(rev);
+  if (!Number.isFinite(number) || number < 0) return TREE_MUTATION_METRICS_REV;
+  TREE_MUTATION_METRICS_REV = Math.trunc(number) >>> 0;
+  return TREE_MUTATION_METRICS_REV;
+}
+export function peekMetricsRev() {
+  return TREE_MUTATION_METRICS_REV;
+}
 export function recordViewportInvalidation(width, height, dpr = 1) {
   if (treeMutationDisabled()) return null;
   const w = Number(width) || 0;
@@ -245,6 +254,9 @@ export const TreeMutationObserver = {
   pendingInvalidationCount,
   nodeIdOf,
   recordViewport: recordViewportInvalidation,
+  bumpMetricsRev,
+  peekMetricsRev,
+  get metricsRev() { return TREE_MUTATION_METRICS_REV; },
   get pending() { return TREE_MUTATION_RECORDS.length; },
   get overflow() { return TREE_MUTATION_OVERFLOW; },
   reset() {
