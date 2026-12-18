@@ -114,18 +114,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if self.is_display_none(index) {
             return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
         }
-        let cache_ticket = if ignore_height {
-            None
-        } else {
-            match self.cache_lookup(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats) {
-                CacheLookup::Hit(laid) => return laid,
-                CacheLookup::Store(ticket) => Some(ticket),
-                CacheLookup::None => None,
-            }
-        };
-        if !ignore_height && self.cache.is_some() && cache_ticket.is_none() {
-            if let Some(cache) = self.cache.as_mut() { cache.note_reflow(); }
-        }
+        let call_border_x = border_x;
+        let call_border_y = border_y;
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
@@ -194,6 +184,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
+        // Step2c：普通子树缓存与模板 probe 放在几何原点确定之后（模板 constraint 的 float_env 相对根内容原点）。
+        let cache_ticket = if ignore_height {
+            None
+        } else {
+            match self.cache_lookup(
+                index, call_border_x, call_border_y,
+                containing_width, containing_height, font, base, forced, floats,
+                content_x, content_y,
+            ) {
+                CacheLookup::Hit(laid) => return laid,
+                CacheLookup::Store(ticket) => Some(ticket),
+                CacheLookup::None => None,
+            }
+        };
+        if !ignore_height && self.cache.is_some() && cache_ticket.is_none() {
+            if let Some(cache) = self.cache.as_mut() { cache.note_reflow(); }
+        }
         // 百分比高度按包含块的内容高度解；包含块高度不确定（auto）时按 CSS 语义退回 auto。
         let height_raw = self.raw(index, "height");
         let height_css = if ignore_height {

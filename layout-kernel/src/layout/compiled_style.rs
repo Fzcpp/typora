@@ -1014,6 +1014,34 @@ impl CompiledStyle {
     pub(crate) fn font_signature(&self) -> &FontSignature { &self.font_signature }
     pub(crate) fn font_signature_key(&self) -> &[u8] { &self.font_signature.key }
 
+    /// Step2c TemplateKey 结构规范字节：raw_pairs 逐键（BTreeMap→key 升序）编码 + font_signature_key。
+    /// 数值 -0.0 归一为 +0.0（仅键）；未知键保留（StyleRaw::Other 用 tag=4 兜底）。
+    pub(crate) fn template_canonical_bytes(&self) -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, text: &str) {
+            out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        let mut out: Vec<u8> = Vec::new();
+        for (key, value) in &self.raw_pairs {
+            push_str(&mut out, key);
+            match value {
+                StyleRaw::Null => out.push(0),
+                StyleRaw::Str(text) => { out.push(1); push_str(&mut out, text); }
+                StyleRaw::Num(number) => {
+                    out.push(2);
+                    let normalized = if *number == 0.0 { 0.0f64 } else { *number };
+                    out.extend_from_slice(&normalized.to_bits().to_le_bytes());
+                }
+                StyleRaw::Bool(flag) => { out.push(3); out.push(if *flag { 1 } else { 0 }); }
+                StyleRaw::Other(text) => { out.push(4); push_str(&mut out, text); }
+            }
+        }
+        let font_key = self.font_signature_key();
+        out.extend_from_slice(&(font_key.len() as u32).to_le_bytes());
+        out.extend_from_slice(font_key);
+        out
+    }
+
     pub(super) fn ch_width(&self) -> f32 { self.ch_width }
     pub(super) fn font_size_pre(&self) -> Option<f32> { self.font_size_pre }
     pub(super) fn margin_px(&self) -> &[Option<f32>; 4] { &self.margin_px }
@@ -1021,11 +1049,11 @@ impl CompiledStyle {
     pub(super) fn border_px(&self) -> &[Option<f32>; 4] { &self.border_px }
     pub(super) fn line_height_kind(&self) -> LineHeightKind { self.lengths.line_height_kind }
 
-    pub(super) fn display(&self) -> &str {
+    pub(crate) fn display(&self) -> &str {
         let value = self.get(Field::Display);
         if value.is_empty() { "block" } else { value }
     }
-    pub(super) fn position(&self) -> &str {
+    pub(crate) fn position(&self) -> &str {
         let value = self.get(Field::Position);
         if value.is_empty() { "static" } else { value }
     }

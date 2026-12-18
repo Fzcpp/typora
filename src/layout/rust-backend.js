@@ -1547,6 +1547,12 @@ export function createRustBackend(options = {}) {
                 responseBytes: kernelDetail.responseBytes,
                 responseNodes: kernelDetail.responseNodes,
                 kernelCalls: kernelDetail.kernelCalls,
+                ...(kernelDetail.templateEntries != null ? {
+                  templateHits: kernelDetail.templateHits,
+                  templateMisses: kernelDetail.templateMisses,
+                  templateEntries: kernelDetail.templateEntries,
+                  templateBytes: kernelDetail.templateBytes,
+                } : {}),
               } : {}),
             });
           };
@@ -1984,7 +1990,13 @@ export function createRustBackend(options = {}) {
                 jsonParseMs: +kernelDetail.jsonParseMs.toFixed(2),
                 responseBytes: kernelDetail.responseBytes,
                 responseNodes: kernelDetail.responseNodes,
-                kernelCalls: kernelDetail.kernelCalls
+                kernelCalls: kernelDetail.kernelCalls,
+                ...(kernelDetail.templateEntries != null ? {
+                  templateHits: kernelDetail.templateHits,
+                  templateMisses: kernelDetail.templateMisses,
+                  templateEntries: kernelDetail.templateEntries,
+                  templateBytes: kernelDetail.templateBytes,
+                } : {})
               } : {})
             });
           }
@@ -2042,7 +2054,13 @@ export function createRustBackend(options = {}) {
             jsonParseMs: +kernelDetail.jsonParseMs.toFixed(2),
             responseBytes: kernelDetail.responseBytes,
             responseNodes: kernelDetail.responseNodes,
-            kernelCalls: kernelDetail.kernelCalls
+            kernelCalls: kernelDetail.kernelCalls,
+            ...(kernelDetail.templateEntries != null ? {
+              templateHits: kernelDetail.templateHits,
+              templateMisses: kernelDetail.templateMisses,
+              templateEntries: kernelDetail.templateEntries,
+              templateBytes: kernelDetail.templateBytes,
+            } : {})
           } : {})
         });
       }

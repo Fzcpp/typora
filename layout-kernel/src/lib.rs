@@ -13,6 +13,7 @@ pub mod input;
 pub mod layout;
 pub mod style;
 pub mod v2;
+pub mod v2_template;
 
 #[cfg(test)]
 mod v2_equiv;

@@ -25,6 +25,7 @@ mod table;
 mod text;
 
 pub use cache::{CachedSubtree, LayoutCache};
+pub(crate) use cache::TemplateMode;
 pub use compiled_style::CompiledStyle;
 pub(crate) use compiled_style::StyleRaw;
 
@@ -182,6 +183,8 @@ pub(crate) trait LayoutSource<'a>: Copy {
     fn text_metrics(&self, index: usize) -> Option<&'a TextMetrics>;
     fn font_metrics(&self, index: usize) -> Option<&'a FontMetrics>;
     fn inline(&self, index: usize) -> Option<&'a Vec<InlineEntry>>;
+    /// TextBundle 的 bundle-level metrics_rev（v1/oracle 恒 0；v2 来自 TextBundle）。
+    fn metrics_rev(&self, _index: usize) -> u32 { 0 }
 }
 
 struct Engine<'a, S: LayoutSource<'a>> {

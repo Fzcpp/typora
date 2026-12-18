@@ -13,6 +13,10 @@ pub(super) struct FloatBox {
 }
 
 impl FloatBox {
+    /// 模板 constraintKey.float_env 原料：side(0=left,1=right) + 绝对 x/top/bottom/w（由 cache.rs 转相对根内容原点）。
+    pub(super) fn template_parts(&self) -> (u8, f32, f32, f32, f32) {
+        (if self.left { 0 } else { 1 }, self.x, self.top, self.bottom, self.w)
+    }
     pub(super) fn cache_bits(&self) -> [u32; 5] {
         [
             if self.left { 1 } else { 0 },
