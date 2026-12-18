@@ -327,7 +327,6 @@ export function scriptClassOfText(text) {
     if (hasPunct) return 'punct';
     return 'empty';
   }
-  if (parts.length === 1 && (hasSpace || hasPunct)) return parts[0] + '+space';
   return parts.join('+');
 }
 

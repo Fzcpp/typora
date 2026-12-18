@@ -256,11 +256,10 @@ test('S1 键规范化：浮点噪声同 key 命中缓存；回退开关保留旧
   const noisy = { fontFamily: 'TestFont', fontSize: '11.545599999999999px', fontWeight: '400', fontStyle: 'normal' };
   const clean = { fontFamily: 'TestFont', fontSize: '11.5456px', fontWeight: '400', fontStyle: 'normal' };
   measure.measure(noisy, 'abc', { host: null });
-  wrapCtxCounters();
-  const before = totalCanvasCalls();
+  const beforeCalls = measure.profiler.snapshot().ctx.measureTextCalls;
   const hit = measure.measure(clean, 'abc', { host: null });
   assert.equal(hit.width, measure.measure(noisy, 'abc', { host: null }).width);
-  assert.equal(totalCanvasCalls(), before, '规范化后 11.545599999999999px 与 11.5456px 应共享缓存命中');
+  assert.equal(measure.profiler.snapshot().ctx.measureTextCalls, beforeCalls, '规范化后 11.545599999999999px 与 11.5456px 应共享缓存命中');
 
   installFakeDocument();
   const prev = globalThis.__typoraDisableFontSignatureV2;
@@ -268,10 +267,9 @@ test('S1 键规范化：浮点噪声同 key 命中缓存；回退开关保留旧
   try {
     const legacyMeasure = createTextMeasure({ domProbes: false });
     legacyMeasure.measure(noisy, 'abc', { host: null });
-    wrapCtxCounters();
-    const legacyBefore = totalCanvasCalls();
+    const legacyBefore = legacyMeasure.profiler.snapshot().ctx.measureTextCalls;
     legacyMeasure.measure(clean, 'abc', { host: null });
-    assert.ok(totalCanvasCalls() > legacyBefore, '回退开关下旧 raw font 键行为保持（不同 raw 串分别量）');
+    assert.ok(legacyMeasure.profiler.snapshot().ctx.measureTextCalls > legacyBefore, '回退开关下旧 raw font 键行为保持（不同 raw 串分别量）');
   } finally {
     if (prev === undefined) delete globalThis.__typoraDisableFontSignatureV2;
     else globalThis.__typoraDisableFontSignatureV2 = prev;
