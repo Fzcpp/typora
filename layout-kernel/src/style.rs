@@ -284,9 +284,10 @@ pub const MASK_ALL: u16 = 0x03FF;
 /// 键 → changed_mask 位；`None` 表示未知键（调用方保守按 MASK_ALL）。
 pub fn key_mask(key: &str) -> Option<u16> {
     let mask = match key {
-        "fontSize" | "lineHeight" | "letterSpacing" | "textTransform" | "fontFamily"
-        | "fontWeight" | "fontStyle" | "fontVariantNumeric" | "fontFeatureSettings" | "fontKerning" => MASK_FONT,
-        "whiteSpace" | "textAlign" | "textIndent" | "direction" => MASK_TEXT,
+        "fontSize" | "lineHeight" | "letterSpacing" | "wordSpacing" | "textTransform" | "fontFamily"
+        | "fontWeight" | "fontStyle" | "fontStretch" | "fontVariantNumeric" | "fontFeatureSettings"
+        | "fontKerning" | "direction" => MASK_FONT,
+        "whiteSpace" | "textAlign" | "textIndent" => MASK_TEXT,
         "display" | "position" | "boxSizing" | "width" | "height" | "minWidth" | "minHeight"
         | "maxWidth" | "maxHeight" | "marginTop" | "marginRight" | "marginBottom" | "marginLeft"
         | "paddingTop" | "paddingRight" | "paddingBottom" | "paddingLeft"

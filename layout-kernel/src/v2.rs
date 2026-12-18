@@ -482,9 +482,10 @@ fn decode_node_record(r: &mut Reader) -> Result<ParsedNode, ()> {
 
 fn style_key_mask(key: &str) -> Option<u16> {
     let mask = match key {
-        "fontSize" | "lineHeight" | "letterSpacing" | "textTransform" | "fontFamily"
-        | "fontWeight" | "fontStyle" | "fontVariantNumeric" | "fontFeatureSettings" | "fontKerning" => STYLE_FONT,
-        "whiteSpace" | "textAlign" | "textIndent" | "direction" => STYLE_TEXT,
+        "fontSize" | "lineHeight" | "letterSpacing" | "wordSpacing" | "textTransform" | "fontFamily"
+        | "fontWeight" | "fontStyle" | "fontStretch" | "fontVariantNumeric" | "fontFeatureSettings"
+        | "fontKerning" | "direction" => STYLE_FONT,
+        "whiteSpace" | "textAlign" | "textIndent" => STYLE_TEXT,
         "display" | "position" | "boxSizing" | "width" | "height" | "minWidth" | "minHeight"
         | "maxWidth" | "maxHeight" | "marginTop" | "marginRight" | "marginBottom" | "marginLeft"
         | "paddingTop" | "paddingRight" | "paddingBottom" | "paddingLeft"

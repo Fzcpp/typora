@@ -244,6 +244,11 @@ export function createPrewarm(options = {}) {
     measureMs: 0,
     advancesWarmed: 0,
     advancesMs: 0,
+    runPreloaded: 0,
+    runHitsOnPreload: 0,
+    glyphAdvancesPreloaded: 0,
+    preloadAdvanceMs: 0,
+    runCacheEntries: 0,
     glyphMs: 0,
     sliceLog: [],
     firstSliceAt: 0,
@@ -294,6 +299,8 @@ export function createPrewarm(options = {}) {
   const p2PreparedSet = new Set();
   let infoByStyle = new Map();
   let dynamicPlan = new Map();
+  let glyphAdvanceTextByStyle = new Map();
+  const glyphAdvancePreloadedRefs = new Set();
 
   const platformName = String(options.platformName || 'web');
   const isWx = platformName === 'wx';
@@ -474,6 +481,13 @@ export function createPrewarm(options = {}) {
     const textMap = new Map();
     const glyphCharRank = new Map();
     const usedStyleRefs = new Set();
+    const styleTextChars = new Map();
+    const addStyleTextChars = (ref, text) => {
+      if (!ref || !text) return;
+      let set = styleTextChars.get(ref);
+      if (!set) { set = new Set(); styleTextChars.set(ref, set); }
+      for (const ch of Array.from(String(text))) if (ch && !/\s/.test(ch)) set.add(ch);
+    };
     const addGlyphChars = (ref, text, rank) => {
       let map = glyphCharRank.get(ref);
       if (!map) { map = new Map(); glyphCharRank.set(ref, map); }
@@ -495,8 +509,9 @@ export function createPrewarm(options = {}) {
         if (text.trim() && entry.onScreen !== false && !joined) addGlyphChars(styleRef, text, rank);
         const key = styleRef + '\u0000' + text;
         if (!usedStyleRefs.has(styleRef)) usedStyleRefs.add(styleRef);
+        addStyleTextChars(styleRef, text);
         if (textMap.has(key)) continue;
-        textMap.set(key, { styleRef, text, role: entry.role || '' });
+        textMap.set(key, { styleRef, text, role: entry.role || '', onScreen: entry.onScreen !== false });
       }
     }
     const dynStyles = manifest.dynamicStyles.length
@@ -531,6 +546,40 @@ export function createPrewarm(options = {}) {
     state.emptySamples = emptyItems.length;
     state.v2.states = manifest.states.length;
 
+    // P1b 字符 advance 喂入目标：所有 states texts 字符 + manifest charsets（数字范围 '0-9' 展开）。
+    const charsetChars = new Set();
+    const charsetValueText = (value) => {
+      if (value == null) return '';
+      if (Array.isArray(value)) return value.map((item) => String(item == null ? '' : item)).join('');
+      const text = String(value);
+      const range = /^(\d)-(\d)$/.exec(text);
+      if (range) {
+        const start = range[1].charCodeAt(0);
+        const end = range[2].charCodeAt(0);
+        let expanded = '';
+        if (end >= start && end - start <= 32) for (let cp = start; cp <= end; cp += 1) expanded += String.fromCharCode(cp);
+        return expanded || text;
+      }
+      return text;
+    };
+    for (const key of ['digits', 'symbols', 'cjk', 'latin']) {
+      const expanded = charsetValueText(manifest.charsets ? manifest.charsets[key] : null);
+      for (const ch of Array.from(expanded)) if (ch && !/\s/.test(ch)) charsetChars.add(ch);
+    }
+    glyphAdvanceTextByStyle = new Map();
+    glyphAdvancePreloadedRefs.clear();
+    for (const [ref, set] of styleTextChars) glyphAdvanceTextByStyle.set(ref, Array.from(set).join(''));
+    const charsetTargets = dynStyles.length ? dynStyles : Array.from(usedStyleRefs);
+    if (charsetChars.size) {
+      const charsetText = Array.from(charsetChars).join('');
+      for (const ref of charsetTargets) {
+        if (!ref) continue;
+        const existing = glyphAdvanceTextByStyle.get(ref) || '';
+        const merged = existing + charsetText;
+        glyphAdvanceTextByStyle.set(ref, merged);
+      }
+    }
+
     const work = [];
     const disabled = new Set(toArray(globalThis.__typoraPrewarmDisabledStages).map((s) => String(s).toUpperCase()));
     if (isWx) disabled.add('P3');
@@ -541,7 +590,10 @@ export function createPrewarm(options = {}) {
 
     // P1: 所有实际 (style,text)（含空白/合并空白）+ 动态样本 + 全 style 空样本；走 measure/prefetch 同源缓存。
     const p1 = [];
-    for (const item of textMap.values()) p1.push({ stage: 'P1', type: 'textWarm', styleRef: item.styleRef, text: item.text, dynamic: item.role === 'dynamic' });
+    for (const item of textMap.values()) p1.push({
+      stage: 'P1', type: 'textWarm', styleRef: item.styleRef, text: item.text,
+      role: item.role || '', dynamic: item.role === 'dynamic',
+    });
     addStage('P1', p1);
 
     // P2: 字形按 (styleRef,char) 去重，并按状态优先级分层（deck→battle→...）：
@@ -590,7 +642,10 @@ export function createPrewarm(options = {}) {
     addStage('P2', p2);
 
     // P3: 合成 layout 请求跑一次内核（JIT 热身；不触碰活树/画面）。
-    if (typeof options.v2Adapter === 'object' && options.v2Adapter && options.v2Adapter.enabled === true) {
+    // v2TemplateWarm 仅在 L2a/Step2c 实际提供 warmTemplateState 时启用；否则保留 v1 layoutWarm 热身。
+    const v2WarmHook = typeof options.v2Adapter === 'object' && options.v2Adapter
+      && options.v2Adapter.enabled === true && typeof options.v2Adapter.warmTemplateState === 'function';
+    if (v2WarmHook) {
       const p3v2 = manifest.states.map((st, idx) => ({ stage: 'P3', type: 'v2TemplateWarm', stateIndex: idx }));
       addStage('P3', p3v2);
     } else if (options.kernel && typeof options.kernel.layout === 'function' && typeof options.measureFn === 'function') {
@@ -623,6 +678,45 @@ export function createPrewarm(options = {}) {
     if (item.type === 'textWarm') {
       const metrics = measure.measure(styles.css, item.text, null);
       let adv = null;
+      let preloadRes = null;
+      const nonWhitespace = !!(item.text && item.text.trim());
+      // P1：显式喂入词/run 缓存（先于 advances，使 runPreloaded 反映本次新增条目）。
+      if (nonWhitespace && typeof measure.preloadRuns === 'function') {
+        const preloadStart = nowMs();
+        try {
+          const kind = item.role === 'dynamic' ? 'dynamic' : 'text';
+          const role = item.role || '';
+          preloadRes = measure.preloadRuns([{ style: styles.css, text: item.text, kind, role }]);
+          if (preloadRes && typeof preloadRes === 'object') {
+            state.runPreloaded += Number(preloadRes.runWarmed) || 0;
+            state.runHitsOnPreload += Number(preloadRes.runHits) || 0;
+            if (preloadRes.runCacheEntries != null && Number.isFinite(Number(preloadRes.runCacheEntries))) {
+              state.runCacheEntries = Number(preloadRes.runCacheEntries);
+            } else {
+              state.runCacheEntries = Math.max(state.runCacheEntries, state.runPreloaded);
+            }
+          }
+        } catch { /* 纯预热喂入失败不影响基础 measure/advances */ }
+        state.preloadAdvanceMs = round3(state.preloadAdvanceMs + (nowMs() - preloadStart));
+      }
+      // P1b：每个 style 首次遇到时喂入 manifest states texts + charsets 字符集合（独立于 P2 水位线）。
+      if (!glyphAdvancePreloadedRefs.has(item.styleRef) && typeof measure.preloadGlyphAdvances === 'function') {
+        const plannedText = glyphAdvanceTextByStyle.get(item.styleRef);
+        if (plannedText) {
+          glyphAdvancePreloadedRefs.add(item.styleRef);
+          const glyphPreloadStart = nowMs();
+          try {
+            const glyphRes = measure.preloadGlyphAdvances([{ styleCss: styles.css, text: plannedText }]);
+            if (glyphRes && typeof glyphRes === 'object') {
+              const count = Number.isFinite(Number(glyphRes.chars))
+                ? Number(glyphRes.chars)
+                : (Number(glyphRes.cached) || 0) + (Number(glyphRes.measured) || 0);
+              state.glyphAdvancesPreloaded += count;
+            }
+          } catch { /* 忽略 */ }
+          state.preloadAdvanceMs = round3(state.preloadAdvanceMs + (nowMs() - glyphPreloadStart));
+        }
+      }
       // 运行期只为非空白文本调用 advances（rust-backend 空白分支只取 measure.spaceWidth）；
       // 空白/空的 advances 键不会被消费，跳过可避免无谓的前缀 measureText。
       if (warmAdvances && item.text.trim() && typeof measure.advances === 'function') {
@@ -633,9 +727,20 @@ export function createPrewarm(options = {}) {
         } catch { /* ignore */ }
         state.advancesMs = round3(state.advancesMs + (nowMs() - aStart));
       }
+      let sigInfo = null;
+      if (typeof measure.fontSignatureOf === 'function') {
+        try { sigInfo = measure.fontSignatureOf(styles.css); } catch { sigInfo = null; }
+      }
       if (typeof options.v2Adapter === 'object' && options.v2Adapter && typeof options.v2Adapter.onTextMetric === 'function') {
         try {
-          options.v2Adapter.onTextMetric({ styleRef: item.styleRef, text: item.text, metrics, advances: adv });
+          const record = { styleRef: item.styleRef, text: item.text, metrics, advances: adv };
+          if (sigInfo) {
+            record.fontSigId = sigInfo.id;
+            record.fontSigKey = sigInfo.key;
+            record.metricsRev = sigInfo.metricsRev;
+          }
+          if (preloadRes && preloadRes.runWarmed != null) record.runEntries = preloadRes.runWarmed;
+          options.v2Adapter.onTextMetric(record);
         } catch { /* v2 钩子失败不影响 v1 预热 */ }
       }
       state.textMeasured += 1;

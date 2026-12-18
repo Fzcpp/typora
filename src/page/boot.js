@@ -353,6 +353,23 @@ export async function startTypora(options = {}) {
   // B18 Step2a：唯一 wasm ABI 边界迁到 layout/wasm-kernel.js（v1 JSON 回退 / v2 LK2 开关、FrameId、自愈与探针都在此层）。
   const kernel = createWasmKernel(api);
   const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });
+  // B18 Step2b L2b S4：字体在启动后异步就绪/加载完成时失效字体度量缓存并递增 metricsRev/fontMetricsRev。
+  // 启动时已 loaded（当前页面全是系统字体）不无谓清空即将预热的缓存。
+  try {
+    const fonts = typeof document !== "undefined" && document.fonts ? document.fonts : null;
+    if (fonts) {
+      const readyAtBoot = fonts.status === "loaded";
+      const invalidateFonts = (reason) => {
+        try { measure.invalidateFontMetrics(reason); } catch { /* ignore */ }
+      };
+      if (typeof fonts.addEventListener === "function") {
+        fonts.addEventListener("loadingdone", () => invalidateFonts("fonts-loadingdone"));
+      }
+      if (fonts.ready && typeof fonts.ready.then === "function") {
+        fonts.ready.then(() => { if (!readyAtBoot) invalidateFonts("fonts-ready"); }).catch(() => {});
+      }
+    }
+  } catch { /* 无 FontFaceSet 的环境不接线 */ }
   const styleOfNode = (node) => compat.layoutStyleOf(node) || node.style || {};
   // 真实根字号：html 的 font-size 是按实时视口求值的表达式（calc(clamp(...vh...))），
   // 由 compat.rootFontSizeOf 用 evaluateMath 同源解析；rem/em/% 全部以它折算。
@@ -739,7 +756,35 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
   backgroundImages.scan(root);
 
-  // B15 切口①：加载期全量预热（默认开启，__typoraDisablePrewarm=true 完全回退；manifest 不存在时静默跳过）。
+  // B18 Step2b L2b S4：v2 开启时给 prewarm 注入 L2b v2Adapter（onTextMetric + 可替换的 Step2c 模板 warm 钩子）。
+  // 主线 L2a 的 TextRegistry.preload / TextBatch 与 Step2c TemplateCache 仍为协议预留（实现按 Chief 挂起），
+  // 因此默认 adapter 只收拢 P1 的字体签名/度量记录并在 kernel 无 warmTemplateState 时保留 v1 P3 热身。
+  const createBootV2PrewarmAdapter = () => {
+    const preloaded = new Map();
+    let metricsSeen = 0;
+    return {
+      enabled: true,
+      preloaded,
+      onTextMetric(record) {
+        if (!record || typeof record !== "object") return;
+        metricsSeen += 1;
+        const key = String(record.styleRef || "") + "\u0000" + String(record.text || "");
+        preloaded.set(key, record);
+        try {
+          if (typeof globalThis.__typoraTextRegistryPreload === "function") {
+            globalThis.__typoraTextRegistryPreload(record);
+          }
+        } catch { /* 外部 TextRegistry 接线失败不影响预热 */ }
+      },
+      get metricsSeen() { return metricsSeen; },
+      get size() { return preloaded.size; },
+    };
+  };
+  const v2PrewarmAdapter = isKernelV2Enabled()
+    ? (globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
+      ? globalThis.__typoraV2Adapter
+      : createBootV2PrewarmAdapter())
+    : undefined;
   let prewarmController = null;
   if (globalThis.__typoraDisablePrewarm === true) {
     globalThis.__typoraPrewarmState = {
@@ -762,7 +807,11 @@ export async function startTypora(options = {}) {
       kickPrograms: () => kickRendererPrograms(gl),
       win: window,
       isStopped: () => bootStopped,
+      ...(v2PrewarmAdapter ? { v2Adapter: v2PrewarmAdapter } : {}),
     });
+    if (v2PrewarmAdapter) {
+      try { globalThis.__typoraV2PrewarmAdapter = v2PrewarmAdapter; } catch { /* ignore */ }
+    }
   }
   let prewarmStartScheduled = false;
   let prewarmWaitTimer = null;

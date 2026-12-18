@@ -542,3 +542,102 @@ test('stopBoot / dispose：运行中 dispose 记 aborted/disposed 并解绑输�
   assert.equal(win.listeners.size, 0);
   cleanupGlobals();
 });
+
+test('S2 预热喂入：P1 调 preloadRuns/preloadGlyphAdvances（含 charsets），更新状态且不增 plan total', async () => {
+  cleanupGlobals();
+  const h = makeHooks();
+  const preloadCalls = { runs: [], glyphs: [] };
+  h.measure.preloadRuns = (entries) => {
+    preloadCalls.runs.push(entries);
+    return { runWarmed: 1, runHits: 0, glyphAdvanceWarmed: 0, splitFallbacks: 0, runCacheEntries: preloadCalls.runs.length };
+  };
+  h.measure.preloadGlyphAdvances = (entries) => {
+    preloadCalls.glyphs.push(entries);
+    const chars = entries.reduce((sum, entry) => sum + Array.from(new Set(Array.from(String(entry.text || '')).filter((ch) => !/\s/.test(ch)))).length, 0);
+    return { chars, cached: 0, measured: chars };
+  };
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 },
+    measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  const st = controller.state;
+  assert.equal(st.status, 'done');
+  assert.equal(preloadCalls.runs.length, 4, '仅非空白 P1 条目调用 preloadRuns（空样本/空白跳过）');
+  const flatRuns = preloadCalls.runs.flat();
+  assert.deepEqual(flatRuns.map((entry) => entry.text).sort(), ['T', '合并', '隐藏', '骑士'].sort());
+  for (const entry of flatRuns) {
+    assert.deepEqual(Object.keys(entry).sort(), ['kind', 'role', 'style', 'text'].sort());
+    assert.equal(typeof entry.style, 'object');
+    assert.equal(entry.kind, 'text');
+  }
+  assert.equal(preloadCalls.glyphs.length, 2, '每个 style 首次遇到时喂入一次字符集合');
+  for (const call of preloadCalls.glyphs) {
+    assert.equal(call.length, 1);
+    assert.equal(typeof call[0].styleCss, 'object');
+    assert.ok(call[0].text.includes('0') && call[0].text.includes('9'), 'charsets digits 0-9 应展开并入预载文本');
+  }
+  assert.equal(st.runPreloaded, 4);
+  assert.equal(st.runHitsOnPreload, 0);
+  assert.equal(st.runCacheEntries, 4);
+  assert.ok(st.glyphAdvancesPreloaded > 0);
+  assert.ok(st.preloadAdvanceMs >= 0);
+  assert.equal(st.total, st.textEntries + st.dynamicSamples + st.emptySamples + st.glyphEntries + 2 + 1);
+  cleanupGlobals();
+});
+
+test('S4 onTextMetric 扩展：附加 fontSigId/fontSigKey/metricsRev/runEntries（空样本不伪造 runEntries）', async () => {
+  cleanupGlobals();
+  const h = makeHooks({ v2: true });
+  h.measure.fontSignatureOf = () => ({ id: 7, key: 'font-sig-key', metricsRev: 3, fontMetricsRev: 3 });
+  h.measure.preloadRuns = () => ({ runWarmed: 2, runHits: 1, glyphAdvanceWarmed: 0, splitFallbacks: 0, runCacheEntries: 2 });
+  h.measure.preloadGlyphAdvances = () => ({ chars: 5, cached: 2, measured: 3 });
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, v2Adapter: h.v2Adapter, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  assert.equal(h.calls.v2Metric.length, 6);
+  for (const rec of h.calls.v2Metric) {
+    assert.equal(rec.fontSigId, 7);
+    assert.equal(rec.fontSigKey, 'font-sig-key');
+    assert.equal(rec.metricsRev, 3);
+  }
+  const nonEmpty = h.calls.v2Metric.filter((rec) => rec.text && rec.text.trim());
+  assert.equal(nonEmpty.length, 4);
+  for (const rec of nonEmpty) {
+    assert.equal(rec.runEntries, 2);
+    assert.ok(Array.isArray(rec.advances));
+  }
+  const empty = h.calls.v2Metric.filter((rec) => rec.text === '');
+  assert.equal(empty.length, 2);
+  for (const rec of empty) assert.equal(rec.runEntries, undefined);
+  assert.equal(controller.state.runPreloaded, 8, '非空白条目每条 mock runWarmed=2');
+  assert.equal(controller.state.runHitsOnPreload, 4);
+  assert.equal(controller.state.glyphAdvancesPreloaded, 10, '两个 style 各预载一次 mock chars=5');
+  cleanupGlobals();
+});
+
+test('S4 v2Adapter 缺少 warmTemplateState（Step2c 未实现）：P3 保留 layoutWarm 热身', async () => {
+  cleanupGlobals();
+  const h = makeHooks();
+  const metricCalls = [];
+  const adapter = { enabled: true, onTextMetric(rec) { metricCalls.push(rec); } };
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, v2Adapter: adapter, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  assert.equal(metricCalls.length, 6);
+  assert.equal(h.calls.layout.length, 2, '无 warmTemplateState 时回退 v1 P3 layoutWarm');
+  assert.equal(h.calls.v2Warm.length, 0);
+  assert.equal(controller.state.layoutStatesWarmed, 2);
+  cleanupGlobals();
+});

@@ -15,8 +15,11 @@
 
 import { parseColorAlpha } from "../background.js";
 import { variantOf, applyVariantToCanvas, applyVariantToContext, NORMAL_VARIANT } from "./measure.js";
+import { fontOf, letterSpacingOf } from "./font-signature.js";
+import { getMeasureSurface } from "./measure-surface.js";
 
 export { variantOf, variantKeyOf } from "./measure.js";
+export { fontOf, letterSpacingOf };
 
 /**
  * SDF 混合开关：globalThis.__typoraGlyphSDF（S1 生产语义默认混合自动）。
@@ -333,15 +336,6 @@ const trueHalfBaseline = (line, font, baseline) => {
   return TRUE_HALF_KEYS.has(font + "|" + (Math.round(baseline * 100) / 100));
 };
 
-/** 计算样式 → canvas font 字符串。 */
-export function fontOf(style = {}) {
-  const family = style.fontFamily ? String(style.fontFamily) : "sans-serif";
-  const size = style.fontSize ? String(style.fontSize) : "16px";
-  const weight = style.fontWeight ? String(style.fontWeight) : "400";
-  const italic = style.fontStyle && style.fontStyle !== "normal" ? String(style.fontStyle) + " " : "";
-  return italic + weight + " " + size + " " + family;
-}
-
 /** text-transform：直接影响字形与步进，必须在排版前换掉文本。 */
 export function applyTextTransform(text, transform) {
   const kind = String(transform || "none");
@@ -362,12 +356,6 @@ export function applyTextTransform(text, transform) {
     return out;
   }
   return text;
-}
-
-export function letterSpacingOf(style = {}) {
-  const raw = style.letterSpacing;
-  if (!raw || raw === "normal") return "0px";
-  return String(raw);
 }
 
 // 颜色烘进图集后，贴块在着色器里只能按白色 tint：再乘一次文字色会把 rgb 与 alpha 都平方。
@@ -570,6 +558,16 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
     }
   } catch { /* 无 DOM（小游戏 shim）：退回脱离画布，variant 不生效但光栅不崩 */ }
   const ctx = canvas.getContext("2d", { alpha: true });
+  const surface = getMeasureSurface();
+  const applySurfaceFont = (font, letterSpacing, variant = NORMAL_VARIANT) => {
+    const v = variant || NORMAL_VARIANT;
+    surface.applyFontSignature({
+      fontString: font,
+      letterSpacingCss: letterSpacing || "0px",
+      variant: v,
+      id: font + "\u0000" + (v && v.key ? v.key : "") + "\u0000" + (letterSpacing || "0px"),
+    });
+  };
   const resetContext = () => {
     // 改 canvas 尺寸会重置 2D 上下文状态（字体/对齐/颜色都要重新设）。
     ctx.textAlign = "left";
@@ -620,8 +618,8 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
     const key = font + "|" + (letterSpacing || "") + "|" + v.key;
     const cached = metricCache.get(key);
     if (cached) return cached;
-    useFont(font, letterSpacing, v);
-    const m = ctx.measureText("Hg中");
+    applySurfaceFont(font, letterSpacing, v);
+    const m = surface.measureMetrics("Hg中");
     const fontAscent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const fontDescent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     // 图集 cell 必须装得下**实际墨迹**，不只是字体盒：96px Bahnschrift 的字体盒
@@ -641,14 +639,9 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
     const key = font + "|" + (letterSpacing || "") + "|" + v.key + "|" + text;
     const cached = widthCache.get(key);
     if (cached) return cached;
-    useFont(font, letterSpacing, v);
+    applySurfaceFont(font, letterSpacing, v);
     const chars = Array.from(text);
-    const widths = [0];
-    let prefix = "";
-    for (const ch of chars) {
-      prefix += ch;
-      widths.push(ctx.measureText(prefix).width);
-    }
+    const widths = surface.measurePrefixWidths(text, chars);
     // canvas 的 letterSpacing 在每个字符后面都加一份（含最后一个），
     // 正好等于「第 i 个字符的笔位」，所以 widths 直接就是笔位序列，不用再校正。
     widthCache.set(key, widths);
@@ -673,7 +666,8 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
     const cellStart = probe ? nowMs() : 0;
     useFont(font, letterSpacing, v);
     const { ascent, descent } = metrics(font, letterSpacing, v);
-    const m = ctx.measureText(ch);
+    applySurfaceFont(font, letterSpacing, v);
+    const m = surface.measureMetrics(ch);
     const advance = m.width;
     const ink = (m.actualBoundingBoxRight || 0) + (m.actualBoundingBoxLeft || 0);
     // 单个字形也可能比 "Hg中" 的样本墨迹更高/更深（出挑的拉丁重音、CJK 顶横）。

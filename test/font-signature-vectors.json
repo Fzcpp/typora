@@ -1,0 +1,1650 @@
+{
+  "schema": 1,
+  "version": "L2FS1",
+  "vectors": [
+    {
+      "name": "defaults-empty",
+      "style": {},
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "family-quotes-space",
+      "style": {
+        "fontFamily": "\"Segoe UI\", sans-serif"
+      },
+      "key": "[\"L2FS1\",[\"Segoe UI\",\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "Segoe UI",
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "family-list-order-case",
+      "style": {
+        "fontFamily": "  \"Cascadia   Code\" ,Consolas,  SANS-SERIF "
+      },
+      "key": "[\"L2FS1\",[\"Cascadia Code\",\"Consolas\",\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "Cascadia Code",
+          "Consolas",
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "family-single-quotes",
+      "style": {
+        "fontFamily": "'Times New Roman', serif"
+      },
+      "key": "[\"L2FS1\",[\"Times New Roman\",\"serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "Times New Roman",
+          "serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "family-unicode",
+      "style": {
+        "fontFamily": "\"思源黑体\", \"Noto Sans CJK SC\", sans-serif"
+      },
+      "key": "[\"L2FS1\",[\"\\u601d\\u6e90\\u9ed1\\u4f53\",\"Noto Sans CJK SC\",\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "思源黑体",
+          "Noto Sans CJK SC",
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "float-noise-a",
+      "style": {
+        "fontSize": "11.545599999999999px"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1094236871],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 11.545599937438965,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "float-noise-b",
+      "style": {
+        "fontSize": "11.5456px"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1094236871],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 11.545599937438965,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "letter-spacing-noise",
+      "style": {
+        "fontSize": "16px",
+        "letterSpacing": "0.49920000000000003px"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",1056937764],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0.4991999864578247,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "letter-spacing-clean",
+      "style": {
+        "fontSize": "16px",
+        "letterSpacing": "0.4992px"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",1056937764],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0.4991999864578247,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "word-spacing-float",
+      "style": {
+        "wordSpacing": "0.6911999999999999px"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",1060172412],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0.6912000179290771,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "weight-normal",
+      "style": {
+        "fontWeight": "normal"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "weight-bold",
+      "style": {
+        "fontWeight": "bold"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",700],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 700,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "weight-numeric",
+      "style": {
+        "fontWeight": "650"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",650],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 650,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "weight-clamped",
+      "style": {
+        "fontWeight": "1200"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",1000],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 1000,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "weight-unresolved",
+      "style": {
+        "fontWeight": "bolder-ish"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"raw\",\"bolder-ish\"],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": "bolder-ish",
+        "weightResolved": false,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "weight"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "style-italic",
+      "style": {
+        "fontStyle": "italic"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"i\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "italic",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "style-oblique",
+      "style": {
+        "fontStyle": "oblique"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"o\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "oblique",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "style-oblique-angle",
+      "style": {
+        "fontStyle": "oblique 10deg"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"o\",1092616192],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "oblique 10deg",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "style-oblique-grad",
+      "style": {
+        "fontStyle": "oblique 11.111111grad"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"o\",1092616192],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "oblique 10deg",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "style-oblique-turn",
+      "style": {
+        "fontStyle": "oblique 0.04turn"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"o\",1097229926],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "oblique 14.4deg",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "style-unresolved",
+      "style": {
+        "fontStyle": "slanted"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"raw\",\"slanted\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "slanted",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "style"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "stretch-condensed",
+      "style": {
+        "fontStretch": "condensed"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1117126656],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 75,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "stretch-extra-condensed",
+      "style": {
+        "fontStretch": "extra-condensed"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1115291648],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 62.5,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "stretch-percent",
+      "style": {
+        "fontStretch": "87.5%"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1118765056],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 87.5,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "spacing-normal",
+      "style": {
+        "letterSpacing": "normal",
+        "wordSpacing": "normal"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "spacing-zero-px",
+      "style": {
+        "letterSpacing": "0px",
+        "wordSpacing": "0px"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "spacing-negative",
+      "style": {
+        "letterSpacing": "-0.5px",
+        "wordSpacing": "4px"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",3204448256],[\"px\",1082130432],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": -0.5,
+        "letterSpacingResolved": true,
+        "wordSpacing": 4,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "spacing-em-unresolved",
+      "style": {
+        "fontSize": "16px",
+        "letterSpacing": ".02em"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"raw\",\".02em\"],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": ".02em",
+        "letterSpacingResolved": false,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "letterSpacing"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "spacing-rem-unresolved",
+      "style": {
+        "wordSpacing": "0.25rem"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"raw\",\"0.25rem\"],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": "0.25rem",
+        "wordSpacingResolved": false,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "wordSpacing"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "size-rem-unresolved",
+      "style": {
+        "fontSize": "1.2rem"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"raw\",\"1.2rem\"],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": "1.2rem",
+        "sizeResolved": false,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "size"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "size-clamp-unresolved",
+      "style": {
+        "fontSize": "clamp(12px, 2vw, 18px)"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"raw\",\"clamp(12px, 2vw, 18px)\"],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": "clamp(12px, 2vw, 18px)",
+        "sizeResolved": false,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "size"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "text-transform-upper",
+      "style": {
+        "textTransform": "uppercase"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"uppercase\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "uppercase",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "text-transform-unknown",
+      "style": {
+        "textTransform": "full-size-kana"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],[\"raw\",\"full-size-kana\"],[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "full-size-kana",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "textTransform"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "variant-tabular",
+      "style": {
+        "fontVariantNumeric": "tabular-nums"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[\"tabular-nums\"],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [
+          "tabular-nums"
+        ],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "variant-alias-order",
+      "style": {
+        "fontVariantNumeric": "onum tnum onum"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[\"oldstyle-nums\",\"tabular-nums\"],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [
+          "oldstyle-nums",
+          "tabular-nums"
+        ],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "variant-unknown",
+      "style": {
+        "fontVariantNumeric": "tnum mystery-nums"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[\"mystery-nums\",\"tabular-nums\"],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [
+          "mystery-nums",
+          "tabular-nums"
+        ],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "variantNumeric"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "features-order-dupe",
+      "style": {
+        "fontFeatureSettings": "\"tnum\" 1, \"liga\" off, \"tnum\" on"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\",\"liga 0\",\"tnum 1\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [
+          [
+            "liga",
+            "0"
+          ],
+          [
+            "tnum",
+            "1"
+          ]
+        ],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "features-onoff",
+      "style": {
+        "fontFeatureSettings": "'dlig' on, 'calt' 0, 'ss01' 2"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\",\"calt 0\",\"dlig 1\",\"ss01 2\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [
+          [
+            "calt",
+            "0"
+          ],
+          [
+            "dlig",
+            "1"
+          ],
+          [
+            "ss01",
+            "2"
+          ]
+        ],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "features-unparsed",
+      "style": {
+        "fontFeatureSettings": "\"liga\" 1, \"broken"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"raw\",\"\\\"liga\\\" 1, \\\"broken\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": "\"liga\" 1, \"broken",
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "featureSettings"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "kerning-normal",
+      "style": {
+        "fontKerning": "normal"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"normal\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "normal",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "kerning-none",
+      "style": {
+        "fontKerning": "none"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"none\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "none",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "kerning-unresolved",
+      "style": {
+        "fontKerning": "weird"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],[\"raw\",\"weird\"],\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "weird",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "kerning"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "direction-rtl",
+      "style": {
+        "direction": "rtl"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"rtl\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "rtl",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "direction-unresolved",
+      "style": {
+        "direction": "rtl-ish"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",[\"raw\",\"rtl-ish\"],[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "rtl-ish",
+        "extra": [],
+        "optional": [],
+        "unresolved": [
+          "direction"
+        ],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "extra-writing-mode",
+      "style": {
+        "writingMode": "vertical-rl",
+        "textOrientation": "upright",
+        "unicodeBidi": "isolate"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[\"textOrientation=upright\",\"unicodeBidi=isolate\",\"writingMode=vertical-rl\"],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [
+          "textOrientation=upright",
+          "unicodeBidi=isolate",
+          "writingMode=vertical-rl"
+        ],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "extra-defaults-omitted",
+      "style": {
+        "writingMode": "horizontal-tb",
+        "textOrientation": "mixed",
+        "unicodeBidi": "normal"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    },
+    {
+      "name": "optional-unsupported",
+      "style": {
+        "lang": "zh-Hans",
+        "opticalSizing": "none",
+        "variationSettings": "'wght' 600",
+        "synthesis": "none"
+      },
+      "key": "[\"L2FS1\",[\"sans-serif\"],[\"px\",1098907648],[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[\"lang=zh-hans\",\"opticalSizing=none\",\"synthesis=none\",\"variationSettings='wght' 600\"]]",
+      "expect": {
+        "family": [
+          "sans-serif"
+        ],
+        "size": 16,
+        "sizeResolved": true,
+        "weight": 400,
+        "weightResolved": true,
+        "style": "normal",
+        "stretch": 100,
+        "stretchResolved": true,
+        "letterSpacing": 0,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0,
+        "wordSpacingResolved": true,
+        "textTransform": "none",
+        "variantNumeric": [],
+        "featureSettings": [],
+        "kerning": "auto",
+        "direction": "ltr",
+        "extra": [],
+        "optional": [
+          "lang=zh-hans",
+          "opticalSizing=none",
+          "synthesis=none",
+          "variationSettings='wght' 600"
+        ],
+        "unresolved": [],
+        "unsupported": [
+          "lang",
+          "opticalSizing",
+          "synthesis",
+          "variationSettings"
+        ]
+      }
+    },
+    {
+      "name": "combined-full",
+      "style": {
+        "fontFamily": "\"Cascadia Code\", Consolas, monospace",
+        "fontSize": "11.545599999999999px",
+        "fontWeight": "bold",
+        "fontStyle": "oblique 10deg",
+        "fontStretch": "semi-condensed",
+        "letterSpacing": "0.49920000000000003px",
+        "wordSpacing": "0.6911999999999999px",
+        "fontVariantNumeric": "tnum onum",
+        "fontFeatureSettings": "\"tnum\" 1, \"liga\" off",
+        "fontKerning": "normal",
+        "direction": "rtl",
+        "textTransform": "uppercase"
+      },
+      "key": "[\"L2FS1\",[\"Cascadia Code\",\"Consolas\",\"monospace\"],[\"px\",1094236871],[\"w\",700],[\"o\",1092616192],[\"pct\",1118765056],[\"px\",1056937764],[\"px\",1060172412],\"uppercase\",[\"oldstyle-nums\",\"tabular-nums\"],[\"entries\",\"liga 0\",\"tnum 1\"],\"normal\",\"rtl\",[],[]]",
+      "expect": {
+        "family": [
+          "Cascadia Code",
+          "Consolas",
+          "monospace"
+        ],
+        "size": 11.545599937438965,
+        "sizeResolved": true,
+        "weight": 700,
+        "weightResolved": true,
+        "style": "oblique 10deg",
+        "stretch": 87.5,
+        "stretchResolved": true,
+        "letterSpacing": 0.4991999864578247,
+        "letterSpacingResolved": true,
+        "wordSpacing": 0.6912000179290771,
+        "wordSpacingResolved": true,
+        "textTransform": "uppercase",
+        "variantNumeric": [
+          "oldstyle-nums",
+          "tabular-nums"
+        ],
+        "featureSettings": [
+          [
+            "liga",
+            "0"
+          ],
+          [
+            "tnum",
+            "1"
+          ]
+        ],
+        "kerning": "normal",
+        "direction": "rtl",
+        "extra": [],
+        "optional": [],
+        "unresolved": [],
+        "unsupported": []
+      }
+    }
+  ]
+}

@@ -10,6 +10,22 @@
  * 同一 (font, text) 只量一次。
  */
 
+import {
+  fontSignatureOf as canonicalFontSignatureOf,
+  createFontSignatureRegistry,
+  legacyFontOf,
+  FONT_SIGNATURE_SCHEMA_REV,
+  MEASURE_SCHEMA_REV,
+} from "./font-signature.js";
+import { createMeasureProfiler } from "./measure-profiler.js";
+import { createShapingCache, runRecordBytes } from "./shaping-cache.js";
+import { getMeasureSurface } from "./measure-surface.js";
+import { segmentShapingRuns, calibrateSplitSafety, scriptClassOfText } from "./run-segment.js";
+
+const nowMs = () => (typeof performance !== "undefined" && performance && typeof performance.now === "function"
+  ? performance.now()
+  : Date.now());
+
 // text-transform 改的是真正排版的文本：uppercase 比源文本宽（21 字符差 37px）。
 const transformText = (text, mode) => {
   const value = String(text == null ? "" : text);
@@ -30,23 +46,6 @@ const transformText = (text, mode) => {
   }
   return value;
 };
-const createMeasureCanvas = () => {
-  const canvas = document.createElement("canvas");
-  canvas.width = 1;
-  canvas.height = 1;
-  // 没有挂进文档的 canvas 不吃元素上的 font-variant-numeric / font-feature-settings
-  // （实测：脱离画布量「111」恒为比例数字宽）。挂到 <html> 上并藏起来，量宽才与布局同源；
-  // 挂 body 会被「从真 DOM 建树」的判定链路（runtime-layout）当成一个 canvas 元素排进版式。
-  try {
-    const anchor = (typeof document !== "undefined" && (document.documentElement || document.body)) || null;
-    if (anchor) {
-      canvas.style.cssText = "position:absolute;left:-9999px;top:0;width:0;height:0;visibility:hidden";
-      anchor.appendChild(canvas);
-    }
-  } catch { /* 无 DOM 环境退回脱离画布：variant 不生效，但度量不崩 */ }
-  return { canvas, ctx: canvas.getContext("2d") };
-};
-
 /**
  * font-variant-numeric / font-feature-settings / font-kerning 三条长属性归一成一个小对象。
  * Chrome 的 canvas 没有 fontVariantNumeric setter，但 **canvas 元素**的 CSS 会在
@@ -98,12 +97,32 @@ export function applyVariantToContext(ctx, variant) {
 }
 
 export function fontOf(style = {}) {
-  const family = style.fontFamily ? String(style.fontFamily) : "sans-serif";
-  const size = style.fontSize ? String(style.fontSize) : "16px";
-  const weight = style.fontWeight ? String(style.fontWeight) : "400";
-  const italic = style.fontStyle && style.fontStyle !== "normal" ? String(style.fontStyle) + " " : "";
-  return italic + weight + " " + size + " " + family;
+  if (globalThis.__typoraDisableFontSignatureV2 === true) return legacyFontOf(style);
+  return canonicalFontSignatureOf(style || {}).fontString;
 }
+
+// S1 字体签名规范化：旧缓存仍保留 Map 形态，但键里的字体部分改由规范签名提供；
+// __typoraDisableFontSignatureV2=true 时逐字回退旧的 font/spacing/variant 拼接语义。
+const styleMetaOf = (style) => {
+  const source = style && typeof style === "object" ? style : {};
+  if (globalThis.__typoraDisableFontSignatureV2 === true) {
+    const font = legacyFontOf(source);
+    const spacing = source.letterSpacing && source.letterSpacing !== "normal" ? String(source.letterSpacing) : "0px";
+    const variant = variantOf(source);
+    const wordSpacing = source.wordSpacing && source.wordSpacing !== "normal" ? String(source.wordSpacing) : "0px";
+    return { enabled: false, font, spacing, variant, wordSpacing, key: "" };
+  }
+  const sig = canonicalFontSignatureOf(source);
+  return {
+    enabled: true,
+    font: sig.fontString,
+    spacing: sig.letterSpacingCss,
+    variant: sig.variant,
+    wordSpacing: sig.wordSpacingCss,
+    key: sig.key,
+    sig,
+  };
+};
 
 /**
  * @param {{ sample?: string }} [options] 探针文本（默认带一个 CJK 字）
@@ -113,24 +132,65 @@ export function createTextMeasure(options = {}) {
   // 一次新文本度量要付 2–3 次全量排版（真机实测 ~175ms/个）。关掉后高度类指标
   // 回零，内核省略行盒字段、走 canvas 度量兜底。
   const domProbes = options.domProbes !== false;
-  const { canvas: measureCanvas, ctx } = createMeasureCanvas();
+  const surface = getMeasureSurface();
+  // 旧路径（host 非空 golden/回退开关）保留原 cache；新 host-null 路径使用有界 LRU 三级缓存。
   const cache = new Map();
-  const probes = new Map();
+  const profiler = createMeasureProfiler();
+  const shapingCache = createShapingCache({ profiler });
+  const baseProfilerReset = profiler.reset.bind(profiler);
+  profiler.reset = () => {
+    baseProfilerReset();
+    shapingCache.syncProfiler();
+    return profiler;
+  };
+  const probes = shapingCache.probes;
   // 字体级度量（xHeight / 空格宽）只跟 font+spacing+variant+host 有关，
   // 之前每遇到一段新文本都重新 measureText("x") 和 measureText(" ")。
   const fontMetricsCache = new Map();
+  const fontRegistry = createFontSignatureRegistry();
+  const metricsListeners = new Set();
+  let metricsRev = 0;
+  let fontMetricsRev = 0;
   let lastVariantKey = null;
+  // 所有 canvas 测量统一走共享 MeasureSurface（含 ctx 计数/耗时与 font switch 缓存）。
+  const ctx = {
+    measureText(value) {
+      return surface.measureMetrics(value, profiler);
+    },
+  };
+  const newPathEnabled = (host) => !host
+    && globalThis.__typoraDisableShapingCache !== true
+    && globalThis.__typoraDisableFontSignatureV2 !== true;
+
+  const hostCacheKey = (meta, host, styleTag, value, sampleFallback, lineHeight, textTransform, kind = "") => {
+    if (!meta.enabled) {
+      return kind + meta.font + "|" + meta.spacing + "|" + meta.variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
+        + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + meta.wordSpacing;
+    }
+    return kind + meta.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
+      + "|lh|" + lineHeight;
+  };
+  const bumpMetricsRev = (reason) => {
+    metricsRev += 1;
+    fontMetricsRev = metricsRev;
+    const meta = { metricsRev, fontMetricsRev, reason: String(reason == null ? "" : reason) };
+    profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
+    for (const cb of Array.from(metricsListeners)) {
+      try { cb(metricsRev, meta); } catch { /* 监听方失败不影响量测 */ }
+    }
+    return meta;
+  };
 
   const apply = (font, letterSpacing, variant = NORMAL_VARIANT) => {
-    // variant 变了必须重设 ctx.font：元素样式只在设 font 那一刻被吃进去，
-    // 同一串 font 直设也会重新应用（实测），但跳过直设就等于没设。
-    if (ctx.font !== font || lastVariantKey !== variant.key) {
-      applyVariantToCanvas(measureCanvas, ctx, variant);
-      ctx.font = font;
-      applyVariantToContext(ctx, variant);
-      lastVariantKey = variant.key;
-    }
-    if ("letterSpacing" in ctx) ctx.letterSpacing = letterSpacing || "0px";
+    // 共享 MeasureSurface 内部缓存 lastFontSigId/lastVariantKey/lastLetterSpacing，
+    // 只在变化时重设 ctx.font / variant / letterSpacing（避免每次调用都赋 letterSpacing）。
+    const v = variant || NORMAL_VARIANT;
+    surface.applyFontSignature({
+      fontString: font,
+      letterSpacingCss: letterSpacing || "0px",
+      variant: v,
+      id: font + "\u0000" + (v && v.key ? v.key : "") + "\u0000" + (letterSpacing || "0px"),
+    }, profiler);
   };
 
   // 探针宿主：探针必须在**元素自己的字体上下文**里量。
@@ -162,6 +222,28 @@ export function createTextMeasure(options = {}) {
     }
     return key;
   };
+  // ---- S3：probeClass 键（font/variant/style family + script class），带等价校准/失败永久回退 ----
+  const PROBE_CLASS_CANARIES = Object.freeze({
+    latin: ['Hg', 'Hello world', 'abc'],
+    digits: ['123', '12:59'],
+    cjk: ['中', '骑士', '巨人'],
+    'latin+cjk': ['中Hg', 'Hello 世界'],
+    'latin+digits': ['abc123', 'v2'],
+    punct: ['，。', ',.'],
+    space: ['   ', ' '],
+  });
+  const probeClassStates = new Map();
+  const probeClassDescriptor = (font, text, variant, probeStyle) => {
+    const textClass = scriptClassOfText(text == null ? '' : String(text));
+    if (!Object.prototype.hasOwnProperty.call(PROBE_CLASS_CANARIES, textClass)) return null;
+    const familyKey = font + "\u0000" + ((variant && variant.key) || "") + "\u0000" + (probeStyle ? probeStyleKey(probeStyle) : "");
+    return { familyKey, textClass, canaries: PROBE_CLASS_CANARIES[textClass] };
+  };
+  const sameNormalProbe = (a, b) => !!a && !!b
+    && a.strutAscent === b.strutAscent && a.natural === b.natural;
+  const sameLineProbe = (a, b) => !!a && !!b
+    && a.ascent === b.ascent && a.box === b.box;
+
   const probeHost = (font, host, probeStyle = null) => {
     const diag = globalThis.__typoraMeasureProbe;
     if (diag) diag.probeWrappers = (diag.probeWrappers || 0) + 1;
@@ -203,11 +285,54 @@ export function createTextMeasure(options = {}) {
   };
   // DOM 探针：返回 { strutAscent, natural }，用给定文本量布局真正用的行盒。
   // 无 DOM 宿主（小游戏运行时不带 document）没有探针：返回 0，调用方退回 canvas 度量。
-  const probe = (font, text, host, variant = NORMAL_VARIANT, probeStyle = null) => {
+  const probe = (font, text, host, variant = NORMAL_VARIANT, probeStyle = null, skipClass = false) => {
     if (!domProbes || typeof document === "undefined" || !document.body) return { strutAscent: 0, natural: 0 };
+    if (!skipClass && !host && globalThis.__typoraDisableProbeClassCache !== true) {
+      const desc = probeClassDescriptor(font, text, variant, probeStyle);
+      if (desc) {
+        let state = probeClassStates.get(desc.familyKey);
+        if (!state) {
+          state = { rejected: false, normal: new Map(), line: new Map(), calibrating: false };
+          probeClassStates.set(desc.familyKey, state);
+        }
+        if (!state.rejected) {
+          const entry = state.normal.get(desc.textClass);
+          if (entry && entry.verified) {
+            profiler.bump("probe", "classHits");
+            return entry.result;
+          }
+          if (!state.calibrating) {
+            const exact = probe(font, text, host, variant, probeStyle, true);
+            let rejected = false;
+            const sampleKey = String(text) + "\u0000" + (probeStyle ? probeStyleKey(probeStyle) : "");
+            if (entry) {
+              if (!sameNormalProbe(entry.result, exact)) rejected = true;
+              else if (entry.sampleKey !== sampleKey) entry.verified = true;
+            } else {
+              profiler.bump("probe", "classMisses");
+              state.normal.set(desc.textClass, { result: exact, sampleKey, verified: false });
+            }
+            if (rejected) {
+              state.rejected = true;
+              state.normal.clear();
+              state.line.clear();
+              profiler.bump("probe", "classRejected");
+              return exact;
+            }
+            return exact;
+          }
+        }
+      }
+    }
     const key = "p|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + text;
     const cached = probes.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("probe", "hits"); return cached; }
+    profiler.bump("probe", "misses");
+    if (!host && globalThis.__typoraDisableMeasureProbeBatch !== true) {
+      try {
+        return pooledNormalProbe(font, text, probeStyle, key);
+      } catch { /* 单元素池化失败：回退旧 probeHost */ }
+    }
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     // 探针只量**一行**：pre 文本里的换行会把探针撑成多行（12px 的 3 行给出 45/48）。
@@ -229,7 +354,7 @@ export function createTextMeasure(options = {}) {
   // 同一宿主/文本上，normal 与显式 line-height 只换一行样式：复用同一个 wrapper 与文本节点。
   // 旧路径会建两个 wrapper、两次插入文本；但行盒计算里的字体 shaping 只有一次真正
   // 变化（line-height 不改文字），合并后正常/显式行盒读数与旧路径逐位一致。
-  const probePair = (font, lineHeight, text, host, variant = NORMAL_VARIANT, probeStyle = null) => {
+  const probePair = (font, lineHeight, text, host, variant = NORMAL_VARIANT, probeStyle = null, skipClass = false) => {
     // 无 DOM/小游戏探针关闭：不要为了取缓存键先做两次字符串拼接和 Map 查找。
     if (!domProbes || typeof document === "undefined" || !document.body) {
       return {
@@ -237,14 +362,66 @@ export function createTextMeasure(options = {}) {
         line: { ascent: 0, box: 0 }
       };
     }
+    if (!skipClass && !host && globalThis.__typoraDisableProbeClassCache !== true) {
+      const desc = probeClassDescriptor(font, text, variant, probeStyle);
+      if (desc) {
+        let state = probeClassStates.get(desc.familyKey);
+        if (!state) {
+          state = { rejected: false, normal: new Map(), line: new Map(), calibrating: false };
+          probeClassStates.set(desc.familyKey, state);
+        }
+        if (!state.rejected) {
+          const lineClassKey = desc.textClass + "\u0000" + lineHeight;
+          const nEntry = state.normal.get(desc.textClass);
+          const lEntry = state.line.get(lineClassKey);
+          if (nEntry && nEntry.verified && lEntry && lEntry.verified) {
+            profiler.bump("probe", "classHits");
+            return { normal: nEntry.result, line: lEntry.result };
+          }
+          if (!state.calibrating) {
+            const exact = probePair(font, lineHeight, text, host, variant, probeStyle, true);
+            let rejected = false;
+            const sampleKey = String(text) + "\u0000" + (probeStyle ? probeStyleKey(probeStyle) : "");
+            if (nEntry) {
+              if (!sameNormalProbe(nEntry.result, exact.normal)) rejected = true;
+              else if (nEntry.sampleKey !== sampleKey) nEntry.verified = true;
+            } else {
+              profiler.bump("probe", "classMisses");
+              state.normal.set(desc.textClass, { result: exact.normal, sampleKey, verified: false });
+            }
+            if (lEntry) {
+              if (!sameLineProbe(lEntry.result, exact.line)) rejected = true;
+              else if (lEntry.sampleKey !== sampleKey) lEntry.verified = true;
+            } else {
+              profiler.bump("probe", "classMisses");
+              state.line.set(lineClassKey, { result: exact.line, sampleKey, verified: false });
+            }
+            if (rejected) {
+              state.rejected = true;
+              state.normal.clear();
+              state.line.clear();
+              profiler.bump("probe", "classRejected");
+              return exact;
+            }
+            return exact;
+          }
+        }
+      }
+    }
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
     const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + text;
     const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + lineHeight + "|" + text;
     const normalCached = probes.get(normalKey);
     const lineCached = probes.get(lineKey);
-    if (normalCached && lineCached) return { normal: normalCached, line: lineCached };
-    if (normalCached) return { normal: normalCached, line: probeLine(font, lineHeight, text, host, variant, probeStyle) };
-    if (lineCached) return { normal: probe(font, text, host, variant, probeStyle), line: lineCached };
+    if (normalCached && lineCached) { profiler.bump("probe", "hits", 2); return { normal: normalCached, line: lineCached }; }
+    if (normalCached) { profiler.bump("probe", "hits"); return { normal: normalCached, line: probeLine(font, lineHeight, text, host, variant, probeStyle) }; }
+    if (lineCached) { profiler.bump("probe", "hits"); return { normal: probe(font, text, host, variant, probeStyle), line: lineCached }; }
+    profiler.bump("probe", "misses", 2);
+    if (!host && globalThis.__typoraDisableMeasureProbeBatch !== true) {
+      try {
+        return pooledPairProbe(font, lineHeight, text, probeStyle, normalKey, lineKey);
+      } catch { /* 单元素池化失败：回退旧 probePair 逐探针路径 */ }
+    }
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
@@ -269,11 +446,55 @@ export function createTextMeasure(options = {}) {
   };
 
   // 按**实际 line-height** 量行盒：半行距由平台分，内核直用这两个数。
-  const probeLine = (font, lineHeight, text, host, variant = NORMAL_VARIANT, probeStyle = null) => {
+  const probeLine = (font, lineHeight, text, host, variant = NORMAL_VARIANT, probeStyle = null, skipClass = false) => {
     if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, box: 0 };
+    if (!skipClass && !host && globalThis.__typoraDisableProbeClassCache !== true) {
+      const desc = probeClassDescriptor(font, text, variant, probeStyle);
+      if (desc) {
+        let state = probeClassStates.get(desc.familyKey);
+        if (!state) {
+          state = { rejected: false, normal: new Map(), line: new Map(), calibrating: false };
+          probeClassStates.set(desc.familyKey, state);
+        }
+        if (!state.rejected) {
+          const lineClassKey = desc.textClass + "\u0000" + lineHeight;
+          const entry = state.line.get(lineClassKey);
+          if (entry && entry.verified) {
+            profiler.bump("probe", "classHits");
+            return entry.result;
+          }
+          if (!state.calibrating) {
+            const exact = probeLine(font, lineHeight, text, host, variant, probeStyle, true);
+            let rejected = false;
+            const sampleKey = String(text) + "\u0000" + (probeStyle ? probeStyleKey(probeStyle) : "");
+            if (entry) {
+              if (!sameLineProbe(entry.result, exact)) rejected = true;
+              else if (entry.sampleKey !== sampleKey) entry.verified = true;
+            } else {
+              profiler.bump("probe", "classMisses");
+              state.line.set(lineClassKey, { result: exact, sampleKey, verified: false });
+            }
+            if (rejected) {
+              state.rejected = true;
+              state.normal.clear();
+              state.line.clear();
+              profiler.bump("probe", "classRejected");
+              return exact;
+            }
+            return exact;
+          }
+        }
+      }
+    }
     const key = "line|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + lineHeight + "|" + text;
     const cached = probes.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("probe", "hits"); return cached; }
+    profiler.bump("probe", "misses");
+    if (!host && globalThis.__typoraDisableMeasureProbeBatch !== true) {
+      try {
+        return pooledLineProbe(font, lineHeight, text, probeStyle, key);
+      } catch { /* 单元素池化失败：回退旧 probeHost */ }
+    }
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = lineHeight || "normal";
     wrapper.textContent = String(text).replace(/[\r\n]+/g, " ");
@@ -299,7 +520,8 @@ export function createTextMeasure(options = {}) {
     if (!domProbes || typeof document === "undefined" || !document.body) return { ascent: 0, descent: 0 };
     const key = "fontbox|" + font + "|" + variant.key + "|" + hostKey(host) + (probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "") + "|" + text;
     const cached = probes.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("probe", "hits"); return cached; }
+    profiler.bump("probe", "misses");
     const wrapper = probeHost(font, host, probeStyle);
     wrapper.style.lineHeight = "normal";
     const span = document.createElement("span");
@@ -334,6 +556,432 @@ export function createTextMeasure(options = {}) {
     probes.set(key, value);
     return value;
   };
+  // ---- S2：host-null 生产路径的三级缓存（L0 glyph advance / L1 run shaping / L2 整节点）----
+  const internMeta = (meta) => {
+    const reg = fontRegistry.intern(meta.sig);
+    profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
+    return reg;
+  };
+
+  const metaFromRegistryRecord = (record) => ({
+    enabled: true,
+    font: record.fontString,
+    spacing: record.letterSpacingCss,
+    variant: record.variant,
+    wordSpacing: record.wordSpacingCss,
+    key: record.key,
+    sig: record,
+  });
+
+  const glyphAdvanceOf = (fontSigId, ch, meta) => {
+    const cp = ch.codePointAt(0);
+    const cached = shapingCache.glyphAdvance.get(fontSigId, cp);
+    if (cached !== undefined) {
+      profiler.bump("glyphAdvance", "hits");
+      return cached;
+    }
+    profiler.bump("glyphAdvance", "misses");
+    apply(meta.font, meta.spacing, meta.variant);
+    const advance = ctx.measureText(ch).width;
+    shapingCache.glyphAdvance.set(fontSigId, cp, advance);
+    return advance;
+  };
+
+  const ensureFontMetrics = (fontSigId, meta) => {
+    const cached = shapingCache.fontMetrics.get(fontSigId);
+    if (cached) return cached;
+    const font = meta.font;
+    const spacing = meta.spacing;
+    const variant = meta.variant;
+    apply(font, spacing, variant);
+    apply(font, "0px", variant);
+    const chWidth = ctx.measureText("0").width;
+    apply(font, spacing, variant);
+    const fontMetrics = {
+      xHeight: Number(ctx.measureText("x").actualBoundingBoxAscent) || 0,
+      spaceWidth: ctx.measureText(" ").width,
+      chWidth,
+    };
+    shapingCache.fontMetrics.set(fontSigId, fontMetrics, 256);
+    return fontMetrics;
+  };
+
+  const prefixAdvancesOf = (drawn, meta) => {
+    apply(meta.font, meta.spacing, meta.variant);
+    const out = [];
+    let previous = 0;
+    let consumed = 0;
+    for (const ch of Array.from(drawn)) {
+      consumed += ch.length;
+      const width = ctx.measureText(drawn.slice(0, consumed)).width;
+      out.push(width - previous);
+      previous = width;
+    }
+    return { advances: out, width: previous };
+  };
+
+  const ensureCalibration = (fontSigId, reg, meta) => {
+    if (shapingCache.isCalibrated(fontSigId)) return !shapingCache.isSplitDisabled(fontSigId);
+    const measureWidth = (text) => {
+      apply(meta.font, meta.spacing, meta.variant);
+      return ctx.measureText(text).width;
+    };
+    const safe = calibrateSplitSafety(reg, measureWidth);
+    shapingCache.markCalibrated(fontSigId, safe);
+    if (!safe) profiler.bump("run", "calibrationDisabled", 1);
+    return safe;
+  };
+
+  const computeRunRecord = (fontSigId, runText, meta, runKind = "safe", allowL0 = true) => {
+    const cached = shapingCache.run.get(fontSigId, runText);
+    if (cached) {
+      profiler.bump("run", "hits");
+      return { record: cached, hit: true };
+    }
+    profiler.bump("run", "misses");
+    const scalars = Array.from(runText).length;
+    if (scalars === 0) {
+      const record = { text: runText, width: 0, advances: new Float64Array(0), scalars: 0, kind: runKind, source: "canvas" };
+      shapingCache.run.set(fontSigId, runText, record, runRecordBytes(record));
+      return { record, hit: false };
+    }
+    if (allowL0 && scalars === 1) {
+      const advance = glyphAdvanceOf(fontSigId, runText, meta);
+      const record = { text: runText, width: advance, advances: new Float64Array([advance]), scalars: 1, kind: runKind, source: "canvas" };
+      shapingCache.run.set(fontSigId, runText, record, runRecordBytes(record));
+      return { record, hit: false };
+    }
+    const computed = prefixAdvancesOf(runText, meta);
+    const record = {
+      text: runText,
+      width: computed.width,
+      advances: Float64Array.from(computed.advances),
+      scalars,
+      kind: runKind,
+      source: "canvas",
+    };
+    shapingCache.run.set(fontSigId, runText, record, runRecordBytes(record));
+    return { record, hit: false };
+  };
+
+  const runsAllCachedForValue = (fontSigId, style, value) => {
+    if (!value) return false;
+    if (!shapingCache.run.entries && !shapingCache.fontMetrics.entries) return false;
+    const runs = segmentShapingRuns(style || {}, value);
+    if (!runs.length) return false;
+    if (runs.length === 1 && runs[0].kind === "fallback") return shapingCache.run.has(fontSigId, runs[0].text);
+    return runs.every((run) => {
+      if (run.text === " " && run.kind === "safe") return shapingCache.fontMetrics.has(fontSigId);
+      return shapingCache.run.has(fontSigId, run.text);
+    });
+  };
+
+  const measureHostlessCached = (style, text, node, options, meta, probeStyle, styleTag) => {
+    const sourceStyle = style && typeof style === "object" ? style : {};
+    const value = text == null ? "" : String(text);
+    const sampleFallback = options.sample || "中Hg";
+    const lineHeight = sourceStyle.lineHeight || "normal";
+    const reg = internMeta(meta);
+    const fontSigId = reg.id;
+    const nodeKey = lineHeight + "\u0000" + sampleFallback + "\u0000" + (probeStyle ? "1" : "0")
+      + "\u0000" + styleTag + "\u0000" + value;
+    const cached = shapingCache.node.get(fontSigId, nodeKey);
+    if (cached) {
+      profiler.bump("node", "hits");
+      return cached;
+    }
+    profiler.bump("node", "misses");
+    const t0 = nowMs();
+    const ctxCallsBefore = profiler.data.ctx.measureTextCalls;
+    const probeMissBefore = profiler.data.probe.misses;
+    let fontMetricsMiss = false;
+    let result;
+    try {
+      const font = meta.font;
+      const spacing = meta.spacing;
+      const variant = meta.variant;
+      const layoutText = transformText(value, sourceStyle.textTransform);
+      apply(font, spacing, variant);
+      const m = ctx.measureText(layoutText || sampleFallback);
+      const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
+      const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
+      const hadFontMetrics = shapingCache.fontMetrics.has(fontSigId);
+      if (!hadFontMetrics) fontMetricsMiss = true;
+      const fontMetrics = ensureFontMetrics(fontSigId, meta);
+      const sample = value.trim() ? value : sampleFallback;
+      let layoutProbe;
+      let lineProbe;
+      if (!value || !value.trim()) {
+        // S3：空白/空样本不建 DOM wrapper，行盒字段退回 canvas 度量（同 domProbes=false）。
+        layoutProbe = { strutAscent: 0, natural: 0 };
+        lineProbe = { ascent: 0, box: 0 };
+      } else if (globalThis.__typoraDisableCombinedMeasureProbe === true) {
+        layoutProbe = probe(font, sample, null, variant, probeStyle);
+        lineProbe = probeLine(font, lineHeight, sample, null, variant, probeStyle);
+      } else {
+        const paired = probePair(font, lineHeight, sample, null, variant, probeStyle);
+        layoutProbe = paired.normal;
+        lineProbe = paired.line;
+      }
+      const boxAscent = ascent;
+      const boxDescent = descent;
+      const trimmed = value.trim();
+      const trimmedText = trimmed !== value ? transformText(trimmed, sourceStyle.textTransform) : null;
+      let trimWidth;
+      if (trimmed === value) trimWidth = m.width;
+      else if (globalThis.__typoraDisableTrimWidth === true) trimWidth = m.width;
+      else if (!trimmed) trimWidth = 0;
+      else {
+        apply(font, spacing, variant);
+        trimWidth = ctx.measureText(trimmedText).width;
+      }
+      result = {
+        width: value ? m.width : 0,
+        ascent: boxAscent,
+        descent: boxDescent,
+        strutAscent: layoutProbe.strutAscent > 0 ? layoutProbe.strutAscent : boxAscent,
+        normalLineHeight: layoutProbe.natural > 0 ? layoutProbe.natural : boxAscent + boxDescent,
+        xHeight: fontMetrics.xHeight,
+        trimWidth,
+        chWidth: fontMetrics.chWidth,
+        spaceWidth: fontMetrics.spaceWidth,
+        lineAscent: lineProbe.ascent,
+        lineBoxHeight: lineProbe.box,
+      };
+      shapingCache.node.set(fontSigId, nodeKey, result, 96 + 2 * value.length);
+    } finally {
+      // 冷 miss 才计时；cache hit 在上方直接返回且不取时钟。
+      const elapsed = nowMs() - t0;
+      profiler.setMax("node", "maxMissMs", elapsed);
+    }
+    const probeMissDelta = profiler.data.probe.misses - probeMissBefore;
+    const ctxCallsDelta = profiler.data.ctx.measureTextCalls - ctxCallsBefore;
+    const allRunsCached = probeMissDelta === 0 && !fontMetricsMiss
+      && runsAllCachedForValue(fontSigId, sourceStyle, value);
+    if (probeMissDelta === 0 && !fontMetricsMiss && allRunsCached) {
+      profiler.noteNodeAssemblyMiss();
+    } else if (probeMissDelta > 0 || fontMetricsMiss || ctxCallsDelta > 0) {
+      profiler.noteColdShapingMiss();
+    }
+    return result;
+  };
+
+  const advancesHostlessCached = (style, text, node, options, meta, probeStyle, styleTag) => {
+    const sourceStyle = style && typeof style === "object" ? style : {};
+    const value = text == null ? "" : String(text);
+    const reg = internMeta(meta);
+    const fontSigId = reg.id;
+    const innerKey = (probeStyle ? styleTag : "") + "\u0000" + value;
+    const cached = shapingCache.advances.get(fontSigId, innerKey);
+    if (cached) {
+      profiler.bump("advances", "hits");
+      return cached;
+    }
+    profiler.bump("advances", "misses");
+    const ctxCallsBefore = profiler.data.ctx.measureTextCalls;
+    const runMissBefore = profiler.data.run.misses;
+    const glyphMissBefore = profiler.data.glyphAdvance.misses;
+    const runs = segmentShapingRuns(sourceStyle, value);
+    const drawn = runs.map((run) => run.text).join("");
+    const scalarCount = Array.from(drawn).length;
+    const wholeFallback = runs.length === 1 && runs[0].kind === "fallback";
+    let out = null;
+    let calibrationFailed = false;
+    let assemblyFailed = false;
+    if (wholeFallback) {
+      if (runs[0].reason !== "empty") profiler.bump("run", "splitFallback");
+      const computed = computeRunRecord(fontSigId, drawn, meta, "fallback", false);
+      out = Array.from(computed.record.advances);
+    } else {
+      const safe = ensureCalibration(fontSigId, reg, meta);
+      if (!safe) {
+        calibrationFailed = true;
+        const computed = computeRunRecord(fontSigId, drawn, meta, "fallback", false);
+        out = Array.from(computed.record.advances);
+      } else {
+        const parts = [];
+        let allHit = true;
+        for (const run of runs) {
+          if (run.text === " " && run.kind === "safe") {
+            const fontMetrics = ensureFontMetrics(fontSigId, meta);
+            allHit = allHit && shapingCache.fontMetrics.has(fontSigId);
+            parts.push({
+              text: run.text,
+              width: fontMetrics.spaceWidth,
+              advances: new Float64Array([fontMetrics.spaceWidth]),
+              scalars: 1,
+              kind: "safe",
+              source: "canvas",
+            });
+            continue;
+          }
+          const computed = computeRunRecord(fontSigId, run.text, meta, "safe", true);
+          if (!computed.hit) allHit = false;
+          parts.push(computed.record);
+        }
+        const assembled = [];
+        let totalScalars = 0;
+        let sumWidth = 0;
+        for (const record of parts) {
+          totalScalars += record.scalars;
+          sumWidth += record.width;
+          for (let i = 0; i < record.advances.length; i += 1) assembled.push(record.advances[i]);
+        }
+        let ok = totalScalars === scalarCount && assembled.length === scalarCount;
+        if (ok && parts.length > 1) {
+          apply(meta.font, meta.spacing, meta.variant);
+          const whole = ctx.measureText(drawn).width;
+          if (sumWidth !== whole && Math.fround(sumWidth) !== Math.fround(whole)) ok = false;
+        }
+        if (ok) {
+          out = assembled;
+        } else {
+          assemblyFailed = true;
+          profiler.bump("run", "assemblyFallback");
+          const computed = prefixAdvancesOf(drawn, meta);
+          out = computed.advances;
+        }
+      }
+    }
+    shapingCache.advances.set(fontSigId, innerKey, out, 48 + 2 * value.length + 8 * out.length);
+    const ctxCallsDelta = profiler.data.ctx.measureTextCalls - ctxCallsBefore;
+    const runMissDelta = profiler.data.run.misses - runMissBefore;
+    const glyphMissDelta = profiler.data.glyphAdvance.misses - glyphMissBefore;
+    if (ctxCallsDelta > 0 && (runMissDelta > 0 || glyphMissDelta > 0 || wholeFallback || calibrationFailed || assemblyFailed)) {
+      profiler.noteColdShapingMiss();
+    }
+    return out;
+  };
+
+  const warmRunsForText = (styleObj, text, meta, reg, stats) => {
+    const value = text == null ? "" : String(text);
+    if (!value || !value.trim()) return;
+    const runs = segmentShapingRuns(styleObj, value);
+    const drawn = runs.map((run) => run.text).join("");
+    if (runs.length === 1 && runs[0].kind === "fallback") {
+      if (runs[0].reason !== "empty") stats.splitFallbacks += 1;
+      const computed = computeRunRecord(reg.id, drawn, meta, "fallback", false);
+      if (computed.hit) stats.runHits += 1;
+      else stats.runWarmed += 1;
+      return;
+    }
+    const safe = ensureCalibration(reg.id, reg, meta);
+    if (!safe) {
+      stats.splitFallbacks += 1;
+      const computed = computeRunRecord(reg.id, drawn, meta, "fallback", false);
+      if (computed.hit) stats.runHits += 1;
+      else stats.runWarmed += 1;
+      return;
+    }
+    for (const run of runs) {
+      const singleScalar = Array.from(run.text).length === 1;
+      const cp = singleScalar ? run.text.codePointAt(0) : null;
+      const hadGlyph = !singleScalar || shapingCache.glyphAdvance.has(reg.id, cp);
+      const computed = computeRunRecord(reg.id, run.text, meta, "safe", true);
+      if (computed.hit) stats.runHits += 1;
+      else stats.runWarmed += 1;
+      if (singleScalar && !hadGlyph) stats.glyphAdvanceWarmed += 1;
+    }
+  };
+
+  const entryStyleObject = (entry) => {
+    if (!entry || typeof entry !== "object") return null;
+    const raw = entry.style != null ? entry.style : entry.styleCss;
+    if (raw && typeof raw === "object") return raw;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object") return parsed;
+        } catch { /* 非 JSON CSS 文本：按默认样式处理 */ }
+      }
+    }
+    return null;
+  };
+
+  const preloadRuns = (entries) => {
+    const list = Array.isArray(entries) ? entries : [];
+    const summary = {
+      runWarmed: 0,
+      glyphAdvanceWarmed: 0,
+      splitFallbacks: 0,
+      runHits: 0,
+      runCacheEntries: 0,
+      texts: 0,
+    };
+    if (globalThis.__typoraDisableShapingCache === true || globalThis.__typoraDisableFontSignatureV2 === true) {
+      summary.runCacheEntries = shapingCache.run.entries;
+      return summary;
+    }
+    for (const entry of list) {
+      if (!entry) continue;
+      const text = entry.text == null ? "" : String(entry.text);
+      if (!text || !text.trim()) continue;
+      const styleObj = entryStyleObject(entry) || {};
+      const meta = styleMetaOf(styleObj);
+      if (!meta.enabled || !meta.sig) continue;
+      const reg = internMeta(meta);
+      warmRunsForText(styleObj, text, meta, reg, summary);
+      summary.texts += 1;
+    }
+    summary.runCacheEntries = shapingCache.run.entries;
+    profiler.bump("preload", "runs", summary.runWarmed);
+    profiler.bump("preload", "entries", list.length);
+    return summary;
+  };
+
+  const preloadGlyphAdvances = (entries) => {
+    const list = Array.isArray(entries) ? entries : [];
+    const summary = { chars: 0, cached: 0, measured: 0 };
+    if (globalThis.__typoraDisableShapingCache === true || globalThis.__typoraDisableFontSignatureV2 === true) {
+      return summary;
+    }
+    const groups = new Map();
+    for (const entry of list) {
+      if (!entry) continue;
+      const text = entry.text == null ? "" : String(entry.text);
+      if (!text) continue;
+      const styleObj = entryStyleObject(entry);
+      let meta = null;
+      let reg = null;
+      if (styleObj) {
+        meta = styleMetaOf(styleObj);
+        if (!meta.enabled || !meta.sig) continue;
+        reg = internMeta(meta);
+      } else if (entry.fontSigId != null) {
+        const existing = fontRegistry.getById(Number(entry.fontSigId));
+        if (!existing) continue;
+        reg = existing;
+        meta = metaFromRegistryRecord(existing);
+      } else {
+        continue;
+      }
+      let group = groups.get(reg.id);
+      if (!group) {
+        group = { fontSigId: reg.id, meta, chars: new Set() };
+        groups.set(reg.id, group);
+      }
+      for (const ch of Array.from(text)) {
+        if (!ch || /\s/.test(ch)) continue;
+        group.chars.add(ch);
+      }
+    }
+    for (const group of groups.values()) {
+      for (const ch of group.chars) {
+        summary.chars += 1;
+        const cp = ch.codePointAt(0);
+        const had = shapingCache.glyphAdvance.has(group.fontSigId, cp);
+        glyphAdvanceOf(group.fontSigId, ch, group.meta);
+        if (had) summary.cached += 1;
+        else summary.measured += 1;
+      }
+    }
+    profiler.bump("preload", "glyphs", summary.measured);
+    profiler.bump("preload", "entries", list.length);
+    return summary;
+  };
+
   /**
    * 量一段文本（text 为空时只给字体度量）。
    * @returns {{width:number, ascent:number, descent:number, strutAscent:number, normalLineHeight:number, xHeight:number, trimWidth:number, spaceWidth:number}}
@@ -342,32 +990,39 @@ export function createTextMeasure(options = {}) {
     const host = node && node.host ? node.host : null;
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const font = fontOf(style || {});
-    const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
-    const variant = variantOf(style || {});
+    const meta = styleMetaOf(style || {});
+    if (newPathEnabled(host)) {
+      return measureHostlessCached(style, text, node, options, meta, probeStyle, styleTag);
+    }
+    const font = meta.font;
+    const spacing = meta.spacing;
+    const variant = meta.variant;
     const value = text == null ? "" : String(text);
     const sampleFallback = options.sample || "中Hg";
     // 影响缓存结果的样式输入：行盒高低、变换后的宽度与词间距都必须进键，
     // 否则同一元素切换 class/动画改这些属性会命中旧度量。
     const lineHeight = (style && style.lineHeight) || "normal";
     const textTransform = style && style.textTransform ? String(style.textTransform) : "none";
-    const wordSpacing = style && style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
-    const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
-      + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + wordSpacing;
+    const wordSpacing = meta.wordSpacing;
+    const sigKey = meta.enabled ? meta.key : null;
+    const key = hostCacheKey(meta, host, styleTag, value, sampleFallback, lineHeight, textTransform);
     const cached = cache.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("node", "hits"); return cached; }
+    profiler.bump("node", "misses");
     // text-transform 改的是真正排版的文本（uppercase 更宽）：量与步进都用变换后的字符。
     const layoutText = transformText(value, style && style.textTransform);
     apply(font, spacing, variant);
     const m = ctx.measureText(layoutText || sampleFallback);
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
-    const fontKey = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|ws|" + wordSpacing;
+    const fontKey = meta.enabled
+      ? meta.key + "|" + hostKey(host) + styleTag
+      : font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|ws|" + wordSpacing;
     let fontMetrics = fontMetricsCache.get(fontKey);
     if (!fontMetrics) {
-      const runSpace = layoutRun(font, spacing, host, " ", variant, wordSpacing, probeStyle);
+      const runSpace = layoutRun(font, spacing, host, " ", variant, wordSpacing, probeStyle, sigKey);
       // ch 单位 = 当前 computed font 的 "0" glyph advance（CSS Values 4），与 letter-spacing/word-spacing 无关。
-      const runZero = layoutRun(font, "0px", host, "0", variant, "0px", probeStyle);
+      const runZero = layoutRun(font, "0px", host, "0", variant, "0px", probeStyle, sigKey);
       let chWidth = 0;
       if (runZero) {
         chWidth = runZero.width;
@@ -410,11 +1065,11 @@ export function createTextMeasure(options = {}) {
     const trimmed = value.trim();
     // 宽度也按**布局**量（有元素上下文时）：canvas 只吃显式字体串，与布局不同源
     // （默认族段落整行 177.67 对 185.11；inline-flex-trim 的行宽差 0.74px）。
-    const run = value ? layoutRun(font, spacing, host, layoutText, variant, wordSpacing, probeStyle) : null;
+    const run = value ? layoutRun(font, spacing, host, layoutText, variant, wordSpacing, probeStyle, sigKey) : null;
     const layoutWidth = run ? run.width : 0;
     const trimmedText = trimmed !== value ? transformText(trimmed, style && style.textTransform) : null;
     const trimRun = trimmedText
-      ? layoutRun(font, spacing, host, trimmedText, variant, wordSpacing, probeStyle)
+      ? layoutRun(font, spacing, host, trimmedText, variant, wordSpacing, probeStyle, sigKey)
       : null;
     let trimWidth;
     if (trimmed === value) {
@@ -455,10 +1110,12 @@ export function createTextMeasure(options = {}) {
    * 按布局量一段文字：宽度 + 逐字符步进（同一宿主、同一字体上下文）。
    * 没有元素上下文（或容器放不进可布局块）时返回 null，调用方退回 canvas。
    */
-  const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT, wordSpacing = "0px", probeStyle = null) => {
+  const layoutRun = (font, spacing, host, text, variant = NORMAL_VARIANT, wordSpacing = "0px", probeStyle = null, sigKey = null) => {
     const value = text == null ? "" : String(text);
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const key = "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|ws|" + wordSpacing;
+    const key = sigKey
+      ? "run|" + sigKey + "|" + hostKey(host) + styleTag + "|" + value
+      : "run|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|ws|" + wordSpacing;
     if (cache.has(key)) return cache.get(key);
     if (!domProbes) return null;
     if (typeof document === "undefined" || !document.body || typeof document.createRange !== "function"
@@ -515,21 +1172,26 @@ export function createTextMeasure(options = {}) {
     const host = node && node.host ? node.host : null;
     const probeStyle = options.styleProbe && style && typeof style === "object" ? style : null;
     const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-    const font = fontOf(style || {});
-    const spacing = style && style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
-    const variant = variantOf(style || {});
+    const meta = styleMetaOf(style || {});
+    if (newPathEnabled(host)) {
+      return advancesHostlessCached(style, text, node, options, meta, probeStyle, styleTag);
+    }
+    const font = meta.font;
+    const spacing = meta.spacing;
+    const variant = meta.variant;
     const value = text == null ? "" : String(text);
     const textTransform = style && style.textTransform ? String(style.textTransform) : "none";
-    const wordSpacing = style && style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
-    const key = "adv|" + font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value
-      + "|tt|" + textTransform + "|ws|" + wordSpacing;
+    const wordSpacing = meta.wordSpacing;
+    const sigKey = meta.enabled ? meta.key : null;
+    const key = hostCacheKey(meta, host, styleTag, value, "", "normal", textTransform, "adv|");
     const cached = cache.get(key);
-    if (cached) return cached;
+    if (cached) { profiler.bump("advances", "hits"); return cached; }
+    profiler.bump("advances", "misses");
     // 有真实元素时按**布局**量（与 measure 的宽度共用同一个 layoutRun）。
     // text-transform 改的是真正排版的文本：advances 必须量变换后的字符
     // （text-mechanics 的 .upper 漏了这一步，整行宽 164.83 而非 202.22，字形被压到 0.815 倍）。
     const drawn = transformText(value, style && style.textTransform);
-    const run = layoutRun(font, spacing, host, drawn, variant, wordSpacing, probeStyle);
+    const run = layoutRun(font, spacing, host, drawn, variant, wordSpacing, probeStyle, sigKey);
     if (run) {
       cache.set(key, run.advances);
       return run.advances;
@@ -658,6 +1320,50 @@ export function createTextMeasure(options = {}) {
     }
     return layouts;
   };
+  const bumpLogicalProbeWrapper = (paired) => {
+    const diag = globalThis.__typoraMeasureProbe;
+    if (diag) {
+      diag.probeWrappers = (diag.probeWrappers || 0) + 1;
+      if (paired) diag.pairedProbeBuilds = (diag.pairedProbeBuilds || 0) + 1;
+    }
+  };
+  const pooledNormalProbe = (font, text, probeStyle, key) => {
+    const item = {
+      font, probeStyle, lineHeight: "normal", sampleText: String(text),
+      normalKey: key, lineKey: "", needNormal: true, needLine: false,
+      _normalRect: null, _normal: null, _lineRect: null, _line: null,
+    };
+    runProbeBatchChunk([item]);
+    const value = probes.get(key) || item._normal;
+    if (!value) throw new Error("pooled normal probe missing");
+    bumpLogicalProbeWrapper(false);
+    return value;
+  };
+  const pooledLineProbe = (font, lineHeight, text, probeStyle, key) => {
+    const item = {
+      font, probeStyle, lineHeight: lineHeight || "normal", sampleText: String(text),
+      normalKey: "", lineKey: key, needNormal: false, needLine: true,
+      _normalRect: null, _normal: null, _lineRect: null, _line: null,
+    };
+    runProbeBatchChunk([item]);
+    const value = probes.get(key) || item._line;
+    if (!value) throw new Error("pooled line probe missing");
+    bumpLogicalProbeWrapper(false);
+    return value;
+  };
+  const pooledPairProbe = (font, lineHeight, text, probeStyle, normalKey, lineKey) => {
+    const item = {
+      font, probeStyle, lineHeight: lineHeight || "normal", sampleText: String(text),
+      normalKey, lineKey, needNormal: true, needLine: true,
+      _normalRect: null, _normal: null, _lineRect: null, _line: null,
+    };
+    runProbeBatchChunk([item]);
+    const normal = probes.get(normalKey) || item._normal;
+    const line = probes.get(lineKey) || item._line;
+    if (!normal || !line) throw new Error("pooled pair probe missing");
+    bumpLogicalProbeWrapper(true);
+    return { normal, line };
+  };
   const prefetchProbes = (requests) => {
     if (!Array.isArray(requests) || !requests.length) return 0;
     if (!domProbes || typeof document === "undefined" || !document.body) return 0;
@@ -676,18 +1382,23 @@ export function createTextMeasure(options = {}) {
       const opts = request.options && typeof request.options === "object" ? request.options : {};
       const probeStyle = opts.styleProbe && typeof style === "object" ? style : null;
       const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
-      const font = fontOf(style);
-      const spacing = style.letterSpacing && style.letterSpacing !== "normal" ? String(style.letterSpacing) : "0px";
-      const variant = variantOf(style);
+      const meta = styleMetaOf(style);
+      const font = meta.font;
+      const spacing = meta.spacing;
+      const variant = meta.variant;
       const value = request.text == null ? "" : String(request.text);
       const sampleFallback = opts.sample || "中Hg";
       const lineHeight = style.lineHeight || "normal";
       const textTransform = style.textTransform ? String(style.textTransform) : "none";
-      const wordSpacing = style.wordSpacing && style.wordSpacing !== "normal" ? String(style.wordSpacing) : "0px";
+      const wordSpacing = meta.wordSpacing;
       // 与 measure() 完全同构的外层缓存键：命中缓存时 measure 不触碰 probes，无需预取。
-      const key = font + "|" + spacing + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + value + "|" + sampleFallback
-        + "|lh|" + lineHeight + "|tt|" + textTransform + "|ws|" + wordSpacing;
-      if (cache.has(key)) continue;
+      const key = hostCacheKey(meta, host, styleTag, value, sampleFallback, lineHeight, textTransform);
+      if (newPathEnabled(host) && meta.enabled) {
+        const reg = fontRegistry.intern(meta.sig);
+        const sampleKey = lineHeight + "\u0000" + sampleFallback + "\u0000" + (probeStyle ? "1" : "0") + "\u0000" + styleTag + "\u0000" + value;
+        if (shapingCache.node.has(reg.id, sampleKey)) continue;
+      } else if (cache.has(key)) continue;
+      if ((!value || !value.trim()) && newPathEnabled(host)) continue;
       const sample = value.trim() ? value : sampleFallback;
       const normalKey = "p|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + sample;
       const lineKey = "line|" + font + "|" + variant.key + "|" + hostKey(host) + styleTag + "|" + lineHeight + "|" + sample;
@@ -731,10 +1442,176 @@ export function createTextMeasure(options = {}) {
       diag.batchLayouts = (diag.batchLayouts || 0) + layouts;
       diag.batchFallbacks = (diag.batchFallbacks || 0) + fallbacks;
     });
+    profiler.bump("probe", "batchCalls", 1);
+    profiler.bump("probe", "batchItems", doneItems);
+    profiler.bump("probe", "batchLayouts", layouts);
+    profiler.bump("probe", "fallbacks", fallbacks);
+    profiler.bump("probe", "misses", doneItems);
     return doneItems;
   };
 
-  return { measure, advances, fontOf, prefetchProbes, clear() { cache.clear(); probes.clear(); fontMetricsCache.clear(); } };
+  const batchNormalizeRequest = (req, index) => {
+    const source = req && typeof req === "object" ? req : {};
+    const requestId = source.requestId != null ? source.requestId : (source.id != null ? source.id : index);
+    const style = source.style && typeof source.style === "object" ? source.style : {};
+    const text = source.text == null ? "" : String(source.text);
+    const node = source.node || null;
+    const options = source.options && typeof source.options === "object" ? source.options : {};
+    return { requestId, style, text, node, options };
+  };
+  const batchKeysOf = (style, text, options, meta) => {
+    const sourceStyle = style && typeof style === "object" ? style : {};
+    const value = text == null ? "" : String(text);
+    const sampleFallback = (options && options.sample) || "中Hg";
+    const probeStyle = options && options.styleProbe && style && typeof style === "object" ? style : null;
+    const styleTag = probeStyle ? "|ps|" + probeStyleKey(probeStyle) : "";
+    const lineHeight = sourceStyle.lineHeight || "normal";
+    const reg = meta && meta.sig ? fontRegistry.intern(meta.sig) : null;
+    const fontSigId = reg ? reg.id : 0;
+    const nodeKey = lineHeight + "\u0000" + sampleFallback + "\u0000" + (probeStyle ? "1" : "0") + "\u0000" + styleTag + "\u0000" + value;
+    const advKey = (probeStyle ? styleTag : "") + "\u0000" + value;
+    return { fontSigId, nodeKey, advKey };
+  };
+  const beginMeasureBatch = (requests) => {
+    const hits = [];
+    const misses = [];
+    const list = Array.isArray(requests) ? requests : [];
+    for (let index = 0; index < list.length; index += 1) {
+      const req = batchNormalizeRequest(list[index], index);
+      const host = req.node && req.node.host ? req.node.host : null;
+      const meta = styleMetaOf(req.style);
+      if (newPathEnabled(host) && meta.enabled && meta.sig) {
+        const keys = batchKeysOf(req.style, req.text, req.options, meta);
+        const nodeHit = shapingCache.node.peek(keys.fontSigId, keys.nodeKey);
+        const advHit = shapingCache.advances.peek(keys.fontSigId, keys.advKey);
+        if (nodeHit && advHit) {
+          const metrics = shapingCache.node.get(keys.fontSigId, keys.nodeKey);
+          const advances = shapingCache.advances.get(keys.fontSigId, keys.advKey);
+          profiler.bump("node", "hits");
+          profiler.bump("advances", "hits");
+          hits.push({ requestId: req.requestId, metrics, advances, fontSigId: keys.fontSigId, metricsRev });
+          continue;
+        }
+      }
+      misses.push({ requestId: req.requestId, style: req.style, text: req.text, node: req.node, options: req.options });
+    }
+    return { hits, misses };
+  };
+  const prefetchMeasureBatch = (misses) => {
+    const list = Array.isArray(misses) ? misses : [];
+    if (!list.length) return { prefetched: 0, probes: 0 };
+    const prepared = [];
+    for (let index = 0; index < list.length; index += 1) {
+      if (!list[index]) continue;
+      const req = batchNormalizeRequest(list[index], index);
+      const meta = styleMetaOf(req.style);
+      let groupKey = 0;
+      if (meta.sig) { try { groupKey = fontRegistry.intern(meta.sig).id; } catch { groupKey = 0; } }
+      prepared.push({ order: prepared.length, groupKey, style: req.style, text: req.text, node: req.node, options: req.options });
+    }
+    prepared.sort((a, b) => (a.groupKey - b.groupKey) || (a.order - b.order));
+    const requests = prepared.map((item) => ({ style: item.style, text: item.text, node: item.node, options: item.options }));
+    let probes = 0;
+    try { probes = prefetchProbes(requests); } catch { probes = 0; }
+    return { prefetched: prepared.length, probes };
+  };
+  const finalizeMeasureBatch = (misses) => {
+    const list = Array.isArray(misses) ? misses : [];
+    const items = [];
+    for (let index = 0; index < list.length; index += 1) {
+      if (!list[index]) continue;
+      const req = batchNormalizeRequest(list[index], index);
+      const meta = styleMetaOf(req.style);
+      let fontSigId = 0;
+      if (meta.enabled && meta.sig) {
+        fontSigId = fontRegistry.intern(meta.sig).id;
+      } else {
+        try { fontSigId = fontRegistry.intern(canonicalFontSignatureOf(req.style || {})).id; } catch { fontSigId = 0; }
+      }
+      items.push({ order: items.length, req, meta, fontSigId });
+    }
+    // 同 fontSig 连续测量（减少 ctx.font 切换），输出顺序仍与 misses 一致。
+    items.sort((a, b) => (a.fontSigId - b.fontSigId) || (a.order - b.order));
+    const results = new Array(items.length);
+    for (const item of items) {
+      const req = item.req;
+      const coldBefore = profiler.data.coldShapingMisses;
+      const metrics = measure(req.style, req.text, req.node, req.options);
+      const advancesOut = advances(req.style, req.text, req.node, req.options);
+      results[item.order] = {
+        requestId: req.requestId,
+        metrics,
+        advances: advancesOut,
+        fontSigId: item.fontSigId,
+        metricsRev,
+        cold: profiler.data.coldShapingMisses > coldBefore,
+      };
+    }
+    profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
+    return results;
+  };
+
+  const fontSignatureOf = (style) => {
+    const signature = canonicalFontSignatureOf(style || {});
+    const record = fontRegistry.intern(signature);
+    profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
+    return {
+      id: record.id,
+      fontSigId: record.id,
+      key: record.key,
+      fontSigKey: record.key,
+      fontString: record.fontString,
+      variant: record.variant,
+      direction: record.direction,
+      fields: record.fields,
+      tags: record.tags,
+      metricsRev,
+      fontMetricsRev,
+      schemaRev: MEASURE_SCHEMA_REV,
+      fontSchemaRev: FONT_SIGNATURE_SCHEMA_REV,
+    };
+  };
+  profiler.setMeta({ metricsRev, fontMetricsRev, fontSignatures: fontRegistry.size });
+  return {
+    measure,
+    advances,
+    fontOf,
+    prefetchProbes,
+    beginMeasureBatch,
+    prefetchMeasureBatch,
+    finalizeMeasureBatch,
+    preloadRuns,
+    preloadGlyphAdvances,
+    fontSignatureOf,
+    profiler,
+    shapingCache,
+    get cache() { return shapingCache; },
+    cacheStats() { return shapingCache.stats(); },
+    getMetricsRev() { return metricsRev; },
+    getFontMetricsRev() { return fontMetricsRev; },
+    getMeasureSchemaRev() { return MEASURE_SCHEMA_REV; },
+    invalidateFontMetrics(reason) {
+      cache.clear();
+      shapingCache.clear();
+      fontMetricsCache.clear();
+      probeClassStates.clear();
+      lastVariantKey = null;
+      return bumpMetricsRev(reason == null ? "invalidate" : reason);
+    },
+    onMetricsRevChange(cb) {
+      if (typeof cb !== "function") return () => {};
+      metricsListeners.add(cb);
+      return () => { metricsListeners.delete(cb); };
+    },
+    clear() {
+      cache.clear();
+      shapingCache.clear();
+      fontMetricsCache.clear();
+      probeClassStates.clear();
+      lastVariantKey = null;
+      bumpMetricsRev("clear");
+    },
+  };
 }
 
 export default createTextMeasure;

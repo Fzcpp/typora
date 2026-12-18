@@ -28,6 +28,14 @@ pub use cache::{CachedSubtree, LayoutCache};
 pub use compiled_style::CompiledStyle;
 pub(crate) use compiled_style::StyleRaw;
 
+/// 跨语言字体签名向量测试/调试辅助：解析样式 JSON 并返回规范 key 字节。
+/// 仅用于测试与开发对拍，不参与布局热路径。
+pub fn font_signature_key_of_style_json(style_json: &str) -> Option<Vec<u8>> {
+    let value: serde_json::Value = serde_json::from_str(style_json).ok()?;
+    let compiled = CompiledStyle::from_value(&value);
+    Some(compiled.font_signature_key().to_vec())
+}
+
 #[derive(Clone, Copy, Default)]
 struct Edges {
     top: f32,
