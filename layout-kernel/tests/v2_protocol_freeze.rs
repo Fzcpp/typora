@@ -900,3 +900,35 @@ fn typed_compiled_style_parity_and_protocol_errors() {
     mixed_styles[0] = (1, typed_style_record(&style_pairs("body"), None, STYLE_SCHEMA_REV, 0xFF));
     assert_error_status(&step(&full_frame("mix_legacy", 1, vp, &[1], &mixed_styles, &texts, &nodes)), 2, "typed record under legacy flag");
 }
+
+#[test]
+fn batch_insert_move_and_order_same_frame_matches_oracle() {
+    let vp = (640.0, 480.0);
+    let base = decode(&step(&full_frame("d2_insert_move_order", 1, vp, &[1], &base_styles(), &base_texts(), &base_nodes())));
+    assert_eq!(base.status, 0);
+    let leaf5 = NodeSpec::plain(5, Some(2), 5, 3, 1);
+    let leaf6 = NodeSpec::plain(6, Some(2), 4, 3, 1);
+    let root7 = NodeSpec::plain(7, None, 1, 3, 1);
+    let ops = vec![
+        insert_node(&leaf5),
+        insert_node(&leaf6),
+        insert_node(&root7),
+        move_node(4, Some(1), 2),
+        set_children_order(Some(2), &[6, 5, 3]),
+    ];
+    let out = merge_out(&base, &decode(&step(&delta_frame("d2_insert_move_order", 2, vp, &ops))));
+    let mut nodes = base_nodes();
+    nodes.push(leaf5);
+    nodes.push(leaf6);
+    nodes.push(root7);
+    nodes.iter_mut().find(|n| n.id == 4).unwrap().parent = Some(1);
+    nodes.iter_mut().find(|n| n.id == 4).unwrap().order = 2;
+    // SetChildrenOrder(Some(2), [6,5,3])：6→0、5→1、3→2。
+    nodes.iter_mut().find(|n| n.id == 3).unwrap().order = 2;
+    nodes.iter_mut().find(|n| n.id == 5).unwrap().order = 1;
+    nodes.iter_mut().find(|n| n.id == 6).unwrap().order = 0;
+    // 根排序：body1(order0)、root7(order1)、label4(order2)。
+    let oracle = decode(&step(&full_frame("d2_insert_move_order_oracle", 1, vp, &[1, 7], &base_styles(), &base_texts(), &nodes)));
+    assert_eq!(oracle.status, 0);
+    assert_geometry_matches(&out, &oracle, "batch insert+move+order");
+}
