@@ -1434,6 +1434,10 @@ export function createRustBackend(options = {}) {
           const kernelDetail = trace
             ? { jsonEncodeMs: 0, wasmCallMs: 0, jsonParseMs: 0, responseBytes: 0, responseNodes: 0, kernelCalls: 0 }
             : null;
+          let fullRemeasurePending = false;
+          if (typeof options.consumeFullRemeasure === 'function') {
+            try { fullRemeasurePending = options.consumeFullRemeasure() === true; } catch { fullRemeasurePending = false; }
+          }
           const keyOf = (node) => {
             if (!node) return null;
             let key = obs.keys.get(node);
@@ -1540,6 +1544,7 @@ export function createRustBackend(options = {}) {
               removed: fields.removed || 0,
               reset: fields.reset === true,
               delta: fields.delta !== false,
+              ...(fields.fullRemeasure ? { fullRemeasure: true } : {}),
               ...(kernelDetail ? {
                 jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
                 wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),
@@ -1577,10 +1582,13 @@ export function createRustBackend(options = {}) {
             const batch = observer.takeInvalidations(root);
             const records = batch && batch.records ? batch.records : (Array.isArray(batch) ? batch : []);
             const overflow = batch && batch.overflow === true;
+            const fullRemeasureNow = fullRemeasurePending;
+            fullRemeasurePending = false;
             const viewportChanged = !obs.lastViewport
               || obs.lastViewport.width !== viewport.width
               || obs.lastViewport.height !== viewport.height;
-            if (allowInitialFull && !obs.ready) {
+            // C5：初始 Full 与 metricsRev/字体失效触发的同 tree_key/NodeId Full 重测共用此路（不发 Reset 帧）。
+            if ((allowInitialFull && !obs.ready) || fullRemeasureNow) {
               const started = trace ? performance.now() : 0;
               const passBatch = textBatchActive() ? textBatchScheduler.createBatch() : null;
               const fullEntries = buildFullEntries(passBatch);
@@ -1592,7 +1600,7 @@ export function createRustBackend(options = {}) {
                 nodes: fullEntries,
               }, kernelDetail);
               const laid = trace ? performance.now() : 0;
-              if (!response || response.error) throw new Error((response && response.error) || 'observer full 无响应');
+              if (!response || response.error) throw new Error((response && response.error) || (fullRemeasureNow ? 'observer full remeasure 无响应' : 'observer full 无响应'));
               applyBoxes(root, response);
               const applied = trace ? performance.now() : 0;
               replaceLiveEntries(fullEntries);
@@ -1610,6 +1618,7 @@ export function createRustBackend(options = {}) {
                 visitedNodes: fullEntries.length,
                 reset: true,
                 delta: false,
+                ...(fullRemeasureNow ? { fullRemeasure: true } : {}),
                 ...(batchSummary ? { textBatch: batchSummary } : {}),
               });
               return container.changed;

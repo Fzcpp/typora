@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createWasmKernel } from '../src/layout/wasm-kernel.js';
+import { createV2MetricsRevisionController } from '../src/page/boot.js';
 import { createRustBackend, buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
 import {
   UINode, layoutStyleOf, TreeMutationObserver, setActiveRules, setActivePseudoRules,
@@ -597,4 +598,120 @@ test('v2 observer 连续 protocol_error 重试一次后回退 v1 并保持可用
   applyBoxes(fresh.body, callJson('layout_len', buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
   assertSameState(collectState(tree.body), collectState(fresh.body), 'after fallback');
   resetGlobals();
+});
+
+test('metricsRev 失效闭环：observer 同 tree_key/NodeId Full 重测，resync=0 且几何与 oracle 一致', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  globalThis.__typoraLayoutTrace = [];
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  let rev = 0;
+  const listeners = new Set();
+  const metricsMeasure = {
+    getMetricsRev() { return rev; },
+    onMetricsRevChange(cb) { listeners.add(cb); return () => listeners.delete(cb); },
+    invalidateFontMetrics(reason) {
+      rev += 1;
+      const meta = { metricsRev: rev, fontMetricsRev: rev, reason };
+      for (const cb of [...listeners]) cb(rev, meta);
+      return meta;
+    },
+  };
+  const measureRev = (style, text) => {
+    const base = measure(style, text);
+    const extra = rev * 10;
+    return { ...base, width: base.width + extra, trimWidth: base.trimWidth + extra };
+  };
+  const frames = [];
+  const wrapped = {
+    memory: api.memory,
+    alloc: (n) => api.alloc(n),
+    result_ptr: () => api.result_ptr(),
+    layout_len: (p, l) => api.layout_len(p, l),
+    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
+    kernel_step: (p, l) => {
+      const input = new Uint8Array(api.memory.buffer, p, l).slice();
+      const out = api.kernel_step(p, l);
+      const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out).slice();
+      frames.push({ input, output });
+      return out;
+    },
+  };
+  const kernel = createWasmKernel(wrapped, { getMetricsRev: () => rev });
+  const controller = createV2MetricsRevisionController({ measure: metricsMeasure, treeObserver: TreeMutationObserver });
+  const backend = createRustBackend({
+    kernel,
+    measure: measureRev,
+    advances,
+    styleOf: layoutStyleOf,
+    treeObserver: TreeMutationObserver,
+    consumeFullRemeasure: () => controller.consumeFullRemeasure(),
+  });
+  const tree = buildTree();
+  backend.mount(tree.body);
+  setTextWidthHook((node, text) => measureRev(layoutStyleOf(node), text));
+  const viewport = { width: 800, height: 600 };
+  try {
+    backend.compute(viewport);
+    assert.equal(frames.length, 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+    const idsBefore = { body: tree.body._nodeId, hud: tree.hud._nodeId, label: tree.label._nodeId, num: tree.num._nodeId, staticBox: tree.staticBox._nodeId };
+    assert.ok(Object.values(idsBefore).every((id) => Number.isInteger(id) && id > 0));
+    const traceBefore = globalThis.__typoraLayoutTrace.length;
+    const probeBefore = { ...globalThis.__typoraKernelV2Probe };
+    assert.equal(controller.pendingFullRemeasure, false);
+
+    const meta = metricsMeasure.invalidateFontMetrics('fonts-ready');
+    assert.equal(meta.metricsRev, 1);
+    assert.equal(controller.pendingFullRemeasure, true);
+    assert.equal(TreeMutationObserver.getMetricsRev(), 1, 'observer metricsRev 同步真实 revision');
+    backend.compute(viewport);
+    assert.equal(controller.pendingFullRemeasure, false, 'consumeFullRemeasure 一次性消费');
+    assert.equal(frames.length, 2, '失效后下一帧发一帧 Full 重测');
+    const inputFrame = parseLk2Frame(frames[1].input);
+    const outputFrame = parseLko2Frame(frames[1].output);
+    assert.equal(inputFrame.kind, 'full', '同 tree_key 发 FrameKind::Full');
+    assert.equal(inputFrame.treeKey, parseLk2Frame(frames[0].input).treeKey, '不得更换 tree_key');
+    assert.equal(outputFrame.status, 0);
+    assert.equal(outputFrame.full, true, '输出 full_snapshot');
+    const idsAfter = { body: tree.body._nodeId, hud: tree.hud._nodeId, label: tree.label._nodeId, num: tree.num._nodeId, staticBox: tree.staticBox._nodeId };
+    assert.deepEqual(idsAfter, idsBefore, '已有节点 NodeId 必须保持不变');
+    assert.equal(globalThis.__typoraKernelV2Probe.full, probeBefore.full + 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.delta, probeBefore.delta);
+    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0, '计划内 Full 重测不计 resync');
+    assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 0);
+    assert.equal(globalThis.__typoraLayoutTrace.length, traceBefore + 1);
+    const traceEntry = globalThis.__typoraLayoutTrace[globalThis.__typoraLayoutTrace.length - 1];
+    assert.equal(traceEntry.fullRemeasure, true);
+    assert.equal(traceEntry.reset, true);
+    assert.equal(traceEntry.delta, false);
+    assert.ok(traceEntry.upserts >= 5);
+
+    const oracle = buildTree();
+    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { measure: measureRev, advances, styleOf: layoutStyleOf })));
+    assertSameState(collectState(tree.body), collectState(oracle.body), 'rev1 full remeasure');
+
+    // 重测后恢复普通 delta；不再重复全量
+    tree.numText.textContent = '77';
+    backend.compute(viewport);
+    assert.equal(frames.length, 3);
+    assert.equal(parseLk2Frame(frames[2].input).kind, 'delta');
+    assert.equal(globalThis.__typoraKernelV2Probe.full, probeBefore.full + 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+    const oracle2 = buildTree();
+    oracle2.numText.textContent = '77';
+    applyBoxes(oracle2.body, callJson('layout_len', buildRequest(oracle2.body, viewport, { measure: measureRev, advances, styleOf: layoutStyleOf })));
+    assertSameState(collectState(tree.body), collectState(oracle2.body), 'delta after remeasure');
+  } finally {
+    controller.dispose();
+    TreeMutationObserver.bumpMetricsRev(0);
+    resetGlobals();
+    delete globalThis.__typoraLayoutTrace;
+    setActiveRules([]);
+    setActivePseudoRules([]);
+    TreeMutationObserver.reset();
+  }
 });

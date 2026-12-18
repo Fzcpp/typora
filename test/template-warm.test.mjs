@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createV2TemplateWarmController } from '../src/page/boot.js';
+import { createV2TemplateWarmController, createV2MetricsRevisionController } from '../src/page/boot.js';
 import { createPrewarm } from '../src/page/prewarm.js';
+import { createTextRegistry, viewportBitsOf } from '../src/layout/text-registry.js';
 
 function makeFakeMeasure() {
   const m = {
@@ -258,4 +259,62 @@ test('prewarm P3 v2：传 snapshot.template/marks，统计模板 warmed/skipped 
   assert.equal(tp[0].templateMarkCount, 3);
   assert.equal(tp[1].hasTemplate, false);
   assert.equal(tp[1].templateMarkCount, 0);
+});
+
+test('createV2MetricsRevisionController：rev 0→1 同步 registry/observer/fullRemeasure/pending replay', () => {
+  let rev = 0;
+  const listeners = new Set();
+  const measure = {
+    getMetricsRev() { return rev; },
+    onMetricsRevChange(cb) { listeners.add(cb); return () => listeners.delete(cb); },
+    invalidateFontMetrics(reason) {
+      rev += 1;
+      const meta = { metricsRev: rev, fontMetricsRev: rev, reason };
+      for (const cb of [...listeners]) cb(rev, meta);
+      return meta;
+    },
+  };
+  const viewport = { width: 390, height: 844 };
+  const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport) });
+  const entry = {
+    fontKey: 'font-key', styleCompactKey: 'style-key', text: 'A', variant: '',
+    viewportBits: viewportBitsOf(viewport), metricsRev: 0, metrics: { width: 10, ascent: 10, descent: 4 },
+  };
+  assert.equal(registry.preload([entry]).accepted, 1);
+  const bumps = [];
+  const replays = [];
+  const controller = createV2MetricsRevisionController({
+    measure, textRegistry: registry,
+    treeObserver: { bumpMetricsRev(value) { bumps.push(value); } },
+    replayPendingTemplateWarm: (nextRev, meta, reason) => replays.push({ nextRev, reason, metaRev: meta.metricsRev }),
+  });
+  assert.equal(controller.pendingFullRemeasure, false, '订阅本身不置 fullRemeasure（readyAtBoot 无需重测）');
+  assert.equal(controller.consumeFullRemeasure(), false);
+  assert.equal(controller.metricsRev, 0);
+  const meta = measure.invalidateFontMetrics('fonts-ready');
+  assert.equal(meta.metricsRev, 1);
+  assert.equal(controller.pendingFullRemeasure, true);
+  assert.equal(controller.metricsRev, 1);
+  assert.equal(controller.lastReason, 'fonts-ready');
+  assert.equal(controller.changes, 1);
+  assert.equal(registry.stats().metricsRev, 1);
+  assert.equal(registry.stats().preloadEntries, 0, 'setMetricsRev 清理旧 preload');
+  const stale = registry.preload([entry]);
+  assert.equal(stale.accepted, 0);
+  assert.equal(stale.rejected, 1);
+  assert.equal(registry.stats().preloadRejectedByReason['stale-metrics-rev'], 1, '旧 revision preload 拒绝');
+  assert.deepEqual(bumps, [1]);
+  assert.deepEqual(replays, [{ nextRev: 1, reason: 'fonts-ready', metaRev: 1 }]);
+  assert.equal(controller.consumeFullRemeasure(), true);
+  assert.equal(controller.pendingFullRemeasure, false);
+  assert.equal(controller.consumeFullRemeasure(), false, 'fullRemeasure 一次性消费');
+  measure.invalidateFontMetrics('fonts-loadingdone');
+  assert.equal(controller.pendingFullRemeasure, true);
+  assert.equal(controller.metricsRev, 2);
+  assert.deepEqual(bumps, [1, 2]);
+  assert.equal(replays.length, 2);
+  controller.dispose();
+  measure.invalidateFontMetrics('after-dispose');
+  assert.equal(controller.changes, 2, 'dispose 后不再收到失效');
+  assert.equal(registry.stats().metricsRev, 2);
 });

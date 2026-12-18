@@ -252,6 +252,8 @@ test('tree observer metricsRev：bumpMetricsRev 同步到 takeInvalidations 与�
   assert.equal(TreeMutationObserver.metricsRev, 5);
   const batch = takeInvalidations();
   assert.equal(batch.metricsRev, 5);
+  assert.equal(TreeMutationObserver.getMetricsRev(), 5);
   TreeMutationObserver.bumpMetricsRev(9);
+  assert.equal(TreeMutationObserver.getMetricsRev(), 9);
   assert.equal(takeInvalidations().metricsRev, 9);
 });
