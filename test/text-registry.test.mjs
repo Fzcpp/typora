@@ -257,3 +257,71 @@ test('tree observer metricsRev：bumpMetricsRev 同步到 takeInvalidations 与�
   assert.equal(TreeMutationObserver.getMetricsRev(), 9);
   assert.equal(takeInvalidations().metricsRev, 9);
 });
+
+test('TextRegistry.preload/lookupPreload：长度前缀键近碰撞不串扰，容量拒绝/覆盖/失效语义不变', () => {
+  const registry = createTextRegistry({ viewportBits: VP_BITS });
+  const cases = [
+    { name: 'AB-empty', width: 11, entry: baseEntry({ text: 'AB', sample: '', styleCompactKey: 'style-A', fontKey: 'font-A', variant: { key: 'v' }, metrics: { ...METRICS, width: 11 } }) },
+    { name: 'A-B', width: 22, entry: baseEntry({ text: 'A', sample: 'B', styleCompactKey: 'style-A', fontKey: 'font-A', variant: { key: 'v' }, metrics: { ...METRICS, width: 22 } }) },
+    { name: 'colon', width: 33, entry: baseEntry({ text: 'A:B', sample: '', lineHeight: '20px', styleProbe: true, styleCompactKey: 'style:A', fontKey: 'font:A', variant: { key: 'v:x' }, metrics: { ...METRICS, width: 33 } }) },
+    { name: 'quote-nul', width: 44, entry: baseEntry({ text: 'A"B\nC\0D', sample: 'S', lineHeight: '18px', styleCompactKey: '风格|A', fontKey: 'font|A', variant: { key: 'v' }, metrics: { ...METRICS, width: 44 } }) },
+    { name: 'emoji', width: 55, entry: baseEntry({ text: '😀', sample: '', styleCompactKey: '风格😀', fontKey: 'font😀', variant: { key: 'v' }, metrics: { ...METRICS, width: 55 } }) },
+  ];
+  const lookupOf = (entry, overrides = {}) => ({
+    fontKey: entry.fontKey,
+    styleCompactKey: entry.styleCompactKey,
+    text: entry.text,
+    variant: entry.variant,
+    viewportBits: entry.viewportBits,
+    metricsRev: entry.metricsRev,
+    sample: entry.sample != null ? entry.sample : (entry.options && entry.options.sample != null ? entry.options.sample : ''),
+    styleProbe: entry.styleProbe === true || !!(entry.options && entry.options.styleProbe === true),
+    lineHeight: entry.lineHeight != null ? entry.lineHeight : (entry.options && entry.options.lineHeight != null ? entry.options.lineHeight : ''),
+    ...overrides,
+  });
+  for (const item of cases) {
+    const res = registry.preload([item.entry]);
+    assert.equal(res.accepted, 1, item.name + ' preload accepted');
+    assert.equal(res.rejected, 0, item.name + ' preload rejected');
+  }
+  assert.equal(registry.stats().preloadEntries, cases.length);
+
+  for (const item of cases) {
+    const hit = registry.lookupPreload(lookupOf(item.entry));
+    assert.ok(hit, item.name + ' exact lookup must hit');
+    assert.equal(hit.metrics.width, item.width, item.name + ' must return its own metrics');
+  }
+  // text/sample 边界近碰撞：A+B 与 AB 共享全部其他字段，但不能互相命中/覆盖。
+  assert.equal(registry.lookupPreload(lookupOf(cases[1].entry)).metrics.width, 22);
+  assert.equal(registry.lookupPreload(lookupOf(cases[0].entry)).metrics.width, 11);
+  assert.equal(registry.lookupPreload(lookupOf(cases[0].entry, { sample: 'B' })), null, 'AB+B 不得命中 A+B');
+  assert.equal(registry.lookupPreload(lookupOf(cases[1].entry, { text: 'AB', sample: '' })).metrics.width, 11, 'A+B 改 text/sample 应落回 AB 条目');
+  assert.equal(registry.lookupPreload(lookupOf(cases[0].entry, { fontKey: 'font-B' })), null, '不同字体签名不得命中');
+  assert.equal(registry.lookupPreload(lookupOf(cases[0].entry, { styleCompactKey: 'style-B' })), null, '不同 styleCompactKey 不得命中');
+  assert.equal(registry.lookupPreload(lookupOf(cases[0].entry, { variant: { key: 'v2' } })), null, '不同 variant 不得命中');
+  assert.equal(registry.lookupPreload(lookupOf(cases[2].entry, { variant: { key: 'v' } })), null, '标点/冒号字段不得串扰');
+  assert.equal(registry.lookupPreload(lookupOf(cases[2].entry, { styleCompactKey: 'style-A' })), null);
+  assert.equal(registry.lookupPreload(lookupOf(cases[3].entry, { sample: 'S2' })), null);
+
+  // preload 容量为拒绝新键而非 LRU 淘汰；同键覆盖不占新容量；invalidate 清理后不再命中。
+  const tiny = createTextRegistry({ viewportBits: VP_BITS, maxPreloadEntries: 2 });
+  const t1 = baseEntry({ text: 'X', sample: 'Y', styleCompactKey: 's', fontKey: 'f', variant: { key: 'v' }, metrics: { ...METRICS, width: 61 } });
+  const t2 = baseEntry({ text: 'XY', sample: '', styleCompactKey: 's', fontKey: 'f', variant: { key: 'v' }, metrics: { ...METRICS, width: 62 } });
+  const t3 = baseEntry({ text: 'X', sample: '', styleCompactKey: 's', fontKey: 'f', variant: { key: 'v' }, metrics: { ...METRICS, width: 63 } });
+  assert.equal(tiny.preload([t1]).accepted, 1);
+  assert.equal(tiny.preload([t2]).accepted, 1);
+  const rejected = tiny.preload([t3]);
+  assert.equal(rejected.accepted, 0);
+  assert.equal(rejected.rejected, 1);
+  assert.equal(tiny.stats().preloadRejectedByReason['capacity-entries'], 1);
+  assert.equal(tiny.lookupPreload(lookupOf(t1)).metrics.width, 61);
+  assert.equal(tiny.lookupPreload(lookupOf(t2)).metrics.width, 62);
+  assert.equal(tiny.lookupPreload(lookupOf(t3)), null);
+  const overwrite = tiny.preload([{ ...t1, metrics: { ...METRICS, width: 77 } }]);
+  assert.equal(overwrite.accepted, 1, '满容量时同键覆盖仍应接受');
+  assert.equal(tiny.stats().preloadEntries, 2);
+  assert.equal(tiny.lookupPreload(lookupOf(t1)).metrics.width, 77);
+  assert.equal(tiny.invalidateMetrics('a4-test').clearedPreload, 2);
+  assert.equal(tiny.lookupPreload(lookupOf(t1)), null);
+  assert.equal(tiny.stats().preloadEntries, 0);
+});

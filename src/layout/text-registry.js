@@ -118,18 +118,21 @@ function binaryKeyOf(bytes) {
   return out;
 }
 
+function keyPart(value) {
+  const text = String(value);
+  return text.length + ":" + text;
+}
+
 function preloadKeyOf(fields) {
-  return JSON.stringify([
-    fields.fontKey,
-    fields.styleCompactKey,
-    fields.text,
-    fields.variant,
-    fields.viewportBits,
-    fields.metricsRev,
-    fields.sample,
-    fields.styleProbe ? 1 : 0,
-    fields.lineHeight,
-  ]);
+  return keyPart(fields.fontKey)
+    + keyPart(fields.styleCompactKey)
+    + keyPart(fields.text)
+    + keyPart(fields.variant)
+    + keyPart(fields.viewportBits)
+    + keyPart(fields.metricsRev)
+    + keyPart(fields.sample)
+    + keyPart(fields.styleProbe ? 1 : 0)
+    + keyPart(fields.lineHeight);
 }
 
 function normalizePreloadFields(source) {
