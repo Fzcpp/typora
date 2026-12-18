@@ -396,3 +396,80 @@ test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 4, full: 4, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 });
   resetGlobals();
 });
+test('v2 Delta 稀疏响应：只物化 changed/removed，不再回传整棵 nodes', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  const kernel = createWasmKernel(api);
+  const viewport = { width: 800, height: 600 };
+  const hud = buildHudTree();
+  const request = buildRequest(hud.body, viewport, measureOptions);
+  const full = kernel.layout({ ...request, tree: 'sparse_hud' });
+  assert.equal(full.nodes.length, request.nodes.length, 'Full 仍是完整 nodes 快照');
+  hud.numText.text = '100';
+  hud.numText.textContent = '100';
+  const nextRequest = buildRequest(hud.body, viewport, measureOptions);
+  const delta = kernel.layoutDelta({ tree: 'sparse_hud', viewport, reset: false, remove: [], upsert: nextRequest.nodes });
+  assert.equal(delta.delta, true, 'Delta 响应须标记为稀疏');
+  assert.ok(delta.nodes.length >= 1 && delta.nodes.length < full.nodes.length, `Delta 只应物化 changed 节点（${delta.nodes.length}/${full.nodes.length}）`);
+  const changedPaths = delta.nodes.map((node) => node.path);
+  assert.ok(changedPaths.includes('body/div[1]/div[2]'), '变化 num 节点须在响应内');
+  assert.ok(!changedPaths.includes('body/div[1]/div[1]'), '未变 label 不得出现在稀疏响应');
+  assert.ok(!changedPaths.includes('body'), '未变 body 不得回传');
+  const changed = delta.nodes.find((node) => node.path === 'body/div[1]/div[2]');
+  assert.equal(changed.key, 'body/div[1]/div[2]');
+  assert.deepEqual(delta.removed, []);
+  const empty = kernel.layoutDelta({ tree: 'sparse_hud', viewport, reset: false, remove: [], upsert: [] });
+  assert.deepEqual({ delta: empty.delta, nodes: empty.nodes.length, removed: empty.removed }, { delta: true, nodes: 0, removed: [] });
+
+  const struct = buildStructTree();
+  const structRequest = buildRequest(struct.body, viewport, measureOptions);
+  const structFull = kernel.layout({ ...structRequest, tree: 'sparse_struct' });
+  assert.equal(structFull.nodes.length, structRequest.nodes.length);
+  const removedPath = 'body/div[1]/div[2]';
+  struct.box.children.splice(struct.box.children.indexOf(struct.b), 1);
+  const afterRemove = buildRequest(struct.body, viewport, measureOptions);
+  const removed = kernel.layoutDelta({ tree: 'sparse_struct', viewport, reset: false, remove: [removedPath], upsert: afterRemove.nodes });
+  assert.equal(removed.delta, true);
+  assert.ok(removed.removed.includes(removedPath), 'removed 须返回被删节点键');
+  assert.ok(removed.nodes.length < structFull.nodes.length, '删除帧不得回传全量 nodes');
+  assert.ok(!removed.nodes.some((node) => node.path === removedPath), '被删节点不得出现在 changed nodes');
+  resetGlobals();
+});
+
+test('decodedToResponse 不变量错误走 R5 结构化通道，不落入 v1 fallback', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  let v1FallbackCalls = 0;
+  let corruptOnce = true;
+  const wrapped = {
+    memory: api.memory,
+    alloc: (...args) => api.alloc(...args),
+    result_ptr: () => api.result_ptr(),
+    layout_len: (...args) => { v1FallbackCalls += 1; return api.layout_len(...args); },
+    layout_delta_len: (...args) => api.layout_delta_len(...args),
+    kernel_step: (pointer, length) => {
+      const out = api.kernel_step(pointer, length);
+      if (corruptOnce) {
+        corruptOnce = false;
+        const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+        let pos = 12; // magic4 + version2 + status1 + frameId4 + flags1
+        for (let index = 0; index < 8; index += 1) { while (view[pos++] & 0x80) { /* skip varint */ } }
+        while (view[pos] & 0x80) pos += 1; // box_count varint
+        pos += 1;
+        view[pos] = 0; // 首个 box id（原为 1）改为未知 id 0
+      }
+      return out;
+    },
+  };
+  const kernel = createWasmKernel(wrapped);
+  const tree = buildHudTree();
+  const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
+  let error = null;
+  try { kernel.layout({ ...request, tree: 'sparse_bad_full' }); } catch (caught) { error = caught; }
+  assert.ok(error, '非法 box id 应抛结构化错误');
+  assert.equal(error.kind, 'decode_invariant');
+  assert.equal(error.code, 'V2_DECODE_INVARIANT');
+  assert.equal(error.needsFullRebuild, true);
+  assert.equal(v1FallbackCalls, 0, '结构化错误不得落入 v1 fallback');
+  resetGlobals();
+});

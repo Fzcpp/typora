@@ -903,12 +903,13 @@ export function createWasmKernel(api, options = {}) {
     return doomed;
   }
 
-  function deleteSubtreeState(tree, rootPath) {
+  function deleteSubtreeState(tree, rootPath, removedKeyById = null) {
     if (rootPath == null) return;
     const doomed = collectSubtreePaths(tree, rootPath);
     for (const path of doomed) {
-      tree.liveNodes.delete(path);
       const id = tree.pathToId.get(path);
+      if (removedKeyById && id !== undefined) removedKeyById.set(id, path);
+      tree.liveNodes.delete(path);
       if (id !== undefined) tree.idToPath.delete(id);
       clearPathState(tree, path);
     }
@@ -1201,6 +1202,16 @@ export function createWasmKernel(api, options = {}) {
     } catch { /* ignore */ }
   }
 
+  // R5 结构化错误契约：decode/state 不变量失败经 error.kind/code/needsFullRebuild 上抛，
+  // 由调用方走 Full 重建恢复，不落入 v1 fallback。
+  function invariantError(kind, message) {
+    const error = new Error("[typora-kernel-v2] " + message);
+    error.code = kind === "decode_invariant" ? "V2_DECODE_INVARIANT" : "V2_STATE_INVARIANT";
+    error.kind = kind;
+    error.needsFullRebuild = true;
+    return error;
+  }
+
   function sendV2(tree, options) {
     const { kind, buildInitial, buildFull, detail, fallback, initialResync } = options;
     if (initialResync) probeBump("resync");
@@ -1251,22 +1262,24 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function decodedToResponse(tree, decoded) {
-    if (decoded.status !== 0) throw new Error("[typora-kernel-v2] unexpected non-ok status in response conversion");
+    const removedKeyById = tree.removedKeyById || null;
+    if (decoded.status !== 0) throw invariantError("decode_invariant", "unexpected non-ok status in response conversion");
     const full = (decoded.flags & 1) === 1;
     if (full) {
+      tree.removedKeyById = null;
       tree.boxStates.clear();
       tree.lastLineRevs.clear();
       tree.lastLines.clear();
       if (decoded.boxes.length !== tree.liveNodes.size) {
-        throw new Error("[typora-kernel-v2] full_snapshot box count mismatch");
+        throw invariantError("decode_invariant", "full_snapshot box count mismatch");
       }
       const seenIds = new Set();
       for (const box of decoded.boxes) {
-        if (seenIds.has(box.id)) throw new Error("[typora-kernel-v2] duplicate box node id");
+        if (seenIds.has(box.id)) throw invariantError("decode_invariant", "duplicate box node id");
         seenIds.add(box.id);
         const path = tree.idToPath.get(box.id);
         if (path === undefined || !tree.liveNodes.has(path)) {
-          throw new Error("[typora-kernel-v2] output box references unknown node id " + box.id);
+          throw invariantError("decode_invariant", "output box references unknown node id " + box.id);
         }
         tree.boxStates.set(box.id, {
           rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
@@ -1274,64 +1287,92 @@ export function createWasmKernel(api, options = {}) {
         });
       }
       if (decoded.lines.length !== tree.liveNodes.size) {
-        throw new Error("[typora-kernel-v2] full_snapshot line entry count mismatch");
+        throw invariantError("decode_invariant", "full_snapshot line entry count mismatch");
       }
       const seenLineIds = new Set();
       for (const entry of decoded.lines) {
-        if (seenLineIds.has(entry.id)) throw new Error("[typora-kernel-v2] duplicate line entry node id");
+        if (seenLineIds.has(entry.id)) throw invariantError("decode_invariant", "duplicate line entry node id");
         seenLineIds.add(entry.id);
         const path = tree.idToPath.get(entry.id);
         if (path === undefined || !tree.liveNodes.has(path)) {
-          throw new Error("[typora-kernel-v2] line entry references unknown node id " + entry.id);
+          throw invariantError("decode_invariant", "line entry references unknown node id " + entry.id);
         }
         tree.lastLineRevs.set(path, entry.rev);
         tree.lastLines.set(path, linesCopy(entry));
       }
-    } else {
-      for (const id of decoded.removedIds || []) tree.boxStates.delete(id);
-      for (const box of decoded.boxes) {
-        const path = tree.idToPath.get(box.id);
-        if (path === undefined || !tree.liveNodes.has(path)) {
-          throw new Error("[typora-kernel-v2] changed box references unknown node id " + box.id);
-        }
-        tree.boxStates.set(box.id, {
+      const entries = [];
+      for (const path of tree.liveNodes.keys()) {
+        const id = tree.pathToId.get(path);
+        if (id === undefined) throw invariantError("state_invariant", "live node missing id for " + path);
+        const live = tree.liveNodes.get(path);
+        entries.push({ path: live && typeof live.applyPath === "string" ? live.applyPath : path, key: path, id });
+      }
+      entries.sort((a, b) => a.id - b.id);
+      const nodes = [];
+      for (const { path, key, id } of entries) {
+        const box = tree.boxStates.get(id);
+        if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + id);
+        const lines = tree.lastLines.get(key) || [];
+        nodes.push({
+          path,
           rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
           content: [box.content[0], box.content[1], box.content[2], box.content[3]],
+          lines: lines.map((line) => ({ ...line })),
         });
       }
-      for (const entry of decoded.lines) {
-        const path = tree.idToPath.get(entry.id);
-        if (path === undefined || !tree.liveNodes.has(path)) {
-          throw new Error("[typora-kernel-v2] changed line entry references unknown node id " + entry.id);
-        }
-        const previousRev = tree.lastLineRevs.get(path);
-        if (previousRev === undefined || entry.rev > previousRev) {
-          tree.lastLineRevs.set(path, entry.rev);
-          tree.lastLines.set(path, linesCopy(entry));
-        }
+      return { version: 0, engine: "typora-layout-rust", nodes };
+    }
+
+    // R3：Delta 只物化本帧 dirty（changed boxes/lines）与 removed 键，不再遍历全部 liveNodes；
+    // 校验范围也收敛到 dirty 集，未变节点缺盒不再拖垮整帧（完整校验只在 Full 做）。
+    const removed = [];
+    for (const id of decoded.removedIds || []) {
+      tree.boxStates.delete(id);
+      const key = removedKeyById ? removedKeyById.get(id) : undefined;
+      if (key !== undefined) removed.push(key);
+    }
+    const dirty = new Map();
+    for (const box of decoded.boxes) {
+      const key = tree.idToPath.get(box.id);
+      if (key === undefined || !tree.liveNodes.has(key)) {
+        throw invariantError("decode_invariant", "changed box references unknown node id " + box.id);
+      }
+      tree.boxStates.set(box.id, {
+        rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
+        content: [box.content[0], box.content[1], box.content[2], box.content[3]],
+      });
+      dirty.set(key, box.id);
+    }
+    for (const entry of decoded.lines) {
+      const key = tree.idToPath.get(entry.id);
+      if (key === undefined || !tree.liveNodes.has(key)) {
+        throw invariantError("decode_invariant", "changed line entry references unknown node id " + entry.id);
+      }
+      const previousRev = tree.lastLineRevs.get(key);
+      if (previousRev === undefined || entry.rev > previousRev) {
+        tree.lastLineRevs.set(key, entry.rev);
+        tree.lastLines.set(key, linesCopy(entry));
+        dirty.set(key, entry.id);
       }
     }
-    const entries = [];
-    for (const path of tree.liveNodes.keys()) {
-      const id = tree.pathToId.get(path);
-      if (id === undefined) throw new Error("[typora-kernel-v2] live node missing id for " + path);
-      const live = tree.liveNodes.get(path);
-      entries.push({ path: live && typeof live.applyPath === "string" ? live.applyPath : path, key: path, id });
-    }
-    entries.sort((a, b) => a.id - b.id);
+    const ordered = [...dirty.entries()].sort((a, b) => a[1] - b[1]);
     const nodes = [];
-    for (const { path, key, id } of entries) {
+    for (const [key, id] of ordered) {
+      const live = tree.liveNodes.get(key);
+      const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
       const box = tree.boxStates.get(id);
-      if (!box) throw new Error("[typora-kernel-v2] missing box state for live node id " + id);
+      if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + id);
       const lines = tree.lastLines.get(key) || [];
       nodes.push({
         path,
+        key,
         rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
         content: [box.content[0], box.content[1], box.content[2], box.content[3]],
         lines: lines.map((line) => ({ ...line })),
       });
     }
-    return { version: 0, engine: "typora-layout-rust", nodes };
+    if (tree.removedKeyById === removedKeyById) tree.removedKeyById = null;
+    return { version: 0, engine: "typora-layout-rust", delta: true, nodes, removed };
   }
 
   function v1JsonStep(fnName, payload, detail) {
@@ -1471,6 +1512,8 @@ export function createWasmKernel(api, options = {}) {
     const localSentTexts = new Set(tree.sentTexts);
     const pendingMeta = new Map(tree.meta);
     const ops = [];
+    const removedKeyById = new Map();
+    tree.removedKeyById = removedKeyById;
     let needFull = false;
 
     if (!sameViewport(tree.lastViewport, viewport)) {
@@ -1498,11 +1541,11 @@ export function createWasmKernel(api, options = {}) {
       const id = tree.pathToId.get(path);
       if (id === undefined) continue;
       ops.push({ op: OP_REMOVE_SUBTREE, nodeId: id });
-      deleteSubtreeState(tree, path);
+      deleteSubtreeState(tree, path, removedKeyById);
     }
     // 兜底：remove 列表里仍残留在 live 的路径（例如祖先不在 live）直接清理。
     for (const path of removePaths) {
-      if (tree.liveNodes.has(path)) deleteSubtreeState(tree, path);
+      if (tree.liveNodes.has(path)) deleteSubtreeState(tree, path, removedKeyById);
     }
 
     const upserts = Array.isArray(delta.upsert) ? delta.upsert : [];
@@ -1754,6 +1797,7 @@ export function createWasmKernel(api, options = {}) {
       try {
         return layoutV2(request, detail);
       } catch (error) {
+        if (error && error.needsFullRebuild === true) throw error;
         try {
           console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
         } catch { /* ignore */ }
@@ -1780,6 +1824,7 @@ export function createWasmKernel(api, options = {}) {
     try {
       return layoutDeltaV2(delta, detail);
     } catch (error) {
+      if (error && error.needsFullRebuild === true) throw error;
       try {
         console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
       } catch { /* ignore */ }

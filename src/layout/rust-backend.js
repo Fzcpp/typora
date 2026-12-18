@@ -1341,16 +1341,111 @@ function observerApplyPath(node, root) {
   return path;
 }
 
-export function applyBoxes(root, response) {
+function resetNodeBox(node) {
+  if (!node) return;
+  if (node.layout) node.layout = { x: 0, y: 0, w: 0, h: 0 };
+  if (node.contentLayout) node.contentLayout = { x: 0, y: 0, w: 0, h: 0 };
+  if (node.lines) node.lines = [];
+  for (const child of childrenOf(node)) resetNodeBox(child);
+}
+
+function writeNodeBox(node, box) {
+  node.layout = { x: box.rect[0], y: box.rect[1], w: box.rect[2], h: box.rect[3] };
+  node.contentLayout = { x: box.content[0], y: box.content[1], w: box.content[2], h: box.content[3] };
+  // 文字行：绘制端按 start/end 切 node.text，按 x/baseline 落点。
+  node.lines = Array.isArray(box.lines) ? box.lines : [];
+}
+
+function resolveNodeByPath(root, pathText) {
+  if (!root || typeof pathText !== "string") return null;
+  const rootPath = String(root.tagName || root.tag || "body").toLowerCase();
+  if (pathText === rootPath) return root;
+  if (!pathText.startsWith(rootPath)) return null;
+  let cursor = root;
+  let offset = rootPath.length;
+  while (offset < pathText.length) {
+    if (pathText.startsWith("::", offset)) {
+      const slash = pathText.indexOf("/", offset + 2);
+      const pseudo = pathText.slice(offset + 2, slash < 0 ? undefined : slash);
+      let found = null;
+      for (const child of childrenOf(cursor)) {
+        if (child && child.pseudo && String(child.pseudo) === pseudo) { found = child; break; }
+      }
+      if (!found) return null;
+      cursor = found;
+      offset = slash < 0 ? pathText.length : slash;
+      continue;
+    }
+    if (pathText[offset] !== "/") return null;
+    const slash = pathText.indexOf("/", offset + 1);
+    const segment = pathText.slice(offset + 1, slash < 0 ? undefined : slash);
+    const match = /^(.*)\[(\d+)\]$/.exec(segment);
+    if (!match) return null;
+    const tag = match[1];
+    const wanted = Number(match[2]);
+    let seen = 0;
+    let found = null;
+    for (const child of childrenOf(cursor)) {
+      if (!child) continue;
+      const childTag = String(child.tagName || child.tag || "").toLowerCase();
+      if (TEXT_TAGS.has(childTag) || child.tag === "#text" || child.pseudo) continue;
+      if (childTag !== tag) continue;
+      seen += 1;
+      if (seen === wanted) { found = child; break; }
+    }
+    if (!found) return null;
+    cursor = found;
+    offset = slash < 0 ? pathText.length : slash;
+  }
+  return cursor;
+}
+
+function stableNodeOf(options, key) {
+  const nodeByKey = options && options.nodeByKey;
+  if (!nodeByKey || key == null || typeof nodeByKey.get !== "function") return null;
+  return nodeByKey.get(key) || null;
+}
+
+function resolveSparseNode(root, box, options) {
+  if (!box) return null;
+  if (box.key != null) {
+    const stable = stableNodeOf(options, box.key);
+    if (stable) return stable;
+  }
+  return resolveNodeByPath(root, box.path != null ? box.path : box.key);
+}
+
+function resolveRemovedNode(root, item, options) {
+  const key = item && typeof item === "object" ? item.key : item;
+  const stable = stableNodeOf(options, key);
+  if (stable) return stable;
+  const pathText = item && typeof item === "object" && item.path != null ? item.path : key;
+  return resolveNodeByPath(root, pathText);
+}
+
+function applySparseBoxes(root, response, options) {
+  let applied = 0;
+  const touchedSvg = [];
+  for (const box of response.nodes || []) {
+    const node = resolveSparseNode(root, box, options);
+    if (!node) continue;
+    writeNodeBox(node, box);
+    applied += 1;
+    if (String(node.tag || node.tagName || "").toLowerCase() === "svg" && !touchedSvg.includes(node)) touchedSvg.push(node);
+  }
+  for (const item of response.removed || []) {
+    const node = resolveRemovedNode(root, item, options);
+    if (node) resetNodeBox(node);
+  }
+  for (const svg of touchedSvg) {
+    if (svg.layout && svg.layout.w > 0 && svg.layout.h > 0) layoutSvgChildBoxes(svg, svg.layout);
+  }
+  return applied;
+}
+
+function applyFullBoxes(root, response) {
   // 被剪掉的隐藏子树不在结果里：先统一归零，避免它们沿用上一次可见时的盒子。
-  const reset = (node) => {
-    if (!node) return;
-    if (node.layout) node.layout = { x: 0, y: 0, w: 0, h: 0 };
-    if (node.contentLayout) node.contentLayout = { x: 0, y: 0, w: 0, h: 0 };
-    if (node.lines) node.lines = [];
-    for (const child of childrenOf(node)) reset(child);
-  };
-  reset(root);
+  resetNodeBox(root);
   const byPath = new Map();
   const svgNodes = [];
   const walk = (node, path) => {
@@ -1374,10 +1469,7 @@ export function applyBoxes(root, response) {
   for (const box of response.nodes || []) {
     const node = byPath.get(box.path);
     if (!node) continue;
-    node.layout = { x: box.rect[0], y: box.rect[1], w: box.rect[2], h: box.rect[3] };
-    node.contentLayout = { x: box.content[0], y: box.content[1], w: box.content[2], h: box.content[3] };
-    // 文字行：绘制端按 start/end 切 node.text，按 x/baseline 落点。
-    node.lines = Array.isArray(box.lines) ? box.lines : [];
+    writeNodeBox(node, box);
     applied += 1;
   }
   // <svg> 子图形元素不进内核（整棵当替换元素）；盒子落定后按 viewBox 几何回填
@@ -1386,6 +1478,14 @@ export function applyBoxes(root, response) {
     if (svg.layout && svg.layout.w > 0 && svg.layout.h > 0) layoutSvgChildBoxes(svg, svg.layout);
   }
   return applied;
+}
+
+// R3：observer Delta 走稀疏回写（稳定 key→UINode 映射/逐段路径解析，不 reset 全树、
+// 不重建整树 path Map）；Full 与旧 JSON/v1 仍保留完整 reset+walk 作为自愈/兼容路径。
+export function applyBoxes(root, response, options = null) {
+  if (!response) return 0;
+  if (response.delta === true) return applySparseBoxes(root, response, options);
+  return applyFullBoxes(root, response);
 }
 
 export function createRustBackend(options = {}) {
@@ -1866,9 +1966,9 @@ export function createRustBackend(options = {}) {
             }, kernelDetail);
             const laid = trace ? performance.now() : 0;
             if (!response || response.error) throw new Error((response && response.error) || 'observer delta 无响应');
-            applyBoxes(root, response);
-            const applied = trace ? performance.now() : 0;
             syncLiveEntries(entries);
+            applyBoxes(root, response, { nodeByKey: obs.live });
+            const applied = trace ? performance.now() : 0;
             for (const node of detachedTop) removeLiveSubtree(node);
             obs.lastViewport = { width: viewport.width, height: viewport.height };
             const container = runAfterLayout(checkContainers);
