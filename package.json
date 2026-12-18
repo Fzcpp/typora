@@ -31,6 +31,7 @@
     "check:dynamic:layout": "node tools/dynamic-layout-check.mjs",
     "check:dynamic:render": "node tools/dynamic-render-check.mjs",
     "check:dynamic:input": "node tools/dynamic-input-check.mjs",
+    "check:template-gate": "node tools/template-gate.mjs",
     "bench:layout": "node tools/bench-layout.mjs",
     "bench:layout-replay": "node tools/layout-replay.mjs",
     "verify:perf:fast": "node tools/verify-performance.mjs fast",

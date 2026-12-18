@@ -343,6 +343,75 @@ export function createV2TemplateWarmController(options = {}) {
   };
 }
 
+/**
+ * B18 Step2c C5：metricsRev / 字体失效闭环控制器（从 boot 闭包抽出以便单测）。
+ * measure.onMetricsRevChange → TextRegistry.setMetricsRev + observer.bumpMetricsRev
+ * + 置 fullRemeasure 标志（由 rust-backend consumeFullRemeasure 消费，同 tree_key/NodeId 发 Full）
+ * + fonts-ready pending 模板重放钩子。
+ */
+export function createV2MetricsRevisionController(options = {}) {
+  const measure = options.measure || null;
+  const textRegistry = options.textRegistry || null;
+  const treeObserver = options.treeObserver || null;
+  const replayPendingTemplateWarm = typeof options.replayPendingTemplateWarm === "function"
+    ? options.replayPendingTemplateWarm : null;
+  let pendingFullRemeasure = false;
+  let metricsRev = 0;
+  let lastReason = "";
+  let changes = 0;
+  let unsubscribe = null;
+  const handle = (rev, meta) => {
+    const number = Number(rev);
+    const normalized = Number.isFinite(number) && number >= 0 ? Math.trunc(number) >>> 0 : 0;
+    metricsRev = normalized;
+    lastReason = meta && meta.reason != null ? String(meta.reason) : "";
+    changes += 1;
+    pendingFullRemeasure = true;
+    try {
+      if (textRegistry && typeof textRegistry.setMetricsRev === "function") {
+        textRegistry.setMetricsRev(normalized, lastReason);
+      }
+    } catch { /* registry 失败不挡失效闭环 */ }
+    try {
+      if (treeObserver && typeof treeObserver.bumpMetricsRev === "function") {
+        treeObserver.bumpMetricsRev(normalized);
+      }
+    } catch { /* 观测器可选 */ }
+    if (replayPendingTemplateWarm) {
+      try { replayPendingTemplateWarm(normalized, meta, lastReason); } catch { /* 重放失败不挡布局 */ }
+    }
+    return normalized;
+  };
+  if (measure && typeof measure.onMetricsRevChange === "function") {
+    try { unsubscribe = measure.onMetricsRevChange(handle); } catch { unsubscribe = null; }
+  }
+  if (measure && typeof measure.getMetricsRev === "function") {
+    try {
+      const initial = Number(measure.getMetricsRev());
+      if (Number.isFinite(initial) && initial >= 0) metricsRev = Math.trunc(initial) >>> 0;
+    } catch { /* ignore */ }
+  }
+  return {
+    handle,
+    consumeFullRemeasure() {
+      if (!pendingFullRemeasure) return false;
+      pendingFullRemeasure = false;
+      return true;
+    },
+    get pendingFullRemeasure() { return pendingFullRemeasure; },
+    get metricsRev() { return metricsRev; },
+    get lastReason() { return lastReason; },
+    get changes() { return changes; },
+    dispose() {
+      pendingFullRemeasure = false;
+      if (typeof unsubscribe === "function") {
+        try { unsubscribe(); } catch { /* ignore */ }
+      }
+      unsubscribe = null;
+    },
+  };
+}
+
 export async function startTypora(options = {}) {
   const {
     compatBase, compatBundle = null, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js", runGame = null,
@@ -552,14 +621,19 @@ export async function startTypora(options = {}) {
     prepareStyle: cssStyleOf,
   });
   try { compat.TreeMutationObserver?.bumpMetricsRev?.(measure.getMetricsRev()); } catch { /* 观测器可选 */ }
-  try {
-    measure.onMetricsRevChange((rev, meta) => {
-      try { textRegistry.setMetricsRev(rev, meta && meta.reason); } catch { /* registry 失败不挡布局 */ }
-      try { compat.TreeMutationObserver?.bumpMetricsRev?.(rev); } catch { /* ignore */ }
-    });
-  } catch { /* ignore */ }
-  // B18 Step2b L2b S4：字体在启动后异步就绪/加载完成时失效字体度量缓存并递增 metricsRev/fontMetricsRev。
-  // 启动时已 loaded（当前页面全是系统字体）不无谓清空即将预热的缓存。
+  let replayPendingTemplateWarmHook = null;
+  const v2MetricsRevision = createV2MetricsRevisionController({
+    measure,
+    textRegistry,
+    treeObserver: compat.TreeMutationObserver,
+    replayPendingTemplateWarm: () => {
+      if (typeof replayPendingTemplateWarmHook === "function") replayPendingTemplateWarmHook();
+    },
+  });
+  try { globalThis.__typoraV2MetricsRevision = v2MetricsRevision; } catch { /* ignore */ }
+  // B18 Step2b L2b S4 + Step2c C5：字体在启动后异步就绪/加载完成时失效字体度量缓存并递增 metricsRev/fontMetricsRev；
+  // onMetricsRevChange 控制器同步 registry/observer/fullRemeasure 并在 fonts ready 后重放 pending 模板 warm。
+  // 启动时已 loaded（当前页面全是系统字体）不无谓清空即将预热的缓存（readyAtBoot 不触发多余 Full）。
   try {
     const fonts = typeof document !== "undefined" && document.fonts ? document.fonts : null;
     if (fonts) {
@@ -709,6 +783,7 @@ export async function startTypora(options = {}) {
     kernel,
     textRegistry,
     textBatch,
+    consumeFullRemeasure: () => v2MetricsRevision.consumeFullRemeasure(),
     // 度量要 CSS 文本：计算样式里长度是数字，直接拼字体串会造出 "700 17 Segoe UI"。
     measure: (style, text, node, options) => measure.measure(cssStyleOf(style), text, node, options),
     advances: (style, text, node, options) => measure.advances(cssStyleOf(style), text, node, options),
@@ -784,11 +859,13 @@ export async function startTypora(options = {}) {
     const observer = compat.TreeMutationObserver;
     return typeof observer.pendingCount === 'function' ? observer.pendingCount(root) : 0;
   };
+  const pendingV2MetricsRemeasure = () => observerV2Active() && v2MetricsRevision.pendingFullRemeasure === true;
   const runPendingLayout = (force) => {
     const observerPending = pendingObserverInvalidations();
-    if (!force && (!root.dirty || !root.dirty.layout) && observerPending === 0) return false;
+    const metricsRemeasure = pendingV2MetricsRemeasure();
+    if (!force && (!root.dirty || !root.dirty.layout) && observerPending === 0 && !metricsRemeasure) return false;
     const version = compat.layoutVersion();
-    if (!force && version === syncedLayoutVersion && observerPending === 0) return false;
+    if (!force && version === syncedLayoutVersion && observerPending === 0 && !metricsRemeasure) return false;
     const started = performance.now();
     if (force) {
       compat.layout(root, viewport);
@@ -983,6 +1060,7 @@ export async function startTypora(options = {}) {
 
     return {
       enabled: isKernelV2Enabled() && kernel.kernelV2Available === true,
+      measure,
       registry: textRegistry,
       textBatch,
       preloaded,
@@ -1055,6 +1133,9 @@ export async function startTypora(options = {}) {
     });
     if (v2PrewarmAdapter) {
       try { globalThis.__typoraV2PrewarmAdapter = v2PrewarmAdapter; } catch { /* ignore */ }
+      if (typeof v2PrewarmAdapter.replayPendingTemplateWarm === "function") {
+        replayPendingTemplateWarmHook = () => v2PrewarmAdapter.replayPendingTemplateWarm();
+      }
     }
   }
   let prewarmStartScheduled = false;
@@ -1137,8 +1218,10 @@ export async function startTypora(options = {}) {
     const treeDirty = compat.isDirty(root);
     const afterDirty = performance.now();
     let afterScan = afterDirty;
+    // C5：metricsRev/字体失效即使无 DOM 脏也需在下一帧触发同 tree_key/NodeId Full 重测。
+    const metricsRemeasure = pendingV2MetricsRemeasure();
     // 直绘模式下 three 每帧清共用帧缓冲，UI 必须每帧重新呈现（跳过脏检查会闪烁）。
-    const dirty = forcePaint || treeDirty || directActive;
+    const dirty = forcePaint || treeDirty || directActive || metricsRemeasure;
     if (dirty) {
       // [背景图] 独立接入点：增量注册运行时新增/变化的 backgroundImage（入槽图标、park-slot）。
       // 只在树真的脏时扫：canvas 每帧在动的帧不该再走一遍全树。
@@ -1154,7 +1237,7 @@ export async function startTypora(options = {}) {
       // 整棵树的聚合标志。纯重绘（hover 变色、画布内容更新）以前也要付一次
       // 整棵树的 JSON 往返 + wasm 排版，那是白花的钱。
       const observerPendingLayout = pendingObserverInvalidations();
-      const layoutDirty = forceLayout || Boolean(root.dirty && root.dirty.layout) || observerPendingLayout > 0;
+      const layoutDirty = forceLayout || Boolean(root.dirty && root.dirty.layout) || observerPendingLayout > 0 || metricsRemeasure;
       let layoutStart = 0;
       if (layoutDirty) {
         layoutStart = performance.now();

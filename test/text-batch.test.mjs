@@ -272,3 +272,69 @@ test('TextBatch：无请求/全空批零调用；finalize 异常不静默填 0�
   assert.equal(disabled.calls.begin, 0, '回退开关下零 begin 调用');
   assert.deepEqual(disabled.layouts, enabled.layouts, '开关回退与默认输出逐盒一致');
 });
+
+
+test('TextBatch 版本失效闭环：rev 0→1 preload 失效拒绝、批结果新 rev、旧缓存不命中', () => {
+  const rawMeasure = createTextMeasure();
+  const style = { ...FAKE_TEXT_BASE_STYLE, fontSize: '16px', lineHeight: '20px' };
+  const css = cssStyleOf(style);
+  const sig = rawMeasure.fontSignatureOf(css);
+  const metrics = rawMeasure.measure(css, 'AB', null);
+  const advances = rawMeasure.advances(css, 'AB', null);
+  const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP) });
+  const events = [];
+  rawMeasure.onMetricsRevChange((rev, meta) => {
+    events.push({ rev, reason: meta.reason });
+    registry.setMetricsRev(rev, meta.reason);
+  });
+  const preloadEntry = {
+    fontKey: sig.key, styleCompactKey: styleCompactKeyOf(css), text: 'AB',
+    variant: sig.variant, viewportBits: viewportBitsOf(VP),
+    metricsRev: rawMeasure.getMetricsRev(), metrics, advances,
+  };
+  assert.equal(registry.preload([preloadEntry]).accepted, 1);
+  const calls = { begin: 0, prefetch: 0, finalize: 0, beginArgs: [] };
+  const wrapped = wrapMeasure(rawMeasure, calls);
+  const scheduler = createTextBatchScheduler({
+    measure: wrapped, textRegistry: registry, prepareStyle: cssStyleOf,
+    getMetricsRev: () => rawMeasure.getMetricsRev(),
+    getViewportBits: () => viewportBitsOf(VP),
+  });
+  const first = scheduler.createBatch();
+  const firstSlot = first.request(style, 'AB', null, {}, 'both');
+  const firstSummary = first.finalize();
+  assert.equal(firstSummary.preloadHits, 1, 'rev0 preload 命中');
+  assert.equal(firstSummary.beginCalls, 0);
+  assert.equal(firstSlot.result.source, 'preload');
+  assert.equal(firstSlot.result.metricsRev, 0);
+
+  rawMeasure.invalidateFontMetrics('fonts-ready');
+  assert.deepEqual(events, [{ rev: 1, reason: 'fonts-ready' }]);
+  assert.equal(registry.stats().metricsRev, 1);
+  assert.equal(registry.stats().preloadEntries, 0, 'setMetricsRev 清理旧 revision preload');
+  const stale = registry.preload([preloadEntry]);
+  assert.equal(stale.accepted, 0);
+  assert.equal(stale.rejected, 1);
+  assert.equal(registry.stats().preloadRejectedByReason['stale-metrics-rev'], 1, '旧 revision preload 必须拒绝');
+  assert.equal(registry.lookupPreload({ ...preloadEntry, metricsRev: 0 }), null);
+
+  const second = scheduler.createBatch();
+  const secondSlot = second.request(style, 'AB', null, {}, 'both');
+  const secondSummary = second.finalize();
+  assert.equal(secondSummary.preloadHits, 0);
+  assert.equal(secondSummary.beginCalls, 1, 'preload 拒绝后回退 measure.beginMeasureBatch');
+  assert.ok(secondSummary.misses >= 1);
+  assert.equal(secondSlot.result.source, 'measure-batch');
+  assert.equal(secondSlot.result.metricsRev, 1);
+  assert.equal(calls.begin, 1);
+  assert.equal(calls.finalize, 1);
+
+  // 同 payload + 新 rev 的 TextBundle 分配新 TextId
+  const bundle0 = { text: 'AB', inline: null, textMetrics: null, fontMetrics: null, metricsRev: 0 };
+  const bundle1 = { text: 'AB', inline: null, textMetrics: null, fontMetrics: null, metricsRev: 1 };
+  const id0 = registry.internBundle(bundle0);
+  const id1 = registry.internBundle(bundle1);
+  assert.notEqual(id0.textId, id1.textId, 'metrics_rev 变化必须分配新 TextId');
+  // 旧 revision 再 preload 仍拒绝；新 revision 才接受
+  assert.equal(registry.preload([{ ...preloadEntry, metricsRev: 1, metrics: { ...metrics }, advances: [...advances] }]).accepted, 1);
+});

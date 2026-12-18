@@ -33,9 +33,9 @@ const CARD_STYLE = {
 };
 const LABEL_STYLE = { display: 'block', fontSize: '15px', lineHeight: '20px' };
 
-async function freshKernel() {
+async function freshKernel(options = {}) {
   const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-  const kernel = createWasmKernel(instance.exports);
+  const kernel = createWasmKernel(instance.exports, options);
   assert.equal(kernel.kernelV2Available, true);
   return kernel;
 }
@@ -227,5 +227,68 @@ test('warmTemplateFrame 校验/禁用开关与 warm-live 同 key 混合', async 
   } finally {
     if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
     if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
+  }
+});
+
+test('metricsRev 失配：旧模板条目保留但永不命中，重算结果与 oracle 逐 bit 一致', async () => {
+  const prevV2 = globalThis.__typoraKernelV2;
+  const prevDisable = globalThis.__typoraDisableTemplateCache;
+  const prevProbe = globalThis.__typoraKernelV2Probe;
+  globalThis.__typoraKernelV2 = true;
+  delete globalThis.__typoraDisableTemplateCache;
+  delete globalThis.__typoraKernelV2Probe;
+  try {
+    let rev = 0;
+    const kernel = await freshKernel({ getMetricsRev: () => rev });
+    const bodyOnlyEntry = requestFor(makeBodyOnlyTree()).nodes[0];
+    const fullEntries = requestFor(makeFullTree()).nodes;
+    const cardEntry = entryByTagStyle(fullEntries, (entry) => entry.path.split('/').length === 2 && entry.tag === 'div');
+    const labelEntry = entryByTagStyle(fullEntries, (entry) => entry.path.split('/').length === 3 && entry.tag === 'div');
+    assert.ok(cardEntry && labelEntry);
+    const warm = kernel.warmTemplateFrame({
+      treeKey: 'warm:rev', viewport: VP, entries: fullEntries,
+      templateMarks: [{ path: cardEntry.path, templateId: 1 }],
+    });
+    assert.equal(warm.ok, true);
+    assert.ok(warm.templateEntries >= 1);
+
+    // rev0：live 插入命中模板
+    kernel.layout({ tree: 'live:rev0', viewport: VP, nodes: [bodyOnlyEntry] });
+    const hit = kernel.layoutDelta({ tree: 'live:rev0', viewport: VP, reset: false, remove: [], upsert: [cardEntry, labelEntry] });
+    assert.ok(hit && Array.isArray(hit.nodes));
+    const hitStats = kernel.getTemplateStats();
+    assert.ok(hitStats.last.hits >= 1, 'rev0 同结构命中');
+    const entriesAfterWarm = hitStats.last.entries;
+    assert.ok(entriesAfterWarm >= 1);
+
+    // rev 0→1：同结构/样式/文本但 TextBundle metrics_rev 变为 1
+    rev = 1;
+    const bodyOnlyEntry1 = requestFor(makeBodyOnlyTree()).nodes[0];
+    kernel.layout({ tree: 'live:rev1', viewport: VP, nodes: [bodyOnlyEntry1] });
+    const before = kernel.getTemplateStats().total;
+    const miss = kernel.layoutDelta({ tree: 'live:rev1', viewport: VP, reset: false, remove: [], upsert: [cardEntry, labelEntry] });
+    assert.ok(miss && Array.isArray(miss.nodes));
+    const after = kernel.getTemplateStats();
+    assert.equal(after.total.hits - before.hits, 0, '旧 font_metrics_rev 条目永不命中');
+    assert.ok(after.total.misses - before.misses >= 1, '版本失配必 miss');
+    assert.ok(after.last.entries >= 1, '旧模板条目仍保留在缓存中');
+
+    // oracle：禁用模板同 revision Full 布局，逐 bit 对比 miss 后重算几何
+    const oracleEntries = requestFor(makeFullTree()).nodes;
+    globalThis.__typoraDisableTemplateCache = true;
+    const oracle = kernel.layout({ tree: 'oracle:rev1', viewport: VP, nodes: oracleEntries });
+    delete globalThis.__typoraDisableTemplateCache;
+    const oracleByPath = new Map((oracle.nodes || []).map((node) => [node.path, node]));
+    for (const node of miss.nodes) {
+      const want = oracleByPath.get(node.path);
+      assert.ok(want, 'oracle missing ' + node.path);
+      assert.deepEqual(node.rect, want.rect, 'rect ' + node.path);
+      assert.deepEqual(node.content, want.content, 'content ' + node.path);
+      assert.deepEqual(node.lines || [], want.lines || [], 'lines ' + node.path);
+    }
+  } finally {
+    if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
+    if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
+    if (prevProbe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prevProbe;
   }
 });

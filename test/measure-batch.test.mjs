@@ -143,3 +143,50 @@ test('批处理回退开关与空请求：__typoraDisableShapingCache 全 miss �
   }
   delete globalThis.__typoraDisableShapingCache;
 });
+
+
+test('invalidateFontMetrics：metricsRev 0→1 清空 L2 批缓存，事件/reason 与结果 revision 同步', () => {
+  const measure = createTextMeasure();
+  const events = [];
+  const off = measure.onMetricsRevChange((rev, meta) => events.push({ rev, meta }));
+  assert.equal(measure.getMetricsRev(), 0);
+  const first = measure.beginMeasureBatch(REQUESTS);
+  assert.equal(first.misses.length, 4);
+  const firstResults = measure.finalizeMeasureBatch(first.misses);
+  assert.ok(firstResults.every((r) => r.metricsRev === 0));
+  const hitsBefore = measure.beginMeasureBatch(REQUESTS);
+  assert.equal(hitsBefore.misses.length, 0, '预热完成第二轮应命中');
+  assert.equal(measure.getMetricsRev(), 0);
+
+  const meta = measure.invalidateFontMetrics('fonts-ready');
+  assert.equal(meta.metricsRev, 1);
+  assert.equal(meta.reason, 'fonts-ready');
+  assert.equal(measure.getMetricsRev(), 1);
+  assert.equal(measure.getFontMetricsRev(), 1);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].rev, 1);
+  assert.equal(events[0].meta.reason, 'fonts-ready');
+  assert.equal(measure.profiler.snapshot().metricsRev, 1);
+
+  const afterInvalidate = measure.beginMeasureBatch(REQUESTS);
+  assert.equal(afterInvalidate.hits.length, 0, '失效必须清空 L2，旧 revision 不得命中');
+  assert.equal(afterInvalidate.misses.length, 4);
+  const secondResults = measure.finalizeMeasureBatch(afterInvalidate.misses);
+  assert.ok(secondResults.every((r) => r.metricsRev === 1));
+  for (let i = 0; i < REQUESTS.length; i += 1) {
+    assert.equal(JSON.stringify(secondResults[i].metrics), JSON.stringify(firstResults[i].metrics), '重新量测数值等价 ' + REQUESTS[i].requestId);
+  }
+  const hitsAfter = measure.beginMeasureBatch(REQUESTS);
+  assert.equal(hitsAfter.misses.length, 0);
+  assert.equal(hitsAfter.hits.length, 4);
+  assert.ok(hitsAfter.hits.every((h) => h.metricsRev === 1));
+
+  // clear() 同样递增 revision 并通知监听方
+  measure.clear();
+  assert.equal(measure.getMetricsRev(), 2);
+  assert.equal(events.length, 2);
+  assert.equal(events[1].meta.reason, 'clear');
+  off();
+  measure.invalidateFontMetrics('after-unsubscribe');
+  assert.equal(events.length, 2, 'unsubscribe 后不再收到通知');
+});
