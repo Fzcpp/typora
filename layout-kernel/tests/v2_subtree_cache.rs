@@ -585,3 +585,164 @@ fn long_deterministic_sequence_keeps_cache_bit_exact() {
     assert_eq!(total_invalidations, 361, "120 步累计 invalidated_nodes");
     assert_eq!(total_reflow, 421, "120 步累计 reflow_nodes");
 }
+
+#[test]
+fn full_replay_same_payload_reuses_subtree_cache_without_changing_output() {
+    let tree = "cache_full_replay";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    assert_eq!(full.stats.cache_hits, 0, "首次 Full 冷缓存");
+    assert!(full.stats.cache_misses >= 3, "首次 Full 建立边界缓存");
+    let replay = decode(&step(&full_frame(tree, 2, (640.0, 480.0), &[1], &scene_styles(), &scene_texts(), &scene_nodes())));
+    assert_eq!(replay.status, 0, "同 payload Full replay");
+    assert!(replay.stats.cache_hits > 0, "同 payload Full 应复用旧子树缓存，got {:?}", replay.stats);
+    assert!(replay.stats.cache_misses < full.stats.cache_misses, "misses 应少于冷启动");
+    assert_eq!(replay.boxes, full.boxes, "Full replay boxes 逐 bit 相等");
+    assert_eq!(replay.lines, full.lines, "Full replay lines 逐 bit 相等且 rev 延续");
+    let snap = Snapshot::from_full(&replay);
+    let oracle = oracle_snapshot("cache_full_replay_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &scene_nodes());
+    assert_snapshot_matches_oracle(&snap, &oracle, "full replay cache");
+
+    // 输入变化（新样式/节点引用变化）→ 保守丢弃旧缓存，结果仍与 oracle 一致。
+    let mut styles = scene_styles();
+    styles.push((5, style_record(&style_pairs("leaf_wide"))));
+    let mut nodes = scene_nodes();
+    nodes[2].style_id = 5;
+    let changed = decode(&step(&full_frame(tree, 3, (640.0, 480.0), &[1], &styles, &scene_texts(), &nodes)));
+    assert_eq!(changed.status, 0, "变化 payload Full");
+    assert_eq!(changed.stats.cache_hits, 0, "输入不兼容时不得复用旧缓存");
+    let snap_changed = Snapshot::from_full(&changed);
+    let oracle_changed = oracle_snapshot("cache_full_replay_oracle2", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap_changed, &oracle_changed, "full changed cache");
+}
+
+#[test]
+fn delta_transaction_rolls_back_partial_mutations_and_keeps_full_self_heal_exact() {
+    let tree = "cache_rollback";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    let text3 = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0]);
+    let out_text = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &[
+        delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&text3); }),
+        delta_op(0x06, |w| { w.varint(5); w.varint(3); }),
+    ])));
+    assert_eq!(out_text.status, 0, "准备文本变更");
+    assert_eq!(out_text.lines.iter().find(|l| l.id == 5).unwrap().rev, 1, "label rev=1");
+
+    // 失败帧：部分操作先成功（删整棵 card 子树、UpsertStyle、插新节点、改根样式），
+    // 最后一个 SetText 引用已删除节点失败 → 全部按撤销日志回滚。
+    let wide = style_record(&style_variant("leaf_wide", &[]));
+    let failed = decode(&step(&delta_frame(tree, 3, (640.0, 480.0), &[
+        delta_op(0x03, |w| { w.varint(2); }),
+        delta_op(0x09, |w| { w.varint(5); w.buf.extend_from_slice(&wide); }),
+        delta_op(0x02, |w| NodeSpec::plain(6, Some(1), 1, 1, 1).write(w)),
+        delta_op(0x05, |w| { w.varint(1); w.varint(5); }),
+        delta_op(0x06, |w| { w.varint(5); w.varint(3); }),
+    ])));
+    assert_eq!(failed.status, 2, "失败帧 protocol_error");
+    assert!(failed.boxes.is_empty() && failed.lines.is_empty(), "失败帧 sections 为空");
+    let after_error = decode(&step(&delta_frame(tree, 4, (640.0, 480.0), &[])));
+    assert_eq!(after_error.status, 2, "协议错误后 awaiting_full");
+
+    // 同 tree_key Full 自愈：payload 为失败前最后一帧的逻辑状态（文本 3 + node5.text_ref=3）。
+    // 回滚若丢了 high_water/id_to_slot/line_states，这里会拒绝原 NodeId 或 rev 归零。
+    let mut texts = scene_texts();
+    texts.push((3, text3.clone()));
+    let mut nodes = scene_nodes();
+    nodes[4].text_ref = 3;
+    let healed = decode(&step(&full_frame(tree, 5, (640.0, 480.0), &[1], &scene_styles(), &texts, &nodes)));
+    assert_eq!(healed.status, 0, "Full 自愈成功（NodeId 未误记墓碑）");
+    assert_eq!(healed.lines.iter().find(|l| l.id == 5).unwrap().rev, 1, "回滚恢复 line_states，rev 延续");
+    let healed_snap = Snapshot::from_full(&healed);
+    let oracle = oracle_snapshot("cache_rollback_oracle", (640.0, 480.0), &scene_styles(), &texts, &nodes);
+    assert_snapshot_matches_oracle(&healed_snap, &oracle, "rollback heal");
+}
+
+#[test]
+fn delta_transaction_rolls_back_move_order_text_invalidate_and_restores_cache() {
+    let tree = "cache_rollback_moves";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    assert!(full.stats.cache_misses >= 3);
+    let text3 = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0]);
+    // 失败帧：MoveNode 3→root；SetChildrenOrder card=[5,4]；UpsertText 3 + SetText 5；
+    // Invalidate(8) 清缓存；最后未知样式 SetStyle 失败。
+    let failed = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &[
+        delta_op(0x04, |w| { w.varint(3); w.varint(0xFFFF_FFFF); w.varint(5); }),
+        delta_op(0x07, |w| { w.varint(2); w.varint(2); w.varint(5); w.varint(4); }),
+        delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&text3); }),
+        delta_op(0x06, |w| { w.varint(5); w.varint(3); }),
+        delta_op(0x08, |w| { w.u8(8); w.u8(0); }),
+        delta_op(0x05, |w| { w.varint(2); w.varint(99); }),
+    ])));
+    assert_eq!(failed.status, 2, "失败帧 protocol_error");
+    assert_eq!(decode(&step(&delta_frame(tree, 3, (640.0, 480.0), &[]))).status, 2, "错误后 awaiting_full");
+    // 原 payload Full 自愈：move/order/text 全部回滚且 Invalidate 清掉的缓存恢复（hits>0）。
+    let healed = decode(&step(&full_frame(tree, 4, (640.0, 480.0), &[1], &scene_styles(), &scene_texts(), &scene_nodes())));
+    assert_eq!(healed.status, 0, "Full 自愈");
+    assert!(healed.stats.cache_hits > 0, "回滚恢复 Invalidate 清掉的 subtree_cache，got {:?}", healed.stats);
+    let healed_snap = Snapshot::from_full(&healed);
+    let oracle = oracle_snapshot("cache_rollback_moves_oracle", (640.0, 480.0), &scene_styles(), &scene_texts(), &scene_nodes());
+    assert_snapshot_matches_oracle(&healed_snap, &oracle, "rollback moves heal");
+    assert_eq!(healed.boxes, full.boxes, "回滚后 Full 输出与初始 Full bit 相等");
+    assert_eq!(healed.lines, full.lines, "回滚后 Full 行盒与初始相同");
+    // 自愈后的 delta 正常（使用恢复的 line_states/缓存）。
+    let wide = style_record(&style_variant("leaf_wide", &[]));
+    let after = decode(&step(&delta_frame(tree, 5, (640.0, 480.0), &[
+        delta_op(0x09, |w| { w.varint(5); w.buf.extend_from_slice(&wide); }),
+        delta_op(0x05, |w| { w.varint(3); w.varint(5); }),
+    ])));
+    assert_eq!(after.status, 0, "自愈后 delta 正常");
+    assert_eq!(after.stats.cache_hits, 1, "clean boundary still hits after heal");
+    let mut styles = scene_styles();
+    styles.push((5, wide));
+    let mut nodes = scene_nodes();
+    nodes[2].style_id = 5;
+    let oracle2 = oracle_snapshot("cache_rollback_moves_oracle2", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    let mut snap_after = Snapshot::from_full(&healed);
+    snap_after.apply(&after);
+    assert_snapshot_matches_oracle(&snap_after, &oracle2, "post-heal delta");
+}
+
+#[test]
+fn display_none_toggle_emits_zero_and_restored_changed_boxes_for_descendants() {
+    let tree = "cache_display_toggle";
+    let full = bootstrap(tree);
+    assert_eq!(full.status, 0);
+    let mut snap = Snapshot::from_full(&full);
+    let hidden = style_record(&style_variant("card", &[("display", "none")]));
+    let hid = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &[
+        delta_op(0x09, |w| { w.varint(5); w.buf.extend_from_slice(&hidden); }),
+        delta_op(0x05, |w| { w.varint(2); w.varint(5); }),
+    ])));
+    assert_eq!(hid.status, 0, "隐藏子树 delta");
+    let mut hidden_ids: Vec<u32> = hid.boxes.iter().map(|b| b.id).collect();
+    hidden_ids.sort_unstable();
+    assert_eq!(hidden_ids, vec![1, 2, 3, 4, 5], "隐藏后 card 及后代发零盒，祖先 body 高度变化");
+    assert!(hid.boxes.iter().filter(|b| (2..=5).contains(&b.id)).all(|b| b.rect == [0; 4] && b.content == [0; 4]));
+    let label_lines = hid.lines.iter().find(|l| l.id == 5).expect("label 行盒需清空");
+    assert!(label_lines.lines.is_empty() && label_lines.rev == 1, "隐藏清空行盒 rev+1");
+    snap.apply(&hid);
+    let mut styles = scene_styles();
+    styles.push((5, hidden));
+    let mut nodes = scene_nodes();
+    nodes[1].style_id = 5;
+    let oracle_hidden = oracle_snapshot("cache_display_hidden_oracle", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle_hidden, "display none hide");
+
+    let shown = style_record(&style_variant("card", &[("display", "block")]));
+    let show = decode(&step(&delta_frame(tree, 3, (640.0, 480.0), &[
+        delta_op(0x09, |w| { w.varint(6); w.buf.extend_from_slice(&shown); }),
+        delta_op(0x05, |w| { w.varint(2); w.varint(6); }),
+    ])));
+    assert_eq!(show.status, 0, "显示子树 delta");
+    let mut shown_ids: Vec<u32> = show.boxes.iter().map(|b| b.id).collect();
+    shown_ids.sort_unstable();
+    assert_eq!(shown_ids, vec![1, 2, 3, 4, 5], "恢复显示后 card 及后代发 changed boxes，祖先 body 恢复");
+    assert!(show.lines.iter().any(|l| l.id == 5 && l.rev == 2 && !l.lines.is_empty()), "恢复行盒 rev 再+1");
+    snap.apply(&show);
+    styles.push((6, shown));
+    nodes[1].style_id = 6;
+    let oracle_shown = oracle_snapshot("cache_display_shown_oracle", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle_shown, "display none show");
+}

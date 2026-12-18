@@ -669,6 +669,9 @@ function f32Key(value) {
   const n = f32Of(value);
   return n === 0 ? "0" : String(n);
 }
+// 收敛说明（R1）：firstLine / transformContainingBlock 没有对应 delta op，
+// 变化只能通过 extraKey 差异强制 Full；内核 Full 只在布局输入逐字段兼容时
+// 才接管旧 subtree_cache（v2.rs cache_compatible），否则丢弃重建。
 function extraKeyOf(node) {
   const source = node || {};
   const tag = String(source.tag == null ? "" : source.tag);
@@ -1713,6 +1716,7 @@ export function createWasmKernel(api, options = {}) {
       }
       const newExtraKey = extraKeyOf(node);
       if (newExtraKey !== oldMeta.extraKey) {
+        // 无对应 delta op（firstLine/transformCB 等）：收敛为同 tree_key Full 自愈。
         needFull = true;
         continue;
       }
