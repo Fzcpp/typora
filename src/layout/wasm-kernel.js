@@ -174,6 +174,15 @@ class ByteWriter {
     this.buf.set(bytes, this.len);
     this.len += bytes.length;
   }
+  appendBytes(bytes) {
+    if (!(bytes instanceof Uint8Array)) {
+      throw new Error("[typora-kernel-v2] appendBytes expects Uint8Array");
+    }
+    if (bytes.length === 0) return;
+    this.ensure(bytes.length);
+    this.buf.set(bytes, this.len);
+    this.len += bytes.length;
+  }
   optVarint(v) {
     if (v == null) {
       this.u8(0);
@@ -1078,9 +1087,10 @@ export function createWasmKernel(api, options = {}) {
       const id = interned && Number.isInteger(interned.textId) ? interned.textId : 0;
       if (id <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
       const key = interned && interned.key != null ? interned.key : (interned && interned.canonicalBytes ? String(interned.canonicalBytes.length) : JSON.stringify(bundle));
+      const bytes = interned && interned.canonicalBytes instanceof Uint8Array ? interned.canonicalBytes : null;
       tree.texts.set(key, id);
       tree.textById.set(id, bundle);
-      return { textId: id, bundleKey: key };
+      return { textId: id, bundleKey: key, bytes };
     }
     const key = JSON.stringify(bundle);
     let id = tree.texts.get(key);
@@ -1089,7 +1099,7 @@ export function createWasmKernel(api, options = {}) {
       tree.texts.set(key, id);
       tree.textById.set(id, bundle);
     }
-    return { textId: id, bundleKey: key };
+    return { textId: id, bundleKey: key, bytes: null };
   }
 
   function resolveInlineId(tree, path) {
@@ -1145,7 +1155,7 @@ export function createWasmKernel(api, options = {}) {
       order: record.order,
       parentPath: node.parent == null ? null : node.parent,
     };
-    return { record, meta };
+    return { record, meta, bytes: interned.bytes };
   }
 
   function buildFullFrame(tree, viewport, detail, frameOptions = {}) {
@@ -1167,7 +1177,7 @@ export function createWasmKernel(api, options = {}) {
         if (firstStyle !== undefined) usedStyles.set(prepared.record.firstLine.styleId, firstStyle);
       }
       const bundle = tree.textById.get(prepared.record.textId);
-      if (bundle !== undefined) usedTexts.set(prepared.record.textId, bundle);
+      if (bundle !== undefined) usedTexts.set(prepared.record.textId, { bundle, bytes: prepared.bytes });
       if (node.parent == null) roots.push(prepared.record.id);
     }
     const frameId = nextFrameId();
@@ -1185,9 +1195,10 @@ export function createWasmKernel(api, options = {}) {
       encodeStyleRecord(w, style, typedStyle);
     }
     w.varint(usedTexts.size);
-    for (const [textId, bundle] of usedTexts) {
+    for (const [textId, item] of usedTexts) {
       w.varint(textId);
-      encodeTextBundle(w, bundle);
+      if (item.bytes) w.appendBytes(item.bytes);
+      else encodeTextBundle(w, item.bundle);
     }
     w.varint(records.length);
     for (const record of records) encodeNodeRecord(w, record);
@@ -1672,11 +1683,11 @@ export function createWasmKernel(api, options = {}) {
       ops.push({ op: OP_UPSERT_STYLE, styleId, style });
       localSentStyles.add(styleId);
     };
-    const ensureTextOp = (textId) => {
+    const ensureTextOp = (textId, bytes = null) => {
       if (localSentTexts.has(textId)) return;
       const bundle = tree.textById.get(textId);
       if (bundle === undefined) throw new Error("[typora-kernel-v2] missing text id " + textId);
-      ops.push({ op: OP_UPSERT_TEXT, textId, bundle });
+      ops.push({ op: OP_UPSERT_TEXT, textId, bundle, bytes: bytes instanceof Uint8Array ? bytes : null });
       localSentTexts.add(textId);
     };
 
@@ -1698,7 +1709,7 @@ export function createWasmKernel(api, options = {}) {
       const prepared = prepareNodePayload(tree, node);
       ensureStyleOp(prepared.record.styleId);
       if (prepared.record.firstLine) ensureStyleOp(prepared.record.firstLine.styleId);
-      ensureTextOp(prepared.record.textId);
+      ensureTextOp(prepared.record.textId, prepared.bytes);
       ops.push({ op: OP_INSERT_NODE, record: prepared.record });
       pendingMeta.set(node.path, prepared.meta);
     }
@@ -1755,7 +1766,7 @@ export function createWasmKernel(api, options = {}) {
           bundleKey = interned.bundleKey;
           if (interned.textId !== oldMeta.bundleId) {
             textId = interned.textId;
-            ensureTextOp(textId);
+            ensureTextOp(textId, interned.bytes);
             ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
           }
         }
@@ -1767,7 +1778,7 @@ export function createWasmKernel(api, options = {}) {
           bundleKey = interned.bundleKey;
           if (interned.textId !== oldMeta.bundleId) {
             textId = interned.textId;
-            ensureTextOp(textId);
+            ensureTextOp(textId, interned.bytes);
             ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
           }
         }
@@ -1861,7 +1872,8 @@ export function createWasmKernel(api, options = {}) {
           encodeStyleRecord(w, op.style, typedStyle);
         } else if (op.op === OP_UPSERT_TEXT) {
           w.varint(op.textId);
-          encodeTextBundle(w, op.bundle);
+          if (op.bytes) w.appendBytes(op.bytes);
+          else encodeTextBundle(w, op.bundle);
         } else {
           throw new Error("[typora-kernel-v2] unsupported delta op " + op.op);
         }
