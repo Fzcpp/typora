@@ -259,6 +259,55 @@ function parseLko2Frame(output) {
   assert.equal(r.pos, output.length, 'LKO2 trailing bytes');
   return { status, frameId, flags, full, stats, removed, boxes, lines };
 }
+function encodeLko2Frame(frame) {
+  const bytes = [];
+  const pushU32 = (value) => {
+    const v = value >>> 0;
+    bytes.push(v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF);
+  };
+  const pushVarint = (value) => {
+    let n = Number(value);
+    if (!Number.isFinite(n) || n < 0) n = 0;
+    do {
+      let b = n % 128;
+      n = Math.floor(n / 128);
+      if (n > 0) b |= 128;
+      bytes.push(b);
+    } while (n > 0);
+  };
+  const pushF32 = (value) => { f32Scratch[0] = Number(value); pushU32(u32Scratch[0]); };
+  bytes.push(0x4c, 0x4b, 0x4f, 0x32);
+  bytes.push(2, 0);
+  bytes.push(frame.status & 0xFF);
+  pushU32(frame.frameId);
+  bytes.push(frame.flags & 0xFF);
+  for (let i = 0; i < 8; i += 1) pushVarint(frame.stats[i] || 0);
+  if (!frame.full) {
+    pushVarint(frame.removed.length);
+    for (const id of frame.removed) pushVarint(id);
+  }
+  pushVarint(frame.boxes.length);
+  for (const box of frame.boxes) {
+    pushVarint(box.id);
+    bytes.push(box.flags & 0xFF);
+    for (const v of box.rect) pushF32(v);
+    for (const v of box.content) pushF32(v);
+  }
+  pushVarint(frame.lines.length);
+  for (const entry of frame.lines) {
+    pushVarint(entry.id);
+    pushU32(entry.rev);
+    pushVarint(entry.items.length);
+    for (const item of entry.items) {
+      pushVarint(item.start);
+      pushVarint(item.end);
+      pushF32(item.x);
+      pushF32(item.width);
+      pushF32(item.baseline);
+    }
+  }
+  return Uint8Array.from(bytes);
+}
 
 function makeHarness() {
   const frames = [];
@@ -339,7 +388,7 @@ test('v2 observer 四类写入口 → 增量 op → 只含变化盒，与 Full o
   const mirror = buildTree();
   const viewport = { width: 800, height: 600 };
   backend.compute(viewport);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   assert.ok(Number.isInteger(tree.body._nodeId) && tree.body._nodeId > 0);
   const staticId = tree.staticBox._nodeId;
   const labelId = tree.label._nodeId;
@@ -1070,6 +1119,181 @@ test('R4 observer trace 阶段计时与 kernel 8 项 stats 全量贯出', () => 
     assert.equal(deltaTrace.fallbackCount, 0);
     assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0);
   } finally {
+    delete globalThis.__typoraLayoutTrace;
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+    TreeMutationObserver.reset();
+  }
+});
+
+// R5 故障演练：注入 691 类 delta missing box state（结构化 decode_invariant）后，
+// backend 清 observer 状态、从 DOM 重建 Full 自愈，warn 限一次，probe.fallbackCount/decodeErrors 计数，
+// 恢复后 live 残留经 snapshot reconcile 清理，后续 delta 正常。
+test('R5 故障演练：delta 缺失 box state 一步自愈并清 live 残留，warn 限一次', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  globalThis.__typoraLayoutTrace = [];
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  let corruptNextDelta = false;
+  const wrapped = {
+    memory: api.memory,
+    alloc: (n) => api.alloc(n),
+    result_ptr: () => api.result_ptr(),
+    layout_len: (p, l) => api.layout_len(p, l),
+    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
+    kernel_step: (p, l) => {
+      const out = api.kernel_step(p, l);
+      if (corruptNextDelta) {
+        const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+        const parsed = parseLko2Frame(output);
+        if (!parsed.full && parsed.status === 0) {
+          corruptNextDelta = false;
+          parsed.boxes = [];
+          const next = encodeLko2Frame(parsed);
+          new Uint8Array(api.memory.buffer, api.result_ptr(), next.length).set(next);
+          return next.length;
+        }
+      }
+      return out;
+    },
+  };
+  const kernel = createWasmKernel(wrapped);
+  const backend = createRustBackend({ kernel, measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver });
+  const tree = buildTree();
+  backend.mount(tree.body);
+  const viewport = { width: 800, height: 600 };
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.map(String).join(' ')); };
+  try {
+    backend.compute(viewport);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0);
+    const extra = new UINode('div');
+    extra.style.display = 'block';
+    extra.style.height = '10px';
+    extra.appendChild(textNode('Z'));
+    tree.hud.appendChild(extra);
+    corruptNextDelta = true;
+    backend.compute(viewport);
+
+    const probe = globalThis.__typoraKernelV2Probe;
+    assert.equal(probe.delta, 1, '损坏的 delta 帧只尝试一次');
+    assert.equal(probe.full, 2, '恢复应从 DOM 重建一帧 Full（同 tree_key/NodeId）');
+    assert.equal(probe.decodeErrors, 1, 'decode invariant 计数 1');
+    assert.equal(probe.fallbackCount, 1, '恢复 fallbackCount 计数 1');
+    assert.equal(probe.resync, 0, '恢复走显式 Full 重建，不计协议 resync');
+    assert.equal(warnings.length, 1, 'warn 限一次');
+    assert.ok(warnings[0].includes('missing box state for live node id'), '告警应说明 decode invariant');
+    const recoveryTraces = globalThis.__typoraLayoutTrace.filter((tr) => tr.recoveryAttempt === 1);
+    assert.equal(recoveryTraces.length, 1, 'trace 应记录 recoveryAttempt=1');
+    assert.equal(recoveryTraces[0].fallbackCount, 1);
+
+    const oracle = buildTree();
+    const oracleExtra = new UINode('div');
+    oracleExtra.style.display = 'block';
+    oracleExtra.style.height = '10px';
+    oracleExtra.appendChild(textNode('Z'));
+    oracle.hud.appendChild(oracleExtra);
+    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    assertSameState(collectState(tree.body), collectState(oracle.body), 'recovery full state');
+
+    // 恢复后普通增量继续工作，且不重复告警/计数。
+    tree.numText.textContent = '99';
+    backend.compute(viewport);
+    assert.equal(warnings.length, 1, '后续 delta 不得重复告警');
+    assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 1);
+    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+    const oracle2 = buildTree();
+    const oracleExtra2 = new UINode('div');
+    oracleExtra2.style.display = 'block';
+    oracleExtra2.style.height = '10px';
+    oracleExtra2.appendChild(textNode('Z'));
+    oracle2.hud.appendChild(oracleExtra2);
+    oracle2.numText.textContent = '99';
+    applyBoxes(oracle2.body, callJson('layout_len', buildRequest(oracle2.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    assertSameState(collectState(tree.body), collectState(oracle2.body), 'delta after recovery');
+  } finally {
+    console.warn = originalWarn;
+    delete globalThis.__typoraLayoutTrace;
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+    TreeMutationObserver.reset();
+  }
+});
+
+test('R5 恢复重试上限：前 2 帧损坏走满 2 次 retry 后仍自愈，decodeErrors=2/fallbackCount=1/warn 一次', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  globalThis.__typoraLayoutTrace = [];
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  let corruptFrames = 0;
+  const wrapped = {
+    memory: api.memory,
+    alloc: (n) => api.alloc(n),
+    result_ptr: () => api.result_ptr(),
+    layout_len: (p, l) => api.layout_len(p, l),
+    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
+    kernel_step: (p, l) => {
+      const out = api.kernel_step(p, l);
+      if (corruptFrames > 0) {
+        const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+        const parsed = parseLko2Frame(output);
+        if (parsed.status === 0) {
+          corruptFrames -= 1;
+          parsed.boxes = [];
+          const next = encodeLko2Frame(parsed);
+          new Uint8Array(api.memory.buffer, api.result_ptr(), next.length).set(next);
+          return next.length;
+        }
+      }
+      return out;
+    },
+  };
+  const kernel = createWasmKernel(wrapped);
+  const backend = createRustBackend({ kernel, measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver });
+  const tree = buildTree();
+  backend.mount(tree.body);
+  const viewport = { width: 800, height: 600 };
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.map(String).join(' ')); };
+  try {
+    backend.compute(viewport);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+    const extra = new UINode('div');
+    extra.style.display = 'block';
+    extra.style.height = '12px';
+    extra.appendChild(textNode('Y'));
+    tree.hud.appendChild(extra);
+    corruptFrames = 2; // delta + retry1 Full 损坏，retry2 Full 放行
+    backend.compute(viewport);
+    const probe = globalThis.__typoraKernelV2Probe;
+    assert.equal(probe.delta, 1);
+    assert.equal(probe.full, 3, 'initial + 2 次 retry Full');
+    assert.equal(probe.decodeErrors, 2, '两次 decode invariant');
+    assert.equal(probe.fallbackCount, 1, '同一轮恢复只计一次 fallbackCount');
+    assert.equal(probe.resync, 0);
+    assert.equal(warnings.length, 1, 'warn 仍限一次');
+    const oracle = buildTree();
+    const oracleExtra = new UINode('div');
+    oracleExtra.style.display = 'block';
+    oracleExtra.style.height = '12px';
+    oracleExtra.appendChild(textNode('Y'));
+    oracle.hud.appendChild(oracleExtra);
+    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    assertSameState(collectState(tree.body), collectState(oracle.body), 'second retry recovered');
+  } finally {
+    console.warn = originalWarn;
     delete globalThis.__typoraLayoutTrace;
     resetGlobals();
     setActiveRules([]);

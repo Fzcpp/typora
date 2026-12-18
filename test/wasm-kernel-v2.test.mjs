@@ -191,13 +191,13 @@ test('__typoraKernelV2=true 走 v2 Full 且与 v1 逐盒一致，探针按约定
   const probeKernel = createWasmKernel(api);
   const second = probeKernel.layout({ ...request, tree: 'js_full_probe' });
   assertResponsesEqual(second, reference, 'v2 full probe');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
 
   delete globalThis.__typoraKernelV2Probe;
   globalThis.__typoraKernelV2Probe = true;
   const trueProbeKernel = createWasmKernel(api);
   trueProbeKernel.layout({ ...request, tree: 'js_full_probe_true' });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   resetGlobals();
 });
 
@@ -335,7 +335,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
     assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
   };
   step('init', null);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 8, fallbackCount: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 8, fallbackCount: 0, decodeErrors: 0 });
 
   corruptMode = 1;
   step('retry once', (a, b) => {
@@ -344,7 +344,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
       tree.labelText.textContent = 'HELLO';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 2, delta: 1, resync: 1, protocol_error: 1, sigVisits: 16, fallbackCount: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 2, delta: 1, resync: 1, protocol_error: 1, sigVisits: 16, fallbackCount: 0, decodeErrors: 0 });
 
   corruptMode = 2;
   step('fallback v1', (a, b) => {
@@ -353,7 +353,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
       tree.labelText.textContent = 'WORLD';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 24, fallbackCount: 1 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 24, fallbackCount: 1, decodeErrors: 0 });
 
   corruptMode = 0;
   step('after fallback stays v1', (a, b) => {
@@ -362,7 +362,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
       tree.labelText.textContent = 'AGAIN';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 32, fallbackCount: 1 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 32, fallbackCount: 1, decodeErrors: 0 });
   resetGlobals();
 });
 
@@ -393,7 +393,7 @@ test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
   const readded = kernel.layout(readdedRequest);
   const v1Readded = callJson('layout_len', { ...requestA });
   assertResponsesEqual(readded, v1Readded, 'readded full');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 4, full: 4, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 4, full: 4, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   resetGlobals();
 });
 test('v2 Delta 稀疏响应：只物化 changed/removed，不再回传整棵 nodes', () => {
@@ -471,5 +471,89 @@ test('decodedToResponse 不变量错误走 R5 结构化通道，不落入 v1 fal
   assert.equal(error.code, 'V2_DECODE_INVARIANT');
   assert.equal(error.needsFullRebuild, true);
   assert.equal(v1FallbackCalls, 0, '结构化错误不得落入 v1 fallback');
+  resetGlobals();
+});
+
+test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta 计 materializeMs，decode 错误计 decodeErrors', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  const viewport = { width: 800, height: 600 };
+  const kernel = createWasmKernel(api);
+  const tree = buildHudTree();
+  const request = buildRequest(tree.body, viewport, measureOptions);
+  const full = kernel.layout({ ...request, tree: 'r5_timing_sparse' });
+  assert.equal(full.nodes.length, request.nodes.length);
+  tree.num.style = { ...tree.num.style, marginTop: '12px' };
+  const nextRequest = buildRequest(tree.body, viewport, measureOptions);
+  const okDetail = {};
+  const delta = kernel.layoutDelta({
+    tree: 'r5_timing_sparse', viewport, reset: false, remove: [], upsert: nextRequest.nodes,
+  }, okDetail);
+  assert.equal(delta.delta, true, '须拿到 canonical R3 稀疏 Delta 响应');
+  assert.ok(Array.isArray(delta.removed) && Array.isArray(delta.nodes), '响应字段为 canonical delta/removed');
+  assert.ok(delta.nodes.length >= 1 && delta.nodes.length < full.nodes.length, '稀疏响应只含 changed 节点');
+  assert.equal(typeof okDetail.materializeMs, 'number', '成功稀疏帧必须经 decodedToResponseTimed 记录 materializeMs');
+  assert.ok(okDetail.materializeMs >= 0);
+  assert.equal(okDetail.decodeErrors, undefined, '成功帧不得增加 decodeErrors');
+  assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 0);
+
+  let corruptNextDelta = true;
+  let v1FallbackCalls = 0;
+  const wrapped = {
+    memory: api.memory,
+    alloc: (...args) => api.alloc(...args),
+    result_ptr: () => api.result_ptr(),
+    layout_len: (...args) => { v1FallbackCalls += 1; return api.layout_len(...args); },
+    layout_delta_len: (...args) => api.layout_delta_len(...args),
+    kernel_step: (pointer, length) => {
+      const out = api.kernel_step(pointer, length);
+      if (corruptNextDelta) {
+        const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+        if ((view[11] & 1) === 0 && view[6] === 0) {
+          corruptNextDelta = false;
+          let pos = 12; // magic4 + version2 + status1 + frameId4 + flags1
+          const readVarint = () => {
+            let value = 0;
+            let shift = 0;
+            while (pos < view.length) {
+              const byte = view[pos++];
+              value |= (byte & 0x7F) << shift;
+              if ((byte & 0x80) === 0) break;
+              shift += 7;
+            }
+            return value >>> 0;
+          };
+          for (let index = 0; index < 8; index += 1) readVarint(); // stats
+          const removedCount = readVarint();
+          for (let index = 0; index < removedCount; index += 1) readVarint();
+          const boxCount = readVarint();
+          if (boxCount > 0) view[pos] = 0; // 首个 changed box id -> 未知 id 0
+        }
+      }
+      return out;
+    },
+  };
+  const errorTree = buildHudTree();
+  const errorKernel = createWasmKernel(wrapped);
+  const errorRequest = buildRequest(errorTree.body, viewport, measureOptions);
+  errorKernel.layout({ ...errorRequest, tree: 'r5_timing_error' });
+  errorTree.num.style = { ...errorTree.num.style, marginTop: '12px' };
+  const errorNext = buildRequest(errorTree.body, viewport, measureOptions);
+  const errorDetail = {};
+  let caught = null;
+  try {
+    errorKernel.layoutDelta({
+      tree: 'r5_timing_error', viewport, reset: false, remove: [], upsert: errorNext.nodes,
+    }, errorDetail);
+  } catch (error) { caught = error; }
+  assert.ok(caught, '损坏的稀疏 Delta 必须抛结构化错误');
+  assert.equal(caught.kind, 'decode_invariant');
+  assert.equal(caught.code, 'V2_DECODE_INVARIANT');
+  assert.equal(caught.needsFullRebuild, true);
+  assert.equal(errorDetail.decodeErrors, 1, '计时包装须在 decode_invariant 时计 decodeErrors');
+  assert.equal(typeof errorDetail.materializeMs, 'number', '错误帧 finally 也须记录 materializeMs');
+  assert.equal(v1FallbackCalls, 0, '结构化错误不得落入 v1 fallback');
+  assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 1);
   resetGlobals();
 });
