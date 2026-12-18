@@ -276,11 +276,19 @@ export function createPrewarm(options = {}) {
     p2SkippedStyles: [],
     stageMs: {},
     v2: {
-      interface: 'pending-step2b',
+      interface: 'step2c-warm-template',
       frameFlags: { FRAME_WARM_TEMPLATE: PREWARM_V2.FRAME_WARM_TEMPLATE, FRAME_DISABLE_TEMPLATE: PREWARM_V2.FRAME_DISABLE_TEMPLATE },
       templateMarkOp: PREWARM_V2.TEMPLATE_MARK_OP,
       reservedOp: PREWARM_V2.RESERVED_OP,
       states: 0,
+      templateWarmed: 0,
+      templateSkipped: 0,
+      templatePending: 0,
+      templateEntries: 0,
+      templateBytes: 0,
+      templateHits: 0,
+      templateMisses: 0,
+      skippedReasons: {},
     },
   };
   globalThis.__typoraPrewarmState = state;
@@ -832,8 +840,41 @@ export function createPrewarm(options = {}) {
         entries.push({ styleRef: extra.styleRef, text: extra.sample });
       }
       if (options.v2Adapter && typeof options.v2Adapter.warmTemplateState === 'function') {
-        options.v2Adapter.warmTemplateState({ id: st && st.id, viewport: st && st.viewport, templateId: item.stateIndex + 1 }, entries, stylesFor);
-        state.layoutStatesWarmed += 1;
+        const template = st && st.snapshot && st.snapshot.template && st.snapshot.template.root ? st.snapshot.template : null;
+        const stateArg = {
+          id: st && st.id,
+          viewport: st && st.viewport,
+          templateId: item.stateIndex + 1,
+          stateIndex: item.stateIndex,
+          rootSelector: st && st.snapshot ? st.snapshot.rootSelector || null : null,
+          template,
+          hasTemplate: !!template,
+          markCount: template && Array.isArray(template.marks) ? template.marks.length : 0,
+        };
+        const res = options.v2Adapter.warmTemplateState(stateArg, entries, stylesFor);
+        if (res && res.ok === true) {
+          state.layoutStatesWarmed += 1;
+          state.v2.templateWarmed += 1;
+          const entriesCount = Number(res.templateEntries) || 0;
+          const bytes = Number(res.templateBytes) || 0;
+          if (entriesCount > state.v2.templateEntries) state.v2.templateEntries = entriesCount;
+          if (bytes > state.v2.templateBytes) state.v2.templateBytes = bytes;
+          if (Number.isFinite(Number(res.templateHits))) state.v2.templateHits += Number(res.templateHits) || 0;
+          if (Number.isFinite(Number(res.templateMisses))) state.v2.templateMisses += Number(res.templateMisses) || 0;
+        } else if (res && res.skipped) {
+          state.v2.templateSkipped += 1;
+          state.v2.skippedReasons[res.skipped] = (state.v2.skippedReasons[res.skipped] || 0) + 1;
+          if (res.pending === true) state.v2.templatePending += 1;
+        } else if (res && res.ok === false) {
+          state.v2.templateSkipped += 1;
+          const reason = res.error ? 'error' : 'skipped';
+          state.v2.skippedReasons[reason] = (state.v2.skippedReasons[reason] || 0) + 1;
+          if (res.error && state.errors.length < 30) state.errors.push(String(res.error));
+        } else {
+          // 兼容旧测试替身：未返回结果按成功计数。
+          state.layoutStatesWarmed += 1;
+          state.v2.templateWarmed += 1;
+        }
       }
       return;
     }
@@ -1037,15 +1078,20 @@ export function createPrewarm(options = {}) {
       constants: PREWARM_V2,
       buildTemplatePlan() {
         if (!manifest) return [];
-        return manifest.states.map((st, idx) => ({
-          templateId: idx + 1,
-          id: st && st.id ? String(st.id) : ('state-' + idx),
-          viewport: st && st.viewport ? st.viewport : null,
-          rootSelector: st && st.snapshot ? st.snapshot.rootSelector || null : null,
-          textCount: toArray(st && st.texts).length,
-          frameFlags: PREWARM_V2.FRAME_WARM_TEMPLATE,
-          templateMarkOp: PREWARM_V2.TEMPLATE_MARK_OP,
-        }));
+        return manifest.states.map((st, idx) => {
+          const template = st && st.snapshot && st.snapshot.template ? st.snapshot.template : null;
+          return {
+            templateId: idx + 1,
+            id: st && st.id ? String(st.id) : ('state-' + idx),
+            viewport: st && st.viewport ? st.viewport : null,
+            rootSelector: st && st.snapshot ? st.snapshot.rootSelector || null : null,
+            textCount: toArray(st && st.texts).length,
+            hasTemplate: !!(template && template.root),
+            templateMarkCount: template && Array.isArray(template.marks) ? template.marks.length : 0,
+            frameFlags: PREWARM_V2.FRAME_WARM_TEMPLATE,
+            templateMarkOp: PREWARM_V2.TEMPLATE_MARK_OP,
+          };
+        });
       },
     },
   };

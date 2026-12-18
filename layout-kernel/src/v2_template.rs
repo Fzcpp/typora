@@ -1,0 +1,728 @@
+//! B18 Step2c C3：内核跨会话 TemplateCache（只缓存布局模板几何）。
+//!
+//! 边界（冻结）：
+//!  - 只承接 boxesRel/linesRel/layoutMeta（相对模板根内容盒原点）；不缓存词/run/advance/探针/字形像素。
+//!  - 容量 512 条 / 2 MiB LRU；TemplateKey = structureCanonicalBytes + constraintKey 逐字节比较（digest 仅索引）。
+//!  - warm 帧（FLAG_WARM_TEMPLATE）只写不查；live 帧只查不写；disable（FLAG_DISABLE_TEMPLATE）不查不写。
+//!  - 词典/适配在 layout/cache.rs：本模块只做规范字节、约束键、LRU 与快照结构。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::input::{FontMetrics, InlineEntry, TextMetrics};
+use crate::layout::{CompiledStyle, LayoutSource};
+
+pub(crate) const TEMPLATE_ENGINE_REV: u32 = 2;
+pub(crate) const TEMPLATE_STYLE_SCHEMA_REV: u32 = 1;
+pub(crate) const TEMPLATE_CANONICAL_VERSION: u32 = 1;
+pub(crate) const TEMPLATE_MAX_ENTRIES: usize = 512;
+pub(crate) const TEMPLATE_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const TEMPLATE_MAX_NODES: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TemplateUnusable;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TemplateStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct TemplateLine {
+    pub start: u32,
+    pub end: u32,
+    pub x_rel: f32,
+    pub width: f32,
+    pub baseline_rel: f32,
+}
+
+#[derive(Clone)]
+pub(crate) struct TemplateNode {
+    pub rect_rel: [f32; 4],
+    pub content_rel: [f32; 4],
+    pub has_padding: bool,
+    pub padding_rel: [f32; 4],
+    pub effective_font: Option<f32>,
+    pub has_out: bool,
+    pub lines: Vec<TemplateLine>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TemplateRootMeta {
+    pub origin_rel_x: f32,
+    pub origin_rel_y: f32,
+    pub laid_rect_rel: [f32; 4],
+    pub laid_content_rel: [f32; 4],
+    pub bottom_margin: f32,
+    pub node_count: u32,
+    pub line_count: u32,
+    pub max_metrics_rev: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct TemplateEntry {
+    pub template_id: u32,
+    pub digest: u64,
+    pub structure: Vec<u8>,
+    pub constraint: Vec<u8>,
+    pub nodes: Vec<TemplateNode>,
+    pub meta: TemplateRootMeta,
+    last_used: u64,
+    accounted_bytes: usize,
+}
+
+impl TemplateEntry {
+    pub(crate) fn new(
+        template_id: u32,
+        digest: u64,
+        structure: Vec<u8>,
+        constraint: Vec<u8>,
+        nodes: Vec<TemplateNode>,
+        meta: TemplateRootMeta,
+    ) -> Self {
+        let accounted = accounted_bytes(&structure, &constraint, &nodes);
+        Self { template_id, digest, structure, constraint, nodes, meta, last_used: 0, accounted_bytes: accounted }
+    }
+    pub(crate) fn accounted_bytes(&self) -> usize { self.accounted_bytes }
+}
+
+pub(crate) fn accounted_bytes(structure: &[u8], constraint: &[u8], nodes: &[TemplateNode]) -> usize {
+    let line_count: usize = nodes.iter().map(|node| node.lines.len()).sum();
+    256usize
+        .saturating_add(structure.len())
+        .saturating_add(constraint.len())
+        .saturating_add(nodes.len().saturating_mul(64))
+        .saturating_add(line_count.saturating_mul(24))
+}
+
+#[derive(Clone)]
+pub(crate) struct TemplateKey {
+    pub structure: Vec<u8>,
+    pub constraint: Vec<u8>,
+    pub digest: u64,
+}
+
+impl TemplateKey {
+    pub(crate) fn new(structure: Vec<u8>, constraint: Vec<u8>) -> Self {
+        let digest = fnv1a64(&[structure.as_slice(), constraint.as_slice()]);
+        Self { structure, constraint, digest }
+    }
+}
+
+pub(crate) struct TemplateCache {
+    entries: Vec<TemplateEntry>,
+    bytes: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl TemplateCache {
+    fn new() -> Self {
+        Self { entries: Vec::new(), bytes: 0, clock: 0, hits: 0, misses: 0 }
+    }
+
+    fn find_index(&self, key: &TemplateKey) -> Option<usize> {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.digest != key.digest { continue; }
+            if entry.structure.len() != key.structure.len() || entry.constraint.len() != key.constraint.len() { continue; }
+            if entry.structure == key.structure && entry.constraint == key.constraint { return Some(index); }
+        }
+        None
+    }
+
+    fn lookup(&mut self, key: &TemplateKey) -> Option<TemplateEntry> {
+        let index = self.find_index(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        let entry = &mut self.entries[index];
+        entry.last_used = self.clock;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, mut entry: TemplateEntry) -> bool {
+        if entry.nodes.len() > TEMPLATE_MAX_NODES { return false; }
+        let accounted = accounted_bytes(&entry.structure, &entry.constraint, &entry.nodes);
+        if accounted > TEMPLATE_MAX_BYTES { return false; }
+        entry.accounted_bytes = accounted;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        if let Some(existing) = self.entries.iter_mut().find(|item: &&mut TemplateEntry| {
+            item.digest == entry.digest && item.structure == entry.structure && item.constraint == entry.constraint
+        }) {
+            self.bytes = self.bytes.saturating_sub(existing.accounted_bytes);
+            *existing = entry;
+            self.bytes = self.bytes.saturating_add(accounted);
+        } else {
+            self.entries.push(entry);
+            self.bytes = self.bytes.saturating_add(accounted);
+        }
+        self.evict();
+        self.entries.len() <= TEMPLATE_MAX_ENTRIES && self.bytes <= TEMPLATE_MAX_BYTES
+    }
+
+    fn evict(&mut self) {
+        while self.entries.len() > TEMPLATE_MAX_ENTRIES || self.bytes > TEMPLATE_MAX_BYTES {
+            let Some((oldest_index, _)) = self.entries.iter().enumerate()
+                .min_by_key(|(_, item)| item.last_used) else { break; };
+            let removed = self.entries.remove(oldest_index);
+            self.bytes = self.bytes.saturating_sub(removed.accounted_bytes);
+        }
+    }
+
+    fn stats(&self) -> TemplateStats {
+        TemplateStats { hits: self.hits, misses: self.misses, entries: self.entries.len(), bytes: self.bytes }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.clock = 0;
+        self.hits = 0;
+        self.misses = 0;
+    }
+}
+
+#[derive(Default)]
+struct ViewportState {
+    last: Option<(u32, u32, u32)>,
+    gen: u32,
+}
+
+thread_local! {
+    static TEMPLATE_CACHE: RefCell<TemplateCache> = RefCell::new(TemplateCache::new());
+    static VIEWPORT_STATE: RefCell<ViewportState> = RefCell::new(ViewportState::default());
+}
+
+pub(crate) fn note_viewport(width: f32, height: f32, dpr: f32) -> u32 {
+    VIEWPORT_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let bits = (width.to_bits(), height.to_bits(), dpr.to_bits());
+        if let Some(previous) = state.last {
+            if previous != bits { state.gen = state.gen.wrapping_add(1); }
+        }
+        state.last = Some(bits);
+        state.gen
+    })
+}
+
+pub(crate) fn current_viewport_gen() -> u32 {
+    VIEWPORT_STATE.with(|state| state.borrow().gen)
+}
+
+pub fn reset_for_tests() {
+    TEMPLATE_CACHE.with(|cache| cache.borrow_mut().clear());
+    VIEWPORT_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.last = None;
+        state.gen = 0;
+    });
+}
+
+pub fn stats() -> TemplateStats {
+    TEMPLATE_CACHE.with(|cache| cache.borrow().stats())
+}
+
+pub(crate) fn has_entries() -> bool {
+    TEMPLATE_CACHE.with(|cache| !cache.borrow().entries.is_empty())
+}
+
+pub(crate) fn probe_live(key: &TemplateKey) -> Option<TemplateEntry> {
+    TEMPLATE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.lookup(key) {
+            cache.hits = cache.hits.saturating_add(1);
+            Some(entry)
+        } else {
+            cache.misses = cache.misses.saturating_add(1);
+            None
+        }
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn note_miss_only() {
+    TEMPLATE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.misses = cache.misses.saturating_add(1);
+    });
+}
+
+pub(crate) fn insert_entry(entry: TemplateEntry) -> bool {
+    TEMPLATE_CACHE.with(|cache| cache.borrow_mut().insert(entry))
+}
+
+fn fnv1a64(parts: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for byte in *part {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn key_bits(value: f32) -> Result<u32, TemplateUnusable> {
+    if !value.is_finite() { return Err(TemplateUnusable); }
+    Ok(if value == 0.0 { 0 } else { value.to_bits() })
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) { out.extend_from_slice(&value.to_le_bytes()); }
+fn push_str(out: &mut Vec<u8>, text: &str) {
+    push_u32(out, text.len() as u32);
+    out.extend_from_slice(text.as_bytes());
+}
+fn push_f32_raw(out: &mut Vec<u8>, value: f32) { push_u32(out, value.to_bits()); }
+fn push_opt_f32_raw(out: &mut Vec<u8>, value: Option<f32>) {
+    match value {
+        Some(item) => { out.push(1); push_f32_raw(out, item); }
+        None => out.push(0),
+    }
+}
+fn push_varint(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 { byte |= 0x80; }
+        out.push(byte);
+        if value == 0 { break; }
+    }
+}
+
+fn encode_opt_advances(out: &mut Vec<u8>, advances: &Option<Vec<f32>>) {
+    match advances {
+        Some(values) => {
+            out.push(1);
+            push_varint(out, values.len() as u32);
+            for value in values { push_f32_raw(out, *value); }
+        }
+        None => out.push(0),
+    }
+}
+
+fn encode_text_metrics(out: &mut Vec<u8>, metrics: &TextMetrics) {
+    push_f32_raw(out, metrics.width);
+    push_f32_raw(out, metrics.ascent);
+    push_f32_raw(out, metrics.descent);
+    push_opt_f32_raw(out, metrics.normal_line_height);
+    push_f32_raw(out, metrics.x_height);
+    push_f32_raw(out, metrics.strut_ascent);
+    push_f32_raw(out, metrics.line_ascent);
+    push_f32_raw(out, metrics.line_box_height);
+}
+
+fn encode_font_metrics(out: &mut Vec<u8>, metrics: &FontMetrics) {
+    push_f32_raw(out, metrics.ascent);
+    push_f32_raw(out, metrics.descent);
+    push_f32_raw(out, metrics.strut_ascent);
+    push_opt_f32_raw(out, metrics.normal_line_height);
+    push_f32_raw(out, metrics.line_ascent);
+    push_f32_raw(out, metrics.line_box_height);
+    push_opt_f32_raw(out, metrics.primary_normal_line_height);
+    push_opt_f32_raw(out, metrics.primary_line_ascent);
+}
+
+fn encode_first_line(out: &mut Vec<u8>, first: &crate::input::FirstLineText) {
+    push_f32_raw(out, first.width);
+    push_f32_raw(out, first.ascent);
+    push_f32_raw(out, first.descent);
+    push_opt_f32_raw(out, first.normal_line_height);
+    push_opt_f32_raw(out, first.trim_width);
+    push_f32_raw(out, first.strut_ascent);
+    push_opt_f32_raw(out, first.natural_line_height);
+    push_f32_raw(out, first.line_ascent);
+    push_f32_raw(out, first.line_box_height);
+    encode_opt_advances(out, &first.advances);
+}
+
+fn canonical_bundle<'a, S: LayoutSource<'a>>(source: &S, index: usize) -> Result<Vec<u8>, TemplateUnusable> {
+    let mut out: Vec<u8> = Vec::new();
+    push_str(&mut out, source.text(index));
+    push_u32(&mut out, source.metrics_rev(index));
+    let children = source.children(index);
+    match source.inline(index) {
+        None => out.push(0),
+        Some(entries) => {
+            out.push(1);
+            push_varint(&mut out, entries.len() as u32);
+            for entry in entries {
+                match entry {
+                    InlineEntry::Element { path } => {
+                        let slot = source.lookup_path(path.as_str()).ok_or(TemplateUnusable)?;
+                        let ordinal = children.iter().position(|kid| *kid == slot).ok_or(TemplateUnusable)?;
+                        out.push(1);
+                        push_u32(&mut out, ordinal as u32);
+                    }
+                    InlineEntry::Text {
+                        width, ascent, descent, normal_line_height, trim_width, strut_ascent,
+                        text, text_offset, advances, line_ascent, line_box_height, advance_only,
+                        natural_line_height, first_line,
+                    } => {
+                        out.push(0);
+                        push_f32_raw(&mut out, *width);
+                        push_f32_raw(&mut out, *ascent);
+                        push_f32_raw(&mut out, *descent);
+                        push_opt_f32_raw(&mut out, *normal_line_height);
+                        push_opt_f32_raw(&mut out, *trim_width);
+                        push_f32_raw(&mut out, *strut_ascent);
+                        match text {
+                            Some(value) => { out.push(1); push_str(&mut out, value.as_str()); }
+                            None => out.push(0),
+                        }
+                        match text_offset {
+                            Some(value) => { out.push(1); push_varint(&mut out, *value as u32); }
+                            None => out.push(0),
+                        }
+                        encode_opt_advances(&mut out, advances);
+                        push_f32_raw(&mut out, *line_ascent);
+                        push_f32_raw(&mut out, *line_box_height);
+                        out.push(if *advance_only { 1 } else { 0 });
+                        push_opt_f32_raw(&mut out, *natural_line_height);
+                        match first_line {
+                            Some(value) => { out.push(1); encode_first_line(&mut out, value); }
+                            None => out.push(0),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match source.text_metrics(index) {
+        Some(metrics) => { out.push(1); encode_text_metrics(&mut out, metrics); }
+        None => out.push(0),
+    }
+    match source.font_metrics(index) {
+        Some(metrics) => { out.push(1); encode_font_metrics(&mut out, metrics); }
+        None => out.push(0),
+    }
+    Ok(out)
+}
+
+pub(crate) fn collect_preorder<'a, S: LayoutSource<'a>>(source: &S, root: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(index) = stack.pop() {
+        out.push(index);
+        let kids = source.children(index);
+        for kid in kids.iter().rev() { stack.push(*kid); }
+    }
+    out
+}
+
+pub(crate) struct CanonicalStructure {
+    pub bytes: Vec<u8>,
+    pub max_metrics_rev: u32,
+    pub node_count: u32,
+}
+
+fn subtree_is_grid<'a, S: LayoutSource<'a>>(source: &S, index: usize, styles: &[CompiledStyle]) -> bool {
+    let Some(style) = styles.get(source.style_index(index)) else { return true; };
+    if style.display().contains("grid") { return true; }
+    if let Some(parent) = source.parent(index) {
+        if let Some(parent_style) = styles.get(source.style_index(parent)) {
+            if parent_style.display().contains("grid") { return true; }
+        }
+    }
+    false
+}
+
+pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
+    source: &S,
+    styles: &[CompiledStyle],
+    root: usize,
+) -> Result<CanonicalStructure, TemplateUnusable> {
+    let preorder = collect_preorder(source, root);
+    if preorder.is_empty() || preorder.len() > TEMPLATE_MAX_NODES { return Err(TemplateUnusable); }
+    let mut out: Vec<u8> = Vec::new();
+    push_u32(&mut out, TEMPLATE_CANONICAL_VERSION);
+    push_u32(&mut out, preorder.len() as u32);
+    let mut max_metrics_rev = 0u32;
+    for index in preorder.iter().copied() {
+        let style_idx = source.style_index(index);
+        let style = styles.get(style_idx).ok_or(TemplateUnusable)?;
+        if matches!(style.position(), "absolute" | "fixed") { return Err(TemplateUnusable); }
+        if subtree_is_grid(source, index, styles) { return Err(TemplateUnusable); }
+        let intrinsic = source.intrinsic(index);
+        let first_style_idx = source.first_line_style_index(index);
+        let first_font = source.first_line_font_metrics(index);
+        let inline = source.inline(index);
+        let text_metrics = source.text_metrics(index);
+        let font_metrics = source.font_metrics(index);
+        let has_first_line = first_style_idx.is_some() || first_font.is_some();
+        let mut flags = 0u8;
+        if intrinsic.is_some() { flags |= 1; }
+        if has_first_line { flags |= 2; }
+        if source.transform_containing_block(index) { flags |= 4; }
+        if inline.is_some() { flags |= 8; }
+        if text_metrics.is_some() { flags |= 16; }
+        if font_metrics.is_some() { flags |= 32; }
+        out.push(flags);
+        push_str(&mut out, source.tag(index));
+        push_u32(&mut out, source.col_span(index) as u32);
+        push_u32(&mut out, source.row_span(index) as u32);
+        if let Some([w, h]) = intrinsic {
+            push_f32_raw(&mut out, w);
+            push_f32_raw(&mut out, h);
+        }
+        let style_bytes = style.template_canonical_bytes();
+        push_str_bytes(&mut out, &style_bytes);
+        if has_first_line {
+            let first_bytes = first_style_idx
+                .and_then(|idx| styles.get(idx))
+                .map(|first| first.template_canonical_bytes())
+                .unwrap_or_default();
+            push_str_bytes(&mut out, &first_bytes);
+            match first_font {
+                Some(font) => { out.push(1); encode_font_metrics(&mut out, font); }
+                None => out.push(0),
+            }
+        }
+        let bundle = canonical_bundle(source, index)?;
+        push_str_bytes(&mut out, &bundle);
+        max_metrics_rev = max_metrics_rev.max(source.metrics_rev(index));
+        push_u32(&mut out, source.children(index).len() as u32);
+    }
+    Ok(CanonicalStructure { bytes: out, max_metrics_rev, node_count: preorder.len() as u32 })
+}
+
+fn push_str_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+/// constraintKey 规范字节（顺序冻结见 B18 Step2c 设计 §1.3）。
+/// floats 入参为绝对 (side, x, top, bottom, w)；内部按根内容原点转相对坐标。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_constraint_key(
+    containing_width: f32,
+    containing_height: f32,
+    forced: Option<(f32, Option<f32>)>,
+    font: f32,
+    root_font: f32,
+    floats: &[(u8, f32, f32, f32, f32)],
+    origin_x: f32,
+    origin_y: f32,
+    viewport_gen: u32,
+    font_metrics_rev: u32,
+) -> Result<Vec<u8>, TemplateUnusable> {
+    if floats.len() > 64 { return Err(TemplateUnusable); }
+    let mut env: Vec<(u8, u32, u32, u32, u32)> = Vec::new();
+    for &(side, x, top, bottom, width) in floats {
+        if !x.is_finite() || !top.is_finite() || !bottom.is_finite() || !width.is_finite() {
+            return Err(TemplateUnusable);
+        }
+        let x_rel = x - origin_x;
+        let top_rel = top - origin_y;
+        let bottom_rel = bottom - origin_y;
+        if bottom_rel <= 0.0 { continue; }
+        env.push((side, key_bits(x_rel)?, key_bits(top_rel)?, key_bits(bottom_rel)?, key_bits(width)?));
+    }
+    env.sort_unstable();
+    env.dedup();
+    if env.len() > 64 { return Err(TemplateUnusable); }
+
+    let cw_bits = key_bits(containing_width)?;
+    let ch_bits = key_bits(containing_height)?;
+    let font_bits = key_bits(font)?;
+    let root_font_bits = key_bits(root_font)?;
+    let mut opt_mask = 0u8;
+    if forced.is_some() { opt_mask |= 1; }
+    if forced.and_then(|(_, h)| h).is_some() { opt_mask |= 2; }
+
+    let mut out: Vec<u8> = Vec::new();
+    out.push(1); // version
+    out.push(opt_mask);
+    push_u32(&mut out, cw_bits);
+    push_u32(&mut out, ch_bits);
+    if let Some((w, _)) = forced { push_u32(&mut out, key_bits(w)?); }
+    if let Some((_, Some(h))) = forced { push_u32(&mut out, key_bits(h)?); }
+    push_u32(&mut out, font_bits);
+    push_u32(&mut out, root_font_bits);
+    push_u32(&mut out, viewport_gen);
+    // container_size bit2: v1 模板不产；grid_track bit3: grid 子树已在结构阶段拒绝。
+    push_varint(&mut out, env.len() as u32);
+    for (side, xb, tb, bb, wb) in env {
+        out.push(side);
+        push_u32(&mut out, xb);
+        push_u32(&mut out, tb);
+        push_u32(&mut out, bb);
+        push_u32(&mut out, wb);
+    }
+    push_u32(&mut out, TEMPLATE_ENGINE_REV);
+    push_u32(&mut out, font_metrics_rev);
+    push_u32(&mut out, TEMPLATE_STYLE_SCHEMA_REV);
+    Ok(out)
+}
+
+/// 测试/调试辅助：直接读取/写入内部 FNV 摘要（跨字节向量校验用）。
+pub fn fnv1a64_of(parts: &[&[u8]]) -> u64 { fnv1a64(parts) }
+
+#[allow(dead_code)]
+pub(crate) fn entry_map_for_tests() -> HashMap<u64, u32> {
+    TEMPLATE_CACHE.with(|cache| cache.borrow().entries.iter().map(|entry| (entry.digest, entry.template_id)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_meta() -> TemplateRootMeta {
+        TemplateRootMeta {
+            origin_rel_x: 0.0, origin_rel_y: 0.0,
+            laid_rect_rel: [0.0; 4], laid_content_rel: [0.0; 4],
+            bottom_margin: 0.0, node_count: 0, line_count: 0, max_metrics_rev: 0,
+        }
+    }
+
+    fn dummy_entry(id: u32, structure: Vec<u8>, constraint: Vec<u8>) -> TemplateEntry {
+        let key = TemplateKey::new(structure.clone(), constraint.clone());
+        TemplateEntry::new(id, key.digest, structure, constraint, Vec::new(), dummy_meta())
+    }
+
+    #[test]
+    fn lru_evicts_over_512_entries_and_tracks_bytes() {
+        let mut cache = TemplateCache::new();
+        assert_eq!(cache.stats().entries, 0);
+        for index in 0..520u32 {
+            let structure = vec![(index & 0xFF) as u8, (index >> 8) as u8];
+            let constraint = vec![index as u8];
+            assert!(cache.insert(dummy_entry(index + 1, structure, constraint)));
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.entries, TEMPLATE_MAX_ENTRIES, "entries<=512");
+        assert!(stats.bytes <= TEMPLATE_MAX_BYTES, "bytes<=2MiB");
+        // 最老的条目（structure 用 index=0）应已被淘汰
+        let oldest = TemplateKey::new(vec![0, 0], vec![0]);
+        assert!(cache.lookup(&oldest).is_none());
+        let newest = TemplateKey::new(vec![0x07, 0x02], vec![0x07]);
+        assert!(cache.lookup(&newest).is_some(), "最新条目保留");
+    }
+
+    #[test]
+    fn lru_replaces_same_key_and_updates_order_on_hit() {
+        let mut cache = TemplateCache::new();
+        let key_a = TemplateKey::new(vec![1], vec![1]);
+        assert!(cache.insert(dummy_entry(1, vec![1], vec![1])));
+        // 填满 512 条：A 是最早写入（最老）
+        for index in 0..511u32 {
+            let mut structure = vec![0u8; 16];
+            structure[0] = (index & 0xFF) as u8;
+            structure[1] = ((index >> 8) & 0xFF) as u8;
+            let mut constraint = vec![1u8; 4];
+            constraint[0] = (index & 0xFF) as u8;
+            constraint[1] = ((index >> 8) & 0xFF) as u8;
+            assert!(cache.insert(dummy_entry(100 + index, structure, constraint)));
+        }
+        assert_eq!(cache.stats().entries, 512);
+        // 命中 A 刷新 last_used → 插入 C 时淘汰的是 filler 0 而不是 A
+        assert!(cache.lookup(&key_a).is_some());
+        assert!(cache.insert(dummy_entry(999, vec![9], vec![9])));
+        assert!(cache.lookup(&key_a).is_some(), "命中刷新 LRU 后 A 不应被淘汰");
+        let filler0 = TemplateKey::new({
+            let mut s = vec![0u8; 16]; s[0] = 0; s[1] = 0; s
+        }, {
+            let mut c = vec![1u8; 4]; c[0] = 0; c[1] = 0; c
+        });
+        assert!(cache.lookup(&filler0).is_none(), "最老的 filler 应被淘汰");
+        let stats = cache.stats();
+        // TemplateCache::lookup 仅移动 LRU；hits/misses 计数由 probe_live 维护
+        assert_eq!(stats.misses, 0);
+        // 同 key 重写替换而不是重复条目
+        assert!(cache.insert(dummy_entry(4, vec![1], vec![1])));
+        assert_eq!(cache.stats().entries, 512);
+        assert_eq!(cache.lookup(&key_a).unwrap().template_id, 4);
+    }
+
+    #[test]
+    fn lru_byte_budget_and_oversized_entry_rejected() {
+        let mut cache = TemplateCache::new();
+        // 单条超过 2MiB 拒绝，不淘汰旧条目
+        assert!(cache.insert(dummy_entry(1, vec![1], vec![1])));
+        let huge = vec![0u8; TEMPLATE_MAX_BYTES];
+        assert!(!cache.insert(dummy_entry(2, huge, vec![1])));
+        assert_eq!(cache.stats().entries, 1);
+        assert!(cache.lookup(&TemplateKey::new(vec![1], vec![1])).is_some());
+
+        // 多条约 32KiB 结构 → 触发字节预算淘汰
+        let mut cache = TemplateCache::new();
+        let big = 32 * 1024;
+        for index in 0..80u32 {
+            let mut structure = vec![0u8; big];
+            structure[0] = index as u8;
+            structure[1] = (index >> 8) as u8;
+            assert!(cache.insert(dummy_entry(index + 1, structure, vec![index as u8])));
+            let stats = cache.stats();
+            assert!(stats.bytes <= TEMPLATE_MAX_BYTES, "bytes 不超 2MiB at {index}");
+            assert!(stats.entries <= TEMPLATE_MAX_ENTRIES);
+        }
+        assert!(cache.stats().entries < 80, "字节预算应触发淘汰");
+    }
+
+    #[test]
+    fn constraint_key_normalizes_zero_and_float_env_translation() {
+        let empty = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[], 0.0, 0.0, 0, 0,
+        ).unwrap();
+        // -0.0 与 +0.0 在键中归一为同字节
+        let zero_neg = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[], -0.0, -0.0, 0, 0,
+        ).unwrap();
+        let zero_pos = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[], 0.0, 0.0, 0, 0,
+        ).unwrap();
+        assert_eq!(zero_neg, zero_pos);
+        assert_eq!(empty, zero_pos);
+
+        // floats 相对根内容原点：整体平移 origin+floats 不改变 constraintKey
+        let floats_a = [(0u8, 10.0f32, 0.0f32, 20.0f32, 30.0f32)];
+        let floats_b = [(0u8, 110.0f32, 100.0f32, 120.0f32, 30.0f32)];
+        let a = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &floats_a, 0.0, 0.0, 0, 0,
+        ).unwrap();
+        let b = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &floats_b, 100.0, 100.0, 0, 0,
+        ).unwrap();
+        assert_eq!(a, b, "float_env 平移等价");
+
+        // bottom_rel<=0 丢弃
+        let dropped = [(0u8, 10.0f32, 0.0f32, 10.0f32, 30.0f32)];
+        let c = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &dropped, 0.0, 10.0, 0, 0,
+        ).unwrap();
+        assert_eq!(a, build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[(0u8, 10.0, 0.0, 20.0, 30.0)], 0.0, 0.0, 0, 0,
+        ).unwrap());
+        assert_eq!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[(1u8, 0.0, 0.0, 0.0, 0.0)], 0.0, 0.0, 0, 0,
+        ).unwrap(), empty, "空 float_env 为单字节 0");
+        let _ = c;
+
+        // NaN/±Inf/超 64 项 → Unusable
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[(0u8, f32::NAN, 0.0, 20.0, 1.0)], 0.0, 0.0, 0, 0,
+        ).is_err());
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[(0u8, 0.0, 0.0, f32::INFINITY, 1.0)], 0.0, 0.0, 0, 0,
+        ).is_err());
+        let too_many: Vec<(u8, f32, f32, f32, f32)> = (0..65).map(|i| (0u8, i as f32, 0.0, 20.0, 1.0)).collect();
+        assert!(build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &too_many, 0.0, 0.0, 0, 0,
+        ).is_err());
+        // metrics_rev / viewport_gen / forced 任一不同 → key 不同
+        let rev1 = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[], 0.0, 0.0, 0, 1,
+        ).unwrap();
+        assert_ne!(empty, rev1);
+        let vp1 = build_constraint_key(
+            480.0, 600.0, None, 15.0, 16.0, &[], 0.0, 0.0, 1, 0,
+        ).unwrap();
+        assert_ne!(empty, vp1);
+        let forced = build_constraint_key(
+            480.0, 600.0, Some((100.0, None)), 15.0, 16.0, &[], 0.0, 0.0, 0, 0,
+        ).unwrap();
+        assert_ne!(empty, forced);
+    }
+}

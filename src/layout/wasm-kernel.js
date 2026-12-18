@@ -43,6 +43,8 @@ const OP_INVALIDATE = 0x08;
 const OP_UPSERT_STYLE = 0x09;
 const OP_UPSERT_TEXT = 0x0A;
 const OP_RESET = 0x0B;
+const FRAME_WARM_TEMPLATE = 0x01;
+const FRAME_DISABLE_TEMPLATE = 0x02;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -687,6 +689,30 @@ export function createWasmKernel(api, options = {}) {
   const trees = new Map();
   let frameCounter = 0;
   let warnedFallback = false;
+  const lastTemplateStats = { hits: 0, misses: 0, entries: 0, bytes: 0 };
+  const totalTemplateStats = { hits: 0, misses: 0, frames: 0 };
+  function recordTemplateStats(decoded) {
+    const stats = decoded && decoded.stats;
+    if (!stats) return;
+    const hits = Number(stats.templateHits) || 0;
+    const misses = Number(stats.templateMisses) || 0;
+    const entries = Number(stats.templateEntries) || 0;
+    const bytes = Number(stats.templateBytes) || 0;
+    lastTemplateStats.hits = hits;
+    lastTemplateStats.misses = misses;
+    lastTemplateStats.entries = entries;
+    lastTemplateStats.bytes = bytes;
+    totalTemplateStats.hits += hits;
+    totalTemplateStats.misses += misses;
+    totalTemplateStats.frames += 1;
+    const probe = typeof globalThis !== "undefined" ? globalThis.__typoraKernelV2Probe : null;
+    if (probe && typeof probe === "object" && (hits || misses || entries || bytes)) {
+      probe.templateHits = (Number(probe.templateHits) || 0) + hits;
+      probe.templateMisses = (Number(probe.templateMisses) || 0) + misses;
+      probe.templateEntries = entries;
+      probe.templateBytes = bytes;
+    }
+  }
   const currentMetricsRev = () => {
     try {
       if (options && typeof options.getMetricsRev === "function") return uintOf(options.getMetricsRev()) >>> 0;
@@ -968,7 +994,7 @@ export function createWasmKernel(api, options = {}) {
     return { record, meta };
   }
 
-  function buildFullFrame(tree, viewport, detail) {
+  function buildFullFrame(tree, viewport, detail, frameOptions = {}) {
     const started = detail ? now() : 0;
     const nodes = materializeLiveNodes(tree);
     const usedStyles = new Map();
@@ -992,7 +1018,8 @@ export function createWasmKernel(api, options = {}) {
     }
     const frameId = nextFrameId();
     const w = new ByteWriter();
-    writeHeader(w, 0, 0, frameId, viewport, tree.key);
+    const headerFlags = (Number(frameOptions.flags) || 0) | (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0);
+    writeHeader(w, 0, headerFlags, frameId, viewport, tree.key);
     w.varint(roots.length);
     for (const id of roots) w.varint(id);
     w.varint(usedStyles.size);
@@ -1007,6 +1034,14 @@ export function createWasmKernel(api, options = {}) {
     }
     w.varint(records.length);
     for (const record of records) encodeNodeRecord(w, record);
+    if ((headerFlags & FRAME_WARM_TEMPLATE) !== 0) {
+      const marks = Array.isArray(frameOptions.templateMarks) ? frameOptions.templateMarks : [];
+      w.varint(marks.length);
+      for (const mark of marks) {
+        w.varint(mark.nodeId);
+        w.varint(mark.templateId);
+      }
+    }
     const bytes = w.finish();
     if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
     return {
@@ -1042,7 +1077,14 @@ export function createWasmKernel(api, options = {}) {
     try {
       const decoded = decodeOutputFrame(output);
       if (decoded.frameId !== built.frameId) throw new Error("frame_id mismatch");
-      if (detail) detail.jsonParseMs = (detail.jsonParseMs || 0) + (now() - started);
+      if (detail) {
+        detail.jsonParseMs = (detail.jsonParseMs || 0) + (now() - started);
+        detail.templateHits = Number(decoded.stats.templateHits) || 0;
+        detail.templateMisses = Number(decoded.stats.templateMisses) || 0;
+        detail.templateEntries = Number(decoded.stats.templateEntries) || 0;
+        detail.templateBytes = Number(decoded.stats.templateBytes) || 0;
+      }
+      recordTemplateStats(decoded);
       return { decoded, malformed: false };
     } catch (error) {
       if (detail) detail.jsonParseMs = (detail.jsonParseMs || 0) + (now() - started);
@@ -1528,7 +1570,8 @@ export function createWasmKernel(api, options = {}) {
       const started = detail ? now() : 0;
       const frameId = nextFrameId();
       const w = new ByteWriter();
-      writeHeader(w, 1, 0, frameId, viewport, tree.key);
+      const deltaFlags = globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0;
+      writeHeader(w, 1, deltaFlags, frameId, viewport, tree.key);
       w.varint(ops.length);
       for (const op of ops) {
         w.u8(op.op);
@@ -1645,10 +1688,131 @@ export function createWasmKernel(api, options = {}) {
     }
   }
 
+  function resolveTemplateMarks(tree, nodes, rawMarks) {
+    const marks = [];
+    const seenNodes = new Set();
+    const seenTemplates = new Set();
+    for (const raw of rawMarks) {
+      let templateId = null;
+      let nodeId = null;
+      if (Array.isArray(raw)) {
+        const target = raw[0];
+        templateId = raw[1];
+        if (typeof target === "string") nodeId = tree.pathToId.get(target);
+        else if (target && typeof target === "object") nodeId = target.path != null ? tree.pathToId.get(target.path) : target.nodeId;
+        else nodeId = Number(target);
+      } else if (raw && typeof raw === "object") {
+        templateId = raw.templateId != null ? raw.templateId : raw.template_id;
+        if (raw.path != null) nodeId = tree.pathToId.get(String(raw.path));
+        else if (raw.nodeId != null) nodeId = raw.nodeId;
+        else if (raw.node && raw.node.path != null) nodeId = tree.pathToId.get(String(raw.node.path));
+        else if (raw.preorderIndex != null) {
+          const entry = nodes[Number(raw.preorderIndex)];
+          nodeId = entry ? tree.pathToId.get(entry.path) : undefined;
+        }
+      }
+      templateId = Number(templateId);
+      nodeId = Number(nodeId);
+      if (!Number.isInteger(nodeId) || nodeId <= 0 || !Number.isInteger(templateId) || templateId <= 0) {
+        return { error: "invalid template mark" };
+      }
+      if (seenNodes.has(nodeId) || seenTemplates.has(templateId)) {
+        return { error: "duplicate template mark" };
+      }
+      seenNodes.add(nodeId);
+      seenTemplates.add(templateId);
+      marks.push({ nodeId, templateId });
+    }
+    return { marks };
+  }
+
+  function warmTemplateFrame(request = {}) {
+    try {
+      if (typeof api.kernel_step !== "function") return { ok: false, error: "kernel_step unavailable" };
+      const treeKey = String(request.treeKey != null ? request.treeKey : (request.tree != null ? request.tree : ""));
+      if (!treeKey) return { ok: false, error: "missing warm treeKey" };
+      const viewport = normalizeViewport(request.viewport);
+      const nodes = Array.isArray(request.nodes) ? request.nodes : (Array.isArray(request.entries) ? request.entries : []);
+      const tree = createTreeState(treeKey);
+      reconcileFullLiveNodes(tree, nodes);
+      const rawMarks = Array.isArray(request.templateMarks) ? request.templateMarks : (Array.isArray(request.marks) ? request.marks : []);
+      const resolved = resolveTemplateMarks(tree, nodes, rawMarks);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const disable = request.disableTemplate === true || globalThis.__typoraDisableTemplateCache === true;
+      const flags = FRAME_WARM_TEMPLATE | (disable ? FRAME_DISABLE_TEMPLATE : 0);
+      const built = buildFullFrame(tree, viewport, null, { flags, templateMarks: resolved.marks });
+      const output = rawStep(built.bytes, "full", null);
+      const decoded = decodeOutputFrame(output);
+      recordTemplateStats(decoded);
+      return {
+        ok: decoded.status === 0,
+        status: decoded.status,
+        templateHits: decoded.stats.templateHits,
+        templateMisses: decoded.stats.templateMisses,
+        templateEntries: decoded.stats.templateEntries,
+        templateBytes: decoded.stats.templateBytes,
+        cacheHits: decoded.stats.cacheHits,
+        cacheMisses: decoded.stats.cacheMisses,
+        warmNodes: nodes.length,
+        ...(decoded.status === 0 ? {} : { error: "kernel status " + decoded.status }),
+      };
+    } catch (error) {
+      return { ok: false, error: String(error && error.message ? error.message : error) };
+    }
+  }
+
+  function resetWarmTree(treeKey, viewport, request = {}) {
+    try {
+      if (typeof api.kernel_step !== "function") return { ok: false, error: "kernel_step unavailable" };
+      const key = String(treeKey != null ? treeKey : "");
+      if (!key) return { ok: false, error: "missing warm treeKey" };
+      const vp = normalizeViewport(viewport);
+      const disable = request.disableTemplate === true || globalThis.__typoraDisableTemplateCache === true;
+      const flags = FRAME_WARM_TEMPLATE | (disable ? FRAME_DISABLE_TEMPLATE : 0);
+      const frameId = nextFrameId();
+      const w = new ByteWriter();
+      writeHeader(w, 1, flags, frameId, vp, key);
+      w.varint(1);
+      w.u8(OP_RESET);
+      const output = rawStep(w.finish(), "delta", null);
+      const decoded = decodeOutputFrame(output);
+      recordTemplateStats(decoded);
+      trees.delete(key);
+      return {
+        ok: decoded.status === 0,
+        status: decoded.status,
+        templateHits: decoded.stats.templateHits,
+        templateMisses: decoded.stats.templateMisses,
+        templateEntries: decoded.stats.templateEntries,
+        templateBytes: decoded.stats.templateBytes,
+      };
+    } catch (error) {
+      return { ok: false, error: String(error && error.message ? error.message : error) };
+    }
+  }
+
+  function getTemplateStats() {
+    return {
+      hits: lastTemplateStats.hits,
+      misses: lastTemplateStats.misses,
+      entries: lastTemplateStats.entries,
+      bytes: lastTemplateStats.bytes,
+      last: { ...lastTemplateStats },
+      total: { hits: totalTemplateStats.hits, misses: totalTemplateStats.misses, frames: totalTemplateStats.frames },
+      templateHits: lastTemplateStats.hits,
+      templateMisses: lastTemplateStats.misses,
+      templateEntries: lastTemplateStats.entries,
+      templateBytes: lastTemplateStats.bytes,
+    };
+  }
+
   return {
     layout,
     layoutDelta: (typeof api.layout_delta_len === "function" || typeof api.kernel_step === "function") ? layoutDeltaImpl : null,
     kernelV2Available: typeof api.kernel_step === "function",
+    warmTemplateFrame,
+    resetWarmTree,
+    getTemplateStats,
   };
 }
 
