@@ -216,6 +216,8 @@ struct Engine<'a, S: LayoutSource<'a>> {
     subgrid_origins: HashMap<usize, (usize, usize, usize, usize)>,
     /// 每帧缓存的子树 out-of-flow 判定（相对坐标缓存仅用于无 abs/fixed 的子树）。
     out_of_flow_cache: HashMap<usize, bool>,
+    /// 测量/探测态深度：>0 时跳过 out-of-flow 子树布局，且不写不完整普通缓存。
+    measure_depth: u32,
     /// v2 子树缓存：None 时走纯重排路径（v1/oracle/测试）。
     cache: Option<LayoutCache>,
 }
@@ -365,6 +367,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         grid_parents: Vec::new(),
         subgrid_origins: HashMap::new(),
         out_of_flow_cache: HashMap::new(),
+        measure_depth: 0,
         cache,
     };
     // display:none 节点不进入排版（父容器跳过 / 根跳过），输出层按无盒记录零盒；

@@ -570,7 +570,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 items[slot].main = if main_extent > 0.0 { max_content.min(main_extent) } else { max_content };
             } else {
                 // 主轴是高度：按内容量一遍（含子盒堆叠与换行）。
-                let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, None, &[]);
+                let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, None, &[]);
                 items[slot].main = (laid.content[3]).max(0.0);
             }
         }
@@ -792,12 +792,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         Some(kid) => {
                             if row_axis {
                                 // 交叉轴是高度：主轴宽度定下来后量内容高。
-                                let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, None)), &[]);
+                                let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, None)), &[]);
                                 laid.content[3]
                             } else {
                                 // 交叉轴是宽度：非 stretch 时取 fit-content，不是填满容器。
                                 let max_content = self.intrinsic_width(kid, cw, font_size);
-                                let laid = self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((max_content, Some(item.main))), &[]);
+                                let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, Some((max_content, Some(item.main))), &[]);
                                 laid.content[2]
                             }
                         }
@@ -815,7 +815,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         if item.cross_css.is_some() {
                             // 交叉尺寸显式给出时自然测量分支没有 layout_box，补量一次取首基线。
                             let content_h = item.cross_css.unwrap_or(value);
-                            self.layout_box(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, Some(content_h))), &[]);
+                            self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, Some((item.main, Some(content_h))), &[]);
                         }
                         self.flex_item_baseline_from_border_top(kid)
                             .map(|base_ascent| item.cross_lead + base_ascent)

@@ -217,7 +217,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if kid_display.starts_with("inline") && kid_display != "inline" {
                 let fit = self.used_content_width(kid, cw, kid_font).min((cw - kid_margin.horizontal()).max(0.0));
                 let top0 = cursor + (if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) });
-                let probe = self.layout_box(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((fit, None)), &[]);
+                let probe = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((fit, None)), &[]);
                 let kid_style = self.style_of(kid);
                 let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
                 let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);

@@ -785,3 +785,152 @@ fn large_dirty_subtree_keeps_oracle_exact_after_skipped_store() {
     let oracle2 = oracle_snapshot("cache_large_dirty_oracle2", (640.0, 480.0), &styles, &scene_texts(), &nodes);
     assert_snapshot_matches_oracle(&snap, &oracle2, "large dirty delta 2");
 }
+
+#[test]
+fn measure_pass_skips_out_of_flow_but_final_oracle_stays_bit_exact() {
+    let tree = "measure_abs_oracle";
+    let vp = (640.0, 480.0);
+    let zero_margin = [
+        ("marginTop", "0px"), ("marginRight", "0px"), ("marginBottom", "0px"), ("marginLeft", "0px"),
+    ];
+    let relwrap_pairs = {
+        let mut pairs = vec![("position", "relative"), ("width", "120px"), ("height", "auto")];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let abs_pairs = {
+        let mut pairs = vec![
+            ("position", "absolute"), ("left", "7px"), ("top", "5px"),
+            ("width", "60px"), ("height", "auto"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let wide_abs_pairs = {
+        let mut pairs = vec![
+            ("position", "absolute"), ("left", "9px"), ("top", "3px"),
+            ("width", "96px"), ("height", "auto"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let fixed_pairs = {
+        let mut pairs = vec![
+            ("position", "fixed"), ("right", "8px"), ("bottom", "9px"),
+            ("width", "44px"), ("height", "22px"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let bottom_pairs = {
+        let mut pairs = vec![
+            ("position", "absolute"), ("bottom", "5px"), ("left", "6px"),
+            ("width", "72px"), ("height", "auto"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let flexcol_pairs = {
+        let mut pairs = vec![
+            ("display", "flex"), ("flexDirection", "column"), ("width", "240px"), ("height", "auto"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let flexrow_pairs = {
+        let mut pairs = vec![
+            ("display", "flex"), ("flexDirection", "row"), ("width", "240px"), ("height", "auto"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let grid_pairs = {
+        let mut pairs = vec![("display", "grid"), ("width", "240px"), ("height", "auto")];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let mut styles = scene_styles();
+    styles.extend([
+        (10, style_record(&flexcol_pairs)),
+        (11, style_record(&flexrow_pairs)),
+        (12, style_record(&grid_pairs)),
+        (13, style_record(&relwrap_pairs)),
+        (14, style_record(&abs_pairs)),
+        (15, style_record(&fixed_pairs)),
+        (16, style_record(&bottom_pairs)),
+    ]);
+    let texts = scene_texts();
+    let nodes = vec![
+        NodeSpec::plain(1, None, 0, 1, 1),
+        // column flex：主轴 auto 测量（flex.rs:573）包住含 abs/fixed/bottom-probe 的子项
+        NodeSpec::plain(2, Some(1), 0, 10, 1),
+        NodeSpec::plain(3, Some(2), 0, 13, 1),
+        NodeSpec::plain(4, Some(3), 0, 14, 1),
+        NodeSpec::plain(5, Some(4), 0, 4, 2),
+        NodeSpec::plain(6, Some(4), 1, 14, 1),
+        NodeSpec::plain(7, Some(6), 0, 4, 2),
+        NodeSpec::plain(8, Some(3), 1, 15, 1),
+        NodeSpec::plain(9, Some(8), 0, 4, 2),
+        NodeSpec::plain(10, Some(3), 2, 16, 1),
+        NodeSpec::plain(11, Some(10), 0, 4, 2),
+        NodeSpec::plain(12, Some(10), 1, 14, 1),
+        NodeSpec::plain(13, Some(12), 0, 4, 2),
+        // row flex：交叉轴自然尺寸测量（flex.rs:795）包住 abs/fixed
+        NodeSpec::plain(15, Some(1), 1, 11, 1),
+        NodeSpec::plain(16, Some(15), 0, 13, 1),
+        NodeSpec::plain(17, Some(16), 0, 14, 1),
+        NodeSpec::plain(18, Some(17), 0, 4, 2),
+        NodeSpec::plain(19, Some(16), 1, 15, 1),
+        NodeSpec::plain(20, Some(19), 0, 4, 2),
+        NodeSpec::plain(21, Some(15), 1, 13, 1),
+        NodeSpec::plain(22, Some(21), 0, 4, 2),
+        // grid：auto 行高测量（grid.rs:894）包住 abs/bottom-probe/fixed
+        NodeSpec::plain(23, Some(1), 2, 12, 1),
+        NodeSpec::plain(24, Some(23), 0, 13, 1),
+        NodeSpec::plain(25, Some(24), 0, 14, 1),
+        NodeSpec::plain(26, Some(25), 0, 4, 2),
+        NodeSpec::plain(27, Some(24), 1, 16, 1),
+        NodeSpec::plain(28, Some(27), 0, 4, 2),
+        NodeSpec::plain(29, Some(24), 2, 15, 1),
+        NodeSpec::plain(30, Some(29), 0, 4, 2),
+        NodeSpec::plain(31, Some(23), 1, 13, 1),
+        NodeSpec::plain(32, Some(31), 0, 4, 2),
+    ];
+    let full = decode(&step(&full_frame(tree, 1, vp, &[1], &styles, &texts, &nodes)));
+    assert_eq!(full.status, 0, "measure abs full");
+    let mut snap = Snapshot::from_full(&full);
+    // 最终 pass 必须仍把 abs / fixed / bottom-probe / 嵌套 abs 子盒与行盒写完整。
+    for id in [4u32, 8, 10, 12, 17, 19, 25, 27, 29] {
+        let b = snap.boxes.get(&id).unwrap_or_else(|| panic!("missing out-of-flow box {id}"));
+        assert!(f32::from_bits(b.rect[2]) > 0.0 && f32::from_bits(b.rect[3]) > 0.0, "box {id} has zero size: {:?}", b);
+    }
+    for id in [5u32, 7, 9, 11, 13, 18, 20, 26, 28, 30] {
+        let l = snap.lines.get(&id).unwrap_or_else(|| panic!("missing lines inside out-of-flow child {id}"));
+        assert!(!l.lines.is_empty(), "out-of-flow label {id} must have line boxes");
+    }
+    let oracle = oracle_snapshot("measure_abs_oracle_full", vp, &styles, &texts, &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle, "measure abs full oracle");
+
+    // Delta：改 abs 子树样式宽度 + bottom-probe/fixed 内文本，并验证缓存往返后的最终盒仍逐 bit 等于 Full oracle。
+    let text3 = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0]);
+    let ops = vec![
+        delta_op(0x09, |w| { w.varint(18); w.buf.extend_from_slice(&style_record(&wide_abs_pairs)); }),
+        delta_op(0x05, |w| { w.varint(4); w.varint(18); }),
+        delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&text3); }),
+        delta_op(0x06, |w| { w.varint(11); w.varint(3); }),
+        delta_op(0x06, |w| { w.varint(20); w.varint(3); }),
+        delta_op(0x06, |w| { w.varint(30); w.varint(3); }),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, vp, &ops)));
+    assert_eq!(out.status, 0, "measure abs delta");
+    snap.apply(&out);
+    let mut styles2 = styles.clone();
+    styles2.push((18, style_record(&wide_abs_pairs)));
+    let mut texts2 = texts.clone();
+    texts2.push((3, text3));
+    let mut nodes2 = nodes.clone();
+    nodes2.iter_mut().find(|n| n.id == 4).unwrap().style_id = 18;
+    for id in [11u32, 20, 30] { nodes2.iter_mut().find(|n| n.id == id).unwrap().text_ref = 3; }
+    let oracle2 = oracle_snapshot("measure_abs_oracle_delta", vp, &styles2, &texts2, &nodes2);
+    assert_snapshot_matches_oracle(&snap, &oracle2, "measure abs delta oracle");
+}

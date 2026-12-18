@@ -99,6 +99,15 @@ fn style_pairs(key: &str) -> Vec<(&'static str, &'static str)> {
             ("borderTopWidth", "1px"), ("borderRightWidth", "1px"), ("borderBottomWidth", "1px"), ("borderLeftWidth", "1px"),
         ],
         "abs_child" => vec![("position", "absolute"), ("left", "0px"), ("top", "0px"), ("width", "10px"), ("height", "10px")],
+        "fixed_child" => vec![
+            ("position", "fixed"), ("right", "6px"), ("bottom", "4px"), ("width", "30px"), ("height", "18px"), ("overflow", "hidden"),
+        ],
+        "bottom_abs" => vec![
+            ("position", "absolute"), ("left", "4px"), ("bottom", "6px"), ("width", "60px"), ("height", "auto"), ("overflow", "hidden"),
+        ],
+        "flex_body" => vec![
+            ("display", "flex"), ("flexDirection", "column"), ("width", "480px"), ("height", "auto"),
+        ],
         "grid" => vec![("display", "grid")],
         "extra" => vec![("width", "50px"), ("height", "10px")],
         other => panic!("unknown style {other}"),
@@ -632,4 +641,100 @@ fn template_eligibility_filters_non_bfc_absolute_grid() {
     )));
     assert_eq!(grid.status, 0);
     assert_eq!(grid.stats.template_entries, 0, "子树含 grid 不写模板");
+}
+
+#[test]
+fn measure_pass_with_abs_fixed_and_template_hit_stays_bit_exact() {
+    v2_template::reset_for_tests();
+    let vp = (480.0, 600.0);
+    let warm = decode(&step(&warm_scene("warm:d1measure", 1, vp, 0x01, 0, &[(2, 1)])));
+    assert_eq!(warm.status, 0);
+    assert_eq!(warm.stats.template_entries, 1, "warm 应写入 card 模板");
+
+    let mut live_styles = styles();
+    live_styles.extend([
+        (8, style_record(&style_pairs("fixed_child"))),
+        (9, style_record(&style_pairs("bottom_abs"))),
+        (10, style_record(&style_pairs("flex_body"))),
+    ]);
+    let full_texts = scene_texts(0);
+    let nodes = vec![
+        NodeSpec::new(1, None, 0, 10, 1), // flex column 根：主轴 auto 量高经过 flex.rs:573
+        NodeSpec::new(2, Some(1), 0, 2, 1), // 与 warm 同结构的 card 子树（模板命中）
+        NodeSpec::new(3, Some(2), 0, 3, 2),
+        NodeSpec::new(4, Some(1), 1, 2, 1), // 第二个 item：BFC 宿主，含 abs/fixed/bottom-probe
+        NodeSpec::new(5, Some(4), 0, 3, 2),
+        NodeSpec::new(6, Some(4), 1, 4, 1), // abs
+        NodeSpec::new(7, Some(6), 0, 3, 2),
+        NodeSpec::new(8, Some(4), 2, 8, 1), // fixed
+        NodeSpec::new(9, Some(8), 0, 3, 2),
+        NodeSpec::new(10, Some(4), 3, 9, 1), // bottom-anchored abs（measure probe 跳过嵌套 abs）
+        NodeSpec::new(11, Some(10), 0, 3, 2),
+        NodeSpec::new(12, Some(10), 1, 4, 1), // 嵌套 abs
+        NodeSpec::new(13, Some(12), 0, 3, 2),
+    ];
+    let live_full = decode(&step(&full_frame(
+        "live:d1measure", 1, vp, 0, &[1], &live_styles, &full_texts, &nodes, &[],
+    )));
+    assert_eq!(live_full.status, 0);
+    assert!(live_full.stats.template_hits >= 1, "flex column 测量态应命中 warm card 模板，got {:?}", live_full.stats.template_hits);
+    assert_eq!(live_full.stats.template_entries, 1);
+
+    let mut live_boxes = BTreeMap::new();
+    let mut live_lines = BTreeMap::new();
+    snapshot_apply(&mut live_boxes, &mut live_lines, &live_full);
+    for id in [6u32, 8, 10, 12] {
+        let b = live_boxes.get(&id).unwrap_or_else(|| panic!("missing out-of-flow box {id}"));
+        assert!(f32::from_bits(b.rect[2]) > 0.0 && f32::from_bits(b.rect[3]) > 0.0, "box {id} zero size: {:?}", b);
+    }
+    for id in [7u32, 9, 11, 13] {
+        let l = live_lines.get(&id).unwrap_or_else(|| panic!("missing lines inside out-of-flow child {id}"));
+        assert!(!l.lines.is_empty(), "out-of-flow label {id} lines empty");
+    }
+
+    let oracle = decode(&step(&full_frame(
+        "oracle:d1measure", 1, vp, 0x02, &[1], &live_styles, &full_texts, &nodes, &[],
+    )));
+    assert_eq!(oracle.status, 0);
+    for box_ in &oracle.boxes {
+        let got = live_boxes.get(&box_.id).unwrap_or_else(|| panic!("live missing box {}", box_.id));
+        assert_eq!(got, box_, "measure-mode template hit box bit-exact id={}", box_.id);
+        let want_lines = oracle.lines.iter().find(|item| item.id == box_.id).unwrap();
+        if !want_lines.lines.is_empty() {
+            let got_lines = live_lines.get(&box_.id).unwrap_or_else(|| panic!("live missing lines {}", box_.id));
+            assert_eq!(got_lines.lines, want_lines.lines, "measure-mode lines bit-exact id={}", box_.id);
+        }
+    }
+
+    // Delta：改 bottom-probe / fixed / nested-abs 内文本，再与 Full oracle 逐 bit 对比。
+    let text3 = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0], 0);
+    let ops = vec![
+        delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&text3); }),
+        delta_op(0x06, |w| { w.varint(7); w.varint(3); }),
+        delta_op(0x06, |w| { w.varint(9); w.varint(3); }),
+        delta_op(0x06, |w| { w.varint(11); w.varint(3); }),
+        delta_op(0x06, |w| { w.varint(13); w.varint(3); }),
+    ];
+    let delta = decode(&step(&delta_frame("live:d1measure", 2, vp, 0, &ops)));
+    assert_eq!(delta.status, 0);
+    snapshot_apply(&mut live_boxes, &mut live_lines, &delta);
+    let mut texts2 = full_texts.clone();
+    texts2.push((3, text3));
+    let mut nodes2 = nodes.clone();
+    for id in [7u32, 9, 11, 13] {
+        nodes2.iter_mut().find(|n| n.id == id).unwrap().text_ref = 3;
+    }
+    let oracle2 = decode(&step(&full_frame(
+        "oracle:d1measure2", 1, vp, 0x02, &[1], &live_styles, &texts2, &nodes2, &[],
+    )));
+    assert_eq!(oracle2.status, 0);
+    for box_ in &oracle2.boxes {
+        let got = live_boxes.get(&box_.id).unwrap_or_else(|| panic!("live delta missing box {}", box_.id));
+        assert_eq!(got, box_, "measure-mode delta box bit-exact id={}", box_.id);
+        let want_lines = oracle2.lines.iter().find(|item| item.id == box_.id).unwrap();
+        if !want_lines.lines.is_empty() {
+            let got_lines = live_lines.get(&box_.id).unwrap_or_else(|| panic!("live delta missing lines {}", box_.id));
+            assert_eq!(got_lines.lines, want_lines.lines, "measure-mode delta lines bit-exact id={}", box_.id);
+        }
+    }
 }

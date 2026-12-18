@@ -80,6 +80,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         self.layout_box_inner(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats, false)
     }
 
+    /// 测量/探测入口：深度计数传播到整棵子树，期间跳过 out-of-flow 子盒布局。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layout_box_measure(
+        &mut self,
+        index: usize,
+        border_x: f32,
+        border_y: f32,
+        containing_width: f32,
+        containing_height: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+        forced: Forced,
+        floats: &[FloatBox],
+    ) -> Laid {
+        self.measure_depth += 1;
+        let laid = self.layout_box(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats);
+        self.measure_depth -= 1;
+        laid
+    }
+
     /// 以 auto 高量内容高度（列向 flex 自动最小尺寸的 content size suggestion）：
     /// 忽略自身显式 height 与 forced height，其余盒模型/宽度/内容照常排一遍；
     /// 不走子树缓存，避免把测量结果写成正式布局键。
@@ -91,10 +111,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         font: f32,
         forced_width: Option<f32>,
     ) -> Laid {
-        self.layout_box_inner(
+        self.measure_depth += 1;
+        let laid = self.layout_box_inner(
             index, 0.0, 0.0, containing_width, containing_height, font, None,
             forced_width.map(|width| (width, None)), &[], true,
-        )
+        );
+        self.measure_depth -= 1;
+        laid
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -395,11 +418,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             content_h + padding.vertical(),
         ];
         let base_for_abs = if positioned { abs_base } else { base.unwrap_or(abs_base) };
-        for kid in self.kids_of(index) {
-            if self.is_out_of_flow(kid) && !self.is_display_none(kid) {
-                // fixed 一律延后到主流程结束后按包含块规则统一布局（相对视口或最近 transform 祖先）。
-                if self.is_fixed(kid) { continue; }
-                self.layout_absolute(kid, base_for_abs, font_size);
+        // 测量/探测 pass 只需要流内几何（out-of-flow 子盒不影响父级 Laid），跳过它们；
+        // 最终 pass 仍会为每个 abs 槽位完整排一次。fixed 本就在主流程后统一布局。
+        if self.measure_depth == 0 {
+            for &kid in self.nodes.children(index) {
+                if self.is_out_of_flow(kid) && !self.is_display_none(kid) {
+                    // fixed 一律延后到主流程结束后按包含块规则统一布局（相对视口或最近 transform 祖先）。
+                    if self.is_fixed(kid) { continue; }
+                    self.layout_absolute(kid, base_for_abs, font_size);
+                }
             }
         }
 
