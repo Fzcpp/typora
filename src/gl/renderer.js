@@ -919,6 +919,57 @@ export function isTransparent(color) {
   return false;
 }
 
+// Chrome 的 outset 边框斜边颜色（Blink BoxBorderPainter::CalculateInsetOutsetColor）：
+// 顶/左取 Light（极暗色 Light 两次），底/右取 Dark（极暗色先 Light）；
+// 过亮（相对亮度 > rgb(235)）的顶/左保持原色。回退开关由调用方跳过变换。
+const OUTSET_DARK_LUMINANCE = Math.fround(0.014443844); // rgb(32,32,32) 相对亮度
+const OUTSET_LIGHT_LUMINANCE = Math.fround(0.83077); // rgb(235,235,235) 相对亮度
+const quantizeColor8Bit = (value) => Math.trunc(Math.fround(Math.fround(value) * Math.fround(255.9999847412109375))) / 255;
+const lightenColor = (rgb) => {
+  const r = Math.fround(rgb[0]);
+  const g = Math.fround(rgb[1]);
+  const b = Math.fround(rgb[2]);
+  const max = Math.max(r, g, b);
+  if (max === 0) return [84 / 255, 84 / 255, 84 / 255];
+  const factor = Math.fround(Math.min(1, Math.fround(max + Math.fround(0.33))) / max);
+  return [quantizeColor8Bit(r * factor), quantizeColor8Bit(g * factor), quantizeColor8Bit(b * factor)];
+};
+const darkenColor = (rgb) => {
+  const r = Math.fround(rgb[0]);
+  const g = Math.fround(rgb[1]);
+  const b = Math.fround(rgb[2]);
+  const max = Math.max(r, g, b);
+  const factor = max === 0 ? 0 : Math.fround(Math.max(0, Math.fround(max - Math.fround(0.33))) / max);
+  return [quantizeColor8Bit(r * factor), quantizeColor8Bit(g * factor), quantizeColor8Bit(b * factor)];
+};
+const relativeLuminance = (rgb) => {
+  const linearize = (channel) => {
+    const value = Math.fround(channel);
+    return value <= Math.fround(0.04045)
+      ? Math.fround(value / Math.fround(12.92))
+      : Math.fround(Math.pow(Math.fround(Math.fround(value + Math.fround(0.055)) / Math.fround(1.055)), Math.fround(2.4)));
+  };
+  return Math.fround(
+    Math.fround(Math.fround(Math.fround(0.2126) * linearize(rgb[0]))
+      + Math.fround(Math.fround(0.7152) * linearize(rgb[1])))
+    + Math.fround(Math.fround(0.0722) * linearize(rgb[2]))
+  );
+};
+const outsetSideColor = (rgba, darken) => {
+  const rgb = [rgba[0], rgba[1], rgba[2]];
+  const luminance = relativeLuminance(rgb);
+  let tint;
+  if (luminance <= OUTSET_DARK_LUMINANCE) {
+    const once = lightenColor(rgb);
+    tint = darken ? once : lightenColor(once);
+  } else if (darken) {
+    tint = darkenColor(rgb);
+  } else {
+    tint = luminance > OUTSET_LIGHT_LUMINANCE ? rgb : lightenColor(rgb);
+  }
+  return [tint[0], tint[1], tint[2], rgba[3]];
+};
+
 /**
  * dashed / dotted 的段长与「猜测间距」：段长 Chrome 固定为 2×边框宽（dotted 为 1×），
  * 间距才是沿路径摊开的那一维。#16/#100 的根因就是把间距也钉成 1×宽度。
@@ -3031,10 +3082,16 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const uniformWidth = widths.every((value) => value === widths[0]);
     const uniformColor = colors.every((value) => value === colors[0]);
     const allSolid = styles.every((value) => value === "solid");
+    // outset 的四边按 Chrome bevel 规则取色；回退开关关闭时保持旧的直接取原边框色。
+    const tintOf = (index) => {
+      const rgba = parseColorAlpha(colors[index]);
+      if (styles[index] !== "outset" || globalThis.__typoraDisableOutsetBorder === true) return rgba;
+      return outsetSideColor(rgba, index === 1 || index === 2);
+    };
 
     // 四边等宽等色的圆角边框 = 外层圆角环，内孔半径减掉线宽。
     if (radii.some((value) => value[0] > 0 || value[1] > 0) && uniformWidth && uniformColor && allSolid && solid(0)) {
-      const tint = parseColorAlpha(colors[0]);
+      const tint = tintOf(0);
       // Chrome 把 1px 边框吸附到整像素；insetFill() 用的是未吸附的 frame(rect)，
       // 半像素边界就会摊成两行半色（#101/#83/#96）。只在**这条快路径**吸附：
       // insetFill() 还服务内阴影/背景/非均匀边框，全局吸附会回归。
@@ -3049,7 +3106,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
 
     // 圆角 + 各边不等宽：颜色与线型一致时仍画「外圆角环、内孔按边内缩」，角上不退化。
     if (radii.some((value) => value[0] > 0 || value[1] > 0) && uniformColor && allSolid && solid(0)) {
-      insetFill(rect, parseColorAlpha(colors[0]), radii, { spread: 0, ox: 0, oy: 0, insets: { left, top, right, bottom } });
+      insetFill(rect, tintOf(0), radii, { spread: 0, ox: 0, oy: 0, insets: { left, top, right, bottom } });
       return;
     }
 
@@ -3063,10 +3120,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
       const axisAligned = m[1] === 0 && m[2] === 0 && m[0] === 1 && m[3] === 1;
       if (!axisAligned) {
         // 变换过的盒子不能按 CSS 坐标下 scissor，退回按边画（至少保住颜色 alpha）。
-        if (solid(0)) fill([x, y, w, top], parseColorAlpha(colors[0]));
-        if (solid(1)) fill([x + w - right, y, right, h], parseColorAlpha(colors[1]));
-        if (solid(2)) fill([x, y + h - bottom, w, bottom], parseColorAlpha(colors[2]));
-        if (solid(3)) fill([x, y, left, h], parseColorAlpha(colors[3]));
+        if (solid(0)) fill([x, y, w, top], tintOf(0));
+        if (solid(1)) fill([x + w - right, y, right, h], tintOf(1));
+        if (solid(2)) fill([x, y + h - bottom, w, bottom], tintOf(2));
+        if (solid(3)) fill([x, y, left, h], tintOf(3));
         return;
       }
       const paintWidths = widths.map((width, index) => (solid(index) ? width : 0));
@@ -3092,7 +3149,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         const arc = (Math.PI / 2) * (Math.max(0, radius[0]) + Math.max(0, radius[1])) / 2;
         const perimeter = 4 * (straightX + straightY) + 4 * arc;
         const layout = dashLayout(perimeter, Math.max(1, paintWidths[0]), lineStyle, false);
-        insetFill(rect, parseColorAlpha(colors[0]), radii, {
+        insetFill(rect, tintOf(0), radii, {
           spread: 0, ox: 0, oy: 0, insets,
           dash: {
             dashLen: layout.dashLen, period: layout.period, phase: 0,
@@ -3110,7 +3167,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       gl.enable(gl.SCISSOR_TEST);
       const ring = (index, sx, sy, sw, sh) => {
         if (!solid(index) || paintWidths[index] <= 0) return;
-        const tint = parseColorAlpha(colors[index]);
+        const tint = tintOf(index);
         if (tint[3] <= 0 || sw <= 0 || sh <= 0) return;
         const x0 = Math.max(0, Math.floor(sx));
         const y0 = Math.max(0, Math.floor(sy));
@@ -3165,7 +3222,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         const width = widths[index];
         const horizontal = index === 0 || index === 2;
         const length = horizontal ? rw : rh;
-        const rgba = parseColorAlpha(colors[index]);
+        const rgba = tintOf(index);
         const tint = [rgba[0], rgba[1], rgba[2]];
         // 段长锁死 2×宽度，间距按边长摊成小数：760px/3px = 85×6px + 84×2.976px。
         // 旧的「固定 9px 周期 + 逐段 round」在长边上累积出 2px 相位漂移（#16）。
@@ -3198,7 +3255,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         }
         return;
       }
-      fillPoly(points, parseColorAlpha(colors[index]));
+      fillPoly(points, tintOf(index));
     };
 
     // CSS 2.1：每条边是梯形，角上沿内外角点的连线斜接。
