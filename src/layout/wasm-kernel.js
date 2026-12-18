@@ -81,7 +81,7 @@ function probeForBump() {
   let probe = globalThis.__typoraKernelV2Probe;
   if (!probe) return null;
   if (probe === true) {
-    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0 };
+    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 };
     globalThis.__typoraKernelV2Probe = probe;
     return probe;
   }
@@ -93,15 +93,22 @@ function probeForBump() {
       probe.resync = 0;
       probe.protocol_error = 0;
     }
+    if (!("sigVisits" in probe)) probe.sigVisits = 0;
     return probe;
   }
   return null;
 }
 
-function probeBump(name) {
+export function bumpKernelV2Probe(name, amount = 1) {
   const probe = probeForBump();
-  if (!probe) return;
-  probe[name] = (Number(probe[name]) || 0) + 1;
+  if (!probe) return 0;
+  const next = (Number(probe[name]) || 0) + amount;
+  probe[name] = next;
+  return next;
+}
+
+function probeBump(name) {
+  bumpKernelV2Probe(name);
 }
 
 class ByteWriter {
@@ -861,17 +868,49 @@ export function createWasmKernel(api, options = {}) {
     return false;
   }
 
-  function deleteSubtreeState(tree, rootPath) {
-    for (const livePath of [...tree.liveNodes.keys()]) {
-      if (isTreeSubtreePath(tree, livePath, rootPath)) {
-        tree.liveNodes.delete(livePath);
-        const id = tree.pathToId.get(livePath);
-        if (id !== undefined) tree.idToPath.delete(id);
-        clearPathState(tree, livePath);
+  function collectSubtreePaths(tree, rootPath) {
+    const doomed = new Set([rootPath]);
+    if (rootPath == null) return doomed;
+    // Legacy hierarchical paths can match by path prefix without parent links.
+    for (const path of tree.pathToId.keys()) {
+      if (isInSubtree(path, rootPath)) doomed.add(path);
+    }
+    // Snapshot parent→children before deleting anything. Deleting a parent used to
+    // clear its live/meta entry first, so the ancestor walk for grandchildren broke
+    // and left them live after their ancestor subtree was removed (691/k742 bug).
+    const childrenByParent = new Map();
+    const link = (path, node) => {
+      if (typeof path !== "string" || !node) return;
+      const parent = node.parent != null ? node.parent : node.parentPath;
+      if (parent == null) return;
+      let list = childrenByParent.get(parent);
+      if (!list) { list = []; childrenByParent.set(parent, list); }
+      list.push(path);
+    };
+    for (const [path, node] of tree.liveNodes) link(path, node);
+    for (const [path, node] of tree.meta) link(path, node);
+    const queue = [...doomed];
+    while (queue.length) {
+      const parent = queue.pop();
+      const kids = childrenByParent.get(parent);
+      if (!kids) continue;
+      for (const kid of kids) {
+        if (doomed.has(kid)) continue;
+        doomed.add(kid);
+        queue.push(kid);
       }
     }
-    for (const knownPath of [...tree.pathToId.keys()]) {
-      if (isTreeSubtreePath(tree, knownPath, rootPath)) clearPathState(tree, knownPath);
+    return doomed;
+  }
+
+  function deleteSubtreeState(tree, rootPath) {
+    if (rootPath == null) return;
+    const doomed = collectSubtreePaths(tree, rootPath);
+    for (const path of doomed) {
+      tree.liveNodes.delete(path);
+      const id = tree.pathToId.get(path);
+      if (id !== undefined) tree.idToPath.delete(id);
+      clearPathState(tree, path);
     }
   }
 

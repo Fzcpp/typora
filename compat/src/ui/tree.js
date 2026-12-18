@@ -147,12 +147,114 @@ function stylePropertyNeedsKernelLayout(key) {
   if (ACTIVE_LAYOUT_PROPS.has(name)) return true;
   return name === 'font' || name === 'transform' || name === 'content' || name === 'visibility';
 }
+// Runtime CSS custom properties (--p etc.) are conservatively recorded as
+// subtree kernel invalidations only when some consumer property can affect
+// layout. Paint-only consumers (transform function lists, color, opacity,
+// background...) must stay on the paint track: per-frame animation writes to
+// --p otherwise rebuild observer entries + TextBatch requests every clean frame
+// even though the kernel emits zero ops.
+const CSS_VAR_REF_RE = /var\(\s*(--[A-Za-z0-9_-]+)/g;
+const TRANSFORM_FUNCTION_RE = /^(?:matrix|matrix3d|translate|translate3d|translateX|translateY|translateZ|scale|scale3d|scaleX|scaleY|scaleZ|rotate|rotate3d|rotateX|rotateY|rotateZ|skew|skewX|skewY|perspective)\(/i;
+const KERNEL_LAYOUT_VARS = new Set();
+const CSS_VAR_REF_EDGES = new Map();
+function cssVarRefsOf(value) {
+  if (typeof value !== 'string' || !value.includes('var(')) return [];
+  const refs = [];
+  CSS_VAR_REF_RE.lastIndex = 0;
+  let match;
+  while ((match = CSS_VAR_REF_RE.exec(value))) {
+    if (!refs.includes(match[1])) refs.push(match[1]);
+  }
+  return refs;
+}
+function addCssVarRefEdges(name, value) {
+  const refs = cssVarRefsOf(value);
+  if (!refs.length) return;
+  const key = String(name);
+  const existing = CSS_VAR_REF_EDGES.get(key) || [];
+  for (const ref of refs) if (!existing.includes(ref)) existing.push(ref);
+  CSS_VAR_REF_EDGES.set(key, existing);
+}
+function cssVarConsumerAffectsKernelLayout(property, value) {
+  const key = stylePropKey(String(property));
+  if (key === 'transform') {
+    // A transform function list is never the keyword 'none', so a var inside
+    // scaleX(...) cannot flip transformContainingBlock and only affects paint.
+    return !TRANSFORM_FUNCTION_RE.test(String(value == null ? '' : value).trim());
+  }
+  if (RUNTIME_SHORTHAND_KEYS.has(key)) return true;
+  return stylePropertyNeedsKernelLayout(key);
+}
+function markKernelLayoutVar(name, target = KERNEL_LAYOUT_VARS) {
+  const queue = [String(name)];
+  while (queue.length) {
+    const current = queue.pop();
+    if (!current || target.has(current)) continue;
+    target.add(current);
+    const refs = CSS_VAR_REF_EDGES.get(current);
+    if (refs) for (const ref of refs) if (!target.has(ref)) queue.push(ref);
+  }
+}
+function refreshLayoutVarDependencies() {
+  const next = new Set();
+  const scanStyle = (style) => {
+    if (!style || typeof style !== 'object') return;
+    for (const key of Object.keys(style)) {
+      const value = style[key];
+      if (String(key).startsWith('--')) {
+        addCssVarRefEdges(key, value);
+        continue;
+      }
+      if (typeof value !== 'string' || !value.includes('var(')) continue;
+      if (!cssVarConsumerAffectsKernelLayout(key, value)) continue;
+      for (const ref of cssVarRefsOf(value)) markKernelLayoutVar(ref, next);
+    }
+  };
+  for (const rule of ACTIVE_RULES) {
+    if (!rule) continue;
+    scanStyle(rule.style);
+    scanStyle(rule.vars);
+  }
+  for (const rule of ACTIVE_PSEUDO_RULES) {
+    if (!rule) continue;
+    scanStyle(rule.style);
+    scanStyle(rule.vars);
+    if (rule.content != null) {
+      const text = typeof rule.content === 'string'
+        ? rule.content
+        : (rule.content && typeof rule.content.value === 'string' ? rule.content.value : '');
+      for (const ref of cssVarRefsOf(text)) markKernelLayoutVar(ref, next);
+    }
+  }
+  scanStyle(ACTIVE_VAR_DEFAULTS);
+  KERNEL_LAYOUT_VARS.clear();
+  for (const name of next) KERNEL_LAYOUT_VARS.add(name);
+}
+function noteInlineCssVarUsage(property, value) {
+  if (typeof value !== 'string' || !value.includes('var(')) return;
+  const key = stylePropKey(String(property));
+  if (key.startsWith('--')) {
+    addCssVarRefEdges(key, value);
+    if (KERNEL_LAYOUT_VARS.has(key)) {
+      for (const ref of cssVarRefsOf(value)) markKernelLayoutVar(ref);
+    }
+    return;
+  }
+  if (!cssVarConsumerAffectsKernelLayout(key, value)) return;
+  for (const ref of cssVarRefsOf(value)) markKernelLayoutVar(ref);
+}
 function recordStyleMutation(node, property, scope = null) {
   if (!node || treeMutationDisabled()) return null;
   const key = property == null ? '' : String(property);
   // Pure paint inline properties (color/background/opacity/...) compile to the
   // same kernel style; keep them on the paint track without a kernel record.
-  if (scope == null && key && !stylePropertyNeedsKernelLayout(key)) return null;
+  if (scope == null && key) {
+    if (key.startsWith('--')) {
+      if (!KERNEL_LAYOUT_VARS.has(key)) return null;
+    } else if (!stylePropertyNeedsKernelLayout(key)) {
+      return null;
+    }
+  }
   const resolvedScope = scope || recordStyleScopeForProperty(key);
   const record = pushTreeMutation('style', node, { scope: resolvedScope, property: key });
   if (record) node._pendingAutoStyleSkip = true;
@@ -862,6 +964,7 @@ export class Style {
         target._values[key] = value;
         // 运行时写入就是真内联：boot 期由规则派生出来的同一个键，从此按内联算。
         target.node._bootRuleKeys?.delete(key);
+        noteInlineCssVarUsage(key, value);
         recordStyleMutation(target.node, key);
         target.node.markDirty(ACTIVE_LAYOUT_PROPS.has(key) ? 'layout' : 'paint');
         target.node.invalidateComputed();
@@ -1789,6 +1892,7 @@ let ACTIVE_VAR_DEFAULTS = {};
 
 export function setActiveVariables(vars) {
   ACTIVE_VAR_DEFAULTS = vars && typeof vars === 'object' ? { ...vars } : {};
+  refreshLayoutVarDependencies();
 }
 
 /**
@@ -2098,6 +2202,7 @@ function refreshStructuralInvalidation() {
     return Object.keys(rule.style).some((key) => ACTIVE_LAYOUT_PROPS.has(stylePropKey(key)));
   });
   TEXT_CONTENT_INVALIDATES_COMPUTED = selectors.some((selector) => /:empty|:has\(|::first-letter|::first-line/.test(selector));
+  refreshLayoutVarDependencies();
 }
 function firstElementChildOfElement(node) {
   for (const child of node._children || []) {
