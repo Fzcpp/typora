@@ -2,9 +2,15 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::v2_template::{
-    self, build_constraint_key, canonicalize_subtree, collect_preorder, TemplateEntry, TemplateKey,
+    self, build_constraint_key, canonicalize_subtree, collect_preorder, CanonicalStructure, TemplateEntry,
     TemplateLine, TemplateNode, TemplateRootMeta,
 };
+use std::rc::Rc;
+
+/// 同一缓存槽位保留的 CallKey 变体上限：trial/forced 布局键与终态键共存，避免互相覆盖。
+const VARIANT_CAP: usize = 8;
+/// dirty 槽位的子树超过该节点数时跳过普通缓存快照（根级脏祖先每帧整树复制代价高、复用低）。
+const DIRTY_STORE_NODE_LIMIT: usize = 256;
 
 fn bits(value: f32) -> u32 { value.to_bits() }
 
@@ -82,6 +88,30 @@ struct CachedNode {
     subgrid_origin: Option<(usize, usize, usize, usize)>,
 }
 
+impl CachedSubtree {
+    /// 本帧内新写入的条目暂存绝对坐标（同原点复用可逐 bit 还原），帧末转回相对坐标供后续帧平移恢复。
+    fn convert_fresh_to_relative(&mut self) {
+        let ox = self.origin_abs_x;
+        let oy = self.origin_abs_y;
+        for node in &mut self.nodes {
+            if node.has_out {
+                node.rect_rel[0] -= ox; node.rect_rel[1] -= oy;
+                node.content_rel[0] -= ox; node.content_rel[1] -= oy;
+                for line in &mut node.out_lines { line.x_rel -= ox; line.baseline_rel -= oy; }
+            }
+            if node.has_lines_map {
+                for line in &mut node.lines_map { line.x_rel -= ox; line.baseline_rel -= oy; }
+            }
+            if node.has_padding {
+                node.padding_rel[0] -= ox; node.padding_rel[1] -= oy;
+            }
+        }
+        self.laid_rect_rel[0] -= ox; self.laid_rect_rel[1] -= oy;
+        self.laid_content_rel[0] -= ox; self.laid_content_rel[1] -= oy;
+        self.fresh_laid = None;
+    }
+}
+
 /// 一个缓存边界（BFC/flex/grid item/绝对定位盒）的整棵相对坐标快照。
 /// 键不含绝对原点；命中时按 `border + origin_rel` 平移恢复，与全量重排 bit 等价。
 #[derive(Clone)]
@@ -99,6 +129,8 @@ pub struct CachedSubtree {
     laid_rect_rel: [f32; 4],
     laid_content_rel: [f32; 4],
     bottom_margin: f32,
+    /// 本帧内刚写入时的原始绝对 Laid：同目标复用时直接返回，避免相对坐标往返的 1 ulp 误差。
+    fresh_laid: Option<Laid>,
     nodes: Vec<CachedNode>,
 }
 
@@ -125,7 +157,9 @@ struct PendingTemplate {
 pub struct LayoutCache {
     pub(super) dirty: HashSet<usize>,
     touched: HashSet<usize>,
-    entries: HashMap<usize, CachedSubtree>,
+    entries: HashMap<usize, Vec<CachedSubtree>>,
+    /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位只规范一次。
+    canon_cache: HashMap<usize, Option<Rc<CanonicalStructure>>>,
     hits: u32,
     misses: u32,
     reflow_nodes: u32,
@@ -134,10 +168,15 @@ pub struct LayoutCache {
 }
 
 impl LayoutCache {
-    pub fn new(dirty: HashSet<usize>, entries: HashMap<usize, CachedSubtree>) -> Self {
+    pub fn new(dirty: HashSet<usize>, mut entries: HashMap<usize, Vec<CachedSubtree>>) -> Self {
+        // 脏槽位的旧变体全部作废；本帧重新布局写入的新变体可直接参与普通命中。
+        entries.retain(|slot, _| !dirty.contains(slot));
+        for variants in entries.values_mut() {
+            for entry in variants { entry.fresh_laid = None; }
+        }
         Self {
-            dirty, touched: HashSet::new(), entries, hits: 0, misses: 0, reflow_nodes: 0,
-            template_mode: TemplateMode::Off, template_disable: false,
+            dirty, touched: HashSet::new(), entries, canon_cache: HashMap::new(), hits: 0, misses: 0,
+            reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
         }
     }
 
@@ -150,11 +189,35 @@ impl LayoutCache {
         self.touched.insert(index);
     }
 
-    pub fn into_parts(self) -> (HashMap<usize, CachedSubtree>, u32, u32, u32, HashSet<usize>) {
+    pub fn into_parts(mut self) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, HashSet<usize>) {
+        for variants in self.entries.values_mut() {
+            for entry in variants.iter_mut() {
+                if entry.fresh_laid.is_some() {
+                    entry.convert_fresh_to_relative();
+                }
+            }
+        }
         (self.entries, self.hits, self.misses, self.reflow_nodes, self.touched)
     }
 
     pub fn entry_count(&self) -> usize { self.entries.len() }
+
+    /// 取出同槽位中键完全匹配的最新变体（命中后由调用方放回 MRU 尾）。
+    fn take_variant(&mut self, index: usize, key: &CallKey) -> Option<CachedSubtree> {
+        let list = self.entries.get_mut(&index)?;
+        let pos = list.iter().rposition(|entry| entry.key == *key)?;
+        Some(list.remove(pos))
+    }
+
+    /// 写入变体：同键替换并移到 MRU 尾，超上限淘汰最久未用变体。
+    fn put_variant(&mut self, index: usize, entry: CachedSubtree) {
+        let list = self.entries.entry(index).or_default();
+        if let Some(pos) = list.iter().position(|item| item.key == entry.key) {
+            list.remove(pos);
+        }
+        while list.len() >= VARIANT_CAP { list.remove(0); }
+        list.push(entry);
+    }
 
     pub(super) fn note_reflow(&mut self) {
         self.reflow_nodes = self.reflow_nodes.saturating_add(1);
@@ -188,7 +251,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             return true;
         }
         let mut found = false;
-        for kid in self.kids_of(index) {
+        for &kid in self.nodes.children(index) {
             if self.subtree_has_out_of_flow(kid) {
                 found = true;
                 break;
@@ -231,48 +294,59 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             None => (false, false, false, None),
         };
 
-        // 普通 LayoutCache 优先于模板查找。
-        let ordinary_hit = match self.cache.as_ref() {
-            Some(cache) => !cache.dirty.contains(&index)
-                && cache.entries.get(&index).map(|entry| entry.key == key).unwrap_or(false),
-            None => false,
-        };
-        if ordinary_hit {
-            let mut entry = match self.cache.as_mut().and_then(|cache| cache.entries.remove(&index)) {
-                Some(entry) => entry,
-                None => return CacheLookup::None,
-            };
+        // 普通 LayoutCache 优先于模板查找：同 slot 允许多个 CallKey 变体共存（trial/forced 与终态键
+        // 不再互相覆盖）；dirty 槽旧变体已在 LayoutCache::new 清空，本帧新写入的变体可立即复用。
+        if let Some(mut entry) = self.cache.as_mut().and_then(|cache| cache.take_variant(index, &key)) {
             let (target_x, target_y) = if entry.absolute {
                 (entry.origin_abs_x, entry.origin_abs_y)
             } else {
                 (border_x + entry.origin_rel_x, border_y + entry.origin_rel_y)
             };
-            let shifted = entry.last_target_x.to_bits() != target_x.to_bits()
-                || entry.last_target_y.to_bits() != target_y.to_bits();
-            let laid = self.restore_cached(&entry, target_x, target_y, shifted);
-            entry.last_target_x = target_x;
-            entry.last_target_y = target_y;
-            if let Some(cache) = self.cache.as_mut() {
-                cache.hits = cache.hits.saturating_add(1);
-                cache.entries.insert(index, entry);
+            let same_target = entry.last_target_x.to_bits() == target_x.to_bits()
+                && entry.last_target_y.to_bits() == target_y.to_bits();
+            if entry.fresh_laid.is_some() {
+                if entry.origin_abs_x.to_bits() == origin_x.to_bits()
+                    && entry.origin_abs_y.to_bits() == origin_y.to_bits()
+                {
+                    // 本帧新条目暂存绝对坐标：同原点复用直接逐 bit 还原（仍会重队 out 盒，防止被其他变体覆盖）。
+                    let laid = self.restore_cached_with(&entry, 0.0, 0.0, false, false);
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.hits = cache.hits.saturating_add(1);
+                        cache.put_variant(index, entry);
+                    }
+                    return CacheLookup::Hit(laid);
+                }
+                // 本帧新条目但布局原点不同：相对恢复可能 1 ulp 偏离重排，按 miss 重新布局保证 bit-exact。
+                if let Some(cache) = self.cache.as_mut() {
+                    cache.put_variant(index, entry);
+                }
+            } else {
+                let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
+                entry.last_target_x = target_x;
+                entry.last_target_y = target_y;
+                if let Some(cache) = self.cache.as_mut() {
+                    cache.hits = cache.hits.saturating_add(1);
+                    cache.put_variant(index, entry);
+                }
+                return CacheLookup::Hit(laid);
             }
-            return CacheLookup::Hit(laid);
         }
         if let Some(cache) = self.cache.as_mut() {
             cache.misses = cache.misses.saturating_add(1);
         }
 
         let mut pending_template: Option<PendingTemplate> = None;
-        if is_live && !disabled && v2_template::has_entries() {
-            if let Ok(canon) = canonicalize_subtree(&self.nodes, self.styles, index) {
+        // 子树含 absolute/fixed 时模板规范必失败（canonicalize_subtree 拒绝），直接跳过探测。
+        if relative && is_live && !disabled && v2_template::has_entries() {
+            if let Some(canon) = self.canonical_structure(index) {
                 let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
                 if let Ok(constraint) = build_constraint_key(
                     containing_width, containing_height, forced, font, 16.0,
                     &floats_parts, origin_x, origin_y,
                     v2_template::current_viewport_gen(), canon.max_metrics_rev,
                 ) {
-                    let template_key = TemplateKey::new(canon.bytes, constraint);
-                    if let Some(entry) = v2_template::probe_live(&template_key) {
+                    let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
+                    if let Some(entry) = v2_template::probe_live_parts(&canon.bytes, &constraint, digest) {
                         let indices = collect_preorder(&self.nodes, index);
                         let target_x = border_x + entry.meta.origin_rel_x;
                         let target_y = border_y + entry.meta.origin_rel_y;
@@ -285,19 +359,19 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                 }
             }
-        } else if is_warm && !disabled {
+        } else if relative && is_warm && !disabled {
             if let Some(template_id) = warm_mark {
-                if let Ok(canon) = canonicalize_subtree(&self.nodes, self.styles, index) {
+                if let Some(canon) = self.canonical_structure(index) {
                     let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
                     if let Ok(constraint) = build_constraint_key(
                         containing_width, containing_height, forced, font, 16.0,
                         &floats_parts, origin_x, origin_y,
                         v2_template::current_viewport_gen(), canon.max_metrics_rev,
                     ) {
-                        let digest = v2_template::digest_of(&canon.bytes, &constraint);
+                        let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
                         pending_template = Some(PendingTemplate {
                             template_id,
-                            structure: canon.bytes,
+                            structure: canon.bytes.clone(),
                             constraint,
                             digest,
                             max_metrics_rev: canon.max_metrics_rev,
@@ -315,29 +389,40 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         CacheLookup::Store(CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: pending_template })
     }
 
-    fn restore_cached(&mut self, entry: &CachedSubtree, target_x: f32, target_y: f32, touch: bool) -> Laid {
+    /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位的规范字节、摘要与 max_metrics_rev 一致。
+    fn canonical_structure(&mut self, index: usize) -> Option<Rc<CanonicalStructure>> {
+        if let Some(cached) = self.cache.as_ref().and_then(|cache| cache.canon_cache.get(&index)) {
+            return cached.clone();
+        }
+        let computed = canonicalize_subtree(&self.nodes, self.styles, index).ok().map(Rc::new);
+        if let Some(cache) = self.cache.as_mut() {
+            cache.canon_cache.insert(index, computed.clone());
+        }
+        computed
+    }
+
+    /// add=true：按 target 平移恢复（相对坐标快照）；add=false：原值写回（本帧新条目的绝对坐标快照）。
+    fn restore_cached_with(&mut self, entry: &CachedSubtree, target_x: f32, target_y: f32, add: bool, touch: bool) -> Laid {
         for node in &entry.nodes {
             let index = node.index;
             if touch { self.mark_touched(index); }
             if node.has_out {
-                let rect = [
-                    node.rect_rel[0] + target_x,
-                    node.rect_rel[1] + target_y,
-                    node.rect_rel[2],
-                    node.rect_rel[3],
-                ];
-                let content = [
-                    node.content_rel[0] + target_x,
-                    node.content_rel[1] + target_y,
-                    node.content_rel[2],
-                    node.content_rel[3],
-                ];
+                let rect = if add {
+                    [node.rect_rel[0] + target_x, node.rect_rel[1] + target_y, node.rect_rel[2], node.rect_rel[3]]
+                } else {
+                    node.rect_rel
+                };
+                let content = if add {
+                    [node.content_rel[0] + target_x, node.content_rel[1] + target_y, node.content_rel[2], node.content_rel[3]]
+                } else {
+                    node.content_rel
+                };
                 let lines: Vec<LineBox> = node.out_lines.iter().map(|line| LineBox {
                     start: line.start,
                     end: line.end,
-                    x: line.x_rel + target_x,
+                    x: if add { line.x_rel + target_x } else { line.x_rel },
                     width: line.width,
-                    baseline: line.baseline_rel + target_y,
+                    baseline: if add { line.baseline_rel + target_y } else { line.baseline_rel },
                 }).collect();
                 self.out[index] = Some(BoxRecord { rect, content, lines });
             } else {
@@ -347,21 +432,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let lines: Vec<LineBox> = node.lines_map.iter().map(|line| LineBox {
                     start: line.start,
                     end: line.end,
-                    x: line.x_rel + target_x,
+                    x: if add { line.x_rel + target_x } else { line.x_rel },
                     width: line.width,
-                    baseline: line.baseline_rel + target_y,
+                    baseline: if add { line.baseline_rel + target_y } else { line.baseline_rel },
                 }).collect();
                 self.lines_of.insert(index, lines);
             } else {
                 self.lines_of.remove(&index);
             }
             self.padding_boxes[index] = if node.has_padding {
-                Some([
-                    node.padding_rel[0] + target_x,
-                    node.padding_rel[1] + target_y,
-                    node.padding_rel[2],
-                    node.padding_rel[3],
-                ])
+                Some(if add {
+                    [node.padding_rel[0] + target_x, node.padding_rel[1] + target_y, node.padding_rel[2], node.padding_rel[3]]
+                } else {
+                    node.padding_rel
+                })
             } else {
                 None
             };
@@ -371,21 +455,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => { self.subgrid_origins.remove(&index); }
             }
         }
-        Laid {
-            rect: [
-                entry.laid_rect_rel[0] + target_x,
-                entry.laid_rect_rel[1] + target_y,
-                entry.laid_rect_rel[2],
-                entry.laid_rect_rel[3],
-            ],
-            content: [
-                entry.laid_content_rel[0] + target_x,
-                entry.laid_content_rel[1] + target_y,
-                entry.laid_content_rel[2],
-                entry.laid_content_rel[3],
-            ],
-            bottom_margin: entry.bottom_margin,
-        }
+        let (rect, content) = if add {
+            (
+                [entry.laid_rect_rel[0] + target_x, entry.laid_rect_rel[1] + target_y, entry.laid_rect_rel[2], entry.laid_rect_rel[3]],
+                [entry.laid_content_rel[0] + target_x, entry.laid_content_rel[1] + target_y, entry.laid_content_rel[2], entry.laid_content_rel[3]],
+            )
+        } else {
+            (entry.laid_rect_rel, entry.laid_content_rel)
+        };
+        Laid { rect, content, bottom_margin: entry.bottom_margin }
     }
 
     fn restore_template(&mut self, indices: &[usize], entry: &TemplateEntry, target_x: f32, target_y: f32) -> Option<Laid> {
@@ -525,9 +603,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let Some(root_record) = self.out.get(index).and_then(|entry| entry.as_ref()) else { return; };
         let origin_x = root_record.content[0];
         let origin_y = root_record.content[1];
+        let dirty_slot = self.cache.as_ref().map(|cache| cache.dirty.contains(&index)).unwrap_or(false);
         let mut stack = vec![index];
-        let mut nodes: Vec<CachedNode> = Vec::new();
+        let mut nodes: Vec<CachedNode> = Vec::with_capacity(8);
+        let mut too_large_dirty = false;
         while let Some(current) = stack.pop() {
+            if dirty_slot && nodes.len() >= DIRTY_STORE_NODE_LIMIT {
+                too_large_dirty = true;
+                break;
+            }
             let mut node = CachedNode {
                 index: current,
                 has_out: false,
@@ -539,50 +623,129 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 has_padding: false,
                 padding_rel: [0.0; 4],
                 effective_font: self.effective_fonts[current],
-                subgrid_origin: self.subgrid_origins.get(&current).copied(),
+                subgrid_origin: if self.subgrid_origins.is_empty() { None } else { self.subgrid_origins.get(&current).copied() },
             };
             if let Some(record) = self.out[current].as_ref() {
                 node.has_out = true;
-                node.rect_rel = [record.rect[0] - origin_x, record.rect[1] - origin_y, record.rect[2], record.rect[3]];
-                node.content_rel = [record.content[0] - origin_x, record.content[1] - origin_y, record.content[2], record.content[3]];
+                node.rect_rel = record.rect;
+                node.content_rel = record.content;
                 node.out_lines = record.lines.iter().map(|line| CachedLine {
                     start: line.start,
                     end: line.end,
-                    x_rel: line.x - origin_x,
+                    x_rel: line.x,
                     width: line.width,
-                    baseline_rel: line.baseline - origin_y,
+                    baseline_rel: line.baseline,
                 }).collect();
             }
-            if let Some(lines) = self.lines_of.get(&current) {
-                node.has_lines_map = true;
-                node.lines_map = lines.iter().map(|line| CachedLine {
-                    start: line.start,
-                    end: line.end,
-                    x_rel: line.x - origin_x,
-                    width: line.width,
-                    baseline_rel: line.baseline - origin_y,
-                }).collect();
+            if !self.lines_of.is_empty() {
+                if let Some(lines) = self.lines_of.get(&current) {
+                    node.has_lines_map = true;
+                    node.lines_map = lines.iter().map(|line| CachedLine {
+                        start: line.start,
+                        end: line.end,
+                        x_rel: line.x,
+                        width: line.width,
+                        baseline_rel: line.baseline,
+                    }).collect();
+                }
             }
             if let Some(pad) = self.padding_boxes[current] {
                 node.has_padding = true;
-                node.padding_rel = [pad[0] - origin_x, pad[1] - origin_y, pad[2], pad[3]];
+                node.padding_rel = pad;
             }
             nodes.push(node);
-            for kid in self.kids_of(current) { stack.push(kid); }
+            for &kid in self.nodes.children(current) { stack.push(kid); }
         }
-        let laid_rect_rel = [laid.rect[0] - origin_x, laid.rect[1] - origin_y, laid.rect[2], laid.rect[3]];
-        let laid_content_rel = [laid.content[0] - origin_x, laid.content[1] - origin_y, laid.content[2], laid.content[3]];
-        if let Some(cache) = self.cache.as_mut() {
-            cache.entries.insert(index, CachedSubtree {
-                key, absolute, origin_abs_x: origin_x, origin_abs_y: origin_y,
-                origin_rel_x, origin_rel_y,
-                last_target_x: origin_x, last_target_y: origin_y,
-                laid_rect_rel, laid_content_rel,
-                bottom_margin: laid.bottom_margin, nodes,
-            });
+        let laid_rect_rel = laid.rect;
+        let laid_content_rel = laid.content;
+        if !too_large_dirty {
+            if let Some(cache) = self.cache.as_mut() {
+                cache.put_variant(index, CachedSubtree {
+                    key, absolute, origin_abs_x: origin_x, origin_abs_y: origin_y,
+                    origin_rel_x, origin_rel_y,
+                    last_target_x: origin_x, last_target_y: origin_y,
+                    laid_rect_rel, laid_content_rel,
+                    bottom_margin: laid.bottom_margin, fresh_laid: Some(laid), nodes,
+                });
+            }
         }
         if let Some(pending) = template {
             self.capture_template(index, pending, laid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: u32) -> CallKey {
+        CallKey {
+            absolute: false,
+            border_x: 0,
+            border_y: 0,
+            containing_width: id,
+            containing_height: 0,
+            font: 0,
+            base: None,
+            forced: None,
+            floats: Vec::new(),
+        }
+    }
+
+    fn entry(id: u32) -> CachedSubtree {
+        CachedSubtree {
+            key: key(id),
+            absolute: false,
+            origin_abs_x: 0.0,
+            origin_abs_y: 0.0,
+            origin_rel_x: 0.0,
+            origin_rel_y: 0.0,
+            last_target_x: 0.0,
+            last_target_y: 0.0,
+            laid_rect_rel: [0.0; 4],
+            laid_content_rel: [0.0; 4],
+            bottom_margin: 0.0,
+            fresh_laid: None,
+            nodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn variant_cache_reuses_matching_keys_and_evicts_oldest() {
+        let mut cache = LayoutCache::new(HashSet::new(), HashMap::new());
+        cache.put_variant(7, entry(1));
+        cache.put_variant(7, entry(2));
+        assert!(cache.take_variant(7, &key(99)).is_none());
+        let hit = cache.take_variant(7, &key(1)).expect("matching variant");
+        assert_eq!(hit.key.containing_width, 1);
+        cache.put_variant(7, hit);
+        cache.put_variant(7, entry(1));
+        let list = cache.entries.get(&7).expect("variant list");
+        assert_eq!(list.len(), 2, "同键替换不增加变体数");
+        assert_eq!(list.last().map(|item| item.key.containing_width), Some(1), "命中/替换后位于 MRU 尾");
+        for id in 3..=(VARIANT_CAP as u32 + 2) {
+            cache.put_variant(7, entry(id));
+        }
+        let list = cache.entries.get(&7).expect("variant list");
+        let newest = VARIANT_CAP as u32 + 2;
+        assert_eq!(list.len(), VARIANT_CAP, "变体数上限");
+        assert_eq!(list.last().map(|item| item.key.containing_width), Some(newest));
+        assert!(list.iter().all(|item| item.key.containing_width > 1), "最久未用变体被淘汰");
+        assert!(cache.take_variant(7, &key(newest)).is_some());
+        assert!(cache.take_variant(7, &key(1)).is_none(), "被淘汰变体不再命中");
+    }
+
+    #[test]
+    fn new_drops_all_stale_variants_for_dirty_slots_only() {
+        let mut entries = HashMap::new();
+        entries.insert(1, vec![entry(10), entry(11)]);
+        entries.insert(2, vec![entry(20)]);
+        let dirty: HashSet<usize> = [1usize].into_iter().collect();
+        let mut cache = LayoutCache::new(dirty, entries);
+        assert!(cache.take_variant(1, &key(10)).is_none(), "dirty 槽旧变体 A 清除");
+        assert!(cache.take_variant(1, &key(11)).is_none(), "dirty 槽旧变体 B 清除");
+        assert!(cache.take_variant(2, &key(20)).is_some(), "clean 槽变体保留");
+        assert_eq!(cache.entry_count(), 1);
     }
 }

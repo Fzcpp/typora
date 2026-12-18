@@ -152,7 +152,7 @@ struct V2Session {
     dirty: HashSet<usize>,
     /// 本帧仅需进入稀疏输出候选、但不强制缓存失效的槽位（display:none 切换的后代）。
     force_output: HashSet<usize>,
-    subtree_cache: HashMap<usize, CachedSubtree>,
+    subtree_cache: HashMap<usize, Vec<CachedSubtree>>,
     last_viewport: Option<Viewport3>,
     /// Step2c：本 tree_key 会话的 warm/live 模式（首次帧定 mode；混用 protocol_error）。
     warm: Option<bool>,
@@ -1142,7 +1142,7 @@ enum Undo {
         line_states: Vec<(u32, LineState)>,
         last_boxes: Vec<(u32, ([f32; 4], [f32; 4]))>,
         marks: Vec<(usize, u32)>,
-        cache: Vec<(usize, CachedSubtree)>,
+        cache: Vec<(usize, Vec<CachedSubtree>)>,
         parent: Option<usize>,
     },
     Moved { slot: usize, old_parent: Option<usize>, old_order: u32 },
@@ -1152,7 +1152,7 @@ enum Undo {
     AddedStyle { style_id: u32 },
     AddedText { text_id: u32 },
     Mark { slot: usize, previous: Option<u32> },
-    CacheCleared(HashMap<usize, CachedSubtree>),
+    CacheCleared(HashMap<usize, Vec<CachedSubtree>>),
 }
 
 fn rollback_delta(session: &mut V2Session, journal: Vec<Undo>) {
@@ -1421,7 +1421,7 @@ fn apply_delta_op(
             let mut undo_line_states: Vec<(u32, LineState)> = Vec::new();
             let mut undo_last_boxes: Vec<(u32, ([f32; 4], [f32; 4]))> = Vec::new();
             let mut undo_marks: Vec<(usize, u32)> = Vec::new();
-            let mut undo_cache: Vec<(usize, CachedSubtree)> = Vec::new();
+            let mut undo_cache: Vec<(usize, Vec<CachedSubtree>)> = Vec::new();
             for slot in &removed {
                 if let Some(node) = session.slots[*slot].take() {
                     let id = node.node_id;

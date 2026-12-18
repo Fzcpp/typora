@@ -99,6 +99,7 @@ pub(crate) fn accounted_bytes(structure: &[u8], constraint: &[u8], nodes: &[Temp
         .saturating_add(line_count.saturating_mul(24))
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct TemplateKey {
     pub structure: Vec<u8>,
@@ -106,9 +107,10 @@ pub(crate) struct TemplateKey {
     pub digest: u64,
 }
 
+#[cfg(test)]
 impl TemplateKey {
     pub(crate) fn new(structure: Vec<u8>, constraint: Vec<u8>) -> Self {
-        let digest = fnv1a64(&[structure.as_slice(), constraint.as_slice()]);
+        let digest = digest_of(structure.as_slice(), constraint.as_slice());
         Self { structure, constraint, digest }
     }
 }
@@ -134,22 +136,27 @@ impl TemplateCache {
         }
     }
 
-    fn find_index(&self, key: &TemplateKey) -> Option<usize> {
-        let bucket = self.digest_index.get(&key.digest)?;
+    fn find_index_parts(&self, structure: &[u8], constraint: &[u8], digest: u64) -> Option<usize> {
+        let bucket = self.digest_index.get(&digest)?;
         for &index in bucket {
             let entry = &self.entries[index];
-            if entry.structure.len() != key.structure.len() || entry.constraint.len() != key.constraint.len() { continue; }
-            if entry.structure == key.structure && entry.constraint == key.constraint { return Some(index); }
+            if entry.structure.len() != structure.len() || entry.constraint.len() != constraint.len() { continue; }
+            if entry.structure.as_slice() == structure && entry.constraint.as_slice() == constraint { return Some(index); }
         }
         None
     }
 
-    fn lookup(&mut self, key: &TemplateKey) -> Option<Rc<TemplateEntry>> {
-        let index = self.find_index(key)?;
+    fn lookup_parts(&mut self, structure: &[u8], constraint: &[u8], digest: u64) -> Option<Rc<TemplateEntry>> {
+        let index = self.find_index_parts(structure, constraint, digest)?;
         self.clock = self.clock.wrapping_add(1);
         let entry = &self.entries[index];
         entry.last_used.set(self.clock);
         Some(Rc::clone(entry))
+    }
+
+    #[cfg(test)]
+    fn lookup(&mut self, key: &TemplateKey) -> Option<Rc<TemplateEntry>> {
+        self.lookup_parts(&key.structure, &key.constraint, key.digest)
     }
 
     fn insert(&mut self, mut entry: TemplateEntry) -> bool {
@@ -250,14 +257,61 @@ pub(crate) fn has_entries() -> bool {
     TEMPLATE_CACHE.with(|cache| !cache.borrow().entries.is_empty())
 }
 
-pub(crate) fn digest_of(structure: &[u8], constraint: &[u8]) -> u64 {
-    fnv1a64(&[structure, constraint])
+const DIGEST_SEED: u64 = 0xcbf29ce484222325;
+const DIGEST_MUL: u64 = 0x9E3779B97F4A7C15;
+
+#[inline]
+fn mix64(mut value: u64) -> u64 {
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58476d1ce4e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d049bb133111eb);
+    value ^ (value >> 31)
 }
 
-pub(crate) fn probe_live(key: &TemplateKey) -> Option<Rc<TemplateEntry>> {
+#[inline]
+fn hash_part(bytes: &[u8]) -> u64 {
+    let mut hash = DIGEST_SEED ^ (bytes.len() as u64).wrapping_mul(DIGEST_MUL);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let word = u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+        hash = (hash ^ word).wrapping_mul(DIGEST_MUL).rotate_left(29);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (index, byte) in rem.iter().enumerate() {
+            tail |= (*byte as u64) << (index * 8);
+        }
+        hash = (hash ^ tail).wrapping_mul(DIGEST_MUL);
+    }
+    mix64(hash)
+}
+
+#[inline]
+fn combine_digest(structure_digest: u64, constraint_hash: u64) -> u64 {
+    mix64(structure_digest ^ constraint_hash.rotate_left(31) ^ DIGEST_MUL)
+}
+
+#[inline]
+fn hash_structure(bytes: &[u8]) -> u64 {
+    combine_digest(DIGEST_SEED, hash_part(bytes))
+}
+
+#[cfg(test)]
+pub(crate) fn digest_of(structure: &[u8], constraint: &[u8]) -> u64 {
+    combine_digest(hash_structure(structure), hash_part(constraint))
+}
+
+/// 结构摘要续算约束摘要：digest_of(structure, constraint) == digest_with_structure(hash_structure(structure), constraint)
+pub(crate) fn digest_with_structure(structure_digest: u64, constraint: &[u8]) -> u64 {
+    combine_digest(structure_digest, hash_part(constraint))
+}
+
+pub(crate) fn probe_live_parts(structure: &[u8], constraint: &[u8], digest: u64) -> Option<Rc<TemplateEntry>> {
     TEMPLATE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(entry) = cache.lookup(key) {
+        if let Some(entry) = cache.lookup_parts(structure, constraint, digest) {
             cache.hits = cache.hits.saturating_add(1);
             Some(entry)
         } else {
@@ -279,15 +333,12 @@ pub(crate) fn insert_entry(entry: TemplateEntry) -> bool {
     TEMPLATE_CACHE.with(|cache| cache.borrow_mut().insert(entry))
 }
 
-fn fnv1a64(parts: &[&[u8]]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+fn digest_parts(parts: &[&[u8]]) -> u64 {
+    let mut state = DIGEST_SEED;
     for part in parts {
-        for byte in *part {
-            hash ^= *byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        state = combine_digest(state, hash_part(part));
     }
-    hash
+    state
 }
 
 fn key_bits(value: f32) -> Result<u32, TemplateUnusable> {
@@ -363,23 +414,22 @@ fn encode_first_line(out: &mut Vec<u8>, first: &crate::input::FirstLineText) {
     encode_opt_advances(out, &first.advances);
 }
 
-fn canonical_bundle<'a, S: LayoutSource<'a>>(source: &S, index: usize) -> Result<Vec<u8>, TemplateUnusable> {
-    let mut out: Vec<u8> = Vec::new();
-    push_str(&mut out, source.text(index));
-    push_u32(&mut out, source.metrics_rev(index));
+fn encode_canonical_bundle<'a, S: LayoutSource<'a>>(source: &S, index: usize, out: &mut Vec<u8>) -> Result<(), TemplateUnusable> {
+    push_str(out, source.text(index));
+    push_u32(out, source.metrics_rev(index));
     let children = source.children(index);
     match source.inline(index) {
         None => out.push(0),
         Some(entries) => {
             out.push(1);
-            push_varint(&mut out, entries.len() as u32);
+            push_varint(out, entries.len() as u32);
             for entry in entries {
                 match entry {
                     InlineEntry::Element { path } => {
                         let slot = source.lookup_path(path.as_str()).ok_or(TemplateUnusable)?;
                         let ordinal = children.iter().position(|kid| *kid == slot).ok_or(TemplateUnusable)?;
                         out.push(1);
-                        push_u32(&mut out, ordinal as u32);
+                        push_u32(out, ordinal as u32);
                     }
                     InlineEntry::Text {
                         width, ascent, descent, normal_line_height, trim_width, strut_ascent,
@@ -387,27 +437,27 @@ fn canonical_bundle<'a, S: LayoutSource<'a>>(source: &S, index: usize) -> Result
                         natural_line_height, first_line,
                     } => {
                         out.push(0);
-                        push_f32_raw(&mut out, *width);
-                        push_f32_raw(&mut out, *ascent);
-                        push_f32_raw(&mut out, *descent);
-                        push_opt_f32_raw(&mut out, *normal_line_height);
-                        push_opt_f32_raw(&mut out, *trim_width);
-                        push_f32_raw(&mut out, *strut_ascent);
+                        push_f32_raw(out, *width);
+                        push_f32_raw(out, *ascent);
+                        push_f32_raw(out, *descent);
+                        push_opt_f32_raw(out, *normal_line_height);
+                        push_opt_f32_raw(out, *trim_width);
+                        push_f32_raw(out, *strut_ascent);
                         match text {
-                            Some(value) => { out.push(1); push_str(&mut out, value.as_str()); }
+                            Some(value) => { out.push(1); push_str(out, value.as_str()); }
                             None => out.push(0),
                         }
                         match text_offset {
-                            Some(value) => { out.push(1); push_varint(&mut out, *value as u32); }
+                            Some(value) => { out.push(1); push_varint(out, *value as u32); }
                             None => out.push(0),
                         }
-                        encode_opt_advances(&mut out, advances);
-                        push_f32_raw(&mut out, *line_ascent);
-                        push_f32_raw(&mut out, *line_box_height);
+                        encode_opt_advances(out, advances);
+                        push_f32_raw(out, *line_ascent);
+                        push_f32_raw(out, *line_box_height);
                         out.push(if *advance_only { 1 } else { 0 });
-                        push_opt_f32_raw(&mut out, *natural_line_height);
+                        push_opt_f32_raw(out, *natural_line_height);
                         match first_line {
-                            Some(value) => { out.push(1); encode_first_line(&mut out, value); }
+                            Some(value) => { out.push(1); encode_first_line(out, value); }
                             None => out.push(0),
                         }
                     }
@@ -416,14 +466,14 @@ fn canonical_bundle<'a, S: LayoutSource<'a>>(source: &S, index: usize) -> Result
         }
     }
     match source.text_metrics(index) {
-        Some(metrics) => { out.push(1); encode_text_metrics(&mut out, metrics); }
+        Some(metrics) => { out.push(1); encode_text_metrics(out, metrics); }
         None => out.push(0),
     }
     match source.font_metrics(index) {
-        Some(metrics) => { out.push(1); encode_font_metrics(&mut out, metrics); }
+        Some(metrics) => { out.push(1); encode_font_metrics(out, metrics); }
         None => out.push(0),
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) fn collect_preorder<'a, S: LayoutSource<'a>>(source: &S, root: usize) -> Vec<usize> {
@@ -437,10 +487,12 @@ pub(crate) fn collect_preorder<'a, S: LayoutSource<'a>>(source: &S, root: usize)
     out
 }
 
+#[derive(Clone)]
 pub(crate) struct CanonicalStructure {
     pub bytes: Vec<u8>,
     pub max_metrics_rev: u32,
     pub node_count: u32,
+    pub structure_digest: u64,
 }
 
 fn subtree_is_grid<'a, S: LayoutSource<'a>>(source: &S, index: usize, styles: &[CompiledStyle]) -> bool {
@@ -461,7 +513,7 @@ pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
 ) -> Result<CanonicalStructure, TemplateUnusable> {
     let preorder = collect_preorder(source, root);
     if preorder.is_empty() || preorder.len() > TEMPLATE_MAX_NODES { return Err(TemplateUnusable); }
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(64 + preorder.len().min(8) * 1400);
     push_u32(&mut out, TEMPLATE_CANONICAL_VERSION);
     push_u32(&mut out, preorder.len() as u32);
     let mut max_metrics_rev = 0u32;
@@ -508,12 +560,16 @@ pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
                 None => out.push(0),
             }
         }
-        let bundle = canonical_bundle(source, index)?;
-        push_str_bytes(&mut out, &bundle);
+        let bundle_start = out.len();
+        push_u32(&mut out, 0);
+        encode_canonical_bundle(source, index, &mut out)?;
+        let bundle_len = (out.len() - bundle_start - 4) as u32;
+        out[bundle_start..bundle_start + 4].copy_from_slice(&bundle_len.to_le_bytes());
         max_metrics_rev = max_metrics_rev.max(source.metrics_rev(index));
         push_u32(&mut out, source.children(index).len() as u32);
     }
-    Ok(CanonicalStructure { bytes: out, max_metrics_rev, node_count: preorder.len() as u32 })
+    let structure_digest = hash_structure(out.as_slice());
+    Ok(CanonicalStructure { bytes: out, max_metrics_rev, node_count: preorder.len() as u32, structure_digest })
 }
 
 fn push_str_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -585,8 +641,8 @@ pub(crate) fn build_constraint_key(
     Ok(out)
 }
 
-/// 测试/调试辅助：直接读取/写入内部 FNV 摘要（跨字节向量校验用）。
-pub fn fnv1a64_of(parts: &[&[u8]]) -> u64 { fnv1a64(parts) }
+/// 测试/调试辅助：读取内部摘要（分块 64-bit 混合，哈希仅作索引；保留旧函数名兼容）。
+pub fn fnv1a64_of(parts: &[&[u8]]) -> u64 { digest_parts(parts) }
 
 #[allow(dead_code)]
 pub(crate) fn entry_map_for_tests() -> HashMap<u64, u32> {
@@ -687,6 +743,25 @@ mod tests {
             assert!(stats.entries <= TEMPLATE_MAX_ENTRIES);
         }
         assert!(cache.stats().entries < 80, "字节预算应触发淘汰");
+    }
+
+    #[test]
+    fn digest_with_structure_matches_combined_digest() {
+        let structure: &[u8] = b"canonical-structure-bytes";
+        let constraint: &[u8] = b"constraint-key-bytes";
+        let structure_digest = fnv1a64_of(&[structure]);
+        assert_eq!(
+            digest_with_structure(structure_digest, constraint),
+            digest_of(structure, constraint),
+        );
+        assert_eq!(
+            fnv1a64_of(&[structure, constraint]),
+            digest_of(structure, constraint),
+        );
+        assert_eq!(
+            digest_with_structure(fnv1a64_of(&[b""]), constraint),
+            digest_of(b"", constraint),
+        );
     }
 
     #[test]
