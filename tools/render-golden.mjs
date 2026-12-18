@@ -114,6 +114,10 @@ if (sdfValue !== null) {
 if (process.env.TYPORA_DISABLE_RANGE_PAINT === "1") {
   await page.addInitScript(() => { globalThis.__typoraDisableRangePaint = true; });
 }
+// 回退开关：TYPORA_DISABLE_USED_FONT_FAMILY=1 时忽略 style.usedFontFamily，恢复 computed 族名渲染/量测。
+if (process.env.TYPORA_DISABLE_USED_FONT_FAMILY === "1") {
+  await page.addInitScript(() => { globalThis.__typoraDisableUsedFontFamily = true; });
+}
 const errors = [];
 page.on("pageerror", (error) => errors.push(String(error && error.message ? error.message : error)));
 await page.goto("http://127.0.0.1:" + port + "/out/render/" + config.case + "/index.html", { waitUntil: "load" });

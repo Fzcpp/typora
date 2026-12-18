@@ -104,7 +104,7 @@ for (const id of cases) {
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   let report;
   try {
-    report = await page.evaluate(async ({ base, goldenNodes, viewport, kernelV2, disableRangePaint }) => {
+    report = await page.evaluate(async ({ base, goldenNodes, viewport, kernelV2, disableRangePaint, disableUsedFontFamily }) => {
       const { createTextMeasure } = await import(base + "/src/text/measure.js");
       const { buildRequest, applyBoxes } = await import(base + "/src/layout/rust-backend.js");
       const measure = createTextMeasure();
@@ -130,6 +130,42 @@ for (const id of cases) {
       };
       // 黄金只用来给「哪棵树、什么样式」和真值盒；度量一个都不拿。
       const byPath = new Map(goldenNodes.map((node) => [node.path, node]));
+      // Chrome 对继承 UA 默认字体的文本，getComputedStyle 会返回 "Times New Roman"，
+      // 但实际平台字体随语言/平台解析（Chrome 159 Windows zh-CN = Microsoft YaHei）。
+      // 这里给继承默认节点记录 style.usedFontFamily（不覆盖 computed fontFamily），
+      // 渲染/量测优先它；显式声明的族名经宽度探针区分后不记录。
+      const { resolveDefaultFontFamily } = await import(base + "/compat/src/ui/text.js");
+      const disableUsedFont = disableUsedFontFamily || globalThis.__typoraDisableUsedFontFamily === true;
+      const resolvedDefaultFont = disableUsedFont ? null : resolveDefaultFontFamily();
+      const defaultFontProbe = document.createElement("span");
+      defaultFontProbe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;font-family:initial;";
+      document.body.appendChild(defaultFontProbe);
+      const intrinsicDefaultFont = getComputedStyle(defaultFontProbe).fontFamily;
+      defaultFontProbe.remove();
+      const fontProbeCanvas = document.createElement("canvas");
+      const fontProbeCtx = fontProbeCanvas.getContext("2d");
+      const FONT_PROBE_SAMPLE = "iiiiWWWWmmmm";
+      const fontProbeWidth = (fontStyle, fontWeight, fontSize, family) => {
+        fontProbeCtx.font = fontStyle + " " + fontWeight + " " + fontSize + " " + family;
+        return fontProbeCtx.measureText(FONT_PROBE_SAMPLE).width;
+      };
+      const usesInheritedDefaultFont = (element, style, golden) => {
+        if (!golden || !Array.isArray(golden.lines) || !golden.lines.length) return false;
+        if (style.fontFamily !== intrinsicDefaultFont) return false;
+        const probe = document.createElement("span");
+        probe.textContent = FONT_PROBE_SAMPLE;
+        probe.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre;font-family:inherit;font-size:inherit;font-weight:inherit;font-style:inherit;letter-spacing:normal;";
+        try {
+          element.appendChild(probe);
+          const inheritedWidth = probe.getBoundingClientRect().width;
+          probe.remove();
+          if (!(inheritedWidth > 0)) return true;
+          const cs = getComputedStyle(element);
+          const explicitWidth = fontProbeWidth(cs.fontStyle, cs.fontWeight, cs.fontSize, style.fontFamily);
+          const resolvedWidth = fontProbeWidth(cs.fontStyle, cs.fontWeight, cs.fontSize, resolvedDefaultFont);
+          return Math.abs(inheritedWidth - resolvedWidth) < Math.abs(inheritedWidth - explicitWidth);
+        } catch { try { probe.remove(); } catch {} return true; }
+      };
       const resolve = (nodePath) => {
         const parts = nodePath.split("/");
         let element = document.body;
@@ -234,6 +270,8 @@ for (const id of cases) {
       const svgMarkupByPath = new Map();
       const build = (element, nodePath) => {
         const golden = byPath.get(nodePath);
+        const style = golden ? { ...golden.style } : {};
+        if (!disableUsedFont && golden && !style.usedFontFamily && usesInheritedDefaultFont(element, style, golden)) style.usedFontFamily = resolvedDefaultFont;
         // 属性同生产 UINode：SVG 的 viewBox/path d/rect 尺寸等判定盒要读它们。
         const attrs = {};
         if (element.attributes) {
@@ -243,7 +281,7 @@ for (const id of cases) {
           tag: element.tagName.toLowerCase(),
           tagName: element.tagName.toLowerCase(),
           attrs,
-          style: golden ? { ...golden.style } : {},
+          style,
           ...(golden && golden.firstLineStyle ? { firstLineStyle: golden.firstLineStyle } : {}),
           children: []
         };
@@ -445,7 +483,7 @@ for (const id of cases) {
       };
       walkFull(rootNode, "body");
       return { nodes: out, emit, request, requestBytes: JSON.stringify(request).length, ...(equiv ? { equiv } : {}) };
-    }, { base: "http://127.0.0.1:" + typoraPort, goldenNodes: golden.nodes.filter((node) => !node.path.includes("::")), viewport: golden.viewport, kernelV2: args.kernelV2, disableRangePaint: process.env.TYPORA_DISABLE_RANGE_PAINT === "1" });
+    }, { base: "http://127.0.0.1:" + typoraPort, goldenNodes: golden.nodes.filter((node) => !node.path.includes("::")), viewport: golden.viewport, kernelV2: args.kernelV2, disableRangePaint: process.env.TYPORA_DISABLE_RANGE_PAINT === "1", disableUsedFontFamily: process.env.TYPORA_DISABLE_USED_FONT_FAMILY === "1" });
   } catch (error) {
     rows.push("ERROR " + id + " · " + String(error && error.message).slice(0, 160));
     console.log(rows[rows.length - 1]);
