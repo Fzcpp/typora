@@ -132,7 +132,7 @@ installFakeDocument();
 after(() => {
   if (originalDocument === undefined) delete globalThis.document;
   else globalThis.document = originalDocument;
-  for (const key of ['__typoraDisableShapingCache', '__typoraDisableFontSignatureV2', '__typoraMeasureProfiler']) {
+  for (const key of ['__typoraDisableShapingCache', '__typoraDisableFontSignatureV2', '__typoraMeasureProfiler', '__typoraDisablePrefixWidthCache']) {
     try { delete globalThis[key]; } catch { /* ignore */ }
   }
 });
@@ -264,4 +264,123 @@ test('5000 条唯一文本压测：各层不超限、总 bytes<=3MiB、evictions
   assert.equal(cleared.entries.advances, 0);
   assert.equal(cleared.entries.run, 0);
   assert.equal(measure.profiler.snapshot().cacheBytes.total, 0);
+});
+test('A3：prefixWidth 辅助层非枚举有界 2048/256KiB LRU，不改固定预算，clear 清空', () => {
+  const cache = createShapingCache();
+  assert.equal(Object.keys(cache).includes('prefixWidth'), false, 'prefixWidth 应为非枚举属性');
+  assert.equal(cache.prefixWidth.maxEntries, 2048);
+  assert.equal(cache.prefixWidth.maxBytes, 256 * 1024);
+  assert.equal(Object.prototype.hasOwnProperty.call(cache.stats().layers, 'prefixWidth'), false, '不进入固定 stats.layers');
+  assert.deepEqual(Object.keys(cache.stats().limits).sort(), ['advances', 'fontMetrics', 'glyphAdvance', 'node', 'probes', 'run']);
+  cache.prefixWidth.set('abc', 12.5);
+  assert.equal(cache.prefixWidth.entries, 1);
+  assert.equal(cache.prefixWidth.bytes, 16 + 3 * 2, '按 16 + key.length*2 估字节');
+  assert.equal(cache.cacheBytes().total, 0, '辅助层不计入固定 cacheBytes');
+  cache.prefixWidth.clear();
+  for (let i = 0; i < 2048; i += 1) cache.prefixWidth.set('k' + i, i);
+  assert.equal(cache.prefixWidth.entries, 2048);
+  assert.equal(cache.prefixWidth.get('k0'), 0, 'get 命中并 touch');
+  cache.prefixWidth.set('k2048', 2048);
+  assert.equal(cache.prefixWidth.entries, 2048, '条目数不超过 2048');
+  assert.equal(cache.prefixWidth.has('k0'), true, 'k0 因 LRU touch 保留');
+  assert.equal(cache.prefixWidth.has('k1'), false, '最久未用 k1 被淘汰');
+  assert.ok(cache.prefixWidth.evictions >= 1);
+  assert.ok(cache.prefixWidth.bytes <= 256 * 1024, '字节预算不超过 256KiB');
+  const beforeTotal = cache.cacheBytes().total;
+  assert.equal(cache.prefixWidth.set('huge-' + 'x'.repeat(140000), 1), false, '单条超 256KiB 不缓存');
+  assert.equal(cache.prefixWidth.entries, 2048);
+  assert.equal(cache.cacheBytes().total, beforeTotal, '固定 cacheBytes 仍不受辅助层影响');
+  cache.clear();
+  assert.equal(cache.prefixWidth.entries, 0, 'clear 清空辅助层');
+  assert.equal(cache.prefixWidth.bytes, 0);
+  assert.equal(cache.cacheBytes().total, 0);
+});
+
+test('A3：timer 前缀宽共享首 tick 4→稳态 1，不同签名/失效/开关回退均有牙', () => {
+  delete globalThis.__typoraDisablePrefixWidthCache;
+  delete globalThis.__typoraDisableShapingCache;
+  delete globalThis.__typoraDisableFontSignatureV2;
+  const style = { ...BASE_STYLE };
+  const texts = ['2:58', '2:57', '2:56', '2:55'];
+  const measure = createTextMeasure({ domProbes: false });
+  // 预热 fontMetrics、校准与 fontRegistry，避免首次冷建缓存/校准干扰 tick 计数。
+  measure.measure(style, 'seed', { host: null });
+  measure.advances(style, 'seed', { host: null });
+  const results = [];
+  const ticks = [];
+  let prev = measure.profiler.snapshot();
+  for (const text of texts) {
+    const metrics = measure.measure(style, text, { host: null });
+    const advances = measure.advances(style, text, { host: null });
+    const snap = measure.profiler.snapshot();
+    ticks.push({
+      ctx: snap.ctx.measureTextCalls - prev.ctx.measureTextCalls,
+      runMisses: snap.run.misses - prev.run.misses,
+      advMisses: snap.advances.misses - prev.advances.misses,
+    });
+    prev = snap;
+    results.push({ metrics, advances });
+  }
+  assert.deepEqual(ticks.map((tick) => tick.ctx), [4, 1, 1, 1], 'timer 布局 ctx 5→首 tick 4→稳态 1');
+  assert.ok(ticks.every((tick) => tick.runMisses === 1 && tick.advMisses === 1), 'run/advances 逻辑 miss 仍 1/事件');
+  assert.ok(measure.shapingCache.prefixWidth.entries >= 4, '前缀宽写入辅助层');
+
+  // 同一实例切换开关：即使已有前缀缓存也必须绕过并回退 ctx 量宽。
+  const entriesBefore = measure.shapingCache.prefixWidth.entries;
+  globalThis.__typoraDisablePrefixWidthCache = true;
+  try {
+    const beforeDisabled = measure.profiler.snapshot();
+    measure.measure(style, '2:54', { host: null });
+    measure.advances(style, '2:54', { host: null });
+    const afterDisabled = measure.profiler.snapshot();
+    assert.equal(afterDisabled.ctx.measureTextCalls - beforeDisabled.ctx.measureTextCalls, 5, '同实例开关关闭绕过已有前缀缓存');
+    assert.equal(measure.shapingCache.prefixWidth.entries, entriesBefore, '关闭态不读写前缀缓存');
+  } finally {
+    delete globalThis.__typoraDisablePrefixWidthCache;
+  }
+
+  // 开关关闭：新实例不读写前缀缓存，回退逐前缀量宽（5 次/事件），结果逐字段等价。
+  globalThis.__typoraDisablePrefixWidthCache = true;
+  try {
+    const legacy = createTextMeasure({ domProbes: false });
+    legacy.measure(style, 'seed', { host: null });
+    legacy.advances(style, 'seed', { host: null });
+    const oldTicks = [];
+    let oldPrev = legacy.profiler.snapshot();
+    for (let index = 0; index < texts.length; index += 1) {
+      const text = texts[index];
+      const metrics = legacy.measure(style, text, { host: null });
+      const advances = legacy.advances(style, text, { host: null });
+      const snap = legacy.profiler.snapshot();
+      oldTicks.push(snap.ctx.measureTextCalls - oldPrev.ctx.measureTextCalls);
+      oldPrev = snap;
+      assert.equal(JSON.stringify(metrics), JSON.stringify(results[index].metrics), '开关关闭 metrics 等价 ' + text);
+      assert.deepEqual(advances, results[index].advances, '开关关闭 advances 等价 ' + text);
+    }
+    assert.deepEqual(oldTicks, [5, 5, 5, 5], '开关关闭回退 5 次/事件');
+    assert.equal(legacy.shapingCache.prefixWidth.entries, 0, '开关关闭不得写前缀缓存');
+    assert.equal(measure.shapingCache.prefixWidth.entries, entriesBefore, '已开实例缓存不受影响');
+  } finally {
+    delete globalThis.__typoraDisablePrefixWidthCache;
+  }
+
+  // 不同字体签名不串扰：同文本大字号必须重新量取。
+  const bigStyle = { ...BASE_STYLE, fontSize: '20px' };
+  const other = createTextMeasure({ domProbes: false });
+  const smallMetrics = other.measure(style, '2:58', { host: null });
+  const smallAdv = other.advances(style, '2:58', { host: null });
+  const bigMetrics = other.measure(bigStyle, '2:58', { host: null });
+  const bigAdv = other.advances(bigStyle, '2:58', { host: null });
+  assert.equal(bigMetrics.width, smallMetrics.width * 2, '大字号宽度独立量取');
+  assert.deepEqual(bigAdv, smallAdv.map((value) => value * 2), '大字号步进按新签名计算');
+  assert.ok(other.shapingCache.prefixWidth.entries >= 8, '两种字体签名前缀分别缓存');
+
+  // 失效后重算：invalidate/clear 清空前缀缓存并重新填充。
+  measure.invalidateFontMetrics('fonts-ready');
+  assert.equal(measure.shapingCache.prefixWidth.entries, 0, 'invalidate 清空前缀缓存');
+  const after = measure.advances(style, '2:58', { host: null });
+  assert.deepEqual(after, results[0].advances, '失效重算数值等价');
+  assert.ok(measure.shapingCache.prefixWidth.entries > 0, '失效后重新填充前缀缓存');
+  measure.clear();
+  assert.equal(measure.shapingCache.prefixWidth.entries, 0, 'clear 清空前缀缓存');
 });

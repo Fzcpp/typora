@@ -268,3 +268,42 @@ test('measure：探针 wrapper/marker 重置页面几何样式，避免 #btns sp
     host.remove();
   }
 });
+test('A3：前缀宽与整串宽共享（键含开关态/长度前缀），host 非空不走前缀缓存', () => {
+  delete globalThis.__typoraDisablePrefixWidthCache;
+  const measure = createTextMeasure({ domProbes: false });
+  const style = { ...BASE_STYLE };
+  const metrics = measure.measure(style, '2:58', { host: null });
+  const advances = measure.advances(style, '2:58', { host: null });
+  assert.equal(metrics.width, 40);
+  assert.deepEqual(advances, [10, 10, 10, 10]);
+  assert.equal(advances.reduce((sum, value) => sum + value, 0), metrics.width, '前缀步进和等于整串宽');
+  const sigId = measure.fontSignatureOf(style).id;
+  const id = String(sigId);
+  const keyOn = 'e:' + id.length + ':' + id + ':4:2:58';
+  const keyOff = 'd:' + id.length + ':' + id + ':4:2:58';
+  assert.equal(measure.shapingCache.prefixWidth.get(keyOn), metrics.width, '整串节点宽发布到前缀宽缓存');
+  assert.equal(measure.shapingCache.prefixWidth.get(keyOff), undefined, '开关态并入键，不跨态读取');
+  assert.ok(measure.shapingCache.prefixWidth.entries >= 4);
+
+  globalThis.__typoraDisablePrefixWidthCache = true;
+  try {
+    const disabled = createTextMeasure({ domProbes: false });
+    const m2 = disabled.measure(style, '2:58', { host: null });
+    const a2 = disabled.advances(style, '2:58', { host: null });
+    assert.equal(JSON.stringify(m2), JSON.stringify(metrics));
+    assert.deepEqual(a2, advances);
+    assert.equal(disabled.shapingCache.prefixWidth.entries, 0, '开关关闭不写前缀宽缓存');
+  } finally {
+    delete globalThis.__typoraDisablePrefixWidthCache;
+  }
+
+  const hostMeasure = createTextMeasure({ domProbes: false });
+  const host = makeHost();
+  try {
+    hostMeasure.measure({ ...BASE_STYLE, lineHeight: '20px' }, 'abc', { host });
+    hostMeasure.advances({ ...BASE_STYLE, lineHeight: '20px' }, 'abc', { host });
+    assert.equal(hostMeasure.shapingCache.prefixWidth.entries, 0, 'host 非空旧路径不写前缀缓存');
+  } finally {
+    host.remove();
+  }
+});

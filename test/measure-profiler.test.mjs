@@ -142,3 +142,20 @@ test('profiler 接入 measure：冷路径计数/耗时累加；缓存命中路�
   }
   assert.equal(nowCalls, 0, 'hit 路径不得取时钟');
 });
+test('A3：profiler schema/cacheBytes 不包含 prefixWidth 辅助层，快照仍纯数值', () => {
+  delete globalThis.__typoraDisableShapingCache;
+  delete globalThis.__typoraDisablePrefixWidthCache;
+  const measure = createTextMeasure({ domProbes: false });
+  const style = {
+    fontFamily: 'TestFont', fontSize: '10px', fontWeight: '400', fontStyle: 'normal',
+    letterSpacing: 'normal', wordSpacing: 'normal', textTransform: 'none',
+  };
+  measure.measure(style, '2:58', { host: null });
+  measure.advances(style, '2:58', { host: null });
+  assert.ok(measure.shapingCache.prefixWidth.entries > 0, '前缀宽度辅助层有数据');
+  const snap = measure.profiler.snapshot();
+  assert.equal(Object.prototype.hasOwnProperty.call(snap.cacheBytes, 'prefixWidth'), false, 'cacheBytes 固定字段不含 prefixWidth');
+  assert.equal(snap.cacheBytes.total, measure.shapingCache.cacheBytes().total);
+  assert.deepEqual(JSON.parse(JSON.stringify(snap)), snap, '快照仍纯数值可序列化');
+  assert.equal(Object.prototype.hasOwnProperty.call(measure.shapingCache.stats().layers, 'prefixWidth'), false);
+});
