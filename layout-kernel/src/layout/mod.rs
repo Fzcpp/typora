@@ -214,6 +214,8 @@ struct Engine<'a, S: LayoutSource<'a>> {
     grid_parents: Vec<GridInfo>,
     /// subgrid 子项的格子起源：节点下标 → (列线, 行线, 列跨, 行跨)，在父格定型时写入。
     subgrid_origins: HashMap<usize, (usize, usize, usize, usize)>,
+    /// 每帧缓存的子树 out-of-flow 判定（相对坐标缓存仅用于无 abs/fixed 的子树）。
+    out_of_flow_cache: HashMap<usize, bool>,
     /// v2 子树缓存：None 时走纯重排路径（v1/oracle/测试）。
     cache: Option<LayoutCache>,
 }
@@ -362,6 +364,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         lines_of: HashMap::new(),
         grid_parents: Vec::new(),
         subgrid_origins: HashMap::new(),
+        out_of_flow_cache: HashMap::new(),
         cache,
     };
     let live_slots = source.live_slots();

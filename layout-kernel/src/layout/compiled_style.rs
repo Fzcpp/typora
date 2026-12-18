@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -891,6 +893,7 @@ pub struct CompiledStyle {
     font_signature: FontSignature,
     font_metrics_id: u32,
     raw_pairs: Vec<(Box<str>, StyleRaw)>,
+    template_canonical_cache: RefCell<Option<Rc<Vec<u8>>>>,
 }
 
 impl PartialEq for CompiledStyle {
@@ -966,6 +969,7 @@ impl CompiledStyle {
             font_signature: FontSignature::default(),
             font_metrics_id: 0,
             raw_pairs,
+            template_canonical_cache: RefCell::new(None),
         };
         style.finish_compile();
         style
@@ -1042,7 +1046,10 @@ impl CompiledStyle {
 
     /// Step2c TemplateKey 结构规范字节：raw_pairs 逐键（BTreeMap→key 升序）编码 + font_signature_key。
     /// 数值 -0.0 归一为 +0.0（仅键）；未知键保留（StyleRaw::Other 用 tag=4 兜底）。
-    pub(crate) fn template_canonical_bytes(&self) -> Vec<u8> {
+    pub(crate) fn template_canonical_bytes(&self) -> Rc<Vec<u8>> {
+        if let Some(cached) = self.template_canonical_cache.borrow().as_ref() {
+            return Rc::clone(cached);
+        }
         fn push_str(out: &mut Vec<u8>, text: &str) {
             out.extend_from_slice(&(text.len() as u32).to_le_bytes());
             out.extend_from_slice(text.as_bytes());
@@ -1065,7 +1072,9 @@ impl CompiledStyle {
         let font_key = self.font_signature_key();
         out.extend_from_slice(&(font_key.len() as u32).to_le_bytes());
         out.extend_from_slice(font_key);
-        out
+        let cached = Rc::new(out);
+        *self.template_canonical_cache.borrow_mut() = Some(Rc::clone(&cached));
+        cached
     }
 
     pub(super) fn ch_width(&self) -> f32 { self.ch_width }

@@ -421,6 +421,29 @@ fn viewport_change_clears_cache_and_matches_oracle() {
 }
 
 #[test]
+fn translated_subtree_hits_ordinary_cache_relative_key_and_matches_oracle() {
+    let tree = "cache_translate";
+    let full = bootstrap(tree);
+    let mut snap = Snapshot::from_full(&full);
+    assert!(full.stats.cache_misses >= 3, "initial full builds card/leaf boundaries");
+    let style = style_record(&style_variant("body", &[("paddingTop", "10px")]));
+    let ops = vec![
+        delta_op(0x09, |w| { w.varint(10); w.buf.extend_from_slice(&style); }),
+        delta_op(0x05, |w| { w.varint(1); w.varint(10); }),
+    ];
+    let out = decode(&step(&delta_frame(tree, 2, (640.0, 480.0), &ops)));
+    assert_eq!(out.status, 0);
+    assert!(out.stats.cache_hits >= 1, "平移后的子树应命中普通相对缓存，got {:?}", out.stats);
+    snap.apply(&out);
+    let mut styles = scene_styles();
+    styles.push((10, style));
+    let mut nodes = scene_nodes();
+    nodes[0].style_id = 10;
+    let oracle = oracle_snapshot("cache_translate_oracle", (640.0, 480.0), &styles, &scene_texts(), &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle, "relative translation cache");
+}
+
+#[test]
 fn structural_remove_and_insert_matches_oracle_with_cache() {
     let tree = "cache_struct";
     let full = bootstrap(tree);
@@ -555,8 +578,10 @@ fn long_deterministic_sequence_keeps_cache_bit_exact() {
         let oracle = oracle_snapshot("cache_long_oracle", viewport, &styles, &texts, &nodes);
         assert_snapshot_matches_oracle(&snap, &oracle, &format!("tick {tick}"));
     }
-    assert_eq!(total_hits, 185, "120 步累计 cache_hits");
-    assert_eq!(total_misses, 229, "120 步累计 cache_misses");
+    // R2：相对坐标 CallKey 让纯平移子树命中普通缓存，命中数较绝对键基线（185）提高；
+    // boxes/lines 仍逐步与 Full oracle 逐 bit 对比。
+    assert_eq!(total_hits, 213, "120 步累计 cache_hits");
+    assert_eq!(total_misses, 201, "120 步累计 cache_misses");
     assert_eq!(total_invalidations, 361, "120 步累计 invalidated_nodes");
-    assert_eq!(total_reflow, 449, "120 步累计 reflow_nodes");
+    assert_eq!(total_reflow, 421, "120 步累计 reflow_nodes");
 }
