@@ -367,6 +367,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// → 按可用宽度装行（CJK 逐字可断、拉丁整词不断、标点不落行首）→ 行盒上下沿取
     /// 「行内各项与容器 strut 的最大值」→ 逐项落位 → 把每段文字的行盒回填给绘制端。
     /// 未做：双向文字、跨元素的行内盒子折断（inline 元素整体不可分）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inline_fill(
         &mut self,
         index: usize,
@@ -380,6 +381,63 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         text_only: bool,
         // 同一 BFC 内当前可能影响本块行盒的浮动排除区。
         floats: &[FloatBox],
+    ) -> f32 {
+        self.inline_fill_entries(index, cx, cy, cw, ch, font, base, text_only, floats, None, true, false)
+    }
+
+    /// 块容器里的匿名行内块：只排 inline 序列 [entry_start, entry_end) 这一段（文本/行内项），
+    /// 行盒按需追加到宿主节点（同一块容器的多个匿名块共用该节点的 lines）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inline_fill_anon_run(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+        floats: &[FloatBox],
+        entry_start: usize,
+        entry_end: usize,
+        append_lines: bool,
+    ) -> f32 {
+        self.inline_fill_entries(index, cx, cy, cw, ch, font, base, false, floats, Some((entry_start, entry_end)), true, append_lines)
+    }
+
+    /// 仅排容器自己的文本（用 textMetrics 退路，不碰 inline 元素子盒）：合成请求缺 inline 文本条目时兜底。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inline_fill_own_text(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+        floats: &[FloatBox],
+    ) -> f32 {
+        self.inline_fill_entries(index, cx, cy, cw, ch, font, base, true, floats, None, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inline_fill_entries(
+        &mut self,
+        index: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font: f32,
+        base: Option<[f32; 4]>,
+        // 只排容器自己的文本段：grid 的匿名网格项用（元素子盒另有自己的格子）。
+        text_only: bool,
+        // 同一 BFC 内当前可能影响本块行盒的浮动排除区。
+        floats: &[FloatBox],
+        entry_range: Option<(usize, usize)>,
+        use_entries: bool,
+        append_lines: bool,
     ) -> f32 {
         let font_size = self.font_size_of(index, font);
         let mut strut = self.line_height_of(index, font_size);
@@ -418,8 +476,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut items: Vec<InlineItem> = Vec::new();
         let entries = self.inline_of(index);
         let mut run = 0usize;
-        if !entries.is_empty() {
-            for entry in entries {
+        if use_entries && !entries.is_empty() {
+            let (range_start, range_end) = entry_range.unwrap_or((0, entries.len()));
+            let range_end = range_end.min(entries.len());
+            let range_start = range_start.min(range_end);
+            for entry in &entries[range_start..range_end] {
                 match entry {
                     InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only, first_line: first_line_opt } => {
                         let offset = (*text_offset).unwrap_or(0);
@@ -817,7 +878,72 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             line_top += line_height;
             is_first_line = false;
         }
-        self.lines_of.insert(index, emitted);
+        if append_lines {
+            self.lines_of.entry(index).or_default().extend(emitted);
+        } else {
+            self.lines_of.insert(index, emitted);
+        }
         (line_top - cy).max(0.0)
+    }
+
+    /// 块容器（自身文本/行内子盒与块级子盒混排）里各匿名行内块的最大内容宽：
+    /// 连续的行内级条目（文本段或 inline 级元素）按块级元素切段，逐段求 max-content 宽后取最大。
+    /// 没有内联条目（无文本段也无 inline 级元素）时返回 None（调用方退回 textMetrics）。
+    pub(super) fn anonymous_inline_max_width(&self, index: usize, containing_width: f32, font_size: f32) -> Option<f32> {
+        let entries = self.inline_of(index);
+        if entries.is_empty() {
+            return None;
+        }
+        let mut widest = 0.0f32;
+        let mut saw_inline_entry = false;
+        let mut run_full = 0.0f32;
+        let mut run_entries = 0usize;
+        let mut run_single_text: Option<f32> = None;
+        let flush_run = |widest: &mut f32, run_full: &mut f32, run_entries: &mut usize, run_single_text: &mut Option<f32>| {
+            if *run_entries > 0 {
+                let width = run_single_text.take().unwrap_or(*run_full);
+                *widest = widest.max(width.max(0.0));
+            }
+            *run_full = 0.0;
+            *run_entries = 0;
+            *run_single_text = None;
+        };
+        for entry in entries {
+            match entry {
+                InlineEntry::Text { width, trim_width, .. } => {
+                    saw_inline_entry = true;
+                    let trimmed = trim_width.unwrap_or(*width).max(0.0);
+                    if run_entries == 0 {
+                        run_single_text = Some(trimmed);
+                    } else {
+                        run_single_text = None;
+                    }
+                    run_full += width.max(0.0);
+                    run_entries += 1;
+                }
+                InlineEntry::Element { path } => {
+                    let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
+                    if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                        continue;
+                    }
+                    if !self.display_of(kid).contains("inline") {
+                        flush_run(&mut widest, &mut run_full, &mut run_entries, &mut run_single_text);
+                        continue;
+                    }
+                    saw_inline_entry = true;
+                    let kid_style = self.style_of(kid);
+                    let kid_font = self.font_size_of(kid, font_size);
+                    let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
+                    let kid_width = self.intrinsic_width(kid, containing_width, kid_font)
+                        + self.intrinsic_chrome(kid, containing_width, kid_font)
+                        + kid_margin.horizontal();
+                    run_full += kid_width.max(0.0);
+                    run_entries += 1;
+                    run_single_text = None;
+                }
+            }
+        }
+        flush_run(&mut widest, &mut run_full, &mut run_entries, &mut run_single_text);
+        if saw_inline_entry { Some(widest.max(0.0)) } else { None }
     }
 }

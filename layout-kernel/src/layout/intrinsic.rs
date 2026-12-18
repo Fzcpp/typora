@@ -12,7 +12,7 @@ fn pure_percentage(text: &str) -> bool {
 
 /// 文本段在 min-content 约束下的宽：最长不可断片段。
 /// 规则与行内断行一致（CJK 逐字可断、数字/拉丁整词不断、空白可断）；nowrap/pre 不折行取整段。
-fn text_min_content_width(
+pub(super) fn text_min_content_width(
     width: f32,
     trim_width: Option<f32>,
     text: Option<&str>,
@@ -216,11 +216,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             return widest.max(0.0);
         }
         let mut widest = 0.0f32;
-        if let Some(metrics) = self.nodes.text_metrics(index) {
-            widest = widest.max(metrics.width);
+        let entries = self.inline_of(index);
+        let has_text_entry = entries.iter().any(|entry| matches!(entry, InlineEntry::Text { .. }));
+        // 没有 inline 文本条目的合成请求才退回 textMetrics 整段宽。
+        // 有文本条目时按最长不可断片段逐段算：块容器自身文本与块子盒混排时，
+        // textMetrics.width 是全段宽（还含尾随空白），会把 auto_min 抬高成整行宽。
+        if !has_text_entry {
+            if let Some(metrics) = self.nodes.text_metrics(index) {
+                widest = widest.max(metrics.width);
+            }
         }
         // 块容器自身文本（与块子盒混排时）也按最长不可断片段参与。
-        for entry in self.inline_of(index) {
+        for entry in entries {
             if let InlineEntry::Text { width, trim_width, text, advances, .. } = entry {
                 let trimmed = trim_width.unwrap_or(*width);
                 if trimmed <= 0.01 { continue; }
@@ -235,6 +242,27 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             widest = widest.max(self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal());
         }
         widest.max(0.0)
+    }
+
+    /// 内容盒 min-content 高度（列向 flex 自动最小尺寸的 content size suggestion）：
+    /// 在给定交叉宽下按 auto 高量一遍内容（忽略自身显式 height），保留自身 min/max-height 夹取。
+    /// 尺寸 containment 的 auto 高贡献为 0（与 min_content_width 同口径）。
+    pub(super) fn min_content_height(
+        &mut self,
+        index: usize,
+        containing_width: f32,
+        containing_height: f32,
+        font: f32,
+        forced_width: Option<f32>,
+    ) -> f32 {
+        let container_type = self.keyword(index, "containerType", "normal");
+        if container_type == "size" || container_type == "inline-size" {
+            return 0.0;
+        }
+        let laid = self.layout_box_auto_height(
+            index, containing_width, containing_height.max(0.0), font, forced_width,
+        );
+        laid.content[3].max(0.0)
     }
 
     /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。
@@ -355,7 +383,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
         let mut widest = 0.0f32;
-        if let Some(metrics) = self.nodes.text_metrics(index) {
+        // 块容器自身文本/行内子盒被块级子盒切成若干匿名行内块：max-content 取各段最大宽，
+        // 段边界上的首尾空白按 trimWidth 裁掉（.meta span 的 "击杀 " 宽 = 33.125 而非 38.052）。
+        if let Some(mixed) = self.anonymous_inline_max_width(index, containing_width, font_size) {
+            widest = widest.max(mixed);
+        } else if let Some(metrics) = self.nodes.text_metrics(index) {
             widest = widest.max(metrics.width);
         }
         for kid in self.kids_of(index) {

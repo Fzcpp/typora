@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 
 /// 浮动盒的 margin box（绝对坐标，已经含四边 margin）：行盒需要避让的区域。
@@ -78,12 +79,72 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             bottom
         };
 
+        // 块容器自身文本/行内子盒与块级子盒混排（CSS 2.1 §9.2.1.1）：连续的行内级内容
+        // 要包成匿名块盒，再与块级子盒按 DOM 顺序依次堆叠。按 inline 序列把文本段归属到
+        // 其后的第一个在流子盒，没有后继的归到末尾；脱流元素不打断匿名块。
+        let entries = self.inline_of(index);
+        let own_text = !self.nodes.text(index).trim().is_empty();
+        let mut runs_before: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        let mut trailing_runs: Vec<(usize, usize)> = Vec::new();
+        let mut pending_run: Option<(usize, usize)> = None;
+        let mut pending_visible = false;
+        let mut saw_text_entry = false;
+        for (entry_index, entry) in entries.iter().enumerate() {
+            match entry {
+                InlineEntry::Text { text, trim_width, width, .. } => {
+                    saw_text_entry = true;
+                    let visible = match text.as_deref() {
+                        Some(value) => !value.trim().is_empty(),
+                        None => trim_width.unwrap_or(*width) > 0.01,
+                    };
+                    match pending_run.as_mut() {
+                        Some((_, end)) => *end = entry_index + 1,
+                        None => pending_run = Some((entry_index, entry_index + 1)),
+                    }
+                    pending_visible |= visible;
+                }
+                InlineEntry::Element { path } => {
+                    let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
+                    if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                        continue;
+                    }
+                    if let Some(run) = pending_run.take() {
+                        if pending_visible {
+                            runs_before.entry(kid).or_default().push(run);
+                        }
+                        pending_visible = false;
+                    }
+                }
+            }
+        }
+        if let Some(run) = pending_run.take() {
+            if pending_visible {
+                trailing_runs.push(run);
+            }
+        }
+        let own_text_fallback = own_text && !saw_text_entry;
+        let mut anon_lines_started = false;
+
         let mut cursor = cy;
         let mut pending = 0.0f32;
         let mut first = true;
+        if own_text_fallback {
+            // 合成请求缺 inline 文本条目时，用 textMetrics 退路把容器自身文本排成匿名块。
+            let top = cursor + if first && absorbs_top { 0.0 } else { collapse(pending, 0.0) };
+            let height = self.inline_fill_own_text(index, cx, top, cw, ch, font_size, base, &floats);
+            cursor = top + height;
+            pending = 0.0;
+            first = false;
+        }
         for kid in self.kids_of(index) {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
+            }
+            if let Some(runs) = runs_before.get(&kid) {
+                self.lay_anonymous_runs(
+                    index, runs, cx, cw, ch, font_size, base, &floats,
+                    &mut cursor, &mut pending, &mut first, absorbs_top, &mut anon_lines_started,
+                );
             }
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
@@ -298,6 +359,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             pending = laid.bottom_margin;
             first = false;
         }
+        if !trailing_runs.is_empty() {
+            self.lay_anonymous_runs(
+                index, &trailing_runs, cx, cw, ch, font_size, base, &floats,
+                &mut cursor, &mut pending, &mut first, absorbs_top, &mut anon_lines_started,
+            );
+        }
         let escapes_bottom = border.bottom == 0.0 && padding.bottom == 0.0 && !self.is_bfc_root(index);
         if first {
             return (0.0, 0.0);
@@ -306,6 +373,35 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 末尾子盒的下边距也要能穿出去，和自身的下边距一起参与父级的邻居折叠。
         let escaped = if escapes_bottom { pending } else { 0.0 };
         ((bottom - cy).max(0.0), escaped)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lay_anonymous_runs(
+        &mut self,
+        index: usize,
+        runs: &[(usize, usize)],
+        cx: f32,
+        cw: f32,
+        ch: f32,
+        font_size: f32,
+        base: Option<[std::primitive::f32; 4]>,
+        floats: &[FloatBox],
+        cursor: &mut std::primitive::f32,
+        pending: &mut std::primitive::f32,
+        first: &mut bool,
+        absorbs_top: bool,
+        anon_lines_started: &mut bool,
+    ) {
+        for &(start, end) in runs {
+            let top = *cursor + if *first && absorbs_top { 0.0 } else { collapse(*pending, 0.0) };
+            let height = self.inline_fill_anon_run(
+                index, cx, top, cw, ch, font_size, base, floats, start, end, *anon_lines_started,
+            );
+            *anon_lines_started = true;
+            *cursor = top + height;
+            *pending = 0.0;
+            *first = false;
+        }
     }
 }
 
