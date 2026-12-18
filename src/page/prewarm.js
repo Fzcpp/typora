@@ -642,7 +642,10 @@ export function createPrewarm(options = {}) {
     addStage('P2', p2);
 
     // P3: 合成 layout 请求跑一次内核（JIT 热身；不触碰活树/画面）。
-    if (typeof options.v2Adapter === 'object' && options.v2Adapter && options.v2Adapter.enabled === true) {
+    // v2TemplateWarm 仅在 L2a/Step2c 实际提供 warmTemplateState 时启用；否则保留 v1 layoutWarm 热身。
+    const v2WarmHook = typeof options.v2Adapter === 'object' && options.v2Adapter
+      && options.v2Adapter.enabled === true && typeof options.v2Adapter.warmTemplateState === 'function';
+    if (v2WarmHook) {
       const p3v2 = manifest.states.map((st, idx) => ({ stage: 'P3', type: 'v2TemplateWarm', stateIndex: idx }));
       addStage('P3', p3v2);
     } else if (options.kernel && typeof options.kernel.layout === 'function' && typeof options.measureFn === 'function') {
