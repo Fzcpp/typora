@@ -729,3 +729,100 @@ test('metricsRev 失效闭环：observer 同 tree_key/NodeId Full 重测，resyn
     TreeMutationObserver.reset();
   }
 });
+
+// 回归：手牌整批重渲染（旧卡片 button 整棵 RemoveSubtree + 新卡片 InsertNode）时，
+// 曾因 deleteSubtreeState 边遍历边删导致孙子 img 残留 live 树：
+//   decodedToResponse -> missing box state for live node id <imgId> (691 现场)
+//   下一帧 needsV2Resync Full 重建 -> prepareNodePayload missing parent node id for k<art> (k742 现场)
+// 修复后同一帧应一次 delta 成功，resync=0、无告警，后续增量继续可用。
+test('v2 observer 整批重渲染手牌：孙子节点随祖先子树清除，不复发 691 缺失盒 / k742 缺失父 链', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const makeCard = (index) => {
+    const btn = new UINode('button');
+    btn.style.display = 'block';
+    btn.style.width = '60px';
+    btn.style.height = '80px';
+    const cost = new UINode('span');
+    cost.style.display = 'block';
+    cost.appendChild(textNode(String(index)));
+    const art = new UINode('span');
+    art.style.display = 'block';
+    const img = new UINode('img');
+    img.style.display = 'block';
+    img.style.width = '40px';
+    img.style.height = '40px';
+    img.intrinsicSize = { width: 40, height: 40 };
+    art.appendChild(img);
+    const name = new UINode('span');
+    name.style.display = 'block';
+    name.appendChild(textNode('C' + index));
+    btn.appendChild(cost);
+    btn.appendChild(art);
+    btn.appendChild(name);
+    return { btn, art, img };
+  };
+  const buildHandTree = (indices) => {
+    const body = new UINode('body');
+    body.style.width = '800px';
+    body.style.fontSize = '14px';
+    body.style.lineHeight = '20px';
+    const hand = new UINode('div');
+    hand.style.display = 'block';
+    const cards = indices.map((index) => makeCard(index));
+    for (const card of cards) hand.appendChild(card.btn);
+    body.appendChild(hand);
+    return { body, hand, cards };
+  };
+  const viewport = { width: 800, height: 600 };
+  const { body, hand, cards } = buildHandTree([0, 1, 2, 3, 4]);
+  const backend = createRustBackend({ kernel: createWasmKernel(api), measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver });
+  backend.mount(body);
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.map(String).join(' ')); };
+  try {
+    backend.compute(viewport);
+    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
+    const oldImgIds = cards.map((card) => card.img._nodeId);
+    assert.ok(oldImgIds.every((id) => Number.isInteger(id) && id > 0), 'Full 后子节点应带 NodeId');
+    assert.ok(cards.every((card) => Number.isInteger(card.art._nodeId) && card.art._nodeId > 0));
+    const beforeDelta = globalThis.__typoraKernelV2Probe.delta;
+    assert.equal(warnings.length, 0);
+
+    // 同一帧内移除全部旧卡片（button 子树含 span.art > img 孙子）并插入新卡片。
+    for (const card of cards) hand.removeChild(card.btn);
+    const nextCards = [10, 11, 12].map((index) => makeCard(index));
+    for (const card of nextCards) hand.appendChild(card.btn);
+    backend.compute(viewport);
+
+    const probe = globalThis.__typoraKernelV2Probe;
+    assert.equal(probe.delta, beforeDelta + 1, '整批重渲染应走一帧 observer delta');
+    assert.equal(probe.resync, 0, '不得触发 fallback/resync');
+    assert.equal(probe.protocol_error, 0);
+    assert.deepEqual(warnings, [], '不得出现 missing box state / missing parent node id 告警');
+    const oracle = buildHandTree([10, 11, 12]);
+    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    assertSameState(collectState(body), collectState(oracle.body), 'hand rerender');
+
+    // 复用同一树继续做增量：若上一帧残留 orphan，这里会再次触发 missing parent k742。
+    nextCards[0].btn.appendChild(textNode('X'));
+    const oracleAfter = buildHandTree([10, 11, 12]);
+    oracleAfter.cards[0].btn.appendChild(textNode('X'));
+    applyBoxes(oracleAfter.body, callJson('layout_len', buildRequest(oracleAfter.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    backend.compute(viewport);
+    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0, '后续增量不得再次 fallback');
+    assert.deepEqual(warnings, [], '后续增量不得重复告警');
+    assertSameState(collectState(body), collectState(oracleAfter.body), 'delta after rerender');
+  } finally {
+    console.warn = originalWarn;
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+    TreeMutationObserver.reset();
+  }
+});

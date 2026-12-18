@@ -861,17 +861,49 @@ export function createWasmKernel(api, options = {}) {
     return false;
   }
 
-  function deleteSubtreeState(tree, rootPath) {
-    for (const livePath of [...tree.liveNodes.keys()]) {
-      if (isTreeSubtreePath(tree, livePath, rootPath)) {
-        tree.liveNodes.delete(livePath);
-        const id = tree.pathToId.get(livePath);
-        if (id !== undefined) tree.idToPath.delete(id);
-        clearPathState(tree, livePath);
+  function collectSubtreePaths(tree, rootPath) {
+    const doomed = new Set([rootPath]);
+    if (rootPath == null) return doomed;
+    // Legacy hierarchical paths can match by path prefix without parent links.
+    for (const path of tree.pathToId.keys()) {
+      if (isInSubtree(path, rootPath)) doomed.add(path);
+    }
+    // Snapshot parent→children before deleting anything. Deleting a parent used to
+    // clear its live/meta entry first, so the ancestor walk for grandchildren broke
+    // and left them live after their ancestor subtree was removed (691/k742 bug).
+    const childrenByParent = new Map();
+    const link = (path, node) => {
+      if (typeof path !== "string" || !node) return;
+      const parent = node.parent != null ? node.parent : node.parentPath;
+      if (parent == null) return;
+      let list = childrenByParent.get(parent);
+      if (!list) { list = []; childrenByParent.set(parent, list); }
+      list.push(path);
+    };
+    for (const [path, node] of tree.liveNodes) link(path, node);
+    for (const [path, node] of tree.meta) link(path, node);
+    const queue = [...doomed];
+    while (queue.length) {
+      const parent = queue.pop();
+      const kids = childrenByParent.get(parent);
+      if (!kids) continue;
+      for (const kid of kids) {
+        if (doomed.has(kid)) continue;
+        doomed.add(kid);
+        queue.push(kid);
       }
     }
-    for (const knownPath of [...tree.pathToId.keys()]) {
-      if (isTreeSubtreePath(tree, knownPath, rootPath)) clearPathState(tree, knownPath);
+    return doomed;
+  }
+
+  function deleteSubtreeState(tree, rootPath) {
+    if (rootPath == null) return;
+    const doomed = collectSubtreePaths(tree, rootPath);
+    for (const path of doomed) {
+      tree.liveNodes.delete(path);
+      const id = tree.pathToId.get(path);
+      if (id !== undefined) tree.idToPath.delete(id);
+      clearPathState(tree, path);
     }
   }
 
