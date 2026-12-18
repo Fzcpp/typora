@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildRequest, applyBoxes, createRustBackend, styleFor } from "../src/layout/rust-backend.js";
+import { createWasmKernel } from "../src/layout/wasm-kernel.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distWasm = path.join(root, "layout-kernel", "dist", "layout_kernel.wasm");
@@ -19,17 +20,10 @@ const wasmFile = existsSync(distWasm) ? distWasm : targetWasm;
 const bytes = readFileSync(wasmFile);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
+const wasmKernel = createWasmKernel(api, { forceV2: true });
 const kernel = {
   layout(request) {
-    const input = encoder.encode(JSON.stringify(request));
-    const pointer = api.alloc(input.length);
-    new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-    const length = api.layout_len(pointer, input.length);
-    const resultPointer = api.result_ptr();
-    return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, resultPointer, length)));
+    return wasmKernel.layout({ ...request, tree: "backend-smoke" });
   }
 };
 

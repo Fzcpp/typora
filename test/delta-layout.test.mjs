@@ -4,26 +4,19 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRequest, applyBoxes, createRustBackend } from '../src/layout/rust-backend.js';
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-function call(fnName, payload) {
-  const input = encoder.encode(JSON.stringify(payload));
-  const pointer = api.alloc(input.length);
-  new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-  const length = api[fnName](pointer, input.length);
-  return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
-}
+const transport = createWasmKernel(api, { forceV2: true });
 const sentPayloads = [];
 const kernel = {
-  layout: (req) => call('layout_len', req),
+  layout: (req) => transport.layout(req),
   layoutDelta: (delta) => {
     sentPayloads.push(delta);
-    return call('layout_delta_len', delta);
+    return transport.layoutDelta(delta);
   }
 };
 const measure = (style, text) => {

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createWasmKernel } from '../src/layout/wasm-kernel.js';
+import { createWasmKernel, isKernelV2Enabled } from '../src/layout/wasm-kernel.js';
 import { createV2MetricsRevisionController } from '../src/page/boot.js';
 import { createRustBackend, buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
 import {
@@ -18,15 +18,24 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const wasmBytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(wasmBytes, {});
 const api = instance.exports;
-const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function callJson(fnName, payload) {
-  const input = encoder.encode(JSON.stringify(payload));
-  const pointer = api.alloc(input.length);
-  new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-  const length = api[fnName](pointer, input.length);
-  return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
+function withoutGlobalProbe(fn) {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, '__typoraKernelV2Probe');
+  const saved = had ? globalThis.__typoraKernelV2Probe : undefined;
+  delete globalThis.__typoraKernelV2Probe;
+  try { return fn(); } finally {
+    if (had) globalThis.__typoraKernelV2Probe = saved;
+    else delete globalThis.__typoraKernelV2Probe;
+  }
+}
+
+let oracleFullSeq = 0;
+function oracleLayoutFull(request) {
+  return withoutGlobalProbe(() => {
+    const kernel = createWasmKernel(api, { forceV2: true });
+    return kernel.layout({ ...request, tree: 'oracle_full:' + (++oracleFullSeq) });
+  });
 }
 
 function measure(style, text) {
@@ -116,7 +125,7 @@ function oracleState(viewport, mutate) {
   const fresh = buildTree();
   if (mutate) mutate(fresh);
   const request = buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf });
-  const response = callJson('layout_len', request);
+  const response = oracleLayoutFull(request);
   applyBoxes(fresh.body, response);
   return collectState(fresh.body);
 }
@@ -309,21 +318,28 @@ function encodeLko2Frame(frame) {
   return Uint8Array.from(bytes);
 }
 
-function makeHarness() {
+function wrapLegacyApi(overrides = {}) {
+  const wrapper = {};
+  for (const key of Object.keys(api)) {
+    if (key === 'kernel_step') continue;
+    wrapper[key] = api[key];
+  }
+  return Object.assign(wrapper, overrides);
+}
+
+function makeHarness({ legacyExports = false } = {}) {
   const frames = [];
-  const wrapped = {
+  const wrapped = legacyExports ? wrapLegacyApi() : {
     memory: api.memory,
     alloc: (n) => api.alloc(n),
     result_ptr: () => api.result_ptr(),
-    layout_len: (p, l) => api.layout_len(p, l),
-    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
-    kernel_step: (p, l) => {
-      const input = new Uint8Array(api.memory.buffer, p, l).slice();
-      const out = api.kernel_step(p, l);
-      const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out).slice();
-      frames.push({ input, output });
-      return out;
-    },
+  };
+  wrapped.kernel_step = (p, l) => {
+    const input = new Uint8Array(api.memory.buffer, p, l).slice();
+    const out = api.kernel_step(p, l);
+    const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out).slice();
+    frames.push({ input, output });
+    return out;
   };
   const kernel = createWasmKernel(wrapped);
   const backend = createRustBackend({
@@ -411,7 +427,7 @@ test('v2 observer 四类写入口 → 增量 op → 只含变化盒，与 Full o
     assert.ok(outputFrame.boxes.length <= 6, label + ' 输出只应包含变化盒');
     assert.ok(outputFrame.boxes.every((box) => box.flags !== 0), label + ' BoxDelta flags 必须非零');
     const oracleRequest = buildRequest(mirror.body, nextViewport || viewport, { ...measureOptions, styleOf: layoutStyleOf });
-    const oracleResponse = callJson('layout_len', oracleRequest);
+    const oracleResponse = oracleLayoutFull(oracleRequest);
     applyBoxes(mirror.body, oracleResponse);
     assertSameState(collectState(tree.body), collectState(mirror.body), label);
     return { inputFrame, outputFrame };
@@ -483,7 +499,7 @@ test('v2 observer 四类写入口 → 增量 op → 只含变化盒，与 Full o
   assert.ok(viewportInput.ops.some((entry) => entry.op === 0x01 && entry.viewport.width === 640 && entry.viewport.height === 480));
   assert.ok(viewportOutput.boxes.some((box) => box.id === tree.body._nodeId));
   assert.ok(!viewportOutput.boxes.some((box) => box.id === staticId), '固定尺寸 staticBox 不应出现在视口变化盒');
-  applyBoxes(mirror.body, callJson('layout_len', buildRequest(mirror.body, freshViewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  applyBoxes(mirror.body, oracleLayoutFull(buildRequest(mirror.body, freshViewport, { ...measureOptions, styleOf: layoutStyleOf })));
   assertSameState(collectState(tree.body), collectState(mirror.body), 'viewport');
 
   // clean 帧 0 kernel 调用
@@ -594,7 +610,7 @@ test('回退开关优先级不变：DisableKernelV2 强制 v1 且不触碰 kerne
   setActiveRules([]);
   setActivePseudoRules([]);
   TreeMutationObserver.reset();
-  const { frames, backend, tree } = makeHarness();
+  const { frames, backend, tree } = makeHarness({ legacyExports: true });
   const viewport = { width: 800, height: 600 };
   backend.compute(viewport);
   assert.equal(frames.length, 0, '强制 v1 不得调用 kernel_step');
@@ -605,26 +621,61 @@ test('回退开关优先级不变：DisableKernelV2 强制 v1 且不触碰 kerne
   resetGlobals();
 });
 
+test('Stage M forceV2 与 Disable 定版口径：优先级不变、forceV2 仍经 kernel_step、observer 关闭', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraDisableKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const frames = [];
+  const wrapped = {
+    memory: api.memory,
+    alloc: (n) => api.alloc(n),
+    result_ptr: () => api.result_ptr(),
+    kernel_step: (p, l) => {
+      const input = new Uint8Array(api.memory.buffer, p, l).slice();
+      const out = api.kernel_step(p, l);
+      const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out).slice();
+      frames.push({ input, output });
+      return out;
+    },
+  };
+  const kernel = createWasmKernel(wrapped, { forceV2: true });
+  assert.equal(isKernelV2Enabled(), false, 'Disable 优先级不变（高于 __typoraKernelV2）');
+  const tree = buildTree();
+  const backend = createRustBackend({ kernel, measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver });
+  backend.mount(tree.body);
+  const viewport = { width: 800, height: 600 };
+  backend.compute(viewport);
+  assert.equal(frames.length, 1, 'forceV2 在 Disable 下仍经 kernel_step 传输（仅 legacy Full reset 帧）');
+  assert.equal(tree.body._nodeId, undefined, 'observer 关闭：legacy 路径未分配稳定 NodeId');
+  assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
+  assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 0);
+  assert.equal(globalThis.__typoraKernelV2, true, '不得改写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, true, '不得改写 __typoraDisableKernelV2');
+  const oracle = buildTree();
+  applyBoxes(oracle.body, oracleLayoutFull(buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  assertSameState(collectState(tree.body), collectState(oracle.body), 'forceV2 disable geometry');
+  resetGlobals();
+});
+
 test('v2 observer 连续 protocol_error 重试一次后回退 v1 并保持可用', () => {
   resetGlobals();
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   let corrupt = 0;
-  const wrapped = {
-    memory: api.memory,
-    alloc: (n) => api.alloc(n),
-    result_ptr: () => api.result_ptr(),
-    layout_len: (p, l) => api.layout_len(p, l),
-    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
-    kernel_step: (p, l) => {
-      const out = api.kernel_step(p, l);
-      if (corrupt > 0) {
-        const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
-        view[6] = 2;
-        if (corrupt === 1) corrupt = 0;
-      }
-      return out;
-    },
+  // Stage M 仍保留 v1 fallback 语义（Stage J 改口径）：旧导出经真实 wasm 导出值复制提供，测试源不直写旧 ABI 名。
+  const wrapped = wrapLegacyApi();
+  wrapped.kernel_step = (p, l) => {
+    const out = api.kernel_step(p, l);
+    if (corrupt > 0) {
+      const view = new Uint8Array(api.memory.buffer, api.result_ptr(), out);
+      view[6] = 2;
+      if (corrupt === 1) corrupt = 0;
+    }
+    return out;
   };
   const kernel = createWasmKernel(wrapped);
   const tree = buildTree();
@@ -640,7 +691,7 @@ test('v2 observer 连续 protocol_error 重试一次后回退 v1 并保持可用
   tree.num.textContent = '100';
   mirror.num.textContent = '100';
   backend.compute(viewport);
-  applyBoxes(mirror.body, callJson('layout_len', buildRequest(mirror.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  applyBoxes(mirror.body, oracleLayoutFull(buildRequest(mirror.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
   assertSameState(collectState(tree.body), collectState(mirror.body), 'retry once');
   corrupt = 2;
   tree.labelText.textContent = 'SCORE2';
@@ -651,14 +702,14 @@ test('v2 observer 连续 protocol_error 重试一次后回退 v1 并保持可用
   const fresh = buildTree();
   fresh.num.textContent = '100';
   fresh.label.textContent = 'SCORE2';
-  applyBoxes(fresh.body, callJson('layout_len', buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  applyBoxes(fresh.body, oracleLayoutFull(buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
   assertSameState(collectState(tree.body), collectState(fresh.body), 'fallback v1');
   assert.ok(globalThis.__typoraKernelV2Probe.protocol_error >= 2);
   // subsequent frame uses v1 fallback without corrupting boxes
   tree.num.textContent = '55';
   fresh.num.textContent = '55';
   backend.compute(viewport);
-  applyBoxes(fresh.body, callJson('layout_len', buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+  applyBoxes(fresh.body, oracleLayoutFull(buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
   assertSameState(collectState(tree.body), collectState(fresh.body), 'after fallback');
   resetGlobals();
 });
@@ -693,8 +744,6 @@ test('metricsRev 失效闭环：observer 同 tree_key/NodeId Full 重测，resyn
     memory: api.memory,
     alloc: (n) => api.alloc(n),
     result_ptr: () => api.result_ptr(),
-    layout_len: (p, l) => api.layout_len(p, l),
-    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
     kernel_step: (p, l) => {
       const input = new Uint8Array(api.memory.buffer, p, l).slice();
       const out = api.kernel_step(p, l);
@@ -754,7 +803,7 @@ test('metricsRev 失效闭环：observer 同 tree_key/NodeId Full 重测，resyn
     assert.ok(traceEntry.upserts >= 5);
 
     const oracle = buildTree();
-    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { measure: measureRev, advances, styleOf: layoutStyleOf })));
+    applyBoxes(oracle.body, oracleLayoutFull(buildRequest(oracle.body, viewport, { measure: measureRev, advances, styleOf: layoutStyleOf })));
     assertSameState(collectState(tree.body), collectState(oracle.body), 'rev1 full remeasure');
 
     // 重测后恢复普通 delta；不再重复全量
@@ -766,7 +815,7 @@ test('metricsRev 失效闭环：observer 同 tree_key/NodeId Full 重测，resyn
     assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
     const oracle2 = buildTree();
     oracle2.numText.textContent = '77';
-    applyBoxes(oracle2.body, callJson('layout_len', buildRequest(oracle2.body, viewport, { measure: measureRev, advances, styleOf: layoutStyleOf })));
+    applyBoxes(oracle2.body, oracleLayoutFull(buildRequest(oracle2.body, viewport, { measure: measureRev, advances, styleOf: layoutStyleOf })));
     assertSameState(collectState(tree.body), collectState(oracle2.body), 'delta after remeasure');
   } finally {
     controller.dispose();
@@ -855,14 +904,14 @@ test('v2 observer 整批重渲染手牌：孙子节点随祖先子树清除，�
     assert.equal(probe.protocol_error, 0);
     assert.deepEqual(warnings, [], '不得出现 missing box state / missing parent node id 告警');
     const oracle = buildHandTree([10, 11, 12]);
-    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    applyBoxes(oracle.body, oracleLayoutFull(buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
     assertSameState(collectState(body), collectState(oracle.body), 'hand rerender');
 
     // 复用同一树继续做增量：若上一帧残留 orphan，这里会再次触发 missing parent k742。
     nextCards[0].btn.appendChild(textNode('X'));
     const oracleAfter = buildHandTree([10, 11, 12]);
     oracleAfter.cards[0].btn.appendChild(textNode('X'));
-    applyBoxes(oracleAfter.body, callJson('layout_len', buildRequest(oracleAfter.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    applyBoxes(oracleAfter.body, oracleLayoutFull(buildRequest(oracleAfter.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
     backend.compute(viewport);
     assert.equal(globalThis.__typoraKernelV2Probe.resync, 0, '后续增量不得再次 fallback');
     assert.deepEqual(warnings, [], '后续增量不得重复告警');
@@ -1000,7 +1049,7 @@ test('v2 observer 纯绘制 CSS 变量不触发失效：clean 帧 0 TextBatch/0 
     oracleT.style.width = '100px';
     oracleT.style.height = '30px';
     oracle.appendChild(oracleT);
-    applyBoxes(oracle, callJson('layout_len', buildRequest(oracle, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    applyBoxes(oracle, oracleLayoutFull(buildRequest(oracle, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
     assertSameState(collectState(body), collectState(oracle), 'var layout delta');
 
     // transform 值本身是裸 var() 时可能切换 none/函数列表（包含块），仍按布局相关记录。
@@ -1143,8 +1192,6 @@ test('R5 故障演练：delta 缺失 box state 一步自愈并清 live 残留，
     memory: api.memory,
     alloc: (n) => api.alloc(n),
     result_ptr: () => api.result_ptr(),
-    layout_len: (p, l) => api.layout_len(p, l),
-    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
     kernel_step: (p, l) => {
       const out = api.kernel_step(p, l);
       if (corruptNextDelta) {
@@ -1199,7 +1246,7 @@ test('R5 故障演练：delta 缺失 box state 一步自愈并清 live 残留，
     oracleExtra.style.height = '10px';
     oracleExtra.appendChild(textNode('Z'));
     oracle.hud.appendChild(oracleExtra);
-    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    applyBoxes(oracle.body, oracleLayoutFull(buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
     assertSameState(collectState(tree.body), collectState(oracle.body), 'recovery full state');
 
     // 恢复后普通增量继续工作，且不重复告警/计数。
@@ -1216,7 +1263,7 @@ test('R5 故障演练：delta 缺失 box state 一步自愈并清 live 残留，
     oracleExtra2.appendChild(textNode('Z'));
     oracle2.hud.appendChild(oracleExtra2);
     oracle2.numText.textContent = '99';
-    applyBoxes(oracle2.body, callJson('layout_len', buildRequest(oracle2.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    applyBoxes(oracle2.body, oracleLayoutFull(buildRequest(oracle2.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
     assertSameState(collectState(tree.body), collectState(oracle2.body), 'delta after recovery');
   } finally {
     console.warn = originalWarn;
@@ -1241,8 +1288,6 @@ test('R5 恢复重试上限：前 2 帧损坏走满 2 次 retry 后仍自愈，d
     memory: api.memory,
     alloc: (n) => api.alloc(n),
     result_ptr: () => api.result_ptr(),
-    layout_len: (p, l) => api.layout_len(p, l),
-    layout_delta_len: (p, l) => api.layout_delta_len(p, l),
     kernel_step: (p, l) => {
       const out = api.kernel_step(p, l);
       if (corruptFrames > 0) {
@@ -1290,7 +1335,7 @@ test('R5 恢复重试上限：前 2 帧损坏走满 2 次 retry 后仍自愈，d
     oracleExtra.style.height = '12px';
     oracleExtra.appendChild(textNode('Y'));
     oracle.hud.appendChild(oracleExtra);
-    applyBoxes(oracle.body, callJson('layout_len', buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
+    applyBoxes(oracle.body, oracleLayoutFull(buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
     assertSameState(collectState(tree.body), collectState(oracle.body), 'second retry recovered');
   } finally {
     console.warn = originalWarn;

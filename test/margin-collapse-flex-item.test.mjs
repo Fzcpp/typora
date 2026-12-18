@@ -4,20 +4,13 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-function call(fnName, payload) {
-  const input = encoder.encode(JSON.stringify(payload));
-  const pointer = api.alloc(input.length);
-  new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-  const length = api[fnName](pointer, input.length);
-  return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
-}
+const kernel = createWasmKernel(api, { forceV2: true });
 const measure = () => ({
   width: 0, ascent: 0, descent: 0, strutAscent: 0, normalLineHeight: 0,
   xHeight: 0, trimWidth: 0, spaceWidth: 0
@@ -75,7 +68,7 @@ const box = (n) => [n.layout.x, n.layout.y, n.layout.w, n.layout.h];
 
 test('flex item 建立 BFC：子盒 margin-top 不穿出，opacity/transform 包裹高度包含折叠后的间距', () => {
   const t = buildFixture();
-  const response = call('layout_len', buildRequest(t.body, { width: 800, height: 600 }, { measure, advances }));
+  const response = kernel.layout(buildRequest(t.body, { width: 800, height: 600 }, { measure, advances }));
   assert.ok(!response.error, response.error);
   applyBoxes(t.body, response);
 
@@ -139,7 +132,7 @@ test('flex 交叉轴 auto margin 优先于 align-self：列向双 auto 居中，
     marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px',
     paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px'
   }, [modal, row]);
-  const response = call('layout_len', buildRequest(body, { width: 800, height: 600 }, { measure, advances }));
+  const response = kernel.layout(buildRequest(body, { width: 800, height: 600 }, { measure, advances }));
   assert.ok(!response.error, response.error);
   applyBoxes(body, response);
 

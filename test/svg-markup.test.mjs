@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareSvgMarkup, svgIntrinsicOf, svgMarkupOf, svgStyleTextOf, svgRasterMarkup } from '../src/page/svg-markup.js';
 import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 
 test('svgRasterMarkup：runtime 表 svg outerHTML 按布局框 2× 栅格并保留子图形 fill', () => {
   const raw = '<svg viewBox="0 0 64 64"><path d="M8 46h48l-2.4-27-10 10-4.6-21-7 17-7-17-4.6 21-10-10L8 46Z" fill="#f4c44d"/><rect x="7" y="48" width="50" height="8" rx="2" fill="#a87223"/></svg>';
@@ -142,12 +143,9 @@ const layoutRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const wasmBytes = readFileSync(path.join(layoutRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance: layoutInstance } = await WebAssembly.instantiate(wasmBytes, {});
 const layoutApi = layoutInstance.exports;
+const layoutKernel = createWasmKernel(layoutApi, { forceV2: true });
 function runLayoutKernel(request) {
-  const input = new TextEncoder().encode(JSON.stringify(request));
-  const pointer = layoutApi.alloc(input.length);
-  new Uint8Array(layoutApi.memory.buffer, pointer, input.length).set(input);
-  const length = layoutApi.layout_len(pointer, input.length);
-  return JSON.parse(new TextDecoder().decode(new Uint8Array(layoutApi.memory.buffer, layoutApi.result_ptr(), length)));
+  return layoutKernel.layout(request);
 }
 const FONT_14_21 = { width: 0, ascent: 14, descent: 5, strutAscent: 16, normalLineHeight: 21, lineAscent: 16, lineBoxHeight: 21, spaceWidth: 4, trimWidth: 0 };
 const near = (actual, expected) => Math.abs(actual - expected) < 0.01;

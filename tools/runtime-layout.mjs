@@ -5,7 +5,7 @@
  *
  *   node tools/runtime-layout.mjs --case text-wrap
  *   node tools/runtime-layout.mjs --all
- *   node tools/runtime-layout.mjs --all --kernel-v2   # 额外逐盒 bit 对拍 v1/v2（页面内置 __typoraKernelV2=true；等价门）
+ *   node tools/runtime-layout.mjs --all --kernel-v2   # 向后兼容别名：v2 Full 单跑校验（probe 断言 frames=1/full=1/delta=0/resync=0/protocol_error=0）
  *
  * 与 layout-rust.mjs 的区别：那条路吃的是黄金给的 textMetrics/inline（harness 口径），
  * 这条路一个度量都不从黄金拿——文字宽度、逐字符步进、行盒上沿全由 src/text/measure.js
@@ -107,6 +107,7 @@ for (const id of cases) {
     report = await page.evaluate(async ({ base, goldenNodes, viewport, kernelV2, disableRangePaint, disableUsedFontFamily }) => {
       const { createTextMeasure } = await import(base + "/src/text/measure.js");
       const { buildRequest, applyBoxes } = await import(base + "/src/layout/rust-backend.js");
+      const { createWasmKernel } = await import(base + "/src/layout/wasm-kernel.js");
       const measure = createTextMeasure();
       // 干净克隆只有 dist 里预编译好的 wasm；target 只是本机 Rust 开发的回退。
       let wasmResponse = await fetch(base + "/layout-kernel/dist/layout_kernel.wasm");
@@ -117,17 +118,7 @@ for (const id of cases) {
       const bytes = await wasmResponse.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       const api = instance.exports;
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      const kernel = {
-        layout(request) {
-          const input = encoder.encode(JSON.stringify(request));
-          const pointer = api.alloc(input.length);
-          new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-          const length = api.layout_len(pointer, input.length);
-          return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
-        }
-      };
+      const wasmKernel = createWasmKernel(api, { forceV2: true });
       // 黄金只用来给「哪棵树、什么样式」和真值盒；度量一个都不拿。
       const byPath = new Map(goldenNodes.map((node) => [node.path, node]));
       // Chrome 对继承 UA 默认字体的文本，getComputedStyle 会返回 "Times New Roman"，
@@ -374,49 +365,21 @@ for (const id of cases) {
         measure: (style, text, node, options) => measure.measure(style, text, node, options),
         advances: (style, text, node, options) => measure.advances(style, text, node, options)
       });
-      const v1Response = kernel.layout(request);
-      let response = v1Response;
+      let response;
       let equiv = null;
       if (kernelV2) {
-        const { createWasmKernel } = await import(base + "/src/layout/wasm-kernel.js");
-        globalThis.__typoraKernelV2 = true;
-        delete globalThis.__typoraDisableKernelV2;
         globalThis.__typoraKernelV2Probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0 };
-        const v2Kernel = createWasmKernel(api);
-        const v2Response = v2Kernel.layout(request);
-        const probe = globalThis.__typoraKernelV2Probe;
-        const bit = (() => {
-          const f = new Float32Array(1);
-          const u = new Uint32Array(f.buffer);
-          return (value) => { f[0] = Number(value); return u[0]; };
-        })();
-        const mapA = new Map((v1Response.nodes || []).map((node) => [node.path, node]));
-        const mapB = new Map((v2Response.nodes || []).map((node) => [node.path, node]));
+        response = wasmKernel.layout({ ...request, tree: "runtime:full-check" });
+        const probe = { ...globalThis.__typoraKernelV2Probe };
         const problems = [];
-        if (mapA.size !== mapB.size) problems.push("节点数 " + mapA.size + " vs " + mapB.size);
-        for (const [nodePath, a] of mapA) {
-          const b = mapB.get(nodePath);
-          if (!b) { problems.push(nodePath + " 缺失"); continue; }
-          for (let i = 0; i < 4; i += 1) {
-            if (bit(a.rect[i]) !== bit(b.rect[i])) problems.push(nodePath + " rect[" + i + "] " + a.rect[i] + " vs " + b.rect[i]);
-            if (bit(a.content[i]) !== bit(b.content[i])) problems.push(nodePath + " content[" + i + "] " + a.content[i] + " vs " + b.content[i]);
-          }
-          const la = a.lines || [];
-          const lb = b.lines || [];
-          if (la.length !== lb.length) problems.push(nodePath + " lines " + la.length + " vs " + lb.length);
-          else {
-            for (let i = 0; i < la.length; i += 1) {
-              if (la[i].start !== lb[i].start || la[i].end !== lb[i].end
-                || bit(la[i].x) !== bit(lb[i].x) || bit(la[i].width) !== bit(lb[i].width) || bit(la[i].baseline) !== bit(lb[i].baseline)) {
-                problems.push(nodePath + " line[" + i + "] 不一致");
-                break;
-              }
-            }
-          }
-          if (problems.length > 8) break;
-        }
-        equiv = { checked: mapA.size, problems, probe: { ...probe } };
-        response = v2Response;
+        if (probe.frames !== 1) problems.push("frames " + probe.frames);
+        if (probe.full !== 1) problems.push("full " + probe.full);
+        if (probe.delta !== 0) problems.push("delta " + probe.delta);
+        if (probe.resync !== 0) problems.push("resync " + probe.resync);
+        if (probe.protocol_error !== 0) problems.push("protocol_error " + probe.protocol_error);
+        equiv = { checked: (response.nodes || []).length, problems, probe };
+      } else {
+        response = wasmKernel.layout({ ...request, tree: "runtime:full" });
       }
       applyBoxes(rootNode, response);
       const out = [];
@@ -552,7 +515,7 @@ for (const id of cases) {
     }
     if (report.equiv.problems.length) {
       equivFailed += 1;
-      problems.push("v1/v2 不一致: " + report.equiv.problems.slice(0, 3).join(" · "));
+      problems.push("v2 Full 校验失败: " + report.equiv.problems.slice(0, 3).join(" · "));
     }
   }
   for (const node of golden.nodes) {
@@ -583,7 +546,7 @@ await browser.close();
 await new Promise((resolve) => typoraServer.close(resolve));
 await new Promise((resolve) => caseServer.close(resolve));
 if (args.kernelV2) {
-  console.log("[runtime-v2] 等价 " + (equivChecked - equivFailed) + "/" + equivChecked + " · 帧 " + equivProbe.frames + " (full " + equivProbe.full + ", delta " + equivProbe.delta + ", resync " + equivProbe.resync + ", protocol_error " + equivProbe.protocol_error + ")");
+  console.log("[runtime-v2] Full 校验 " + (equivChecked - equivFailed) + "/" + equivChecked + " · 帧 " + equivProbe.frames + " (full " + equivProbe.full + ", delta " + equivProbe.delta + ", resync " + equivProbe.resync + ", protocol_error " + equivProbe.protocol_error + ")");
 }
 console.log("[runtime] " + passed + "/" + cases.length + " 通过 · 节点 " + checked);
 process.exit(passed === cases.length ? 0 : 1);

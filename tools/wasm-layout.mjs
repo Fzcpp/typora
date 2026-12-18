@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createWasmKernel } from "../src/layout/wasm-kernel.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const goldenDir = path.join(root, "golden");
@@ -38,19 +39,8 @@ if (!existsSync(wasmFile)) {
 const bytes = readFileSync(wasmFile);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const memory = api.memory;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
-const runKernel = (request) => {
-  const input = encoder.encode(JSON.stringify(request));
-  const pointer = api.alloc(input.length);
-  new Uint8Array(memory.buffer, pointer, input.length).set(input);
-  const length = api.layout_len(pointer, input.length);
-  const resultPointer = api.result_ptr();
-  const output = new Uint8Array(memory.buffer, resultPointer, length);
-  return JSON.parse(decoder.decode(output));
-};
+const kernel = createWasmKernel(api, { forceV2: true });
+const runKernel = (request, treeKey) => kernel.layout({ ...request, tree: treeKey });
 
 // 黄金 → 内核请求：只给结构、样式、文本，一个坐标都不给。
 const requestOf = (golden) => ({
@@ -86,7 +76,7 @@ for (const id of cases) {
   const golden = JSON.parse(readFileSync(goldenFile, "utf8"));
   let response = null;
   try {
-    response = runKernel(requestOf(golden));
+    response = runKernel(requestOf(golden), "wasm-layout:" + id);
   } catch (error) {
     rows.push("ERROR " + id + " · wasm 抛出 " + String(error && error.message ? error.message : error));
     console.log(rows[rows.length - 1]);

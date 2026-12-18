@@ -4,20 +4,13 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const kernel = {
-  layout(request) {
-    const input = new TextEncoder().encode(JSON.stringify(request));
-    const pointer = api.alloc(input.length);
-    new Uint8Array(api.memory.buffer, pointer, input.length).set(input);
-    const length = api.layout_len(pointer, input.length);
-    return JSON.parse(new TextDecoder().decode(new Uint8Array(api.memory.buffer, api.result_ptr(), length)));
-  }
-};
+const kernel = createWasmKernel(api, { forceV2: true });
 
 const node = (tag, style, children = [], textNode = null) => ({
   tagName: tag,
