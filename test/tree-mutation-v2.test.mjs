@@ -339,7 +339,7 @@ test('v2 observer 四类写入口 → 增量 op → 只含变化盒，与 Full o
   const mirror = buildTree();
   const viewport = { width: 800, height: 600 };
   backend.compute(viewport);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
   assert.ok(Number.isInteger(tree.body._nodeId) && tree.body._nodeId > 0);
   const staticId = tree.staticBox._nodeId;
   const labelId = tree.label._nodeId;
@@ -1028,4 +1028,52 @@ test('applyBoxes 稀疏 Delta 无稳定映射时按路径局部解析并归零 r
   assert.deepEqual(second.contentLayout, { x: 0, y: 0, w: 0, h: 0 });
   assert.deepEqual(child.layout, { x: 0, y: 0, w: 0, h: 0 }, 'removed 子树后代一并归零');
   assert.deepEqual(first.layout, { x: 1, y: 2, w: 3, h: 4 });
+});
+
+// R4 可观测：observer trace 计时从 runObserverPass 入口起算，阶段字段之和覆盖 build；
+// kernel 8 项 stats 与 fallbackCount 不再被丢弃。
+test('R4 observer trace 阶段计时与 kernel 8 项 stats 全量贯出', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  globalThis.__typoraLayoutTrace = [];
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const { backend, tree } = makeHarness();
+  const viewport = { width: 800, height: 600 };
+  try {
+    backend.compute(viewport);
+    const fullTrace = globalThis.__typoraLayoutTrace[globalThis.__typoraLayoutTrace.length - 1];
+    for (const key of [
+      'prepMs', 'textBatchMs', 'buildMs', 'kernelMs', 'applyMs', 'containerMs',
+      'opsPrepMs', 'encodeMs', 'wasmMs', 'decodeMs', 'materializeMs',
+      'recordsProcessed', 'inputBytes', 'outputBytes', 'changedBoxes', 'changedLines',
+      'cacheHits', 'cacheMisses', 'invalidatedNodes', 'reflowNodes', 'kernelRemoved', 'fallbackCount',
+    ]) {
+      assert.equal(typeof fullTrace[key], 'number', 'trace 缺字段 ' + key);
+    }
+    assert.ok(fullTrace.buildMs + 0.02 >= fullTrace.prepMs + fullTrace.textBatchMs, 'buildMs 应覆盖 prep+textBatch');
+    assert.ok(fullTrace.inputBytes > 0 && fullTrace.outputBytes > 0, 'wire 字节计数必须贯出');
+    assert.ok(fullTrace.changedBoxes > 0, 'Full 变化盒数必须贯出');
+    assert.ok(fullTrace.cacheHits + fullTrace.cacheMisses > 0, 'cache stats 必须贯出');
+    assert.equal(fullTrace.fallbackCount, 0);
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0);
+
+    tree.numText.textContent = '100';
+    backend.compute(viewport);
+    const deltaTrace = globalThis.__typoraLayoutTrace[globalThis.__typoraLayoutTrace.length - 1];
+    assert.ok(deltaTrace.recordsProcessed > 0, 'delta 应记录 recordsProcessed');
+    assert.ok(deltaTrace.changedBoxes >= 1, 'delta changedBoxes 应 >=1');
+    assert.ok(deltaTrace.prepMs >= 0 && deltaTrace.opsPrepMs >= 0);
+    assert.ok(deltaTrace.buildMs + 0.02 >= deltaTrace.prepMs + deltaTrace.textBatchMs);
+    assert.equal(deltaTrace.fallbackCount, 0);
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0);
+  } finally {
+    delete globalThis.__typoraLayoutTrace;
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+    TreeMutationObserver.reset();
+  }
 });

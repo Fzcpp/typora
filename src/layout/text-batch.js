@@ -49,11 +49,14 @@ export function createTextBatchScheduler(options = {}) {
     errors: 0,
   };
 
+  // Cross-batch meta cache: computed styles are immutable snapshots keyed by object
+  // identity, so cssStyle/fontSignature/styleCompactKey can be reused across passes.
+  const styleMetaCache = new WeakMap();
+
   function createBatch() {
     const requests = [];
     const byKey = new Map();
     const applies = [];
-    const styleMetaCache = new WeakMap();
     let finalized = false;
     let summary = null;
 
