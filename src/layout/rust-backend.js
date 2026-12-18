@@ -24,8 +24,15 @@ const TEXT_TAGS = new Set(['#text']);
 // 视图会过滤它们，但伪元素是真实排版/绘制子盒。测试替身有时把文本放在 childNodes
 // 而不是 _children，这里按 DOM 顺序补齐缺项，避免丢掉文本节点。
 const childrenOf = (node) => {
-  const dom = node.childNodes || node.children || [];
   const own = node._children;
+  if (Array.isArray(own) && typeof node.invalidateComputed === 'function') {
+    let hasPseudo = false;
+    for (const child of own) if (child && child._pseudo) { hasPseudo = true; break; }
+    // UINode 的 childNodes 视图是 _children 去掉伪元素后的过滤拷贝；无伪元素时
+    // 直接返回内部数组，避免每个节点多次访问都分配过滤数组。
+    if (!hasPseudo) return own;
+  }
+  const dom = node.childNodes || node.children || [];
   if (!Array.isArray(own) || !Array.isArray(dom)) return Array.isArray(dom) ? dom : [];
   let hasPseudo = false;
   for (const child of own) if (child && child._pseudo) { hasPseudo = true; break; }
@@ -339,9 +346,18 @@ function shallowSigOf(node) {
 // Observer 侧 entry 签名：除直系文本/标签外还纳入稳定子键，父键/orderIndex，
 // 避免新节点替换、移动或排序变化被误判为未变而跳过重发。
 function observerChildSigOf(node, path, keyForNode) {
+  const children = childrenOf(node);
+  if (!children.length) return "";
+  if (children.length === 1) {
+    const only = children[0];
+    const onlyTag = String(only.tagName || only.tag || "").toLowerCase();
+    if (only.nodeType === 3 || TEXT_TAGS.has(onlyTag) || only.tag === '#text') {
+      return "T" + String(only.text == null ? (only.nodeValue || only.textContent || "") : only.text);
+    }
+  }
   const parts = [];
-  const counters = new Map();
-  for (const child of childrenOf(node)) {
+  let counters = null;
+  for (const child of children) {
     if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
     const tag = String(child.tagName || child.tag || "").toLowerCase();
     if (child.nodeType === 3 || TEXT_TAGS.has(tag) || child.tag === '#text') {
@@ -353,6 +369,7 @@ function observerChildSigOf(node, path, keyForNode) {
       parts.push("P" + child.pseudo + "#" + keyForNode(child, pseudoPath));
       continue;
     }
+    if (!counters) counters = new Map();
     const index = (counters.get(tag) || 0) + 1;
     counters.set(tag, index);
     const childPath = path + "/" + tag + "[" + index + "]";
@@ -380,24 +397,6 @@ function styleObjectsLayoutEqual(a, b) {
     if (normalizedLayoutStyleValue(key, av) !== normalizedLayoutStyleValue(key, bv)) return false;
   }
   return true;
-}
-
-function observerEntrySigEqual(a, b) {
-  return !!a && !!b
-    && (a.rawStyle === b.rawStyle || styleObjectsLayoutEqual(a.rawStyle, b.rawStyle))
-    && (a.firstStyle === b.firstStyle || styleObjectsLayoutEqual(a.firstStyle, b.firstStyle))
-    && a.parentFontPx === b.parentFontPx
-    && a.rootFontPx === b.rootFontPx
-    && a.vw === b.vw
-    && a.vh === b.vh
-    && a.childSig === b.childSig
-    && a.tag === b.tag
-    && a.parentKey === b.parentKey
-    && a.orderIndex === b.orderIndex
-    && a.intrinsicKey === b.intrinsicKey
-    && a.spanKey === b.spanKey
-    && a.transformKey === b.transformKey
-    && a.svgKey === b.svgKey;
 }
 
 export function compactStyle(source, viewport, parentFontPx, rootFontPx = 16) {
@@ -586,31 +585,50 @@ export function buildRequest(root, viewport, options = {}) {
     // 内联/度量与序列化，只继续下探子节点（子节点可能单独变化）。
     let observerSig = null;
     if (entrySigCache && stableKeys && !delta) {
+      const firstLineRaw = rawFirst || null;
+      const intrinsicKey = hasIntrinsic ? Number(intrinsic.width) + "x" + Number(intrinsic.height) : "";
+      const spanKey = colSpan + "," + rowSpan;
+      const transformKey = transformContainingBlock ? "1" : "";
+      const childSig = observerChildSigOf(node, path, keyForNode);
+      const cachedSig = entrySigCache.get(nodeKey);
+      if (sigCheck && cachedSig
+        && (cachedSig.rawStyle === rawStyle || styleObjectsLayoutEqual(cachedSig.rawStyle, rawStyle))
+        && (cachedSig.firstStyle === firstLineRaw || styleObjectsLayoutEqual(cachedSig.firstStyle, firstLineRaw))
+        && cachedSig.parentFontPx === parentFontPx
+        && cachedSig.rootFontPx === rootFontPx
+        && cachedSig.vw === viewport.width
+        && cachedSig.vh === viewport.height
+        && cachedSig.childSig === childSig
+        && cachedSig.tag === nodeTag
+        && cachedSig.parentKey === parentKey
+        && cachedSig.orderIndex === orderIndex
+        && cachedSig.intrinsicKey === intrinsicKey
+        && cachedSig.spanKey === spanKey
+        && cachedSig.transformKey === transformKey
+        && cachedSig.svgKey === svgSigKey) {
+        cachedSig.rawStyle = rawStyle;
+        cachedSig.firstStyle = firstLineRaw;
+        if (nodeTag !== 'svg') descendLight(node, path, cachedSig.ownFontPx, nodeKey);
+        return;
+      }
       observerSig = {
         rawStyle,
-        firstStyle: rawFirst || null,
+        firstStyle: firstLineRaw,
         parentFontPx,
         rootFontPx,
         vw: viewport.width,
         vh: viewport.height,
-        childSig: observerChildSigOf(node, path, keyForNode),
+        childSig,
         tag: nodeTag,
         parentKey,
         orderIndex,
-        intrinsicKey: hasIntrinsic ? Number(intrinsic.width) + "x" + Number(intrinsic.height) : "",
-        spanKey: colSpan + "," + rowSpan,
-        transformKey: transformContainingBlock ? "1" : "",
+        intrinsicKey,
+        spanKey,
+        transformKey,
         svgKey: svgSigKey,
         hidden: false,
         ownFontPx: parentFontPx,
       };
-      const cachedSig = entrySigCache.get(nodeKey);
-      if (sigCheck && observerEntrySigEqual(cachedSig, observerSig)) {
-        cachedSig.rawStyle = observerSig.rawStyle;
-        cachedSig.firstStyle = observerSig.firstStyle;
-        if (nodeTag !== 'svg') descendLight(node, path, cachedSig.ownFontPx, nodeKey);
-        return;
-      }
     }
     const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
     const firstStyle = rawFirst
