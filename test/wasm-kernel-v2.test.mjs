@@ -191,13 +191,13 @@ test('__typoraKernelV2=true 走 v2 Full 且与 v1 逐盒一致，探针按约定
   const probeKernel = createWasmKernel(api);
   const second = probeKernel.layout({ ...request, tree: 'js_full_probe' });
   assertResponsesEqual(second, reference, 'v2 full probe');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
 
   delete globalThis.__typoraKernelV2Probe;
   globalThis.__typoraKernelV2Probe = true;
   const trueProbeKernel = createWasmKernel(api);
   trueProbeKernel.layout({ ...request, tree: 'js_full_probe_true' });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
   resetGlobals();
 });
 
@@ -335,7 +335,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
     assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
   };
   step('init', null);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 8 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 8, fallbackCount: 0 });
 
   corruptMode = 1;
   step('retry once', (a, b) => {
@@ -344,7 +344,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
       tree.labelText.textContent = 'HELLO';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 2, delta: 1, resync: 1, protocol_error: 1, sigVisits: 16 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 2, delta: 1, resync: 1, protocol_error: 1, sigVisits: 16, fallbackCount: 0 });
 
   corruptMode = 2;
   step('fallback v1', (a, b) => {
@@ -353,7 +353,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
       tree.labelText.textContent = 'WORLD';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 24 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 24, fallbackCount: 1 });
 
   corruptMode = 0;
   step('after fallback stays v1', (a, b) => {
@@ -362,7 +362,7 @@ test('状态 2 单帧自动 Full 重试一次；连续失败回退 v1 并继续�
       tree.labelText.textContent = 'AGAIN';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 32 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 5, full: 3, delta: 2, resync: 2, protocol_error: 3, sigVisits: 32, fallbackCount: 1 });
   resetGlobals();
 });
 
@@ -393,6 +393,6 @@ test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
   const readded = kernel.layout(readdedRequest);
   const v1Readded = callJson('layout_len', { ...requestA });
   assertResponsesEqual(readded, v1Readded, 'readded full');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 4, full: 4, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 4, full: 4, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 });
   resetGlobals();
 });

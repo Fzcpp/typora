@@ -81,7 +81,7 @@ function probeForBump() {
   let probe = globalThis.__typoraKernelV2Probe;
   if (!probe) return null;
   if (probe === true) {
-    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0 };
+    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0 };
     globalThis.__typoraKernelV2Probe = probe;
     return probe;
   }
@@ -94,6 +94,7 @@ function probeForBump() {
       probe.protocol_error = 0;
     }
     if (!("sigVisits" in probe)) probe.sigVisits = 0;
+    if (!("fallbackCount" in probe)) probe.fallbackCount = 0;
     return probe;
   }
   return null;
@@ -283,9 +284,18 @@ function uintOf(value) {
   return Math.trunc(number);
 }
 
+const STYLE_SIGNATURE_CACHE = new WeakMap();
+const EMPTY_STYLE_SIGNATURE = "[]";
 function styleSignature(style) {
-  const source = style && typeof style === "object" ? style : {};
+  const source = style && typeof style === "object" ? style : null;
+  if (!source) return EMPTY_STYLE_SIGNATURE;
+  const cached = STYLE_SIGNATURE_CACHE.get(source);
+  if (cached !== undefined) return cached;
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
+  if (keys.length === 0) {
+    STYLE_SIGNATURE_CACHE.set(source, EMPTY_STYLE_SIGNATURE);
+    return EMPTY_STYLE_SIGNATURE;
+  }
   const pairs = [];
   for (const key of keys) {
     const value = source[key];
@@ -297,7 +307,9 @@ function styleSignature(style) {
     else encoded = "other:" + String(value);
     pairs.push([key, encoded]);
   }
-  return JSON.stringify(pairs);
+  const signature = JSON.stringify(pairs);
+  STYLE_SIGNATURE_CACHE.set(source, signature);
+  return signature;
 }
 
 function normalizeFirstLineText(firstLine) {
@@ -514,6 +526,33 @@ function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0) {
   };
 }
 
+function sameBundleValue(a, b) {
+  if (Object.is(a, b)) return true;
+  if (a == null || b == null) return false;
+  if (typeof a !== "object" || typeof b !== "object") return false;
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (!sameBundleValue(a[i], b[i])) return false;
+    return true;
+  }
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (const key of ak) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!sameBundleValue(a[key], b[key])) return false;
+  }
+  return true;
+}
+function textBundleEquals(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.text !== b.text || a.metricsRev !== b.metricsRev) return false;
+  return sameBundleValue(a, b);
+}
+
 function encodeStyleTaggedValue(w, value, key) {
   if (value === null) {
     w.u8(0);
@@ -539,13 +578,20 @@ function encodeStyleTaggedValue(w, value, key) {
  * C6 typed CompiledStyle 的 font_metrics_id：按 Rust CompiledStyle 同语义仅取字符串值构造，
  * 由 fontSignatureOf(...).hash32（FNV-1a32 canonical key bytes）给出。
  */
+const STYLE_FONT_METRICS_ID_CACHE = new WeakMap();
 function styleFontMetricsIdOf(source, keys) {
+  if (source && typeof source === "object") {
+    const cached = STYLE_FONT_METRICS_ID_CACHE.get(source);
+    if (cached !== undefined) return cached;
+  }
   const fontStyle = {};
   for (const key of keys) {
     const value = source[key];
     if (typeof value === "string") fontStyle[key] = value;
   }
-  return fontSignatureOf(fontStyle).hash32 >>> 0;
+  const id = fontSignatureOf(fontStyle).hash32 >>> 0;
+  if (source && typeof source === "object") STYLE_FONT_METRICS_ID_CACHE.set(source, id);
+  return id;
 }
 
 function encodeStyleRecordTyped(w, style) {
@@ -618,25 +664,28 @@ function encodeNodeRecord(w, record) {
   }
 }
 
+function f32Key(value) {
+  const n = f32Of(value);
+  return n === 0 ? "0" : String(n);
+}
 function extraKeyOf(node) {
   const source = node || {};
-  const first = source.firstLine
-    ? {
-      style: styleSignature(source.firstLine.style || {}),
-      fontMetrics: source.firstLine.fontMetrics ? normalizeFontMetrics(source.firstLine.fontMetrics) : null,
-    }
-    : null;
+  const tag = String(source.tag == null ? "" : source.tag);
+  const colSpan = intOf(source.colSpan == null ? 1 : source.colSpan);
+  const rowSpan = intOf(source.rowSpan == null ? 1 : source.rowSpan);
+  const tcb = source.transformContainingBlock === true ? 1 : 0;
   const intrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2
-    ? [f32Of(source.intrinsic[0]), f32Of(source.intrinsic[1])]
-    : null;
-  return JSON.stringify({
-    tag: String(source.tag == null ? "" : source.tag),
-    colSpan: intOf(source.colSpan == null ? 1 : source.colSpan),
-    rowSpan: intOf(source.rowSpan == null ? 1 : source.rowSpan),
-    transformContainingBlock: source.transformContainingBlock === true,
-    intrinsic,
-    firstLine: first,
-  });
+    ? f32Key(source.intrinsic[0]) + "x" + f32Key(source.intrinsic[1])
+    : "";
+  let first = "";
+  if (source.firstLine) {
+    const fm = source.firstLine.fontMetrics ? normalizeFontMetrics(source.firstLine.fontMetrics) : null;
+    first = styleSignature(source.firstLine.style || {}) + "/" + (fm ? [
+      fm.ascent, fm.descent, fm.strutAscent, fm.normalLineHeight, fm.lineAscent,
+      fm.lineBoxHeight, fm.primaryNormalLineHeight, fm.primaryLineAscent,
+    ].map(f32Key).join(",") : "null");
+  }
+  return tag + "|" + colSpan + "|" + rowSpan + "|" + tcb + "|" + intrinsic + "|" + first;
 }
 
 function writeHeader(w, kind, flags, frameId, viewport, treeKey) {
@@ -1007,8 +1056,8 @@ export function createWasmKernel(api, options = {}) {
     return ordered;
   }
 
-  function getOrCreateStyleId(tree, style) {
-    const key = styleSignature(style);
+  function getOrCreateStyleId(tree, style, styleSig) {
+    const key = styleSig !== undefined ? styleSig : styleSignature(style);
     let id = tree.styles.get(key);
     if (id === undefined) {
       id = tree.nextStyleId++;
@@ -1047,7 +1096,9 @@ export function createWasmKernel(api, options = {}) {
   function prepareNodePayload(tree, node) {
     const id = tree.pathToId.get(node.path);
     if (id === undefined) throw new Error("[typora-kernel-v2] missing node id for " + String(node.path));
-    const styleId = getOrCreateStyleId(tree, node.style || {});
+    const nodeStyle = node.style || {};
+    const styleSig = styleSignature(nodeStyle);
+    const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig);
     let firstLine = null;
     if (node.firstLine) {
       const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {});
@@ -1082,7 +1133,7 @@ export function createWasmKernel(api, options = {}) {
     };
     const meta = {
       styleId,
-      styleSig: styleSignature(node.style || {}),
+      styleSig,
       bundleId: textId,
       bundleKey,
       extraKey: extraKeyOf(node),
@@ -1166,6 +1217,8 @@ export function createWasmKernel(api, options = {}) {
     if (detail) {
       detail.wasmCallMs = (detail.wasmCallMs || 0) + (finished - started);
       detail.responseBytes = (detail.responseBytes || 0) + length;
+      detail.outputBytes = (detail.outputBytes || 0) + length;
+      detail.inputBytes = (detail.inputBytes || 0) + frameBytes.length;
       detail.kernelCalls = (detail.kernelCalls || 0) + 1;
     }
     return output;
@@ -1179,11 +1232,20 @@ export function createWasmKernel(api, options = {}) {
       const decoded = decodeOutputFrame(output);
       if (decoded.frameId !== built.frameId) throw new Error("frame_id mismatch");
       if (detail) {
+        const stats = decoded.stats || {};
         detail.jsonParseMs = (detail.jsonParseMs || 0) + (now() - started);
-        detail.templateHits = Number(decoded.stats.templateHits) || 0;
-        detail.templateMisses = Number(decoded.stats.templateMisses) || 0;
-        detail.templateEntries = Number(decoded.stats.templateEntries) || 0;
-        detail.templateBytes = Number(decoded.stats.templateBytes) || 0;
+        detail.templateHits = Number(stats.templateHits) || 0;
+        detail.templateMisses = Number(stats.templateMisses) || 0;
+        detail.templateEntries = Number(stats.templateEntries) || 0;
+        detail.templateBytes = Number(stats.templateBytes) || 0;
+        detail.cacheHits = (detail.cacheHits || 0) + (Number(stats.cacheHits) || 0);
+        detail.cacheMisses = (detail.cacheMisses || 0) + (Number(stats.cacheMisses) || 0);
+        detail.invalidatedNodes = (detail.invalidatedNodes || 0) + (Number(stats.invalidatedNodes) || 0);
+        detail.reflowNodes = (detail.reflowNodes || 0) + (Number(stats.reflowNodes) || 0);
+        detail.changedBoxes = (detail.changedBoxes || 0) + (decoded.boxes ? decoded.boxes.length : 0);
+        detail.responseNodes = (detail.responseNodes || 0) + (decoded.boxes ? decoded.boxes.length : 0);
+        detail.changedLines = (detail.changedLines || 0) + (decoded.lines ? decoded.lines.length : 0);
+        detail.kernelRemoved = (detail.kernelRemoved || 0) + (decoded.removedIds ? decoded.removedIds.length : 0);
       }
       recordTemplateStats(decoded);
       return { decoded, malformed: false };
@@ -1224,6 +1286,8 @@ export function createWasmKernel(api, options = {}) {
     }
     if (retry.malformed || (retry.decoded && retry.decoded.status === 2)) probeBump("protocol_error");
     tree.forceV1 = true;
+    probeBump("fallbackCount");
+    if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
     logFallback((retry.error || first.error || (retry.decoded && retry.decoded.status) || (first.decoded && first.decoded.status)));
     return { ok: false, frame: "fallback", built, response: fallback() };
   }
@@ -1334,6 +1398,16 @@ export function createWasmKernel(api, options = {}) {
     return { version: 0, engine: "typora-layout-rust", nodes };
   }
 
+  function decodedToResponseTimed(tree, decoded, detail) {
+    if (!detail) return decodedToResponse(tree, decoded);
+    const started = now();
+    try {
+      return decodedToResponse(tree, decoded);
+    } finally {
+      detail.materializeMs = (detail.materializeMs || 0) + (now() - started);
+    }
+  }
+
   function v1JsonStep(fnName, payload, detail) {
     const encoder = textEncoder;
     const decoder = textDecoder;
@@ -1414,7 +1488,7 @@ export function createWasmKernel(api, options = {}) {
       tree.forceV1 = true;
       return result.response;
     }
-    const response = decodedToResponse(tree, result.decoded);
+    const response = decodedToResponseTimed(tree, result.decoded, detail);
     commitFull(tree, result.built, viewport);
     return response;
   }
@@ -1462,11 +1536,12 @@ export function createWasmKernel(api, options = {}) {
         tree.v1Synced = true;
         return result.response;
       }
-      const response = decodedToResponse(tree, result.decoded);
+      const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
         return response;
     }
 
+    const opsPrepStarted = detail ? now() : 0;
     const localSentStyles = new Set(tree.sentStyles);
     const localSentTexts = new Set(tree.sentTexts);
     const pendingMeta = new Map(tree.meta);
@@ -1598,31 +1673,41 @@ export function createWasmKernel(api, options = {}) {
       const newStyleSig = styleSignature(node.style || {});
       let styleId = oldMeta.styleId;
       if (newStyleSig !== oldMeta.styleSig) {
-        styleId = getOrCreateStyleId(tree, node.style || {});
+        styleId = getOrCreateStyleId(tree, node.style || {}, newStyleSig);
         if (styleId !== oldMeta.styleId) {
           ensureStyleOp(styleId);
           ops.push({ op: OP_SET_STYLE, nodeId: tree.pathToId.get(node.path), styleId });
         }
       }
       const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev());
-      const legacyBundleKey = JSON.stringify(bundle);
-      let bundleKey = legacyBundleKey;
+      let bundleKey = oldMeta.bundleKey;
       let textId = oldMeta.bundleId;
+      const oldBundle = oldMeta.bundleId != null ? tree.textById.get(oldMeta.bundleId) : undefined;
+      const bundleUnchanged = !!(oldBundle && textBundleEquals(oldBundle, bundle));
       if (textRegistry) {
-        const interned = getOrCreateTextId(tree, bundle);
-        bundleKey = interned.bundleKey;
-        if (interned.textId !== oldMeta.bundleId) {
-          textId = interned.textId;
-          ensureTextOp(textId);
-          ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+        // Wire meta cache: reuse the previous TextId without re-encoding canonical bytes
+        // when the bundle is structurally identical. With a registry we never build the
+        // legacy JSON string key (it used to be an unconditional JSON.stringify per upsert).
+        if (!bundleUnchanged) {
+          const interned = getOrCreateTextId(tree, bundle);
+          bundleKey = interned.bundleKey;
+          if (interned.textId !== oldMeta.bundleId) {
+            textId = interned.textId;
+            ensureTextOp(textId);
+            ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+          }
         }
-      } else if (legacyBundleKey !== oldMeta.bundleKey) {
-        const interned = getOrCreateTextId(tree, bundle);
-        bundleKey = interned.bundleKey;
-        if (interned.textId !== oldMeta.bundleId) {
-          textId = interned.textId;
-          ensureTextOp(textId);
-          ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+      } else if (!bundleUnchanged) {
+        const legacyBundleKey = JSON.stringify(bundle);
+        bundleKey = legacyBundleKey;
+        if (legacyBundleKey !== oldMeta.bundleKey) {
+          const interned = getOrCreateTextId(tree, bundle);
+          bundleKey = interned.bundleKey;
+          if (interned.textId !== oldMeta.bundleId) {
+            textId = interned.textId;
+            ensureTextOp(textId);
+            ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+          }
         }
       }
       pendingMeta.set(node.path, {
@@ -1636,6 +1721,7 @@ export function createWasmKernel(api, options = {}) {
       });
     }
 
+    if (detail) detail.opsPrepMs = (detail.opsPrepMs || 0) + (now() - opsPrepStarted);
     if (needFull) {
       const result = sendV2(tree, {
         kind: "full",
@@ -1650,7 +1736,7 @@ export function createWasmKernel(api, options = {}) {
         tree.v1Synced = true;
         return result.response;
       }
-      const response = decodedToResponse(tree, result.decoded);
+      const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
         return response;
     }
@@ -1663,7 +1749,7 @@ export function createWasmKernel(api, options = {}) {
       tree.sentTexts = localSentTexts;
       tree.lastViewport = { width: viewport.width, height: viewport.height };
       tree.initialized = true;
-      return decodedToResponse(tree, { status: 0, flags: 0, boxes: [], lines: [], removedIds: [] });
+      return decodedToResponseTimed(tree, { status: 0, flags: 0, boxes: [], lines: [], removedIds: [] }, detail);
     }
 
     // 编码 Delta 帧。
@@ -1736,7 +1822,7 @@ export function createWasmKernel(api, options = {}) {
       tree.v1Synced = true;
       return result.response;
     }
-    const response = decodedToResponse(tree, result.decoded);
+    const response = decodedToResponseTimed(tree, result.decoded, detail);
     if (result.frame === "retry") {
       commitFull(tree, result.built, viewport);
     } else {
@@ -1754,6 +1840,8 @@ export function createWasmKernel(api, options = {}) {
       try {
         return layoutV2(request, detail);
       } catch (error) {
+        probeBump("fallbackCount");
+        if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
         try {
           console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
         } catch { /* ignore */ }
@@ -1780,6 +1868,8 @@ export function createWasmKernel(api, options = {}) {
     try {
       return layoutDeltaV2(delta, detail);
     } catch (error) {
+      probeBump("fallbackCount");
+      if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
       try {
         console.warn("[typora-kernel-v2] encode/step failure, fallback v1: " + String(error && error.message ? error.message : error));
       } catch { /* ignore */ }
