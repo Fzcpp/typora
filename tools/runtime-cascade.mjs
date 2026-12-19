@@ -120,7 +120,7 @@ for (const id of cases) {
       const { instance } = await WebAssembly.instantiate(bytes, {});
       const api = instance.exports;
       const { createWasmKernel } = await import(typoraBase + "/src/layout/wasm-kernel.js");
-      const wasmKernel = createWasmKernel(api, { forceV2: true });
+      const wasmKernel = createWasmKernel(api);
       const request = buildRequest(rootNode, viewport, {
         measure: (style, text, node, options) => measure.measure(style, text, node, options),
         advances: (style, text) => measure.advances(style, text)

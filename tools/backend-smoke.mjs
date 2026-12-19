@@ -20,7 +20,7 @@ const wasmFile = existsSync(distWasm) ? distWasm : targetWasm;
 const bytes = readFileSync(wasmFile);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const wasmKernel = createWasmKernel(api, { forceV2: true });
+const wasmKernel = createWasmKernel(api);
 const kernel = {
   layout(request) {
     return wasmKernel.layout({ ...request, tree: "backend-smoke" });

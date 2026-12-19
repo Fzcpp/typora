@@ -1,4 +1,5 @@
 //! Step2b 内核层测试：v2 子树缓存 + 失效传播（脏位请求）与 Full oracle 逐 bit 等价。
+use layout_kernel::layout::MEASURE_ABS_SKIP_MODE;
 use layout_kernel::v2::step;
 use std::collections::BTreeMap;
 
@@ -1109,4 +1110,140 @@ fn batch_insert_midframe_error_rolls_back_exact() {
     nodes.push(n10b);
     let oracle2 = oracle_snapshot("d2_batch_rollback_oracle2", (640.0, 480.0), &scene_styles(), &scene_texts(), &nodes);
     assert_snapshot_matches_oracle(&snap2, &oracle2, "post rollback insert");
+}
+
+#[test]
+fn w1_measure_mode_matrix_geometry_bit_exact_and_per_mode_counts() {
+    let tree = "w1_mode_matrix";
+    let mut vp = (640.0f32, 480.0f32);
+    let zero_margin = [
+        ("marginTop", "0px"), ("marginRight", "0px"), ("marginBottom", "0px"), ("marginLeft", "0px"),
+    ];
+    let flexcol_pairs = {
+        let mut pairs = vec![
+            ("display", "flex"), ("flexDirection", "column"),
+            ("width", "240px"), ("height", "auto"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let relwrap_pairs = {
+        let mut pairs = vec![
+            ("position", "relative"), ("width", "120px"), ("height", "auto"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let abs_pairs = {
+        let mut pairs = vec![
+            ("position", "absolute"), ("left", "7px"), ("top", "5px"),
+            ("width", "60px"), ("height", "auto"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let wide_abs_pairs = {
+        let mut pairs = vec![
+            ("position", "absolute"), ("left", "9px"), ("top", "3px"),
+            ("width", "96px"), ("height", "auto"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let fixed_pairs = {
+        let mut pairs = vec![
+            ("position", "fixed"), ("right", "8px"), ("bottom", "9px"),
+            ("width", "44px"), ("height", "22px"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let bottom_pairs = {
+        let mut pairs = vec![
+            ("position", "absolute"), ("bottom", "5px"), ("left", "6px"),
+            ("width", "72px"), ("height", "auto"), ("boxSizing", "content-box"),
+        ];
+        pairs.extend_from_slice(&zero_margin);
+        style_variant("card", &pairs)
+    };
+    let mut styles = scene_styles();
+    styles.extend([
+        (10, style_record(&flexcol_pairs)),
+        (11, style_record(&relwrap_pairs)),
+        (12, style_record(&abs_pairs)),
+        (14, style_record(&fixed_pairs)),
+        (15, style_record(&bottom_pairs)),
+    ]);
+    let mut texts = scene_texts();
+    let mut nodes = vec![
+        NodeSpec { tag: "body", ..NodeSpec::plain(1, None, 0, 1, 1) },
+        NodeSpec::plain(2, Some(1), 0, 10, 1),
+        NodeSpec::plain(3, Some(2), 0, 11, 1),
+        NodeSpec::plain(4, Some(3), 0, 12, 1),
+        NodeSpec::plain(5, Some(4), 0, 4, 2),
+        NodeSpec::plain(6, Some(3), 1, 14, 1),
+        NodeSpec::plain(7, Some(6), 0, 4, 2),
+        NodeSpec::plain(8, Some(3), 2, 15, 1),
+        NodeSpec::plain(9, Some(8), 0, 4, 2),
+        NodeSpec::plain(10, Some(3), 3, 4, 2),
+    ];
+
+    let full = decode(&step(&full_frame(tree, 1, vp, &[1], &styles, &texts, &nodes)));
+    assert_eq!(full.status, 0, "w1 matrix full status");
+    let mut snap = Snapshot::from_full(&full);
+    let oracle0 = oracle_snapshot("w1_matrix_oracle0", vp, &styles, &texts, &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle0, "w1 matrix full");
+    let mut records: Vec<(u32, u32, u32, u32)> = vec![
+        (full.stats.cache_hits, full.stats.cache_misses, full.stats.invalidated, full.stats.reflow),
+    ];
+
+    // 小 dirty 文本变化：存在旧变体时 mode 2 恢复测量缓存（skip=false），mode 1 仍跳过。
+    let text3 = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0]);
+    let ops2 = vec![
+        delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&text3); }),
+        delta_op(0x06, |w| { w.varint(10); w.varint(3); }),
+    ];
+    let out2 = decode(&step(&delta_frame(tree, 2, vp, &ops2)));
+    assert_eq!(out2.status, 0, "w1 matrix delta2 status");
+    snap.apply(&out2);
+    texts.push((3, text3));
+    nodes.iter_mut().find(|n| n.id == 10).unwrap().text_ref = 3;
+    let oracle2 = oracle_snapshot("w1_matrix_oracle2", vp, &styles, &texts, &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle2, "w1 matrix delta2");
+    records.push((out2.stats.cache_hits, out2.stats.cache_misses, out2.stats.invalidated, out2.stats.reflow));
+
+    // 小 dirty 改 out-of-flow 子树样式宽度：与上帧同属条件分支；mode 0 全量测量缓存、mode 1 跳过、mode 2 条件。
+    let ops3 = vec![
+        delta_op(0x09, |w| { w.varint(16); w.buf.extend_from_slice(&style_record(&wide_abs_pairs)); }),
+        delta_op(0x05, |w| { w.varint(4); w.varint(16); }),
+    ];
+    let out3 = decode(&step(&delta_frame(tree, 3, vp, &ops3)));
+    assert_eq!(out3.status, 0, "w1 matrix delta3 status");
+    snap.apply(&out3);
+    styles.push((16, style_record(&wide_abs_pairs)));
+    nodes.iter_mut().find(|n| n.id == 4).unwrap().style_id = 16;
+    let oracle3 = oracle_snapshot("w1_matrix_oracle3", vp, &styles, &texts, &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle3, "w1 matrix delta3");
+    records.push((out3.stats.cache_hits, out3.stats.cache_misses, out3.stats.invalidated, out3.stats.reflow));
+
+    // 视口变化：整树失效且缓存清空（无旧变体）；mode 2 应回到 D1 跳过，与 mode 1 同构，几何仍逐 bit 等于 oracle。
+    let ops4 = vec![delta_op(0x01, |w| { w.f32(720.0); w.f32(480.0); w.f32(1.0); })];
+    let out4 = decode(&step(&delta_frame(tree, 4, (720.0, 480.0), &ops4)));
+    assert_eq!(out4.status, 0, "w1 matrix delta4 status");
+    vp = (720.0, 480.0);
+    snap.apply(&out4);
+    let oracle4 = oracle_snapshot("w1_matrix_oracle4", vp, &styles, &texts, &nodes);
+    assert_snapshot_matches_oracle(&snap, &oracle4, "w1 matrix delta4");
+    records.push((out4.stats.cache_hits, out4.stats.cache_misses, out4.stats.invalidated, out4.stats.reflow));
+
+    let expected: &[(u32, u32, u32, u32)] = match MEASURE_ABS_SKIP_MODE {
+        0 => &[(0, 10, 0, 20), (7, 3, 4, 6), (5, 5, 4, 10), (0, 10, 10, 20)],
+        1 => &[(0, 7, 0, 14), (3, 4, 4, 8), (2, 5, 4, 10), (0, 7, 10, 14)],
+        2 => &[(0, 7, 0, 14), (4, 6, 4, 12), (5, 5, 4, 10), (0, 7, 10, 14)],
+        other => panic!("unexpected MEASURE_ABS_SKIP_MODE {other}; 三档计数需按新基线重定标"),
+    };
+    assert_eq!(
+        records.as_slice(), expected,
+        "W1 三档逐帧计数须按档位重定标；几何已逐帧与 Full oracle 逐 bit 对拍"
+    );
 }

@@ -10,7 +10,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const kernel = createWasmKernel(api, { forceV2: true });
+const kernel = createWasmKernel(api);
 
 const node = (tag, style, children = [], textNode = null) => ({
   tagName: tag,
