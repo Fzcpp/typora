@@ -2293,3 +2293,84 @@ test('J1 深剖析开/关：wire 逐字节一致、既有计数零扰动、深�
     resetGlobals();
   }
 });
+
+test('J2：bundle/bytes 复用与 __typoraDisableBundleEncodeReuse 回退 wire 逐字节一致，简单缓存有牙', async () => {
+  const VP = { width: 800, height: 600 };
+  const run = async (disabled, deep) => {
+    resetGlobals();
+    if (disabled) globalThis.__typoraDisableBundleEncodeReuse = true;
+    else delete globalThis.__typoraDisableBundleEncodeReuse;
+    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildHudTree();
+    kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: 'j2_bundle_switch' });
+    const extra1 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('JDUP1'));
+    const extra2 = el('div', { fontSize: '18px', lineHeight: '24px' }, [], textOf('JDUP1'));
+    const extra3 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf(''));
+    const cmpl1 = el('div', { fontSize: '16px', lineHeight: '24px' }, [], textOf('J2COMPLEX'));
+    const cmpl2 = el('div', { fontSize: '16px', lineHeight: '24px' }, [], textOf('J2COMPLEX'));
+    tree.hud.children.push(extra1, extra2, extra3, cmpl1, cmpl2);
+    const deltaReq = buildRequest(tree.body, VP, measureOptions);
+    const newPaths = new Set(['body/div[1]/div[3]', 'body/div[1]/div[4]', 'body/div[1]/div[5]']);
+    for (const node of deltaReq.nodes) {
+      if (!newPaths.has(node.path)) continue;
+      delete node.inline;
+      delete node.textMetrics;
+      delete node.fontMetrics;
+      delete node.firstLine;
+    }
+    const detail = {};
+    kernel.layoutDelta({ tree: 'j2_bundle_switch', viewport: VP, reset: false, remove: [], upsert: deltaReq.nodes }, detail);
+    return { frames, detail };
+  };
+  try {
+    const disabled = await run(true, false);
+    const enabled = await run(false, false);
+    const disabledDeep = await run(true, true);
+    const enabledDeep = await run(false, true);
+    const runs = [disabled, enabled, disabledDeep, enabledDeep];
+    const labels = ['disabled', 'enabled', 'disabledDeep', 'enabledDeep'];
+    for (let r = 0; r < runs.length; r += 1) {
+      assert.equal(runs[r].frames.length, runs[0].frames.length, labels[r] + ' wire 帧数一致');
+    }
+    for (let f = 0; f < runs[0].frames.length; f += 1) {
+      for (let r = 1; r < runs.length; r += 1) {
+        assert.ok(runs[r].frames[f].input.equals(runs[0].frames[f].input), labels[r] + ' 输入帧 ' + f + ' 逐字节一致');
+        assert.ok(runs[r].frames[f].output.equals(runs[0].frames[f].output), labels[r] + ' 输出帧 ' + f + ' 逐字节一致');
+      }
+    }
+    assert.ok(!disabled.detail.opsPrepDeep, 'disabled 的 deep 标记应保持未开启');
+    assert.equal(disabledDeep.detail.opsPrepDeep, true);
+    assert.equal(enabledDeep.detail.opsPrepDeep, true);
+    const enabledEncodeCalls = enabledDeep.detail.opsPrepInternEncodeCalls || 0;
+    const enabledEncodeBytes = enabledDeep.detail.opsPrepInternEncodeBytes || 0;
+    assert.ok(enabledEncodeCalls < disabledDeep.detail.opsPrepInternEncodeCalls,
+      '简单文本缓存应跳过重复 encode：enabled=' + enabledEncodeCalls + ' disabled=' + disabledDeep.detail.opsPrepInternEncodeCalls);
+    assert.ok(enabledEncodeBytes < disabledDeep.detail.opsPrepInternEncodeBytes,
+      '跳过的 encode 应同时减少实际编码字节总量');
+    assert.equal(enabledDeep.detail.internCalls, disabledDeep.detail.internCalls, 'intern 调用次数不变');
+    assert.equal(enabledDeep.detail.internCreated, disabledDeep.detail.internCreated, 'intern 新建条目数不变');
+    assert.equal(enabledDeep.detail.newTextBuildCalls, disabledDeep.detail.newTextBuildCalls, 'new 文本构建调用数不变');
+  } finally {
+    delete globalThis.__typoraDisableBundleEncodeReuse;
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    resetGlobals();
+  }
+});
