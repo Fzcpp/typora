@@ -102,3 +102,32 @@ test("drawLayer 前冲刷未闭合 opacity 组，缓存段贴回主目标", () =
   assert.ok(draws.some((entry) => entry.fb === mainFb), "drawLayer 必须先把挂起的组合回主目标");
   assert.equal(draws[draws.length - 1].fb, mainFb, "缓存段纹理应贴到主目标而不是仍打开的组 FBO");
 });
+
+test("R2b 探针：beginLayer/captureLayer/endLayer 分段字段只在 __typoraRunLayerProbe 存在时采集", () => {
+  const gl = createFakeGl();
+  const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+  renderer.clear([0, 0, 0, 1]);
+  globalThis.__typoraRunLayerProbe = {};
+  try {
+    renderer.beginLayer(0);
+    const texture = renderer.captureLayer([4, 6, 40, 20]);
+    renderer.endLayer();
+    assert.ok(texture);
+    const probe = globalThis.__typoraRunLayerProbe;
+    assert.equal(probe.beginCalls, 1);
+    assert.equal(probe.captureCalls, 1);
+    assert.equal(probe.endCalls, 1);
+    assert.ok(probe.beginMs >= 0 && probe.beginClearMs >= 0 && probe.beginSetupMs >= 0);
+    assert.equal(probe.beginPixels, 120 * 80);
+    assert.ok(probe.captureFlushMs >= 0 && probe.captureResolveMs >= 0 && probe.captureCopyMs >= 0);
+    assert.equal(probe.captureRegionPixels, 40 * 20);
+    assert.equal(probe.captureFullPixels, 120 * 80);
+    assert.ok(probe.endMs >= 0 && probe.endResolveMs >= 0);
+  } finally {
+    delete globalThis.__typoraRunLayerProbe;
+  }
+  // 探针不存在时同样可调用（零输出路径）
+  renderer.beginLayer(0);
+  renderer.captureLayer([0, 0, 10, 10]);
+  renderer.endLayer();
+});

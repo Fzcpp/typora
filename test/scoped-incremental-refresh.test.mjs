@@ -40,7 +40,7 @@ function createFakeRenderer() {
     captureLayer() { calls.capture += 1; textureSeq += 1; return { id: textureSeq }; },
     endLayer() { calls.end += 1; },
     drawLayer(texture) { calls.layers.push(texture ? texture.id : 0); },
-    draw(rect, style, bitmap, content, transform, glyphs) { calls.draws.push({ rect: [...rect], style, glyphs: glyphs || null }); return true; }
+    draw(rect, style, bitmap, content, transform, glyphs, extra) { calls.draws.push({ rect: [...rect], style, glyphs: glyphs || null, extra: extra || null }); return true; }
   };
 }
 
@@ -570,5 +570,56 @@ test("R1 delta 守卫：缺失可见新节点在 scope 内走 recollectScopes（
     });
     assert.equal(frame.liveCount, 0, "fallback 且 scope 外存在真实样式变化必须 fullCollect");
     assert.ok(frame.runBuilds >= 2);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R2a：scene drawItem 的 extra/遮罩链预计算与回退
+// ---------------------------------------------------------------------------
+test("R2a scene extra 预计算：跨次段重建复用同一 extra 引用；__typoraDisableDrawStyleCache 回退逐次新建", () => {
+  delete globalThis.__typoraDisableDrawStyleCache;
+  const h = makeHarness();
+  h.painter.paint(h.root, { treeDirty: false });
+  const firstStart = h.renderer.calls.draws.length;
+  h.painter.paint(h.root, { treeDirty: false, redrawUi: true });
+  const frameA = h.renderer.calls.draws.slice(firstStart);
+  const secondStart = h.renderer.calls.draws.length;
+  h.painter.paint(h.root, { treeDirty: false, redrawUi: true });
+  const frameB = h.renderer.calls.draws.slice(secondStart);
+  assert.ok(frameA.length > 0 && frameA.length === frameB.length, "两次 redrawUi 应各重建并重画全部 item");
+  let reused = 0;
+  for (let index = 0; index < frameA.length; index += 1) {
+    if (frameA[index].style !== frameB[index].style) continue;
+    assert.ok(frameA[index].extra && frameB[index].extra);
+    if (frameA[index].extra === frameB[index].extra) reused += 1;
+    assert.equal(frameA[index].extra.skipText, false);
+    assert.equal(frameA[index].extra.skipOwnOpacity, true);
+    assert.ok(!frameA[index].extra.skipBox, "skipBox 为基线表达式结果（未显式 skip 时为假值）");
+  }
+  assert.ok(reused > 0, "未变化的 item 在段重建时应复用预计算 extra 对象");
+  // 绘制选项变化时刷新 extra（不同 flags 不得复用旧对象）
+  const beforeFlag = h.renderer.calls.draws.length;
+  h.painter.paint(h.root, { treeDirty: false, redrawUi: true, skipText: true });
+  const flagged = h.renderer.calls.draws.slice(beforeFlag);
+  assert.ok(flagged.length > 0 && flagged.every((entry) => entry.extra && entry.extra.skipText === true));
+  // 回退开关置位：旧路径逐次新建 extra 对象（引用不复用）
+  globalThis.__typoraDisableDrawStyleCache = true;
+  try {
+    const h2 = makeHarness();
+    h2.painter.paint(h2.root, { treeDirty: false });
+    const aStart = h2.renderer.calls.draws.length;
+    h2.painter.paint(h2.root, { treeDirty: false, redrawUi: true });
+    const a = h2.renderer.calls.draws.slice(aStart);
+    const bStart = h2.renderer.calls.draws.length;
+    h2.painter.paint(h2.root, { treeDirty: false, redrawUi: true });
+    const b = h2.renderer.calls.draws.slice(bStart);
+    assert.equal(a.length, b.length);
+    let sameRef = 0;
+    for (let index = 0; index < a.length; index += 1) {
+      if (a[index].style === b[index].style && a[index].extra === b[index].extra) sameRef += 1;
+    }
+    assert.equal(sameRef, 0, "开关置位必须逐次新建 extra（现状路径）");
+  } finally {
+    delete globalThis.__typoraDisableDrawStyleCache;
   }
 });

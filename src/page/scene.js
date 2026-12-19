@@ -425,6 +425,82 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
     };
 
+    // R2a：item/refresh 时预计算 draw 绑定（遮罩纹理解析结果、backdrop 半径、extra 引用），
+    // drawItem 稳态只把引用交给 renderer.draw；回退开关置位时按旧路径每次重建。
+    const prepareItemGroupChain = (item) => {
+      const chain = item.groupChain || null;
+      const resolved = resolveChainTextures(chain);
+      item._drawGroupChain = resolved;
+      let ready = true;
+      if (resolved && resolved.length) {
+        for (let index = 0; index < resolved.length; index += 1) {
+          const level = resolved[index];
+          if (level && level.kind === "mask" && !(level.mask && level.mask.texture)) { ready = false; break; }
+        }
+      }
+      item._drawChainReady = ready;
+      return resolved;
+    };
+    const retryItemGroupChain = (item) => {
+      if (item._drawChainReady === true) return item._drawGroupChain;
+      return prepareItemGroupChain(item);
+    };
+    const itemBackdropRadius = (item, textPassOnly) => {
+      if (globalThis.__typoraDisableDrawStyleCache === true) {
+        const backdrop = textPassOnly ? null : (item.style.backdropFilter || item.style.WebkitBackdropFilter);
+        if (!backdrop || !/blur\(/i.test(backdrop)) return 0;
+        const radius = Number.parseFloat(backdrop.replace(/^[^(]*\(/, ""));
+        return Number.isFinite(radius) && radius > 0 ? radius : 0;
+      }
+      const raw = textPassOnly ? "" : ((item.style && (item.style.backdropFilter || item.style.WebkitBackdropFilter)) || "");
+      if (item._drawBackdropRaw === raw && item._drawBackdropTextPass === textPassOnly
+        && item._drawBackdropRadius !== undefined) return item._drawBackdropRadius;
+      let radius = 0;
+      if (raw && /blur\(/i.test(raw)) {
+        const value = Number.parseFloat(raw.replace(/^[^(]*\(/, ""));
+        if (Number.isFinite(value) && value > 0) radius = value;
+      }
+      item._drawBackdropRaw = raw;
+      item._drawBackdropTextPass = textPassOnly;
+      item._drawBackdropRadius = radius;
+      return radius;
+    };
+    const ensureItemDrawExtra = (item, textPassOnly, backdropRadius, legacyBackdrop) => {
+      const flags = (skipBoxes ? 1 : 0) | (skipText ? 2 : 0) | (legacyBackdrop ? 4 : 0)
+        | ((options.transparentClear && item.node === root) ? 8 : 0) | (textPassOnly ? 16 : 0);
+      const chain = retryItemGroupChain(item);
+      const range = item.range || null;
+      const previous = item._drawExtra;
+      if (previous && item._drawExtraFlags === flags
+        && item._drawExtraAncestor === item.ancestorOpacity
+        && item._drawExtraBackdrop === backdropRadius
+        && item._drawExtraRange === range
+        && item._drawExtraChain === chain) return previous;
+      const extra = {
+        skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root),
+        skipText,
+        ancestorOpacity: item.ancestorOpacity,
+        skipOwnOpacity: true,
+        groupChain: chain,
+        backdrop: legacyBackdrop ? 0 : backdropRadius,
+        range
+      };
+      item._drawExtra = extra;
+      item._drawExtraFlags = flags;
+      item._drawExtraAncestor = item.ancestorOpacity;
+      item._drawExtraBackdrop = backdropRadius;
+      item._drawExtraRange = range;
+      item._drawExtraChain = chain;
+      return extra;
+    };
+    const prepareItemDrawExtra = (item) => {
+      if (!item || globalThis.__typoraDisableDrawStyleCache === true) return;
+      prepareItemGroupChain(item);
+      const textPassOnly = item._textPassOnly === true;
+      const backdropRadius = itemBackdropRadius(item, textPassOnly);
+      ensureItemDrawExtra(item, textPassOnly, backdropRadius, globalThis.__typoraDisableBackdropGroupOrder === true);
+    };
+
     /**
      * 文字计划缓存键必须包含布局产出的行信息。screen 隐藏时 Rust 内核不给
      * 文本行（`lines=[]`），显示恢复后 `lines` 又回来；只按字体/原文算 key
@@ -576,6 +652,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         items.push(item);
         itemByNode.set(node, item);
         syncRangeItem(item, style);
+        prepareItemDrawExtra(item);
         const lines = Array.isArray(node.lines) ? node.lines : null;
         if (lines && lines.length) {
           const own = ownTextOf(node);
@@ -616,6 +693,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         const ownText = textByItem.get(item);
         if (negativeZ.length && ownText) {
           textPass = { ...item, _textPassOnly: true };
+          prepareItemDrawExtra(textPass);
           item._textPass = textPass;
           ownText.item = textPass;
           textByItem.delete(item);
@@ -920,6 +998,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         item.groupChain = chain;
       }
       refreshTextPlan(item, style);
+      prepareItemDrawExtra(item);
     };
 
     // A scoped layout frame only recollects the laid-out fixed subtrees. If the
@@ -1781,16 +1860,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       // 默认交给 renderer.draw 在元素/祖先 opacity 组内、背景之前画（options.backdrop）；
       // 回退开关 __typoraDisableBackdropGroupOrder=true 时保留旧的组外预调用。
       const legacyBackdrop = globalThis.__typoraDisableBackdropGroupOrder === true;
-      const backdrop = textPassOnly ? null : (item.style.backdropFilter || item.style.WebkitBackdropFilter);
-      let backdropRadius = 0;
-      if (backdrop && /blur\(/i.test(backdrop)) {
-        const radius = Number.parseFloat(backdrop.replace(/^[^(]*\(/, ""));
-        if (Number.isFinite(radius) && radius > 0) {
-          backdropRadius = radius;
-          diag.backdropN += 1;
-          const who = String(item.node.tagName || item.node.tag || "?") + "." + String(item.node.className || "").trim().replace(/\s+/g, ",");
-          if (diag.backdropWho.length < 6 && !diag.backdropWho.includes(who)) diag.backdropWho.push(who + "@" + Math.round(item.geometry[2]) + "x" + Math.round(item.geometry[3]));
-        }
+      const backdropRadius = itemBackdropRadius(item, textPassOnly);
+      if (backdropRadius > 0) {
+        diag.backdropN += 1;
+        const who = String(item.node.tagName || item.node.tag || "?") + "." + String(item.node.className || "").trim().replace(/\s+/g, ",");
+        if (diag.backdropWho.length < 6 && !diag.backdropWho.includes(who)) diag.backdropWho.push(who + "@" + Math.round(item.geometry[2]) + "x" + Math.round(item.geometry[3]));
       }
       if (backdropRadius > 0 && legacyBackdrop) {
         const bt0 = performance.now();
@@ -1807,7 +1881,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const transform = item.transform || { matrix: IDENTITY, origin: [0, 0] };
       // 直绘合成（transparentClear）时根元素盒子不参与：three 画面就是背景，
       // 根背景色若以不透明填充进 UI FBO，会在混合合成时盖住整个场景。
-      const extra = { skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain), backdrop: legacyBackdrop ? 0 : backdropRadius, range: item.range || null };
+      const extra = globalThis.__typoraDisableDrawStyleCache === true
+        ? { skipBox: skipBoxes || textPassOnly || (options.transparentClear && item.node === root), skipText, ancestorOpacity: item.ancestorOpacity, skipOwnOpacity: true, groupChain: resolveChainTextures(item.groupChain), backdrop: legacyBackdrop ? 0 : backdropRadius, range: item.range || null }
+        : ensureItemDrawExtra(item, textPassOnly, backdropRadius, legacyBackdrop);
       const backdropMsBefore = backdropRadius > 0 && !legacyBackdrop && typeof renderer.backdropMs === "number" ? renderer.backdropMs : 0;
       const rdT0 = performance.now();
       if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
@@ -1850,10 +1926,29 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         // 超预算就先清空重来（段数真正稳定的页面很少触发）。
         clearRuns();
       }
+      const buildProbe = globalThis.__typoraBuildRunProbe;
+      const buildProbeOn = !!(buildProbe && typeof buildProbe === "object");
+      const buildProbeStart = buildProbeOn ? performance.now() : 0;
+      const begin0 = buildProbeOn ? performance.now() : 0;
       renderer.beginLayer(0);
+      const begin1 = buildProbeOn ? performance.now() : 0;
       for (const item of segmentItems) drawItem(item);
+      const drawEnd = buildProbeOn ? performance.now() : 0;
       const texture = renderer.captureLayer([bx, by, bw, bh]);
+      const captureEnd = buildProbeOn ? performance.now() : 0;
       renderer.endLayer();
+      if (buildProbeOn) {
+        const buildProbeEnd = performance.now();
+        buildProbe.calls = (buildProbe.calls || 0) + 1;
+        buildProbe.totalMs = (buildProbe.totalMs || 0) + (buildProbeEnd - buildProbeStart);
+        buildProbe.beginMs = (buildProbe.beginMs || 0) + (begin1 - begin0);
+        buildProbe.drawMs = (buildProbe.drawMs || 0) + (drawEnd - begin1);
+        buildProbe.captureMs = (buildProbe.captureMs || 0) + (captureEnd - drawEnd);
+        buildProbe.endMs = (buildProbe.endMs || 0) + (buildProbeEnd - captureEnd);
+        buildProbe.items = (buildProbe.items || 0) + segmentItems.length;
+        buildProbe.regionPixels = (buildProbe.regionPixels || 0) + bw * bh;
+        buildProbe.viewportPixels = (buildProbe.viewportPixels || 0) + viewport.width * viewport.height;
+      }
       if (!texture) return null;
       runBytes += bytes;
       return { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes, items: segmentItems };
