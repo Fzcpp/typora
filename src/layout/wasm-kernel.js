@@ -1717,6 +1717,88 @@ export function createWasmKernel(api, options = {}) {
     return response;
   }
 
+  // Gate B deck 切口3：opsPrep 簿记改为增量/按需分配，不再整表克隆 meta 与 sent 集合。
+  // 成功提交时只把本帧新增/更新的键写回 tree；失败/Full 自愈不提交 overlay。
+  function createDeltaOpsPrepState(tree, detail) {
+    const baseline = tree.meta.size + tree.sentStyles.size + tree.sentTexts.size;
+    let pendingStyles = null;
+    let pendingTexts = null;
+    let metaOverlay = null;
+    let removedKeyById = null;
+    tree.removedKeyById = null;
+    if (detail) {
+      detail.cloneEntries = detail.cloneEntries || 0;
+      detail.cloneEntriesBaseline = (detail.cloneEntriesBaseline || 0) + baseline;
+      detail.metaOverlayWrites = detail.metaOverlayWrites || 0;
+      detail.sentStylesAdded = detail.sentStylesAdded || 0;
+      detail.sentTextsAdded = detail.sentTextsAdded || 0;
+      detail.removeSetAllocations = detail.removeSetAllocations || 0;
+      detail.removedMapAllocations = detail.removedMapAllocations || 0;
+      detail.removalSorts = detail.removalSorts || 0;
+      detail.removalSortsBaseline = (detail.removalSortsBaseline || 0) + 1;
+      detail.newNodeSorts = detail.newNodeSorts || 0;
+      detail.newNodeSortsBaseline = (detail.newNodeSortsBaseline || 0) + 1;
+    }
+    return {
+      hasSentStyle(styleId) {
+        return tree.sentStyles.has(styleId) || (pendingStyles !== null && pendingStyles.has(styleId));
+      },
+      addSentStyle(styleId) {
+        if (pendingStyles === null) pendingStyles = new Set();
+        pendingStyles.add(styleId);
+        if (detail) detail.sentStylesAdded += 1;
+      },
+      hasSentText(textId) {
+        return tree.sentTexts.has(textId) || (pendingTexts !== null && pendingTexts.has(textId));
+      },
+      addSentText(textId) {
+        if (pendingTexts === null) pendingTexts = new Set();
+        pendingTexts.add(textId);
+        if (detail) detail.sentTextsAdded += 1;
+      },
+      readMeta(path) {
+        if (metaOverlay !== null && metaOverlay.has(path)) return metaOverlay.get(path);
+        return tree.meta.get(path);
+      },
+      deleteMeta(path) {
+        if (metaOverlay !== null) metaOverlay.delete(path);
+      },
+      writeMeta(path, meta) {
+        if (metaOverlay === null) metaOverlay = new Map();
+        metaOverlay.set(path, meta);
+        if (detail) detail.metaOverlayWrites += 1;
+      },
+      removedMap() {
+        if (removedKeyById === null) {
+          removedKeyById = new Map();
+          tree.removedKeyById = removedKeyById;
+          if (detail) detail.removedMapAllocations += 1;
+        }
+        return removedKeyById;
+      },
+      shouldBuildRemoveSet(rawRemove) {
+        return rawRemove !== null && rawRemove.length > 1;
+      },
+      shouldSortRemovals(count) {
+        return count > 1;
+      },
+      shouldSortNewNodes(count, monotonic) {
+        return count > 1 && !monotonic;
+      },
+      commit() {
+        if (metaOverlay !== null) {
+          for (const [path, meta] of metaOverlay) tree.meta.set(path, meta);
+        }
+        if (pendingStyles !== null) {
+          for (const styleId of pendingStyles) tree.sentStyles.add(styleId);
+        }
+        if (pendingTexts !== null) {
+          for (const textId of pendingTexts) tree.sentTexts.add(textId);
+        }
+      },
+    };
+  }
+
   function layoutDeltaV2(delta, detail) {
     const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
     const tree = treeFor(treeKey);
@@ -1744,44 +1826,54 @@ export function createWasmKernel(api, options = {}) {
     }
 
     const opsPrepStarted = detail ? now() : 0;
-    const localSentStyles = new Set(tree.sentStyles);
-    const localSentTexts = new Set(tree.sentTexts);
-    const pendingMeta = new Map(tree.meta);
+    const prep = createDeltaOpsPrepState(tree, detail);
     const ops = [];
-    const removedKeyById = new Map();
-    tree.removedKeyById = removedKeyById;
     let needFull = false;
 
     if (!sameViewport(tree.lastViewport, viewport)) {
       ops.push({ op: OP_SET_VIEWPORT, viewport });
     }
 
-    const removePaths = new Set(Array.isArray(delta.remove) ? delta.remove : []);
+    const rawRemove = Array.isArray(delta.remove) ? delta.remove : null;
+    const buildRemoveSet = prep.shouldBuildRemoveSet(rawRemove);
+    const removePaths = buildRemoveSet ? new Set(rawRemove || []) : null;
+    if (buildRemoveSet && detail) detail.removeSetAllocations = (detail.removeSetAllocations || 0) + 1;
+    const removeList = removePaths !== null ? removePaths : (rawRemove !== null && rawRemove.length === 1 ? [rawRemove[0]] : null);
     const topRemovals = [];
-    for (const path of removePaths) {
-      if (!tree.liveNodes.has(path)) continue;
-      let ancestorRemoved = false;
-      let cursor = tree.liveNodes.get(path) ? tree.liveNodes.get(path).parent : null;
-      while (cursor != null) {
-        if (removePaths.has(cursor) && tree.liveNodes.has(cursor)) {
-          ancestorRemoved = true;
-          break;
+    if (removeList !== null) {
+      for (const path of removeList) {
+        if (!tree.liveNodes.has(path)) continue;
+        let ancestorRemoved = false;
+        let cursor = tree.liveNodes.get(path) ? tree.liveNodes.get(path).parent : null;
+        while (cursor != null) {
+          const removedAncestor = removePaths !== null
+            ? removePaths.has(cursor)
+            : rawRemove[0] === cursor;
+          if (removedAncestor && tree.liveNodes.has(cursor)) {
+            ancestorRemoved = true;
+            break;
+          }
+          const parentNode = tree.liveNodes.get(cursor);
+          cursor = parentNode ? parentNode.parent : null;
         }
-        const parentNode = tree.liveNodes.get(cursor);
-        cursor = parentNode ? parentNode.parent : null;
+        if (!ancestorRemoved) topRemovals.push(path);
       }
-      if (!ancestorRemoved) topRemovals.push(path);
     }
-    topRemovals.sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+    if (prep.shouldSortRemovals(topRemovals.length)) {
+      topRemovals.sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+      if (detail) detail.removalSorts = (detail.removalSorts || 0) + 1;
+    }
     for (const path of topRemovals) {
       const id = tree.pathToId.get(path);
       if (id === undefined) continue;
       ops.push({ op: OP_REMOVE_SUBTREE, nodeId: id });
-      deleteSubtreeState(tree, path, removedKeyById);
+      deleteSubtreeState(tree, path, prep.removedMap());
     }
     // 兜底：remove 列表里仍残留在 live 的路径（例如祖先不在 live）直接清理。
-    for (const path of removePaths) {
-      if (tree.liveNodes.has(path)) deleteSubtreeState(tree, path, removedKeyById);
+    if (removeList !== null) {
+      for (const path of removeList) {
+        if (tree.liveNodes.has(path)) deleteSubtreeState(tree, path, prep.removedMap());
+      }
     }
 
     const upserts = Array.isArray(delta.upsert) ? delta.upsert : [];
@@ -1820,34 +1912,50 @@ export function createWasmKernel(api, options = {}) {
       tree.liveNodes.set(node.path, node);
     }
     // 伪节点/旧 path 清理：删除 upsert 中但 meta 缺失的旧残影（正常不会发生）。
-    for (const path of oldEntries.keys()) pendingMeta.delete(path);
-    for (const node of newNodes) pendingMeta.delete(node.path);
+    for (const path of oldEntries.keys()) prep.deleteMeta(path);
+    for (const node of newNodes) prep.deleteMeta(node.path);
 
     const ensureStyleOp = (styleId) => {
-      if (localSentStyles.has(styleId)) return;
+      if (prep.hasSentStyle(styleId)) return;
       const style = tree.styleById.get(styleId);
       if (style === undefined) throw new Error("[typora-kernel-v2] missing style id " + styleId);
       ops.push({ op: OP_UPSERT_STYLE, styleId, style });
-      localSentStyles.add(styleId);
+      prep.addSentStyle(styleId);
     };
     const ensureTextOp = (textId, bytes = null) => {
-      if (localSentTexts.has(textId)) return;
+      if (prep.hasSentText(textId)) return;
       const bundle = tree.textById.get(textId);
       if (bundle === undefined) throw new Error("[typora-kernel-v2] missing text id " + textId);
       ops.push({ op: OP_UPSERT_TEXT, textId, bundle, bytes: bytes instanceof Uint8Array ? bytes : null });
-      localSentTexts.add(textId);
+      prep.addSentText(textId);
     };
 
     // 新节点：按已分配 NodeId 升序 InsertNode（父先于子；内核要求 id 单调 > high_water）。
-    const newNodeSet = new Set(newNodes.map((node) => node.path));
-    const sortedNew = newNodes.slice().sort((a, b) => {
-      const ia = tree.pathToId.get(a.path);
-      const ib = tree.pathToId.get(b.path);
-      if (ia !== undefined && ib !== undefined && ia !== ib) return ia - ib;
-      const da = String(a.path).split("/").length;
-      const db = String(b.path).split("/").length;
-      return da - db;
-    });
+    // allocateNodeId 按请求顺序分配，NodeId 通常已单调；仅检测到非单调才回退排序。
+    let newNodesMonotonic = true;
+    if (newNodes.length > 1) {
+      let previousId = tree.pathToId.get(newNodes[0].path);
+      for (let index = 1; index < newNodes.length; index += 1) {
+        const id = tree.pathToId.get(newNodes[index].path);
+        if (previousId === undefined || id === undefined || previousId > id) {
+          newNodesMonotonic = false;
+          break;
+        }
+        previousId = id;
+      }
+    }
+    let sortedNew = newNodes;
+    if (prep.shouldSortNewNodes(newNodes.length, newNodesMonotonic)) {
+      sortedNew = newNodes.slice().sort((a, b) => {
+        const ia = tree.pathToId.get(a.path);
+        const ib = tree.pathToId.get(b.path);
+        if (ia !== undefined && ib !== undefined && ia !== ib) return ia - ib;
+        const da = String(a.path).split("/").length;
+        const db = String(b.path).split("/").length;
+        return da - db;
+      });
+      if (detail) detail.newNodeSorts = (detail.newNodeSorts || 0) + 1;
+    }
     for (const node of sortedNew) {
       const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
       if (node.parent != null && parentId === undefined) {
@@ -1858,16 +1966,16 @@ export function createWasmKernel(api, options = {}) {
       if (prepared.record.firstLine) ensureStyleOp(prepared.record.firstLine.styleId);
       ensureTextOp(prepared.record.textId, prepared.bytes);
       ops.push({ op: OP_INSERT_NODE, record: prepared.record });
-      pendingMeta.set(node.path, prepared.meta);
+      prep.writeMeta(node.path, prepared.meta);
     }
 
     // 既有节点：移动/样式/文本/附加字段差异。
     const resolveInlinePath = (path) => resolveInlineId(tree, path);
     for (const node of upserts) {
       if (!node || typeof node.path !== "string") continue;
-      if (newNodeSet.has(node.path)) continue;
+      if (!oldEntries.has(node.path)) continue;
       const oldNode = oldEntries.get(node.path);
-      const oldMeta = pendingMeta.get(node.path) || tree.meta.get(node.path);
+      const oldMeta = prep.readMeta(node.path);
       if (!oldNode || !oldMeta) {
         // 没有 v2 元数据的旧 live 节点：用 Full 自愈补齐。
         needFull = true;
@@ -1962,7 +2070,7 @@ export function createWasmKernel(api, options = {}) {
           }
         }
       }
-      pendingMeta.set(node.path, {
+      prep.writeMeta(node.path, {
         styleId,
         styleSig: newStyleSig,
         styleRef,
@@ -2009,9 +2117,7 @@ export function createWasmKernel(api, options = {}) {
     // 本帧只有 paint/no-op 变化（例如 class 切换后 CompiledStyle 未变）：
     // 不调用 kernel_step，clean/空 op 帧严格 0 内核调用。
     if (ops.length === 0) {
-      tree.meta = pendingMeta;
-      tree.sentStyles = localSentStyles;
-      tree.sentTexts = localSentTexts;
+      prep.commit();
       tree.lastViewport = { width: viewport.width, height: viewport.height };
       tree.initialized = true;
       return decodedToResponseTimed(tree, { status: 0, flags: 0, boxes: [], lines: [], removedIds: [] }, detail);
@@ -2086,9 +2192,7 @@ export function createWasmKernel(api, options = {}) {
     if (result.frame === "retry") {
       commitFull(tree, result.built, viewport);
     } else {
-      tree.meta = pendingMeta;
-      tree.sentStyles = localSentStyles;
-      tree.sentTexts = localSentTexts;
+      prep.commit();
       tree.lastViewport = { width: viewport.width, height: viewport.height };
       tree.initialized = true;
     }

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createWasmKernel, isKernelV2Enabled, styleSignature, extraKeyOf, extraKeyPartsOf } from '../src/layout/wasm-kernel.js';
 import { buildRequest, applyBoxes, createRustBackend } from '../src/layout/rust-backend.js';
@@ -1279,5 +1279,375 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
     assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
   } finally {
     delete globalThis.__typoraKernelV2Probe;
+  }
+});
+// Gate B ops-clone 对照：把现行 wasm-kernel.js 的 opsPrep 状态工厂替换为旧版全量克隆实现后以 data URL 加载，
+// 不向产品代码引入测试开关；用于同一请求序列下逐帧逐字节对拍，并记录旧路径克隆/排序次数。
+let legacyFullCloneKernelPromise = null;
+function loadLegacyFullCloneKernel() {
+  if (!legacyFullCloneKernelPromise) {
+    legacyFullCloneKernelPromise = (async () => {
+      let source = readFileSync(path.join(rootDir, 'src/layout/wasm-kernel.js'), 'utf8');
+      const fontImport = 'from "../text/font-signature.js"';
+      assert.ok(source.includes(fontImport), '全量克隆对照：font-signature 导入标记必须存在');
+      const fontUrl = pathToFileURL(path.join(rootDir, 'src/text/font-signature.js')).href;
+      source = source.replace(fontImport, 'from "' + fontUrl + '"');
+      const startMarker = '  function createDeltaOpsPrepState(tree, detail) {';
+      const endMarker = '  function layoutDeltaV2(delta, detail) {';
+      const start = source.indexOf(startMarker);
+      const end = source.indexOf(endMarker, start);
+      assert.ok(start >= 0 && end > start, '全量克隆对照：必须定位 opsPrep 增量状态工厂');
+      const legacyFactory = [
+        '  function createDeltaOpsPrepState(tree, detail) {',
+        '    const baseline = tree.meta.size + tree.sentStyles.size + tree.sentTexts.size;',
+        '    const localSentStyles = new Set(tree.sentStyles);',
+        '    const localSentTexts = new Set(tree.sentTexts);',
+        '    const pendingMeta = new Map(tree.meta);',
+        '    const removedKeyById = new Map();',
+        '    tree.removedKeyById = removedKeyById;',
+        '    if (detail) {',
+        '      detail.cloneEntries = (detail.cloneEntries || 0) + baseline;',
+        '      detail.cloneEntriesBaseline = (detail.cloneEntriesBaseline || 0) + baseline;',
+        '      detail.metaOverlayWrites = detail.metaOverlayWrites || 0;',
+        '      detail.sentStylesAdded = detail.sentStylesAdded || 0;',
+        '      detail.sentTextsAdded = detail.sentTextsAdded || 0;',
+        '      detail.removeSetAllocations = detail.removeSetAllocations || 0;',
+        '      detail.removedMapAllocations = (detail.removedMapAllocations || 0) + 1;',
+        '      detail.removalSorts = detail.removalSorts || 0;',
+        '      detail.removalSortsBaseline = (detail.removalSortsBaseline || 0) + 1;',
+        '      detail.newNodeSorts = detail.newNodeSorts || 0;',
+        '      detail.newNodeSortsBaseline = (detail.newNodeSortsBaseline || 0) + 1;',
+        '    }',
+        '    return {',
+        '      hasSentStyle(styleId) { return localSentStyles.has(styleId); },',
+        '      addSentStyle(styleId) { localSentStyles.add(styleId); if (detail) detail.sentStylesAdded += 1; },',
+        '      hasSentText(textId) { return localSentTexts.has(textId); },',
+        '      addSentText(textId) { localSentTexts.add(textId); if (detail) detail.sentTextsAdded += 1; },',
+        '      readMeta(nodePath) { return pendingMeta.get(nodePath) || tree.meta.get(nodePath); },',
+        '      deleteMeta(nodePath) { pendingMeta.delete(nodePath); },',
+        '      writeMeta(nodePath, meta) { pendingMeta.set(nodePath, meta); if (detail) detail.metaOverlayWrites += 1; },',
+        '      removedMap() { return removedKeyById; },',
+        '      shouldBuildRemoveSet() { return true; },',
+        '      shouldSortRemovals() { return true; },',
+        '      shouldSortNewNodes() { return true; },',
+        '      commit() { tree.meta = pendingMeta; tree.sentStyles = localSentStyles; tree.sentTexts = localSentTexts; },',
+        '    };',
+        '  }',
+      ].join('\n');
+      source = source.slice(0, start) + legacyFactory + '\n\n' + source.slice(end);
+      return import('data:text/javascript;base64,' + Buffer.from(source, 'utf8').toString('base64'));
+    })();
+  }
+  return legacyFullCloneKernelPromise;
+}
+
+test('Gate B ops-clone：增量簿记克隆/排序计数下降，与全量克隆对照逐帧逐字节一致', async () => {
+  resetGlobals();
+  const legacyModule = await loadLegacyFullCloneKernel();
+  const VP = { width: 800, height: 600 };
+  const VP2 = { width: 640, height: 480 };
+  const buildScenarioTree = () => {
+    const tree = buildHudTree();
+    const extraA = el('div', { fontSize: '14px', lineHeight: '20px', marginTop: '6px' }, [], textOf('A'));
+    const extraB = el('div', { fontSize: '14px', lineHeight: '20px', marginTop: '6px' }, [], textOf('B'));
+    return { tree, extraA, extraB };
+  };
+  const run = async (module) => {
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      kernel_step: (pointer, length) => {
+        frames.push(Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length)));
+        return exp.kernel_step(pointer, length);
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = module.createWasmKernel(wrapped, { textRegistry: registry, forceV2: true });
+    const { tree, extraA, extraB } = buildScenarioTree();
+    const details = {};
+    const responses = {};
+    const stepFrames = {};
+    const treeKey = 'deck_ops_clone3';
+    const step = (name, fn) => {
+      const detail = {};
+      const before = frames.length;
+      const response = fn(detail);
+      details[name] = detail;
+      responses[name] = response;
+      stepFrames[name] = frames.length - before;
+    };
+    step('full', () => kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: treeKey }));
+    step('empty', (detail) => kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: [] }, detail));
+    step('unchanged', (detail) => {
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('style-text', (detail) => {
+      tree.num.style = { ...tree.num.style, marginTop: '12px' };
+      tree.numText.text = '100';
+      tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('add-new', (detail) => {
+      tree.hud.children.push(extraA, extraB);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('move', (detail) => {
+      const req = buildRequest(tree.body, VP, measureOptions);
+      const nodes = req.nodes.map((node) => (node.path === 'body/div[1]/div[1]' ? { ...node, orderIndex: 9 } : node));
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: nodes }, detail);
+    });
+    step('move-back', (detail) => {
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('remove-single-tail', (detail) => {
+      const removePath = 'body/div[1]/div[4]';
+      tree.hud.children.splice(tree.hud.children.indexOf(extraB), 1);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [removePath], upsert: req.nodes }, detail);
+    });
+    step('readd-tail', (detail) => {
+      tree.hud.children.push(extraB);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('remove-multi', (detail) => {
+      const removePaths = ['body/div[1]/div[4]', 'body/div[1]/div[3]'];
+      tree.hud.children.splice(tree.hud.children.indexOf(extraA), 1);
+      tree.hud.children.splice(tree.hud.children.indexOf(extraB), 1);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: removePaths, upsert: req.nodes }, detail);
+    });
+    step('remove-subtree', (detail) => {
+      tree.body.children.splice(tree.body.children.indexOf(tree.hud), 1);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: ['body/div[1]'], upsert: req.nodes }, detail);
+    });
+    step('readd-subtree', (detail) => {
+      tree.body.children.push(tree.hud);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('needfull', (detail) => {
+      extraA.style = { ...extraA.style, marginTop: '9px' };
+      const extraText = extraA.childNodes[0];
+      extraText.text = 'Z';
+      extraText.textContent = 'Z';
+      tree.label.colSpan = 2;
+      tree.hud.children.push(extraA);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('post-full-style', (detail) => {
+      tree.num.style = { ...tree.num.style, marginTop: '16px' };
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('viewport', (detail) => {
+      tree.labelText.text = 'BACK';
+      tree.labelText.textContent = 'BACK';
+      const req = buildRequest(tree.body, VP2, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP2, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    return { frames, details, responses, stepFrames };
+  };
+  try {
+    const optimized = await run({ createWasmKernel });
+    const legacy = await run(legacyModule);
+    assert.equal(optimized.frames.length, legacy.frames.length, '增量路径与全量克隆对照帧数一致');
+    assert.equal(optimized.frames.length, 13, 'Full + 12 个需出帧 Delta（空/无变化帧 0 内核调用）');
+    for (let index = 0; index < optimized.frames.length; index += 1) {
+      assert.deepEqual(optimized.frames[index], legacy.frames[index], 'frame ' + index + ' 增量与全量克隆逐字节一致');
+    }
+    for (const name of Object.keys(optimized.responses)) {
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(optimized.responses[name])),
+        JSON.parse(JSON.stringify(legacy.responses[name])),
+        name + ' 响应一致'
+      );
+    }
+    const od = optimized.details;
+    const ld = legacy.details;
+    // 旧全量克隆在删除帧会保留 clearPathState 删掉的 meta 幽灵条目（拷贝发生在删除前）；
+    // 增量路径不复活已删路径 meta，因此旧克隆基线在这几帧多出对应幽灵数，帧/响应仍逐字节一致。
+    const legacyGhostMetaEntries = {
+      'readd-tail': 1,
+      'remove-subtree': 2,
+      'readd-subtree': 5,
+      needfull: 2,
+    };
+    for (const name of Object.keys(od)) {
+      if (name === 'full') continue;
+      assert.equal(od[name].cloneEntries, 0, name + ' 增量路径不得整表克隆');
+      assert.ok(ld[name].cloneEntries > 0, name + ' 全量克隆对照应产生克隆条目');
+      assert.ok(od[name].cloneEntriesBaseline > 0, name + ' 克隆条数基线必须可测');
+      const ghostEntries = legacyGhostMetaEntries[name] || 0;
+      assert.equal(
+        ld[name].cloneEntries,
+        od[name].cloneEntriesBaseline + ghostEntries,
+        name + ' 克隆条数基线口径（含旧路径删除鬼影差异）'
+      );
+      assert.equal(od[name].removalSortsBaseline, 1, name + ' 旧移除排序每帧 1 次');
+      assert.equal(ld[name].removalSorts, 1, name + ' 对照每帧排序移除列表');
+      assert.equal(od[name].newNodeSortsBaseline, 1, name + ' 旧新节点排序每帧 1 次');
+      assert.equal(ld[name].newNodeSorts, 1, name + ' 对照每帧排序新节点');
+      assert.ok(od[name].removalSorts <= od[name].removalSortsBaseline);
+      assert.ok(od[name].newNodeSorts <= od[name].newNodeSortsBaseline);
+    }
+
+    const empty = od.empty;
+    assert.equal(empty.metaOverlayWrites, 0);
+    assert.equal(empty.sentStylesAdded, 0);
+    assert.equal(empty.sentTextsAdded, 0);
+    assert.equal(empty.removeSetAllocations, 0);
+    assert.equal(empty.removedMapAllocations, 0);
+    assert.equal(empty.removalSorts, 0);
+    assert.equal(empty.newNodeSorts, 0);
+    assert.equal(optimized.stepFrames.empty, 0);
+    assert.equal(ld.empty.removeSetAllocations, 1, '旧路径空 remove 仍建 Set');
+    assert.equal(ld.empty.removedMapAllocations, 1, '旧路径每 Delta 建 removed Map');
+
+    const unchanged = od.unchanged;
+    assert.equal(unchanged.cloneEntriesBaseline, empty.cloneEntriesBaseline, '无 sent 新增时基线不变');
+    assert.equal(unchanged.metaOverlayWrites, 4);
+    assert.equal(unchanged.sentStylesAdded, 0);
+    assert.equal(unchanged.sentTextsAdded, 0);
+    assert.equal(unchanged.removeSetAllocations, 0);
+    assert.equal(unchanged.removedMapAllocations, 0);
+    assert.equal(unchanged.removalSorts, 0);
+    assert.equal(unchanged.newNodeSorts, 0);
+    assert.equal(optimized.stepFrames.unchanged, 0);
+
+    const styleText = od['style-text'];
+    assert.equal(styleText.sentStylesAdded, 1);
+    assert.equal(styleText.sentTextsAdded, 1);
+    assert.equal(styleText.metaOverlayWrites, 4);
+    assert.equal(optimized.stepFrames['style-text'], 1);
+
+    const addNew = od['add-new'];
+    assert.equal(addNew.sentStylesAdded, 1, '两个新节点共享同一样式只发 1 个 UPSERT_STYLE');
+    assert.equal(addNew.sentTextsAdded, 3, '两个新节点文本 + 父节点 inline 引用变化各新增 1 个文本引用');
+    assert.equal(addNew.metaOverlayWrites, 6);
+    assert.equal(addNew.newNodeSorts, 0, '单调 NodeId 新节点不需排序');
+    assert.equal(addNew.removalSorts, 0);
+    assert.equal(optimized.stepFrames['add-new'], 1);
+
+    assert.equal(od.move.newNodeSorts, 0);
+    assert.equal(optimized.stepFrames.move, 1);
+    assert.equal(optimized.stepFrames['move-back'], 1);
+    assert.equal(od['remove-single-tail'].removeSetAllocations, 0);
+    assert.equal(od['remove-single-tail'].removedMapAllocations, 1);
+    assert.equal(od['remove-single-tail'].removalSorts, 0);
+    assert.ok(optimized.responses['remove-single-tail'].removed.includes('body/div[1]/div[4]'));
+
+    const readdTail = od['readd-tail'];
+    assert.equal(readdTail.sentStylesAdded, 0);
+    assert.equal(readdTail.sentTextsAdded, 1, '重加节点引用使父 inline 条目 NodeId 变化，新增 1 个文本 bundle');
+    assert.equal(readdTail.newNodeSorts, 0);
+    assert.equal(readdTail.removedMapAllocations, 0);
+    assert.equal(optimized.stepFrames['readd-tail'], 1);
+
+    const removeMulti = od['remove-multi'];
+    assert.equal(removeMulti.removeSetAllocations, 1);
+    assert.equal(removeMulti.removedMapAllocations, 1);
+    assert.equal(removeMulti.removalSorts, 1, '多个顶层移除仍需排序以保持旧 op 顺序');
+    assert.deepEqual(
+      [...optimized.responses['remove-multi'].removed].sort(),
+      ['body/div[1]/div[3]', 'body/div[1]/div[4]']
+    );
+
+    const removeSubtree = od['remove-subtree'];
+    assert.equal(removeSubtree.removeSetAllocations, 0);
+    assert.equal(removeSubtree.removedMapAllocations, 1);
+    assert.equal(removeSubtree.removalSorts, 0);
+    assert.ok(optimized.responses['remove-subtree'].removed.includes('body/div[1]'));
+    assert.ok(optimized.responses['remove-subtree'].removed.includes('body/div[1]/div[1]'));
+    assert.ok(optimized.responses['remove-subtree'].removed.includes('body/div[1]/div[2]'));
+
+    const readdSubtree = od['readd-subtree'];
+    assert.equal(readdSubtree.sentStylesAdded, 0);
+    assert.equal(readdSubtree.sentTextsAdded, 2, 'body/hud 的 inline 元素 NodeId 变化各新增 1 个文本 bundle');
+    assert.equal(readdSubtree.newNodeSorts, 0);
+    assert.equal(readdSubtree.metaOverlayWrites, 4);
+    assert.equal(optimized.stepFrames['readd-subtree'], 1);
+
+    const needFull = od.needfull;
+    assert.equal(needFull.cloneEntries, 0);
+    assert.equal(needFull.newNodeSorts, 0);
+    assert.equal(optimized.responses.needfull.delta, undefined, 'needFull 收敛为 Full 响应');
+    assert.equal(optimized.stepFrames.needfull, 1);
+
+    const postFull = od['post-full-style'];
+    assert.equal(postFull.sentStylesAdded, 1);
+    assert.equal(postFull.sentTextsAdded, 0);
+    assert.equal(postFull.cloneEntries, 0);
+    assert.equal(optimized.responses['post-full-style'].delta, true);
+    assert.equal(od.viewport.sentTextsAdded, 1);
+    assert.equal(optimized.responses.viewport.delta, true);
+  } finally {
+    resetGlobals();
+  }
+});
+
+test('Gate B ops-clone：删除/移动/重加后的布局状态与 oracle 逐盒一致', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  const v2Kernel = createWasmKernel(api);
+  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
+  const v1Tree = buildHudTree();
+  const v2Tree = buildHudTree();
+  v1Backend.mount(v1Tree.body);
+  v2Backend.mount(v2Tree.body);
+  const viewport = { width: 800, height: 600 };
+  const step = (label, mutate) => {
+    if (mutate) mutate(v1Tree, v2Tree);
+    v1Backend.compute(viewport);
+    v2Backend.compute(viewport);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+  };
+  try {
+    step('initial', null);
+    step('text+style', (a, b) => {
+      for (const tree of [a, b]) {
+        tree.numText.text = '100';
+        tree.numText.textContent = '100';
+        tree.num.style = { ...tree.num.style, marginTop: '12px' };
+      }
+    });
+    step('reorder reverse', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.reverse();
+    });
+    step('remove label', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.splice(tree.hud.children.indexOf(tree.label), 1);
+    });
+    step('readd label front', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.unshift(tree.label);
+    });
+    step('remove hud subtree', (a, b) => {
+      for (const tree of [a, b]) tree.body.children.splice(tree.body.children.indexOf(tree.hud), 1);
+    });
+    step('readd hud subtree', (a, b) => {
+      for (const tree of [a, b]) tree.body.children.push(tree.hud);
+    });
+    step('post readd style+text', (a, b) => {
+      for (const tree of [a, b]) {
+        tree.label.style = { ...tree.label.style, paddingTop: '4px' };
+        tree.labelText.text = 'BACK';
+        tree.labelText.textContent = 'BACK';
+      }
+    });
+    step('final reorder', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.reverse();
+    });
+  } finally {
+    resetGlobals();
   }
 });
