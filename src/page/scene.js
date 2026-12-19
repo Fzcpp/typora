@@ -2033,7 +2033,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 结构守卫：只有「已有可见 item 的父子关系或相对顺序」变化才需要 fullCollect。
     // display:none 的伪元素等不可见兄弟节点插入/删除只改绝对下标，不改变可见项顺序，
     // 属于惰性结构变化；这里推进下标快照，交给 scope missingVisible / 源刷新继续校验。
-    const syncDomOrderIfPreserved = () => {
+    const syncDomOrderIfPreserved = (ignored = null) => {
       for (const item of deltaStructureMismatches) {
         const node = item && item.node;
         if (!node) return false;
@@ -2042,6 +2042,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const byParent = new Map();
       for (const item of items) {
         if (!item || !item.node || item._textPassOnly) continue;
+        if (ignored && ignored.has(item)) continue;
         const node = item.node;
         const parent = node.parentElement || null;
         if (!parent) continue;
@@ -2157,6 +2158,371 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
      *  - 布局源命中但几何/样式均未变的 item 只 refreshTextPlan（轻量刷新），几何移动才 full refreshItem。
      * 返回 null 表示不满足安全条件，调用方回退旧路径（与旧实现逐字节等价）。
      */
+
+    // ---- Active-C：手牌复合结构事务局部化（回退开关 __typoraDisableHandCompositeRefresh） ----
+    // 仅接受 boot 定位到同一 scope + 明确父集、detached 旧子树清理、deploy-hint 同类
+    // out-of-flow 子树同步 display:none、scope 内几何/样式一次精确 collect(scope) 原子覆盖；
+    // 任一条件不满足交回现有 detached 守卫走 fullCollect。
+    const handCompositeRefreshEnabled = () => globalThis.__typoraDisableHandCompositeRefresh !== true;
+    const handCompositeOptions = () => {
+      if (!handCompositeRefreshEnabled()) return null;
+      const raw = options && options.handComposite;
+      if (!raw || !raw.scope || !Array.isArray(raw.parents)) return null;
+      return raw;
+    };
+    const planHandCompositeTransaction = (candidate, scopes, tracked, layoutSourceNodes, overlayRemovalActive, overlayAppendActive) => {
+      if (!candidate || !handCompositeRefreshEnabled()) return null;
+      if (overlayRemovalActive || overlayAppendActive) return null;
+      const scope = candidate.scope;
+      if (!isElement(scope) || scope === root || !isAttachedToRootNode(scope)) return null;
+      const scopeItem = itemByNode.get(scope);
+      if (!scopeItem || scopeItem.node !== scope || scopeItem._textPassOnly) return null;
+      const parentSet = new Set();
+      for (const p of candidate.parents) {
+        if (!isElement(p) || p === root || !isAttachedToRootNode(p)) return null;
+        if (p !== scope && !nodeInsideSubtree(p, scope)) return null;
+        parentSet.add(p);
+      }
+      if (!parentSet.size) return null;
+      if (!Array.isArray(layoutSourceNodes) || !Array.isArray(scopes)) return null;
+      for (const node of layoutSourceNodes) {
+        if (!node) continue;
+        const el = node.nodeType === 3 ? node.parentElement : node;
+        if (!el || !(el === scope || nodeInsideSubtree(el, scope))) return null;
+      }
+      for (const s of scopes) {
+        if (!s) return null;
+        if (s === scope || nodeInsideSubtree(s, scope) || nodeInsideSubtree(scope, s)) continue;
+        return null;
+      }
+      const scopeParent = scope.parentElement;
+      if (!scopeParent) return null;
+      const parentItem = itemByNode.get(scopeParent);
+      if (!parentItem || parentItem.node !== scopeParent || parentItem._textPassOnly || !isAttachedToRootNode(scopeParent)) return null;
+      let anc = scopeParent;
+      let ancGuard = 0;
+      while (anc) {
+        if (++ancGuard > 100000) return null;
+        const ancItem = itemByNode.get(anc);
+        if (!ancItem || ancItem.node !== anc || ancItem._textPassOnly || !isAttachedToRootNode(anc)) return null;
+        const ancStyle = styleOfNode(anc);
+        if (renderStyleDiffers(ancItem.style, ancStyle)) return null;
+        if (!sameDisplayPosition(ancItem.style, ancStyle) || !sameVisibility(ancItem.style, ancStyle)) return null;
+        const ab = anc.layout;
+        const ag = ancItem.geometry;
+        if (!ab || !ag || !Number.isFinite(ab.x) || !Number.isFinite(ab.y)
+          || !Number.isFinite(ab.w) || !Number.isFinite(ab.h)
+          || ag[0] !== ab.x || ag[1] !== ab.y || ag[2] !== ab.w || ag[3] !== ab.h) return null;
+        const acl = anc.contentLayout;
+        const ac = ancItem.content;
+        if (acl) {
+          if (!ac || ac[0] !== acl.x || ac[1] !== acl.y || ac[2] !== acl.w || ac[3] !== acl.h) return null;
+        } else if (ancItem.content !== ancItem.geometry) return null;
+        if (anc === root) break;
+        anc = anc.parentElement;
+      }
+      if (!anc) return null;
+      const context = collectChildContext(scopeParent, parentItem);
+      if (!context) return null;
+      const incoming = incomingCollectFlags(scopeParent);
+      if (!incoming) return null;
+      const scopeStyleNow = styleOfNode(scope);
+      const scopePositioned = isPositioned(scopeStyleNow);
+      let insideInline;
+      let insidePositioned;
+      if (scopePositioned) {
+        insideInline = incoming.insideInline;
+        insidePositioned = true;
+      } else {
+        insideInline = incoming.insideInline || String(parentItem.style.display || "").includes("inline");
+        insidePositioned = incoming.insidePositioned;
+      }
+      const removedItems = new Set();
+      const detachedItems = [];
+      for (const item of items) {
+        if (!item || !item.node) continue;
+        const attached = isAttachedToRootNode(item.node);
+        const inside = item.node === scope || nodeInsideSubtree(item.node, scope);
+        if (inside) removedItems.add(item);
+        if (!attached) detachedItems.push(item);
+      }
+      if (!detachedItems.length) return null;
+      for (const item of detachedItems) {
+        removedItems.add(item);
+        let top = item.node;
+        if (!isElement(top)) return null;
+        let topGuard = 0;
+        while (top.parentElement && !isAttachedToRootNode(top.parentElement)) {
+          top = top.parentElement;
+          if (!isElement(top) || ++topGuard > 100000) return null;
+        }
+        if (top.parentElement) return null;
+        const topItem = itemByNode.get(top);
+        if (!topItem || topItem._textPassOnly) return null;
+        const oldParent = topItem._domParent;
+        if (!oldParent || !isElement(oldParent) || !isAttachedToRootNode(oldParent)) return null;
+        if (!parentSet.has(oldParent)) return null;
+        if (oldParent !== scope && !nodeInsideSubtree(oldParent, scope)) return null;
+      }
+      const newRoots = [];
+      for (const p of parentSet) {
+        const pItem = itemByNode.get(p);
+        if (!pItem || pItem.node !== p || pItem._textPassOnly || !isAttachedToRootNode(p)) return null;
+        for (const kid of p._children || p.children || []) {
+          if (!isElement(kid) || kid.parentElement !== p) return null;
+          if (itemByNode.has(kid)) continue;
+          newRoots.push(kid);
+          const st = [kid];
+          let g3 = 0;
+          while (st.length) {
+            const cur = st.pop();
+            if (++g3 > 100000 || !isElement(cur)) return null;
+            if (itemByNode.has(cur)) return null;
+            for (const k2 of cur._children || cur.children || []) {
+              if (!isElement(k2)) continue;
+              if (k2.parentElement !== cur) return null;
+              st.push(k2);
+            }
+          }
+        }
+      }
+      if (!newRoots.length) return null;
+      {
+        const st = [scope];
+        let g4 = 0;
+        while (st.length) {
+          const el = st.pop();
+          if (!isElement(el) || ++g4 > 100000) return null;
+          if (el !== scope && !itemByNode.has(el)) {
+            let covered = false;
+            for (const r of newRoots) if (nodeInsideSubtree(el, r)) { covered = true; break; }
+            if (!covered) {
+              const eb = boxOf(el);
+              const es = styleOfNode(el);
+              const nonCollectible = !eb || !(eb[2] > 0) || !(eb[3] > 0)
+                || String(es.display || "block") === "none"
+                || String(es.visibility || "visible") === "hidden"
+                || !(opacityOf(es) > 0);
+              if (!nonCollectible) return null;
+            }
+          }
+          for (const k of el._children || el.children || []) {
+            if (!isElement(k)) continue;
+            if (k.parentElement !== el) return null;
+            st.push(k);
+          }
+        }
+      }
+      const attachedOldItems = [];
+      for (const item of removedItems) {
+        if (!item || !item.node) continue;
+        if (isAttachedToRootNode(item.node) && (item.node === scope || nodeInsideSubtree(item.node, scope))) attachedOldItems.push(item);
+      }
+      const isDisplayNoneNode = (el) => {
+        if (!el || !isElement(el)) return false;
+        return String(styleOfNode(el).display || "block") === "none";
+      };
+      const hiddenRootItems = [];
+      for (const item of attachedOldItems) {
+        const el = item.node;
+        if (item !== itemByNode.get(el)) continue;
+        if (!isDisplayNoneNode(el)) continue;
+        let topHidden = el;
+        let cursor = el.parentElement;
+        while (cursor) {
+          if (cursor === scope || nodeInsideSubtree(cursor, scope)) {
+            if (isDisplayNoneNode(cursor)) topHidden = cursor;
+            else break;
+          } else break;
+          cursor = cursor.parentElement;
+        }
+        if (topHidden !== el) continue;
+        if (el === scope) return null;
+        const oldStyle = item.style || {};
+        const curStyle = styleOfNode(el);
+        const oldPos = String(oldStyle.position || "static").trim().toLowerCase();
+        const curPos = String(curStyle.position || "static").trim().toLowerCase();
+        if (oldPos !== curPos || (curPos !== "absolute" && curPos !== "fixed")) return null;
+        if (!sameVisibility(oldStyle, curStyle)) return null;
+        if (String(oldStyle.display || "block") === "none") return null;
+        const parentEl = el.parentElement;
+        if (!parentEl) return null;
+        if (parentEl !== scope && !nodeInsideSubtree(parentEl, scope)) return null;
+        const parentOldItem = itemByNode.get(parentEl);
+        if (parentOldItem) {
+          const pb = parentEl.layout;
+          const pg = parentOldItem.geometry;
+          if (!pb || !pg || pg[0] !== pb.x || pg[1] !== pb.y || pg[2] !== pb.w || pg[3] !== pb.h) return null;
+          const pcl = parentEl.contentLayout;
+          const pc = parentOldItem.content;
+          if (pcl) {
+            if (!pc || pc[0] !== pcl.x || pc[1] !== pcl.y || pc[2] !== pcl.w || pc[3] !== pcl.h) return null;
+          } else if (parentOldItem.content !== parentOldItem.geometry) return null;
+        }
+        for (const sib of parentEl._children || parentEl.children || []) {
+          if (!isElement(sib) || sib === el) continue;
+          const sibItem = itemByNode.get(sib);
+          if (!sibItem || sibItem._textPassOnly) continue;
+          const sb = sib.layout;
+          const sg = sibItem.geometry;
+          if (!sb || !sg || sg[0] !== sb.x || sg[1] !== sb.y || sg[2] !== sb.w || sg[3] !== sb.h) return null;
+          const scl = sib.contentLayout;
+          const sc = sibItem.content;
+          if (scl) {
+            if (!sc || sc[0] !== scl.x || sc[1] !== scl.y || sc[2] !== scl.w || sc[3] !== scl.h) return null;
+          } else if (sibItem.content !== sibItem.geometry) return null;
+        }
+        hiddenRootItems.push({ item, node: el });
+      }
+      if (!hiddenRootItems.length) return null;
+      const hiddenRootNodeSet = new Set(hiddenRootItems.map((h) => h.node));
+      const isUnderHiddenRoot = (node) => {
+        for (const r of hiddenRootNodeSet) if (node === r || nodeInsideSubtree(node, r)) return true;
+        return false;
+      };
+      const mustSurviveNodes = new Set();
+      for (const item of attachedOldItems) {
+        if (!item || !item.node) continue;
+        const el = item.node;
+        if (isUnderHiddenRoot(el)) continue;
+        const oldStyle = item.style || {};
+        const curStyle = styleOfNode(el);
+        if (!sameDisplayPosition(oldStyle, curStyle) || !sameVisibility(oldStyle, curStyle)) return null;
+        if (item === itemByNode.get(el)) mustSurviveNodes.add(el);
+      }
+      for (const item of items) {
+        if (!item || !item.node) continue;
+        if (removedItems.has(item)) continue;
+        const node = item.node;
+        if (!isElement(node) || !isAttachedToRootNode(node)) return null;
+        if ((item._domParent || null) !== (node.parentElement || null)) return null;
+        const curStyle = styleOfNode(node);
+        if (renderStyleDiffers(item.style, curStyle)) return null;
+        if (!sameDisplayPosition(item.style, curStyle) || !sameVisibility(item.style, curStyle)) return null;
+        const b = node.layout;
+        const g = item.geometry;
+        if (!b || !g || !Number.isFinite(b.x) || !Number.isFinite(b.y)
+          || !Number.isFinite(b.w) || !Number.isFinite(b.h)
+          || g[0] !== b.x || g[1] !== b.y || g[2] !== b.w || g[3] !== b.h) return null;
+        const cl = node.contentLayout;
+        const c = item.content;
+        if (cl) {
+          if (!c || c[0] !== cl.x || c[1] !== cl.y || c[2] !== cl.w || c[3] !== cl.h) return null;
+        } else if (item.content !== item.geometry) return null;
+      }
+      {
+        const st = [root];
+        while (st.length) {
+          const el = st.pop();
+          if (!isElement(el)) continue;
+          const insideScope = el === scope || nodeInsideSubtree(el, scope);
+          if (!insideScope && !itemByNode.has(el)) {
+            const b = boxOf(el);
+            if (b && b[2] > 0 && b[3] > 0) {
+              const stNow = styleOfNode(el);
+              if (String(stNow.display || "block") !== "none"
+                && String(stNow.visibility || "visible") !== "hidden") {
+                let op = 1;
+                for (let p = el; p; p = p.parentElement) {
+                  op *= opacityOf(styleOfNode(p));
+                  if (op <= 0) break;
+                }
+                if (op > 0) return null;
+              }
+            }
+          }
+          for (const k of el._children || el.children || []) st.push(k);
+        }
+      }
+      for (const node of tracked) {
+        if (!node) continue;
+        const el = node.nodeType === 3 ? node.parentElement : node;
+        if (el && (el === scope || nodeInsideSubtree(el, scope))) continue;
+        if (!isAttachedToRootNode(node)) {
+          const item = el ? itemByNode.get(el) : null;
+          if (item && !removedItems.has(item)) return null;
+          continue;
+        }
+        if (node.nodeType === 3) {
+          if (!isElement(el) || !itemByNode.has(el)) return null;
+          continue;
+        }
+        if (!isElement(node)) return null;
+        if (!(node._paintSource || node._styleAffectedSource)) continue;
+        const item = itemByNode.get(node);
+        if (!item) {
+          const b = boxOf(node);
+          const st = styleOfNode(node);
+          const hiddenNow = !b || !(b[2] > 0) || !(b[3] > 0)
+            || String(st.display || "block") === "none"
+            || String(st.visibility || "visible") === "hidden"
+            || !(opacityOf(st) > 0);
+          if (!hiddenNow) return null;
+          let ancestorHidden = false;
+          for (let p = node.parentElement; p; p = p.parentElement) {
+            const ps = styleOfNode(p);
+            if (String(ps.display || "block") === "none" || !(opacityOf(ps) > 0)) { ancestorHidden = true; break; }
+            if (p === root) break;
+          }
+          if (!ancestorHidden && b && b[2] > 0 && b[3] > 0) return null;
+          continue;
+        }
+        if (item.node !== node || item._textPassOnly) return null;
+        if (node === root) {
+          if (node.dirty && node.dirty.layout) return null;
+          continue;
+        }
+        if (node.dirty && node.dirty.layout) return null;
+        const stNow = styleOfNode(node);
+        if (renderStyleDiffers(item.style, stNow)) return null;
+        if (String(stNow.display || "block") === "none" || String(stNow.visibility || "visible") === "hidden") return null;
+        if (!item.positioned && isPositioned(stNow)) return null;
+      }
+      let textStart = -1;
+      let textEnd = -1;
+      let textCount = 0;
+      for (let k = 0; k < textPlan.length; k += 1) {
+        const entry = textPlan[k];
+        const it = entry && entry.item;
+        if (it && removedItems.has(it)) {
+          if (textStart < 0) textStart = k;
+          textEnd = k;
+          textCount += 1;
+        }
+      }
+      if (textStart >= 0) {
+        if (textEnd - textStart + 1 !== textCount) return null;
+        for (let k = textStart; k <= textEnd; k += 1) if (!textPlan[k] || !removedItems.has(textPlan[k].item)) return null;
+      }
+      let blockStart = -1;
+      let blockEnd = -1;
+      let blockCount = 0;
+      for (let i = 0; i < items.length; i += 1) {
+        if (removedItems.has(items[i])) {
+          if (blockStart < 0) blockStart = i;
+          blockEnd = i + 1;
+          blockCount += 1;
+        }
+      }
+      if (blockStart < 0 || blockCount !== removedItems.size) return null;
+      if (blockEnd - blockStart !== blockCount) return null;
+      if (textStart >= 0) {
+        let mapped = 0;
+        for (const item of removedItems) if (textByItem.has(item)) mapped += 1;
+        if (mapped > textCount) return null;
+      }
+      const oldTextPassNodes = new Set();
+      for (const item of removedItems) {
+        if (item._textPass || item._textPassOnly) oldTextPassNodes.add(item.node);
+      }
+      return {
+        scope, scopeItem, parent: scopeParent, parentItem, parentSet, newRoots,
+        removedItems, attachedOldItems, detachedItems, hiddenRootItems,
+        mustSurviveNodes, context, insideInline, insidePositioned,
+        blockStart, blockCount, blockEnd, textStart, textCount, textEnd,
+        oldTextPassNodes
+      };
+    };
     const recollectScopedIncremental = (scopes, tracked, layoutSourceNodes, deltaGuard = false) => {
       const probe = globalThis.__typoraScopedRefreshProbe;
       const probeT0 = probe ? performance.now() : 0;
@@ -2177,24 +2543,31 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
       const overlayRemoval = deltaGuard ? planOverlayRemoval(scopes, layoutSourceNodes) : null;
       const overlayAppendPlan = deltaGuard ? planOverlayAppend(tracked, layoutSourceNodes, scopes) : { mode: "none" };
-      if (deltaGuard && (overlayAppendPlan.mode === "invalid"
+      const overlayAppend = overlayAppendPlan.mode === "append" ? overlayAppendPlan : null;
+      const handTxCandidate = deltaGuard ? handCompositeOptions() : null;
+      const handTx = deltaGuard && handTxCandidate
+        ? planHandCompositeTransaction(handTxCandidate, scopes, tracked, layoutSourceNodes, !!overlayRemoval, !!overlayAppend)
+        : null;
+      if (deltaGuard && !handTx && (overlayAppendPlan.mode === "invalid"
         || (overlayRemoval && overlayAppendPlan.mode !== "none"))) {
         deltaScopeGuardNeedsFull = true;
         return null;
       }
-      const overlayAppend = overlayAppendPlan.mode === "append" ? overlayAppendPlan : null;
+      if (handTx) scopes = [];
       const probeAttachStart = probe ? performance.now() : 0;
       if (items.some((item) => !isAttachedToRootNode(item.node)
-        && !(overlayRemoval && overlayRemoval.removed.has(item)))) {
+        && !(overlayRemoval && overlayRemoval.removed.has(item))
+        && !(handTx && handTx.removedItems.has(item)))) {
         if (deltaGuard) deltaScopeGuardNeedsFull = true;
         return null;
       }
       if (deltaGuard) {
         for (const item of items) {
           if (overlayRemoval && overlayRemoval.removed.has(item)) continue;
+          if (handTx && handTx.removedItems.has(item)) continue;
           if (item && !domStructureMatches(item)) deltaStructureMismatches.push(item);
         }
-        if (deltaStructureMismatches.length && !syncDomOrderIfPreserved()) {
+        if (deltaStructureMismatches.length && !syncDomOrderIfPreserved(handTx ? handTx.removedItems : null)) {
           deltaScopeGuardNeedsFull = true;
           return null;
         }
@@ -2206,6 +2579,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (!node) continue;
         if (overlayRemoval && nodeInsideSubtree(node, overlayRemoval.rootNode)) continue;
         if (overlayAppend && nodeInsideSubtree(node, overlayAppend.rootNode)) continue;
+        if (handTx) {
+          const el = node.nodeType === 3 ? node.parentElement : node;
+          if (el && (el === handTx.scope || nodeInsideSubtree(el, handTx.scope))) continue;
+        }
         incLayoutSet.add(node);
       }
       if (deltaGuard && incLayoutSet.has(root)) {
@@ -2239,6 +2616,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         for (const item of items) {
           if (!item || !item.node) continue;
           if (overlayRemoval && overlayRemoval.removed.has(item)) continue;
+          if (handTx && handTx.removedItems.has(item)) continue;
           const currentStyle = styleOfNode(item.node);
           if (!sameDisplayPosition(item.style, currentStyle)
             || !sameVisibility(item.style, currentStyle)) {
@@ -2277,6 +2655,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           }
         }
         if ((overlayRemoval || overlayAppend) && deltaRootExternalStyleChanged) {
+          deltaScopeGuardNeedsFull = true;
+          return null;
+        }
+        if (handTx && deltaRootExternalStyleChanged) {
           deltaScopeGuardNeedsFull = true;
           return null;
         }
@@ -2344,6 +2726,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       incPaintOwners.length = 0;
       for (const node of tracked) {
         if (!node) continue;
+        if (handTx) {
+          const el = node.nodeType === 3 ? node.parentElement : node;
+          if (el && (el === handTx.scope || nodeInsideSubtree(el, handTx.scope))) continue;
+          if (!isAttachedToRootNode(node)) continue;
+          if (isElement(node) && !itemByNode.has(node)) continue;
+        }
         if (batchPlan && batchPlanContainsNode(batchPlan, node)) continue;
         if (overlayRemoval && nodeInsideSubtree(node, overlayRemoval.rootNode)) continue;
         if (overlayAppend && nodeInsideSubtree(node, overlayAppend.rootNode)) continue;
@@ -2498,6 +2886,71 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           return null; // 回退现有整 scope recollectScopes（不置 deltaScopeGuardNeedsFull）
         }
         batchCollected = { items: addedItems, plan: addedPlan };
+      }
+      let handCollected = null;
+      if (handTx) {
+        const savedItemByNode = new Map(itemByNode);
+        const savedTextByItem = new Map(textByItem);
+        const savedRangeWatch = new Set(rangeWatch);
+        const outerItems = items;
+        const outerPlan = textPlan;
+        let addedItems = [];
+        let addedPlan = [];
+        // 清掉旧 scope/脱离项索引，让收集后的 itemByNode 只代表新收集结果；
+        // 校验失败时用 savedItemByNode 完整回滚（不留半同步幽灵）。
+        for (const item of handTx.removedItems) {
+          if (item && item.node && itemByNode.get(item.node) === item) itemByNode.delete(item.node);
+        }
+        items = [];
+        textPlan = [];
+        try {
+          collect(handTx.scope, handTx.context.clips, handTx.insideInline, handTx.insidePositioned,
+            handTx.context.color, handTx.context.opacity, handTx.context.world,
+            handTx.context.group, handTx.context.chain);
+          addedItems = items;
+          addedPlan = textPlan;
+        } finally {
+          items = outerItems;
+          textPlan = outerPlan;
+        }
+        let ok = addedItems.length > 0;
+        const addedSet = new Set(addedItems);
+        if (ok) {
+          const scopeNew = itemByNode.get(handTx.scope);
+          if (!scopeNew || !addedSet.has(scopeNew) || addedItems[0] !== scopeNew) ok = false;
+        }
+        if (ok) {
+          for (const item of addedItems) {
+            if (!item || !item.node || !isElement(item.node)) { ok = false; break; }
+            if (item.node !== handTx.scope && !nodeInsideSubtree(item.node, handTx.scope)) { ok = false; break; }
+            if (item._textPass || item._textPassOnly) {
+              if (!handTx.oldTextPassNodes.has(item.node)) { ok = false; break; }
+              const base = itemByNode.get(item.node);
+              if (base !== item && (!base || base._textPass !== item)) { ok = false; break; }
+            } else if (itemByNode.get(item.node) !== item) { ok = false; break; }
+          }
+        }
+        if (ok) {
+          for (const node of handTx.mustSurviveNodes) {
+            if (!itemByNode.has(node)) { ok = false; break; }
+          }
+        }
+        if (ok) {
+          for (const entry of addedPlan) {
+            const it = entry && entry.item;
+            if (!it || !addedSet.has(it) || !it.node || !isElement(it.node)
+              || (it.node !== handTx.scope && !nodeInsideSubtree(it.node, handTx.scope))) { ok = false; break; }
+          }
+        }
+        if (!ok) {
+          itemByNode = savedItemByNode;
+          textByItem = savedTextByItem;
+          rangeWatch.clear();
+          for (const it of savedRangeWatch) rangeWatch.add(it);
+          deltaScopeGuardNeedsFull = true;
+          return null;
+        }
+        handCollected = { items: addedItems, plan: addedPlan };
       }
       incLastSourceByScope.clear();
       for (let i = 0; i < incPaintOwners.length; i += 1) {
@@ -2662,6 +3115,35 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         dropRunsContaining(dropSet);
         if (addedPlan.length) textPlan.splice(batchPlan.textIndex, 0, ...addedPlan);
         if (addedItems.length) items.splice(batchPlan.itemIndex, 0, ...addedItems);
+      }
+      if (handCollected) {
+        const newItems = handCollected.items;
+        const newPlan = handCollected.plan;
+        let textInsertAt = handTx.textStart;
+        if (textInsertAt < 0) {
+          textInsertAt = textPlan.length;
+          const oldPositions = new Map();
+          for (let i = 0; i < items.length; i += 1) oldPositions.set(items[i], i);
+          for (let k = 0; k < textPlan.length; k += 1) {
+            const pos = oldPositions.get(textPlan[k] && textPlan[k].item);
+            if (pos !== undefined && pos >= handTx.blockEnd) { textInsertAt = k; break; }
+          }
+        }
+        const groups = new Set();
+        for (const item of newItems) groups.add(item.fixedGroup);
+        const dropSet = new Set(handTx.removedItems);
+        for (const item of items) {
+          if (!handTx.removedItems.has(item) && groups.has(item.fixedGroup)) dropSet.add(item);
+        }
+        dropRunsContaining(dropSet);
+        for (const item of handTx.removedItems) {
+          if (itemByNode.get(item.node) === item) itemByNode.delete(item.node);
+          if (textByItem.has(item)) textByItem.delete(item);
+          rangeWatch.delete(item);
+        }
+        if (handTx.textStart >= 0) textPlan.splice(handTx.textStart, handTx.textCount, ...newPlan);
+        else if (newPlan.length) textPlan.splice(textInsertAt, 0, ...newPlan);
+        items.splice(handTx.blockStart, handTx.blockCount, ...newItems);
       }
       const sameLive = incLive.size === previousLiveItems.length && previousLiveItems.every((item) => incLive.has(item));
       if (!sameLive && incLive.size) dropRunsContaining(incLive);
