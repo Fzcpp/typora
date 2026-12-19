@@ -5,7 +5,7 @@
  * 行内层与文字 → 定位盒。render-golden 那条路吃的是黄金节点数组，这里吃的是运行时
  * 的 UINode 树，所以坐标/裁剪/文字都从活树现取。
  */
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, variantOf, glyphSdfEligible, glyphSdfTextEligible } from "../text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, variantOf, glyphSdfEligible, glyphSdfTextEligible, glyphSdfConfigSignature, glyphPlanMetricsRev } from "../text/glyphs.js";
 import { parseColorAlpha } from "../background.js";
 import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
@@ -136,6 +136,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
   }
   const atlas = createGlyphAtlas({ rasterScale: Math.min(2, Math.max(1, Number(rasterScale) || 1)) });
+  // R3：跨帧文本计划/字形计划缓存（按 style/node 身份 + 完整键校验；开关关闭时不使用）。
+  const glyphStyleCache = new WeakMap();
+  const glyphLinesCache = new WeakMap();
+  const glyphNodeCache = new WeakMap();
+  let glyphPlanEpoch = 0;
   let textTexture = null;
   let textTextureVersion = -1;
   let sdfTexture = null;
@@ -373,7 +378,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 图集满了才清空重来：平时保留 cell（颜色进缓存键后 cell 数成倍增长），
     // 溢出后每帧给一次重新光栅化的机会，而不是从此所有字形都消失。
     const atlasOverflow = atlas.overflow;
-    if (atlasOverflow) atlas.reset();
+    if (atlasOverflow) {
+      atlas.reset();
+      glyphPlanEpoch += 1;
+    }
     let items = cachedItems || [];
     let textPlan = cachedTextPlan || [];
 
@@ -501,28 +509,160 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       ensureItemDrawExtra(item, textPassOnly, backdropRadius, globalThis.__typoraDisableBackdropGroupOrder === true);
     };
 
-    /**
-     * 文字计划缓存键必须包含布局产出的行信息。screen 隐藏时 Rust 内核不给
-     * 文本行（`lines=[]`），显示恢复后 `lines` 又回来；只按字体/原文算 key
-     * 会让局部刷新早退，字形计划一直停在空数组，文字从此不画。
-     */
-    // 键必须覆盖影响字形计划与装饰线的全部输入：refreshTextPlan 在同键时直接复用
-    // entry.lines 与 item._glyphs；漏项会让行坐标/基线/宽度或 text-decoration 变化后
-    // 仍贴旧字块与旧装饰线（scoped recollect、样式源刷新都会走到这里）。
-    const textKeyOf = (style, node) => {
+    // ---- R3：文本计划/字形计划缓存（回退开关 __typoraDisableGlyphPlanCache） ----
+    // 缓存只保存纯 JS 计划数据，不含 GL 状态；所有失效条件都来自完整键或显式版本：
+    // font/spacing/fill/shadow/stroke/variant/sdf/metricsRev/行坐标/decorations/background-clip。
+    const glyphPlanProbeOf = () => {
+      const probe = globalThis.__typoraGlyphPlanProbe;
+      return probe && typeof probe === "object" ? probe : null;
+    };
+    const bumpGlyphPlanProbe = (key, amount = 1) => {
+      const probe = glyphPlanProbeOf();
+      if (probe) probe[key] = (probe[key] || 0) + amount;
+    };
+    const finishGlyphPlanProbeMs = (key, start) => {
+      const probe = glyphPlanProbeOf();
+      if (probe) probe[key] = +((Number(probe[key]) || 0) + (performance.now() - start)).toFixed(3);
+    };
+    const GLYPH_STYLE_SNAPSHOT_FIELDS = [
+      "color", "backgroundColor", "backgroundImage", "background", "backgroundClip", "WebkitBackgroundClip", "webkitBackgroundClip",
+      "WebkitTextFillColor", "webkitTextFillColor", "textFillColor",
+      "webkitTextStrokeWidth", "WebkitTextStrokeWidth", "webkitTextStrokeColor", "WebkitTextStrokeColor", "textStroke", "WebkitTextStroke",
+      "textShadow", "textDecorationLine", "textDecoration", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset",
+      "textTransform", "fontFamily", "usedFontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch",
+      "letterSpacing", "wordSpacing", "fontVariantNumeric", "fontFeatureSettings", "fontKerning",
+      "direction", "writingMode", "textOrientation", "unicodeBidi", "lang", "opticalSizing", "variationSettings", "synthesis",
+      "backgroundSize", "backgroundPosition", "backgroundRepeat", "backgroundOrigin"
+    ];
+    const GLYPH_LINE_SNAPSHOT_FIELDS = [
+      "start", "end", "text", "x", "baseline", "width", "trueBaseline", "baselineIsHalf", "quantizedBaseline"
+    ];
+
+    const glyphStyleSnapshotValue = (value) => {
+      if (value && typeof value === "object") {
+        try { return "\u0000obj:" + JSON.stringify(value); } catch { return value; }
+      }
+      return value;
+    };
+    const captureGlyphStyleSnapshot = (style) => {
+      const snapshot = {};
+      for (let index = 0; index < GLYPH_STYLE_SNAPSHOT_FIELDS.length; index += 1) {
+        const key = GLYPH_STYLE_SNAPSHOT_FIELDS[index];
+        snapshot[key] = glyphStyleSnapshotValue(style[key]);
+      }
+      return snapshot;
+    };
+    const glyphStyleSnapshotMatches = (snapshot, style) => {
+      for (let index = 0; index < GLYPH_STYLE_SNAPSHOT_FIELDS.length; index += 1) {
+        const key = GLYPH_STYLE_SNAPSHOT_FIELDS[index];
+        if (!Object.is(snapshot[key], glyphStyleSnapshotValue(style[key]))) return false;
+      }
+      return true;
+    };
+    const glyphValueKey = (value) => {
+      const snap = glyphStyleSnapshotValue(value);
+      return typeof snap === "string" ? snap : String(snap == null ? "" : snap);
+    };
+    const glyphStylePlanOf = (style) => {
+      const source = style && typeof style === "object" ? style : {};
+      const metricsRev = glyphPlanMetricsRev();
+      const flags = (globalThis.__typoraDisableFontSignatureV2 === true ? 1 : 0)
+        | (globalThis.__typoraDisableUsedFontFamily === true ? 2 : 0);
+      const sdfSig = glyphSdfConfigSignature();
+      let entry = glyphStyleCache.get(source);
+      if (entry && entry.metricsRev === metricsRev && entry.flags === flags && entry.sdfSig === sdfSig
+        && glyphStyleSnapshotMatches(entry.snapshot, source)) {
+        bumpGlyphPlanProbe("textKeyStyleHits");
+        return entry;
+      }
+      const font = fontOf(source);
+      const spacing = letterSpacingOf(source);
+      const fill = textFillOf(source);
+      const stroke = textStrokeOf(source);
+      const shadow = textShadowOf(source);
+      const variant = variantOf(source);
+      const decoration = String(source.textDecorationLine || source.textDecoration || "none")
+        + "|" + (source.textDecorationColor || source.color || "#000")
+        + "|" + (source.textDecorationThickness || "")
+        + "|" + (source.textUnderlineOffset || "");
+      const backgroundKey = JSON.stringify([
+        source.backgroundClip == null ? "" : String(source.backgroundClip),
+        source.WebkitBackgroundClip == null ? "" : String(source.WebkitBackgroundClip),
+        source.backgroundColor == null ? "" : String(source.backgroundColor),
+        glyphValueKey(source.background),
+        glyphValueKey(source.backgroundImage)
+      ]);
+      const shadowKey = shadow
+        ? shadow.fill + "|" + shadow.x + "|" + shadow.y + "|" + shadow.blur : "none";
+      const strokeKey = stroke ? stroke.width + "|" + stroke.color : "";
+      const textPart = font + "|" + spacing + "|" + (variant ? variant.key : "") + "|" + fill + "|"
+        + strokeKey + "|" + String(source.textShadow || "none") + "|" + shadowKey + "|"
+        + decoration + "|bc:" + backgroundKey + "|tt:" + String(source.textTransform || "")
+        + "|rev:" + metricsRev + "|cfg:" + sdfSig + "|fl:" + flags;
+      entry = {
+        font, spacing, fill, stroke, shadow, shadowStroke: null, variant, decoration, backgroundKey, textPart,
+        textTransform: source.textTransform,
+        metricsRev, flags, sdfSig,
+        snapshot: captureGlyphStyleSnapshot(source)
+      };
+      glyphStyleCache.set(source, entry);
+      bumpGlyphPlanProbe("textKeyStyleMisses");
+      return entry;
+    };
+    const glyphLineKeyText = (line) => `${line.start}:${line.end}:${line.text == null ? "" : line.text}`
+      + `:${line.x}:${line.baseline}:${line.width}`
+      + `:${line.trueBaseline == null ? "" : line.trueBaseline}`
+      + `:${line.baselineIsHalf == null ? "" : line.baselineIsHalf}`
+      + `:${line.quantizedBaseline == null ? "" : line.quantizedBaseline}`
+      + `:${Array.isArray(line.starts) ? line.starts.join(",") : ""}`;
+    const captureGlyphLineSnapshot = (line) => {
+      const snapshot = new Array(GLYPH_LINE_SNAPSHOT_FIELDS.length + 1);
+      for (let index = 0; index < GLYPH_LINE_SNAPSHOT_FIELDS.length; index += 1) {
+        snapshot[index] = line ? line[GLYPH_LINE_SNAPSHOT_FIELDS[index]] : undefined;
+      }
+      snapshot[GLYPH_LINE_SNAPSHOT_FIELDS.length] = line && Array.isArray(line.starts) ? line.starts.slice() : null;
+      return snapshot;
+    };
+    const glyphLineSnapshotMatches = (snapshot, line) => {
+      for (let index = 0; index < GLYPH_LINE_SNAPSHOT_FIELDS.length; index += 1) {
+        if (!Object.is(snapshot[index], line ? line[GLYPH_LINE_SNAPSHOT_FIELDS[index]] : undefined)) return false;
+      }
+      const starts = line && Array.isArray(line.starts) ? line.starts : null;
+      const previous = snapshot[GLYPH_LINE_SNAPSHOT_FIELDS.length];
+      if (!starts || !previous) return starts === previous;
+      if (starts.length !== previous.length) return false;
+      for (let index = 0; index < starts.length; index += 1) if (!Object.is(previous[index], starts[index])) return false;
+      return true;
+    };
+    const glyphLinesKeyOf = (node) => {
+      if (!node || typeof node !== "object") return "";
+      const lines = Array.isArray(node.lines) ? node.lines : [];
+      const cached = glyphLinesCache.get(node);
+      if (cached && cached.count === lines.length) {
+        let same = true;
+        for (let index = 0; index < lines.length; index += 1) {
+          if (!glyphLineSnapshotMatches(cached.snapshots[index], lines[index])) { same = false; break; }
+        }
+        if (same) {
+          cached.ref = lines;
+          bumpGlyphPlanProbe("textKeyLinesHits");
+          return cached.key;
+        }
+      }
+      const key = lines.map((line) => glyphLineKeyText(line)).join("|");
+      const snapshots = lines.map((line) => captureGlyphLineSnapshot(line));
+      glyphLinesCache.set(node, { ref: lines, count: lines.length, key, snapshots });
+      bumpGlyphPlanProbe("textKeyLinesMisses");
+      return key;
+    };
+    // 关闭开关时走逐次原始解析，不复用任何 R3 缓存，确保与改前路径逐字节一致。
+    const textKeyOfRaw = (style, node) => {
       const font = fontOf(style);
       const spacing = letterSpacingOf(style);
       const fill = textFillOf(style);
       const stroke = textStrokeOf(style);
       const own = ownTextOf(node);
-      const lines = (node.lines || [])
-        .map((line) => `${line.start}:${line.end}:${line.text == null ? "" : line.text}`
-          + `:${line.x}:${line.baseline}:${line.width}`
-          + `:${line.trueBaseline == null ? "" : line.trueBaseline}`
-          + `:${line.baselineIsHalf == null ? "" : line.baselineIsHalf}`
-          + `:${line.quantizedBaseline == null ? "" : line.quantizedBaseline}`
-          + `:${Array.isArray(line.starts) ? line.starts.join(",") : ""}`)
-        .join("|");
+      const lines = (node.lines || []).map((line) => glyphLineKeyText(line)).join("|");
       const decoration = String(style.textDecorationLine || style.textDecoration || "none")
         + "|" + (style.textDecorationColor || style.color || "#000")
         + "|" + (style.textDecorationThickness || "")
@@ -531,6 +671,104 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own + "|"
         + String(style.textShadow || "none") + "|" + decoration + "|" + lines;
     };
+    const glyphTextKeyOf = (stylePlan, node, knownOwn) => {
+      const probe = glyphPlanProbeOf();
+      const t0 = probe ? performance.now() : 0;
+      const own = knownOwn === undefined ? ownTextOf(node) : knownOwn;
+      const linesKey = glyphLinesKeyOf(node);
+      const key = stylePlan.textPart + "|" + own + "|" + linesKey;
+      if (probe) {
+        probe.textKeyCalls = (probe.textKeyCalls || 0) + 1;
+        probe.textKeyMs = +((Number(probe.textKeyMs) || 0) + (performance.now() - t0)).toFixed(3);
+      }
+      return key;
+    };
+    /**
+     * 文字计划缓存键必须包含布局产出的行信息。screen 隐藏时 Rust 内核不给
+     * 文本行（`lines=[]`），显示恢复后 `lines` 又回来；只按字体/原文算 key
+     * 会让局部刷新早退，字形计划一直停在空数组，文字从此不画。
+     */
+    const textKeyOf = (style, node) => {
+      if (globalThis.__typoraDisableGlyphPlanCache === true) {
+        const probe = glyphPlanProbeOf();
+        const t0 = probe ? performance.now() : 0;
+        const key = textKeyOfRaw(style, node);
+        if (probe) {
+          probe.textKeyCalls = (probe.textKeyCalls || 0) + 1;
+          probe.textKeyBypass = (probe.textKeyBypass || 0) + 1;
+          probe.textKeyMs = +((Number(probe.textKeyMs) || 0) + (performance.now() - t0)).toFixed(3);
+        }
+        return key;
+      }
+      return glyphTextKeyOf(glyphStylePlanOf(style), node);
+    };
+    const prepareGlyphLines = (stylePlan, lines, sdf) => {
+      const probe = glyphPlanProbeOf();
+      for (const line of lines) {
+        if (sdf) atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.fill, stylePlan.stroke, stylePlan.variant, { sdf: true });
+        else atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.fill, stylePlan.stroke, stylePlan.variant);
+        if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
+        if (stylePlan.shadow) {
+          atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.shadow.fill, stylePlan.shadowStroke, stylePlan.variant);
+          if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
+        }
+      }
+    };
+    const ensureGlyphPlan = (style, stylePlan, node, own, key, sdfInitial) => {
+      const state = glyphNodeCache.get(node);
+      if (state && state.planKey === key) {
+        const lines = state.lines;
+        const sdf = sdfInitial && state.textSdfEligible;
+        const prepared = state.planEpoch === glyphPlanEpoch && state.planSdf === sdf;
+        if (!prepared) {
+          prepareGlyphLines(stylePlan, lines, sdf);
+          state.planSdf = sdf;
+          state.planEpoch = glyphPlanEpoch;
+          state.glyphKey = null;
+          state.glyphEpoch = -1;
+        }
+        bumpGlyphPlanProbe(prepared ? "planCacheHits" : "planCacheMisses");
+        return { lines, sdf, textSdfEligible: state.textSdfEligible, hit: prepared };
+      }
+      const planned = [];
+      let textSdfEligible = true;
+      for (const line of node.lines || []) {
+        const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
+        const text = applyTextTransform(raw, stylePlan.textTransform);
+        if (!text) continue;
+        planned.push({ ...line, text });
+        if (textSdfEligible && !glyphSdfTextEligible(text)) textSdfEligible = false;
+      }
+      const sdf = sdfInitial && textSdfEligible;
+      prepareGlyphLines(stylePlan, planned, sdf);
+      let next = state;
+      if (!next) {
+        next = {};
+        glyphNodeCache.set(node, next);
+      }
+      next.planKey = key;
+      next.planSdf = sdf;
+      next.planEpoch = glyphPlanEpoch;
+      next.lines = planned;
+      next.textSdfEligible = textSdfEligible;
+      next.glyphKey = null;
+      next.glyphEpoch = -1;
+      bumpGlyphPlanProbe("planCacheMisses");
+      return { lines: planned, sdf, textSdfEligible, hit: false };
+    };
+    const glyphPlanCacheKeyOf = (entry) => [
+      entry.key,
+      entry.font,
+      entry.spacing,
+      entry.fill,
+      entry.stroke ? entry.stroke.width + "|" + entry.stroke.color : "",
+      entry.shadow ? entry.shadow.fill + "|" + entry.shadow.x + "|" + entry.shadow.y + "|" + entry.shadow.blur : "",
+      entry.variant ? entry.variant.key : "",
+      entry.sdf ? "1" : "0",
+      glyphPlanMetricsRev(),
+      glyphSdfConfigSignature(),
+      glyphPlanEpoch
+    ].join("\u0001");
 
     const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN) => {
       if (!isElement(node)) return;
@@ -655,34 +893,70 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         prepareItemDrawExtra(item);
         const lines = Array.isArray(node.lines) ? node.lines : null;
         if (lines && lines.length) {
-          const own = ownTextOf(node);
-          const font = fontOf(style);
-          const spacing = letterSpacingOf(style);
-          const fill = textFillOf(style);
-          const stroke = textStrokeOf(style);
-          const shadow = textShadowOf(style);
-          const shadowStroke = null;
-          const variant = variantOf(style);
-          let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: world });
-          const planned = [];
-          for (const line of lines) {
-            // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
-            // （「🔒 未解锁」显示成「🔒 未解」）。
-            const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
-            const text = applyTextTransform(raw, style.textTransform);
-            if (!text) continue;
-            planned.push({ ...line, text });
-            if (sdf && !glyphSdfTextEligible(text)) sdf = false;
-          }
-          for (const plannedLine of planned) {
-            if (sdf) atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, { sdf: true });
-            else atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant);
-            if (shadow) atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant);
-          }
-          if (planned.length) {
-            const entry = { item, font, spacing, variant, fill, stroke, shadow, shadowStroke, sdf, lines: planned, key: textKeyOf(style, node) };
-            textPlan.push(entry);
-            textByItem.set(item, entry);
+          if (globalThis.__typoraDisableGlyphPlanCache === true) {
+            const probe = glyphPlanProbeOf();
+            const t0 = probe ? performance.now() : 0;
+            if (probe) probe.collectPlanCalls = (probe.collectPlanCalls || 0) + 1;
+            const own = ownTextOf(node);
+            const font = fontOf(style);
+            const spacing = letterSpacingOf(style);
+            const fill = textFillOf(style);
+            const stroke = textStrokeOf(style);
+            const shadow = textShadowOf(style);
+            const shadowStroke = null;
+            const variant = variantOf(style);
+            let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: world });
+            const planned = [];
+            for (const line of lines) {
+              // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
+              // （「🔒 未解锁」显示成「🔒 未解」）。
+              const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
+              const text = applyTextTransform(raw, style.textTransform);
+              if (!text) continue;
+              planned.push({ ...line, text });
+              if (sdf && !glyphSdfTextEligible(text)) sdf = false;
+            }
+            for (const plannedLine of planned) {
+              if (sdf) atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, { sdf: true });
+              else atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant);
+              if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
+              if (shadow) {
+                atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant);
+                if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
+              }
+            }
+            if (planned.length) {
+              const entry = { item, font, spacing, variant, fill, stroke, shadow, shadowStroke, sdf, lines: planned, key: textKeyOf(style, node) };
+              textPlan.push(entry);
+              textByItem.set(item, entry);
+            }
+            if (probe) {
+              probe.collectPlanBypass = (probe.collectPlanBypass || 0) + 1;
+              probe.collectPlanMs = +((Number(probe.collectPlanMs) || 0) + (performance.now() - t0)).toFixed(3);
+            }
+          } else {
+            const probe = glyphPlanProbeOf();
+            const t0 = probe ? performance.now() : 0;
+            const own = ownTextOf(node);
+            const stylePlan = glyphStylePlanOf(style);
+            const key = glyphTextKeyOf(stylePlan, node, own);
+            const sdfInitial = glyphSdfEligible(style, stylePlan.stroke, stylePlan.shadow, { matrix: world });
+            const planInfo = ensureGlyphPlan(style, stylePlan, node, own, key, sdfInitial);
+            if (planInfo.lines.length) {
+              const entry = {
+                item, font: stylePlan.font, spacing: stylePlan.spacing, variant: stylePlan.variant,
+                fill: stylePlan.fill, stroke: stylePlan.stroke, shadow: stylePlan.shadow,
+                shadowStroke: stylePlan.shadowStroke, sdf: planInfo.sdf, lines: planInfo.lines, key
+              };
+              textPlan.push(entry);
+              textByItem.set(item, entry);
+            }
+            if (probe) {
+              probe.collectPlanCalls = (probe.collectPlanCalls || 0) + 1;
+              if (planInfo.hit) probe.collectPlanHits = (probe.collectPlanHits || 0) + 1;
+              else probe.collectPlanMisses = (probe.collectPlanMisses || 0) + 1;
+              probe.collectPlanMs = +((Number(probe.collectPlanMs) || 0) + (performance.now() - t0)).toFixed(3);
+            }
           }
         }
         // CSS paint order inside a stacking context: its own background/border,
@@ -929,47 +1203,115 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const node = item.node;
       const entry = textByItem.get(item);
       if (!entry) return;
-      const font = fontOf(style);
-      const spacing = letterSpacingOf(style);
-      const fill = textFillOf(style);
-      const stroke = textStrokeOf(style);
-      const shadow = textShadowOf(style);
-      const shadowStroke = null;
-      const variant = variantOf(style);
-      let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: item.transform && item.transform.matrix });
-      const own = ownTextOf(node);
-      if (sdf) {
+      if (globalThis.__typoraDisableGlyphPlanCache === true) {
+        const probe = glyphPlanProbeOf();
+        const t0 = probe ? performance.now() : 0;
+        const font = fontOf(style);
+        const spacing = letterSpacingOf(style);
+        const fill = textFillOf(style);
+        const stroke = textStrokeOf(style);
+        const shadow = textShadowOf(style);
+        const shadowStroke = null;
+        const variant = variantOf(style);
+        let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: item.transform && item.transform.matrix });
+        const own = ownTextOf(node);
+        if (sdf) {
+          for (const line of node.lines || []) {
+            const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
+            if (!glyphSdfTextEligible(applyTextTransform(raw, style.textTransform))) { sdf = false; break; }
+          }
+        }
+        const key = textKeyOf(style, node);
+        if (probe) probe.refreshTextPlanCalls = (probe.refreshTextPlanCalls || 0) + 1;
+        if (entry.key === key && entry.sdf === sdf) {
+          if (probe) {
+            probe.refreshTextPlanHits = (probe.refreshTextPlanHits || 0) + 1;
+            probe.refreshTextPlanBypass = (probe.refreshTextPlanBypass || 0) + 1;
+            probe.refreshTextPlanMs = +((Number(probe.refreshTextPlanMs) || 0) + (performance.now() - t0)).toFixed(3);
+          }
+          return; // 文字、样式与行盒都没变，字形计划直接复用
+        }
+        const planned = [];
         for (const line of node.lines || []) {
           const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
-          if (!glyphSdfTextEligible(applyTextTransform(raw, style.textTransform))) { sdf = false; break; }
+          const text = applyTextTransform(raw, style.textTransform);
+          if (!text) continue;
+          planned.push({ ...line, text });
+          if (sdf && !glyphSdfTextEligible(text)) sdf = false;
+        }
+        for (const plannedLine of planned) {
+          if (sdf) atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, { sdf: true });
+          else atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant);
+          if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
+          if (shadow) {
+            atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant);
+            if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
+          }
+        }
+        entry.key = key;
+        entry.font = font;
+        entry.spacing = spacing;
+        entry.variant = variant;
+        entry.fill = fill;
+        entry.stroke = stroke;
+        entry.shadow = shadow;
+        entry.shadowStroke = shadowStroke;
+        entry.sdf = sdf;
+        entry.lines = planned;
+        item._glyphs = undefined;
+        if (probe) {
+          probe.refreshTextPlanMisses = (probe.refreshTextPlanMisses || 0) + 1;
+          probe.refreshTextPlanBypass = (probe.refreshTextPlanBypass || 0) + 1;
+          probe.refreshTextPlanMs = +((Number(probe.refreshTextPlanMs) || 0) + (performance.now() - t0)).toFixed(3);
+        }
+        return;
+      }
+      const probe = glyphPlanProbeOf();
+      const t0 = probe ? performance.now() : 0;
+      const stylePlan = glyphStylePlanOf(style);
+      const own = ownTextOf(node);
+      const key = glyphTextKeyOf(stylePlan, node, own);
+      const sdfInitial = glyphSdfEligible(style, stylePlan.stroke, stylePlan.shadow, { matrix: item.transform && item.transform.matrix });
+      const state = glyphNodeCache.get(node);
+      let sdfTextEligible;
+      if (state && state.planKey === key) {
+        sdfTextEligible = state.textSdfEligible;
+      } else {
+        sdfTextEligible = true;
+        if (sdfInitial) {
+          for (const line of node.lines || []) {
+            const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
+            const text = applyTextTransform(raw, stylePlan.textTransform);
+            if (!text) continue;
+            if (!glyphSdfTextEligible(text)) { sdfTextEligible = false; break; }
+          }
         }
       }
-      const key = textKeyOf(style, node);
-      if (entry.key === key && entry.sdf === sdf) return; // 文字、样式与行盒都没变，字形计划直接复用
-      const planned = [];
-      for (const line of node.lines || []) {
-        const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
-        const text = applyTextTransform(raw, style.textTransform);
-        if (!text) continue;
-        planned.push({ ...line, text });
-        if (sdf && !glyphSdfTextEligible(text)) sdf = false;
+      const sdfPreview = sdfInitial && sdfTextEligible;
+      if (probe) probe.refreshTextPlanCalls = (probe.refreshTextPlanCalls || 0) + 1;
+      if (entry.key === key && entry.sdf === sdfPreview) {
+        if (probe) {
+          probe.refreshTextPlanHits = (probe.refreshTextPlanHits || 0) + 1;
+          probe.refreshTextPlanMs = +((Number(probe.refreshTextPlanMs) || 0) + (performance.now() - t0)).toFixed(3);
+        }
+        return; // 文字、样式与行盒都没变，字形计划直接复用
       }
-      for (const plannedLine of planned) {
-        if (sdf) atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, { sdf: true });
-        else atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant);
-        if (shadow) atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant);
-      }
+      const planInfo = ensureGlyphPlan(style, stylePlan, node, own, key, sdfInitial);
       entry.key = key;
-      entry.font = font;
-      entry.spacing = spacing;
-      entry.variant = variant;
-      entry.fill = fill;
-      entry.stroke = stroke;
-      entry.shadow = shadow;
-      entry.shadowStroke = shadowStroke;
-      entry.sdf = sdf;
-      entry.lines = planned;
+      entry.font = stylePlan.font;
+      entry.spacing = stylePlan.spacing;
+      entry.variant = stylePlan.variant;
+      entry.fill = stylePlan.fill;
+      entry.stroke = stylePlan.stroke;
+      entry.shadow = stylePlan.shadow;
+      entry.shadowStroke = stylePlan.shadowStroke;
+      entry.sdf = planInfo.sdf;
+      entry.lines = planInfo.lines;
       item._glyphs = undefined;
+      if (probe) {
+        probe.refreshTextPlanMisses = (probe.refreshTextPlanMisses || 0) + 1;
+        probe.refreshTextPlanMs = +((Number(probe.refreshTextPlanMs) || 0) + (performance.now() - t0)).toFixed(3);
+      }
     };
 
     // 只重算一个 item 的样式/世界矩阵/文字计划。
@@ -1811,11 +2153,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     };
     const dynamic = items.some(isCanvasNode);
 
-    const glyphsFor = (item) => {
-      if (skipText) return null;
-      if (item._glyphs) return item._glyphs;
-      const entry = textByItem.get(item);
-      if (!entry) return null;
+    const computeGlyphsFor = (item, entry) => {
       const quads = [];
       const shadows = [];
       const style = item.style || {};
@@ -1836,8 +2174,55 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
       const decorations = textDecorationsOf(style, entry.lines);
       const texture = entry.sdf ? sdfTexture : textTexture;
-      item._glyphs = { texture, quads, shadows, decorations, clips: item.clipChain };
-      return item._glyphs;
+      return { texture, quads, shadows, decorations, clips: item.clipChain };
+    };
+    const glyphsFor = (item) => {
+      if (skipText) return null;
+      const probe = glyphPlanProbeOf();
+      const t0 = probe ? performance.now() : 0;
+      if (probe) probe.glyphsForCalls = (probe.glyphsForCalls || 0) + 1;
+      const done = (kind) => {
+        if (!probe) return;
+        probe[kind] = (probe[kind] || 0) + 1;
+        probe.glyphsForMs = +((Number(probe.glyphsForMs) || 0) + (performance.now() - t0)).toFixed(3);
+      };
+      if (item._glyphs) { done("glyphsForItemHits"); return item._glyphs; }
+      const entry = textByItem.get(item);
+      if (!entry) { done("glyphsForNoEntry"); return null; }
+      if (globalThis.__typoraDisableGlyphPlanCache === true) {
+        const result = computeGlyphsFor(item, entry);
+        item._glyphs = result;
+        done("glyphsForBypass");
+        return result;
+      }
+      const state = glyphNodeCache.get(item.node);
+      const key = glyphPlanCacheKeyOf(entry);
+      if (state && state.glyphKey === key && state.glyphEpoch === glyphPlanEpoch) {
+        const result = {
+          texture: entry.sdf ? sdfTexture : textTexture,
+          quads: state.quads,
+          shadows: state.shadows,
+          decorations: state.decorations,
+          clips: item.clipChain
+        };
+        item._glyphs = result;
+        done("glyphsForPlanHits");
+        return result;
+      }
+      const result = computeGlyphsFor(item, entry);
+      item._glyphs = result;
+      let next = state;
+      if (!next) {
+        next = {};
+        glyphNodeCache.set(item.node, next);
+      }
+      next.glyphKey = key;
+      next.glyphEpoch = glyphPlanEpoch;
+      next.quads = result.quads;
+      next.shadows = result.shadows;
+      next.decorations = result.decorations;
+      done("glyphsForMisses");
+      return result;
     };
 
     const clearColor = parseColorAlpha?.(options.background || "#000") || [0, 0, 0, 1];
