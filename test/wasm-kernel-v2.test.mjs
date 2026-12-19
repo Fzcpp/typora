@@ -2374,3 +2374,151 @@ test('J2：bundle/bytes 复用与 __typoraDisableBundleEncodeReuse 回退 wire �
     resetGlobals();
   }
 });
+test('J3：__typoraDisableNewNodeStyleSigCache 回退 wire 逐字节一致，new 路径内容复用命中且 pairs 下降', async () => {
+  const VP = { width: 800, height: 600 };
+  const run = async (disabled, deep) => {
+    resetGlobals();
+    if (disabled) globalThis.__typoraDisableNewNodeStyleSigCache = true;
+    else delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildHudTree();
+    kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: 'j3_style_switch' });
+    const dup1 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('J3DUP1'));
+    const dup2 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('J3DUP2'));
+    const dup3 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf(''));
+    tree.hud.children.push(dup1, dup2, dup3);
+    const deltaReq = buildRequest(tree.body, VP, measureOptions);
+    const detail = {};
+    kernel.layoutDelta({ tree: 'j3_style_switch', viewport: VP, reset: false, remove: [], upsert: deltaReq.nodes }, detail);
+    return { frames, detail };
+  };
+  try {
+    const disabled = await run(true, false);
+    const enabled = await run(false, false);
+    const disabledDeep = await run(true, true);
+    const enabledDeep = await run(false, true);
+    const runs = [disabled, enabled, disabledDeep, enabledDeep];
+    const labels = ['disabled', 'enabled', 'disabledDeep', 'enabledDeep'];
+    for (let r = 0; r < runs.length; r += 1) {
+      assert.equal(runs[r].frames.length, runs[0].frames.length, labels[r] + ' wire 帧数一致');
+    }
+    for (let f = 0; f < runs[0].frames.length; f += 1) {
+      for (let r = 1; r < runs.length; r += 1) {
+        assert.ok(runs[r].frames[f].input.equals(runs[0].frames[f].input), labels[r] + ' 输入帧 ' + f + ' 逐字节一致');
+        assert.ok(runs[r].frames[f].output.equals(runs[0].frames[f].output), labels[r] + ' 输出帧 ' + f + ' 逐字节一致');
+      }
+    }
+    assert.equal(disabled.detail.opsPrepDeep, undefined, 'deep off 不标记');
+    assert.equal(disabledDeep.detail.opsPrepDeep, true);
+    assert.equal(enabledDeep.detail.opsPrepDeep, true);
+    assert.equal(enabledDeep.detail.styleSigNewCalls, disabledDeep.detail.styleSigNewCalls, 'new 路径调用次数不变');
+    assert.equal(enabledDeep.detail.styleSigNewBuilds, disabledDeep.detail.styleSigNewBuilds, 'new 路径对象解析计数与基线下口径一致');
+    assert.ok((disabledDeep.detail.styleSigContentHits || 0) === 0, '开关关闭时不命中新内容缓存');
+    assert.ok(enabledDeep.detail.styleSigContentHits >= 3, '重复 new 样式内容应命中内容候选缓存：' + enabledDeep.detail.styleSigContentHits);
+    assert.equal(enabledDeep.detail.styleSigPairsTotal, disabledDeep.detail.styleSigPairsTotal, 'pairsTotal 既有口径不随缓存预热变化');
+    assert.ok(enabledDeep.detail.styleSigPairsReused >= 6, '内容命中复用键对数：' + enabledDeep.detail.styleSigPairsReused);
+    assert.ok((enabledDeep.detail.styleSigPairsEncoded || 0) < disabledDeep.detail.styleSigPairsTotal,
+      '内容命中应减少实际编码键对数：encoded=' + enabledDeep.detail.styleSigPairsEncoded + ' baseline=' + disabledDeep.detail.styleSigPairsTotal);
+    assert.equal(enabledDeep.detail.opsTotal, disabledDeep.detail.opsTotal, 'op 总数不变');
+  } finally {
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    resetGlobals();
+  }
+});
+
+test('J3：new 样式签名内容缓存与原地 mutate 失效、JSON 转义及 extraKey 切片等价', () => {
+  const baselineOf = (style) => styleSignature({ ...style }, {}, '');
+  try {
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    const content = { J3Probe: 'value-"quoted"\\slash\nline\u0001', fontSize: '14px', opacity: 0.5 };
+    const statsA = {};
+    const sigA = styleSignature({ ...content }, statsA, 'new');
+    const statsB = {};
+    const sigB = styleSignature({ ...content }, statsB, 'new');
+    assert.equal(sigB, sigA, '不同对象同内容 new 签名一致');
+    assert.equal(sigB, baselineOf(content), '与基线签名逐字符一致');
+    assert.ok(statsB.styleSigContentHits >= 1, '第二个不同对象应命中内容候选缓存');
+    assert.equal(statsB.styleSigPairsEncoded || 0, 0, '内容命中不应重复编码键值对');
+    assert.equal(statsB.styleSigPairsReused, Object.keys(content).length, '内容命中复用键对数');
+    const reversed = {};
+    for (const key of Object.keys(content).reverse()) reversed[key] = content[key];
+    const statsOrder = {};
+    assert.equal(styleSignature(reversed, statsOrder, 'new'), sigA, '不同键序同内容签名一致');
+    assert.equal(statsOrder.styleSigPairsEncoded || 0, 0, '不同键序应命中内容缓存');
+    assert.ok(statsOrder.styleSigContentHits >= 1);
+    globalThis.__typoraDisableNewNodeStyleSigCache = true;
+    const statsDisabled = {};
+    const disabled1 = styleSignature({ ...content }, statsDisabled, 'new');
+    const disabled2 = styleSignature({ ...content }, statsDisabled, 'new');
+    assert.equal(disabled1, sigA);
+    assert.equal(disabled2, sigA);
+    assert.equal(statsDisabled.styleSigContentHits || 0, 0, '开关回退不应走新内容缓存');
+    assert.equal(statsDisabled.styleSigPairsTotal, Object.keys(content).length * 2, '开关回退保持逐对象全量编码');
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+
+    const obj = { color: 'red', 'q"k': 'x\\y', pad: 4 };
+    const statsMut = {};
+    const m1 = styleSignature(obj, statsMut, 'new');
+    assert.equal(m1, baselineOf(obj));
+    obj.color = 'blue';
+    const m2 = styleSignature(obj, statsMut, 'new');
+    assert.notEqual(m2, m1, '原地改值必须产生新签名');
+    assert.equal(m2, baselineOf(obj), '改值后签名与基线一致');
+    obj.color = 'red';
+    assert.equal(styleSignature(obj, statsMut, 'new'), m1, '改回原值应回到原签名');
+    delete obj.pad;
+    obj.extra = '1px';
+    const m3 = styleSignature(obj, statsMut, 'new');
+    assert.equal(m3, baselineOf(obj), '增删键后签名与基线一致');
+    assert.notEqual(m3, m1, '增删键必须使旧签名失效');
+    obj.extra = undefined;
+    const m4 = styleSignature(obj, statsMut, 'new');
+    assert.equal(m4, baselineOf(obj), 'undefined 键过滤与基线一致');
+    obj.pad = 8;
+    obj.extra = '1px';
+    assert.equal(styleSignature(obj, statsMut, 'new'), baselineOf(obj));
+
+    const cases = [
+      { z: 1, a: 'plain', 'q"k': 'quote"back\\slash' },
+      { a: null, b: true, c: false, d: NaN, e: Infinity, f: -0, g: 1.25 },
+      { s: 'line\nbreak\t\u0001', u: '\ud800', emoji: '😀' },
+      { k: { toString() { return 'obj'; } }, arr: [1, 2] },
+      { u: undefined, a: 2 },
+      { 'a\u0001b': 'v', c: 1 },
+      { a: 'v', b: 1 },
+      {},
+    ];
+    for (const item of cases) {
+      assert.equal(styleSignature({ ...item }, {}, 'new'), styleSignature({ ...item }, {}, ''), '转义/特殊值与基线签名逐字符一致');
+    }
+
+    const stEx = {};
+    const ex1 = extraKeyPartsOf({ tag: 'div', firstLine: { style: { fontSize: '17px', letterSpacing: '0.1em' }, fontMetrics: null } }, stEx, 'new');
+    const ex2 = extraKeyPartsOf({ tag: 'div', firstLine: { style: { fontSize: '17px', letterSpacing: '0.1em' }, fontMetrics: null } }, stEx, 'new');
+    assert.equal(ex1.first, ex2.first, 'extraKey 切片签名一致');
+    assert.ok(stEx.styleSigContentHits >= 1, 'extraKeyPartsOf new 切片共享样式内容缓存');
+    assert.equal(ex1.first, styleSignature({ fontSize: '17px', letterSpacing: '0.1em' }, {}, '') + '/null', '切片与基线串一致');
+  } finally {
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    resetGlobals();
+  }
+});

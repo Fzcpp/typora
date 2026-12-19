@@ -358,12 +358,8 @@ function uintOf(value) {
 
 const STYLE_SIGNATURE_CACHE = new WeakMap();
 const EMPTY_STYLE_SIGNATURE = "[]";
-export function styleSignature(style, detail = null, scope = "") {
-  const deep = opsPrepDeepActive(detail);
-  const deepStarted = deep ? now() : 0;
-  if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
-  const source = style && typeof style === "object" ? style : null;
-  if (!source) return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
+
+function styleSignatureBaseline(source, detail, deep, deepStarted, scope) {
   const cached = STYLE_SIGNATURE_CACHE.get(source);
   if (cached !== undefined) {
     if (detail) detail.styleSigCacheHits = (detail.styleSigCacheHits || 0) + 1;
@@ -391,6 +387,207 @@ export function styleSignature(style, detail = null, scope = "") {
   STYLE_SIGNATURE_CACHE.set(source, signature);
   if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
   return finishStyleSig(detail, deep, deepStarted, signature, scope);
+}
+
+function newNodeStyleSigCacheEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableNewNodeStyleSigCache === true);
+}
+
+// J3：new 节点样式签名的预索引 schema + 内容候选缓存（按 schema 候选逐值 Object.is）。
+// 仅原始值（null/string/number/boolean）进入跨对象缓存，命中前逐值精确校验，
+// 原地 mutate 会失效重建；非原始值不进入新缓存。schema/内容缓存均有界。
+// 计数口径：styleSigBuilds 保持与基线 WeakMap miss 对齐（每次 new 解析 +1），
+// 内容候选命中由新增 styleSigContentHits 记录；pairsTotal 保持基线计数，
+// 实际编码/复用键对由 styleSigPairsEncoded/styleSigPairsReused 记录。
+const NEW_STYLE_SCHEMA_ORDER = [];
+const NEW_STYLE_SCHEMA_BY_LENGTH = new Map();
+const NEW_STYLE_SCHEMA_MAX = 64;
+const NEW_STYLE_CONTENT_MAX = 64;
+let newStyleLastSchema = null;
+
+function sameStringArray(a, b) {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
+function sameStyleKeySet(schema, rawKeys) {
+  if (schema.sortedKeys.length !== rawKeys.length) return false;
+  const keySet = schema.keySet;
+  for (let index = 0; index < rawKeys.length; index += 1) {
+    if (!keySet.has(rawKeys[index])) return false;
+  }
+  return true;
+}
+
+function resolveNewStyleSchemaSlow(source, rawKeys) {
+  const defined = [];
+  for (let index = 0; index < rawKeys.length; index += 1) {
+    const key = rawKeys[index];
+    if (source[key] !== undefined) defined.push(key);
+  }
+  defined.sort();
+  let byLength = NEW_STYLE_SCHEMA_BY_LENGTH.get(defined.length);
+  let schema = null;
+  if (byLength !== undefined) {
+    for (let index = 0; index < byLength.length; index += 1) {
+      if (sameStringArray(byLength[index].sortedKeys, defined)) {
+        schema = byLength[index];
+        break;
+      }
+    }
+  }
+  if (schema === null) {
+    schema = {
+      rawKeys: null,
+      sortedKeys: defined,
+      keySet: new Set(defined),
+      keyFragments: defined.map((key) => JSON.stringify(key)),
+      entries: [],
+    };
+    if (byLength === undefined) {
+      byLength = [];
+      NEW_STYLE_SCHEMA_BY_LENGTH.set(defined.length, byLength);
+    }
+    if (NEW_STYLE_SCHEMA_ORDER.length >= NEW_STYLE_SCHEMA_MAX) {
+      const evicted = NEW_STYLE_SCHEMA_ORDER.shift();
+      const evictedBucket = NEW_STYLE_SCHEMA_BY_LENGTH.get(evicted.sortedKeys.length);
+      if (evictedBucket !== undefined) {
+        const at = evictedBucket.indexOf(evicted);
+        if (at >= 0) evictedBucket.splice(at, 1);
+        if (evictedBucket.length === 0) NEW_STYLE_SCHEMA_BY_LENGTH.delete(evicted.sortedKeys.length);
+      }
+    }
+    byLength.push(schema);
+    NEW_STYLE_SCHEMA_ORDER.push(schema);
+  }
+  if (defined.length === rawKeys.length) {
+    schema.rawKeys = rawKeys;
+    newStyleLastSchema = schema;
+  }
+  return schema;
+}
+
+function newStyleSchemaFor(source, rawKeys) {
+  const last = newStyleLastSchema;
+  if (last !== null) {
+    if (last.rawKeys !== null && sameStringArray(rawKeys, last.rawKeys)) return last;
+    if (sameStyleKeySet(last, rawKeys)) return last;
+  }
+  const byLength = NEW_STYLE_SCHEMA_BY_LENGTH.get(rawKeys.length);
+  if (byLength !== undefined) {
+    for (let index = 0; index < byLength.length; index += 1) {
+      const schema = byLength[index];
+      if (sameStyleKeySet(schema, rawKeys)) {
+        schema.rawKeys = rawKeys;
+        newStyleLastSchema = schema;
+        return schema;
+      }
+    }
+  }
+  return resolveNewStyleSchemaSlow(source, rawKeys);
+}
+
+function jsonStyleEncodedString(encoded) {
+  for (let index = 2; index < encoded.length; index += 1) {
+    const code = encoded.charCodeAt(index);
+    if (code < 32 || code === 34 || code === 92 || (code >= 0xD800 && code <= 0xDFFF)) {
+      return JSON.stringify(encoded);
+    }
+  }
+  return '"' + encoded + '"';
+}
+
+function buildNewStyleSignature(values, schema) {
+  const keyFragments = schema.keyFragments;
+  let out = "[";
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index];
+    let encoded;
+    if (value === null) encoded = '"null"';
+    else if (typeof value === "string") encoded = jsonStyleEncodedString("s:" + value);
+    else if (typeof value === "number") encoded = '"n:' + (Number.isFinite(value) ? String(value) : "null") + '"';
+    else if (typeof value === "boolean") encoded = value ? '"b:1"' : '"b:0"';
+    else encoded = JSON.stringify("other:" + String(value));
+    if (index > 0) out += ",";
+    out += "[" + keyFragments[index] + "," + encoded + "]";
+  }
+  return out + "]";
+}
+
+function readNewStyleValues(source, schema) {
+  const keys = schema.sortedKeys;
+  const values = new Array(keys.length);
+  let primitive = true;
+  for (let index = 0; index < keys.length; index += 1) {
+    const value = source[keys[index]];
+    if (value === undefined) return null;
+    values[index] = value;
+    if (value !== null && typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
+      primitive = false;
+    }
+  }
+  return { values, primitive };
+}
+
+function styleSignatureNew(source, detail, deep, deepStarted) {
+  const rawKeys = Object.keys(source);
+  if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
+  let schema = newStyleSchemaFor(source, rawKeys);
+  const keys = schema.sortedKeys;
+  const entries = schema.entries;
+  for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+    const entry = entries[entryIndex];
+    const stored = entry.values;
+    let same = true;
+    for (let index = 0; index < keys.length; index += 1) {
+      if (source[keys[index]] !== stored[index]) {
+        same = false;
+        break;
+      }
+    }
+    if (!same) continue;
+    if (detail) {
+      detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keys.length;
+      detail.styleSigContentHits = (detail.styleSigContentHits || 0) + 1;
+      detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + keys.length;
+    }
+    return finishStyleSig(detail, deep, deepStarted, entry.signature, "new");
+  }
+  let read = readNewStyleValues(source, schema);
+  if (read === null) {
+    if (newStyleLastSchema === schema) newStyleLastSchema = null;
+    schema = resolveNewStyleSchemaSlow(source, rawKeys);
+    read = readNewStyleValues(source, schema);
+  }
+  const values = read.values;
+  const primitive = read.primitive;
+  const keyCount = schema.sortedKeys.length;
+  if (detail) {
+    detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keyCount;
+    detail.styleSigPairsEncoded = (detail.styleSigPairsEncoded || 0) + keyCount;
+  }
+  const signature = buildNewStyleSignature(values, schema);
+  if (primitive) {
+    const cacheEntries = schema.entries;
+    if (cacheEntries.length >= NEW_STYLE_CONTENT_MAX) cacheEntries.shift();
+    cacheEntries.push({ values, signature });
+  }
+  return finishStyleSig(detail, deep, deepStarted, signature, "new");
+}
+
+export function styleSignature(style, detail = null, scope = "") {
+  const deep = opsPrepDeepActive(detail);
+  const deepStarted = deep ? now() : 0;
+  if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
+  const source = style && typeof style === "object" ? style : null;
+  if (!source) return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
+  if (scope === "new" && newNodeStyleSigCacheEnabled()) {
+    return styleSignatureNew(source, detail, deep, deepStarted);
+  }
+  return styleSignatureBaseline(source, detail, deep, deepStarted, scope);
 }
 
 function styleInputRefOf(style) {
@@ -1179,12 +1376,12 @@ function sameExtraFontMetricsAs(raw, expected) {
     && sameExtraOptF32Key(source.primaryLineAscent, expected.primaryLineAscent);
 }
 
-function extraFirstLinePartsOf(firstLine, detail = null) {
+function extraFirstLinePartsOf(firstLine, detail = null, scope = "") {
   if (!firstLine) {
     return { present: false, first: "", styleRef: null, styleSig: undefined, fontMetrics: null };
   }
   const styleRef = styleInputRefOf(firstLine.style);
-  const styleSig = styleRef ? styleSignature(styleRef, detail) : EMPTY_STYLE_SIGNATURE;
+  const styleSig = styleRef ? styleSignature(styleRef, detail, scope) : EMPTY_STYLE_SIGNATURE;
   const fm = firstLine.fontMetrics ? normalizeFontMetrics(firstLine.fontMetrics) : null;
   const first = styleSig + "/" + (fm ? [
     fm.ascent, fm.descent, fm.strutAscent, fm.normalLineHeight, fm.lineAscent,
@@ -1205,7 +1402,7 @@ export function extraKeyPartsOf(node, detail = null, scope = "") {
   const intrinsic0 = hasIntrinsic ? f32KeyNumber(source.intrinsic[0]) : null;
   const intrinsic1 = hasIntrinsic ? f32KeyNumber(source.intrinsic[1]) : null;
   const intrinsic = hasIntrinsic ? String(intrinsic0) + "x" + String(intrinsic1) : "";
-  const firstParts = extraFirstLinePartsOf(source.firstLine, detail);
+  const firstParts = extraFirstLinePartsOf(source.firstLine, detail, scope);
   const parts = {
     tag,
     colSpan,
