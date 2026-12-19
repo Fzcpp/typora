@@ -10,7 +10,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const kernel = createWasmKernel(api, { forceV2: true });
+const kernel = createWasmKernel(api);
 const measure = () => ({
   width: 0, ascent: 0, descent: 0, strutAscent: 0, normalLineHeight: 0,
   xHeight: 0, trimWidth: 0, spaceWidth: 0

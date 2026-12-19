@@ -143,7 +143,7 @@ const layoutRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const wasmBytes = readFileSync(path.join(layoutRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance: layoutInstance } = await WebAssembly.instantiate(wasmBytes, {});
 const layoutApi = layoutInstance.exports;
-const layoutKernel = createWasmKernel(layoutApi, { forceV2: true });
+const layoutKernel = createWasmKernel(layoutApi);
 function runLayoutKernel(request) {
   return layoutKernel.layout(request);
 }

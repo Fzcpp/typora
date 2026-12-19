@@ -33,7 +33,7 @@ function withoutGlobalProbe(fn) {
 let oracleFullSeq = 0;
 function oracleLayoutFull(request) {
   return withoutGlobalProbe(() => {
-    const kernel = createWasmKernel(api, { forceV2: true });
+    const kernel = createWasmKernel(api);
     return kernel.layout({ ...request, tree: 'oracle_full:' + (++oracleFullSeq) });
   });
 }
@@ -655,7 +655,7 @@ test('Stage J 定版：Disable 优先级不变、observer 关闭且 legacy 经 k
   resetGlobals();
 });
 
-test('Stage J forceV2 兼容与 Disable 定版口径：优先级不变、forceV2 仍经 kernel_step、observer 关闭', () => {
+test('Stage J 默认实例 Disable 定版口径：优先级不变、默认实例仍经 kernel_step、observer 关闭', () => {
   resetGlobals();
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraDisableKernelV2 = true;
@@ -676,14 +676,14 @@ test('Stage J forceV2 兼容与 Disable 定版口径：优先级不变、forceV2
       return out;
     },
   };
-  const kernel = createWasmKernel(wrapped, { forceV2: true });
+  const kernel = createWasmKernel(wrapped);
   assert.equal(isKernelV2Enabled(), false, 'Disable 优先级不变（高于 __typoraKernelV2）');
   const tree = buildTree();
   const backend = createRustBackend({ kernel, measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver });
   backend.mount(tree.body);
   const viewport = { width: 800, height: 600 };
   backend.compute(viewport);
-  assert.equal(frames.length, 1, 'forceV2 在 Disable 下仍经 kernel_step 传输（仅 legacy Full reset 帧）');
+  assert.equal(frames.length, 1, 'Disable 下默认实例仍经 kernel_step 传输（仅 legacy Full reset 帧）');
   assert.equal(tree.body._nodeId, undefined, 'observer 关闭：legacy 路径未分配稳定 NodeId');
   assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
   assert.equal(globalThis.__typoraKernelV2Probe.protocol_error, 0);
@@ -691,7 +691,7 @@ test('Stage J forceV2 兼容与 Disable 定版口径：优先级不变、forceV2
   assert.equal(globalThis.__typoraDisableKernelV2, true, '不得改写 __typoraDisableKernelV2');
   const oracle = buildTree();
   applyBoxes(oracle.body, oracleLayoutFull(buildRequest(oracle.body, viewport, { ...measureOptions, styleOf: layoutStyleOf })));
-  assertSameState(collectState(tree.body), collectState(oracle.body), 'forceV2 disable geometry');
+  assertSameState(collectState(tree.body), collectState(oracle.body), 'default disable legacy geometry');
   resetGlobals();
 });
 

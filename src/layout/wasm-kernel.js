@@ -5,7 +5,6 @@
  *   - layout()/layoutDelta() 统一经 api.kernel_step 二进制帧（Full/Delta）；旧 JSON 包装与回退已删除。
  *   - 全局门控：globalThis.__typoraDisableKernelV2 === true 仍优先于 __typoraKernelV2，控制 observer/prewarm/delta 特性；
  *     不再选择 JSON 传输，legacy 非 observer 路径同样经 kernel_step 传输。
- *   - 测试/工具显式 opt-in：createWasmKernel(api, { forceV2: true }) 实例级兼容标记保留（不读写上述全局开关）。
  *   - 状态 1(resync_needed)/2(protocol_error) 或输出不合法：同 tree_key/NodeId 自动发一次 Full 帧自愈；
  *     再次失败抛结构化 V2_DECODE_INVARIANT / V2_STATE_INVARIANT（needsFullRebuild=true）。
  *
@@ -2176,7 +2175,6 @@ export function createWasmKernel(api, options = {}) {
     throw new Error("[typora-kernel-v2] 需要 wasm exports（alloc/result_ptr）");
   }
   const textRegistry = options && options.textRegistry && typeof options.textRegistry === "object" ? options.textRegistry : null;
-  // options.forceV2 为 Stage M 迁移期实例级兼容标记；Stage J 后传输统一经 kernel_step，不再需要分支。
   // J2：规范 bundle/bytes 复用缓存随内核实例隔离（同一内核跨帧命中，换实例/测试互不污染）。
   const simpleTextBundleCache = new Map();
   const normalizedBundleCache = new Map();

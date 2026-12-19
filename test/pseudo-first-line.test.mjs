@@ -10,7 +10,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const kernel = createWasmKernel(api, { forceV2: true });
+const kernel = createWasmKernel(api);
 
 // 与 #151 同几何的替身度量：基础 22px/32px（ascent 24），首行 36px/46px（ascent 37）。
 const probeCalls = [];

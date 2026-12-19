@@ -25,7 +25,7 @@ function withoutGlobalProbe(fn) {
 let oracleFullSeq = 0;
 function oracleLayoutFull(request) {
   return withoutGlobalProbe(() => {
-    const kernel = createWasmKernel(api, { forceV2: true });
+    const kernel = createWasmKernel(api);
     return kernel.layout({ ...request, tree: 'oracle_full_' + (++oracleFullSeq) });
   });
 }
@@ -60,7 +60,7 @@ function trackedWasmApi(onStep = null) {
 }
 
 function createLegacyOracleKernel(options = {}) {
-  const kernel = createWasmKernel(api, { ...options, forceV2: true });
+  const kernel = createWasmKernel(api, { ...options });
   return {
     layout: (request, detail) => withoutGlobalProbe(() => kernel.layout(request, detail)),
     layoutDelta: (delta, detail) => withoutGlobalProbe(() => kernel.layoutDelta(delta, detail)),
@@ -220,47 +220,37 @@ test('Stage J：默认与 Disable 均经 kernel_step v2 传输，Disable 优先�
   resetGlobals();
 });
 
-test('forceV2：实例级兼容标记不读写全局；默认实例同样经 kernel_step；Disable 优先级不变', () => {
+test('默认实例：经 kernel_step 且不读写全局；Disable 优先级不变', () => {
   resetGlobals();
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
   const expected = oracleLayoutFull(request);
 
-  // 默认实例（无全局开关）同样经 kernel_step Full，不得触碰旧 ABI 导出。
-  const defaultTracked = trackedWasmApi();
-  const defaultKernel = createWasmKernel(defaultTracked.api);
-  const defaultResponse = defaultKernel.layout({ ...request, tree: 'm1_default_v2' });
-  assert.equal(defaultTracked.getStepCalls(), 1, '默认实例经 kernel_step 传输');
-  assert.deepEqual(defaultTracked.forbiddenExportsCalled, [], '默认实例对旧 ABI 导出调用计数 0');
-  assertResponsesEqual(defaultResponse, expected, 'default v2 transport matches full oracle');
-  assert.equal(globalThis.__typoraKernelV2, undefined, '默认实例不得写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '默认实例不得写 __typoraDisableKernelV2');
-
-  // forceV2 实例：兼容标记保留、不读全局开关、经 kernel_step Full，且不污染默认态。
-  const forceTracked = trackedWasmApi();
+  // 默认实例（无选项、无全局开关）经 kernel_step Full，不触碰旧 ABI 导出、不写全局。
+  const tracked = trackedWasmApi();
+  const kernel = createWasmKernel(tracked.api);
   globalThis.__typoraKernelV2Probe = {};
-  const forceKernel = createWasmKernel(forceTracked.api, { forceV2: true });
-  assert.equal(globalThis.__typoraKernelV2, undefined, 'forceV2 构造不得写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, undefined, 'forceV2 构造不得写 __typoraDisableKernelV2');
-  const forced = forceKernel.layout({ ...request, tree: 'm1_force_v2' });
-  assertResponsesEqual(forced, expected, 'forceV2 full');
-  assert.equal(forceTracked.getStepCalls(), 1, 'forceV2 必须经 kernel_step');
-  assert.deepEqual(forceTracked.forbiddenExportsCalled, [], 'forceV2 对旧 ABI 导出调用计数 0');
+  assert.equal(globalThis.__typoraKernelV2, undefined, '构造不得写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '构造不得写 __typoraDisableKernelV2');
+  const response = kernel.layout({ ...request, tree: 'm1_default_v2' });
+  assertResponsesEqual(response, expected, 'default full');
+  assert.equal(tracked.getStepCalls(), 1, '默认实例必须经 kernel_step');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], '默认实例对旧 ABI 导出调用计数 0');
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
-  assert.equal(globalThis.__typoraKernelV2, undefined, 'forceV2 layout 调用不得写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, undefined, 'forceV2 layout 调用不得写 __typoraDisableKernelV2');
+  assert.equal(globalThis.__typoraKernelV2, undefined, '默认实例 layout 调用不得写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '默认实例 layout 调用不得写 __typoraDisableKernelV2');
 
-  // Disable 优先级不变（高于 __typoraKernelV2）；forceV2 实例在 Disable 下仍经 kernel_step 且不改写全局。
+  // Disable 优先级不变（高于 __typoraKernelV2）；默认实例在 Disable 下仍经 kernel_step 且不改写全局。
   globalThis.__typoraKernelV2 = true;
   globalThis.__typoraDisableKernelV2 = true;
   assert.equal(isKernelV2Enabled(), false, 'Disable 优先级高于 KernelV2');
-  const beforeCalls = forceTracked.getStepCalls();
-  const forcedDisabled = forceKernel.layout({ ...request, tree: 'm1_force_v2_disabled' });
-  assert.equal(forceTracked.getStepCalls(), beforeCalls + 1, 'forceV2 在 Disable 下仍经 kernel_step');
-  assert.deepEqual(forceTracked.forbiddenExportsCalled, [], 'Disable 下 forceV2 对旧 ABI 导出调用计数仍为 0');
-  assert.equal(globalThis.__typoraKernelV2, true, 'forceV2 不得改写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, true, 'forceV2 不得改写 __typoraDisableKernelV2');
-  assertResponsesEqual(forcedDisabled, expected, 'forceV2 under disable');
+  const beforeCalls = tracked.getStepCalls();
+  const disabled = kernel.layout({ ...request, tree: 'm1_default_v2_disabled' });
+  assert.equal(tracked.getStepCalls(), beforeCalls + 1, 'Disable 下默认实例仍经 kernel_step');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], 'Disable 下默认实例对旧 ABI 导出调用计数仍为 0');
+  assert.equal(globalThis.__typoraKernelV2, true, '不得改写 __typoraKernelV2');
+  assert.equal(globalThis.__typoraDisableKernelV2, true, '不得改写 __typoraDisableKernelV2');
+  assertResponsesEqual(disabled, expected, 'default under disable');
   resetGlobals();
 });
 
@@ -1044,7 +1034,7 @@ test('Gate B ops-style：样式签名引用复用与全量重算逐帧逐字节�
         return exp.kernel_step(pointer, length);
       },
     };
-    const kernel = createWasmKernel(wrapped, { forceV2: true });
+    const kernel = createWasmKernel(wrapped);
     const tree = makeTree();
     const details = [];
     const prepare = (nodes) => (freshStyles ? cloneNodeStyles(nodes) : nodes);
@@ -1199,7 +1189,7 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
     },
   });
   const runSlice = (label, initialRequest, nextRequest) => {
-    const kernel = createWasmKernel(api, { forceV2: true });
+    const kernel = createWasmKernel(api);
     globalThis.__typoraKernelV2Probe = {};
     try {
       kernel.layout({ ...initialRequest, tree: 'style_slice_' + label });
@@ -1240,7 +1230,7 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
     node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: 13 } };
   }));
   // 未变 extraKey（新对象、同值）不应触发 Full，走 Delta 并复用片。
-  const sameKernel = createWasmKernel(api, { forceV2: true });
+  const sameKernel = createWasmKernel(api);
   globalThis.__typoraKernelV2Probe = {};
   try {
     sameKernel.layout({ ...withFirst, tree: 'style_slice_same' });
@@ -1265,7 +1255,7 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
   const posZero = withTarget(withFirst, (node) => {
     node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: 0 } };
   });
-  const zeroKernel = createWasmKernel(api, { forceV2: true });
+  const zeroKernel = createWasmKernel(api);
   globalThis.__typoraKernelV2Probe = {};
   try {
     zeroKernel.layout({ ...negZero, tree: 'style_slice_zero' });
@@ -1366,7 +1356,7 @@ test('Gate B ops-clone：增量簿记克隆/排序计数下降，与全量克隆
       },
     };
     const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
-    const kernel = module.createWasmKernel(wrapped, { textRegistry: registry, forceV2: true });
+    const kernel = module.createWasmKernel(wrapped, { textRegistry: registry });
     const { tree, extraA, extraB } = buildScenarioTree();
     const details = {};
     const responses = {};
@@ -1882,7 +1872,7 @@ test('Gate B ops-materialize：复用与全量物化逐帧响应一致，linesCo
       },
     };
     const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
-    const kernel = module.createWasmKernel(wrapped, { textRegistry: registry, forceV2: true });
+    const kernel = module.createWasmKernel(wrapped, { textRegistry: registry });
     const { tree, extraA, extraB } = buildScenarioTree();
     const details = {};
     const responses = {};

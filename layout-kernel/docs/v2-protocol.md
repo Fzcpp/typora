@@ -1,6 +1,7 @@
 # Layout Kernel v2 协议与架构设计（B18，Step 1）
 
 > 状态：**设计稿已随 B18 Step1 合入（`origin/main` @ `880f279`，含 Stage1 `2f09de5`）**；本次为 Step2 前设计冻结修订（纯文档，不改协议实现/默认行为）。
+> Stage V 收口注记（2026-12-20，基线 `origin/main` @ `828434e`）：Step2a–2d 与 Stage M/J/R 已全部合入，本文 §2/§8 中保留的「现状(v1) / 待删除」段落为设计期历史记录；现行旧 JSON ABI 与旧导出均已删除，wasm 唯一入口为 `kernel_step(ptr,len)`，Rust 导出仅 `alloc / kernel_step / result_ptr`（wasm 导出另含 memory 与 wasm globals）。
 > 目标基线：`origin/main` @ `880f279`；Step2 实现涉及 `layout-kernel/*` 与 JS 编码层时按 Step2a–2d 分步落地。
 > 决策依据：用户裁决（2026-12-17 11:35 B18）+ QA Step2 前 5 项必修 + 性能侧 13:10 设计对齐（`.team/work/perf/B18-kernel-v2-perf-design.md`）。
 
@@ -26,6 +27,8 @@
 - 行为零变化：本步拆分前后 `cargo test`、`npm test`、`runtime-layout --all` 逐盒一致（基线/对照存 `out/kernel-v2-*` 忽略目录）。
 
 ## 2. 整体数据流（现状 → v2）
+
+> 历史标头：本节的「现状（v1）」及旧 `layout_len / layout_session_len / layout_delta_len` 数据流为 Step1 设计冻结时的历史现状记录；旧 JSON ABI/旧导出已在 Stage J/R 删除（正确删除记录见 §7 与 §8），现行传输统一为 `kernel_step` 二进制帧（v2 + legacy 非 observer 路径），geometry 语义与下方 v2 目标一致。
 
 ```
 现状（v1）:
