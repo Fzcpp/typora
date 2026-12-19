@@ -2098,3 +2098,198 @@ test('Gate B ops-materialize：删后重加/子树删重加/needFull 后布局�
     resetGlobals();
   }
 });
+
+test('J1 opsPrep Level0：粗分段/新老节点计数/intern/opcode 透出，深剖析默认关', () => {
+  resetGlobals();
+  delete globalThis.__typoraKernelV2OpsPrepDeep;
+  const viewport = { width: 800, height: 600 };
+  const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev: 7 });
+  const kernel = createWasmKernel(api, { textRegistry: registry, getMetricsRev: () => 7 });
+  const tree = buildHudTree();
+  try {
+    const fullDetail = {};
+    kernel.layout({ ...buildRequest(tree.body, viewport, measureOptions), tree: 'j1_level0' }, fullDetail);
+    assert.ok(fullDetail.prepareNodePayloadCalls >= 4, 'Full 新节点路径也应统计 prepareNodePayloadCalls');
+    assert.ok(fullDetail.styleSigCalls >= 4, 'Full 准备路径 styleSignature 计数');
+    assert.ok(fullDetail.internCalls >= 4, 'Full 准备路径 intern 计数');
+    assert.equal(fullDetail.opsPrepMs || 0, 0, 'Full 帧无 Delta opsPrep');
+    assert.equal(fullDetail.opsTotal || 0, 0, 'Full 帧无 Delta opcode');
+    assert.ok(!fullDetail.opsPrepDeep, '深剖析默认关');
+
+    const extraA = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A'));
+    const extraB = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('B'));
+    tree.hud.children.push(extraA, extraB);
+    tree.labelText.text = 'SCORE2';
+    tree.labelText.textContent = 'SCORE2';
+    tree.num.style = { ...tree.num.style, marginTop: '4px' };
+    const req = buildRequest(tree.body, viewport, measureOptions);
+    const detail = {};
+    const response = kernel.layoutDelta({ tree: 'j1_level0', viewport, reset: false, remove: [], upsert: req.nodes }, detail);
+    assert.equal(response.delta, true);
+    assert.ok(!detail.opsPrepDeep, '深剖析默认关时 detail.opsPrepDeep 不应为 true');
+    assert.equal(detail.newNodesCount, 2, 'newNodesCount');
+    assert.equal(detail.oldEntriesCount, 4, 'oldEntriesCount');
+    assert.equal(detail.prepareNodePayloadCalls, 2, 'Delta 只对两个新节点调用 prepareNodePayload');
+    assert.equal(detail.styleSigNewCalls, 2, 'new 路径 styleSig 调用覆盖');
+    assert.ok(detail.styleSigCalls >= detail.styleSigNewCalls, 'styleSigCalls 应覆盖 new 路径');
+    assert.ok(detail.styleSigNewBuilds >= 2, 'new 路径样式签名构建计数');
+    assert.ok(detail.styleSigPairsTotal > 0, 'styleSigPairsTotal');
+    assert.equal(detail.extraKeyNewBuilds, 2, 'new 路径 extraKey 构建计数');
+    assert.equal(detail.extraKeyChecks, 4, 'existing 路径 extraKey 检查计数');
+    assert.equal(detail.extraKeyReuseHits, 4, 'existing 路径 extraKey 复用命中');
+    assert.equal(detail.newTextBuildCalls, 2, 'new 路径文本构建计数');
+    assert.ok(detail.textBuilds >= 1, 'existing 路径文本重建计数');
+    assert.ok(detail.internCalls >= 3, 'new+existing 变更文本 intern 计数');
+    assert.ok(detail.internCreated >= 3, 'internCreated');
+    assert.ok(detail.internTotalBytes > 0, 'internTotalBytes');
+    assert.ok(detail.internKeyChars > 0, 'internKeyChars');
+    assert.equal(detail.textRefChecks, 4, 'existing 路径 textRef 检查计数');
+    assert.ok(detail.styleIdLookups >= 2, 'styleIdLookups');
+    assert.ok(detail.opsTotal > 0 && detail.opsPushCalls === detail.opsTotal, 'opsTotal/opsPushCalls');
+    assert.equal(detail.opsInsertNode, 2, '两个新节点各一个 InsertNode op');
+    assert.ok(detail.opsUpsertStyle >= 1, '新节点样式 UpsertStyle');
+    assert.ok(detail.opsUpsertText >= 3, '新节点文本 + 变化文本 UpsertText');
+    const opSum = ['opsSetViewport', 'opsInsertNode', 'opsRemoveSubtree', 'opsMoveNode', 'opsSetStyle', 'opsSetText',
+      'opsSetChildrenOrder', 'opsInvalidate', 'opsUpsertStyle', 'opsUpsertText', 'opsReset']
+      .reduce((sum, key) => sum + (detail[key] || 0), 0);
+    assert.equal(opSum, detail.opsTotal, '各 opcode 计数之和必须等于 opsTotal');
+    for (const key of ['opsPrepStateMs', 'opsPrepSplitMs', 'opsPrepNewLoopMs', 'opsPrepExistingLoopMs', 'opsPrepCommitMs']) {
+      assert.equal(typeof detail[key], 'number', key + ' 应为数字');
+      assert.ok(detail[key] >= 0, key + ' 不应为负');
+    }
+    const coarseSum = detail.opsPrepStateMs + detail.opsPrepSplitMs + detail.opsPrepNewLoopMs + detail.opsPrepExistingLoopMs;
+    assert.ok(Math.abs(coarseSum - detail.opsPrepMs) < 0.01, '四段粗计时之和应覆盖 opsPrepMs: ' + coarseSum + ' vs ' + detail.opsPrepMs);
+    assert.ok(detail.opsPrepCommitMs >= 0);
+    assert.equal(detail.prepCommitCalls, 1, '正常 Delta commit 一次');
+    assert.ok(detail.prepCommitMetaEntries >= 6, 'commit 回写 overlay 条数');
+    for (const key of ['opsPrepStyleSigMs', 'opsPrepNewTextBuildMs', 'opsPrepExistingTextBuildMs', 'opsPrepTextRefMs',
+      'opsPrepTextDeepMs', 'opsPrepInternTotalMs', 'opsPrepInternEncodeMs', 'opsPrepInternKeyMapMs',
+      'opsPrepOpsPushMs', 'opsPrepMetaBuildMs', 'opsPrepMetaWriteMs', 'opsPrepNewPrepareMs']) {
+      assert.equal(Number(detail[key]) || 0, 0, '深剖析关时 ' + key + ' 应为 0');
+    }
+  } finally {
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    resetGlobals();
+  }
+});
+
+test('J1 深剖析开/关：wire 逐字节一致、既有计数零扰动、深字段全覆盖', async () => {
+  const viewport = { width: 800, height: 600 };
+  const runScenario = async (deep) => {
+    resetGlobals();
+    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const wireFrames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        wireFrames.push(Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length)));
+        return wasm.kernel_step(pointer, length);
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildHudTree();
+    const responses = [];
+    const details = [];
+    const treeKey = 'j1_deep';
+    responses.push(kernel.layout({ ...buildRequest(tree.body, viewport, measureOptions), tree: treeKey }, {}));
+    const extraA = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A'));
+    const extraB = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('B'));
+    tree.hud.children.push(extraA, extraB);
+    tree.labelText.text = 'SCORE2';
+    tree.labelText.textContent = 'SCORE2';
+    tree.num.style = { ...tree.num.style, marginTop: '4px' };
+    let detail = {};
+    details.push(detail);
+    responses.push(kernel.layoutDelta({ tree: treeKey, viewport, reset: false, remove: [], upsert: buildRequest(tree.body, viewport, measureOptions).nodes }, detail));
+    extraA.childNodes[0].text = 'AA';
+    extraA.childNodes[0].textContent = 'AA';
+    detail = {};
+    details.push(detail);
+    responses.push(kernel.layoutDelta({ tree: treeKey, viewport, reset: false, remove: [], upsert: buildRequest(tree.body, viewport, measureOptions).nodes }, detail));
+    tree.label.colSpan = 2;
+    detail = {};
+    details.push(detail);
+    responses.push(kernel.layoutDelta({ tree: treeKey, viewport, reset: false, remove: [], upsert: buildRequest(tree.body, viewport, measureOptions).nodes }, detail));
+    return { wireFrames, details, responses };
+  };
+  try {
+    const off = await runScenario(false);
+    const on = await runScenario(true);
+    assert.equal(off.wireFrames.length, on.wireFrames.length, 'wire 帧数一致');
+    for (let index = 0; index < off.wireFrames.length; index += 1) {
+      assert.ok(off.wireFrames[index].equals(on.wireFrames[index]), '深剖析开/关 wire 帧 ' + index + ' 应逐字节一致');
+    }
+    assert.deepEqual(off.responses, on.responses, '深剖析开/关响应应深等');
+
+    const deterministicFields = [
+      'newNodesCount', 'oldEntriesCount', 'removeCount', 'topRemovalsCount',
+      'prepareNodePayloadCalls', 'newTextBuildCalls', 'existingTextBuildCalls', 'textInlineEntriesBuilt',
+      'styleSigPairsTotal', 'styleSigNewCalls', 'styleSigNewBuilds',
+      'extraKeyNewBuilds', 'extraKeyFailTag', 'extraKeyFailColSpan', 'extraKeyFailRowSpan', 'extraKeyFailTcb',
+      'extraKeyFailIntrinsic', 'extraKeyFailFirstPresent', 'extraKeyFailFirstStyle', 'extraKeyFailFirstFont',
+      'textChanged', 'textBuilds', 'textReuseHits', 'textRefHits', 'textCompareHits', 'textCompareSkipped',
+      'styleSigCalls', 'styleSigBuilds', 'styleSigCacheHits', 'styleSigReuseHits',
+      'extraKeyChecks', 'extraKeyReuseHits',
+      'textRefChecks', 'textDeepChecks', 'textDeepFailText', 'textDeepFailMetricsRev', 'textDeepFailInline',
+      'textDeepFailTextMetrics', 'textDeepFailFontMetrics', 'textInlineEntriesCompared', 'textMetricFieldsCompared',
+      'internCalls', 'internCreated', 'internTotalBytes', 'internKeyChars',
+      'styleIdLookups', 'styleIdMisses', 'styleOpChecks', 'styleOpAdded', 'textOpChecks', 'textOpAdded',
+      'prepCommitCalls', 'prepCommitMetaEntries', 'prepCommitStyleEntries', 'prepCommitTextEntries',
+      'opsSetViewport', 'opsInsertNode', 'opsRemoveSubtree', 'opsMoveNode', 'opsSetStyle', 'opsSetText',
+      'opsSetChildrenOrder', 'opsInvalidate', 'opsUpsertStyle', 'opsUpsertText', 'opsReset', 'opsTotal', 'opsPushCalls',
+      'cloneEntries', 'cloneEntriesBaseline', 'metaOverlayWrites', 'sentStylesAdded', 'sentTextsAdded',
+      'removeSetAllocations', 'removedMapAllocations', 'removalSorts', 'removalSortsBaseline',
+      'newNodeSorts', 'newNodeSortsBaseline',
+    ];
+    const deepTimingFields = [
+      'opsPrepCreateStateMs', 'opsPrepRemoveMs', 'opsPrepSplitScanMs', 'opsPrepAllocateIdsMs',
+      'opsPrepNewSortSetupMs', 'opsPrepNewPrepareMs', 'opsPrepNewStyleSigMs', 'opsPrepExistingStyleSigMs',
+      'opsPrepStyleSigMs', 'opsPrepExtraKeyMs', 'opsPrepNewTextBuildMs', 'opsPrepExistingTextBuildMs', 'opsPrepTextBuildMs',
+      'opsPrepTextRefMs', 'opsPrepTextDeepMs', 'opsPrepNewInternMs', 'opsPrepExistingInternMs', 'opsPrepInternTotalMs',
+      'opsPrepInternEncodeMs', 'opsPrepInternKeyMapMs', 'opsPrepOpsPushMs', 'opsPrepMetaBuildMs',
+      'opsPrepNewMetaBuildMs', 'opsPrepExistingMetaBuildMs', 'opsPrepMetaWriteMs', 'opsPrepNewMetaWriteMs',
+      'opsPrepExistingMetaWriteMs',
+    ];
+    for (let index = 0; index < off.details.length; index += 1) {
+      const offDetail = off.details[index];
+      const onDetail = on.details[index];
+      assert.ok(!offDetail.opsPrepDeep, 'off detail' + index + ' 不应标记 deep');
+      assert.equal(onDetail.opsPrepDeep, true, 'on detail' + index + ' 应标记 deep');
+      for (const key of deterministicFields) {
+        assert.equal(Number(offDetail[key]) || 0, Number(onDetail[key]) || 0, 'detail' + index + '.' + key + ' 开关不应改变既有计数');
+      }
+      for (const key of deepTimingFields) {
+        assert.equal(Number(offDetail[key]) || 0, 0, 'off detail' + index + '.' + key + ' 应为 0');
+        assert.ok(onDetail[key] === undefined || (typeof onDetail[key] === 'number' && onDetail[key] >= 0), 'on detail' + index + '.' + key + ' 应为非负数字或未触发');
+      }
+    }
+    const addDetail = on.details[0];
+    assert.ok(addDetail.opsPrepStateMs >= 0 && addDetail.opsPrepSplitMs >= 0);
+    assert.ok(addDetail.opsPrepNewLoopMs > 0, '新节点循环应有实测耗时');
+    assert.ok(addDetail.opsPrepExistingLoopMs >= 0);
+    assert.ok(addDetail.opsPrepCommitMs >= 0);
+    assert.ok(addDetail.opsPrepNewPrepareMs > 0, 'new prepare 深剖析计时');
+    assert.ok(addDetail.opsPrepNewTextBuildMs >= 0 && addDetail.opsPrepTextBuildMs >= 0);
+    assert.ok(addDetail.opsPrepInternTotalMs > 0 && addDetail.opsPrepInternEncodeMs > 0);
+    assert.ok(addDetail.opsPrepInternKeyMapMs >= 0);
+    assert.ok(addDetail.opsPrepMetaBuildMs >= 0 && addDetail.opsPrepMetaWriteMs >= 0);
+    assert.ok(addDetail.styleSigCalls > 0 && addDetail.opsPrepStyleSigMs >= 0);
+    assert.ok(addDetail.extraKeyNewBuilds >= 2 && addDetail.opsPrepExtraKeyMs >= 0);
+    assert.ok(addDetail.textDeepChecks > 0, 'existing 路径应触发深比较');
+    assert.ok(addDetail.opsPrepTextDeepMs >= 0 && addDetail.opsPrepTextRefMs >= 0);
+    assert.ok(addDetail.opsPrepOpsPushMs >= 0);
+    assert.ok(addDetail.opsPrepCreateStateMs >= 0 && addDetail.opsPrepRemoveMs >= 0);
+    assert.ok(addDetail.opsPrepSplitScanMs >= 0 && addDetail.opsPrepAllocateIdsMs >= 0);
+    assert.ok(addDetail.opsPrepNewSortSetupMs >= 0);
+    assert.ok(on.details[2].extraKeyFailColSpan >= 1, 'extraKey colSpan 失败分桶');
+  } finally {
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    resetGlobals();
+  }
+});
