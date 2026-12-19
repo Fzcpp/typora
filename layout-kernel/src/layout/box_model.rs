@@ -94,9 +94,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         forced: Forced,
         floats: &[FloatBox],
     ) -> Laid {
-        self.measure_depth += 1;
+        if self.measure_abs_skip { self.measure_depth += 1; }
         let laid = self.layout_box(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats);
-        self.measure_depth -= 1;
+        if self.measure_abs_skip { self.measure_depth -= 1; }
         laid
     }
 
@@ -111,12 +111,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         font: f32,
         forced_width: Option<f32>,
     ) -> Laid {
-        self.measure_depth += 1;
+        if self.measure_abs_skip { self.measure_depth += 1; }
         let laid = self.layout_box_inner(
             index, 0.0, 0.0, containing_width, containing_height, font, None,
             forced_width.map(|width| (width, None)), &[], true,
         );
-        self.measure_depth -= 1;
+        if self.measure_abs_skip { self.measure_depth -= 1; }
         laid
     }
 

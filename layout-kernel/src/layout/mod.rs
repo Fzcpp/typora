@@ -5,6 +5,16 @@
 //! 本文件保留核心类型、`Engine` 会话基座与 `run/run_nodes` 入口。
 //! v2 协议设计见 `layout-kernel/docs/v2-protocol.md`。
 
+/// W1 测量态 out-of-flow 跳过策略（编译期回退开关）：
+/// - `0`：关闭（恢复 D1 之前行为：measure pass 照常排 out-of-flow 并写完整缓存）；
+/// - `1`：总是跳过（恢复 D1 #132 旧行为：measure pass 跳过 out-of-flow，且不写不完整 absolute 缓存）；
+/// - `2`：按帧条件（W1 默认：仅“小 dirty + 存在可复用旧变体”的增量帧关闭跳过，恢复测量缓存；
+///   Full/无旧变体/大 dirty 帧保留 D1 跳过收益，measure pass 改存局部测量变体，
+///   最终 pass 命中时复用相对盒并只补排 abs）。
+///
+/// 一键回退旧行为：把本常量改为 `1`（D1）或 `0`（pre-D1）后重建 wasm。
+pub const MEASURE_ABS_SKIP_MODE: u8 = 2;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
@@ -216,8 +226,10 @@ struct Engine<'a, S: LayoutSource<'a>> {
     subgrid_origins: HashMap<usize, (usize, usize, usize, usize)>,
     /// 每帧缓存的子树 out-of-flow 判定（相对坐标缓存仅用于无 abs/fixed 的子树）。
     out_of_flow_cache: HashMap<usize, bool>,
-    /// 测量/探测态深度：>0 时跳过 out-of-flow 子树布局，且不写不完整普通缓存。
+    /// 测量/探测态深度：>0 时跳过 out-of-flow 子树布局（mode=2 时改存局部测量变体，最终 pass 补排 abs）。
     measure_depth: u32,
+    /// W1：本帧是否启用测量态 out-of-flow 跳过（由 LayoutCache 按帧条件决定）。
+    measure_abs_skip: bool,
     /// v2 子树缓存：None 时走纯重排路径（v1/oracle/测试）。
     cache: Option<LayoutCache>,
 }
@@ -357,6 +369,10 @@ fn run_engine<'a, S: LayoutSource<'a>>(
     cache: Option<LayoutCache>,
 ) -> (Vec<Option<BoxRecord>>, Option<LayoutCache>) {
     let slot_count = source.slot_count();
+    let measure_abs_skip = match cache.as_ref() {
+        Some(cache) => cache.measure_abs_skip(),
+        None => cache::measure_abs_skip_for_frame(MEASURE_ABS_SKIP_MODE, 0, false),
+    };
     let mut engine = Engine {
         nodes: source,
         styles,
@@ -368,6 +384,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         subgrid_origins: HashMap::new(),
         out_of_flow_cache: HashMap::new(),
         measure_depth: 0,
+        measure_abs_skip,
         cache,
     };
     // display:none 节点不进入排版（父容器跳过 / 根跳过），输出层按无盒记录零盒；
