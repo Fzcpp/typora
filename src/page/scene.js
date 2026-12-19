@@ -554,6 +554,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const group = ownFixed || ownComposite ? node : fixedGroup;
       let textPass = null;
       if (visible) {
+        const domParent = node.parentElement || null;
+        const domSiblings = domParent ? (domParent._children || domParent.children || null) : null;
+        const domIndex = domSiblings && typeof domSiblings.indexOf === "function" ? domSiblings.indexOf(node) : -1;
         const item = {
           node, geometry, content: contentBox, style, clipChain: clips,
           transform: { matrix: world, origin: [0, 0] },
@@ -566,7 +569,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           positioned: insidePositioned || isPositioned(style),
           // 同一个 fixed 子树放进同一段静态纹理：HUD 文本变化只重建 HUD 段，
           // 不会连带把整屏的进度条/工具栏/卡槽一起重画。
-          fixedGroup: group
+          fixedGroup: group,
+          _domParent: domParent,
+          _domIndex: domIndex
         };
         items.push(item);
         itemByNode.set(node, item);
@@ -892,6 +897,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 只重算一个 item 的样式/世界矩阵/文字计划。
     const refreshItem = (item, ancestryCache = null) => {
       const node = item.node;
+      const domParent = node.parentElement || null;
+      const domSiblings = domParent ? (domParent._children || domParent.children || null) : null;
+      item._domParent = domParent;
+      item._domIndex = domSiblings && typeof domSiblings.indexOf === "function" ? domSiblings.indexOf(node) : -1;
       const style = styleOfNode(node);
       item.style = style;
       const ancestry = ancestryCache ? ancestryOfCached(node, ancestryCache) : ancestryOf(node);
@@ -937,6 +946,94 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (a === b) return true;
       if (!a || !b || a.length !== b.length) return false;
       for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+      return true;
+    };
+
+    // R1 delta 局部刷新守卫：校验 item 的 display/position/visibility、DOM 可见项顺序、
+    // scope 外几何/内容与根样式源；任何会破坏增量假设的变化都回退，由调用方决定
+    // recollectScopes 或 fullCollect（仅真正无法局部刷新时才 clearRuns）。
+    const normalizedStyleKeyword = (value, fallback) => {
+      const text = value == null ? "" : String(value).trim().toLowerCase();
+      return text || fallback;
+    };
+    const sameDisplayPosition = (oldStyle, newStyle) => {
+      if (oldStyle === newStyle) return true;
+      return normalizedStyleKeyword(oldStyle && oldStyle.display, "block")
+          === normalizedStyleKeyword(newStyle && newStyle.display, "block")
+        && normalizedStyleKeyword(oldStyle && oldStyle.position, "static")
+          === normalizedStyleKeyword(newStyle && newStyle.position, "static");
+    };
+    const sameVisibility = (oldStyle, newStyle) => {
+      if (oldStyle === newStyle) return true;
+      return normalizedStyleKeyword(oldStyle && oldStyle.visibility, "visible")
+        === normalizedStyleKeyword(newStyle && newStyle.visibility, "visible");
+    };
+    // 画面不读取的光标样式变化不触发 item 刷新（body.placing 等 class 切换只改 cursor）。
+    const NON_RENDER_STYLE_KEYS = new Set(["cursor"]);
+    const renderStyleDiffers = (oldStyle, newStyle) => {
+      if (oldStyle === newStyle) return false;
+      if (!oldStyle || !newStyle) return true;
+      for (const key of Object.keys(oldStyle)) {
+        if (NON_RENDER_STYLE_KEYS.has(key)) continue;
+        if (oldStyle[key] !== newStyle[key]) return true;
+      }
+      for (const key of Object.keys(newStyle)) {
+        if (NON_RENDER_STYLE_KEYS.has(key)) continue;
+        if (oldStyle[key] !== newStyle[key]) return true;
+      }
+      return false;
+    };
+    const domStructureMatches = (item) => {
+      const node = item && item.node;
+      if (!node) return false;
+      const parent = node.parentElement || null;
+      if ((item._domParent || null) !== parent) return false;
+      if (!parent) return item._domIndex === -1 || item._domIndex === undefined;
+      const siblings = parent._children || parent.children || null;
+      const index = siblings && typeof siblings.indexOf === "function" ? siblings.indexOf(node) : -1;
+      return item._domIndex === index;
+    };
+    // 结构守卫：只有「已有可见 item 的父子关系或相对顺序」变化才需要 fullCollect。
+    // display:none 的伪元素等不可见兄弟节点插入/删除只改绝对下标，不改变可见项顺序，
+    // 属于惰性结构变化；这里推进下标快照，交给 scope missingVisible / 源刷新继续校验。
+    const syncDomOrderIfPreserved = () => {
+      for (const item of deltaStructureMismatches) {
+        const node = item && item.node;
+        if (!node) return false;
+        if ((item._domParent || null) !== (node.parentElement || null)) return false;
+      }
+      const byParent = new Map();
+      for (const item of items) {
+        if (!item || !item.node || item._textPassOnly) continue;
+        const node = item.node;
+        const parent = node.parentElement || null;
+        if (!parent) continue;
+        const siblings = parent._children || parent.children || null;
+        if (!siblings || typeof siblings.indexOf !== "function") return false;
+        const index = siblings.indexOf(node);
+        if (index < 0) return false;
+        let list = byParent.get(parent);
+        if (!list) { list = []; byParent.set(parent, list); }
+        list.push({ item, index });
+      }
+      for (const list of byParent.values()) {
+        if (list.length < 2) continue;
+        const oldOrder = list.slice().sort((a, b) => (a.item._domIndex ?? -1) - (b.item._domIndex ?? -1));
+        let previous = -1;
+        for (const record of oldOrder) {
+          if (record.index <= previous) return false;
+          previous = record.index;
+        }
+      }
+      for (const list of byParent.values()) {
+        for (const record of list) {
+          const item = record.item;
+          item._domParent = item.node.parentElement || null;
+          item._domIndex = record.index;
+          const pass = item._textPass;
+          if (pass) { pass._domParent = item._domParent; pass._domIndex = record.index; }
+        }
+      }
       return true;
     };
 
@@ -1002,6 +1099,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     const incLastSourceByScope = new Map();
     const incAncestryCache = new Map();
     let previousLiveItems = [];
+    let deltaScopeGuardNeedsFull = false;
+    let deltaRootPaintOnly = false;
+    let deltaRootExternalStyleChanged = false;
+    const deltaStructureMismatches = [];
+    const deltaStyleChangedItems = [];
 
     /**
      * B15 Gate 1：局部布局帧的增量刷新（回退开关 __typoraDisableScopedIncrementalRefresh）。
@@ -1018,21 +1120,129 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
      *  - 布局源命中但几何/样式均未变的 item 只 refreshTextPlan（轻量刷新），几何移动才 full refreshItem。
      * 返回 null 表示不满足安全条件，调用方回退旧路径（与旧实现逐字节等价）。
      */
-    const recollectScopedIncremental = (scopes, tracked, layoutSourceNodes) => {
+    const recollectScopedIncremental = (scopes, tracked, layoutSourceNodes, deltaGuard = false) => {
       const probe = globalThis.__typoraScopedRefreshProbe;
       const probeT0 = probe ? performance.now() : 0;
-      if (!Array.isArray(tracked) || !tracked.length) return null;
-      if (!Array.isArray(layoutSourceNodes)) return null;
+      if (deltaGuard) {
+        deltaScopeGuardNeedsFull = false;
+        deltaRootPaintOnly = false;
+        deltaRootExternalStyleChanged = false;
+        deltaStructureMismatches.length = 0;
+        deltaStyleChangedItems.length = 0;
+      }
+      if (!Array.isArray(tracked) || !tracked.length) {
+        if (deltaGuard) deltaScopeGuardNeedsFull = true;
+        return null;
+      }
+      if (!Array.isArray(layoutSourceNodes)) {
+        if (deltaGuard) deltaScopeGuardNeedsFull = true;
+        return null;
+      }
       const probeAttachStart = probe ? performance.now() : 0;
-      if (items.some((item) => !isAttachedToRootNode(item.node))) return null;
+      if (items.some((item) => !isAttachedToRootNode(item.node))) {
+        if (deltaGuard) deltaScopeGuardNeedsFull = true;
+        return null;
+      }
+      if (deltaGuard) {
+        for (const item of items) {
+          if (item && !domStructureMatches(item)) deltaStructureMismatches.push(item);
+        }
+        if (deltaStructureMismatches.length && !syncDomOrderIfPreserved()) {
+          deltaScopeGuardNeedsFull = true;
+          return null;
+        }
+        deltaStructureMismatches.length = 0;
+      }
       const probeAttachEnd = probe ? performance.now() : 0;
       incLayoutSet.clear();
       for (const node of layoutSourceNodes) if (node) incLayoutSet.add(node);
+      if (deltaGuard && incLayoutSet.has(root)) {
+        deltaScopeGuardNeedsFull = true;
+        return null;
+      }
       incScopeSet.clear();
       incScopeRecords.length = 0;
       for (const scope of scopes) {
-        if (!scope || scope === root) return null;
+        if (!scope || scope === root) {
+          if (deltaGuard) deltaScopeGuardNeedsFull = true;
+          return null;
+        }
         incScopeSet.add(scope);
+      }
+      const isUnderScope = (node) => {
+        let cursor = node && node.nodeType === 3 ? node.parentElement : node;
+        while (cursor) {
+          if (incScopeSet.has(cursor)) return true;
+          cursor = cursor.parentElement;
+        }
+        return false;
+      };
+      const probeScopeEnd = probe ? performance.now() : 0;
+      if (deltaGuard) {
+        const rootStyleSource = tracked.some((node) => node === root);
+        if (rootStyleSource) {
+          deltaRootPaintOnly = !tracked.some((node) => node === root && node.dirty && node.dirty.layout);
+        }
+        for (const item of items) {
+          if (!item || !item.node) continue;
+          const currentStyle = styleOfNode(item.node);
+          if (!sameDisplayPosition(item.style, currentStyle)
+            || !sameVisibility(item.style, currentStyle)) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+          if (rootStyleSource && !item._textPassOnly && currentStyle !== item.style
+            && renderStyleDiffers(item.style, currentStyle)) {
+            deltaStyleChangedItems.push(item);
+            if (!isUnderScope(item.node)) deltaRootExternalStyleChanged = true;
+          }
+          if (isUnderScope(item.node)) continue;
+          // scope 外 item 的几何/内容必须与上一帧完全一致；任何变化说明 delta 溢出 scope。
+          const box = item.node.layout;
+          if (!box || !Number.isFinite(box.x) || !Number.isFinite(box.y)
+            || !Number.isFinite(box.w) || !Number.isFinite(box.h)) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+          const g = item.geometry;
+          if (!g || g[0] !== box.x || g[1] !== box.y || g[2] !== box.w || g[3] !== box.h) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+          const contentLayout = item.node.contentLayout;
+          const c = item.content;
+          if (contentLayout) {
+            if (!c || c[0] !== contentLayout.x || c[1] !== contentLayout.y
+              || c[2] !== contentLayout.w || c[3] !== contentLayout.h) {
+              deltaScopeGuardNeedsFull = true;
+              return null;
+            }
+          } else if (c && g && (c[0] !== g[0] || c[1] !== g[1] || c[2] !== g[2] || c[3] !== g[3])) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+        }
+      }
+      for (const node of incLayoutSet) {
+        if (!isUnderScope(node)) {
+          if (deltaGuard) deltaScopeGuardNeedsFull = true;
+          return null;
+        }
+      }
+      if (deltaGuard) {
+        for (const node of incLayoutSet) {
+          if (node === root) { deltaScopeGuardNeedsFull = true; return null; }
+          const el = node && node.nodeType === 3 ? node.parentElement : node;
+          if (!el || el === root) { deltaScopeGuardNeedsFull = true; return null; }
+          const item = itemByNode.get(el);
+          if (!item) return null;
+          if (!sameDisplayPosition(item.style, styleOfNode(el))) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+        }
+      }
+      for (const scope of scopes) {
         const existing = [];
         let missingVisible = 0;
         const stack = incScopeStack;
@@ -1055,16 +1265,6 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (missingVisible || !existing.length) return null;
         incScopeRecords.push(existing);
       }
-      const probeScopeEnd = probe ? performance.now() : 0;
-      const isUnderScope = (node) => {
-        let cursor = node && node.nodeType === 3 ? node.parentElement : node;
-        while (cursor) {
-          if (incScopeSet.has(cursor)) return true;
-          cursor = cursor.parentElement;
-        }
-        return false;
-      };
-      for (const node of incLayoutSet) if (!isUnderScope(node)) return null;
       const textOnlyEnabled = globalThis.__typoraDisableTextOnlySceneRefresh !== true;
       incPaintNodes.length = 0;
       incPaintItems.length = 0;
@@ -1073,16 +1273,55 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       for (const node of tracked) {
         if (!node) continue;
         if (incLayoutSet.has(node)) continue;
-        if (!isElement(node)) return null;
+        if (deltaGuard && node === root) {
+          // root 只剩纯样式/绘制标记时由全项 style sweep 刷新受影响 item；真带 layout
+          // 标记的 root 源仍强制 fullCollect（与 scope 外源同口径）。
+          if (node.dirty && node.dirty.layout) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+          continue;
+        }
+        if (!isElement(node)) {
+          if (!deltaGuard || node.nodeType !== 3) {
+            if (deltaGuard) deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+          // 文本节点的纯绘制源：映射到父元素 item，仅刷新文字计划。
+          const el = node.parentElement;
+          if (!el) return null;
+          const textItem = itemByNode.get(el);
+          if (!textItem) return null;
+          let textOwner = null;
+          let textCursor = el;
+          while (textCursor) {
+            if (incScopeSet.has(textCursor)) { textOwner = textCursor; break; }
+            textCursor = textCursor.parentElement;
+          }
+          incPaintNodes.push(el);
+          incPaintItems.push(textItem);
+          incPaintTextOnly.push(true);
+          incPaintOwners.push(textOwner);
+          continue;
+        }
         if (!(node._paintSource || node._styleAffectedSource)) continue;
         let attached = node;
         while (attached && attached !== root) attached = attached.parentElement;
-        if (attached !== root) continue;
+        if (attached !== root) {
+          if (deltaGuard) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+          continue;
+        }
         const item = itemByNode.get(node);
         if (!item) return null;
         const textOnly = node._paintTextSource && textOnlyEnabled && !(node.dirty && node.dirty.layout);
         if (!textOnly) {
-          if (node.dirty && node.dirty.layout) return null;
+          if (node.dirty && node.dirty.layout) {
+            if (deltaGuard) deltaScopeGuardNeedsFull = true;
+            return null;
+          }
           const style = styleOfNode(node);
           const hidden = String(style.display || "block") === "none" || String(style.visibility || "visible") === "hidden";
           if (hidden) return null;
@@ -1110,6 +1349,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       incStaticChanged.clear();
       incLightText.clear();
       incAncestryCache.clear();
+      if (deltaGuard && deltaStyleChangedItems.length) {
+        for (const item of deltaStyleChangedItems) addItemAndPass(incStaticChanged, item);
+      }
       let excludedPaint = 0;
       for (let i = 0; i < incPaintNodes.length; i += 1) {
         const node = incPaintNodes[i];
@@ -1262,13 +1504,21 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const scopes = Array.isArray(options.layoutScopes) ? options.layoutScopes : null;
       const tracked = options.paintSources;
       let handled = false;
-      if (globalThis.__typoraDisableScopedIncrementalRefresh !== true && scopes && scopes.length) {
-        const live = recollectScopedIncremental(scopes, tracked, options.layoutSourceNodes);
+      deltaScopeGuardNeedsFull = false;
+      const deltaScoped = options.layoutDeltaScoped === true;
+      if (globalThis.__typoraDisableScopedIncrementalRefresh !== true
+        && ((scopes && scopes.length) || deltaScoped)) {
+        const live = recollectScopedIncremental(scopes || [], tracked, options.layoutSourceNodes, deltaScoped);
         if (live) { liveItemsThisFrame = live; handled = true; }
       }
       if (!handled) {
-        if (scopes && scopes.length) {
-          const canStayScoped = !treeDirty || sourcesCoveredByScopes(tracked, scopes);
+        if (deltaScoped && deltaScopeGuardNeedsFull) {
+          fullCollect();
+        } else if (scopes && scopes.length) {
+          const fallbackTracked = deltaScoped && deltaRootPaintOnly && Array.isArray(tracked)
+            ? tracked.filter((node) => node !== root) : tracked;
+          const canStayScoped = (!treeDirty || sourcesCoveredByScopes(fallbackTracked, scopes))
+            && !(deltaScoped && deltaRootExternalStyleChanged);
           if (canStayScoped) recollectScopes(scopes);
           else fullCollect();
         } else fullCollect();

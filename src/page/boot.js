@@ -27,6 +27,66 @@ import { createGameScriptRunner } from "./script-runner.js";
 import { createPrewarm } from "./prewarm.js";
 
 /**
+ * R1：把 layoutPlan 结果折叠为 v2 Delta 局部刷新可用的外围 scope 根。
+ * v2 observer delta 是一次完整 observer 增量布局，不是按 local 逐块调用；因此只用
+ * subtrees 和 locals[].fallback（layoutPlan 的 scopedAncestorOf 外围盒），不取更窄的 local.node。
+ * 回退开关 __typoraDisableV2DeltaScopedRefresh=true 时返回 null，调用方完全保留现状 fullCollect 行为。
+ */
+export function deriveV2DeltaLayoutScopes(root, plan) {
+  if (globalThis.__typoraDisableV2DeltaScopedRefresh === true) return null;
+  if (!plan || plan.full === true) return null;
+  const scopes = [];
+  const seen = new Set();
+  const add = (node) => {
+    if (!node || node === root || seen.has(node)) return;
+    seen.add(node);
+    scopes.push(node);
+  };
+  for (const subtree of plan.subtrees || []) add(subtree);
+  for (const local of plan.locals || []) if (local) add(local.fallback);
+  return scopes.length ? scopes : null;
+}
+
+/**
+ * R1：为 v2 observer delta 帧求外围 scope（返回 { scopes, skipRootSource } 或 null）。
+ * 开关 __typoraDisableV2DeltaScopedRefresh=true 时不调用 layoutPlan，直接返回 null，
+ * 调用方完全保留现状 fullCollect 路径。
+ * - layoutPlan 在没有任何可定位 layout 源时也会判 full（纯样式/文本 observer 记录）：
+ *   给 scene 一个空 scope 集 + 守卫逐项确认几何/DOM/display/visibility 未变；
+ * - root 的 dirty.layout 可能只是子树聚合脏，而 root 同时是 class/style 绘制源：临时摘掉
+ *   root 的 layout 标记向 layoutPlan 再求一次真实 scope；root 自身变化由 scene 守卫复核。
+ */
+export function planV2DeltaLayoutScopes(root, viewport, layoutPlan) {
+  if (globalThis.__typoraDisableV2DeltaScopedRefresh === true) return null;
+  if (typeof layoutPlan !== 'function') return null;
+  let deltaPlan = layoutPlan(root, viewport);
+  let deltaStyleOnly = false;
+  let skipRootSource = false;
+  if (deltaPlan && deltaPlan.full === true
+    && (!deltaPlan.sources || deltaPlan.sources.length === 0)) {
+    deltaStyleOnly = true;
+    skipRootSource = true;
+  } else if (deltaPlan && deltaPlan.full === true
+    && root.dirty && root.dirty.layout && root._paintSource) {
+    const savedRootLayoutDirty = root.dirty.layout;
+    root.dirty.layout = false;
+    let refinedPlan = null;
+    try { refinedPlan = layoutPlan(root, viewport); } finally { root.dirty.layout = savedRootLayoutDirty; }
+    if (refinedPlan && refinedPlan.full === false) {
+      deltaPlan = refinedPlan;
+      skipRootSource = true;
+    } else if (refinedPlan && refinedPlan.full === true
+      && (!refinedPlan.sources || refinedPlan.sources.length === 0)) {
+      deltaStyleOnly = true;
+      skipRootSource = true;
+    }
+  }
+  const scopes = deltaStyleOnly ? [] : deriveV2DeltaLayoutScopes(root, deltaPlan);
+  if (!Array.isArray(scopes)) return null;
+  return { scopes, skipRootSource };
+}
+
+/**
  * 兼容层里的模块：运行时前缀由构建工具生成，页面目录一变这里不用改。
  * 给了 bundle 就只 import 一个文件（首屏少 8 个请求），否则回退到逐模块 import。
  */
@@ -836,6 +896,8 @@ export async function startTypora(options = {}) {
   let lastLayoutKind = 'none';
   let lastLayoutWho = '';
   let lastLayoutSources = '';
+  let lastLayoutDeltaScoped = false;
+  let lastLayoutSkipRootSource = false;
   const layoutLabel = (node) => {
     if (!node) return 'root';
     const tag = String(node.tagName || node.tag || '?').toLowerCase();
@@ -867,6 +929,8 @@ export async function startTypora(options = {}) {
     const version = compat.layoutVersion();
     if (!force && version === syncedLayoutVersion && observerPending === 0 && !metricsRemeasure) return false;
     const started = performance.now();
+    lastLayoutDeltaScoped = false;
+    lastLayoutSkipRootSource = false;
     if (force) {
       compat.layout(root, viewport);
       lastLayoutScopes = null;
@@ -876,8 +940,17 @@ export async function startTypora(options = {}) {
       lastLayoutSources = '';
     } else if (observerV2Active()) {
       // L2a: one tree_key session; the observer batch drives the delta op stream.
+      // R1：先用与 v1 scoped 相同的 layoutPlan 求外围 scope；开关关闭或 plan 不可局部化时
+      // scopes=null，scene 仍走现状 fullCollect。
+      let deltaScopes = null;
+      const deltaPlanInfo = planV2DeltaLayoutScopes(root, viewport, compat.layoutPlan);
+      if (deltaPlanInfo) {
+        deltaScopes = deltaPlanInfo.scopes;
+        lastLayoutDeltaScoped = true;
+        lastLayoutSkipRootSource = deltaPlanInfo.skipRootSource === true;
+      }
       compat.layout(root, viewport);
-      lastLayoutScopes = null;
+      lastLayoutScopes = deltaScopes;
       lastLayoutSourceNodes = null;
       lastLayoutKind = 'delta';
       lastLayoutWho = layoutLabel(root);
@@ -933,9 +1006,14 @@ export async function startTypora(options = {}) {
       : compat.peekPaintSources();
     // B15 Gate 1：在 clearLayoutSources 清掉 dirty.layout 前，快照本帧真正的布局源节点，
     // 供 scene 在局部布局帧区分「布局变化（走 scope 增量刷新）」与「纯绘制源（走 live 语义）」。
-    if (lastLayoutKind === 'scoped' && Array.isArray(layoutCleanSources)) {
+    const captureLayoutSourceNodes = lastLayoutKind === 'scoped'
+      || (lastLayoutKind === 'delta' && lastLayoutDeltaScoped === true);
+    if (captureLayoutSourceNodes && Array.isArray(layoutCleanSources)) {
       const layoutSourceNodes = [];
       for (const source of layoutCleanSources) {
+        // delta 路径中 root 的 layout 标记可能只是聚合脏（见 observer 分支）；跳过它，
+        // root 自身的真实变化由 scene delta 守卫校验后决定是否 fullCollect。
+        if (lastLayoutKind === 'delta' && lastLayoutSkipRootSource && source === root) continue;
         if (source && source._paintSource && source.dirty && source.dirty.layout) layoutSourceNodes.push(source);
       }
       lastLayoutSourceNodes = layoutSourceNodes;
@@ -1271,7 +1349,8 @@ export async function startTypora(options = {}) {
         },
         layoutDirty,
         layoutScopes: lastLayoutScopes,
-        layoutSourceNodes: layoutDirty ? lastLayoutSourceNodes : null
+        layoutSourceNodes: layoutDirty ? lastLayoutSourceNodes : null,
+        layoutDeltaScoped: layoutDirty && lastLayoutKind === 'delta' && lastLayoutDeltaScoped === true
       });
       renderer.gpuEnd();
       // 诊断字段：tools/frame-budget 与性能排查用，不影响绘制。
