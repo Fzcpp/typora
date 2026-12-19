@@ -69,7 +69,7 @@
   - 完整 Conformance 覆盖 141 例；独立像素渲染默认用 2 个有界 worker 并行，`TYPORA_CONFORMANCE_JOBS=1..8` 可调整。按渲染源码、运行时表、黄金图与 Chrome 版本哈希缓存不变用例；改动绘制依赖时自动失效。帧预算和其它计时门仍严格串行。
   - 浏览器门缺 Playwright 自带 Chromium 时设置 `CHROME` 为本机 Chrome 路径；整套严格串行，勿并行启动以免测量互扰。
 - 皇战真帧基准：`npm run bench:game-frame` 自动构建隔离的皇战浏览器夹具，完成 title→deck→battle 路径并预热后采 180 帧；默认 A/B 各两次，可用 `TYPORA_FRAME_TRIALS=2..6` 和固定 `TYPORA_FRAME_SEED` 控制。检查场景状态、同组 HUD 截图/像素、视觉矩形、布局范围及 frame/collect p50/p90/p99；报告和截图分别写入 `verify-output/performance/clash-frame-*.json` 与同名目录。样式缓存比较通过 `__typoraDisableSceneStyleCache` 关闭 viewport-resolved scene-style cache。
-- Rust 布局回放：`npm run bench:layout-replay -- --compare <before.wasm>` 捕获固定种子皇战的真实 delta 请求，交替回放当前/旧 WASM，逐请求比较输出字节并报告分位耗时；`--input <payloads.json>` 可复用上次捕获，不依赖实时页面。
+- Rust 布局回放：`npm run bench:layout-replay -- --compare <before.wasm>` 捕获固定种子皇战的真实 kernel_step LK2/LKO2 二进制帧序（schema v2：`{version:2, frames:[{treeKey,kind,input,output}]}`），交替回放当前/旧 WASM，逐帧比较输出字节并报告分位耗时；`--input <*.frames.json>` 可复用上次捕获，不依赖实时页面。旧 JSON payload（`payloads.json`/数组）会以 exit 2 明确拒绝并提示重采，不会静默消费。
 - `__typora.lastFrame`：
   - `frameMs / tickMs / dirtyMs / scanMs / layoutMs / paintMs / gpuMs`
   - `syncLayoutMs / syncScopes`（同步几何读取触发的布局）
