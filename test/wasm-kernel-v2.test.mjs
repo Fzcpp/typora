@@ -2522,3 +2522,74 @@ test('J3：new 样式签名内容缓存与原地 mutate 失效、JSON 转义及 
     resetGlobals();
   }
 });
+test('E1：ByteWriter 预分配/复用/finishView 与 __typoraDisableByteWriterPrealloc 回退 wire 逐字节一致且确实生效', async () => {
+  const VP = { width: 800, height: 600 };
+  const run = async (disabled) => {
+    resetGlobals();
+    if (disabled) globalThis.__typoraDisableByteWriterPrealloc = true;
+    else delete globalThis.__typoraDisableByteWriterPrealloc;
+    delete globalThis.__typoraDisableByteWriterFastPath;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    let corruptNextDelta = true;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        if (corruptNextDelta && input[6] === 1) {
+          corruptNextDelta = false;
+          const view = new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen);
+          view[6] = 2;
+        }
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildHudTree();
+    const details = [];
+    const d0 = {};
+    details.push(d0);
+    kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: 'e1_writer' }, d0);
+    tree.labelText.text = 'RETRY';
+    tree.labelText.textContent = 'RETRY';
+    tree.num.style = { ...tree.num.style, marginTop: '6px' };
+    const d1 = {};
+    details.push(d1);
+    kernel.layoutDelta({ tree: 'e1_writer', viewport: VP, reset: false, remove: [], upsert: buildRequest(tree.body, VP, measureOptions).nodes }, d1);
+    const extra = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('E1X'));
+    tree.hud.children.push(extra);
+    tree.label.style = { ...tree.label.style, paddingLeft: '4px' };
+    const d2 = {};
+    details.push(d2);
+    kernel.layoutDelta({ tree: 'e1_writer', viewport: VP, reset: false, remove: [], upsert: buildRequest(tree.body, VP, measureOptions).nodes }, d2);
+    return { frames, details };
+  };
+  try {
+    const disabled = await run(true);
+    const enabled = await run(false);
+    assert.equal(enabled.frames.length, disabled.frames.length, '帧数一致');
+    assert.ok(enabled.frames.length >= 4, '包含初始 Full、失败 Delta + Full 自愈、后续 Delta');
+    for (let index = 0; index < enabled.frames.length; index += 1) {
+      assert.ok(enabled.frames[index].input.equals(disabled.frames[index].input), '输入帧 ' + index + ' 逐字节一致');
+      assert.ok(enabled.frames[index].output.equals(disabled.frames[index].output), '输出帧 ' + index + ' 逐字节一致');
+    }
+    const sum = (details, field) => details.reduce((total, detail) => total + (Number(detail[field]) || 0), 0);
+    assert.ok(sum(enabled.details, 'byteWriterNewCalls') >= 1, '启用时首次创建 per-tree writer');
+    assert.ok(sum(enabled.details, 'byteWriterReuseCalls') >= 1, '启用时同 tree 后续帧复用 writer');
+    assert.ok(sum(enabled.details, 'byteWriterViewFinishes') >= enabled.frames.length, '启用时帧编码走 finishView');
+    assert.equal(sum(disabled.details, 'byteWriterNewCalls'), 0, '回退开关不预分配');
+    assert.equal(sum(disabled.details, 'byteWriterReuseCalls'), 0, '回退开关不复用 writer');
+    assert.equal(sum(disabled.details, 'byteWriterViewFinishes'), 0, '回退开关不走 finishView');
+  } finally {
+    delete globalThis.__typoraDisableByteWriterPrealloc;
+    delete globalThis.__typoraDisableByteWriterFastPath;
+    resetGlobals();
+  }
+});

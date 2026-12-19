@@ -175,10 +175,21 @@ function probeBump(name) {
   bumpKernelV2Probe(name);
 }
 
+function byteWriterPreallocEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableByteWriterPrealloc === true);
+}
+
 class ByteWriter {
-  constructor() {
-    this.buf = new Uint8Array(256);
+  constructor(capacity = 256) {
+    const size = Number.isFinite(capacity) && capacity > 256 ? Math.ceil(capacity) : 256;
+    this.buf = new Uint8Array(size);
     this.len = 0;
+  }
+  reset(capacity = 256) {
+    this.len = 0;
+    const size = Number.isFinite(capacity) && capacity > 0 ? Math.ceil(capacity) : 0;
+    if (size > this.buf.length) this.buf = new Uint8Array(size);
+    return this;
   }
   ensure(n) {
     if (this.len + n <= this.buf.length) return;
@@ -280,6 +291,9 @@ class ByteWriter {
   }
   finish() {
     return this.buf.slice(0, this.len);
+  }
+  finishView() {
+    return this.buf.subarray(0, this.len);
   }
 }
 
@@ -1657,6 +1671,35 @@ export function createWasmKernel(api, options = {}) {
     return frameCounter;
   }
 
+  function estimateFrameCapacity(tree, opCount, fullNodeCount = 0, styleCount = 0, textCount = 0) {
+    const last = tree && Number.isFinite(tree.lastInputBytes) ? tree.lastInputBytes : 0;
+    const fromLast = last > 0 ? Math.ceil(last * 1.1) : 0;
+    const fromOps = opCount > 0 ? opCount * 96 + 256 : 0;
+    const fromFull = fullNodeCount > 0 ? fullNodeCount * 48 + styleCount * 128 + textCount * 128 + 256 : 0;
+    return Math.max(256, fromLast, fromOps, fromFull);
+  }
+
+  function acquireFrameWriter(tree, estimate, detail) {
+    if (!byteWriterPreallocEnabled()) return new ByteWriter();
+    const capacity = Math.max(256, Number.isFinite(estimate) ? estimate : 256);
+    let writer = tree.encodeWriter;
+    if (writer === null) {
+      writer = new ByteWriter(capacity);
+      tree.encodeWriter = writer;
+      if (detail) detail.byteWriterNewCalls = (detail.byteWriterNewCalls || 0) + 1;
+    } else {
+      writer.reset(capacity);
+      if (detail) detail.byteWriterReuseCalls = (detail.byteWriterReuseCalls || 0) + 1;
+    }
+    return writer;
+  }
+
+  function finishFrameBytes(writer, detail) {
+    if (!byteWriterPreallocEnabled()) return writer.finish();
+    if (detail) detail.byteWriterViewFinishes = (detail.byteWriterViewFinishes || 0) + 1;
+    return writer.finishView();
+  }
+
   function createTreeState(key) {
     return {
       key,
@@ -1679,6 +1722,8 @@ export function createWasmKernel(api, options = {}) {
       lastLines: new Map(),
       initialized: false,
       lastViewport: null,
+      encodeWriter: null,
+      lastInputBytes: 0,
     };
   }
 
@@ -2069,7 +2114,7 @@ export function createWasmKernel(api, options = {}) {
       if (node.parent == null) roots.push(prepared.record.id);
     }
     const frameId = nextFrameId();
-    const w = new ByteWriter();
+    const w = acquireFrameWriter(tree, estimateFrameCapacity(tree, 0, nodes.length, usedStyles.size, usedTexts.size), detail);
     const typedStyle = isTypedCompiledStyleEnabled();
     const headerFlags = (Number(frameOptions.flags) || 0)
       | (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0)
@@ -2098,7 +2143,8 @@ export function createWasmKernel(api, options = {}) {
         w.varint(mark.templateId);
       }
     }
-    const bytes = w.finish();
+    const bytes = finishFrameBytes(w, detail);
+    if (tree) tree.lastInputBytes = bytes.length;
     if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
     return {
       bytes,
@@ -2912,7 +2958,7 @@ export function createWasmKernel(api, options = {}) {
     const buildDelta = () => {
       const started = detail ? now() : 0;
       const frameId = nextFrameId();
-      const w = new ByteWriter();
+      const w = acquireFrameWriter(tree, estimateFrameCapacity(tree, ops.length), detail);
       const typedStyle = isTypedCompiledStyleEnabled();
       const deltaFlags = (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0)
         | (typedStyle ? FRAME_TYPED_STYLE : 0);
@@ -2961,7 +3007,8 @@ export function createWasmKernel(api, options = {}) {
           throw new Error("[typora-kernel-v2] unsupported delta op " + op.op);
         }
       }
-      const bytes = w.finish();
+      const bytes = finishFrameBytes(w, detail);
+      tree.lastInputBytes = bytes.length;
       if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
       return { bytes, frameId };
     };
