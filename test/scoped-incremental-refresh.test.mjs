@@ -1180,3 +1180,580 @@ test("Active-A absolute 根级浮层：局部 append/remove 与 fullCollect orac
   assert.deepEqual(local.appearView, oracle.appearView);
   assert.deepEqual(local.hideView, oracle.hideView);
 });
+
+// ---------------------------------------------------------------------------
+// Active-B：scope 内同父连续新可见子树批量插入（__typoraDisableScopedMissingVisibleBatch 回退整 scope）
+// ---------------------------------------------------------------------------
+function insertElementAt(parent, node, at) {
+  const kids = parent._children;
+  const index = at == null ? kids.length : at;
+  kids.splice(index, 0, node);
+  const ck = parent.childNodes;
+  if (Array.isArray(ck)) {
+    let seen = 0;
+    let target = ck.length;
+    for (let i = 0; i < ck.length; i += 1) {
+      if (ck[i] && ck[i].nodeType === 1) {
+        if (seen === index) { target = i; break; }
+        seen += 1;
+      }
+    }
+    ck.splice(target, 0, node);
+  }
+  node.parentElement = parent;
+}
+function addBatchElement(h, parent, options = {}) {
+  const style = { ...BASE, ...FONT_STYLE, ...(options.style || {}) };
+  const layout = { ...(options.layout || { x: 0, y: 0, w: 60, h: 20 }) };
+  const node = {
+    nodeType: 1, tagName: options.tag || "DIV", className: options.className || "",
+    layout, childNodes: [], _children: [], _computed: style, parentElement: null
+  };
+  h.styles.set(node, style);
+  if (options.text != null) {
+    const text = String(options.text);
+    const textNode = { nodeType: 3, textContent: text, parentElement: node };
+    node.childNodes.push(textNode);
+    node._textNode = textNode;
+    if (text) {
+      const len = Array.from(text).length;
+      node.lines = [{ start: 0, end: len, text, x: layout.x, baseline: layout.y + 14, width: len * 8 }];
+    }
+  }
+  if (parent) insertElementAt(parent, node, options.at);
+  return node;
+}
+function addOwnTextLine(h, node, text) {
+  const textNode = { nodeType: 3, textContent: text, parentElement: node };
+  node.childNodes.push(textNode);
+  node._textNode = textNode;
+  const len = Array.from(text).length;
+  node.lines = [{ start: 0, end: len, text, x: node.layout.x, baseline: node.layout.y + 14, width: len * 8 }];
+  return textNode;
+}
+function batchFrameOptions(h, roots, extra = {}) {
+  return {
+    layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+    layoutScopes: [h.scope], layoutSourceNodes: roots.slice(),
+    ...extra
+  };
+}
+function redrawAfterBatch(h) {
+  return redrawView(h);
+}
+function makeDeployHarness() {
+  const h = makeHarness();
+  const bottom = addBatchElement(h, h.scope, {
+    layout: { x: 90, y: 10, w: 100, h: 60 },
+    style: { backgroundColor: "rgb(12, 13, 14)" }
+  });
+  const existing = addBatchElement(h, bottom, {
+    layout: { x: 92, y: 12, w: 20, h: 10 },
+    style: { backgroundColor: "rgb(20, 21, 22)" }
+  });
+  const elixir = addBatchElement(h, h.scope, {
+    tag: "I", layout: { x: 10, y: 60, w: 120, h: 8 },
+    style: { backgroundColor: "rgb(40, 50, 60)" }
+  });
+  const elixirSpan = addBatchElement(h, elixir, {
+    tag: "SPAN", layout: { x: 10, y: 60, w: 120, h: 8 },
+    style: { backgroundColor: "rgb(45, 55, 65)" }
+  });
+  h.bottom = bottom; h.bottomExisting = existing;
+  h.elixir = elixir; h.elixirSpan = elixirSpan;
+  h.painter.paint(h.root, { treeDirty: false });
+  markPaintSource(elixir);
+  h.painter.paint(h.root, { treeDirty: true, paintSources: [elixir] });
+  markPaintSource(elixir);
+  h.painter.paint(h.root, { treeDirty: true, paintSources: [elixir] });
+  return h;
+}
+function appendDeployHint(h, options = {}) {
+  const hint = addBatchElement(h, h.bottom, {
+    tag: "DIV", className: "deploy-hint",
+    layout: options.layout || { x: 100, y: 20, w: 80, h: 22 },
+    style: {
+      position: "absolute", zIndex: 0, transform: "translateX(-50%)",
+      backgroundColor: "rgb(240, 200, 40)", ...(options.style || {})
+    },
+    at: options.at
+  });
+  const span = addBatchElement(h, hint, {
+    tag: "SPAN", text: options.spanText || "GO",
+    layout: { x: 100, y: 20, w: 30, h: 22 },
+    style: { backgroundColor: "rgb(200, 200, 200)" }
+  });
+  const b = addBatchElement(h, hint, {
+    tag: "B", text: options.bText || "NOW",
+    layout: { x: 130, y: 20, w: 40, h: 22 },
+    style: { backgroundColor: "rgb(210, 210, 210)" }
+  });
+  return { hint, span, b };
+}
+function deployFrameBase(h, added, extra = {}) {
+  setNodeStyle(h, h.elixirSpan, { backgroundColor: "rgb(60, 70, 80)" });
+  markPaintSource(h.elixir);
+  markPaintSource(h.root);
+  markPaintSource(added.hint);
+  return batchFrameOptions(h, [added.hint], {
+    paintSources: [h.elixir, h.root, added.hint],
+    ...extra
+  });
+}
+test("Active-B 出现路径：deploy-hint 形态同父末尾绝对子树局部批量插入，保留 live/段缓存且与 fullCollect oracle 一致", () => {
+  delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  const run = (mode) => {
+    const h = makeDeployHarness();
+    const added = appendDeployHint(h);
+    const opts = deployFrameBase(h, added);
+    if (mode === "full") opts.layoutSourceNodes = [added.hint, h.root]; // 强制 fullCollect oracle
+    if (mode === "off") globalThis.__typoraDisableScopedMissingVisibleBatch = true;
+    let frame;
+    try {
+      frame = h.painter.paint(h.root, opts);
+      const view = redrawAfterBatch(h);
+      markPaintSource(h.elixir);
+      const next = h.painter.paint(h.root, { treeDirty: true, paintSources: [h.elixir] });
+      return { frame, view, next };
+    } finally {
+      delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+    }
+  };
+  const local = run("on");
+  const off = run("off");
+  const oracle = run("full");
+  assert.ok(local.frame.liveCount >= 1, "局部批量路径保留 scope 内 paint live");
+  assert.equal(off.frame.liveCount, 0, "开关置位回退整 scope recollectScopes（live=0）");
+  assert.equal(oracle.frame.liveCount, 0, "强制 fullCollect oracle live=0");
+  assert.equal(local.frame.items, oracle.frame.items);
+  assert.equal(local.frame.texts, oracle.frame.texts);
+  assert.equal(off.frame.items, oracle.frame.items);
+  assert.equal(off.frame.texts, oracle.frame.texts);
+  assert.ok(local.frame.runHits >= 1, "不相关静态段继续命中");
+  assert.ok(local.next.liveCount >= 1);
+  assert.equal(local.next.runBuilds, 0, "插入后无变化帧应 0 重建");
+  assert.equal(local.next.items, oracle.frame.items);
+  assert.equal(local.next.texts, oracle.frame.texts);
+  assert.deepEqual(local.view, oracle.view, "局部批量插入与 fullCollect 的 items/绘制序列/几何/内容 oracle 一致");
+  assert.deepEqual(off.view, oracle.view, "回退整 scope 与 fullCollect oracle 一致");
+  assert.ok(globalThis.__typoraDisableScopedMissingVisibleBatch === undefined);
+});
+
+function warmBatchSource(h, source) {
+  h.painter.paint(h.root, { treeDirty: false });
+  markPaintSource(source);
+  h.painter.paint(h.root, { treeDirty: true, paintSources: [source] });
+  markPaintSource(source);
+  return h.painter.paint(h.root, { treeDirty: true, paintSources: [source] });
+}
+function makeBatchHarness(prepare) {
+  const h = makeHarness();
+  const elixir = addBatchElement(h, h.scope, {
+    tag: "I", layout: { x: 10, y: 62, w: 120, h: 8 },
+    style: { backgroundColor: "rgb(40, 50, 60)" }
+  });
+  h.elixir = elixir;
+  if (prepare) prepare(h);
+  h.steady = warmBatchSource(h, elixir);
+  return h;
+}
+function localBatchOptions(h, roots, extra = {}) {
+  markPaintSource(h.elixir);
+  const sources = [h.elixir];
+  for (const r of roots) { markPaintSource(r); sources.push(r); }
+  return {
+    layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+    layoutScopes: [h.scope], layoutSourceNodes: roots.slice(),
+    paintSources: sources, ...extra
+  };
+}
+function runBatchPair(setup, drive) {
+  const run = (full) => {
+    delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+    const h = setup();
+    const spec = drive(h) || {};
+    const roots = spec.roots || [];
+    let opts = spec.options || localBatchOptions(h, roots);
+    if (full) opts = { ...opts, layoutSourceNodes: (opts.layoutSourceNodes || []).concat([h.root]) };
+    let frame;
+    try {
+      frame = h.painter.paint(h.root, opts);
+    } finally {
+      delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+    }
+    const view = redrawView(h);
+    return { h, frame, view };
+  };
+  return { local: run(false), oracle: run(true) };
+}
+function assertBatchPairMatches(label, local, oracle) {
+  assert.equal(local.frame.items, oracle.frame.items, label + " items 一致");
+  assert.equal(local.frame.texts, oracle.frame.texts, label + " texts 一致");
+  assert.deepEqual(local.view, oracle.view, label + " 与 fullCollect oracle 一致");
+}
+test("Active-B 槽位 oracle：同父连续 flow 多根 / negativeZ / normalZ 插入与 parent textPass 位置均与 fullCollect 一致", () => {
+  delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  // a) parent 有自身文字 + 既有 negativeZ 子项（textPass 存在），在 flow 子项之间批量插入两个连续 flow 根
+  {
+    const prepare = (h) => {
+      const P = addBatchElement(h, h.scope, {
+        layout: { x: 20, y: 44, w: 160, h: 26 },
+        style: { backgroundColor: "rgb(15, 25, 35)" }
+      });
+      addOwnTextLine(h, P, "P");
+      const ng = addBatchElement(h, P, {
+        tag: "SPAN", text: "NG", layout: { x: 22, y: 46, w: 18, h: 10 },
+        style: { position: "relative", zIndex: -1, backgroundColor: "rgb(30, 40, 50)" }
+      });
+      h.P = P; h.ng = ng;
+      h.f1 = addBatchElement(h, P, { text: "F1", layout: { x: 44, y: 46, w: 24, h: 10 }, style: { backgroundColor: "rgb(35, 45, 55)" } });
+      h.f2 = addBatchElement(h, P, { text: "F2", layout: { x: 96, y: 46, w: 24, h: 10 }, style: { backgroundColor: "rgb(36, 46, 56)" } });
+    };
+    const drive = (h) => {
+      const r1 = addBatchElement(h, h.P, { text: "R1", at: 2, layout: { x: 70, y: 46, w: 12, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      const r2 = addBatchElement(h, h.P, { text: "R2", at: 3, layout: { x: 82, y: 46, w: 12, h: 10 }, style: { backgroundColor: "rgb(61, 71, 81)" } });
+      return { roots: [r1, r2] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 1, "flow 多根局部批量 live 保持");
+    assertBatchPairMatches("flow 多根/parent textPass", local, oracle);
+  }
+  // b) 向已有 negativeZ 子项 + textPass 的 parent 插入新的 negativeZ 根（位于既有负 z 与 textPass 之间）
+  {
+    const prepare = (h) => {
+      const P = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 160, h: 26 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      addOwnTextLine(h, P, "P");
+      h.P = P;
+      h.ng = addBatchElement(h, P, { tag: "SPAN", text: "NG", layout: { x: 22, y: 46, w: 18, h: 10 }, style: { position: "relative", zIndex: -10, backgroundColor: "rgb(30, 40, 50)" } });
+      h.f1 = addBatchElement(h, P, { text: "F1", layout: { x: 70, y: 46, w: 24, h: 10 }, style: { backgroundColor: "rgb(35, 45, 55)" } });
+    };
+    const drive = (h) => {
+      const rz = addBatchElement(h, h.P, { tag: "SPAN", text: "RZ", at: 1, layout: { x: 44, y: 46, w: 18, h: 10 }, style: { position: "relative", zIndex: -5, backgroundColor: "rgb(50, 60, 70)" } });
+      return { roots: [rz] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 1, "negativeZ 局部插入 live 保持");
+    assertBatchPairMatches("negativeZ/textPass", local, oracle);
+  }
+  // c) 同父连续 normalZ 多根按 z 稳定顺序插入既有定位子项之间
+  {
+    const prepare = (h) => {
+      const P = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 160, h: 26 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      h.P = P;
+      h.n0 = addBatchElement(h, P, { text: "N0", layout: { x: 22, y: 46, w: 18, h: 10 }, style: { position: "relative", zIndex: 0, backgroundColor: "rgb(30, 40, 50)" } });
+      h.n10 = addBatchElement(h, P, { text: "N10", layout: { x: 100, y: 46, w: 24, h: 10 }, style: { position: "relative", zIndex: 10, backgroundColor: "rgb(35, 45, 55)" } });
+    };
+    const drive = (h) => {
+      const rb = addBatchElement(h, h.P, { text: "B", at: 1, layout: { x: 50, y: 46, w: 16, h: 10 }, style: { position: "relative", zIndex: 5, backgroundColor: "rgb(60, 70, 80)" } });
+      const rc = addBatchElement(h, h.P, { text: "C", at: 2, layout: { x: 70, y: 46, w: 16, h: 10 }, style: { position: "relative", zIndex: 6, backgroundColor: "rgb(61, 71, 81)" } });
+      return { roots: [rb, rc] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 1, "normalZ 多根局部插入 live 保持");
+    assertBatchPairMatches("normalZ 稳定序", local, oracle);
+  }
+});
+
+test("Active-B 结构负例：跨父 / 多 scope missing / 非连续兄弟 / 已有后代 item 均回退整 scope recollectScopes 且不 clearRuns", () => {
+  delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  // 1) 跨父：同一帧两个新可见根分属两个已有 item 的 parent
+  {
+    const prepare = (h) => {
+      h.P1 = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 60, h: 20 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      h.P2 = addBatchElement(h, h.scope, { layout: { x: 100, y: 44, w: 60, h: 20 }, style: { backgroundColor: "rgb(16, 26, 36)" } });
+      h.e1 = addBatchElement(h, h.P1, { layout: { x: 22, y: 46, w: 16, h: 10 }, style: { backgroundColor: "rgb(25, 35, 45)" } });
+      h.e2 = addBatchElement(h, h.P2, { layout: { x: 102, y: 46, w: 16, h: 10 }, style: { backgroundColor: "rgb(26, 36, 46)" } });
+    };
+    const drive = (h) => {
+      const r1 = addBatchElement(h, h.P1, { text: "A", layout: { x: 44, y: 46, w: 14, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      const r2 = addBatchElement(h, h.P2, { text: "B", layout: { x: 124, y: 46, w: 14, h: 10 }, style: { backgroundColor: "rgb(61, 71, 81)" } });
+      return { roots: [r1, r2] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "跨父必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1, "回退 recollectScopes 不应清空全部静态段");
+    assertBatchPairMatches("跨父", local, oracle);
+  }
+  // 2) 多 scope 同时出现 missing visible
+  {
+    const prepare = (h) => {
+      h.scope2 = addBatchElement(h, h.root, {
+        layout: { x: 0, y: 220, w: 120, h: 40 },
+        style: { position: "fixed", backgroundColor: "rgb(22, 32, 42)" }
+      });
+      h.scope2Child = addBatchElement(h, h.scope2, { layout: { x: 4, y: 224, w: 20, h: 10 }, style: { backgroundColor: "rgb(32, 42, 52)" } });
+    };
+    const drive = (h) => {
+      const r1 = addBatchElement(h, h.scope, { text: "S1", at: 0, layout: { x: 4, y: 4, w: 20, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      const r2 = addBatchElement(h, h.scope2, { text: "S2", at: 1, layout: { x: 40, y: 224, w: 20, h: 10 }, style: { backgroundColor: "rgb(61, 71, 81)" } });
+      return { roots: [r1, r2], options: localBatchOptions(h, [r1, r2], { layoutScopes: [h.scope, h.scope2] }) };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "多 scope missing 必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("多 scope", local, oracle);
+  }
+  // 3) 同父新根非连续（中间隔着既有可见 item 子项）
+  {
+    const prepare = (h) => {
+      h.P = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 120, h: 24 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      h.mid = addBatchElement(h, h.P, { text: "MID", layout: { x: 66, y: 46, w: 20, h: 10 }, style: { backgroundColor: "rgb(25, 35, 45)" } });
+    };
+    const drive = (h) => {
+      const r1 = addBatchElement(h, h.P, { text: "A", at: 0, layout: { x: 22, y: 46, w: 16, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      const r2 = addBatchElement(h, h.P, { text: "B", at: 2, layout: { x: 94, y: 46, w: 16, h: 10 }, style: { backgroundColor: "rgb(61, 71, 81)" } });
+      return { roots: [r1, r2] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "非连续新根必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("非连续兄弟", local, oracle);
+  }
+  // 4) 新子树的既有后代已有 item（隐藏 wrapper 变可见，内部 child 之前已有 item）
+  {
+    const prepare = (h) => {
+      h.wrap = addBatchElement(h, h.scope, {
+        layout: { x: 20, y: 46, w: 60, h: 20 },
+        style: { visibility: "hidden", backgroundColor: "rgb(15, 25, 35)" }
+      });
+      h.inner = addBatchElement(h, h.wrap, {
+        text: "IN", layout: { x: 22, y: 48, w: 30, h: 12 },
+        style: { visibility: "visible", backgroundColor: "rgb(25, 35, 45)" }
+      });
+    };
+    const drive = (h) => {
+      setNodeStyle(h, h.wrap, { visibility: "visible" });
+      return { roots: [h.wrap] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "含既有后代 item 的新根必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("已有后代 item", local, oracle);
+  }
+});
+
+test("Active-B 可见性/几何/布局源负例：隐藏/零盒/opacity0 根、layoutSource 在子树外、既有 item 几何/content 变化均回退整 scope", () => {
+  delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  // 1) 新根 display:none / 零尺寸 / opacity:0
+  for (const kind of ["hidden", "zero", "opacity"]) {
+    const drive = (h) => {
+      const style = kind === "hidden" ? { display: "none" } : (kind === "opacity" ? { opacity: "0" } : {});
+      const layout = kind === "zero" ? { x: 30, y: 46, w: 0, h: 0 } : { x: 30, y: 46, w: 40, h: 10 };
+      const r = addBatchElement(h, h.scope, { text: "INV", layout, style: { ...style, backgroundColor: "rgb(60, 70, 80)" } });
+      return { roots: [r] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(), drive);
+    assert.equal(local.frame.liveCount, 0, kind + " 根不得局部批量");
+    assert.ok(local.frame.runHits >= 1, kind + " 回退 recollectScopes 不 clearRuns");
+    assertBatchPairMatches(kind + " 根", local, oracle);
+  }
+  // 2) layoutSourceNodes 位于 batch 子树之外（既有可见项）
+  {
+    const drive = (h) => {
+      const r = addBatchElement(h, h.scope, { text: "NEW", layout: { x: 30, y: 46, w: 40, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      const options = localBatchOptions(h, [r], { layoutSourceNodes: [h.label] });
+      return { roots: [r], options };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(), drive);
+    assert.equal(local.frame.liveCount, 0, "layoutSource 在子树外必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("layoutSource 子树外", local, oracle);
+  }
+  // 3) 既有 scope item 几何变化 + 新可见根
+  {
+    const drive = (h) => {
+      const r = addBatchElement(h, h.scope, { text: "NEW", layout: { x: 30, y: 46, w: 40, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      h.s1.layout = { x: 110, y: 16, w: 44, h: 22 };
+      return { roots: [r] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(), drive);
+    assert.equal(local.frame.liveCount, 0, "既有 item 几何变化必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("既有几何变化", local, oracle);
+  }
+  // 4) 既有 scope item content 变化 + 新可见根
+  {
+    const drive = (h) => {
+      const r = addBatchElement(h, h.scope, { text: "NEW", layout: { x: 30, y: 46, w: 40, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      h.s1.contentLayout = { x: 101, y: 10, w: 40, h: 20 };
+      return { roots: [r] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(), drive);
+    assert.equal(local.frame.liveCount, 0, "既有 item content 变化必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("既有 content 变化", local, oracle);
+  }
+  // 5) parent 从非 composite 跨过 ownComposite 门槛（absolute+transform 子元素 1→3）：parentItem.fixedGroup 会改变，必须回退
+  {
+    const prepare = (h) => {
+      h.P = addBatchElement(h, h.scope, {
+        layout: { x: 20, y: 44, w: 120, h: 26 },
+        style: { position: "absolute", transform: "translateX(-50%)", backgroundColor: "rgb(15, 25, 35)" }
+      });
+      h.e1 = addBatchElement(h, h.P, { text: "E1", layout: { x: 24, y: 46, w: 24, h: 10 }, style: { backgroundColor: "rgb(25, 35, 45)" } });
+    };
+    const drive = (h) => {
+      const r1 = addBatchElement(h, h.P, { text: "A", layout: { x: 52, y: 46, w: 18, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      const r2 = addBatchElement(h, h.P, { text: "B", layout: { x: 74, y: 46, w: 18, h: 10 }, style: { backgroundColor: "rgb(61, 71, 81)" } });
+      return { roots: [r1, r2] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "parent ownComposite/fixedGroup 改变必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("parent ownComposite 门槛", local, oracle);
+  }
+  // 6) 计划通过但 collect 校验失败（新根含 opacity:0 可见性口径缺失子项）：回滚索引并回退整 scope，不留半同步 ghost
+  {
+    const drive = (h) => {
+      const r = addBatchElement(h, h.scope, { text: "ROOT", layout: { x: 30, y: 46, w: 80, h: 20 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      const ok = addBatchElement(h, r, { text: "OK", layout: { x: 32, y: 48, w: 24, h: 12 }, style: { backgroundColor: "rgb(70, 80, 90)" } });
+      const ghost = addBatchElement(h, r, { text: "GH", layout: { x: 60, y: 48, w: 24, h: 12 }, style: { opacity: "0", backgroundColor: "rgb(80, 90, 100)" } });
+      h.batchRollbackNodes = { r, ok, ghost };
+      return { roots: [r] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(), drive);
+    assert.equal(local.frame.liveCount, 0, "collect 后校验失败必须回滚并回退整 scope");
+    assert.ok(local.frame.runHits >= 1, "回滚回退 recollectScopes 不清空全部静态段");
+    assertBatchPairMatches("collect 校验失败回滚", local, oracle);
+    // 回滚后索引无幽灵：后续无变化帧继续命中且 item/text 数稳定
+    markPaintSource(local.h.elixir);
+    const next = local.h.painter.paint(local.h.root, { treeDirty: true, paintSources: [local.h.elixir] });
+    assert.equal(next.items, oracle.frame.items);
+    assert.equal(next.texts, oracle.frame.texts);
+    markPaintSource(local.h.elixir);
+    const next2 = local.h.painter.paint(local.h.root, { treeDirty: true, paintSources: [local.h.elixir] });
+    assert.equal(next2.runBuilds, 0, "回滚后无变化帧应缓存命中（无半同步/幽灵）");
+    assert.equal(next2.items, oracle.frame.items);
+    assert.equal(next2.texts, oracle.frame.texts);
+  }
+});
+
+test("Active-B 样式/歧义负例：parent/祖先 style 变化、rootExternalStyleChanged、新增负 z 无 textPass、跨 textPass 边界与开关置位均回退", () => {
+  delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  // 1) parent style 变化（root 纯绘制 sweep 场景）：不得用旧 parent 上下文批量收新子树
+  {
+    const prepare = (h) => {
+      h.P = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 100, h: 24 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      h.e1 = addBatchElement(h, h.P, { text: "E1", layout: { x: 22, y: 46, w: 24, h: 10 }, style: { backgroundColor: "rgb(25, 35, 45)" } });
+    };
+    const drive = (h) => {
+      const r = addBatchElement(h, h.P, { text: "NEW", layout: { x: 60, y: 46, w: 30, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      setNodeStyle(h, h.P, { backgroundColor: "rgb(99, 88, 77)" });
+      markPaintSource(h.root);
+      const options = localBatchOptions(h, [r], { paintSources: [h.elixir, h.root, r] });
+      return { roots: [r], options };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "parent style 变化必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("parent style 变化", local, oracle);
+  }
+  // 2) 祖先（scope 内 wrapper）style 变化
+  {
+    const prepare = (h) => {
+      h.W = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 120, h: 28 }, style: { backgroundColor: "rgb(14, 24, 34)" } });
+      h.P = addBatchElement(h, h.W, { layout: { x: 22, y: 46, w: 100, h: 22 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      h.e1 = addBatchElement(h, h.P, { text: "E1", layout: { x: 24, y: 48, w: 24, h: 10 }, style: { backgroundColor: "rgb(25, 35, 45)" } });
+    };
+    const drive = (h) => {
+      const r = addBatchElement(h, h.P, { text: "NEW", layout: { x: 64, y: 48, w: 30, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      setNodeStyle(h, h.W, { backgroundColor: "rgb(88, 77, 66)" });
+      markPaintSource(h.root);
+      const options = localBatchOptions(h, [r], { paintSources: [h.elixir, h.root, r] });
+      return { roots: [r], options };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "祖先 style 变化必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("祖先 style 变化", local, oracle);
+  }
+  // 3) scope 外 item 真实样式变化（rootStyleSource 扫描）：走既有 fullCollect 保护
+  {
+    const drive = (h) => {
+      const r = addBatchElement(h, h.scope, { text: "NEW", layout: { x: 30, y: 46, w: 40, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      setNodeStyle(h, h.active, { backgroundColor: "rgb(200, 0, 0)" });
+      markPaintSource(h.root);
+      const options = localBatchOptions(h, [r], { paintSources: [h.elixir, h.root, r] });
+      return { roots: [r], options };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(), drive);
+    assert.equal(local.frame.liveCount, 0, "外部真实样式变化必须回退");
+    assert.equal(local.frame.runHits, 0, "既有 rootExternalStyleChanged 守卫应走 fullCollect（清段重建）");
+    assertBatchPairMatches("rootExternalStyleChanged", local, oracle);
+  }
+  // 4) 新增 negativeZ 根会新建 parent textPass（parent 有自身文字但此前无 negativeZ 子项）
+  {
+    const prepare = (h) => {
+      h.P = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 120, h: 24 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      addOwnTextLine(h, h.P, "PT");
+      h.f1 = addBatchElement(h, h.P, { text: "F1", layout: { x: 46, y: 46, w: 24, h: 10 }, style: { backgroundColor: "rgb(25, 35, 45)" } });
+    };
+    const drive = (h) => {
+      const rz = addBatchElement(h, h.P, { tag: "SPAN", text: "RZ", at: 0, layout: { x: 22, y: 46, w: 18, h: 10 }, style: { position: "relative", zIndex: -1, backgroundColor: "rgb(60, 70, 80)" } });
+      return { roots: [rz] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "新增 negativeZ 会新建 parent textPass 必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("新建 parent textPass", local, oracle);
+  }
+  // 5) 新根跨 parent textPass 边界（negativeZ -> flow）
+  {
+    const prepare = (h) => {
+      h.P = addBatchElement(h, h.scope, { layout: { x: 20, y: 44, w: 140, h: 26 }, style: { backgroundColor: "rgb(15, 25, 35)" } });
+      addOwnTextLine(h, h.P, "PT");
+      h.ng = addBatchElement(h, h.P, { text: "NG", layout: { x: 22, y: 46, w: 18, h: 10 }, style: { position: "relative", zIndex: -10, backgroundColor: "rgb(25, 35, 45)" } });
+      h.f1 = addBatchElement(h, h.P, { text: "F1", layout: { x: 100, y: 46, w: 24, h: 10 }, style: { backgroundColor: "rgb(26, 36, 46)" } });
+    };
+    const drive = (h) => {
+      const rNeg = addBatchElement(h, h.P, { text: "RN", at: 1, layout: { x: 44, y: 46, w: 18, h: 10 }, style: { position: "relative", zIndex: -5, backgroundColor: "rgb(60, 70, 80)" } });
+      const rFlow = addBatchElement(h, h.P, { text: "RF", at: 2, layout: { x: 66, y: 46, w: 18, h: 10 }, style: { backgroundColor: "rgb(61, 71, 81)" } });
+      return { roots: [rNeg, rFlow] };
+    };
+    const { local, oracle } = runBatchPair(() => makeBatchHarness(prepare), drive);
+    assert.equal(local.frame.liveCount, 0, "跨 parent textPass 边界必须回退整 scope");
+    assert.ok(local.frame.runHits >= 1);
+    assertBatchPairMatches("跨 textPass 边界", local, oracle);
+  }
+  // 6) 回退开关 __typoraDisableScopedMissingVisibleBatch=true 完全回整 scope recollectScopes
+  {
+    const drive = (h) => {
+      const r = addBatchElement(h, h.scope, { text: "SW", layout: { x: 30, y: 46, w: 40, h: 10 }, style: { backgroundColor: "rgb(60, 70, 80)" } });
+      return { roots: [r] };
+    };
+    const setup = () => makeBatchHarness();
+    const hOff = setup();
+    const specOff = drive(hOff);
+    markPaintSource(hOff.elixir);
+    const offOptions = localBatchOptions(hOff, specOff.roots);
+    globalThis.__typoraDisableScopedMissingVisibleBatch = true;
+    let offFrame;
+    try {
+      offFrame = hOff.painter.paint(hOff.root, offOptions);
+    } finally {
+      delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+    }
+    const offView = redrawView(hOff);
+    const oracle = runBatchPair(setup, drive).oracle;
+    assert.equal(offFrame.liveCount, 0, "开关置位必须回退整 scope（live=0）");
+    assert.ok(offFrame.runHits >= 1, "回退整 scope 复用未受影响静态段");
+    assert.equal(offFrame.items, oracle.frame.items);
+    assert.equal(offFrame.texts, oracle.frame.texts);
+    assert.deepEqual(offView, oracle.view, "开关置位回退结果与 fullCollect oracle 一致");
+  }
+});
