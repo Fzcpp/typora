@@ -1134,6 +1134,250 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return maxX >= -96 && minX <= viewport.width + 96 && maxY >= -96 && minY <= viewport.height + 96;
     };
 
+    // ---- Active-A：固定浮层出现/消失的严格局部生命周期（回退开关 __typoraDisableOverlayLocalRefresh） ----
+    // 仅处理 root 直属、fixed/absolute、全新子树且绘制序仍在最后的单浮层；任意歧义回退 fullCollect。
+    const overlayLocalRefreshEnabled = () => globalThis.__typoraDisableOverlayLocalRefresh !== true;
+    const nodeInsideSubtree = (node, subtreeRoot) => {
+      let cursor = node && node.nodeType === 3 ? node.parentElement : node;
+      while (cursor) {
+        if (cursor === subtreeRoot) return true;
+        cursor = cursor.parentElement;
+      }
+      return false;
+    };
+    const subtreeElementNodes = (subtreeRoot) => {
+      const set = new Set();
+      if (!subtreeRoot) return set;
+      const stack = [subtreeRoot];
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node) continue;
+        if (isElement(node)) set.add(node);
+        for (const kid of node._children || node.children || []) stack.push(kid);
+      }
+      return set;
+    };
+    const topRootChildOfNode = (node) => {
+      let el = node && node.nodeType === 3 ? node.parentElement : node;
+      if (!el || !isElement(el)) return null;
+      while (el && el.parentElement && el.parentElement !== root) el = el.parentElement;
+      return el && el.parentElement === root ? el : null;
+    };
+    const overlayVisibleBox = (node) => {
+      if (!node || node.nodeType !== 1) return null;
+      const style = styleOfNode(node);
+      if (String(style.display || "block").trim() === "none") return null;
+      if (String(style.visibility || "visible").trim() === "hidden") return null;
+      if (!(opacityOf(style) > 0)) return null;
+      const box = boxOf(node);
+      if (!box || !(box[2] > 0) || !(box[3] > 0)) return null;
+      return { style, box };
+    };
+    // 与 collect(root) 传给 root 子节点的参数同口径：局部收浮层子树时沿用 root 的 world/clips/color/opacity/group/chain。
+    const rootChildCollectContext = () => {
+      let rootStyle = styleOfNode(root);
+      if (!rootStyle.color) rootStyle = { ...rootStyle, color: "#000" };
+      const geometry = boxOf(root);
+      if (!geometry) return null;
+      let world = worldOf(rootStyle, geometry, IDENTITY);
+      const sticky = stickyTranslationOf(root);
+      if (sticky.x || sticky.y) world = compose(world, [1, 0, 0, 1, sticky.x, sticky.y]);
+      const ownOpacity = opacityOf(rootStyle);
+      const groupOpacity = ownOpacity;
+      let chain = EMPTY_CHAIN;
+      if (ownOpacity < 1) chain = [...chain, { kind: "opacity", key: root, value: groupOpacity }];
+      const rootMask = maskDescriptorOf(root, rootStyle, geometry, world);
+      if (rootMask) chain = [...chain, { kind: "mask", key: root, mask: rootMask }];
+      const clipX = String(rootStyle.overflowX || rootStyle.overflow || "visible").trim().toLowerCase();
+      const clipY = String(rootStyle.overflowY || rootStyle.overflow || "visible").trim().toLowerCase();
+      const clipsOverflow = /^(hidden|clip|auto|scroll|overlay)$/.test(clipX)
+        || /^(hidden|clip|auto|scroll|overlay)$/.test(clipY);
+      const clipPathChain = !!rootStyle.clipPath && rootStyle.clipPath !== "none"
+        && globalThis.__typoraDisableClipPathChain !== true
+        && globalThis.__typoraDisableCssEffects !== true;
+      const ownClip = clipsOverflow ? { rect: geometry, style: rootStyle, world }
+        : (clipPathChain ? { rect: geometry, style: rootStyle, world, clipPathOnly: true } : null);
+      const clips = ownClip ? [ownClip] : [];
+      const position = String(rootStyle.position || "").trim().toLowerCase();
+      const ownFixed = position === "fixed";
+      const rootElementChildren = (root._children || root.children || []).filter(isElement).length;
+      const ownComposite = position === "absolute"
+        && rootStyle.transform != null && String(rootStyle.transform).trim() !== ""
+        && String(rootStyle.transform).trim() !== "none"
+        && rootElementChildren >= 2;
+      return {
+        clips,
+        color: rootStyle.color,
+        opacity: groupOpacity,
+        world: scrollWorld(world, root, rootStyle),
+        group: ownFixed || ownComposite ? root : null,
+        chain
+      };
+    };
+    const rollbackOverlayCollect = (addedItems) => {
+      if (!Array.isArray(addedItems)) return;
+      for (const item of addedItems) {
+        if (!item) continue;
+        if (itemByNode.get(item.node) === item) itemByNode.delete(item.node);
+        if (textByItem.has(item)) textByItem.delete(item);
+        rangeWatch.delete(item);
+      }
+    };
+    // 出现路径：只从 missing source 推断全新 root 直属浮层；其他 missing 节点（如 scope 内新节点）不改既有 R1 路径。
+    const planOverlayAppend = (tracked, layoutSourceNodes, scopes) => {
+      if (!overlayLocalRefreshEnabled()) return { mode: "none" };
+      if (!Array.isArray(tracked) || !Array.isArray(layoutSourceNodes)) return { mode: "none" };
+      const missing = [];
+      const seen = new Set();
+      const noteMissing = (node) => {
+        if (!node || seen.has(node)) return;
+        seen.add(node);
+        missing.push(node);
+      };
+      for (const node of tracked) {
+        if (!node) continue;
+        if (!isElement(node)) {
+          if (node.nodeType !== 3) continue;
+          const el = node.parentElement;
+          if (el && !itemByNode.has(el)) noteMissing(node);
+          continue;
+        }
+        if (!(node._paintSource || node._styleAffectedSource)) continue;
+        let attached = node;
+        while (attached && attached !== root) attached = attached.parentElement;
+        if (attached !== root) continue;
+        if (!itemByNode.has(node)) noteMissing(node);
+      }
+      for (const node of layoutSourceNodes) {
+        if (!node) continue;
+        const el = node.nodeType === 3 ? node.parentElement : node;
+        if (el && !itemByNode.has(el)) noteMissing(node);
+      }
+      if (!missing.length) return { mode: "none" };
+      const candidateMap = new Map();
+      let sawOverlayCandidate = false;
+      for (const node of missing) {
+        const top = topRootChildOfNode(node);
+        if (!top || itemByNode.has(top)) continue;
+        const style = styleOfNode(top);
+        const position = String(style.position || "").trim().toLowerCase();
+        if (position !== "fixed" && position !== "absolute") continue;
+        sawOverlayCandidate = true;
+        let list = candidateMap.get(top);
+        if (!list) { list = []; candidateMap.set(top, list); }
+        list.push(node);
+      }
+      if (!sawOverlayCandidate) return { mode: "none" };
+      if (candidateMap.size !== 1) return { mode: "invalid" }; // 多浮层/多个 root 候选
+      const rootNode = candidateMap.keys().next().value;
+      for (const node of missing) {
+        if (!nodeInsideSubtree(node, rootNode)) return { mode: "invalid" }; // 有候选外缺失源
+      }
+      if (!Array.isArray(scopes) || scopes.length !== 0) return { mode: "invalid" };
+      for (const node of layoutSourceNodes) {
+        if (node && !nodeInsideSubtree(node, rootNode)) return { mode: "invalid" }; // 外部布局源变化
+      }
+      if (rootNode.nodeType !== 1 || rootNode.parentElement !== root) return { mode: "invalid" };
+      const visible = overlayVisibleBox(rootNode);
+      if (!visible) return { mode: "invalid" }; // 不得把无 item 的隐藏/零盒当可跳过
+      const style = visible.style;
+      const position = String(style.position || "").trim().toLowerCase();
+      if (position !== "fixed" && position !== "absolute") return { mode: "invalid" };
+      const subtree = subtreeElementNodes(rootNode);
+      for (const element of subtree) {
+        if (itemByNode.has(element)) return { mode: "invalid" }; // 已有后代 item
+      }
+      const rootKids = root._children || root.children || [];
+      const rootIndex = rootKids.indexOf(rootNode);
+      if (rootIndex < 0) return { mode: "invalid" };
+      // 末尾：候选之后不能有会产出 item 的兄弟（隐藏/opacity:0 节点和空白文本不参与绘制）
+      for (let index = rootIndex + 1; index < rootKids.length; index += 1) {
+        const sibling = rootKids[index];
+        if (!sibling) continue;
+        if (sibling.nodeType === 3) {
+          if (String(sibling.textContent || sibling.nodeValue || "").trim() !== "") return { mode: "invalid" };
+          continue;
+        }
+        if (isElement(sibling) && overlayVisibleBox(sibling)) return { mode: "invalid" }; // 非末尾插入
+      }
+      // 叠放序：负 z 禁用；显式 z-index 仅当按 root normalZ 排序仍落在最后（如 toast z80 > 现有 20/1/0）才允许追加到末尾。
+      const candidateZ = zValue(style);
+      if (candidateZ < 0) return { mode: "invalid" };
+      for (const element of subtree) {
+        if (element === rootNode) continue;
+        const elementStyle = styleOfNode(element);
+        if (elementStyle && isPositioned(elementStyle) && zValue(elementStyle) !== 0) return { mode: "invalid" };
+      }
+      for (const item of items) {
+        if (!item || !item.node) continue;
+        const top = topRootChildOfNode(item.node);
+        if (!top || top === rootNode || top.parentElement !== root) continue;
+        const topStyle = item.node === top ? item.style : styleOfNode(top);
+        if (!isPositioned(topStyle)) continue;
+        const topZ = zValue(topStyle);
+        if (topZ < 0) return { mode: "invalid" }; // 现有 root 负 z 牵涉层序，交回 fullCollect
+        if (topZ > candidateZ) return { mode: "invalid" };
+        if (topZ === candidateZ && rootKids.indexOf(top) > rootIndex) return { mode: "invalid" };
+      }
+      if (layoutSourceNodes.some((node) => node === root)) return { mode: "invalid" };
+      return { mode: "append", rootNode, style, box: visible.box };
+    };
+    // 消失路径：单个已确认 root 直属 fixed/absolute 子树真删除/display(visibility/opacity) 隐藏；无 textPass
+    const planOverlayRemoval = (scopes, layoutSourceNodes) => {
+      if (!overlayLocalRefreshEnabled()) return null;
+      const roots = [];
+      const rootKids = root._children || root.children || [];
+      for (const item of items) {
+        if (!item || !item.node || item._textPassOnly) continue;
+        if (!isElement(item.node)) continue;
+        if (!(item._domParent === root || item.node.parentElement === root)) continue;
+        const parent = item.node.parentElement;
+        if (parent != null && parent !== root) continue; // 跨父 reparent 不走局部摘除
+        const oldStyle = item.style || {};
+        const oldPosition = String(oldStyle.position || "").trim().toLowerCase();
+        if (oldPosition !== "fixed" && oldPosition !== "absolute") continue;
+        let gone = false;
+        if (parent == null) {
+          if (rootKids.indexOf(item.node) >= 0) continue; // 仅清父指针但仍挂在 root 子表：交回 fullCollect
+          gone = true;
+        } else if (rootKids.indexOf(item.node) < 0) {
+          gone = true;
+        } else {
+          const nextStyle = styleOfNode(item.node);
+          const nextPosition = String(nextStyle.position || "").trim().toLowerCase();
+          if (nextPosition !== oldPosition) continue; // 定位语义变化交回 fullCollect
+          if (String(nextStyle.display || "block").trim() === "none"
+            || String(nextStyle.visibility || "visible").trim() === "hidden"
+            || !(opacityOf(nextStyle) > 0)) gone = true;
+        }
+        if (gone) roots.push(item);
+      }
+      if (roots.length !== 1) return null; // 多浮层同时消失/无候选仍回退现有路径
+      const rootItem = roots[0];
+      const rootNode = rootItem.node;
+      const subtree = subtreeElementNodes(rootNode);
+      const removed = new Set();
+      for (const item of items) {
+        if (!item || !item.node) continue;
+        if (subtree.has(item.node) || nodeInsideSubtree(item.node, rootNode)) removed.add(item);
+      }
+      if (!removed.has(rootItem)) return null;
+      for (const item of removed) {
+        if (item._textPass || item._textPassOnly) return null; // textPass 子树回退 fullCollect
+      }
+      if (Array.isArray(scopes)) {
+        for (const scope of scopes) {
+          if (!scope || !nodeInsideSubtree(scope, rootNode)) return null;
+        }
+      }
+      if (Array.isArray(layoutSourceNodes)) {
+        for (const node of layoutSourceNodes) {
+          if (node && !nodeInsideSubtree(node, rootNode)) return null;
+        }
+      }
+      return { rootItem, rootNode, removed, subtree };
+    };
+
     /**
      * 祖先的累计世界矩阵与透明度。
      *
@@ -1559,13 +1803,23 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (deltaGuard) deltaScopeGuardNeedsFull = true;
         return null;
       }
+      const overlayRemoval = deltaGuard ? planOverlayRemoval(scopes, layoutSourceNodes) : null;
+      const overlayAppendPlan = deltaGuard ? planOverlayAppend(tracked, layoutSourceNodes, scopes) : { mode: "none" };
+      if (deltaGuard && (overlayAppendPlan.mode === "invalid"
+        || (overlayRemoval && overlayAppendPlan.mode !== "none"))) {
+        deltaScopeGuardNeedsFull = true;
+        return null;
+      }
+      const overlayAppend = overlayAppendPlan.mode === "append" ? overlayAppendPlan : null;
       const probeAttachStart = probe ? performance.now() : 0;
-      if (items.some((item) => !isAttachedToRootNode(item.node))) {
+      if (items.some((item) => !isAttachedToRootNode(item.node)
+        && !(overlayRemoval && overlayRemoval.removed.has(item)))) {
         if (deltaGuard) deltaScopeGuardNeedsFull = true;
         return null;
       }
       if (deltaGuard) {
         for (const item of items) {
+          if (overlayRemoval && overlayRemoval.removed.has(item)) continue;
           if (item && !domStructureMatches(item)) deltaStructureMismatches.push(item);
         }
         if (deltaStructureMismatches.length && !syncDomOrderIfPreserved()) {
@@ -1576,7 +1830,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
       const probeAttachEnd = probe ? performance.now() : 0;
       incLayoutSet.clear();
-      for (const node of layoutSourceNodes) if (node) incLayoutSet.add(node);
+      for (const node of layoutSourceNodes) {
+        if (!node) continue;
+        if (overlayRemoval && nodeInsideSubtree(node, overlayRemoval.rootNode)) continue;
+        if (overlayAppend && nodeInsideSubtree(node, overlayAppend.rootNode)) continue;
+        incLayoutSet.add(node);
+      }
       if (deltaGuard && incLayoutSet.has(root)) {
         deltaScopeGuardNeedsFull = true;
         return null;
@@ -1584,6 +1843,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       incScopeSet.clear();
       incScopeRecords.length = 0;
       for (const scope of scopes) {
+        if (overlayRemoval && scope && nodeInsideSubtree(scope, overlayRemoval.rootNode)) continue;
         if (!scope || scope === root) {
           if (deltaGuard) deltaScopeGuardNeedsFull = true;
           return null;
@@ -1606,6 +1866,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
         for (const item of items) {
           if (!item || !item.node) continue;
+          if (overlayRemoval && overlayRemoval.removed.has(item)) continue;
           const currentStyle = styleOfNode(item.node);
           if (!sameDisplayPosition(item.style, currentStyle)
             || !sameVisibility(item.style, currentStyle)) {
@@ -1643,6 +1904,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             return null;
           }
         }
+        if ((overlayRemoval || overlayAppend) && deltaRootExternalStyleChanged) {
+          deltaScopeGuardNeedsFull = true;
+          return null;
+        }
       }
       for (const node of incLayoutSet) {
         if (!isUnderScope(node)) {
@@ -1664,6 +1929,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
       }
       for (const scope of scopes) {
+        if (overlayRemoval && nodeInsideSubtree(scope, overlayRemoval.rootNode)) continue;
         const existing = [];
         let missingVisible = 0;
         const stack = incScopeStack;
@@ -1693,6 +1959,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       incPaintOwners.length = 0;
       for (const node of tracked) {
         if (!node) continue;
+        if (overlayRemoval && nodeInsideSubtree(node, overlayRemoval.rootNode)) continue;
+        if (overlayAppend && nodeInsideSubtree(node, overlayAppend.rootNode)) continue;
         if (incLayoutSet.has(node)) continue;
         if (deltaGuard && node === root) {
           // root 只剩纯样式/绘制标记时由全项 style sweep 刷新受影响 item；真带 layout
@@ -1758,6 +2026,41 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         incPaintItems.push(item);
         incPaintTextOnly.push(textOnly);
         incPaintOwners.push(owner);
+      }
+      // 出现路径：全部守卫通过后才真正收集浮层子树（临时数组，失败回滚并回退 fullCollect）。
+      let overlayAdded = null;
+      if (overlayAppend) {
+        const context = rootChildCollectContext();
+        let addedItems = null;
+        let addedPlan = null;
+        if (context) {
+          const outerItems = items;
+          const outerPlan = textPlan;
+          items = [];
+          textPlan = [];
+          try {
+            collect(overlayAppend.rootNode, context.clips, false, true, context.color, context.opacity, context.world, context.group, context.chain);
+            addedItems = items;
+            addedPlan = textPlan;
+          } finally {
+            items = outerItems;
+            textPlan = outerPlan;
+          }
+          let ok = addedItems.length > 0; // 不得把无 item 当可跳过
+          for (const item of addedItems) {
+            if (item._textPass || item._textPassOnly) { ok = false; break; }
+          }
+          if (!ok) {
+            rollbackOverlayCollect(addedItems);
+            addedItems = null;
+            addedPlan = null;
+          }
+        }
+        if (!addedItems) {
+          if (deltaGuard) deltaScopeGuardNeedsFull = true;
+          return null;
+        }
+        overlayAdded = { items: addedItems, plan: addedPlan };
       }
       incLastSourceByScope.clear();
       for (let i = 0; i < incPaintOwners.length; i += 1) {
@@ -1874,6 +2177,40 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
       }
       const probeRefreshMs = probe ? performance.now() : 0;
+      // 消失路径：摘除整棵固定浮层子树的 items/索引/文字计划/rangeWatch，并丢弃相关 run。
+      if (overlayRemoval) {
+        let write = 0;
+        for (let index = 0; index < items.length; index += 1) {
+          const item = items[index];
+          if (overlayRemoval.removed.has(item)) continue;
+          items[write] = item;
+          write += 1;
+        }
+        items.length = write;
+        for (const item of overlayRemoval.removed) {
+          if (itemByNode.get(item.node) === item) itemByNode.delete(item.node);
+          const text = textByItem.get(item);
+          if (text) {
+            textByItem.delete(item);
+            const at = textPlan.indexOf(text);
+            if (at >= 0) textPlan.splice(at, 1);
+          }
+          rangeWatch.delete(item);
+        }
+        dropRunsContaining(overlayRemoval.removed);
+      }
+      // 出现路径：items/textPlan 末尾按 root 子节点顺序追加，失效同组静态段。
+      if (overlayAdded) {
+        const addedSet = new Set(overlayAdded.items);
+        const groups = new Set();
+        for (const item of overlayAdded.items) groups.add(item.fixedGroup);
+        const existingSameGroup = new Set();
+        for (const item of items) if (groups.has(item.fixedGroup)) existingSameGroup.add(item);
+        if (existingSameGroup.size) dropRunsContaining(existingSameGroup);
+        dropRunsContaining(addedSet);
+        for (const entry of overlayAdded.plan) textPlan.push(entry);
+        for (const item of overlayAdded.items) items.push(item);
+      }
       const sameLive = incLive.size === previousLiveItems.length && previousLiveItems.every((item) => incLive.has(item));
       if (!sameLive && incLive.size) dropRunsContaining(incLive);
       if (incStaticChanged.size) dropRunsContaining(incStaticChanged);
