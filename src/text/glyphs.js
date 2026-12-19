@@ -52,6 +52,39 @@ export function glyphSdfConfig() {
   return null;
 }
 
+/** R3 字形计划缓存：SDF 配置的稳定签名（配置变化必须让缓存失效）。 */
+export function glyphSdfConfigSignature() {
+  const raw = globalThis.__typoraGlyphSDF;
+  if (raw === undefined) return "default";
+  if (raw === null) return "null";
+  if (typeof raw === "object") {
+    try {
+      if (Array.isArray(raw)) return "arr:" + JSON.stringify(raw);
+      const keys = Object.keys(raw).sort();
+      const norm = {};
+      for (const key of keys) norm[key] = raw[key];
+      return "obj:" + JSON.stringify(norm);
+    } catch { return "obj:unserializable"; }
+  }
+  return typeof raw + ":" + String(raw);
+}
+
+/** R3 字形计划缓存：当前字体度量版本（与 boot/measure 的 metricsRev 同源）。 */
+export function glyphPlanMetricsRev() {
+  const controller = globalThis.__typoraV2MetricsRevision;
+  if (controller && typeof controller === "object" && controller.metricsRev != null) {
+    const rev = Number(controller.metricsRev);
+    if (Number.isFinite(rev) && rev >= 0) return Math.trunc(rev) >>> 0;
+  }
+  const direct = Number(globalThis.__typoraMetricsRev);
+  return Number.isFinite(direct) && direct >= 0 ? Math.trunc(direct) >>> 0 : 0;
+}
+
+const glyphPlanProbeOf = () => {
+  const probe = globalThis.__typoraGlyphPlanProbe;
+  return probe && typeof probe === "object" ? probe : null;
+};
+
 /** 彩色 emoji 不能用单通道 SDF（否则会被染成单色剪影），整段回退位图路径。 */
 export function glyphSdfTextEligible(text) {
   for (const ch of String(text || "")) {
@@ -213,6 +246,7 @@ const BUCKETS = 4;
  */
 let goldenLines = null;
 let goldenAdvances = null;
+let goldenRev = 0;
 
 /**
  * 注入判定出图的真值表（Chrome 的逐字符 advance 与真实基线）。
@@ -222,6 +256,7 @@ let goldenAdvances = null;
  */
 export function setGoldenDoc(doc) {
   if (!doc) return;
+  goldenRev += 1;
   goldenLines = [];
   goldenAdvances = new Map();
   for (const node of doc.nodes || []) {
@@ -580,6 +615,7 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
 
   const cells = new Map();
   const metricCache = new Map();
+  const lineQuadCache = new Map();
   const widthCache = new Map();
   // 图集内容的版本号：新增 cell 或清空重来都 +1。绘制端靠它决定要不要重传纹理
   // （2048² 的 RGBA 是 16MB，每次重绘都传一遍比画一遍还贵）。
@@ -803,9 +839,39 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
    * 可能不同源（#93），只缩放步进会让字形小一号。
    * 后一种情况下用 Chrome 的整行宽度做残差重分配，行尾不会越走越偏。
    */
+  // R3：行贴块完整键（输入 + 行坐标 + 配置/版本/真值表代数）；reset 时清空，
+  // 位图/SDF 核心各自独立缓存，同一核心内 cell 的 uv 只会随 reset 变化。
+  const lineQuadKeyOf = (line) => {
+    const starts = Array.isArray(line.starts) ? line.starts.join(",") : "";
+    const val = (v) => (v == null ? "" : v);
+    return val(line.start) + ":" + val(line.end) + ":" + val(line.text) + ":"
+      + val(line.x) + ":" + val(line.baseline) + ":" + val(line.width) + ":"
+      + val(line.trueBaseline) + ":" + val(line.baselineIsHalf) + ":" + val(line.quantizedBaseline) + ":" + starts;
+  };
   const lineQuads = (font, letterSpacing, line, fill, stroke, variant = NORMAL_VARIANT, options = null) => {
     const v = variant || NORMAL_VARIANT;
     const useSdf = isSdf && !stroke;
+    const probe = glyphPlanProbeOf();
+    const t0 = probe ? nowMs() : 0;
+    const cacheEnabled = globalThis.__typoraDisableGlyphPlanCache !== true;
+    let cacheKey = null;
+    if (probe) probe.lineQuadsCalls = (probe.lineQuadsCalls || 0) + 1;
+    if (cacheEnabled) {
+      const strokeKey = stroke ? Number(stroke.width) + "|" + String(stroke.color) : "";
+      cacheKey = (isSdf ? "sdf" : "bmp") + "\u0001" + font + "\u0001" + (letterSpacing || "") + "\u0001" + (v.key || "")
+        + "\u0001" + String(fill) + "\u0001" + strokeKey + "\u0001" + (isSdf ? glyphSdfConfigSignature() : "")
+        + "\u0001" + glyphPlanMetricsRev() + "\u0001" + goldenRev + "\u0001" + lineQuadKeyOf(line);
+      const hit = lineQuadCache.get(cacheKey);
+      if (hit) {
+        if (probe) {
+          probe.lineQuadsHits = (probe.lineQuadsHits || 0) + 1;
+          probe.lineQuadsMs = +((Number(probe.lineQuadsMs) || 0) + (nowMs() - t0)).toFixed(3);
+        }
+        return hit;
+      }
+    } else if (probe) {
+      probe.lineQuadsBypass = (probe.lineQuadsBypass || 0) + 1;
+    }
     const sdfCfg = useSdf ? (glyphSdfConfig() || {}) : null;
     const sdfBias = useSdf ? sdfBiasOfFont(font, sdfCfg) : 0;
     let sdfTint = null;
@@ -936,7 +1002,14 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
       }
       x += advance;
     }
-    return { quads, measured, target, scale };
+    const result = { quads, measured, target, scale };
+    if (cacheKey) {
+      if (lineQuadCache.size >= 4096) lineQuadCache.clear();
+      lineQuadCache.set(cacheKey, result);
+      if (probe) probe.lineQuadsMisses = (probe.lineQuadsMisses || 0) + 1;
+    }
+    if (probe) probe.lineQuadsMs = +((Number(probe.lineQuadsMs) || 0) + (nowMs() - t0)).toFixed(3);
+    return result;
   };  /**
    * 溢出截断：返回能放进 maxWidth 的最长前缀 + 省略号。
    * 断行是布局内核的事（T3），这里只处理「nowrap + ellipsis」与 line-clamp 这一种截断。
@@ -956,6 +1029,7 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
 
   /** 清空图集重来：颜色进缓存键后 cell 数会成倍增长，溢出后要有一次重新光栅化的机会。 */
   const reset = () => {
+    lineQuadCache.clear();
     // 上次真的溢出过、且还有增长空间：先把画布/缓冲翻倍，否则清空后下一帧还会溢出，
     // 变成每帧重新光栅化（图集越大越贵）。
     if (isSdf) {
