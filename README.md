@@ -124,7 +124,7 @@ node tools/container-check.mjs                             # @container 查询�
 node tools/multicol-check.mjs                              # 多列布局双侧平衡分发对拍
 node tools/stress-check.mjs --count 400 --backdrop --anim --text --rounds 2
 node tools/layer-check.mjs                                   # 图层 vs 直接绘制逐像素
-node tools/layout-replay.mjs --compare <before.wasm>          # 皇战真实 delta 回放，输出逐请求等价 + 分位
+node tools/layout-replay.mjs --compare <before.wasm>          # 皇战真实 LK2 帧回放，输出逐帧等价 + 分位（旧 JSON payload 拒绝）
 
 # 小游戏
 node tools/wx-smoke.mjs sheep-sheep
