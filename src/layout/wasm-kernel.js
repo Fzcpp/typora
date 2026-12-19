@@ -650,6 +650,7 @@ function resolveNewStyleSchemaSlow(source, rawKeys) {
       keySet: new Set(defined),
       keyFragments: defined.map((key) => JSON.stringify(key)),
       entries: [],
+      lastHit: null,
     };
     if (byLength === undefined) {
       byLength = [];
@@ -736,14 +737,73 @@ function readNewStyleValues(source, schema) {
   return { values, primitive };
 }
 
+function styleSigLastHitEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableStyleSigLastHit === true);
+}
+
+// A1：J3 new 内容候选增加 per-schema last-hit 指针复用；命中前仍逐值严格相等校验，
+// 命中/未命中计数口径不变；开关置位回退纯线性扫描。
+function pushNewStyleEntry(schema, values, signature) {
+  const cacheEntries = schema.entries;
+  if (cacheEntries.length >= NEW_STYLE_CONTENT_MAX) {
+    const evicted = cacheEntries.shift();
+    if (evicted !== undefined && schema.lastHit === evicted) schema.lastHit = null;
+  }
+  const entry = { values, signature };
+  cacheEntries.push(entry);
+  schema.lastHit = entry;
+  rememberStyleSignatureMeta(signature, schema, values);
+}
+
+function styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKeys, values, primitive, needsReread) {
+  if (needsReread) {
+    if (newStyleLastSchema === schema) newStyleLastSchema = null;
+    schema = resolveNewStyleSchemaSlow(source, rawKeys);
+    const read = readNewStyleValues(source, schema);
+    values = read.values;
+    primitive = read.primitive;
+  }
+  const keyCount = schema.sortedKeys.length;
+  if (detail) {
+    detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keyCount;
+    detail.styleSigPairsEncoded = (detail.styleSigPairsEncoded || 0) + keyCount;
+  }
+  const signature = buildNewStyleSignature(values, schema);
+  if (primitive) pushNewStyleEntry(schema, values, signature);
+  return finishStyleSig(detail, deep, deepStarted, signature, "new");
+}
+
 function styleSignatureNew(source, detail, deep, deepStarted) {
   const rawKeys = Object.keys(source);
   if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
-  let schema = newStyleSchemaFor(source, rawKeys);
+  const schema = newStyleSchemaFor(source, rawKeys);
   const keys = schema.sortedKeys;
   const entries = schema.entries;
+  const useLastHit = styleSigLastHitEnabled();
+  const lastHit = schema.lastHit !== undefined ? schema.lastHit : null;
+  if (useLastHit && lastHit !== null) {
+    if (detail) detail.styleSigLastHitChecks = (detail.styleSigLastHitChecks || 0) + 1;
+    const stored = lastHit.values;
+    let same = true;
+    for (let index = 0; index < keys.length; index += 1) {
+      if (source[keys[index]] !== stored[index]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) {
+      if (detail) {
+        detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keys.length;
+        detail.styleSigContentHits = (detail.styleSigContentHits || 0) + 1;
+        detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + keys.length;
+        detail.styleSigLastHitHits = (detail.styleSigLastHitHits || 0) + 1;
+      }
+      return finishStyleSig(detail, deep, deepStarted, lastHit.signature, "new");
+    }
+  }
   for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
     const entry = entries[entryIndex];
+    if (useLastHit && entry === lastHit) continue;
     const stored = entry.values;
     let same = true;
     for (let index = 0; index < keys.length; index += 1) {
@@ -753,6 +813,7 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
       }
     }
     if (!same) continue;
+    schema.lastHit = entry;
     if (detail) {
       detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keys.length;
       detail.styleSigContentHits = (detail.styleSigContentHits || 0) + 1;
@@ -760,27 +821,11 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
     }
     return finishStyleSig(detail, deep, deepStarted, entry.signature, "new");
   }
-  let read = readNewStyleValues(source, schema);
+  const read = readNewStyleValues(source, schema);
   if (read === null) {
-    if (newStyleLastSchema === schema) newStyleLastSchema = null;
-    schema = resolveNewStyleSchemaSlow(source, rawKeys);
-    read = readNewStyleValues(source, schema);
+    return styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKeys, null, false, true);
   }
-  const values = read.values;
-  const primitive = read.primitive;
-  const keyCount = schema.sortedKeys.length;
-  if (detail) {
-    detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keyCount;
-    detail.styleSigPairsEncoded = (detail.styleSigPairsEncoded || 0) + keyCount;
-  }
-  const signature = buildNewStyleSignature(values, schema);
-  if (primitive) {
-    const cacheEntries = schema.entries;
-    if (cacheEntries.length >= NEW_STYLE_CONTENT_MAX) cacheEntries.shift();
-    cacheEntries.push({ values, signature });
-    rememberStyleSignatureMeta(signature, schema, values);
-  }
-  return finishStyleSig(detail, deep, deepStarted, signature, "new");
+  return styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKeys, read.values, read.primitive, false);
 }
 
 export function styleSignature(style, detail = null, scope = "") {

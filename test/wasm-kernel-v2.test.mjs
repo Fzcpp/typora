@@ -2522,6 +2522,77 @@ test('J3：new 样式签名内容缓存与原地 mutate 失效、JSON 转义及 
     resetGlobals();
   }
 });
+test('A1：__typoraDisableStyleSigLastHit 回退线性扫描且 wire 逐字节一致，last-hit 复用有牙', async () => {
+  const VP = { width: 800, height: 600 };
+  const run = async (disabled, deep) => {
+    resetGlobals();
+    if (disabled) globalThis.__typoraDisableStyleSigLastHit = true;
+    else delete globalThis.__typoraDisableStyleSigLastHit;
+    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildHudTree();
+    kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: 'a1_hash_index' });
+    const dup1 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A1DUP1'));
+    const dup2 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A1DUP2'));
+    const dup3 = el('div', { fontSize: '16px', lineHeight: '24px' }, [], textOf('A1DUP3'));
+    tree.hud.children.push(dup1, dup2, dup3);
+    const deltaReq = buildRequest(tree.body, VP, measureOptions);
+    const detail = {};
+    kernel.layoutDelta({ tree: 'a1_hash_index', viewport: VP, reset: false, remove: [], upsert: deltaReq.nodes }, detail);
+    return { frames, detail };
+  };
+  try {
+    const disabled = await run(true, false);
+    const enabled = await run(false, false);
+    const disabledDeep = await run(true, true);
+    const enabledDeep = await run(false, true);
+    const runs = [disabled, enabled, disabledDeep, enabledDeep];
+    const labels = ['disabled', 'enabled', 'disabledDeep', 'enabledDeep'];
+    for (let r = 0; r < runs.length; r += 1) {
+      assert.equal(runs[r].frames.length, runs[0].frames.length, labels[r] + ' wire 帧数一致');
+    }
+    for (let f = 0; f < runs[0].frames.length; f += 1) {
+      for (let r = 1; r < runs.length; r += 1) {
+        assert.ok(runs[r].frames[f].input.equals(runs[0].frames[f].input), labels[r] + ' 输入帧 ' + f + ' 逐字节一致');
+        assert.ok(runs[r].frames[f].output.equals(runs[0].frames[f].output), labels[r] + ' 输出帧 ' + f + ' 逐字节一致');
+      }
+    }
+    assert.equal(disabled.detail.opsPrepDeep, undefined, 'deep off 不标记');
+    assert.equal(disabledDeep.detail.opsPrepDeep, true);
+    assert.equal(enabledDeep.detail.opsPrepDeep, true);
+    assert.equal(disabledDeep.detail.styleSigLastHitChecks || 0, 0, '回退开关关闭 last-hit 复用');
+    assert.equal(disabledDeep.detail.styleSigLastHitHits || 0, 0, '回退开关不产生 last-hit 命中');
+    assert.ok(enabledDeep.detail.styleSigLastHitChecks > 0, '默认路径执行 last-hit 候选校验：' + enabledDeep.detail.styleSigLastHitChecks);
+    assert.ok(enabledDeep.detail.styleSigLastHitHits <= enabledDeep.detail.styleSigLastHitChecks, 'last-hit 命中数不超过校验数');
+    assert.equal(enabledDeep.detail.styleSigNewCalls, disabledDeep.detail.styleSigNewCalls, 'new 路径调用次数不变');
+    assert.equal(enabledDeep.detail.styleSigNewBuilds, disabledDeep.detail.styleSigNewBuilds, 'new 路径解析计数口径不变');
+    assert.equal(enabledDeep.detail.styleSigPairsTotal, disabledDeep.detail.styleSigPairsTotal, 'pairsTotal 口径不变');
+    assert.equal(enabledDeep.detail.styleSigContentHits, disabledDeep.detail.styleSigContentHits, '内容命中次数与线性扫描一致');
+    assert.equal(enabledDeep.detail.opsTotal, disabledDeep.detail.opsTotal, 'op 总数不变');
+  } finally {
+    delete globalThis.__typoraDisableStyleSigLastHit;
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    resetGlobals();
+  }
+});
+
 test('E1：ByteWriter 预分配/复用/finishView 与 __typoraDisableByteWriterPrealloc 回退 wire 逐字节一致且确实生效', async () => {
   const VP = { width: 800, height: 600 };
   const run = async (disabled) => {
