@@ -358,12 +358,8 @@ function uintOf(value) {
 
 const STYLE_SIGNATURE_CACHE = new WeakMap();
 const EMPTY_STYLE_SIGNATURE = "[]";
-export function styleSignature(style, detail = null, scope = "") {
-  const deep = opsPrepDeepActive(detail);
-  const deepStarted = deep ? now() : 0;
-  if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
-  const source = style && typeof style === "object" ? style : null;
-  if (!source) return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
+
+function styleSignatureBaseline(source, detail, deep, deepStarted, scope) {
   const cached = STYLE_SIGNATURE_CACHE.get(source);
   if (cached !== undefined) {
     if (detail) detail.styleSigCacheHits = (detail.styleSigCacheHits || 0) + 1;
@@ -391,6 +387,207 @@ export function styleSignature(style, detail = null, scope = "") {
   STYLE_SIGNATURE_CACHE.set(source, signature);
   if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
   return finishStyleSig(detail, deep, deepStarted, signature, scope);
+}
+
+function newNodeStyleSigCacheEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableNewNodeStyleSigCache === true);
+}
+
+// J3：new 节点样式签名的预索引 schema + 内容候选缓存（按 schema 候选逐值 Object.is）。
+// 仅原始值（null/string/number/boolean）进入跨对象缓存，命中前逐值精确校验，
+// 原地 mutate 会失效重建；非原始值不进入新缓存。schema/内容缓存均有界。
+// 计数口径：styleSigBuilds 保持与基线 WeakMap miss 对齐（每次 new 解析 +1），
+// 内容候选命中由新增 styleSigContentHits 记录；pairsTotal 保持基线计数，
+// 实际编码/复用键对由 styleSigPairsEncoded/styleSigPairsReused 记录。
+const NEW_STYLE_SCHEMA_ORDER = [];
+const NEW_STYLE_SCHEMA_BY_LENGTH = new Map();
+const NEW_STYLE_SCHEMA_MAX = 64;
+const NEW_STYLE_CONTENT_MAX = 64;
+let newStyleLastSchema = null;
+
+function sameStringArray(a, b) {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
+function sameStyleKeySet(schema, rawKeys) {
+  if (schema.sortedKeys.length !== rawKeys.length) return false;
+  const keySet = schema.keySet;
+  for (let index = 0; index < rawKeys.length; index += 1) {
+    if (!keySet.has(rawKeys[index])) return false;
+  }
+  return true;
+}
+
+function resolveNewStyleSchemaSlow(source, rawKeys) {
+  const defined = [];
+  for (let index = 0; index < rawKeys.length; index += 1) {
+    const key = rawKeys[index];
+    if (source[key] !== undefined) defined.push(key);
+  }
+  defined.sort();
+  let byLength = NEW_STYLE_SCHEMA_BY_LENGTH.get(defined.length);
+  let schema = null;
+  if (byLength !== undefined) {
+    for (let index = 0; index < byLength.length; index += 1) {
+      if (sameStringArray(byLength[index].sortedKeys, defined)) {
+        schema = byLength[index];
+        break;
+      }
+    }
+  }
+  if (schema === null) {
+    schema = {
+      rawKeys: null,
+      sortedKeys: defined,
+      keySet: new Set(defined),
+      keyFragments: defined.map((key) => JSON.stringify(key)),
+      entries: [],
+    };
+    if (byLength === undefined) {
+      byLength = [];
+      NEW_STYLE_SCHEMA_BY_LENGTH.set(defined.length, byLength);
+    }
+    if (NEW_STYLE_SCHEMA_ORDER.length >= NEW_STYLE_SCHEMA_MAX) {
+      const evicted = NEW_STYLE_SCHEMA_ORDER.shift();
+      const evictedBucket = NEW_STYLE_SCHEMA_BY_LENGTH.get(evicted.sortedKeys.length);
+      if (evictedBucket !== undefined) {
+        const at = evictedBucket.indexOf(evicted);
+        if (at >= 0) evictedBucket.splice(at, 1);
+        if (evictedBucket.length === 0) NEW_STYLE_SCHEMA_BY_LENGTH.delete(evicted.sortedKeys.length);
+      }
+    }
+    byLength.push(schema);
+    NEW_STYLE_SCHEMA_ORDER.push(schema);
+  }
+  if (defined.length === rawKeys.length) {
+    schema.rawKeys = rawKeys;
+    newStyleLastSchema = schema;
+  }
+  return schema;
+}
+
+function newStyleSchemaFor(source, rawKeys) {
+  const last = newStyleLastSchema;
+  if (last !== null) {
+    if (last.rawKeys !== null && sameStringArray(rawKeys, last.rawKeys)) return last;
+    if (sameStyleKeySet(last, rawKeys)) return last;
+  }
+  const byLength = NEW_STYLE_SCHEMA_BY_LENGTH.get(rawKeys.length);
+  if (byLength !== undefined) {
+    for (let index = 0; index < byLength.length; index += 1) {
+      const schema = byLength[index];
+      if (sameStyleKeySet(schema, rawKeys)) {
+        schema.rawKeys = rawKeys;
+        newStyleLastSchema = schema;
+        return schema;
+      }
+    }
+  }
+  return resolveNewStyleSchemaSlow(source, rawKeys);
+}
+
+function jsonStyleEncodedString(encoded) {
+  for (let index = 2; index < encoded.length; index += 1) {
+    const code = encoded.charCodeAt(index);
+    if (code < 32 || code === 34 || code === 92 || (code >= 0xD800 && code <= 0xDFFF)) {
+      return JSON.stringify(encoded);
+    }
+  }
+  return '"' + encoded + '"';
+}
+
+function buildNewStyleSignature(values, schema) {
+  const keyFragments = schema.keyFragments;
+  let out = "[";
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index];
+    let encoded;
+    if (value === null) encoded = '"null"';
+    else if (typeof value === "string") encoded = jsonStyleEncodedString("s:" + value);
+    else if (typeof value === "number") encoded = '"n:' + (Number.isFinite(value) ? String(value) : "null") + '"';
+    else if (typeof value === "boolean") encoded = value ? '"b:1"' : '"b:0"';
+    else encoded = JSON.stringify("other:" + String(value));
+    if (index > 0) out += ",";
+    out += "[" + keyFragments[index] + "," + encoded + "]";
+  }
+  return out + "]";
+}
+
+function readNewStyleValues(source, schema) {
+  const keys = schema.sortedKeys;
+  const values = new Array(keys.length);
+  let primitive = true;
+  for (let index = 0; index < keys.length; index += 1) {
+    const value = source[keys[index]];
+    if (value === undefined) return null;
+    values[index] = value;
+    if (value !== null && typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
+      primitive = false;
+    }
+  }
+  return { values, primitive };
+}
+
+function styleSignatureNew(source, detail, deep, deepStarted) {
+  const rawKeys = Object.keys(source);
+  if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
+  let schema = newStyleSchemaFor(source, rawKeys);
+  const keys = schema.sortedKeys;
+  const entries = schema.entries;
+  for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+    const entry = entries[entryIndex];
+    const stored = entry.values;
+    let same = true;
+    for (let index = 0; index < keys.length; index += 1) {
+      if (source[keys[index]] !== stored[index]) {
+        same = false;
+        break;
+      }
+    }
+    if (!same) continue;
+    if (detail) {
+      detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keys.length;
+      detail.styleSigContentHits = (detail.styleSigContentHits || 0) + 1;
+      detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + keys.length;
+    }
+    return finishStyleSig(detail, deep, deepStarted, entry.signature, "new");
+  }
+  let read = readNewStyleValues(source, schema);
+  if (read === null) {
+    if (newStyleLastSchema === schema) newStyleLastSchema = null;
+    schema = resolveNewStyleSchemaSlow(source, rawKeys);
+    read = readNewStyleValues(source, schema);
+  }
+  const values = read.values;
+  const primitive = read.primitive;
+  const keyCount = schema.sortedKeys.length;
+  if (detail) {
+    detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keyCount;
+    detail.styleSigPairsEncoded = (detail.styleSigPairsEncoded || 0) + keyCount;
+  }
+  const signature = buildNewStyleSignature(values, schema);
+  if (primitive) {
+    const cacheEntries = schema.entries;
+    if (cacheEntries.length >= NEW_STYLE_CONTENT_MAX) cacheEntries.shift();
+    cacheEntries.push({ values, signature });
+  }
+  return finishStyleSig(detail, deep, deepStarted, signature, "new");
+}
+
+export function styleSignature(style, detail = null, scope = "") {
+  const deep = opsPrepDeepActive(detail);
+  const deepStarted = deep ? now() : 0;
+  if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
+  const source = style && typeof style === "object" ? style : null;
+  if (!source) return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
+  if (scope === "new" && newNodeStyleSigCacheEnabled()) {
+    return styleSignatureNew(source, detail, deep, deepStarted);
+  }
+  return styleSignatureBaseline(source, detail, deep, deepStarted, scope);
 }
 
 function styleInputRefOf(style) {
@@ -574,14 +771,249 @@ function normalizeTextBundleForWire(bundle) {
   };
 }
 
+function bundleEncodeReuseEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableBundleEncodeReuse === true);
+}
+
+// J2：简单/空 TextBundle（无 inline / metrics）经 buildTextBundle 规范化后，
+// 复用其 canonical bytes/key，避免重复 encode 与 binaryKeyOf；有界 FIFO 缓存。
+const SIMPLE_TEXT_BUNDLE_CACHE_MAX = 512;
+const SIMPLE_TEXT_BUNDLE_CACHE_MAX_TEXT = 256;
+const PRE_NORMALIZED_BUNDLE_OPTIONS = { preNormalized: true };
+
+function simpleTextBundleCacheKey(bundle) {
+  if (!bundle || bundle.textMetrics != null || bundle.fontMetrics != null) return null;
+  const inlineNull = bundle.inline == null;
+  if (!inlineNull && (!Array.isArray(bundle.inline) || bundle.inline.length !== 0)) return null;
+  const text = bundle.text == null ? "" : String(bundle.text);
+  if (text.length > SIMPLE_TEXT_BUNDLE_CACHE_MAX_TEXT) return null;
+  const rev = uintOf(bundle.metricsRev == null ? 0 : bundle.metricsRev) >>> 0;
+  return rev + "@" + (inlineNull ? "n" : "e") + "@" + text.length + "@" + text;
+}
+// J2：任意规范化 TextBundle（含 textMetrics/fontMetrics/inline）的 canonical bytes/key 复用缓存。
+// 以轻量采样哈希分桶，命中前对快照做逐字段精确校验；快照引用 buildTextBundle 的不可变产物；
+// 有界 FIFO 控制内存。
+const NORMALIZED_BUNDLE_CACHE_MAX = 512;
+const BUNDLE_HASH_F64 = new Float64Array(1);
+const BUNDLE_HASH_U32 = new Uint32Array(BUNDLE_HASH_F64.buffer);
+
+function hashBundleString(hash, value, full) {
+  if (value == null) return Math.imul(hash ^ 0x101, 16777619);
+  const text = String(value);
+  hash = Math.imul(hash ^ (0x102 ^ text.length), 16777619);
+  if (text.length === 0) return hash;
+  if (full) {
+    for (let index = 0; index < text.length; index += 1) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
+    return hash;
+  }
+  hash = Math.imul(hash ^ text.charCodeAt(0), 16777619);
+  hash = Math.imul(hash ^ text.charCodeAt(text.length >> 1), 16777619);
+  hash = Math.imul(hash ^ text.charCodeAt(text.length - 1), 16777619);
+  return hash;
+}
+
+function hashBundleNumber(hash, value) {
+  if (value == null) return Math.imul(hash ^ 0x201, 16777619);
+  BUNDLE_HASH_F64[0] = Number(value);
+  hash = Math.imul(hash ^ BUNDLE_HASH_U32[0], 16777619);
+  return Math.imul(hash ^ BUNDLE_HASH_U32[1], 16777619);
+}
+
+function hashNormalizedBundle(bundle) {
+  let hash = 0x811c9dc5;
+  hash = hashBundleString(hash, bundle.text, true);
+  hash = hashBundleNumber(hash, bundle.metricsRev);
+  const inline = bundle.inline;
+  if (!Array.isArray(inline)) {
+    hash = Math.imul(hash ^ 0x300, 16777619);
+  } else {
+    hash = Math.imul(hash ^ (0x301 ^ inline.length), 16777619);
+    for (let index = 0; index < inline.length; index += 1) {
+      const entry = inline[index] || {};
+      if (entry.kind === "element") {
+        hash = Math.imul(hash ^ 0x31, 16777619);
+        hash = hashBundleNumber(hash, entry.nodeId);
+      } else {
+        hash = Math.imul(hash ^ 0x32, 16777619);
+        hash = hashBundleString(hash, entry.text, false);
+        hash = hashBundleNumber(hash, entry.width);
+        hash = hashBundleNumber(hash, entry.ascent);
+        hash = hashBundleNumber(hash, entry.descent);
+        hash = hashBundleNumber(hash, entry.textOffset);
+        hash = Math.imul(hash ^ (entry.advances == null ? 0x33 : (0x34 ^ entry.advances.length)), 16777619);
+        hash = Math.imul(hash ^ (entry.firstLine == null ? 0x35 : 0x36), 16777619);
+      }
+    }
+  }
+  const tm = bundle.textMetrics;
+  if (!tm) {
+    hash = Math.imul(hash ^ 0x400, 16777619);
+  } else {
+    hash = Math.imul(hash ^ 0x401, 16777619);
+    hash = hashBundleNumber(hash, tm.width);
+    hash = hashBundleNumber(hash, tm.ascent);
+    hash = hashBundleNumber(hash, tm.descent);
+    hash = hashBundleNumber(hash, tm.normalLineHeight);
+    hash = hashBundleNumber(hash, tm.xHeight);
+    hash = hashBundleNumber(hash, tm.strutAscent);
+    hash = hashBundleNumber(hash, tm.lineAscent);
+    hash = hashBundleNumber(hash, tm.lineBoxHeight);
+  }
+  const fm = bundle.fontMetrics;
+  if (!fm) {
+    hash = Math.imul(hash ^ 0x500, 16777619);
+  } else {
+    hash = Math.imul(hash ^ 0x501, 16777619);
+    hash = hashBundleNumber(hash, fm.ascent);
+    hash = hashBundleNumber(hash, fm.descent);
+    hash = hashBundleNumber(hash, fm.strutAscent);
+    hash = hashBundleNumber(hash, fm.normalLineHeight);
+    hash = hashBundleNumber(hash, fm.lineAscent);
+    hash = hashBundleNumber(hash, fm.lineBoxHeight);
+    hash = hashBundleNumber(hash, fm.primaryNormalLineHeight);
+    hash = hashBundleNumber(hash, fm.primaryLineAscent);
+  }
+  return hash >>> 0;
+}
+
+function sameBundleOpt(a, b) {
+  if (a == null) return b == null;
+  if (b == null) return false;
+  return Object.is(a, b);
+}
+
+function sameBundleF32Array(a, b) {
+  if (a == null) return b == null;
+  if (b == null || !Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (!Object.is(a[index], b[index])) return false;
+  }
+  return true;
+}
+
+function sameFirstLineForBundleCache(firstLine, snap) {
+  if (!firstLine) return snap == null;
+  if (!snap) return false;
+  return sameBundleOpt(firstLine.width, snap.width)
+    && sameBundleOpt(firstLine.ascent, snap.ascent)
+    && sameBundleOpt(firstLine.descent, snap.descent)
+    && sameBundleOpt(firstLine.normalLineHeight, snap.normalLineHeight)
+    && sameBundleOpt(firstLine.trimWidth, snap.trimWidth)
+    && sameBundleOpt(firstLine.strutAscent, snap.strutAscent)
+    && sameBundleOpt(firstLine.naturalLineHeight, snap.naturalLineHeight)
+    && sameBundleOpt(firstLine.lineAscent, snap.lineAscent)
+    && sameBundleOpt(firstLine.lineBoxHeight, snap.lineBoxHeight)
+    && sameBundleF32Array(firstLine.advances, snap.advances);
+}
+
+function sameInlineEntryForBundleCache(entry, snap) {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.kind === "element") return snap.kind === "element" && Object.is(entry.nodeId, snap.nodeId);
+  if (snap.kind !== "text") return false;
+  return sameBundleOpt(entry.width, snap.width)
+    && sameBundleOpt(entry.ascent, snap.ascent)
+    && sameBundleOpt(entry.descent, snap.descent)
+    && sameBundleOpt(entry.normalLineHeight, snap.normalLineHeight)
+    && sameBundleOpt(entry.trimWidth, snap.trimWidth)
+    && sameBundleOpt(entry.strutAscent, snap.strutAscent)
+    && (entry.text == null ? null : String(entry.text)) === snap.text
+    && sameBundleOpt(entry.textOffset, snap.textOffset)
+    && sameBundleF32Array(entry.advances, snap.advances)
+    && sameBundleOpt(entry.lineAscent, snap.lineAscent)
+    && sameBundleOpt(entry.lineBoxHeight, snap.lineBoxHeight)
+    && (entry.advanceOnly === true) === snap.advanceOnly
+    && sameBundleOpt(entry.naturalLineHeight, snap.naturalLineHeight)
+    && sameFirstLineForBundleCache(entry.firstLine, snap.firstLine);
+}
+
+function sameTextMetricsForBundleCache(metrics, snap) {
+  if (!metrics) return snap == null;
+  if (!snap) return false;
+  return sameBundleOpt(metrics.width, snap.width)
+    && sameBundleOpt(metrics.ascent, snap.ascent)
+    && sameBundleOpt(metrics.descent, snap.descent)
+    && sameBundleOpt(metrics.normalLineHeight, snap.normalLineHeight)
+    && sameBundleOpt(metrics.xHeight, snap.xHeight)
+    && sameBundleOpt(metrics.strutAscent, snap.strutAscent)
+    && sameBundleOpt(metrics.lineAscent, snap.lineAscent)
+    && sameBundleOpt(metrics.lineBoxHeight, snap.lineBoxHeight);
+}
+
+function sameFontMetricsForBundleCache(metrics, snap) {
+  if (!metrics) return snap == null;
+  if (!snap) return false;
+  return sameBundleOpt(metrics.ascent, snap.ascent)
+    && sameBundleOpt(metrics.descent, snap.descent)
+    && sameBundleOpt(metrics.strutAscent, snap.strutAscent)
+    && sameBundleOpt(metrics.normalLineHeight, snap.normalLineHeight)
+    && sameBundleOpt(metrics.lineAscent, snap.lineAscent)
+    && sameBundleOpt(metrics.lineBoxHeight, snap.lineBoxHeight)
+    && sameBundleOpt(metrics.primaryNormalLineHeight, snap.primaryNormalLineHeight)
+    && sameBundleOpt(metrics.primaryLineAscent, snap.primaryLineAscent);
+}
+
+function sameBundleAsCache(bundle, snap) {
+  if (bundle === snap) return true;
+  if ((bundle.text == null ? "" : String(bundle.text)) !== snap.text) return false;
+  if (!Object.is(bundle.metricsRev, snap.metricsRev)) return false;
+  const inline = bundle.inline;
+  if (!Array.isArray(inline)) {
+    if (snap.inline !== null) return false;
+  } else {
+    if (snap.inline === null || inline.length !== snap.inline.length) return false;
+    for (let index = 0; index < inline.length; index += 1) {
+      if (!sameInlineEntryForBundleCache(inline[index], snap.inline[index])) return false;
+    }
+  }
+  return sameTextMetricsForBundleCache(bundle.textMetrics, snap.textMetrics)
+    && sameFontMetricsForBundleCache(bundle.fontMetrics, snap.fontMetrics);
+}
+
+function lookupNormalizedBundleCache(cache, bundle) {
+  const hash = hashNormalizedBundle(bundle);
+  const bucket = cache.get(hash);
+  if (bucket !== undefined) {
+    for (let index = 0; index < bucket.length; index += 1) {
+      const entry = bucket[index];
+      if (sameBundleAsCache(bundle, entry.snapshot)) return { hash, entry };
+    }
+  }
+  return { hash, entry: null };
+}
+
+function insertNormalizedBundleCache(cache, order, hash, bundle, bytes, key) {
+  let bucket = cache.get(hash);
+  if (bucket === undefined) {
+    bucket = [];
+    cache.set(hash, bucket);
+  }
+  const entry = {
+    hash,
+    snapshot: bundle,
+    options: { preNormalized: true, precomputed: { canonicalBytes: bytes, key } },
+  };
+  bucket.push(entry);
+  order.push(entry);
+  if (order.length > NORMALIZED_BUNDLE_CACHE_MAX) {
+    const evicted = order.shift();
+    const evictedBucket = cache.get(evicted.hash);
+    if (evictedBucket !== undefined) {
+      const at = evictedBucket.indexOf(evicted);
+      if (at >= 0) evictedBucket.splice(at, 1);
+      if (evictedBucket.length === 0) cache.delete(evicted.hash);
+    }
+  }
+}
+
 /**
  * 确定性 TextBundle 字节编码（与 LK2 wire 字段顺序一致），供 TextRegistry 内容寻址复用。
+ * preNormalized=true 时 bundle 已由 buildTextBundle 规范化，跳过一次 normalizeTextBundleForWire。
  */
-export function encodeTextBundleBytes(bundle) {
+export function encodeTextBundleBytes(bundle, preNormalized = false) {
   const detail = activeInternDetail;
   const deep = detail !== null && opsPrepDeepActive(detail);
   const started = deep ? now() : 0;
-  const normalized = normalizeTextBundleForWire(bundle);
+  const normalized = preNormalized === true ? bundle : normalizeTextBundleForWire(bundle);
   const w = new ByteWriter();
   encodeTextBundle(w, normalized);
   const bytes = w.finish();
@@ -944,12 +1376,12 @@ function sameExtraFontMetricsAs(raw, expected) {
     && sameExtraOptF32Key(source.primaryLineAscent, expected.primaryLineAscent);
 }
 
-function extraFirstLinePartsOf(firstLine, detail = null) {
+function extraFirstLinePartsOf(firstLine, detail = null, scope = "") {
   if (!firstLine) {
     return { present: false, first: "", styleRef: null, styleSig: undefined, fontMetrics: null };
   }
   const styleRef = styleInputRefOf(firstLine.style);
-  const styleSig = styleRef ? styleSignature(styleRef, detail) : EMPTY_STYLE_SIGNATURE;
+  const styleSig = styleRef ? styleSignature(styleRef, detail, scope) : EMPTY_STYLE_SIGNATURE;
   const fm = firstLine.fontMetrics ? normalizeFontMetrics(firstLine.fontMetrics) : null;
   const first = styleSig + "/" + (fm ? [
     fm.ascent, fm.descent, fm.strutAscent, fm.normalLineHeight, fm.lineAscent,
@@ -970,7 +1402,7 @@ export function extraKeyPartsOf(node, detail = null, scope = "") {
   const intrinsic0 = hasIntrinsic ? f32KeyNumber(source.intrinsic[0]) : null;
   const intrinsic1 = hasIntrinsic ? f32KeyNumber(source.intrinsic[1]) : null;
   const intrinsic = hasIntrinsic ? String(intrinsic0) + "x" + String(intrinsic1) : "";
-  const firstParts = extraFirstLinePartsOf(source.firstLine, detail);
+  const firstParts = extraFirstLinePartsOf(source.firstLine, detail, scope);
   const parts = {
     tag,
     colSpan,
@@ -1181,6 +1613,10 @@ export function createWasmKernel(api, options = {}) {
   }
   const textRegistry = options && options.textRegistry && typeof options.textRegistry === "object" ? options.textRegistry : null;
   // options.forceV2 为 Stage M 迁移期实例级兼容标记；Stage J 后传输统一经 kernel_step，不再需要分支。
+  // J2：规范 bundle/bytes 复用缓存随内核实例隔离（同一内核跨帧命中，换实例/测试互不污染）。
+  const simpleTextBundleCache = new Map();
+  const normalizedBundleCache = new Map();
+  const normalizedBundleCacheOrder = [];
   const trees = new Map();
   let frameCounter = 0;
   const lastTemplateStats = { hits: 0, misses: 0, entries: 0, bytes: 0 };
@@ -1454,23 +1890,52 @@ export function createWasmKernel(api, options = {}) {
     if (textRegistry && typeof textRegistry.internBundle === "function") {
       const started = deep ? now() : 0;
       const encodeBefore = deep ? (detail.opsPrepInternEncodeMs || 0) : 0;
+      const reuseEnabled = bundleEncodeReuseEnabled();
+      let options = reuseEnabled ? PRE_NORMALIZED_BUNDLE_OPTIONS : null;
+      let simpleCacheKey = null;
+      let normalizedCacheLookup = null;
+      if (reuseEnabled) {
+        simpleCacheKey = simpleTextBundleCacheKey(bundle);
+        if (simpleCacheKey !== null) {
+          const cached = simpleTextBundleCache.get(simpleCacheKey);
+          if (cached !== undefined) options = cached;
+        } else if (bundle && typeof bundle === "object") {
+          normalizedCacheLookup = lookupNormalizedBundleCache(normalizedBundleCache, bundle);
+          if (normalizedCacheLookup.entry !== null) options = normalizedCacheLookup.entry.options;
+        }
+      }
       let interned;
       if (deep) {
         const previousActive = activeInternDetail;
         activeInternDetail = detail;
         try {
-          interned = textRegistry.internBundle(bundle);
+          interned = options !== null ? textRegistry.internBundle(bundle, options) : textRegistry.internBundle(bundle);
         } finally {
           activeInternDetail = previousActive;
         }
       } else {
-        interned = textRegistry.internBundle(bundle);
+        interned = options !== null ? textRegistry.internBundle(bundle, options) : textRegistry.internBundle(bundle);
       }
       const elapsed = deep ? now() - started : 0;
       const id = interned && Number.isInteger(interned.textId) ? interned.textId : 0;
       if (id <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
       const key = interned && interned.key != null ? interned.key : (interned && interned.canonicalBytes ? String(interned.canonicalBytes.length) : JSON.stringify(bundle));
       const bytes = interned && interned.canonicalBytes instanceof Uint8Array ? interned.canonicalBytes : null;
+      if (reuseEnabled && bytes && typeof key === "string") {
+        if (simpleCacheKey !== null) {
+          if (!simpleTextBundleCache.has(simpleCacheKey)) {
+            if (simpleTextBundleCache.size >= SIMPLE_TEXT_BUNDLE_CACHE_MAX) {
+              simpleTextBundleCache.delete(simpleTextBundleCache.keys().next().value);
+            }
+            simpleTextBundleCache.set(simpleCacheKey, {
+              preNormalized: true,
+              precomputed: { canonicalBytes: bytes, key },
+            });
+          }
+        } else if (normalizedCacheLookup !== null && normalizedCacheLookup.entry === null) {
+          insertNormalizedBundleCache(normalizedBundleCache, normalizedBundleCacheOrder, normalizedCacheLookup.hash, bundle, bytes, key);
+        }
+      }
       tree.texts.set(key, id);
       tree.textById.set(id, bundle);
       if (detail) {

@@ -318,10 +318,20 @@ export function createTextRegistry(options = {}) {
     };
   }
 
-  function internBundle(bundle) {
+  function internBundle(bundle, options = null) {
     if (!bundle || typeof bundle !== "object") throw new Error("[typora-text-registry] bundle must be an object");
-    const canonicalBytes = encodeTextBundleBytes(bundle);
-    const key = binaryKeyOf(canonicalBytes);
+    const reuseAllowed = !(typeof globalThis !== "undefined" && globalThis.__typoraDisableBundleEncodeReuse === true);
+    const preNormalized = reuseAllowed && options != null && options.preNormalized === true;
+    const precomputed = reuseAllowed && options != null && options.precomputed != null ? options.precomputed : null;
+    let canonicalBytes;
+    let key;
+    if (precomputed && precomputed.canonicalBytes instanceof Uint8Array && typeof precomputed.key === "string") {
+      canonicalBytes = precomputed.canonicalBytes;
+      key = precomputed.key;
+    } else {
+      canonicalBytes = encodeTextBundleBytes(bundle, preNormalized);
+      key = binaryKeyOf(canonicalBytes);
+    }
     const existing = bundleEntries.get(key);
     if (existing) {
       bundleEntries.delete(key);
