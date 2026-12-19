@@ -207,6 +207,9 @@ fn template_mark_op(node_id: u32, template_id: u32) -> Vec<u8> {
 fn set_viewport(wd: f32, ht: f32) -> Vec<u8> {
     delta_op(0x01, |w| { w.f32(wd); w.f32(ht); w.f32(1.0); })
 }
+fn set_text_op(node_id: u32, text_ref: u32) -> Vec<u8> {
+    delta_op(0x06, |w| { w.varint(node_id); w.varint(text_ref); })
+}
 fn unknown_op() -> Vec<u8> { delta_op(0x0E, |_| {}) }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -401,6 +404,64 @@ fn warm_live_template_hit_bit_exact_with_oracle() {
             assert_eq!(live_lines2.get(&id).unwrap().lines, want_lines.lines, "结构变化后 lines bit-exact id={id}");
         } else {
             assert!(live_lines2.get(&id).map(|item| item.lines.is_empty()).unwrap_or(true));
+        }
+    }
+}
+
+#[test]
+fn template_fast_reject_still_hits_when_text_returns_to_warm_structure() {
+    v2_template::reset_for_tests();
+    let vp = (480.0, 600.0);
+    let warm = decode(&step(&warm_scene("warm:fr", 1, vp, 0x01, 0, &[(2, 1)])));
+    assert_eq!(warm.status, 0);
+    assert_eq!(warm.stats.template_entries, 1);
+
+    let full_texts = scene_texts(0);
+    let live_full = decode(&step(&full_frame(
+        "live:fr", 1, vp, 0, &[10], &styles(), &full_texts,
+        &[NodeSpec::new(10, None, 0, 1, 1)], &[],
+    )));
+    assert_eq!(live_full.status, 0);
+    let card = NodeSpec::new(11, Some(10), 0, 2, 1);
+    let label = NodeSpec::new(12, Some(11), 0, 3, 2);
+    let inserted = decode(&step(&delta_frame("live:fr", 2, vp, 0, &[
+        insert_node(&card), insert_node(&label),
+    ])));
+    assert_eq!(inserted.status, 0);
+    assert_eq!(inserted.stats.template_hits, 1, "同结构首次插入应命中 warm 模板");
+    assert_eq!(inserted.stats.template_misses, 0);
+
+    // 文本变化（AB -> ABCDE）：结构快指纹变化必 miss（W2 快拒路径，但 miss 计数保持）
+    let changed_text = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0], 0);
+    let upsert = delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&changed_text); });
+    let delta2 = decode(&step(&delta_frame("live:fr", 3, vp, 0, &[upsert, set_text_op(12, 3)])));
+    assert_eq!(delta2.status, 0);
+    assert_eq!(delta2.stats.template_hits, 0, "文本变化后不得误命中旧模板");
+    assert!(delta2.stats.template_misses >= 1, "W2 快拒仍按旧探测口径计 template miss");
+
+    // 文本改回 warm 同结构（AB）：快指纹回到模板索引候选集，必须重新完整探测并命中，
+    // 证明快拒不会误跳“文本变化后回到参数化/已缓存文本”的可命中场景。
+    let delta3 = decode(&step(&delta_frame("live:fr", 4, vp, 0, &[set_text_op(12, 2)])));
+    assert_eq!(delta3.status, 0);
+    assert_eq!(delta3.stats.template_hits, 1, "文本改回已缓存模板内容必须命中");
+    assert_eq!(delta3.stats.template_misses, 0, "命中帧不得产生额外 template miss");
+
+    let oracle = decode(&step(&full_frame(
+        "oracle:fr", 1, vp, 0x02, &[10], &styles(), &full_texts,
+        &[NodeSpec::new(10, None, 0, 1, 1), card.clone(), label.clone()], &[],
+    )));
+    assert_eq!(oracle.status, 0);
+    let mut boxes = BTreeMap::new();
+    let mut lines = BTreeMap::new();
+    for out in [&live_full, &inserted, &delta2, &delta3] {
+        snapshot_apply(&mut boxes, &mut lines, out);
+    }
+    for id in [11u32, 12u32] {
+        let want = oracle.boxes.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(boxes.get(&id).unwrap(), want, "快拒/回退命中后 box bit-exact id={id}");
+        let want_lines = oracle.lines.iter().find(|item| item.id == id).unwrap();
+        if !want_lines.lines.is_empty() {
+            assert_eq!(lines.get(&id).unwrap().lines, want_lines.lines, "lines bit-exact id={id}");
         }
     }
 }

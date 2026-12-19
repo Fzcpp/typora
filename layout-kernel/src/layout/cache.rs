@@ -171,6 +171,23 @@ struct PendingTemplate {
     max_metrics_rev: u32,
     origin_rel_x: f32,
     origin_rel_y: f32,
+    /// W2：结构快指纹，随模板条目一起写入索引。
+    quick_key: u64,
+}
+
+/// 帧内模板规范结构备忘项：W2 区分“规范成功”“资格失败”“快指纹确定 miss”。
+#[derive(Clone)]
+enum CanonCacheEntry {
+    Ready(Rc<CanonicalStructure>),
+    Unusable,
+    FastReject,
+}
+
+/// live 模板探测准备结果（W2）。
+enum LiveProbePrep {
+    Ready(Rc<CanonicalStructure>),
+    Unusable,
+    FastReject,
 }
 
 /// 每帧交给内核的失效集合 + 跨帧复用的子树缓存（键 = 稳定 slot 下标）。
@@ -179,7 +196,7 @@ pub struct LayoutCache {
     touched: HashSet<usize>,
     entries: HashMap<usize, Vec<CachedSubtree>>,
     /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位只规范一次。
-    canon_cache: HashMap<usize, Option<Rc<CanonicalStructure>>>,
+    canon_cache: HashMap<usize, CanonCacheEntry>,
     hits: u32,
     misses: u32,
     reflow_nodes: u32,
@@ -253,6 +270,27 @@ impl LayoutCache {
     pub(super) fn note_reflow(&mut self) {
         self.reflow_nodes = self.reflow_nodes.saturating_add(1);
     }
+}
+
+/// W2：快拒路径的 constraint 可用性预检（无分配）；与 build_constraint_key 的失败条件同口径，
+/// 使快拒时的 template_misses 计数与旧“构建 constraint 失败不计数”行为一致。
+fn constraint_inputs_usable(
+    containing_width: f32,
+    containing_height: f32,
+    forced: Forced,
+    font: f32,
+    floats: &[block::FloatBox],
+    origin_x: f32,
+    origin_y: f32,
+) -> bool {
+    if floats.len() > 64 { return false; }
+    if !v2_template::constraint_scalars_usable(containing_width, containing_height, forced, font, 16.0) {
+        return false;
+    }
+    floats.iter().all(|item| {
+        let (_side, x, top, bottom, width) = item.template_parts();
+        v2_template::constraint_float_values_usable(x, top, bottom, width, origin_x, origin_y)
+    })
 }
 
 pub(super) enum CacheLookup {
@@ -377,23 +415,33 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut pending_template: Option<PendingTemplate> = None;
         // 子树含 absolute/fixed 时模板规范必失败（canonicalize_subtree 拒绝），直接跳过探测。
         if relative && is_live && !disabled && v2_template::has_entries() {
-            if let Some(canon) = self.canonical_structure(index) {
-                let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
-                if let Ok(constraint) = build_constraint_key(
-                    containing_width, containing_height, forced, font, 16.0,
-                    &floats_parts, origin_x, origin_y,
-                    v2_template::current_viewport_gen(), canon.max_metrics_rev,
-                ) {
-                    let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
-                    if let Some(entry) = v2_template::probe_live_parts(&canon.bytes, &constraint, digest) {
-                        let indices = collect_preorder(&self.nodes, index);
-                        let target_x = border_x + entry.meta.origin_rel_x;
-                        let target_y = border_y + entry.meta.origin_rel_y;
-                        if let Some(laid) = self.restore_template(&indices, entry.as_ref(), target_x, target_y) {
-                            // 模板命中后写入普通 LayoutCache，后续帧直接普通相对缓存命中。
-                            let ticket = CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: None };
-                            self.cache_store(ticket, laid);
-                            return CacheLookup::Hit(laid);
+            match self.live_template_structure(index) {
+                LiveProbePrep::FastReject => {
+                    // W2：快指纹不在模板缓存中，确定性 miss，跳过完整 canonicalize/constraint/probe；
+                    // 仅在旧路径能构建 constraint 时记一次 miss，保持 template_misses 口径一致。
+                    if constraint_inputs_usable(containing_width, containing_height, forced, font, floats, origin_x, origin_y) {
+                        v2_template::note_miss_only();
+                    }
+                }
+                LiveProbePrep::Unusable => {}
+                LiveProbePrep::Ready(canon) => {
+                    let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
+                    if let Ok(constraint) = build_constraint_key(
+                        containing_width, containing_height, forced, font, 16.0,
+                        &floats_parts, origin_x, origin_y,
+                        v2_template::current_viewport_gen(), canon.max_metrics_rev,
+                    ) {
+                        let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
+                        if let Some(entry) = v2_template::probe_live_parts(&canon.bytes, &constraint, digest) {
+                            let indices = collect_preorder(&self.nodes, index);
+                            let target_x = border_x + entry.meta.origin_rel_x;
+                            let target_y = border_y + entry.meta.origin_rel_y;
+                            if let Some(laid) = self.restore_template(&indices, entry.as_ref(), target_x, target_y) {
+                                // 模板命中后写入普通 LayoutCache，后续帧直接普通相对缓存命中。
+                                let ticket = CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: None };
+                                self.cache_store(ticket, laid);
+                                return CacheLookup::Hit(laid);
+                            }
                         }
                     }
                 }
@@ -416,6 +464,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             max_metrics_rev: canon.max_metrics_rev,
                             origin_rel_x,
                             origin_rel_y,
+                            quick_key: canon.quick_key,
                         });
                     }
                 }
@@ -431,13 +480,64 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位的规范字节、摘要与 max_metrics_rev 一致。
     fn canonical_structure(&mut self, index: usize) -> Option<Rc<CanonicalStructure>> {
         if let Some(cached) = self.cache.as_ref().and_then(|cache| cache.canon_cache.get(&index)) {
-            return cached.clone();
+            return match cached {
+                CanonCacheEntry::Ready(canon) => Some(canon.clone()),
+                CanonCacheEntry::Unusable | CanonCacheEntry::FastReject => None,
+            };
         }
         let computed = canonicalize_subtree(&self.nodes, self.styles, index).ok().map(Rc::new);
+        let stored = match &computed {
+            Some(canon) => CanonCacheEntry::Ready(canon.clone()),
+            None => CanonCacheEntry::Unusable,
+        };
         if let Some(cache) = self.cache.as_mut() {
-            cache.canon_cache.insert(index, computed.clone());
+            cache.canon_cache.insert(index, stored);
         }
         computed
+    }
+
+    /// W2：live 模板探测前置检查。先算轻量结构快指纹，若 TemplateCache 中不存在同快指纹候选
+    /// 则缓存 FastReject（同帧后续探测直接确定 miss，不再 canonicalize/构建 constraint/探测）。
+    /// 快指纹存在候选时再走完整 canonicalize，保持模板命中与精确逐字节比较语义不变。
+    fn live_template_structure(&mut self, index: usize) -> LiveProbePrep {
+        if let Some(cached) = self.cache.as_ref().and_then(|cache| cache.canon_cache.get(&index)) {
+            return match cached {
+                CanonCacheEntry::Ready(canon) => LiveProbePrep::Ready(canon.clone()),
+                CanonCacheEntry::Unusable => LiveProbePrep::Unusable,
+                CanonCacheEntry::FastReject => LiveProbePrep::FastReject,
+            };
+        }
+        if v2_template::TEMPLATE_FAST_REJECT {
+            match v2_template::fast_structure_key(&self.nodes, self.styles, index) {
+                Ok(quick_key) => {
+                    if !v2_template::has_structure_quick(quick_key) {
+                        if let Some(cache) = self.cache.as_mut() {
+                            cache.canon_cache.insert(index, CanonCacheEntry::FastReject);
+                        }
+                        return LiveProbePrep::FastReject;
+                    }
+                }
+                Err(_) => {
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.canon_cache.insert(index, CanonCacheEntry::Unusable);
+                    }
+                    return LiveProbePrep::Unusable;
+                }
+            }
+        }
+        let computed = canonicalize_subtree(&self.nodes, self.styles, index).ok().map(Rc::new);
+        let result = match &computed {
+            Some(canon) => LiveProbePrep::Ready(canon.clone()),
+            None => LiveProbePrep::Unusable,
+        };
+        let stored = match &computed {
+            Some(canon) => CanonCacheEntry::Ready(canon.clone()),
+            None => CanonCacheEntry::Unusable,
+        };
+        if let Some(cache) = self.cache.as_mut() {
+            cache.canon_cache.insert(index, stored);
+        }
+        result
     }
 
     /// add=true：按 target 平移恢复（相对坐标快照）；add=false：原值写回（本帧新条目的绝对坐标快照）。
@@ -631,7 +731,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             max_metrics_rev: pending.max_metrics_rev,
         };
         let entry = TemplateEntry::new(
-            pending.template_id, pending.digest, pending.structure, pending.constraint, nodes, meta,
+            pending.template_id, pending.digest, pending.structure, pending.constraint, nodes, meta, pending.quick_key,
         );
         v2_template::insert_entry(entry);
     }
