@@ -1255,6 +1255,220 @@ function insertNormalizedBundleCache(cache, order, hash, bundle, bytes, key) {
   }
 }
 
+// A2：new 节点文本构建缓存（按源字段粗键分桶 + 原始标量快照 Object.is 精确校验），
+// 命中复用规范化 bundle 与 precomputed options，跳过逐节点 normalize 分配与 J2 哈希查表；
+// 源字段任意变更都会失配重建；含内联元素引用或非标量度量的节点直接跳过缓存。
+// 有界 FIFO；仅在 __typoraDisableBundleEncodeReuse 关闭且新开关未置位时启用。
+const NEW_TEXT_BUILD_CACHE_MAX = 512;
+const A2_UNSUPPORTED = Object.freeze({});
+const A2_TEXT_METRIC_FIELDS = ["width", "ascent", "descent", "normalLineHeight", "xHeight", "strutAscent", "lineAscent", "lineBoxHeight"];
+const A2_FONT_METRIC_FIELDS = ["ascent", "descent", "strutAscent", "normalLineHeight", "lineAscent", "lineBoxHeight", "primaryNormalLineHeight", "primaryLineAscent"];
+const A2_FIRST_LINE_FIELDS = ["width", "ascent", "descent", "normalLineHeight", "trimWidth", "strutAscent", "naturalLineHeight", "lineAscent", "lineBoxHeight"];
+const A2_INLINE_SCALAR_FIELDS = ["width", "ascent", "descent", "normalLineHeight", "trimWidth", "strutAscent", "textOffset", "lineAscent", "lineBoxHeight", "naturalLineHeight"];
+
+function newTextBundleBuildCacheEnabled() {
+  if (!bundleEncodeReuseEnabled()) return false;
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableNewTextBundleBuildCache === true);
+}
+
+function a2Primitive(value) {
+  return value === null || value === undefined || typeof value === "number" || typeof value === "string" || typeof value === "boolean";
+}
+
+function snapshotA2Fields(source, fields) {
+  const out = new Array(fields.length);
+  for (let index = 0; index < fields.length; index += 1) {
+    const value = source[fields[index]];
+    if (!a2Primitive(value)) return A2_UNSUPPORTED;
+    out[index] = value;
+  }
+  return out;
+}
+
+function sameA2Fields(source, fields, snap) {
+  for (let index = 0; index < fields.length; index += 1) {
+    if (!Object.is(source[fields[index]], snap[index])) return false;
+  }
+  return true;
+}
+
+function snapshotA2Metrics(metrics, fields) {
+  if (!metrics) return null;
+  if (typeof metrics !== "object") return A2_UNSUPPORTED;
+  return snapshotA2Fields(metrics, fields);
+}
+
+function sameA2Metrics(metrics, fields, snap) {
+  if (snap === null) return !metrics;
+  if (!metrics || typeof metrics !== "object") return false;
+  return sameA2Fields(metrics, fields, snap);
+}
+
+function snapshotA2Advances(advances) {
+  if (!Array.isArray(advances)) return null;
+  const out = new Array(advances.length);
+  for (let index = 0; index < advances.length; index += 1) {
+    const value = advances[index];
+    if (!a2Primitive(value)) return A2_UNSUPPORTED;
+    out[index] = value;
+  }
+  return out;
+}
+
+function sameA2Advances(advances, snap) {
+  if (snap === null) return !Array.isArray(advances);
+  if (!Array.isArray(advances) || advances.length !== snap.length) return false;
+  for (let index = 0; index < advances.length; index += 1) {
+    if (!Object.is(advances[index], snap[index])) return false;
+  }
+  return true;
+}
+
+function snapshotA2FirstLine(firstLine) {
+  if (firstLine == null) return null;
+  if (typeof firstLine !== "object") return A2_UNSUPPORTED;
+  const nums = snapshotA2Fields(firstLine, A2_FIRST_LINE_FIELDS);
+  if (nums === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  const advances = snapshotA2Advances(firstLine.advances);
+  if (advances === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  return { nums, advances };
+}
+
+function sameA2FirstLine(firstLine, snap) {
+  if (snap === null) return firstLine == null;
+  if (firstLine == null || typeof firstLine !== "object") return false;
+  return sameA2Fields(firstLine, A2_FIRST_LINE_FIELDS, snap.nums) && sameA2Advances(firstLine.advances, snap.advances);
+}
+
+function snapshotA2InlineEntry(entry) {
+  if (!entry) return { falsy: true };
+  if (typeof entry !== "object") return A2_UNSUPPORTED;
+  if (entry.type === "element") return A2_UNSUPPORTED;
+  const nums = snapshotA2Fields(entry, A2_INLINE_SCALAR_FIELDS);
+  if (nums === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  const advances = snapshotA2Advances(entry.advances);
+  if (advances === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  const firstLine = snapshotA2FirstLine(entry.firstLine);
+  if (firstLine === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  const text = entry.text == null ? null : String(entry.text);
+  if (!a2Primitive(text)) return A2_UNSUPPORTED;
+  return { falsy: false, nums, advances, firstLine, text, advanceOnly: entry.advanceOnly === true };
+}
+
+function sameA2InlineEntry(entry, snap) {
+  if (snap.falsy) return !entry;
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.type === "element") return false;
+  if ((entry.advanceOnly === true) !== snap.advanceOnly) return false;
+  if ((entry.text == null ? null : String(entry.text)) !== snap.text) return false;
+  return sameA2Fields(entry, A2_INLINE_SCALAR_FIELDS, snap.nums)
+    && sameA2Advances(entry.advances, snap.advances)
+    && sameA2FirstLine(entry.firstLine, snap.firstLine);
+}
+
+function snapshotA2Inline(inline) {
+  if (!Array.isArray(inline)) return { kind: 0, entries: null };
+  const entries = new Array(inline.length);
+  for (let index = 0; index < inline.length; index += 1) {
+    const entry = inline[index];
+    if (entry && entry.type === "element") return A2_UNSUPPORTED;
+    const snap = snapshotA2InlineEntry(entry);
+    if (snap === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+    entries[index] = snap;
+  }
+  return { kind: 1, entries };
+}
+
+function sameA2Inline(inline, snap) {
+  if (snap.kind === 0) return !Array.isArray(inline);
+  if (!Array.isArray(inline) || inline.length !== snap.entries.length) return false;
+  for (let index = 0; index < inline.length; index += 1) {
+    if (!sameA2InlineEntry(inline[index], snap.entries[index])) return false;
+  }
+  return true;
+}
+
+function snapshotNewTextRawSource(source, defaultMetricsRev) {
+  const text = source.text == null ? "" : String(source.text);
+  const textMetrics = snapshotA2Metrics(source.textMetrics, A2_TEXT_METRIC_FIELDS);
+  if (textMetrics === A2_UNSUPPORTED) return null;
+  const fontMetrics = snapshotA2Metrics(source.fontMetrics, A2_FONT_METRIC_FIELDS);
+  if (fontMetrics === A2_UNSUPPORTED) return null;
+  const inline = snapshotA2Inline(source.inline);
+  if (inline === A2_UNSUPPORTED) return null;
+  return { text, rev: textMetricsRevOf(source, defaultMetricsRev), textMetrics, fontMetrics, inline };
+}
+
+function sameNewTextRawSource(source, snap, defaultMetricsRev) {
+  if ((source.text == null ? "" : String(source.text)) !== snap.text) return false;
+  if (textMetricsRevOf(source, defaultMetricsRev) !== snap.rev) return false;
+  if (!sameA2Metrics(source.textMetrics, A2_TEXT_METRIC_FIELDS, snap.textMetrics)) return false;
+  if (!sameA2Metrics(source.fontMetrics, A2_FONT_METRIC_FIELDS, snap.fontMetrics)) return false;
+  return sameA2Inline(source.inline, snap.inline);
+}
+
+function newTextBuildCacheKey(source, defaultMetricsRev) {
+  const inline = source.inline;
+  let inlineTag = "n";
+  if (Array.isArray(inline)) {
+    for (let index = 0; index < inline.length; index += 1) {
+      const entry = inline[index];
+      if (entry && entry.type === "element") return null;
+    }
+    inlineTag = "a" + inline.length;
+  }
+  const text = source.text == null ? "" : String(source.text);
+  const tm = source.textMetrics;
+  const fm = source.fontMetrics;
+  let key = textMetricsRevOf(source, defaultMetricsRev)
+    + "|" + inlineTag
+    + "|" + (tm ? "t" : "n")
+    + (fm ? "f" : "n")
+    + "|" + text;
+  if (tm && typeof tm === "object") {
+    key += "|t" + tm.width + "," + tm.ascent + "," + tm.descent + "," + tm.normalLineHeight;
+  }
+  if (fm && typeof fm === "object") {
+    key += "|f" + fm.ascent + "," + fm.descent + "," + fm.normalLineHeight + "," + fm.lineBoxHeight;
+  }
+  return key;
+}
+
+function lookupNewTextBuildCache(cache, key, source, defaultMetricsRev) {
+  const bucket = cache.get(key);
+  if (bucket === undefined) return null;
+  for (let index = bucket.length - 1; index >= 0; index -= 1) {
+    const entry = bucket[index];
+    if (sameNewTextRawSource(source, entry.raw, defaultMetricsRev)) return entry;
+  }
+  return null;
+}
+
+function insertNewTextBuildCache(cache, order, key, bundle, bytes, bundleKey, raw) {
+  let bucket = cache.get(key);
+  if (bucket === undefined) {
+    bucket = [];
+    cache.set(key, bucket);
+  }
+  const entry = {
+    key,
+    bundle,
+    raw,
+    options: { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey } },
+  };
+  bucket.push(entry);
+  order.push(entry);
+  if (order.length > NEW_TEXT_BUILD_CACHE_MAX) {
+    const evicted = order.shift();
+    const evictedBucket = cache.get(evicted.key);
+    if (evictedBucket !== undefined) {
+      const at = evictedBucket.indexOf(evicted);
+      if (at >= 0) evictedBucket.splice(at, 1);
+      if (evictedBucket.length === 0) cache.delete(evicted.key);
+    }
+  }
+}
+
 /**
  * 确定性 TextBundle 字节编码（与 LK2 wire 字段顺序一致），供 TextRegistry 内容寻址复用。
  * preNormalized=true 时 bundle 已由 buildTextBundle 规范化，跳过一次 normalizeTextBundleForWire。
@@ -2226,6 +2440,9 @@ export function createWasmKernel(api, options = {}) {
   const simpleTextBundleCache = new Map();
   const normalizedBundleCache = new Map();
   const normalizedBundleCacheOrder = [];
+  // A2：new 节点文本构建缓存随内核实例隔离，与 J2 规范缓存同生命周期。
+  const newTextBuildCache = new Map();
+  const newTextBuildCacheOrder = [];
   const trees = new Map();
   let frameCounter = 0;
   const lastTemplateStats = { hits: 0, misses: 0, entries: 0, bytes: 0 };
@@ -2528,16 +2745,16 @@ export function createWasmKernel(api, options = {}) {
     return id;
   }
 
-  function getOrCreateTextId(tree, bundle, detail = null, scope = "") {
+  function getOrCreateTextId(tree, bundle, detail = null, scope = "", presetOptions = null) {
     const deep = opsPrepDeepActive(detail);
     if (textRegistry && typeof textRegistry.internBundle === "function") {
       const started = deep ? now() : 0;
       const encodeBefore = deep ? (detail.opsPrepInternEncodeMs || 0) : 0;
       const reuseEnabled = bundleEncodeReuseEnabled();
-      let options = reuseEnabled ? PRE_NORMALIZED_BUNDLE_OPTIONS : null;
+      let options = reuseEnabled ? (presetOptions !== null ? presetOptions : PRE_NORMALIZED_BUNDLE_OPTIONS) : null;
       let simpleCacheKey = null;
       let normalizedCacheLookup = null;
-      if (reuseEnabled) {
+      if (reuseEnabled && presetOptions === null) {
         simpleCacheKey = simpleTextBundleCacheKey(bundle);
         if (simpleCacheKey !== null) {
           const cached = simpleTextBundleCache.get(simpleCacheKey);
@@ -2634,8 +2851,48 @@ export function createWasmKernel(api, options = {}) {
         fontMetrics: extraParts.firstFontMetrics,
       };
     }
-    const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev(), detail, "new");
-    const interned = getOrCreateTextId(tree, bundle, detail, "new");
+    const defaultMetricsRev = currentMetricsRev();
+    const resolveNodeId = (path) => resolveInlineId(tree, path);
+    let bundle;
+    let interned;
+    let buildCacheEntry = null;
+    let buildCacheKey = null;
+    let buildCacheElapsed = 0;
+    const useBuildCache = !!(textRegistry && typeof textRegistry.internBundle === "function") && newTextBundleBuildCacheEnabled();
+    if (useBuildCache) {
+      const cacheStarted = deep ? now() : 0;
+      buildCacheKey = newTextBuildCacheKey(node, defaultMetricsRev);
+      if (buildCacheKey !== null) {
+        buildCacheEntry = lookupNewTextBuildCache(newTextBuildCache, buildCacheKey, node, defaultMetricsRev);
+        buildCacheElapsed = deep ? now() - cacheStarted : 0;
+      }
+    }
+    if (buildCacheEntry !== null) {
+      bundle = buildCacheEntry.bundle;
+      if (detail) {
+        detail.newTextBuildCalls = (detail.newTextBuildCalls || 0) + 1;
+        detail.textInlineEntriesBuilt = (detail.textInlineEntriesBuilt || 0) + (Array.isArray(node && node.inline) ? node.inline.length : 0);
+        detail.newTextBuildCacheHits = (detail.newTextBuildCacheHits || 0) + 1;
+      }
+      if (deep) {
+        detail.opsPrepTextBuildMs = (detail.opsPrepTextBuildMs || 0) + buildCacheElapsed;
+        detail.opsPrepNewTextBuildMs = (detail.opsPrepNewTextBuildMs || 0) + buildCacheElapsed;
+      }
+      interned = getOrCreateTextId(tree, bundle, detail, "new", buildCacheEntry.options);
+    } else {
+      bundle = buildTextBundle(node, resolveNodeId, defaultMetricsRev, detail, "new");
+      interned = getOrCreateTextId(tree, bundle, detail, "new");
+      if (useBuildCache && buildCacheKey !== null && interned && interned.bytes instanceof Uint8Array && typeof interned.bundleKey === "string") {
+        const rawSnapshot = snapshotNewTextRawSource(node, defaultMetricsRev);
+        if (rawSnapshot !== null) {
+          insertNewTextBuildCache(newTextBuildCache, newTextBuildCacheOrder, buildCacheKey, bundle, interned.bytes, interned.bundleKey, rawSnapshot);
+        }
+      }
+      if (deep && buildCacheElapsed > 0) {
+        detail.opsPrepTextBuildMs = (detail.opsPrepTextBuildMs || 0) + buildCacheElapsed;
+        detail.opsPrepNewTextBuildMs = (detail.opsPrepNewTextBuildMs || 0) + buildCacheElapsed;
+      }
+    }
     const textId = interned.textId;
     const bundleKey = interned.bundleKey;
     const metaBuildStarted = deep ? now() : 0;

@@ -2593,6 +2593,158 @@ test('A1：__typoraDisableStyleSigLastHit 回退线性扫描且 wire 逐字节�
   }
 });
 
+test('A2：__typoraDisableNewTextBundleBuildCache 回退 wire 逐字节一致，new 文本构建复用命中且精确校验不串扰', async () => {
+  const VP = { width: 800, height: 600 };
+  const run = async (disabled, deep) => {
+    resetGlobals();
+    delete globalThis.__typoraDisableBundleEncodeReuse;
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    delete globalThis.__typoraDisableStyleSigLastHit;
+    if (disabled) globalThis.__typoraDisableNewTextBundleBuildCache = true;
+    else delete globalThis.__typoraDisableNewTextBundleBuildCache;
+    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildHudTree();
+    kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: 'a2_text_build' });
+    const dup1 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A2DUP'));
+    const dup2 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A2DUP'));
+    const dup3 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A2DUP'));
+    tree.hud.children.push(dup1, dup2, dup3);
+    const deltaReq = buildRequest(tree.body, VP, measureOptions);
+    const fmA = { ascent: 14, descent: 4, strutAscent: 14, normalLineHeight: 20, lineAscent: 14, lineBoxHeight: 20, primaryNormalLineHeight: null, primaryLineAscent: null };
+    const fmB = { ...fmA, ascent: 18 };
+    for (const node of deltaReq.nodes) {
+      if (node.path === 'body/div[1]/div[3]') node.fontMetrics = { ...fmA };
+      else if (node.path === 'body/div[1]/div[4]') node.fontMetrics = { ...fmA };
+      else if (node.path === 'body/div[1]/div[5]') node.fontMetrics = { ...fmB };
+    }
+    const detail = {};
+    kernel.layoutDelta({ tree: 'a2_text_build', viewport: VP, reset: false, remove: [], upsert: deltaReq.nodes }, detail);
+    return { frames, detail };
+  };
+  try {
+    const disabled = await run(true, false);
+    const enabled = await run(false, false);
+    const disabledDeep = await run(true, true);
+    const enabledDeep = await run(false, true);
+    const runs = [disabled, enabled, disabledDeep, enabledDeep];
+    const labels = ['disabled', 'enabled', 'disabledDeep', 'enabledDeep'];
+    for (let r = 0; r < runs.length; r += 1) {
+      assert.equal(runs[r].frames.length, runs[0].frames.length, labels[r] + ' wire 帧数一致');
+    }
+    for (let f = 0; f < runs[0].frames.length; f += 1) {
+      for (let r = 1; r < runs.length; r += 1) {
+        assert.ok(runs[r].frames[f].input.equals(runs[0].frames[f].input), labels[r] + ' 输入帧 ' + f + ' 逐字节一致');
+        assert.ok(runs[r].frames[f].output.equals(runs[0].frames[f].output), labels[r] + ' 输出帧 ' + f + ' 逐字节一致');
+      }
+    }
+    assert.equal(disabled.detail.opsPrepDeep, undefined, 'deep off 不标记');
+    assert.equal(disabledDeep.detail.opsPrepDeep, true);
+    assert.equal(enabledDeep.detail.opsPrepDeep, true);
+    assert.equal(disabledDeep.detail.newTextBuildCacheHits || 0, 0, '回退开关不命中文本构建缓存');
+    assert.ok(enabledDeep.detail.newTextBuildCacheHits >= 1, '不同 new 节点相同文本应命中文本文本构建缓存：' + enabledDeep.detail.newTextBuildCacheHits);
+    assert.equal(enabledDeep.detail.newTextBuildCalls, disabledDeep.detail.newTextBuildCalls, 'new 文本构建调用计数不变');
+    assert.equal(enabledDeep.detail.textInlineEntriesBuilt, disabledDeep.detail.textInlineEntriesBuilt, 'inline 条目构建计数不变');
+    assert.equal(enabledDeep.detail.internCalls, disabledDeep.detail.internCalls, 'intern 调用次数不变');
+    assert.equal(enabledDeep.detail.internCreated, disabledDeep.detail.internCreated, 'intern 新建条目数不变');
+    assert.equal(enabledDeep.detail.internTotalBytes, disabledDeep.detail.internTotalBytes, 'intern 总字节不变');
+    assert.equal(enabledDeep.detail.internKeyChars, disabledDeep.detail.internKeyChars, 'intern key 字符数不变');
+    assert.equal(enabledDeep.detail.opsTotal, disabledDeep.detail.opsTotal, 'op 总数不变');
+  } finally {
+    delete globalThis.__typoraDisableNewTextBundleBuildCache;
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    resetGlobals();
+  }
+});
+
+test('A1/A2：J2/J3/A1/A2 回退开关全组合 wire 逐字节一致，新开关回退态计数有牙', async () => {
+  const VP = { width: 800, height: 600 };
+  const run = async (mask) => {
+    resetGlobals();
+    const setSwitch = (name, on) => { if (on) globalThis[name] = true; else delete globalThis[name]; };
+    setSwitch('__typoraDisableBundleEncodeReuse', (mask & 1) !== 0);
+    setSwitch('__typoraDisableNewNodeStyleSigCache', (mask & 2) !== 0);
+    setSwitch('__typoraDisableStyleSigLastHit', (mask & 4) !== 0);
+    setSwitch('__typoraDisableNewTextBundleBuildCache', (mask & 8) !== 0);
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildHudTree();
+    kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: 'a2_combo_matrix' });
+    const dup1 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A2COMBO1'));
+    const dup2 = el('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('A2COMBO1'));
+    const dup3 = el('div', { fontSize: '16px', lineHeight: '24px' }, [], textOf('A2COMBO2'));
+    tree.hud.children.push(dup1, dup2, dup3);
+    const deltaReq = buildRequest(tree.body, VP, measureOptions);
+    const detail = {};
+    kernel.layoutDelta({ tree: 'a2_combo_matrix', viewport: VP, reset: false, remove: [], upsert: deltaReq.nodes }, detail);
+    return { frames, detail };
+  };
+  try {
+    const results = [];
+    for (let mask = 0; mask < 16; mask += 1) results.push(await run(mask));
+    const reference = results[0];
+    for (let mask = 0; mask < 16; mask += 1) {
+      const current = results[mask];
+      assert.equal(current.frames.length, reference.frames.length, 'mask=' + mask + ' wire 帧数一致');
+      for (let f = 0; f < reference.frames.length; f += 1) {
+        assert.ok(current.frames[f].input.equals(reference.frames[f].input), 'mask=' + mask + ' 输入帧 ' + f + ' 逐字节一致');
+        assert.ok(current.frames[f].output.equals(reference.frames[f].output), 'mask=' + mask + ' 输出帧 ' + f + ' 逐字节一致');
+      }
+      const detail = current.detail;
+      const j2Disabled = (mask & 1) !== 0;
+      const j3Disabled = (mask & 2) !== 0;
+      const a1Disabled = (mask & 4) !== 0;
+      const a2Disabled = (mask & 8) !== 0;
+      assert.equal((detail.styleSigLastHitChecks || 0) > 0, !j3Disabled && !a1Disabled, 'mask=' + mask + ' 样式 last-hit 开关组合路径');
+      assert.equal((detail.newTextBuildCacheHits || 0) > 0, !j2Disabled && !a2Disabled, 'mask=' + mask + ' 文本构建缓存开关组合路径');
+      assert.equal(detail.newTextBuildCalls, reference.detail.newTextBuildCalls, 'mask=' + mask + ' new 文本构建计数一致');
+      assert.equal(detail.internCalls, reference.detail.internCalls, 'mask=' + mask + ' internCalls 一致');
+      assert.equal(detail.internCreated, reference.detail.internCreated, 'mask=' + mask + ' internCreated 一致');
+      assert.equal(detail.styleSigNewCalls, reference.detail.styleSigNewCalls, 'mask=' + mask + ' styleSigNewCalls 一致');
+      assert.equal(detail.opsTotal, reference.detail.opsTotal, 'mask=' + mask + ' opsTotal 一致');
+    }
+  } finally {
+    delete globalThis.__typoraDisableBundleEncodeReuse;
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    delete globalThis.__typoraDisableStyleSigLastHit;
+    delete globalThis.__typoraDisableNewTextBundleBuildCache;
+    resetGlobals();
+  }
+});
+
 test('E1：ByteWriter 预分配/复用/finishView 与 __typoraDisableByteWriterPrealloc 回退 wire 逐字节一致且确实生效', async () => {
   const VP = { width: 800, height: 600 };
   const run = async (disabled) => {
