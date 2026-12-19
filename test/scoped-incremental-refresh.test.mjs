@@ -30,9 +30,10 @@ after(() => { if (previousDocument === undefined) delete globalThis.document; el
 function createFakeRenderer() {
   let textureSeq = 0;
   const calls = { begin: 0, capture: 0, end: 0, layers: [], draws: [], deleted: [] };
+  calls.lastClip = null;
   return {
     calls,
-    clear() {}, present() {}, setClip() {}, updateTexture() {}, updateTextureRegion() {}, setBackgroundImages() {},
+    clear() {}, present() {}, setClip(clips) { calls.lastClip = clips || null; }, updateTexture() {}, updateTextureRegion() {}, setBackgroundImages() {},
     createTexture() { textureSeq += 1; return { id: textureSeq }; },
     deleteTexture(texture) { if (texture) calls.deleted.push(texture.id); },
     backdropBlur() { return false; },
@@ -40,7 +41,7 @@ function createFakeRenderer() {
     captureLayer() { calls.capture += 1; textureSeq += 1; return { id: textureSeq }; },
     endLayer() { calls.end += 1; },
     drawLayer(texture) { calls.layers.push(texture ? texture.id : 0); },
-    draw(rect, style, bitmap, content, transform, glyphs, extra) { calls.draws.push({ rect: [...rect], style, glyphs: glyphs || null, extra: extra || null }); return true; }
+    draw(rect, style, bitmap, content, transform, glyphs, extra) { calls.draws.push({ rect: [...rect], style, content: content ? [...content] : null, transform: transform ? [...(transform.matrix || transform)] : null, bitmap: bitmap || null, glyphs: glyphs || null, extra: extra || null, clip: calls.lastClip }); return true; }
   };
 }
 
@@ -622,4 +623,560 @@ test("R2a scene extra 预计算：跨次段重建复用同一 extra 引用；__t
   } finally {
     delete globalThis.__typoraDisableDrawStyleCache;
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// Active-A：固定浮层出现/消失的严格局部生命周期（__typoraDisableOverlayLocalRefresh 回退）
+// ---------------------------------------------------------------------------
+function setNodeStyle(h, node, patch) {
+  const next = { ...h.styles.get(node), ...patch };
+  h.styles.set(node, next);
+  node._computed = next;
+  return next;
+}
+function appendOverlay(h, options = {}) {
+  const layout = options.layout || { x: 20, y: 40, w: 60, h: 20 };
+  const style = {
+    ...BASE, ...FONT_STYLE, position: "fixed", zIndex: 80, opacity: "1",
+    backgroundColor: "rgb(240, 200, 40)", ...(options.style || {})
+  };
+  const node = {
+    nodeType: 1, tagName: options.tag || "DIV", className: options.className || "toast",
+    layout: { ...layout }, childNodes: [], _children: [], _computed: style, parentElement: h.root
+  };
+  h.styles.set(node, style);
+  if (options.text !== null) {
+    const text = options.text === undefined ? "GO" : options.text;
+    const textNode = { nodeType: 3, textContent: text, parentElement: node };
+    node.childNodes.push(textNode);
+    node._textNode = textNode;
+    if (text) {
+      node.lines = [{ start: 0, end: Array.from(text).length, text, x: layout.x, baseline: layout.y + 14, width: Array.from(text).length * 8 }];
+    }
+  }
+  const kids = h.root._children;
+  const childNodes = h.root.childNodes;
+  const at = options.insertAt == null ? kids.length : options.insertAt;
+  kids.splice(at, 0, node);
+  childNodes.splice(at, 0, node);
+  if (options._paintSource) node._paintSource = true;
+  node.dirty = { paint: true };
+  return node;
+}
+function markPaintSource(node) {
+  node._paintSource = true;
+  node.dirty = { ...(node.dirty || {}), paint: true };
+}
+function overlayAppearOptions(h, overlay, withTextSource = false, extra = {}) {
+  markPaintSource(h.active);
+  markPaintSource(overlay);
+  const sources = [h.active, overlay];
+  if (withTextSource && overlay._textNode) {
+    markPaintSource(overlay._textNode);
+    sources.push(overlay._textNode);
+  }
+  return {
+    layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+    layoutScopes: [], layoutSourceNodes: [], paintSources: sources, ...extra
+  };
+}
+function overlayHideOptions(h, overlay, extra = {}) {
+  markPaintSource(h.active);
+  markPaintSource(overlay);
+  return {
+    layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+    layoutScopes: [overlay], layoutSourceNodes: [overlay],
+    paintSources: [h.active, overlay], ...extra
+  };
+}
+function overlayDeleteOptions(h, overlay, extra = {}) {
+  markPaintSource(h.active);
+  return {
+    layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+    layoutScopes: [], layoutSourceNodes: [overlay],
+    paintSources: [h.active], ...extra
+  };
+}
+function removeOverlayDom(h, overlay) {
+  const ki = h.root._children.indexOf(overlay);
+  if (ki >= 0) h.root._children.splice(ki, 1);
+  const ci = h.root.childNodes.indexOf(overlay);
+  if (ci >= 0) h.root.childNodes.splice(ci, 1);
+  overlay.parentElement = null;
+}
+function normalizeDraw(draw) {
+  const style = draw.style || {};
+  const glyphs = draw.glyphs ? {
+    quads: (draw.glyphs.quads || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color], sdf: q.sdf === true })),
+    shadows: (draw.glyphs.shadows || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color] })),
+    decorations: (draw.glyphs.decorations || []).map((d) => ({ rect: [...d.rect], color: [...d.color], alpha: d.alpha }))
+  } : null;
+  const extra = draw.extra || null;
+  const clip = Array.isArray(draw.clip) ? draw.clip.map((entry) => ({
+    rect: entry && entry.rect ? [...entry.rect] : null,
+    clipPathOnly: !!(entry && entry.clipPathOnly),
+    world: entry && entry.world ? [...entry.world] : null
+  })) : [];
+  return {
+    rect: [...draw.rect],
+    content: draw.content ? [...draw.content] : null,
+    transform: draw.transform ? [...draw.transform] : null,
+    style: {
+      display: style.display, position: style.position, zIndex: style.zIndex,
+      opacity: style.opacity, backgroundColor: style.backgroundColor, color: style.color
+    },
+    extra: extra ? {
+      ancestorOpacity: extra.ancestorOpacity, skipOwnOpacity: extra.skipOwnOpacity,
+      skipBox: !!extra.skipBox, skipText: !!extra.skipText, backdrop: extra.backdrop || 0,
+      groupChain: (extra.groupChain || []).map((level) => ({ kind: level.kind, value: level.value }))
+    } : null,
+    clip,
+    glyphs
+  };
+}
+function redrawView(h) {
+  const from = h.renderer.calls.draws.length;
+  const frame = h.painter.paint(h.root, { treeDirty: false, redrawUi: true });
+  return {
+    items: frame.items, texts: frame.texts, draws: frame.drawCalls,
+    drawsSeq: h.renderer.calls.draws.slice(from).map(normalizeDraw)
+  };
+}
+
+test("Active-A 出现路径：root 末尾 fixed 浮层局部 append，次帧 0 重建且与 fullCollect 逐项一致", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  const h = makeHarness();
+  const { frame3 } = warmSteady(h, [h.active]);
+  const beforeItems = frame3.items;
+  const beforeTexts = frame3.texts;
+  const overlay = appendOverlay(h, { text: "GO" });
+  const appeared = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+  assert.equal(appeared.liveCount, 1, "局部 append 保留 active live（fullCollect 会掉成 0）");
+  assert.equal(appeared.items, beforeItems + 1, "浮层子树应追加进 items");
+  assert.equal(appeared.texts, beforeTexts + 1, "浮层文字计划应追加进 textPlan");
+  assert.ok(appeared.runHits >= 1, "原有静态段应继续命中");
+  // 次帧无变化：不得再重建静态段（证明 items/maps/textPlan/rangeWatch 与 run 同步正确）
+  markPaintSource(h.active);
+  const next = h.painter.paint(h.root, { treeDirty: true, paintSources: [h.active] });
+  assert.equal(next.liveCount, 1);
+  assert.equal(next.items, beforeItems + 1);
+  assert.equal(next.texts, beforeTexts + 1);
+  assert.equal(next.runBuilds, 0, "浮层出现后的无变化帧应 0 重建");
+
+  // 含文字节点 paintSource 的变体（toast 5 帧形态）同样走局部 append，不把缺失文本父 item 当可跳过
+  const overlay2 = appendOverlay(h, { text: "HI" });
+  const appeared2 = h.painter.paint(h.root, overlayAppearOptions(h, overlay2, true));
+  assert.equal(appeared2.liveCount, 1);
+  assert.equal(appeared2.items, beforeItems + 2);
+  assert.ok(appeared2.runHits >= 1);
+  // 强制 fullCollect oracle：同状态关闭局部路径，输出 item/text 数与绘制序列一致
+  const oracle = makeHarness();
+  warmSteady(oracle, [oracle.active]);
+  const oracleOverlay = appendOverlay(oracle, { text: "GO" });
+  globalThis.__typoraDisableOverlayLocalRefresh = true;
+  let oracleFrame;
+  try {
+    oracleFrame = oracle.painter.paint(oracle.root, overlayAppearOptions(oracle, oracleOverlay));
+  } finally {
+    delete globalThis.__typoraDisableOverlayLocalRefresh;
+  }
+  assert.equal(oracleFrame.liveCount, 0, "开关置位必须回退 fullCollect");
+  assert.equal(oracleFrame.items, beforeItems + 1);
+  // 局部路径单浮层现场重绘一次，与强制 fullCollect 逐项比对（先比 items/texts，再比 draw 顺序/几何/内容）
+  const localOracle = makeHarness();
+  warmSteady(localOracle, [localOracle.active]);
+  const localOverlay = appendOverlay(localOracle, { text: "GO" });
+  const localFrame = localOracle.painter.paint(localOracle.root, overlayAppearOptions(localOracle, localOverlay));
+  assert.equal(localFrame.items, oracleFrame.items);
+  assert.equal(localFrame.texts, oracleFrame.texts);
+  const localView = redrawView(localOracle);
+  const oracleView = redrawView(oracle);
+  assert.deepEqual(localView, oracleView, "局部 append 与强制 fullCollect 的 items/绘制顺序/几何/内容 oracle 必须一致");
+
+  // 回退开关置位：出现路径回到 fullCollect（items 正确但 live=0）
+  const hOff = makeHarness();
+  warmSteady(hOff, [hOff.active]);
+  const overlayOff = appendOverlay(hOff, { text: "GO" });
+  globalThis.__typoraDisableOverlayLocalRefresh = true;
+  let offFrame;
+  try {
+    offFrame = hOff.painter.paint(hOff.root, overlayAppearOptions(hOff, overlayOff));
+  } finally {
+    delete globalThis.__typoraDisableOverlayLocalRefresh;
+  }
+  assert.equal(offFrame.liveCount, 0, "开关置位出现路径必须回-fullCollect");
+  assert.equal(offFrame.items, beforeItems + 1);
+});
+
+test("Active-A 消失路径：display 隐藏与真删除局部摘除，次帧 0 重建且开关置位回退 fullCollect", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  const h = makeHarness();
+  const overlay = appendOverlay(h, { text: "GO" });
+  h.painter.paint(h.root, { treeDirty: false });
+  markPaintSource(h.active);
+  h.painter.paint(h.root, { treeDirty: true, paintSources: [h.active] });
+  markPaintSource(h.active);
+  const steady = h.painter.paint(h.root, { treeDirty: true, paintSources: [h.active] });
+  const withOverlayItems = steady.items;
+  const withOverlayTexts = steady.texts;
+  assert.ok(withOverlayItems >= 1);
+  // display 隐藏（toast 隐藏 15 帧形态）
+  setNodeStyle(h, overlay, { display: "none" });
+  const hidden = h.painter.paint(h.root, overlayHideOptions(h, overlay));
+  assert.equal(hidden.liveCount, 1, "局部摘除保留 active live（fullCollect 会掉成 0）");
+  assert.equal(hidden.items, withOverlayItems - 1, "隐藏的固定浮层 item 应被局部移除");
+  assert.equal(hidden.texts, withOverlayTexts - 1, "浮层文字计划应一并移除");
+  markPaintSource(h.active);
+  const hiddenNext = h.painter.paint(h.root, { treeDirty: true, paintSources: [h.active] });
+  assert.equal(hiddenNext.runBuilds, 0, "隐藏后的无变化帧应 0 重建（无幽灵/缓存污染）");
+  assert.equal(hiddenNext.items, withOverlayItems - 1);
+  // 真删除（同条件）：移除 DOM 子树，items/textPlan/索引同步
+  const h2 = makeHarness();
+  const overlay2 = appendOverlay(h2, { text: "BYE" });
+  h2.painter.paint(h2.root, { treeDirty: false });
+  markPaintSource(h2.active);
+  h2.painter.paint(h2.root, { treeDirty: true, paintSources: [h2.active] });
+  markPaintSource(h2.active);
+  const steady2 = h2.painter.paint(h2.root, { treeDirty: true, paintSources: [h2.active] });
+  removeOverlayDom(h2, overlay2);
+  const deleted = h2.painter.paint(h2.root, overlayDeleteOptions(h2, overlay2));
+  assert.equal(deleted.liveCount, 1, "真删除局部摘除保留 active live");
+  assert.equal(deleted.items, steady2.items - 1);
+  assert.equal(deleted.texts, steady2.texts - 1);
+  markPaintSource(h2.active);
+  const deletedNext = h2.painter.paint(h2.root, { treeDirty: true, paintSources: [h2.active] });
+  assert.equal(deletedNext.runBuilds, 0, "真删除后的无变化帧应 0 重建");
+  assert.equal(deletedNext.items, steady2.items - 1);
+
+  // oracle：display 隐藏与真删除均与强制 fullCollect 的最终重绘一致
+  for (const mode of ["display", "delete"]) {
+    const run = (disable) => {
+      const hh = makeHarness();
+      const ov = appendOverlay(hh, { text: mode === "display" ? "GO" : "BYE" });
+      hh.painter.paint(hh.root, { treeDirty: false });
+      markPaintSource(hh.active);
+      hh.painter.paint(hh.root, { treeDirty: true, paintSources: [hh.active] });
+      markPaintSource(hh.active);
+      hh.painter.paint(hh.root, { treeDirty: true, paintSources: [hh.active] });
+      if (disable) globalThis.__typoraDisableOverlayLocalRefresh = true;
+      try {
+        let frame;
+        if (mode === "display") {
+          setNodeStyle(hh, ov, { display: "none" });
+          frame = hh.painter.paint(hh.root, overlayHideOptions(hh, ov));
+        } else {
+          removeOverlayDom(hh, ov);
+          frame = hh.painter.paint(hh.root, overlayDeleteOptions(hh, ov));
+        }
+        return { frame, view: redrawView(hh) };
+      } finally {
+        if (disable) delete globalThis.__typoraDisableOverlayLocalRefresh;
+      }
+    };
+    const local = run(false);
+    const oracle = run(true);
+    assert.equal(local.frame.items, oracle.frame.items);
+    assert.equal(local.frame.texts, oracle.frame.texts);
+    assert.equal(oracle.frame.liveCount, 0, mode + " 开关置位必须回退 fullCollect");
+    assert.deepEqual(local.view, oracle.view, mode + " 局部摘除与 fullCollect oracle 必须一致");
+  }
+});
+
+test("Active-A 生命周期 oracle：appear→hide→reappear 循环与强制 fullCollect 逐帧一致且无幽灵", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  const run = (disable) => {
+    if (disable) globalThis.__typoraDisableOverlayLocalRefresh = true;
+    else delete globalThis.__typoraDisableOverlayLocalRefresh;
+    try {
+      const h = makeHarness();
+      warmSteady(h, [h.active]);
+      const overlay = appendOverlay(h, { text: "GO" });
+      const appearFrame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+      const appearView = redrawView(h);
+      setNodeStyle(h, overlay, { display: "none" });
+      const hideFrame = h.painter.paint(h.root, overlayHideOptions(h, overlay));
+      const hideView = redrawView(h);
+      // 在 DOM 里保留节点再次显示（含 track 文本源），验证映射/索引/rangeWatch 已清理可重建
+      setNodeStyle(h, overlay, { display: "block" });
+      const showFrame = h.painter.paint(h.root, overlayAppearOptions(h, overlay, true));
+      const showView = redrawView(h);
+      // 再次隐藏并真删除，确认状态持续可循环
+      setNodeStyle(h, overlay, { display: "none" });
+      const hide2Frame = h.painter.paint(h.root, overlayHideOptions(h, overlay));
+      removeOverlayDom(h, overlay);
+      const deleteFrame = h.painter.paint(h.root, overlayDeleteOptions(h, overlay));
+      const deleteView = redrawView(h);
+      return { frames: [appearFrame, hideFrame, showFrame, hide2Frame, deleteFrame], views: [appearView, hideView, showView, deleteView] };
+    } finally {
+      delete globalThis.__typoraDisableOverlayLocalRefresh;
+    }
+  };
+  const local = run(false);
+  const oracle = run(true);
+  for (let i = 0; i < local.frames.length; i += 1) {
+    assert.equal(local.frames[i].items, oracle.frames[i].items, "frame " + i + " items 一致");
+    assert.equal(local.frames[i].texts, oracle.frames[i].texts, "frame " + i + " texts 一致");
+  }
+  for (let i = 0; i < local.views.length; i += 1) {
+    assert.deepEqual(local.views[i], oracle.views[i], "view " + i + " 与 fullCollect oracle 一致");
+  }
+  assert.equal(oracle.frames[0].liveCount, 0, "开关置位 appear 回退 fullCollect");
+  assert.equal(oracle.frames[1].liveCount, 0, "开关置位 hide 回退 fullCollect");
+});
+
+
+test("Active-A 出现负例：多浮层/非末尾/负 z/z 顺序冲突/隐藏无 item/textPass/普通流必须回退 fullCollect", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  // 1) 多浮层同帧出现
+  {
+    const h = makeHarness(); warmSteady(h, [h.active]);
+    const before = h.painter.paint(h.root, { treeDirty: false }).items;
+    const a = appendOverlay(h, { text: "A" });
+    const b = appendOverlay(h, { text: "B" });
+    markPaintSource(a); markPaintSource(b);
+    const frame = h.painter.paint(h.root, {
+      layoutDirty: true, treeDirty: true, layoutDeltaScoped: true, layoutScopes: [], layoutSourceNodes: [],
+      paintSources: [h.active, a, b]
+    });
+    assert.equal(frame.liveCount, 0, "多浮层必须回退 fullCollect");
+    assert.equal(frame.items, before + 2);
+  }
+  // 2) 非末尾插入（后面还有可见兄弟）
+  {
+    const h = makeHarness(); warmSteady(h, [h.active]);
+    const overlay = appendOverlay(h, { text: "MID", insertAt: 2 }); // active/extra 仍在其后且可见
+    const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "非末尾插入必须回退 fullCollect");
+  }
+  // 3) 负 z
+  {
+    const h = makeHarness(); warmSteady(h, [h.active]);
+    const overlay = appendOverlay(h, { text: "NEG", style: { zIndex: -1 } });
+    const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "负 z-index 必须回退 fullCollect");
+  }
+  // 4) z-index 顺序冲突：现有 root 定位于项 z=20，新浮层 z=10 应排在它前面，不能追加末尾
+  {
+    const h = makeHarness();
+    setNodeStyle(h, h.scope, { zIndex: 20 });
+    warmSteady(h, [h.active]);
+    const overlay = appendOverlay(h, { text: "LOWZ", style: { zIndex: 10 } });
+    const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "z-index 不能证明仍排最后时必须回退 fullCollect");
+  }
+  // 5) 隐藏/零 item 的新浮层不得被当作可跳过：必须回退 fullCollect（live=0 且不新增 item）
+  {
+    const h = makeHarness(); warmSteady(h, [h.active]);
+    const before = h.painter.paint(h.root, { treeDirty: false }).items;
+    const overlay = appendOverlay(h, { text: "HIDDEN", style: { display: "none" } });
+    const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "隐藏浮层无 item 必须回退 fullCollect");
+    assert.equal(frame.items, before, "隐藏浮层不应进入 items");
+  }
+  // 6) textPass / 负 z 后代：出现路径回退 fullCollect
+  {
+    const h = makeHarness(); warmSteady(h, [h.active]);
+    const overlay = appendOverlay(h, { text: "PASS" });
+    const childStyle = { ...BASE, position: "relative", zIndex: -1, backgroundColor: "rgb(5, 5, 5)" };
+    const child = { nodeType: 1, tagName: "SPAN", className: "", layout: { x: 24, y: 44, w: 10, h: 8 }, childNodes: [], _children: [], _computed: childStyle, parentElement: overlay };
+    h.styles.set(child, childStyle);
+    overlay._children.push(child); overlay.childNodes.push(child);
+    const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "负 z/textPass 子树必须回退 fullCollect");
+  }
+  // 7) 非 fixed/absolute 的 root 新节点：不进入浮层路径，保持 R1 回退 fullCollect
+  {
+    const h = makeHarness(); warmSteady(h, [h.active]);
+    const before = h.painter.paint(h.root, { treeDirty: false }).items;
+    const overlay = appendOverlay(h, { text: "FLOW", style: { position: "static" } });
+    const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "非 fixed/absolute 新节点必须回退 fullCollect");
+    assert.equal(frame.items, before + 1);
+  }
+  // 8) 外部几何变化 + 浮层出现：不得局部 append
+  {
+    const h = makeHarness(); warmSteady(h, [h.active]);
+    const overlay = appendOverlay(h, { text: "EXT" });
+    h.active.layout = { ...h.active.layout, x: 200 };
+    const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "外部几何变化必须回退 fullCollect");
+  }
+});
+
+test("Active-A 消失负例：多浮层/普通流 display/外部几何/外部 scope/textPass 必须回退 fullCollect", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  const setup = (extraOverlay) => {
+    const h = makeHarness();
+    const o1 = appendOverlay(h, { text: "ONE" });
+    let o2 = null;
+    if (extraOverlay) o2 = appendOverlay(h, { text: "TWO" });
+    h.painter.paint(h.root, { treeDirty: false });
+    markPaintSource(h.active);
+    h.painter.paint(h.root, { treeDirty: true, paintSources: [h.active] });
+    return { h, o1, o2 };
+  };
+  // 1) 多浮层同时隐藏
+  {
+    const { h, o1, o2 } = setup(true);
+    setNodeStyle(h, o1, { display: "none" });
+    setNodeStyle(h, o2, { display: "none" });
+    markPaintSource(h.active); markPaintSource(o1); markPaintSource(o2);
+    const frame = h.painter.paint(h.root, {
+      layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+      layoutScopes: [o1, o2], layoutSourceNodes: [o1, o2],
+      paintSources: [h.active, o1, o2]
+    });
+    assert.equal(frame.liveCount, 0, "多浮层同时隐藏必须回退 fullCollect");
+  }
+  // 2) 普通流 display 变化（非 root 固定浮层）
+  {
+    const { h } = setup(false);
+    setNodeStyle(h, h.extra1, { display: "none" });
+    markPaintSource(h.active);
+    const frame = h.painter.paint(h.root, {
+      layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+      layoutScopes: [], layoutSourceNodes: [], paintSources: [h.active]
+    });
+    assert.equal(frame.liveCount, 0, "普通流 display 变化必须回退 fullCollect");
+  }
+  // 3) 隐藏浮层同时外部几何变化
+  {
+    const { h, o1 } = setup(false);
+    setNodeStyle(h, o1, { display: "none" });
+    h.active.layout = { ...h.active.layout, x: 200 };
+    markPaintSource(h.active); markPaintSource(o1);
+    const frame = h.painter.paint(h.root, overlayHideOptions(h, o1));
+    assert.equal(frame.liveCount, 0, "浮层隐藏叠加外部几何变化必须回退 fullCollect");
+  }
+  // 4) 隐藏浮层同时外部 scope 变化
+  {
+    const { h, o1 } = setup(false);
+    setNodeStyle(h, o1, { display: "none" });
+    h.label.layout = { x: 10, y: 10, w: 112, h: 24 };
+    markPaintSource(h.label); markPaintSource(h.active); markPaintSource(o1);
+    const frame = h.painter.paint(h.root, {
+      layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+      layoutScopes: [o1, h.scope], layoutSourceNodes: [o1, h.label],
+      paintSources: [h.label, h.active, o1]
+    });
+    assert.equal(frame.liveCount, 0, "外部 scope 变化必须回退 fullCollect");
+  }
+  // 5) 浮层子树含 textPass（负 z 子项 + 自身文字）：隐藏时必须回退 fullCollect
+  {
+    const h = makeHarness();
+    const overlay = appendOverlay(h, { text: "PASS" });
+    const childStyle = { ...BASE, position: "relative", zIndex: -1, backgroundColor: "rgb(5, 5, 5)" };
+    const child = { nodeType: 1, tagName: "SPAN", className: "", layout: { x: 24, y: 44, w: 10, h: 8 }, childNodes: [], _children: [], _computed: childStyle, parentElement: overlay };
+    h.styles.set(child, childStyle);
+    overlay._children.push(child); overlay.childNodes.push(child);
+    h.painter.paint(h.root, { treeDirty: false });
+    markPaintSource(h.active);
+    h.painter.paint(h.root, { treeDirty: true, paintSources: [h.active] });
+    setNodeStyle(h, overlay, { display: "none" });
+    const frame = h.painter.paint(h.root, overlayHideOptions(h, overlay));
+    assert.equal(frame.liveCount, 0, "含 textPass 的浮层隐藏必须回退 fullCollect");
+  }
+  // 6) 回退开关置位：隐藏恢复 fullCollect
+  {
+    const { h, o1 } = setup(false);
+    setNodeStyle(h, o1, { display: "none" });
+    globalThis.__typoraDisableOverlayLocalRefresh = true;
+    let frame;
+    try {
+      frame = h.painter.paint(h.root, overlayHideOptions(h, o1));
+    } finally {
+      delete globalThis.__typoraDisableOverlayLocalRefresh;
+    }
+    assert.equal(frame.liveCount, 0, "开关置位隐藏必须回 fullCollect");
+  }
+});
+
+
+test("Active-A 出现负例：已有后代 item 的 fixed 根必须回退 fullCollect", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  const h = makeHarness();
+  const overlay = appendOverlay(h, { text: "PARENT", style: { visibility: "hidden" } });
+  const childStyle = { ...BASE, visibility: "visible", backgroundColor: "rgb(3, 4, 5)" };
+  const child = { nodeType: 1, tagName: "SPAN", className: "", layout: { x: 24, y: 44, w: 12, h: 8 }, childNodes: [], _children: [], _computed: childStyle, parentElement: overlay };
+  h.styles.set(child, childStyle); overlay._children.push(child); overlay.childNodes.push(child);
+  const initial = h.painter.paint(h.root, { treeDirty: false });
+  assert.ok(initial.items >= 1);
+  // 父节点仍无 item，但后代 child 已有 item：不得把整棵子树当全新浮层局部 append
+  setNodeStyle(h, overlay, { visibility: "visible" });
+  const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+  assert.equal(frame.liveCount, 0, "已有后代 item 必须回退 fullCollect");
+  assert.equal(frame.items, initial.items + 1, "fullCollect 后父浮层 item 进入 items（后代保持一个）");
+});
+
+test("Active-A 根上下文 oracle：root opacity/overflow clip/继承色下局部 append 与 fullCollect 一致", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  const run = (disable) => {
+    if (disable) globalThis.__typoraDisableOverlayLocalRefresh = true;
+    else delete globalThis.__typoraDisableOverlayLocalRefresh;
+    try {
+      const h = makeHarness();
+      const rootStyle = h.styles.get(h.root);
+      rootStyle.opacity = "0.5";
+      rootStyle.overflow = "hidden";
+      rootStyle.color = "rgb(200, 10, 20)";
+      h.root._computed = rootStyle;
+      warmSteady(h, [h.active]);
+      const overlay = appendOverlay(h, { text: "CTX", style: { color: undefined } });
+      const frame = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+      const view = redrawView(h);
+      return { frame, view };
+    } finally {
+      delete globalThis.__typoraDisableOverlayLocalRefresh;
+    }
+  };
+  const local = run(false);
+  const oracle = run(true);
+  assert.equal(local.frame.items, oracle.frame.items);
+  assert.equal(local.frame.texts, oracle.frame.texts);
+  assert.equal(oracle.frame.liveCount, 0, "开关置位必须回退 fullCollect");
+  assert.deepEqual(local.view, oracle.view, "root 上下文（opacity/clip/继承色）下 oracle 必须一致");
+});
+
+
+test("Active-A absolute 根级浮层：局部 append/remove 与 fullCollect oracle 一致", () => {
+  delete globalThis.__typoraDisableOverlayLocalRefresh;
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  const run = (disable) => {
+    if (disable) globalThis.__typoraDisableOverlayLocalRefresh = true;
+    else delete globalThis.__typoraDisableOverlayLocalRefresh;
+    try {
+      const h = makeHarness();
+      warmSteady(h, [h.active]);
+      const overlay = appendOverlay(h, { text: "ABS", style: { position: "absolute", zIndex: 0 } });
+      const appear = h.painter.paint(h.root, overlayAppearOptions(h, overlay));
+      const appearView = redrawView(h);
+      setNodeStyle(h, overlay, { display: "none" });
+      const hide = h.painter.paint(h.root, overlayHideOptions(h, overlay));
+      const hideView = redrawView(h);
+      return { appear, hide, appearView, hideView };
+    } finally {
+      delete globalThis.__typoraDisableOverlayLocalRefresh;
+    }
+  };
+  const local = run(false);
+  const oracle = run(true);
+  assert.equal(local.appear.items, oracle.appear.items);
+  assert.equal(local.appear.texts, oracle.appear.texts);
+  assert.equal(local.hide.items, oracle.hide.items);
+  assert.equal(local.hide.texts, oracle.hide.texts);
+  assert.equal(oracle.appear.liveCount, 0);
+  assert.equal(oracle.hide.liveCount, 0);
+  assert.deepEqual(local.appearView, oracle.appearView);
+  assert.deepEqual(local.hideView, oracle.hideView);
 });
