@@ -1227,6 +1227,12 @@ test('R4 observer trace 阶段计时与 kernel 8 项 stats 全量贯出', () => 
       'opsPrepMs', 'encodeMs', 'wasmMs', 'decodeMs', 'materializeMs',
       'recordsProcessed', 'inputBytes', 'outputBytes', 'changedBoxes', 'changedLines',
       'cacheHits', 'cacheMisses', 'invalidatedNodes', 'reflowNodes', 'kernelRemoved', 'fallbackCount',
+      'opsPrepStateMs', 'opsPrepSplitMs', 'opsPrepNewLoopMs', 'opsPrepExistingLoopMs', 'opsPrepCommitMs', 'opsPrepUnaccountedMs',
+      'opsPrepDeep', 'newNodesCount', 'oldEntriesCount', 'prepareNodePayloadCalls',
+      'styleSigCalls', 'styleSigPairsTotal', 'extraKeyChecks', 'textBuilds', 'textRefChecks', 'textDeepChecks',
+      'internCalls', 'opsTotal', 'opsPushCalls', 'opsInsertNode', 'metaOverlayWrites', 'prepCommitCalls',
+      'opsPrepStyleSigMs', 'opsPrepNewTextBuildMs', 'opsPrepInternTotalMs', 'opsPrepInternEncodeMs', 'opsPrepInternKeyMapMs',
+      'opsPrepOpsPushMs', 'opsPrepMetaBuildMs', 'opsPrepMetaWriteMs',
     ]) {
       assert.equal(typeof fullTrace[key], 'number', 'trace 缺字段 ' + key);
     }
@@ -1236,6 +1242,11 @@ test('R4 observer trace 阶段计时与 kernel 8 项 stats 全量贯出', () => 
     assert.ok(fullTrace.cacheHits + fullTrace.cacheMisses > 0, 'cache stats 必须贯出');
     assert.equal(fullTrace.fallbackCount, 0);
     assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0);
+    assert.equal(fullTrace.opsPrepDeep, 0, 'Full 默认关深剖析');
+    assert.equal(fullTrace.opsTotal, 0, 'Full 帧无 Delta ops');
+    assert.ok(fullTrace.prepareNodePayloadCalls >= 4, 'Full 新节点准备计数应透出');
+    assert.ok(typeof fullTrace.internCalls === 'number' && fullTrace.internCalls >= 0, 'Full intern 计数应透出');
+    assert.equal(fullTrace.opsPrepNewTextBuildMs, 0, '深剖析关时深计时为 0');
 
     tree.numText.textContent = '100';
     backend.compute(viewport);
@@ -1246,8 +1257,39 @@ test('R4 observer trace 阶段计时与 kernel 8 项 stats 全量贯出', () => 
     assert.ok(deltaTrace.buildMs + 0.02 >= deltaTrace.prepMs + deltaTrace.textBatchMs);
     assert.equal(deltaTrace.fallbackCount, 0);
     assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0);
+    assert.equal(deltaTrace.opsPrepDeep, 0, '深剖析默认关 trace opsPrepDeep=0');
+    for (const key of ['opsPrepStateMs', 'opsPrepSplitMs', 'opsPrepNewLoopMs', 'opsPrepExistingLoopMs', 'opsPrepCommitMs',
+      'opsPrepUnaccountedMs', 'newNodesCount', 'oldEntriesCount', 'prepareNodePayloadCalls',
+      'styleSigCalls', 'extraKeyChecks', 'textBuilds', 'textRefChecks', 'textDeepChecks', 'internCalls',
+      'opsTotal', 'opsPushCalls', 'opsSetText', 'opsInsertNode', 'metaOverlayWrites', 'prepCommitCalls']) {
+      assert.equal(typeof deltaTrace[key], 'number', 'delta trace 缺字段 ' + key);
+    }
+    const deltaCoarse = deltaTrace.opsPrepStateMs + deltaTrace.opsPrepSplitMs + deltaTrace.opsPrepNewLoopMs + deltaTrace.opsPrepExistingLoopMs;
+    assert.ok(deltaCoarse <= deltaTrace.opsPrepMs + 0.05, 'delta 四段粗计时不应超过 opsPrepMs');
+    assert.ok(deltaTrace.opsPrepUnaccountedMs >= 0, 'opsPrepUnaccountedMs 不应为负');
+    assert.ok(deltaTrace.opsPrepCommitMs >= 0, 'opsPrepCommitMs 应透出');
+    assert.ok(deltaTrace.opsTotal > 0 && deltaTrace.opsPushCalls === deltaTrace.opsTotal, 'opcode 计数应透出');
+    assert.ok(deltaTrace.prepCommitCalls >= 1, 'prep.commit 次数应透出');
+    assert.ok(deltaTrace.extraKeyChecks > 0, 'existing extraKey 检查计数应透出');
+    assert.ok(typeof deltaTrace.internCalls === 'number' && deltaTrace.internCalls >= 0, '变化文本 intern 计数应透出');
+    for (const key of ['opsPrepStyleSigMs', 'opsPrepNewTextBuildMs', 'opsPrepInternTotalMs', 'opsPrepOpsPushMs', 'opsPrepMetaWriteMs']) {
+      assert.equal(deltaTrace[key], 0, '深剖析关时 ' + key + ' 应为 0');
+    }
+
+    globalThis.__typoraKernelV2OpsPrepDeep = true;
+    tree.numText.textContent = '200';
+    backend.compute(viewport);
+    const deepTrace = globalThis.__typoraLayoutTrace[globalThis.__typoraLayoutTrace.length - 1];
+    assert.equal(deepTrace.opsPrepDeep, 1, '深剖析开关应透出 opsPrepDeep=1');
+    assert.ok(deepTrace.opsPrepExistingLoopMs > 0, 'deep trace 应记录 existing 循环耗时');
+    assert.ok(deepTrace.opsPrepInternTotalMs >= 0, 'deep trace 应透出 intern 总耗时字段');
+    assert.ok(deepTrace.opsPrepInternEncodeMs >= 0, 'deep trace 应透出 intern encode 耗时字段');
+    assert.ok(deepTrace.opsPrepTextBuildMs >= 0 && deepTrace.opsPrepMetaBuildMs >= 0 && deepTrace.opsPrepMetaWriteMs >= 0);
+    assert.ok(deepTrace.opsPrepOpsPushMs >= 0 && deepTrace.opsPrepCommitMs >= 0);
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
   } finally {
     delete globalThis.__typoraLayoutTrace;
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
     resetGlobals();
     setActiveRules([]);
     setActivePseudoRules([]);

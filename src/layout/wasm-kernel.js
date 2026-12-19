@@ -71,6 +71,68 @@ function now() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
+// J1 opsPrep 探针：Level0 仅 detail 存在时累积粗分段/计数；Level1 深剖析由
+// globalThis.__typoraKernelV2OpsPrepDeep === true 或 detail.opsPrepDeep === true 开启。
+const OP_TRACE_FIELD = {
+  [OP_SET_VIEWPORT]: "opsSetViewport",
+  [OP_INSERT_NODE]: "opsInsertNode",
+  [OP_REMOVE_SUBTREE]: "opsRemoveSubtree",
+  [OP_MOVE_NODE]: "opsMoveNode",
+  [OP_SET_STYLE]: "opsSetStyle",
+  [OP_SET_TEXT]: "opsSetText",
+  [OP_SET_CHILDREN_ORDER]: "opsSetChildrenOrder",
+  [OP_INVALIDATE]: "opsInvalidate",
+  [OP_UPSERT_STYLE]: "opsUpsertStyle",
+  [OP_UPSERT_TEXT]: "opsUpsertText",
+  [OP_RESET]: "opsReset",
+};
+let activeInternDetail = null;
+
+function opsPrepDeepActive(detail) {
+  if (!detail) return false;
+  if (detail.opsPrepDeep === true) return true;
+  return typeof globalThis !== "undefined" && globalThis.__typoraKernelV2OpsPrepDeep === true;
+}
+
+function markOpsPrepDeep(detail) {
+  if (detail && typeof globalThis !== "undefined" && globalThis.__typoraKernelV2OpsPrepDeep === true) {
+    detail.opsPrepDeep = true;
+  }
+}
+
+function finishTimedCheck(detail, deep, started, timingField, result, failField = "") {
+  if (result === false && failField && detail) detail[failField] = (detail[failField] || 0) + 1;
+  if (deep) detail[timingField] = (detail[timingField] || 0) + (now() - started);
+  return result;
+}
+
+function finishStyleSig(detail, deep, started, signature, scope = "") {
+  if (deep) {
+    const elapsed = now() - started;
+    detail.opsPrepStyleSigMs = (detail.opsPrepStyleSigMs || 0) + elapsed;
+    if (scope === "new") detail.opsPrepNewStyleSigMs = (detail.opsPrepNewStyleSigMs || 0) + elapsed;
+    else if (scope === "existing") detail.opsPrepExistingStyleSigMs = (detail.opsPrepExistingStyleSigMs || 0) + elapsed;
+  }
+  return signature;
+}
+
+function makeOpsPusher(ops, detail, deep) {
+  if (!detail) return (op) => { ops.push(op); };
+  return (op) => {
+    if (deep) {
+      const started = now();
+      ops.push(op);
+      detail.opsPrepOpsPushMs = (detail.opsPrepOpsPushMs || 0) + (now() - started);
+    } else {
+      ops.push(op);
+    }
+    detail.opsPushCalls = (detail.opsPushCalls || 0) + 1;
+    detail.opsTotal = (detail.opsTotal || 0) + 1;
+    const field = OP_TRACE_FIELD[op.op];
+    if (field) detail[field] = (detail[field] || 0) + 1;
+  };
+}
+
 export function isKernelV2Enabled(scope = globalThis) {
   if (scope.__typoraDisableKernelV2 === true) return false;
   return scope.__typoraKernelV2 === true;
@@ -296,20 +358,23 @@ function uintOf(value) {
 
 const STYLE_SIGNATURE_CACHE = new WeakMap();
 const EMPTY_STYLE_SIGNATURE = "[]";
-export function styleSignature(style, detail = null) {
+export function styleSignature(style, detail = null, scope = "") {
+  const deep = opsPrepDeepActive(detail);
+  const deepStarted = deep ? now() : 0;
   if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
   const source = style && typeof style === "object" ? style : null;
-  if (!source) return EMPTY_STYLE_SIGNATURE;
+  if (!source) return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
   const cached = STYLE_SIGNATURE_CACHE.get(source);
   if (cached !== undefined) {
     if (detail) detail.styleSigCacheHits = (detail.styleSigCacheHits || 0) + 1;
-    return cached;
+    return finishStyleSig(detail, deep, deepStarted, cached, scope);
   }
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
+  if (detail) detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keys.length;
   if (keys.length === 0) {
     STYLE_SIGNATURE_CACHE.set(source, EMPTY_STYLE_SIGNATURE);
     if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
-    return EMPTY_STYLE_SIGNATURE;
+    return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
   }
   const pairs = [];
   for (const key of keys) {
@@ -325,7 +390,7 @@ export function styleSignature(style, detail = null) {
   const signature = JSON.stringify(pairs);
   STYLE_SIGNATURE_CACHE.set(source, signature);
   if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
-  return signature;
+  return finishStyleSig(detail, deep, deepStarted, signature, scope);
 }
 
 function styleInputRefOf(style) {
@@ -513,10 +578,19 @@ function normalizeTextBundleForWire(bundle) {
  * 确定性 TextBundle 字节编码（与 LK2 wire 字段顺序一致），供 TextRegistry 内容寻址复用。
  */
 export function encodeTextBundleBytes(bundle) {
+  const detail = activeInternDetail;
+  const deep = detail !== null && opsPrepDeepActive(detail);
+  const started = deep ? now() : 0;
   const normalized = normalizeTextBundleForWire(bundle);
   const w = new ByteWriter();
   encodeTextBundle(w, normalized);
-  return w.finish();
+  const bytes = w.finish();
+  if (deep) {
+    detail.opsPrepInternEncodeCalls = (detail.opsPrepInternEncodeCalls || 0) + 1;
+    detail.opsPrepInternEncodeBytes = (detail.opsPrepInternEncodeBytes || 0) + bytes.length;
+    detail.opsPrepInternEncodeMs = (detail.opsPrepInternEncodeMs || 0) + (now() - started);
+  }
+  return bytes;
 }
 
 function textMetricsRevOf(node, defaultMetricsRev = 0) {
@@ -527,10 +601,14 @@ function textMetricsRevOf(node, defaultMetricsRev = 0) {
   return uintOf(rawRev == null ? 0 : rawRev) >>> 0;
 }
 
-function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0) {
+function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0, detail = null, scope = "") {
+  const deep = opsPrepDeepActive(detail);
+  const started = deep ? now() : 0;
   const source = node || {};
   let inline = null;
+  let inlineLength = 0;
   if (Array.isArray(source.inline)) {
+    inlineLength = source.inline.length;
     inline = source.inline.map((entry) => {
       if (entry && entry.type === "element") {
         const id = resolveNodeId(entry.path);
@@ -542,13 +620,25 @@ function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0) {
       return normalizeInlineTextEntry(entry);
     });
   }
-  return {
+  const bundle = {
     text: source.text == null ? "" : String(source.text),
     inline,
     textMetrics: source.textMetrics ? normalizeTextMetrics(source.textMetrics) : null,
     fontMetrics: source.fontMetrics ? normalizeFontMetrics(source.fontMetrics) : null,
     metricsRev: textMetricsRevOf(source, defaultMetricsRev),
   };
+  if (detail) {
+    if (scope === "new") detail.newTextBuildCalls = (detail.newTextBuildCalls || 0) + 1;
+    else if (scope === "existing") detail.existingTextBuildCalls = (detail.existingTextBuildCalls || 0) + 1;
+    detail.textInlineEntriesBuilt = (detail.textInlineEntriesBuilt || 0) + inlineLength;
+  }
+  if (deep) {
+    const elapsed = now() - started;
+    detail.opsPrepTextBuildMs = (detail.opsPrepTextBuildMs || 0) + elapsed;
+    if (scope === "new") detail.opsPrepNewTextBuildMs = (detail.opsPrepNewTextBuildMs || 0) + elapsed;
+    else if (scope === "existing") detail.opsPrepExistingTextBuildMs = (detail.opsPrepExistingTextBuildMs || 0) + elapsed;
+  }
+  return bundle;
 }
 
 function sameF32As(source, key, expected) {
@@ -608,48 +698,62 @@ function sameInlineTextEntry(entry, expected) {
   return sameFirstLineAs(source.firstLine, expected.firstLine);
 }
 
-function sameTextMetricsAs(raw, expected) {
-  if (!raw) return expected == null;
-  if (!expected) return false;
-  const source = raw || {};
-  return sameF32As(source, "width", expected.width)
-    && sameF32As(source, "ascent", expected.ascent)
-    && sameF32As(source, "descent", expected.descent)
-    && sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)
-    && sameF32As(source, "xHeight", expected.xHeight)
-    && sameF32As(source, "strutAscent", expected.strutAscent)
-    && sameF32As(source, "lineAscent", expected.lineAscent)
-    && sameF32As(source, "lineBoxHeight", expected.lineBoxHeight);
+function noteTextMetricField(detail) {
+  if (detail) detail.textMetricFieldsCompared = (detail.textMetricFieldsCompared || 0) + 1;
 }
 
-function sameFontMetricsAs(raw, expected) {
+function sameTextMetricsAs(raw, expected, detail = null) {
   if (!raw) return expected == null;
   if (!expected) return false;
   const source = raw || {};
-  return sameF32As(source, "ascent", expected.ascent)
-    && sameF32As(source, "descent", expected.descent)
-    && sameF32As(source, "strutAscent", expected.strutAscent)
-    && sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)
-    && sameF32As(source, "lineAscent", expected.lineAscent)
-    && sameF32As(source, "lineBoxHeight", expected.lineBoxHeight)
-    && sameOptF32As(source, "primaryNormalLineHeight", expected.primaryNormalLineHeight)
-    && sameOptF32As(source, "primaryLineAscent", expected.primaryLineAscent);
+  noteTextMetricField(detail); if (!sameF32As(source, "width", expected.width)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "ascent", expected.ascent)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "descent", expected.descent)) return false;
+  noteTextMetricField(detail); if (!sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "xHeight", expected.xHeight)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "strutAscent", expected.strutAscent)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "lineAscent", expected.lineAscent)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "lineBoxHeight", expected.lineBoxHeight)) return false;
+  return true;
+}
+
+function sameFontMetricsAs(raw, expected, detail = null) {
+  if (!raw) return expected == null;
+  if (!expected) return false;
+  const source = raw || {};
+  noteTextMetricField(detail); if (!sameF32As(source, "ascent", expected.ascent)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "descent", expected.descent)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "strutAscent", expected.strutAscent)) return false;
+  noteTextMetricField(detail); if (!sameOptF32As(source, "normalLineHeight", expected.normalLineHeight)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "lineAscent", expected.lineAscent)) return false;
+  noteTextMetricField(detail); if (!sameF32As(source, "lineBoxHeight", expected.lineBoxHeight)) return false;
+  noteTextMetricField(detail); if (!sameOptF32As(source, "primaryNormalLineHeight", expected.primaryNormalLineHeight)) return false;
+  noteTextMetricField(detail); if (!sameOptF32As(source, "primaryLineAscent", expected.primaryLineAscent)) return false;
+  return true;
 }
 
 // 轻量等价校验：直接按 buildTextBundle 的规范化规则逐字段比对新请求与旧 bundle，
 // 命中即复用旧 bundleId/bundleKey，跳过 buildTextBundle 分配与递归 textBundleEquals。
 // 返回 false 为保守结论（不确定时交回 build+registry canonical key 路径）。
-function textSourceMatchesBundle(node, bundle, resolveNodeId, defaultMetricsRev = 0) {
-  if (!bundle) return false;
+function textSourceMatchesBundle(node, bundle, resolveNodeId, defaultMetricsRev = 0, detail = null) {
+  const deep = opsPrepDeepActive(detail);
+  const started = deep ? now() : 0;
+  if (detail) detail.textDeepChecks = (detail.textDeepChecks || 0) + 1;
+  if (!bundle) return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false);
   const source = node || {};
   const text = source.text == null ? "" : String(source.text);
-  if (text !== bundle.text) return false;
-  if (textMetricsRevOf(source, defaultMetricsRev) !== bundle.metricsRev) return false;
+  if (text !== bundle.text) return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailText");
+  if (textMetricsRevOf(source, defaultMetricsRev) !== bundle.metricsRev) {
+    return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailMetricsRev");
+  }
   if (!Array.isArray(source.inline)) {
-    if (bundle.inline != null) return false;
+    if (bundle.inline != null) return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailInline");
   } else {
-    if (!Array.isArray(bundle.inline) || source.inline.length !== bundle.inline.length) return false;
+    if (!Array.isArray(bundle.inline) || source.inline.length !== bundle.inline.length) {
+      return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailInline");
+    }
     for (let index = 0; index < source.inline.length; index += 1) {
+      if (detail) detail.textInlineEntriesCompared = (detail.textInlineEntriesCompared || 0) + 1;
       const entry = source.inline[index];
       const expected = bundle.inline[index];
       if (entry && entry.type === "element") {
@@ -657,26 +761,36 @@ function textSourceMatchesBundle(node, bundle, resolveNodeId, defaultMetricsRev 
         if (!Number.isInteger(id) || id <= 0 || id > MAX_NODE_ID) {
           throw new Error("[typora-kernel-v2] inline element path missing node id: " + String(entry.path));
         }
-        if (!expected || expected.kind !== "element" || expected.nodeId !== id) return false;
+        if (!expected || expected.kind !== "element" || expected.nodeId !== id) {
+          return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailInline");
+        }
       } else if (!sameInlineTextEntry(entry, expected)) {
-        return false;
+        return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailInline");
       }
     }
   }
-  if (!sameTextMetricsAs(source.textMetrics, bundle.textMetrics)) return false;
-  if (!sameFontMetricsAs(source.fontMetrics, bundle.fontMetrics)) return false;
-  return true;
+  if (!sameTextMetricsAs(source.textMetrics, bundle.textMetrics, detail)) {
+    return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailTextMetrics");
+  }
+  if (!sameFontMetricsAs(source.fontMetrics, bundle.fontMetrics, detail)) {
+    return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", false, "textDeepFailFontMetrics");
+  }
+  return finishTimedCheck(detail, deep, started, "opsPrepTextDeepMs", true);
 }
 
-function cachedTextSourceMatches(meta, node, metricsRev, nodeIdEpoch) {
-  if (!meta || meta.textCacheRev === undefined) return false;
-  if (meta.textCacheRev !== metricsRev || meta.textCacheEpoch !== nodeIdEpoch) return false;
+function cachedTextSourceMatches(meta, node, metricsRev, nodeIdEpoch, detail = null) {
+  const deep = opsPrepDeepActive(detail);
+  const started = deep ? now() : 0;
+  if (detail) detail.textRefChecks = (detail.textRefChecks || 0) + 1;
+  if (!meta || meta.textCacheRev === undefined) return finishTimedCheck(detail, deep, started, "opsPrepTextRefMs", false);
+  if (meta.textCacheRev !== metricsRev || meta.textCacheEpoch !== nodeIdEpoch) return finishTimedCheck(detail, deep, started, "opsPrepTextRefMs", false);
   if (node.text !== meta.textCacheText) {
-    if (!(node.text == null && meta.textCacheText == null)) return false;
+    if (!(node.text == null && meta.textCacheText == null)) return finishTimedCheck(detail, deep, started, "opsPrepTextRefMs", false);
   }
-  return node.inline === meta.textCacheInline
+  const matched = node.inline === meta.textCacheInline
     && node.textMetrics === meta.textCacheTextMetrics
     && node.fontMetrics === meta.textCacheFontMetrics;
+  return finishTimedCheck(detail, deep, started, "opsPrepTextRefMs", matched);
 }
 
 function encodeStyleTaggedValue(w, value, key) {
@@ -844,7 +958,9 @@ function extraFirstLinePartsOf(firstLine, detail = null) {
   return { present: true, first, styleRef, styleSig, fontMetrics: fm };
 }
 
-export function extraKeyPartsOf(node, detail = null) {
+export function extraKeyPartsOf(node, detail = null, scope = "") {
+  const deep = opsPrepDeepActive(detail);
+  const started = deep ? now() : 0;
   const source = node || {};
   const tag = String(source.tag == null ? "" : source.tag);
   const colSpan = intOf(source.colSpan == null ? 1 : source.colSpan);
@@ -855,7 +971,7 @@ export function extraKeyPartsOf(node, detail = null) {
   const intrinsic1 = hasIntrinsic ? f32KeyNumber(source.intrinsic[1]) : null;
   const intrinsic = hasIntrinsic ? String(intrinsic0) + "x" + String(intrinsic1) : "";
   const firstParts = extraFirstLinePartsOf(source.firstLine, detail);
-  return {
+  const parts = {
     tag,
     colSpan,
     rowSpan,
@@ -869,6 +985,13 @@ export function extraKeyPartsOf(node, detail = null) {
     firstStyleSig: firstParts.styleSig,
     firstFontMetrics: firstParts.fontMetrics,
   };
+  if (deep) {
+    const elapsed = now() - started;
+    detail.opsPrepExtraKeyMs = (detail.opsPrepExtraKeyMs || 0) + elapsed;
+    if (scope === "new") detail.opsPrepNewExtraKeyMs = (detail.opsPrepNewExtraKeyMs || 0) + elapsed;
+    else if (scope === "existing") detail.opsPrepExistingExtraKeyMs = (detail.opsPrepExistingExtraKeyMs || 0) + elapsed;
+  }
+  return parts;
 }
 
 export function extraKeyOf(node, detail = null) {
@@ -876,28 +999,46 @@ export function extraKeyOf(node, detail = null) {
 }
 
 function extraKeyMatchesMeta(node, meta, detail = null) {
+  const deep = opsPrepDeepActive(detail);
+  const started = deep ? now() : 0;
   if (detail) detail.extraKeyChecks = (detail.extraKeyChecks || 0) + 1;
   const source = node || {};
   const tag = String(source.tag == null ? "" : source.tag);
-  if (tag !== meta.extraTag) return false;
-  if (intOf(source.colSpan == null ? 1 : source.colSpan) !== meta.extraColSpan) return false;
-  if (intOf(source.rowSpan == null ? 1 : source.rowSpan) !== meta.extraRowSpan) return false;
-  if ((source.transformContainingBlock === true ? 1 : 0) !== meta.extraTcb) return false;
+  if (tag !== meta.extraTag) return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailTag");
+  if (intOf(source.colSpan == null ? 1 : source.colSpan) !== meta.extraColSpan) {
+    return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailColSpan");
+  }
+  if (intOf(source.rowSpan == null ? 1 : source.rowSpan) !== meta.extraRowSpan) {
+    return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailRowSpan");
+  }
+  if ((source.transformContainingBlock === true ? 1 : 0) !== meta.extraTcb) {
+    return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailTcb");
+  }
   const hasIntrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2;
   if (hasIntrinsic) {
-    if (meta.extraIntrinsic0 === null || meta.extraIntrinsic1 === null) return false;
-    if (!Object.is(f32KeyNumber(source.intrinsic[0]), meta.extraIntrinsic0)) return false;
-    if (!Object.is(f32KeyNumber(source.intrinsic[1]), meta.extraIntrinsic1)) return false;
+    if (meta.extraIntrinsic0 === null || meta.extraIntrinsic1 === null) {
+      return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailIntrinsic");
+    }
+    if (!Object.is(f32KeyNumber(source.intrinsic[0]), meta.extraIntrinsic0)) {
+      return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailIntrinsic");
+    }
+    if (!Object.is(f32KeyNumber(source.intrinsic[1]), meta.extraIntrinsic1)) {
+      return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailIntrinsic");
+    }
   } else if (meta.extraIntrinsic0 !== null) {
-    return false;
+    return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailIntrinsic");
   }
   const firstLine = source.firstLine || null;
   if (!firstLine) {
-    if (meta.extraFirstPresent) return false;
+    if (meta.extraFirstPresent) {
+      return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailFirstPresent");
+    }
     if (detail) detail.extraKeyReuseHits = (detail.extraKeyReuseHits || 0) + 1;
-    return true;
+    return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", true);
   }
-  if (!meta.extraFirstPresent) return false;
+  if (!meta.extraFirstPresent) {
+    return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailFirstPresent");
+  }
   const firstStyleRef = styleInputRefOf(firstLine.style);
   let firstStyleSig;
   if (meta.extraFirstStyleRef === firstStyleRef && meta.extraFirstStyleSig !== undefined) {
@@ -906,16 +1047,24 @@ function extraKeyMatchesMeta(node, meta, detail = null) {
   } else {
     firstStyleSig = firstStyleRef ? styleSignature(firstStyleRef, detail) : EMPTY_STYLE_SIGNATURE;
   }
-  if (firstStyleSig !== meta.extraFirstStyleSig) return false;
+  if (firstStyleSig !== meta.extraFirstStyleSig) {
+    return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailFirstStyle");
+  }
   const fmRaw = firstLine.fontMetrics;
   if (!fmRaw) {
-    if (meta.extraFirstFontMetrics != null) return false;
+    if (meta.extraFirstFontMetrics != null) {
+      return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailFirstFont");
+    }
   } else {
-    if (!meta.extraFirstFontMetrics) return false;
-    if (!sameExtraFontMetricsAs(fmRaw, meta.extraFirstFontMetrics)) return false;
+    if (!meta.extraFirstFontMetrics) {
+      return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailFirstFont");
+    }
+    if (!sameExtraFontMetricsAs(fmRaw, meta.extraFirstFontMetrics)) {
+      return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", false, "extraKeyFailFirstFont");
+    }
   }
   if (detail) detail.extraKeyReuseHits = (detail.extraKeyReuseHits || 0) + 1;
-  return true;
+  return finishTimedCheck(detail, deep, started, "opsPrepExtraKeyMs", true);
 }
 
 function writeHeader(w, kind, flags, frameId, viewport, treeKey) {
@@ -1287,10 +1436,12 @@ export function createWasmKernel(api, options = {}) {
     return ordered;
   }
 
-  function getOrCreateStyleId(tree, style, styleSig) {
-    const key = styleSig !== undefined ? styleSig : styleSignature(style);
+  function getOrCreateStyleId(tree, style, styleSig, detail = null) {
+    if (detail) detail.styleIdLookups = (detail.styleIdLookups || 0) + 1;
+    const key = styleSig !== undefined ? styleSig : styleSignature(style, detail);
     let id = tree.styles.get(key);
     if (id === undefined) {
+      if (detail) detail.styleIdMisses = (detail.styleIdMisses || 0) + 1;
       id = tree.nextStyleId++;
       tree.styles.set(key, id);
       tree.styleById.set(id, style || {});
@@ -1298,15 +1449,43 @@ export function createWasmKernel(api, options = {}) {
     return id;
   }
 
-  function getOrCreateTextId(tree, bundle) {
+  function getOrCreateTextId(tree, bundle, detail = null, scope = "") {
+    const deep = opsPrepDeepActive(detail);
     if (textRegistry && typeof textRegistry.internBundle === "function") {
-      const interned = textRegistry.internBundle(bundle);
+      const started = deep ? now() : 0;
+      const encodeBefore = deep ? (detail.opsPrepInternEncodeMs || 0) : 0;
+      let interned;
+      if (deep) {
+        const previousActive = activeInternDetail;
+        activeInternDetail = detail;
+        try {
+          interned = textRegistry.internBundle(bundle);
+        } finally {
+          activeInternDetail = previousActive;
+        }
+      } else {
+        interned = textRegistry.internBundle(bundle);
+      }
+      const elapsed = deep ? now() - started : 0;
       const id = interned && Number.isInteger(interned.textId) ? interned.textId : 0;
       if (id <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
       const key = interned && interned.key != null ? interned.key : (interned && interned.canonicalBytes ? String(interned.canonicalBytes.length) : JSON.stringify(bundle));
       const bytes = interned && interned.canonicalBytes instanceof Uint8Array ? interned.canonicalBytes : null;
       tree.texts.set(key, id);
       tree.textById.set(id, bundle);
+      if (detail) {
+        detail.internCalls = (detail.internCalls || 0) + 1;
+        if (interned && interned.created === true) detail.internCreated = (detail.internCreated || 0) + 1;
+        if (bytes) detail.internTotalBytes = (detail.internTotalBytes || 0) + bytes.byteLength;
+        if (typeof key === "string") detail.internKeyChars = (detail.internKeyChars || 0) + key.length;
+      }
+      if (deep) {
+        const encodeDelta = (detail.opsPrepInternEncodeMs || 0) - encodeBefore;
+        detail.opsPrepInternTotalMs = (detail.opsPrepInternTotalMs || 0) + elapsed;
+        detail.opsPrepInternKeyMapMs = (detail.opsPrepInternKeyMapMs || 0) + Math.max(0, elapsed - encodeDelta);
+        if (scope === "new") detail.opsPrepNewInternMs = (detail.opsPrepNewInternMs || 0) + elapsed;
+        else if (scope === "existing") detail.opsPrepExistingInternMs = (detail.opsPrepExistingInternMs || 0) + elapsed;
+      }
       return { textId: id, bundleKey: key, bytes };
     }
     const key = JSON.stringify(bundle);
@@ -1325,26 +1504,33 @@ export function createWasmKernel(api, options = {}) {
     return id;
   }
 
-  function prepareNodePayload(tree, node) {
+  function prepareNodePayload(tree, node, detail = null) {
+    const deep = opsPrepDeepActive(detail);
+    if (detail) detail.prepareNodePayloadCalls = (detail.prepareNodePayloadCalls || 0) + 1;
     const id = tree.pathToId.get(node.path);
     if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
     const nodeStyle = node.style || {};
     const styleRef = styleInputRefOf(node.style);
-    const styleSig = styleRef ? styleSignature(styleRef) : EMPTY_STYLE_SIGNATURE;
-    const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig);
-    const extraParts = extraKeyPartsOf(node);
+    const styleBuildsBefore = detail ? (detail.styleSigBuilds || 0) : 0;
+    if (detail && styleRef) detail.styleSigNewCalls = (detail.styleSigNewCalls || 0) + 1;
+    const styleSig = styleRef ? styleSignature(styleRef, detail, "new") : EMPTY_STYLE_SIGNATURE;
+    if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + ((detail.styleSigBuilds || 0) - styleBuildsBefore);
+    const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig, detail);
+    const extraParts = extraKeyPartsOf(node, detail, "new");
+    if (detail) detail.extraKeyNewBuilds = (detail.extraKeyNewBuilds || 0) + 1;
     let firstLine = null;
     if (node.firstLine) {
-      const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {}, extraParts.firstStyleSig);
+      const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {}, extraParts.firstStyleSig, detail);
       firstLine = {
         styleId: firstStyleId,
         fontMetrics: extraParts.firstFontMetrics,
       };
     }
-    const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev());
-    const interned = getOrCreateTextId(tree, bundle);
+    const bundle = buildTextBundle(node, (path) => resolveInlineId(tree, path), currentMetricsRev(), detail, "new");
+    const interned = getOrCreateTextId(tree, bundle, detail, "new");
     const textId = interned.textId;
     const bundleKey = interned.bundleKey;
+    const metaBuildStarted = deep ? now() : 0;
     const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
     if (node.parent != null && parentId === undefined) {
       throw invariantError("state_invariant", "missing parent node id for " + String(node.parent));
@@ -1387,6 +1573,11 @@ export function createWasmKernel(api, options = {}) {
       order: record.order,
       parentPath: node.parent == null ? null : node.parent,
     };
+    if (deep) {
+      const elapsed = now() - metaBuildStarted;
+      detail.opsPrepMetaBuildMs = (detail.opsPrepMetaBuildMs || 0) + elapsed;
+      detail.opsPrepNewMetaBuildMs = (detail.opsPrepNewMetaBuildMs || 0) + elapsed;
+    }
     return { record, meta, bytes: interned.bytes };
   }
 
@@ -1399,7 +1590,7 @@ export function createWasmKernel(api, options = {}) {
     const meta = new Map();
     const roots = [];
     for (const node of nodes) {
-      const prepared = prepareNodePayload(tree, node);
+      const prepared = prepareNodePayload(tree, node, detail);
       records.push(prepared.record);
       meta.set(node.path, prepared.meta);
       const style = tree.styleById.get(prepared.record.styleId);
@@ -1751,6 +1942,7 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function layoutV2(request, detail) {
+    markOpsPrepDeep(detail);
     const treeKey = String(request && request.tree != null && request.tree !== "" ? request.tree : "default");
     const tree = treeFor(treeKey);
     const viewport = normalizeViewport(request && request.viewport);
@@ -1837,20 +2029,36 @@ export function createWasmKernel(api, options = {}) {
         return count > 1 && !monotonic;
       },
       commit() {
+        const commitStarted = detail ? now() : 0;
+        let commitMetaEntries = 0;
+        let commitStyleEntries = 0;
+        let commitTextEntries = 0;
         if (metaOverlay !== null) {
+          commitMetaEntries = metaOverlay.size;
           for (const [path, meta] of metaOverlay) tree.meta.set(path, meta);
         }
         if (pendingStyles !== null) {
+          commitStyleEntries = pendingStyles.size;
           for (const styleId of pendingStyles) tree.sentStyles.add(styleId);
         }
         if (pendingTexts !== null) {
+          commitTextEntries = pendingTexts.size;
           for (const textId of pendingTexts) tree.sentTexts.add(textId);
+        }
+        if (detail) {
+          detail.opsPrepCommitMs = (detail.opsPrepCommitMs || 0) + (now() - commitStarted);
+          detail.prepCommitCalls = (detail.prepCommitCalls || 0) + 1;
+          detail.prepCommitMetaEntries = (detail.prepCommitMetaEntries || 0) + commitMetaEntries;
+          detail.prepCommitStyleEntries = (detail.prepCommitStyleEntries || 0) + commitStyleEntries;
+          detail.prepCommitTextEntries = (detail.prepCommitTextEntries || 0) + commitTextEntries;
         }
       },
     };
   }
 
   function layoutDeltaV2(delta, detail) {
+    markOpsPrepDeep(detail);
+    const deep = opsPrepDeepActive(detail);
     const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
     const tree = treeFor(treeKey);
     const viewport = normalizeViewport(delta && delta.viewport);
@@ -1877,15 +2085,20 @@ export function createWasmKernel(api, options = {}) {
     }
 
     const opsPrepStarted = detail ? now() : 0;
+    const createStateStarted = deep ? now() : 0;
     const prep = createDeltaOpsPrepState(tree, detail);
+    if (deep) detail.opsPrepCreateStateMs = (detail.opsPrepCreateStateMs || 0) + (now() - createStateStarted);
     const ops = [];
+    const pushOp = makeOpsPusher(ops, detail, deep);
     let needFull = false;
 
     if (!sameViewport(tree.lastViewport, viewport)) {
-      ops.push({ op: OP_SET_VIEWPORT, viewport });
+      pushOp({ op: OP_SET_VIEWPORT, viewport });
     }
 
+    const removeStarted = deep ? now() : 0;
     const rawRemove = Array.isArray(delta.remove) ? delta.remove : null;
+    if (detail) detail.removeCount = (detail.removeCount || 0) + (rawRemove !== null ? rawRemove.length : 0);
     const buildRemoveSet = prep.shouldBuildRemoveSet(rawRemove);
     const removePaths = buildRemoveSet ? new Set(rawRemove || []) : null;
     if (buildRemoveSet && detail) detail.removeSetAllocations = (detail.removeSetAllocations || 0) + 1;
@@ -1917,7 +2130,7 @@ export function createWasmKernel(api, options = {}) {
     for (const path of topRemovals) {
       const id = tree.pathToId.get(path);
       if (id === undefined) continue;
-      ops.push({ op: OP_REMOVE_SUBTREE, nodeId: id });
+      pushOp({ op: OP_REMOVE_SUBTREE, nodeId: id });
       deleteSubtreeState(tree, path, prep.removedMap());
     }
     // 兜底：remove 列表里仍残留在 live 的路径（例如祖先不在 live）直接清理。
@@ -1926,6 +2139,13 @@ export function createWasmKernel(api, options = {}) {
         if (tree.liveNodes.has(path)) deleteSubtreeState(tree, path, prep.removedMap());
       }
     }
+    const stateEnd = detail ? now() : 0;
+    if (deep) detail.opsPrepRemoveMs = (detail.opsPrepRemoveMs || 0) + (stateEnd - removeStarted);
+    if (detail) {
+      detail.opsPrepStateMs = (detail.opsPrepStateMs || 0) + (stateEnd - opsPrepStarted);
+      detail.topRemovalsCount = (detail.topRemovalsCount || 0) + topRemovals.length;
+    }
+    let prepPhase = stateEnd;
 
     const upserts = Array.isArray(delta.upsert) ? delta.upsert : [];
     if (detail) {
@@ -1943,6 +2163,7 @@ export function createWasmKernel(api, options = {}) {
       detail.extraKeyChecks = detail.extraKeyChecks || 0;
       detail.extraKeyReuseHits = detail.extraKeyReuseHits || 0;
     }
+    const splitScanStarted = deep ? now() : 0;
     const oldEntries = new Map();
     const newNodes = [];
     for (const node of upserts) {
@@ -1953,6 +2174,8 @@ export function createWasmKernel(api, options = {}) {
         newNodes.push(node);
       }
     }
+    if (deep) detail.opsPrepSplitScanMs = (detail.opsPrepSplitScanMs || 0) + (now() - splitScanStarted);
+    const allocateIdsStarted = deep ? now() : 0;
     // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
     for (const node of newNodes) allocateNodeId(tree, node.path, node);
     // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
@@ -1965,20 +2188,34 @@ export function createWasmKernel(api, options = {}) {
     // 伪节点/旧 path 清理：删除 upsert 中但 meta 缺失的旧残影（正常不会发生）。
     for (const path of oldEntries.keys()) prep.deleteMeta(path);
     for (const node of newNodes) prep.deleteMeta(node.path);
+    if (deep) detail.opsPrepAllocateIdsMs = (detail.opsPrepAllocateIdsMs || 0) + (now() - allocateIdsStarted);
+    if (detail) {
+      const splitEnd = now();
+      detail.opsPrepSplitMs = (detail.opsPrepSplitMs || 0) + (splitEnd - prepPhase);
+      detail.newNodesCount = (detail.newNodesCount || 0) + newNodes.length;
+      detail.oldEntriesCount = (detail.oldEntriesCount || 0) + oldEntries.size;
+      prepPhase = splitEnd;
+    }
 
+    const newLoopPhase = prepPhase;
+    const newSortSetupStarted = deep ? now() : 0;
     const ensureStyleOp = (styleId) => {
+      if (detail) detail.styleOpChecks = (detail.styleOpChecks || 0) + 1;
       if (prep.hasSentStyle(styleId)) return;
       const style = tree.styleById.get(styleId);
       if (style === undefined) throw new Error("[typora-kernel-v2] missing style id " + styleId);
-      ops.push({ op: OP_UPSERT_STYLE, styleId, style });
+      pushOp({ op: OP_UPSERT_STYLE, styleId, style });
       prep.addSentStyle(styleId);
+      if (detail) detail.styleOpAdded = (detail.styleOpAdded || 0) + 1;
     };
     const ensureTextOp = (textId, bytes = null) => {
+      if (detail) detail.textOpChecks = (detail.textOpChecks || 0) + 1;
       if (prep.hasSentText(textId)) return;
       const bundle = tree.textById.get(textId);
       if (bundle === undefined) throw new Error("[typora-kernel-v2] missing text id " + textId);
-      ops.push({ op: OP_UPSERT_TEXT, textId, bundle, bytes: bytes instanceof Uint8Array ? bytes : null });
+      pushOp({ op: OP_UPSERT_TEXT, textId, bundle, bytes: bytes instanceof Uint8Array ? bytes : null });
       prep.addSentText(textId);
+      if (detail) detail.textOpAdded = (detail.textOpAdded || 0) + 1;
     };
 
     // 新节点：按已分配 NodeId 升序 InsertNode（父先于子；内核要求 id 单调 > high_water）。
@@ -2007,20 +2244,35 @@ export function createWasmKernel(api, options = {}) {
       });
       if (detail) detail.newNodeSorts = (detail.newNodeSorts || 0) + 1;
     }
+    if (deep) detail.opsPrepNewSortSetupMs = (detail.opsPrepNewSortSetupMs || 0) + (now() - newSortSetupStarted);
     for (const node of sortedNew) {
       const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
       if (node.parent != null && parentId === undefined) {
         throw invariantError("state_invariant", "new node missing parent " + String(node.parent));
       }
-      const prepared = prepareNodePayload(tree, node);
+      const prepareStarted = deep ? now() : 0;
+      const prepared = prepareNodePayload(tree, node, detail);
+      if (deep) detail.opsPrepNewPrepareMs = (detail.opsPrepNewPrepareMs || 0) + (now() - prepareStarted);
       ensureStyleOp(prepared.record.styleId);
       if (prepared.record.firstLine) ensureStyleOp(prepared.record.firstLine.styleId);
       ensureTextOp(prepared.record.textId, prepared.bytes);
-      ops.push({ op: OP_INSERT_NODE, record: prepared.record });
+      pushOp({ op: OP_INSERT_NODE, record: prepared.record });
+      const metaWriteStarted = deep ? now() : 0;
       prep.writeMeta(node.path, prepared.meta);
+      if (deep) {
+        const elapsed = now() - metaWriteStarted;
+        detail.opsPrepMetaWriteMs = (detail.opsPrepMetaWriteMs || 0) + elapsed;
+        detail.opsPrepNewMetaWriteMs = (detail.opsPrepNewMetaWriteMs || 0) + elapsed;
+      }
+    }
+    if (detail) {
+      const newLoopEnd = now();
+      detail.opsPrepNewLoopMs = (detail.opsPrepNewLoopMs || 0) + (newLoopEnd - newLoopPhase);
+      prepPhase = newLoopEnd;
     }
 
     // 既有节点：移动/样式/文本/附加字段差异。
+    const existingLoopPhase = prepPhase;
     const resolveInlinePath = (path) => resolveInlineId(tree, path);
     for (const node of upserts) {
       if (!node || typeof node.path !== "string") continue;
@@ -2047,7 +2299,7 @@ export function createWasmKernel(api, options = {}) {
         if (newParentPath != null && parentId === undefined) {
           needFull = true;
         } else {
-          ops.push({ op: OP_MOVE_NODE, nodeId: tree.pathToId.get(node.path), parentId, order: newOrder });
+          pushOp({ op: OP_MOVE_NODE, nodeId: tree.pathToId.get(node.path), parentId, order: newOrder });
         }
       }
       const styleRef = styleInputRefOf(node.style);
@@ -2056,14 +2308,14 @@ export function createWasmKernel(api, options = {}) {
         newStyleSig = oldMeta.styleSig;
         if (detail) detail.styleSigReuseHits = (detail.styleSigReuseHits || 0) + 1;
       } else {
-        newStyleSig = styleRef ? styleSignature(styleRef, detail) : EMPTY_STYLE_SIGNATURE;
+        newStyleSig = styleRef ? styleSignature(styleRef, detail, "existing") : EMPTY_STYLE_SIGNATURE;
       }
       let styleId = oldMeta.styleId;
       if (newStyleSig !== oldMeta.styleSig) {
-        styleId = getOrCreateStyleId(tree, node.style || {}, newStyleSig);
+        styleId = getOrCreateStyleId(tree, node.style || {}, newStyleSig, detail);
         if (styleId !== oldMeta.styleId) {
           ensureStyleOp(styleId);
-          ops.push({ op: OP_SET_STYLE, nodeId: tree.pathToId.get(node.path), styleId });
+          pushOp({ op: OP_SET_STYLE, nodeId: tree.pathToId.get(node.path), styleId });
         }
       }
       const defaultMetricsRev = currentMetricsRev();
@@ -2075,17 +2327,17 @@ export function createWasmKernel(api, options = {}) {
         // Gate B deck 切口1：先命中按节点缓存的引用与轻量键；未命中时才按规范化字段对旧 bundle
         // 做轻量等价校验。任一命中都复用旧 bundleId/bundleKey，跳过 buildTextBundle 分配与
         // 递归深比较；未命中才走 build + registry canonical key。
-        if (cachedTextSourceMatches(oldMeta, node, metricsRev, tree.nodeIdEpoch)) {
+        if (cachedTextSourceMatches(oldMeta, node, metricsRev, tree.nodeIdEpoch, detail)) {
           bundleUnchanged = true;
           if (detail) detail.textRefHits = (detail.textRefHits || 0) + 1;
-        } else if (textSourceMatchesBundle(node, oldBundle, resolveInlinePath, defaultMetricsRev)) {
+        } else if (textSourceMatchesBundle(node, oldBundle, resolveInlinePath, defaultMetricsRev, detail)) {
           bundleUnchanged = true;
           if (detail) detail.textCompareHits = (detail.textCompareHits || 0) + 1;
         }
         if (detail) detail.textCompareSkipped = (detail.textCompareSkipped || 0) + 1;
       }
       if (!bundleUnchanged) {
-        bundle = buildTextBundle(node, resolveInlinePath, defaultMetricsRev);
+        bundle = buildTextBundle(node, resolveInlinePath, defaultMetricsRev, detail, "existing");
         if (detail) {
           detail.textChanged = (detail.textChanged || 0) + 1;
           detail.textBuilds = (detail.textBuilds || 0) + 1;
@@ -2100,28 +2352,29 @@ export function createWasmKernel(api, options = {}) {
         // when the bundle is structurally identical. With a registry we never build the
         // legacy JSON string key (it used to be an unconditional JSON.stringify per upsert).
         if (!bundleUnchanged) {
-          const interned = getOrCreateTextId(tree, bundle);
+          const interned = getOrCreateTextId(tree, bundle, detail, "existing");
           bundleKey = interned.bundleKey;
           if (interned.textId !== oldMeta.bundleId) {
             textId = interned.textId;
             ensureTextOp(textId, interned.bytes);
-            ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+            pushOp({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
           }
         }
       } else if (!bundleUnchanged) {
         const legacyBundleKey = JSON.stringify(bundle);
         bundleKey = legacyBundleKey;
         if (legacyBundleKey !== oldMeta.bundleKey) {
-          const interned = getOrCreateTextId(tree, bundle);
+          const interned = getOrCreateTextId(tree, bundle, detail, "existing");
           bundleKey = interned.bundleKey;
           if (interned.textId !== oldMeta.bundleId) {
             textId = interned.textId;
             ensureTextOp(textId, interned.bytes);
-            ops.push({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
+            pushOp({ op: OP_SET_TEXT, nodeId: tree.pathToId.get(node.path), textId });
           }
         }
       }
-      prep.writeMeta(node.path, {
+      const metaBuildStarted = deep ? now() : 0;
+      const nextMeta = {
         styleId,
         styleSig: newStyleSig,
         styleRef,
@@ -2148,10 +2401,26 @@ export function createWasmKernel(api, options = {}) {
         textCacheInline: node.inline,
         textCacheTextMetrics: node.textMetrics,
         textCacheFontMetrics: node.fontMetrics,
-      });
+      };
+      if (deep) {
+        const elapsed = now() - metaBuildStarted;
+        detail.opsPrepMetaBuildMs = (detail.opsPrepMetaBuildMs || 0) + elapsed;
+        detail.opsPrepExistingMetaBuildMs = (detail.opsPrepExistingMetaBuildMs || 0) + elapsed;
+      }
+      const metaWriteStarted = deep ? now() : 0;
+      prep.writeMeta(node.path, nextMeta);
+      if (deep) {
+        const elapsed = now() - metaWriteStarted;
+        detail.opsPrepMetaWriteMs = (detail.opsPrepMetaWriteMs || 0) + elapsed;
+        detail.opsPrepExistingMetaWriteMs = (detail.opsPrepExistingMetaWriteMs || 0) + elapsed;
+      }
     }
-
-    if (detail) detail.opsPrepMs = (detail.opsPrepMs || 0) + (now() - opsPrepStarted);
+    if (detail) {
+      const existingEnd = now();
+      detail.opsPrepExistingLoopMs = (detail.opsPrepExistingLoopMs || 0) + (existingEnd - existingLoopPhase);
+      detail.opsPrepMs = (detail.opsPrepMs || 0) + (existingEnd - opsPrepStarted);
+      prepPhase = existingEnd;
+    }
     if (needFull) {
       const result = sendV2(tree, {
         kind: "full",
