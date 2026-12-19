@@ -81,6 +81,16 @@ pub const STYLE_CONTAINER: u16 = 0x0100;
 pub const STYLE_FIRST_LINE: u16 = 0x0200;
 const INHERITED_MASK: u16 = STYLE_FONT | STYLE_TEXT;
 
+/// W3：单帧分配/簿记减量开关。true=启用帧内 scratch 复用、延迟 reserve、
+/// 栈遍历、栈集合、原地 Delta 会话；false=恢复 W3 之前的 HashSet/reserve/remove+insert 路径。
+/// 只影响分配与簿记，不改变任何 wire 字节、缓存/模板统计或事务语义。
+const W3_FRAME_ALLOC_SLIM: bool = true;
+
+/// W4：输出编码固定成本优化开关。true=按输出规模预留 Writer/输出缓冲并在布局阶段
+/// 缓存本帧 template entries/bytes（不回读 thread_local）；false=恢复 W4 之前的
+/// 零预留 Writer 与 encode_output 内 v2_template::stats() 读取。wire 字节不变。
+const W4_OUTPUT_PREALLOC: bool = true;
+
 #[derive(Clone, PartialEq)]
 struct FirstLineRef {
     style_id: u32,
@@ -158,6 +168,10 @@ struct V2Session {
     warm: Option<bool>,
     /// warm 帧 TemplateMark 映射：稳定 slot 下标 → template_id（warm/live 隔离）。
     marks: HashMap<usize, u32>,
+    /// W3：Delta 帧可复用的事务日志/校验/延迟排序暂存（帧末 clear 保留容量）。
+    journal_scratch: Vec<Undo>,
+    validation_scratch: DeltaValidation,
+    sorts_scratch: PendingSorts,
 }
 
 thread_local! {
@@ -185,32 +199,77 @@ fn sort_roots(slots: &[Option<NodeSlot>], roots: &mut Vec<usize>) {
     });
 }
 
+/// W3：小规模唯一集合——前 16 项用 Vec 线性查重（无哈希表分配），超过阈值转 HashSet；
+/// 关闭 W3 开关时直接使用 HashSet（保持旧数据结构）。
+#[derive(Clone)]
+enum MarkSet<T: Eq + std::hash::Hash> {
+    Small(Vec<T>),
+    Large(HashSet<T>),
+}
+
+impl<T: Eq + std::hash::Hash> Default for MarkSet<T> {
+    fn default() -> Self {
+        if W3_FRAME_ALLOC_SLIM { MarkSet::Small(Vec::new()) } else { MarkSet::Large(HashSet::new()) }
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Copy> MarkSet<T> {
+    fn insert(&mut self, value: T) -> bool {
+        match self {
+            MarkSet::Small(items) => {
+                if items.contains(&value) { return false; }
+                if items.len() < 16 { items.push(value); return true; }
+                let mut set: HashSet<T> = items.drain(..).collect();
+                set.insert(value);
+                *self = MarkSet::Large(set);
+                true
+            }
+            MarkSet::Large(set) => set.insert(value),
+        }
+    }
+}
+
 /// 帧内批量插入的延迟排序集合：同帧插入同一 parent 的多个子盒只在帧末排序一次；
 /// 根插入只标记一次，帧末统一 sort_roots。回滚路径仍按 Undo 各自恢复并排序。
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PendingSorts {
     parents: Vec<usize>,
     roots: bool,
+    /// W3：ops_count 提示，仅在首次 note_insert 时按需 reserve（无 Insert 帧零分配）。
+    reserve_hint: usize,
 }
 
 impl PendingSorts {
+    fn clear(&mut self) {
+        self.parents.clear();
+        self.roots = false;
+        self.reserve_hint = 0;
+    }
+
     fn note_insert(&mut self, parent: Option<usize>) {
+        if W3_FRAME_ALLOC_SLIM && self.parents.is_empty() && self.reserve_hint >= 8 {
+            self.parents.reserve(self.reserve_hint);
+        }
         match parent {
             Some(slot) => self.parents.push(slot),
             None => self.roots = true,
         }
     }
 
-    fn flush(self, session: &mut V2Session) {
-        let mut parents = self.parents;
+    fn flush(&mut self, session: &mut V2Session) {
+        let mut parents = std::mem::take(&mut self.parents);
         parents.sort_unstable();
         parents.dedup();
-        for parent in parents {
+        for &parent in &parents {
             sort_children_of(&mut session.slots, parent);
         }
+        parents.clear();
+        self.parents = parents;
         if self.roots {
             sort_roots(&session.slots, &mut session.roots);
         }
+        self.roots = false;
+        self.reserve_hint = 0;
     }
 }
 
@@ -255,30 +314,71 @@ impl V2Session {
         // 先标记祖先链（早期退出依赖脏⇒祖先脏不变式），再标记整棵子树；
         // 子树内节点的祖先要么在子树路径上、要么是 slot 的祖先，不变式保持成立。
         self.mark_dirty_with_ancestors(slot);
-        let mut stack = vec![slot];
-        let mut seen: HashSet<usize> = HashSet::new();
+        if !W3_FRAME_ALLOC_SLIM {
+            let mut stack = vec![slot];
+            let mut seen: HashSet<usize> = HashSet::new();
+            while let Some(current) = stack.pop() {
+                if !seen.insert(current) { continue; }
+                let kids = match self.slots.get(current).and_then(|entry| entry.as_ref()) {
+                    Some(node) => { self.dirty.insert(current); node.children.clone() }
+                    None => continue,
+                };
+                for kid in kids { stack.push(kid); }
+            }
+            return;
+        }
+        // W3：合法会话 children 为严格树（Move 已拒绝成环且父子唯一），无需 seen HashSet，
+        // 也不 clone children；slot 自身已由 mark_dirty_with_ancestors 标脏，从子节点入栈。
+        let slots_len = self.slots.len();
+        let V2Session { slots, dirty, .. } = self;
+        let mut stack: Vec<usize> = Vec::new();
+        if let Some(node) = slots.get(slot).and_then(|entry| entry.as_ref()) {
+            if node.children.is_empty() { return; }
+            for &kid in node.children.iter().rev() { stack.push(kid); }
+        }
+        let mut steps = 0usize;
         while let Some(current) = stack.pop() {
-            if !seen.insert(current) { continue; }
-            let kids = match self.slots.get(current).and_then(|entry| entry.as_ref()) {
-                Some(node) => { self.dirty.insert(current); node.children.clone() }
-                None => continue,
-            };
-            for kid in kids { stack.push(kid); }
+            steps += 1;
+            if steps > slots_len.saturating_add(1) { break; }
+            let Some(node) = slots.get(current).and_then(|entry| entry.as_ref()) else { continue; };
+            dirty.insert(current);
+            for &kid in node.children.iter().rev() { stack.push(kid); }
         }
     }
 
     fn mark_subtree_output(&mut self, slot: usize) {
         if self.slots.get(slot).and_then(|entry| entry.as_ref()).is_none() { return; }
-        let mut stack = vec![slot];
-        let mut seen: HashSet<usize> = HashSet::new();
+        if !W3_FRAME_ALLOC_SLIM {
+            let mut stack = vec![slot];
+            let mut seen: HashSet<usize> = HashSet::new();
+            while let Some(current) = stack.pop() {
+                if !seen.insert(current) { continue; }
+                self.force_output.insert(current);
+                let kids = match self.slots.get(current).and_then(|entry| entry.as_ref()) {
+                    Some(node) => node.children.clone(),
+                    None => continue,
+                };
+                for kid in kids { stack.push(kid); }
+            }
+            return;
+        }
+        let slots_len = self.slots.len();
+        let is_leaf = self.slots.get(slot).and_then(|entry| entry.as_ref())
+            .map_or(true, |node| node.children.is_empty());
+        if is_leaf {
+            self.force_output.insert(slot);
+            return;
+        }
+        let V2Session { slots, force_output, .. } = self;
+        let mut stack: Vec<usize> = Vec::new();
+        stack.push(slot);
+        let mut steps = 0usize;
         while let Some(current) = stack.pop() {
-            if !seen.insert(current) { continue; }
-            self.force_output.insert(current);
-            let kids = match self.slots.get(current).and_then(|entry| entry.as_ref()) {
-                Some(node) => node.children.clone(),
-                None => continue,
-            };
-            for kid in kids { stack.push(kid); }
+            steps += 1;
+            if steps > slots_len.saturating_add(1) { break; }
+            let Some(node) = slots.get(current).and_then(|entry| entry.as_ref()) else { continue; };
+            force_output.insert(current);
+            for &kid in node.children.iter().rev() { stack.push(kid); }
         }
     }
 
@@ -343,6 +443,13 @@ impl<'a> Reader<'a> {
     fn opt_string(&mut self) -> Result<Option<String>, ()> {
         if self.bool_()? { Ok(Some(self.string()?)) } else { Ok(None) }
     }
+    /// W3：借用输入中的 tree_key，避免每个 Delta 帧都分配 String；语义与 string() 相同。
+    fn string_ref(&mut self) -> Result<&'a str, ()> {
+        let len = self.varint()? as usize;
+        if len > self.remaining() { return Err(()); }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).map_err(|_| ())
+    }
     fn count(&mut self) -> Result<usize, ()> {
         let count = self.varint()? as usize;
         // 每项至少占 1 字节：用剩余字节数做天然上限，避免恶意 count 触发巨量分配。
@@ -354,7 +461,7 @@ impl<'a> Reader<'a> {
 struct Writer { buf: Vec<u8> }
 
 impl Writer {
-    fn new() -> Self { Self { buf: Vec::new() } }
+    fn with_capacity(capacity: usize) -> Self { Self { buf: Vec::with_capacity(capacity) } }
     fn u8(&mut self, value: u8) { self.buf.push(value); }
     fn u16le(&mut self, value: u16) { self.buf.extend_from_slice(&value.to_le_bytes()); }
     fn u32le(&mut self, value: u32) { self.buf.extend_from_slice(&value.to_le_bytes()); }
@@ -685,10 +792,27 @@ fn validate_live_refs(session: &V2Session) -> Result<(), ()> {
 
 /// R1：Delta 仅复核本帧改变引用/插入的槽位；涉及 RemoveSubtree 时仍全量复核
 /// （删除可能让其他活节点的 inline element 引用悬空）。语义与每帧全量校验一致。
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct DeltaValidation {
     slots: Vec<usize>,
     full_scan: bool,
+    /// W3：ops_count 提示；首次 record_slot 时按需 reserve（无/少槽帧避免无效分配）。
+    ops_hint: usize,
+}
+
+impl DeltaValidation {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.full_scan = false;
+        self.ops_hint = 0;
+    }
+
+    fn record_slot(&mut self, slot: usize) {
+        if W3_FRAME_ALLOC_SLIM && self.slots.capacity() < self.ops_hint && self.ops_hint >= 8 {
+            self.slots.reserve(self.ops_hint);
+        }
+        self.slots.push(slot);
+    }
 }
 
 struct OutBox { id: u32, flags: u8, rect: [f32; 4], content: [f32; 4] }
@@ -703,6 +827,9 @@ struct OutputData {
     cache_misses: u32,
     template_hits: u32,
     template_misses: u32,
+    /// W4：布局结束后同一快照里的模板缓存 entries/bytes，encode_output 不再单独借用。
+    template_entries: u32,
+    template_bytes: u32,
 }
 
 fn same_f32_4(a: &[f32; 4], b: &[f32; 4]) -> bool {
@@ -821,13 +948,11 @@ fn update_line_state(session: &mut V2Session, id: u32, lines: &[LineBox]) -> (bo
 
 fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: bool, disable_template: bool) -> Result<OutputData, ()> {
     let dirty = std::mem::take(&mut session.dirty);
-    let forced_output = std::mem::take(&mut session.force_output);
+    let mut forced_output = std::mem::take(&mut session.force_output);
     let invalidated_nodes = dirty.iter()
         .filter(|slot| session.slots.get(**slot).and_then(|entry| entry.as_ref()).is_some())
         .count().min(u32::MAX as usize) as u32;
     let before_template = v2_template::stats();
-    let mut candidates: HashSet<usize> = if full_snapshot { HashSet::new() } else { dirty.clone() };
-    if !full_snapshot { candidates.extend(forced_output); }
     let mut cache = LayoutCache::new(dirty, std::mem::take(&mut session.subtree_cache));
     let template_mode = if session.warm == Some(true) {
         TemplateMode::Warm(session.marks.clone())
@@ -849,7 +974,11 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
     let after_template = v2_template::stats();
     let template_hits = after_template.hits.saturating_sub(before_template.hits).min(u32::MAX as u64) as u32;
     let template_misses = after_template.misses.saturating_sub(before_template.misses).min(u32::MAX as u64) as u32;
-    let (entries, cache_hits, cache_misses, reflow_nodes, touched) = cache_out.expect("cached layout returns cache").into_parts();
+    let template_entries = after_template.entries.min(u32::MAX as usize) as u32;
+    let template_bytes = after_template.bytes.min(u32::MAX as usize) as u32;
+    let (entries, cache_hits, cache_misses, reflow_nodes, touched, mut dirty_slots) = cache_out
+        .expect("cached layout returns cache")
+        .into_parts();
     session.subtree_cache = entries;
     let mut boxes: Vec<OutBox> = Vec::new();
     let mut lines_out: Vec<OutLine> = Vec::new();
@@ -874,9 +1003,25 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
         removed_ids = std::mem::take(&mut session.pending_removed);
         removed_ids.sort_unstable();
         removed_ids.dedup();
-        candidates.extend(touched.into_iter());
-        let mut ordered: Vec<usize> = candidates.into_iter().collect();
-        ordered.sort_unstable();
+        let mut ordered: Vec<usize>;
+        if W3_FRAME_ALLOC_SLIM {
+            // W3：dirty/forced/touched 直接用 Vec 合并排序去重，避免 dirty.clone() 与 candidates HashSet 分配。
+            let mut slots_vec: Vec<usize> = Vec::with_capacity(
+                dirty_slots.len().saturating_add(forced_output.len()).saturating_add(touched.len()),
+            );
+            slots_vec.extend(dirty_slots.iter().copied());
+            slots_vec.extend(forced_output.drain());
+            slots_vec.extend(touched.into_iter());
+            slots_vec.sort_unstable();
+            slots_vec.dedup();
+            ordered = slots_vec;
+        } else {
+            let mut candidates: HashSet<usize> = dirty_slots.clone();
+            candidates.extend(forced_output.iter().copied());
+            candidates.extend(touched.iter().copied());
+            ordered = candidates.into_iter().collect();
+            ordered.sort_unstable();
+        }
         for slot_index in ordered {
             let Some(slot) = session.slots.get(slot_index).and_then(|entry| entry.as_ref()) else { continue; };
             let id = slot.node_id;
@@ -902,15 +1047,41 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
             }
         }
     }
+    if W3_FRAME_ALLOC_SLIM {
+        // W3：清空后回填 session.dirty，保留 HashSet 容量供下一帧失效传播复用。
+        dirty_slots.clear();
+        session.dirty = dirty_slots;
+    }
     session.last_viewport = Some(*viewport);
-    Ok(OutputData { boxes, lines: lines_out, removed: removed_ids, invalidated_nodes, reflow_nodes, cache_hits, cache_misses, template_hits, template_misses })
+    Ok(OutputData {
+        boxes, lines: lines_out, removed: removed_ids, invalidated_nodes, reflow_nodes,
+        cache_hits, cache_misses, template_hits, template_misses, template_entries, template_bytes,
+    })
 }
 
 #[derive(Clone, Copy)]
 struct Viewport3 { width: f32, height: f32, dpr: f32 }
 
 fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>, full_snapshot: bool) -> Vec<u8> {
-    let mut w = Writer::new();
+    // W4：按输出规模预留编码缓冲，避免小容量 Vec 多次扩容拷贝。
+    let capacity = if W4_OUTPUT_PREALLOC {
+        match (status, output) {
+            (STATUS_OK, Some(data)) => {
+                let removed_len = if full_snapshot { 0 } else { data.removed.len() };
+                let line_items: usize = data.lines.iter().map(|item| item.lines.len()).sum();
+                let mut cap = 64usize;
+                cap = cap.saturating_add(removed_len.saturating_mul(5));
+                cap = cap.saturating_add(data.boxes.len().saturating_mul(40));
+                cap = cap.saturating_add(data.lines.len().saturating_mul(20));
+                cap = cap.saturating_add(line_items.saturating_mul(24));
+                cap
+            }
+            _ => 64,
+        }
+    } else {
+        0
+    };
+    let mut w = Writer::with_capacity(capacity);
     w.buf.extend_from_slice(MAGIC_OUT);
     w.u16le(VERSION);
     w.u8(status);
@@ -920,11 +1091,19 @@ fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>, full_sn
         Some(o) => (o.invalidated_nodes, o.reflow_nodes, o.cache_hits, o.cache_misses, o.template_hits, o.template_misses),
         None => (0, 0, 0, 0, 0, 0),
     };
-    let template_stats = v2_template::stats();
-    let (template_entries, template_bytes) = if output.is_some() {
-        (template_stats.entries.min(u32::MAX as usize) as u32, template_stats.bytes.min(u32::MAX as usize) as u32)
+    // W4：produce_output 的 after_template 快照已带 entries/bytes；关闭优化时回退旧回读。
+    let (template_entries, template_bytes) = if W4_OUTPUT_PREALLOC {
+        match output {
+            Some(data) => (data.template_entries, data.template_bytes),
+            None => (0, 0),
+        }
     } else {
-        (0, 0)
+        let template_stats = v2_template::stats();
+        if output.is_some() {
+            (template_stats.entries.min(u32::MAX as usize) as u32, template_stats.bytes.min(u32::MAX as usize) as u32)
+        } else {
+            (0, 0)
+        }
     };
     w.varint(cache_hits);
     w.varint(cache_misses);
@@ -1174,6 +1353,9 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool,
         last_viewport: None,
         warm: Some(warm),
         marks,
+        journal_scratch: Vec::new(),
+        validation_scratch: DeltaValidation::default(),
+        sorts_scratch: PendingSorts::default(),
     };
     if let Some(previous) = prev {
         for (id, state) in &previous.line_states {
@@ -1186,6 +1368,7 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool,
 
 /// R1：Delta 原地事务撤销日志。大对象（NodeSlot/LineState/CachedSubtree/整表）
 /// 通过 move 进入日志，出错逆序回放；成功帧直接丢弃，不再深拷贝 V2Session。
+#[derive(Clone)]
 enum Undo {
     Inserted { slot: usize, node_id: u32, parent: Option<usize>, old_high_water: u32 },
     RemovedSubtree {
@@ -1206,8 +1389,8 @@ enum Undo {
     CacheCleared(HashMap<usize, Vec<CachedSubtree>>),
 }
 
-fn rollback_delta(session: &mut V2Session, journal: Vec<Undo>) {
-    for entry in journal.into_iter().rev() {
+fn rollback_delta(session: &mut V2Session, journal: &mut Vec<Undo>) {
+    while let Some(entry) = journal.pop() {
         match entry {
             Undo::Inserted { slot, node_id, parent, old_high_water } => {
                 match parent {
@@ -1335,6 +1518,7 @@ fn apply_delta(
     typed_style: bool,
     journal: &mut Vec<Undo>,
     validation: &mut DeltaValidation,
+    pending_sorts: &mut PendingSorts,
 ) -> Result<Viewport3, ()> {
     let ops_count = r.count()?;
     if ops_count == 0 {
@@ -1366,17 +1550,22 @@ fn apply_delta(
     }
     let ops_count_usize = ops_count as usize;
     journal.reserve(ops_count_usize);
-    validation.slots.reserve(ops_count_usize);
-    let mut pending_sorts = PendingSorts::default();
-    pending_sorts.parents.reserve(ops_count_usize);
+    if W3_FRAME_ALLOC_SLIM {
+        validation.ops_hint = ops_count_usize;
+        pending_sorts.reserve_hint = ops_count_usize;
+    } else {
+        validation.slots.reserve(ops_count_usize);
+        pending_sorts.parents.reserve(ops_count_usize);
+    }
     let mut viewport = header_viewport;
-    let mut frame_mark_nodes: HashSet<usize> = HashSet::new();
-    let mut frame_mark_templates: HashSet<u32> = HashSet::new();
-    apply_delta_op(session, first_op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, &mut pending_sorts, journal, validation)?;
+    // W3：模板标记去重集合按需分配（小集合零哈希表分配；关闭开关时退回 HashSet）。
+    let mut frame_mark_nodes: MarkSet<usize> = MarkSet::default();
+    let mut frame_mark_templates: MarkSet<u32> = MarkSet::default();
+    apply_delta_op(session, first_op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, &mut *pending_sorts, journal, validation)?;
     for _ in 1..ops_count {
         let op = r.u8()?;
         if op == 0x0B { return Err(()); }
-        apply_delta_op(session, op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, &mut pending_sorts, journal, validation)?;
+        apply_delta_op(session, op, &mut viewport, r, warm, typed_style, &mut frame_mark_nodes, &mut frame_mark_templates, &mut *pending_sorts, journal, validation)?;
     }
     if r.remaining() != 0 { return Err(()); }
     pending_sorts.flush(session);
@@ -1390,8 +1579,8 @@ fn apply_delta_op(
     r: &mut Reader,
     warm: bool,
     typed_style: bool,
-    frame_mark_nodes: &mut HashSet<usize>,
-    frame_mark_templates: &mut HashSet<u32>,
+    frame_mark_nodes: &mut MarkSet<usize>,
+    frame_mark_templates: &mut MarkSet<u32>,
     pending_sorts: &mut PendingSorts,
     journal: &mut Vec<Undo>,
     validation: &mut DeltaValidation,
@@ -1425,7 +1614,7 @@ fn apply_delta_op(
             let node_id = node.id;
             let slot_index = session.slots.len();
             let old_high_water = session.high_water;
-            validation.slots.push(slot_index);
+            validation.record_slot(slot_index);
             journal.push(Undo::Inserted { slot: slot_index, node_id, parent: parent_slot, old_high_water });
             session.slots.push(Some(NodeSlot {
                 node_id,
@@ -1609,7 +1798,7 @@ fn apply_delta_op(
             let slot_index = *session.id_to_slot.get(&node_id).ok_or(())?;
             let old_text_ref = session.slots.get(slot_index).and_then(|entry| entry.as_ref()).ok_or(())?.text_ref;
             journal.push(Undo::SetText { slot: slot_index, old_text_ref });
-            validation.slots.push(slot_index);
+            validation.record_slot(slot_index);
             if let Some(Some(node)) = session.slots.get_mut(slot_index) {
                 node.text_ref = text_ref;
             }
@@ -1746,22 +1935,128 @@ fn same_inline(a: Option<&Vec<InlineEntry>>, b: Option<&Vec<InlineEntry>>) -> bo
 #[derive(Clone, Copy)]
 enum FrameKind { Full, Delta }
 
+fn parse_header<'a>(r: &mut Reader<'a>, frame_id: &mut u32) -> Result<(FrameKind, u8, Viewport3, &'a str), ()> {
+    let magic = r.take(4)?;
+    if magic != MAGIC_IN { return Err(()); }
+    let version = read_u16le(r)?;
+    if version != VERSION { return Err(()); }
+    let kind = match r.u8()? { 0 => FrameKind::Full, 1 => FrameKind::Delta, _ => return Err(()) };
+    let flags = r.u8()?;
+    if flags & !(FLAG_WARM_TEMPLATE | FLAG_DISABLE_TEMPLATE | FLAG_TYPED_STYLE) != 0 { return Err(()); }
+    *frame_id = r.u32le()?;
+    let viewport = Viewport3 { width: r.f32le()?, height: r.f32le()?, dpr: r.f32le()? };
+    let tree_key = r.string_ref()?;
+    Ok((kind, flags, viewport, tree_key))
+}
+
+/// W3：Delta 帧核心流程（事务应用 → 复验 → 输出）。在调用方持有的 session 上执行，
+/// 不自行 remove/insert 会话表；可复用 scratch 保留容量至帧末。
+fn delta_step_session(
+    session: &mut V2Session,
+    frame_id: u32,
+    header_viewport: Viewport3,
+    r: &mut Reader,
+    warm_flag: bool,
+    typed_style: bool,
+    disable_template: bool,
+) -> Vec<u8> {
+    if session.awaiting_full {
+        return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+    }
+    if session.warm != Some(warm_flag) {
+        session.awaiting_full = true;
+        return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+    }
+    let mut journal = if W3_FRAME_ALLOC_SLIM {
+        let mut journal = std::mem::take(&mut session.journal_scratch);
+        journal.clear();
+        journal
+    } else { Vec::new() };
+    let mut validation = if W3_FRAME_ALLOC_SLIM {
+        let mut validation = std::mem::take(&mut session.validation_scratch);
+        validation.clear();
+        validation
+    } else { DeltaValidation::default() };
+    let mut pending_sorts = if W3_FRAME_ALLOC_SLIM {
+        let mut sorts = std::mem::take(&mut session.sorts_scratch);
+        sorts.clear();
+        sorts
+    } else { PendingSorts::default() };
+    let response = (|| -> Vec<u8> {
+        let viewport = match apply_delta(
+            session, header_viewport, r, warm_flag, typed_style, &mut journal, &mut validation, &mut pending_sorts,
+        ) {
+            Ok(viewport) => viewport,
+            Err(()) => {
+                rollback_delta(session, &mut journal);
+                session.awaiting_full = true;
+                return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+            }
+        };
+        if session.awaiting_full {
+            // Reset 帧：清空后返回空 full snapshot（下一帧必须 Full）。
+            let template_stats = v2_template::stats();
+            let output = OutputData {
+                boxes: Vec::new(),
+                lines: Vec::new(),
+                removed: Vec::new(),
+                invalidated_nodes: 1,
+                reflow_nodes: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                template_hits: 0,
+                template_misses: 0,
+                template_entries: template_stats.entries.min(u32::MAX as usize) as u32,
+                template_bytes: template_stats.bytes.min(u32::MAX as usize) as u32,
+            };
+            return encode_output(STATUS_OK, frame_id, Some(&output), false);
+        }
+        let refs_valid = if validation.full_scan {
+            validate_live_refs(session).is_ok()
+        } else {
+            validation.slots.iter().all(|slot| validate_slot_refs(session, *slot).is_ok())
+        };
+        if !refs_valid {
+            rollback_delta(session, &mut journal);
+            session.awaiting_full = true;
+            return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+        }
+        let viewport_changed = session.last_viewport.map_or(true, |previous| {
+            previous.width.to_bits() != viewport.width.to_bits()
+                || previous.height.to_bits() != viewport.height.to_bits()
+                || previous.dpr.to_bits() != viewport.dpr.to_bits()
+        });
+        if viewport_changed {
+            session.mark_all_dirty();
+            let cleared = std::mem::take(&mut session.subtree_cache);
+            journal.push(Undo::CacheCleared(cleared));
+        }
+        let output = match produce_output(session, &viewport, false, disable_template) {
+            Ok(output) => output,
+            Err(()) => {
+                rollback_delta(session, &mut journal);
+                session.awaiting_full = true;
+                return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+            }
+        };
+        journal.clear();
+        encode_output(STATUS_OK, frame_id, Some(&output), false)
+    })();
+    if W3_FRAME_ALLOC_SLIM {
+        journal.clear();
+        validation.clear();
+        pending_sorts.clear();
+        session.journal_scratch = journal;
+        session.validation_scratch = validation;
+        session.sorts_scratch = pending_sorts;
+    }
+    response
+}
+
 pub fn step(input: &[u8]) -> Vec<u8> {
     let mut r = Reader::new(input);
     let mut frame_id = 0u32;
-    let header = (|| -> Result<(FrameKind, u8, Viewport3, String), ()> {
-        let magic = r.take(4)?;
-        if magic != MAGIC_IN { return Err(()); }
-        let version = read_u16le(&mut r)?;
-        if version != VERSION { return Err(()); }
-        let kind = match r.u8()? { 0 => FrameKind::Full, 1 => FrameKind::Delta, _ => return Err(()) };
-        let flags = r.u8()?;
-        if flags & !(FLAG_WARM_TEMPLATE | FLAG_DISABLE_TEMPLATE | FLAG_TYPED_STYLE) != 0 { return Err(()); }
-        frame_id = r.u32le()?;
-        let viewport = Viewport3 { width: r.f32le()?, height: r.f32le()?, dpr: r.f32le()? };
-        let tree_key = r.string()?;
-        Ok((kind, flags, viewport, tree_key))
-    })();
+    let header = parse_header(&mut r, &mut frame_id);
     let (kind, flags, header_viewport, tree_key) = match header {
         Ok(header) => header,
         Err(()) => return encode_error(frame_id, STATUS_PROTOCOL_ERROR),
@@ -1772,7 +2067,8 @@ pub fn step(input: &[u8]) -> Vec<u8> {
     v2_template::note_viewport(header_viewport.width, header_viewport.height, header_viewport.dpr);
     match kind {
         FrameKind::Full => {
-            let mut previous = SESSIONS.with(|slot| slot.borrow_mut().remove(&tree_key));
+            let tree_key_owned = tree_key.to_owned();
+            let mut previous = SESSIONS.with(|slot| slot.borrow_mut().remove(tree_key));
             let result = (|| -> Result<(V2Session, OutputData), ()> {
                 let mut session = build_session_from_full(previous.as_ref(), &mut r, warm_flag, typed_style)?;
                 if let Some(prev) = previous.as_mut() {
@@ -1786,90 +2082,38 @@ pub fn step(input: &[u8]) -> Vec<u8> {
             })();
             match result {
                 Ok((session, output)) => {
-                    SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, session); });
+                    SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key_owned, session); });
                     encode_output(STATUS_OK, frame_id, Some(&output), true)
                 }
                 Err(()) => {
                     if let Some(mut prev) = previous {
                         prev.awaiting_full = true;
-                        SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, prev); });
+                        SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key_owned, prev); });
                     }
                     encode_error(frame_id, STATUS_PROTOCOL_ERROR)
                 }
             }
         }
         FrameKind::Delta => {
-            let Some(mut session) = SESSIONS.with(|slot| slot.borrow_mut().remove(&tree_key)) else {
-                return encode_error(frame_id, STATUS_RESYNC);
-            };
-            if session.awaiting_full {
-                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
-                return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
-            }
-            if session.warm != Some(warm_flag) {
-                session.awaiting_full = true;
-                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
-                return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
-            }
-            let mut journal: Vec<Undo> = Vec::new();
-            let mut validation = DeltaValidation::default();
-            let viewport = match apply_delta(&mut session, header_viewport, &mut r, warm_flag, typed_style, &mut journal, &mut validation) {
-                Ok(viewport) => viewport,
-                Err(()) => {
-                    rollback_delta(&mut session, journal);
-                    session.awaiting_full = true;
-                    SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
-                    return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
-                }
-            };
-            if session.awaiting_full {
-                // Reset 帧：清空后返回空 full snapshot（下一帧必须 Full）。
-                let output = OutputData {
-                    boxes: Vec::new(),
-                    lines: Vec::new(),
-                    removed: Vec::new(),
-                    invalidated_nodes: 1,
-                    reflow_nodes: 0,
-                    cache_hits: 0,
-                    cache_misses: 0,
-                    template_hits: 0,
-                    template_misses: 0,
-                };
-                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
-                return encode_output(STATUS_OK, frame_id, Some(&output), false);
-            }
-            let refs_valid = if validation.full_scan {
-                validate_live_refs(&session).is_ok()
+            if W3_FRAME_ALLOC_SLIM {
+                // W3：原地修改会话，避免每帧 remove+insert 与 tree_key String clone。
+                SESSIONS.with(|slot| {
+                    let mut sessions = slot.borrow_mut();
+                    let Some(session) = sessions.get_mut(tree_key) else {
+                        return encode_error(frame_id, STATUS_RESYNC);
+                    };
+                    delta_step_session(session, frame_id, header_viewport, &mut r, warm_flag, typed_style, disable_template)
+                })
             } else {
-                validation.slots.iter().all(|slot| validate_slot_refs(&session, *slot).is_ok())
-            };
-            if !refs_valid {
-                rollback_delta(&mut session, journal);
-                session.awaiting_full = true;
-                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
-                return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
+                let Some(mut session) = SESSIONS.with(|slot| slot.borrow_mut().remove(tree_key)) else {
+                    return encode_error(frame_id, STATUS_RESYNC);
+                };
+                let response = delta_step_session(
+                    &mut session, frame_id, header_viewport, &mut r, warm_flag, typed_style, disable_template,
+                );
+                SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.to_owned(), session); });
+                response
             }
-            let viewport_changed = session.last_viewport.map_or(true, |previous| {
-                previous.width.to_bits() != viewport.width.to_bits()
-                    || previous.height.to_bits() != viewport.height.to_bits()
-                    || previous.dpr.to_bits() != viewport.dpr.to_bits()
-            });
-            if viewport_changed {
-                session.mark_all_dirty();
-                let cleared = std::mem::take(&mut session.subtree_cache);
-                journal.push(Undo::CacheCleared(cleared));
-            }
-            let output = match produce_output(&mut session, &viewport, false, disable_template) {
-                Ok(output) => output,
-                Err(()) => {
-                    rollback_delta(&mut session, journal);
-                    session.awaiting_full = true;
-                    SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key.clone(), session); });
-                    return encode_error(frame_id, STATUS_PROTOCOL_ERROR);
-                }
-            };
-            SESSIONS.with(|slot| { slot.borrow_mut().insert(tree_key, session); });
-            encode_output(STATUS_OK, frame_id, Some(&output), false)
         }
     }
 }

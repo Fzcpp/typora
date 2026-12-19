@@ -20,6 +20,13 @@ pub(crate) const TEMPLATE_MAX_ENTRIES: usize = 512;
 pub(crate) const TEMPLATE_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const TEMPLATE_MAX_NODES: usize = 4096;
 
+/// W2：模板 live probe 前的结构快指纹预筛。true=先用轻量结构指纹检查
+/// TemplateCache 是否存在同指纹候选，不存在则确定 miss 并跳过完整
+/// canonicalize/constraint/probe；false=恢复旧行为（每次 live probe 前都
+/// 完整 canonicalize + 构建 constraint + 精确探测）。快指纹是结构规范字节
+/// 的必要条件：任何可能命中的模板其快指纹必在索引中，因此不会误跳命中。
+pub(crate) const TEMPLATE_FAST_REJECT: bool = true;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TemplateUnusable;
 
@@ -71,6 +78,8 @@ pub(crate) struct TemplateEntry {
     pub constraint: Vec<u8>,
     pub nodes: Vec<TemplateNode>,
     pub meta: TemplateRootMeta,
+    /// W2：结构快指纹（canonicalize_subtree 与 fast_structure_key 同源计算），仅作预筛索引。
+    pub quick_key: u64,
     last_used: Cell<u64>,
     accounted_bytes: usize,
 }
@@ -83,9 +92,10 @@ impl TemplateEntry {
         constraint: Vec<u8>,
         nodes: Vec<TemplateNode>,
         meta: TemplateRootMeta,
+        quick_key: u64,
     ) -> Self {
         let accounted = accounted_bytes(&structure, &constraint, &nodes);
-        Self { template_id, digest, structure, constraint, nodes, meta, last_used: Cell::new(0), accounted_bytes: accounted }
+        Self { template_id, digest, structure, constraint, nodes, meta, quick_key, last_used: Cell::new(0), accounted_bytes: accounted }
     }
     pub(crate) fn accounted_bytes(&self) -> usize { self.accounted_bytes }
 }
@@ -118,6 +128,8 @@ impl TemplateKey {
 pub(crate) struct TemplateCache {
     entries: Vec<Rc<TemplateEntry>>,
     digest_index: HashMap<u64, Vec<usize>>,
+    /// W2：结构快指纹 → 条目数（0 时移除键）；淘汰/重写时重建，用于 live probe 快拒。
+    quick_index: HashMap<u64, u32>,
     bytes: usize,
     clock: u64,
     hits: u64,
@@ -126,13 +138,32 @@ pub(crate) struct TemplateCache {
 
 impl TemplateCache {
     fn new() -> Self {
-        Self { entries: Vec::new(), digest_index: HashMap::new(), bytes: 0, clock: 0, hits: 0, misses: 0 }
+        Self {
+            entries: Vec::new(), digest_index: HashMap::new(), quick_index: HashMap::new(),
+            bytes: 0, clock: 0, hits: 0, misses: 0,
+        }
+    }
+
+    fn quick_count_add(&mut self, quick_key: u64) {
+        let count = self.quick_index.entry(quick_key).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn quick_count_remove(&mut self, quick_key: u64) {
+        let remaining = match self.quick_index.get_mut(&quick_key) {
+            Some(count) => { *count = count.saturating_sub(1); *count }
+            None => return,
+        };
+        if remaining == 0 { self.quick_index.remove(&quick_key); }
     }
 
     fn rebuild_index(&mut self) {
         self.digest_index.clear();
+        self.quick_index.clear();
         for (index, entry) in self.entries.iter().enumerate() {
             self.digest_index.entry(entry.digest).or_default().push(index);
+            let count = self.quick_index.entry(entry.quick_key).or_insert(0);
+            *count = count.saturating_add(1);
         }
     }
 
@@ -175,12 +206,20 @@ impl TemplateCache {
         if let Some(index) = existing_index {
             let previous = &self.entries[index];
             self.bytes = self.bytes.saturating_sub(previous.accounted_bytes);
+            let old_quick = previous.quick_key;
             self.entries[index] = Rc::new(entry);
             self.bytes = self.bytes.saturating_add(accounted);
+            let new_quick = self.entries[index].quick_key;
+            if old_quick != new_quick {
+                self.quick_count_remove(old_quick);
+                self.quick_count_add(new_quick);
+            }
         } else {
             let index = self.entries.len();
+            let quick_key = entry.quick_key;
             self.digest_index.entry(entry.digest).or_default().push(index);
             self.entries.push(Rc::new(entry));
+            self.quick_count_add(quick_key);
             self.bytes = self.bytes.saturating_add(accounted);
         }
         self.evict();
@@ -206,6 +245,7 @@ impl TemplateCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.digest_index.clear();
+        self.quick_index.clear();
         self.bytes = 0;
         self.clock = 0;
         self.hits = 0;
@@ -257,6 +297,11 @@ pub(crate) fn has_entries() -> bool {
     TEMPLATE_CACHE.with(|cache| !cache.borrow().entries.is_empty())
 }
 
+/// W2：快指纹预筛——缓存中是否存在该结构快指纹的条目（O(1) 哈希查询）。
+pub(crate) fn has_structure_quick(quick_key: u64) -> bool {
+    TEMPLATE_CACHE.with(|cache| cache.borrow().quick_index.contains_key(&quick_key))
+}
+
 const DIGEST_SEED: u64 = 0xcbf29ce484222325;
 const DIGEST_MUL: u64 = 0x9E3779B97F4A7C15;
 
@@ -298,6 +343,58 @@ fn hash_structure(bytes: &[u8]) -> u64 {
     combine_digest(DIGEST_SEED, hash_part(bytes))
 }
 
+const QUICK_SEED: u64 = 0x243F6A8885A308D3;
+
+#[inline]
+fn quick_mix_u64(hash: &mut u64, value: u64) {
+    *hash ^= value.wrapping_add(0x9E3779B97F4A7C15).wrapping_add(*hash << 6).wrapping_add(*hash >> 2);
+    *hash = hash.wrapping_mul(0x100000001B3);
+}
+
+#[inline]
+fn quick_mix_bytes(hash: &mut u64, bytes: &[u8]) {
+    quick_mix_u64(hash, bytes.len() as u64);
+    for &byte in bytes {
+        *hash ^= byte as u64;
+        *hash = hash.wrapping_mul(0x100000001B3);
+    }
+}
+
+/// W2 快指纹字段序（canonicalize_subtree 与 fast_structure_key 共用）：
+/// tag / text / metrics_rev / flags / spans / intrinsic / child_count。
+/// 有意不含 style/bundle 数值大字段以压低预筛成本；遗漏字段只会增加假阳性
+/// （继续走完整精确探测），不会造成假阴性。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn quick_mix_node_fields(
+    hash: &mut u64,
+    tag: &str,
+    text: &str,
+    metrics_rev: u32,
+    flags: u8,
+    col_span: usize,
+    row_span: usize,
+    intrinsic: Option<[f32; 2]>,
+    child_count: usize,
+) {
+    quick_mix_u64(hash, 0xA5);
+    quick_mix_bytes(hash, tag.as_bytes());
+    quick_mix_bytes(hash, text.as_bytes());
+    quick_mix_u64(hash, metrics_rev as u64);
+    quick_mix_u64(hash, flags as u64);
+    quick_mix_u64(hash, col_span as u64);
+    quick_mix_u64(hash, row_span as u64);
+    match intrinsic {
+        Some([width, height]) => {
+            quick_mix_u64(hash, 1);
+            quick_mix_u64(hash, width.to_bits() as u64);
+            quick_mix_u64(hash, height.to_bits() as u64);
+        }
+        None => quick_mix_u64(hash, 0),
+    }
+    quick_mix_u64(hash, child_count as u64);
+}
+
 #[cfg(test)]
 pub(crate) fn digest_of(structure: &[u8], constraint: &[u8]) -> u64 {
     combine_digest(hash_structure(structure), hash_part(constraint))
@@ -321,7 +418,6 @@ pub(crate) fn probe_live_parts(structure: &[u8], constraint: &[u8], digest: u64)
     })
 }
 
-#[allow(dead_code)]
 pub(crate) fn note_miss_only() {
     TEMPLATE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -493,6 +589,8 @@ pub(crate) struct CanonicalStructure {
     pub max_metrics_rev: u32,
     pub node_count: u32,
     pub structure_digest: u64,
+    /// W2：结构快指纹（TEMPLATE_FAST_REJECT=false 时为 0）。
+    pub quick_key: u64,
 }
 
 fn subtree_is_grid<'a, S: LayoutSource<'a>>(source: &S, index: usize, styles: &[CompiledStyle]) -> bool {
@@ -517,6 +615,7 @@ pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
     push_u32(&mut out, TEMPLATE_CANONICAL_VERSION);
     push_u32(&mut out, preorder.len() as u32);
     let mut max_metrics_rev = 0u32;
+    let mut quick_key = QUICK_SEED;
     for index in preorder.iter().copied() {
         let style_idx = source.style_index(index);
         let style = styles.get(style_idx).ok_or(TemplateUnusable)?;
@@ -536,10 +635,13 @@ pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
         if inline.is_some() { flags |= 8; }
         if text_metrics.is_some() { flags |= 16; }
         if font_metrics.is_some() { flags |= 32; }
+        let tag = source.tag(index);
+        let col_span = source.col_span(index);
+        let row_span = source.row_span(index);
         out.push(flags);
-        push_str(&mut out, source.tag(index));
-        push_u32(&mut out, source.col_span(index) as u32);
-        push_u32(&mut out, source.row_span(index) as u32);
+        push_str(&mut out, tag);
+        push_u32(&mut out, col_span as u32);
+        push_u32(&mut out, row_span as u32);
         if let Some([w, h]) = intrinsic {
             push_f32_raw(&mut out, w);
             push_f32_raw(&mut out, h);
@@ -565,16 +667,128 @@ pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
         encode_canonical_bundle(source, index, &mut out)?;
         let bundle_len = (out.len() - bundle_start - 4) as u32;
         out[bundle_start..bundle_start + 4].copy_from_slice(&bundle_len.to_le_bytes());
-        max_metrics_rev = max_metrics_rev.max(source.metrics_rev(index));
-        push_u32(&mut out, source.children(index).len() as u32);
+        let metrics_rev = source.metrics_rev(index);
+        let children_len = source.children(index).len();
+        if TEMPLATE_FAST_REJECT {
+            quick_mix_node_fields(
+                &mut quick_key,
+                tag,
+                source.text(index),
+                metrics_rev,
+                flags,
+                col_span,
+                row_span,
+                intrinsic,
+                children_len,
+            );
+        }
+        max_metrics_rev = max_metrics_rev.max(metrics_rev);
+        push_u32(&mut out, children_len as u32);
     }
     let structure_digest = hash_structure(out.as_slice());
-    Ok(CanonicalStructure { bytes: out, max_metrics_rev, node_count: preorder.len() as u32, structure_digest })
+    let quick_key = if TEMPLATE_FAST_REJECT { quick_key } else { 0 };
+    Ok(CanonicalStructure { bytes: out, max_metrics_rev, node_count: preorder.len() as u32, structure_digest, quick_key })
+}
+
+/// W2：不分配规范字节的子树结构快指纹。资格判定与 canonicalize_subtree 对齐
+/// （样式存在、非 absolute/fixed、非 grid、节点数上限、inline element 路径可解析），
+/// 字段序列与 canonicalize_subtree 内的 quick_mix_node_fields 完全一致；
+/// 仅用于判断“模板缓存中是否可能存在候选”，不参与命中判定。
+pub(crate) fn fast_structure_key<'a, S: LayoutSource<'a>>(
+    source: &S,
+    styles: &[CompiledStyle],
+    root: usize,
+) -> Result<u64, TemplateUnusable> {
+    let mut hash = QUICK_SEED;
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(root);
+    let mut count = 0usize;
+    while let Some(index) = stack.pop() {
+        count += 1;
+        if count > TEMPLATE_MAX_NODES { return Err(TemplateUnusable); }
+        let style_idx = source.style_index(index);
+        let style = styles.get(style_idx).ok_or(TemplateUnusable)?;
+        if matches!(style.position(), "absolute" | "fixed") { return Err(TemplateUnusable); }
+        if subtree_is_grid(source, index, styles) { return Err(TemplateUnusable); }
+        let intrinsic = source.intrinsic(index);
+        let has_first_line = source.first_line_style_index(index).is_some()
+            || source.first_line_font_metrics(index).is_some();
+        let inline = source.inline(index);
+        let text_metrics = source.text_metrics(index);
+        let font_metrics = source.font_metrics(index);
+        let mut flags = 0u8;
+        if intrinsic.is_some() { flags |= 1; }
+        if has_first_line { flags |= 2; }
+        if source.transform_containing_block(index) { flags |= 4; }
+        if inline.is_some() { flags |= 8; }
+        if text_metrics.is_some() { flags |= 16; }
+        if font_metrics.is_some() { flags |= 32; }
+        let children = source.children(index);
+        if let Some(entries) = inline {
+            for entry in entries {
+                if let InlineEntry::Element { path } = entry {
+                    let slot = source.lookup_path(path.as_str()).ok_or(TemplateUnusable)?;
+                    if !children.iter().any(|kid| *kid == slot) { return Err(TemplateUnusable); }
+                }
+            }
+        }
+        quick_mix_node_fields(
+            &mut hash,
+            source.tag(index),
+            source.text(index),
+            source.metrics_rev(index),
+            flags,
+            source.col_span(index),
+            source.row_span(index),
+            intrinsic,
+            children.len(),
+        );
+        for kid in children.iter().rev() { stack.push(*kid); }
+    }
+    if count == 0 { return Err(TemplateUnusable); }
+    Ok(hash)
 }
 
 fn push_str_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     push_u32(out, bytes.len() as u32);
     out.extend_from_slice(bytes);
+}
+
+/// W2：constraintKey 标量输入可用性（与 build_constraint_key 的 key_bits 检查一致），
+/// 供 live probe 快拒路径在不分配 constraint 字节时保持一致 miss 计数口径。
+#[inline]
+pub(crate) fn constraint_scalars_usable(
+    containing_width: f32,
+    containing_height: f32,
+    forced: Option<(f32, Option<f32>)>,
+    font: f32,
+    root_font: f32,
+) -> bool {
+    if !containing_width.is_finite() || !containing_height.is_finite() || !font.is_finite() || !root_font.is_finite() {
+        return false;
+    }
+    match forced {
+        Some((width, height)) => width.is_finite() && height.map_or(true, |value| value.is_finite()),
+        None => true,
+    }
+}
+
+/// W2：单个 float 环境项可用性（相对根原点后的有限性检查与 build_constraint_key 一致）。
+#[inline]
+pub(crate) fn constraint_float_values_usable(
+    x: f32,
+    top: f32,
+    bottom: f32,
+    width: f32,
+    origin_x: f32,
+    origin_y: f32,
+) -> bool {
+    if !x.is_finite() || !top.is_finite() || !bottom.is_finite() || !width.is_finite() { return false; }
+    let x_rel = x - origin_x;
+    let top_rel = top - origin_y;
+    let bottom_rel = bottom - origin_y;
+    if bottom_rel <= 0.0 { return true; }
+    x_rel.is_finite() && top_rel.is_finite() && bottom_rel.is_finite() && width.is_finite()
 }
 
 /// constraintKey 规范字节（顺序冻结见 B18 Step2c 设计 §1.3）。
@@ -593,11 +807,16 @@ pub(crate) fn build_constraint_key(
     font_metrics_rev: u32,
 ) -> Result<Vec<u8>, TemplateUnusable> {
     if floats.len() > 64 { return Err(TemplateUnusable); }
+    if !constraint_scalars_usable(containing_width, containing_height, forced, font, root_font) {
+        return Err(TemplateUnusable);
+    }
+    if !floats.iter().all(|&(_, x, top, bottom, width)| {
+        constraint_float_values_usable(x, top, bottom, width, origin_x, origin_y)
+    }) {
+        return Err(TemplateUnusable);
+    }
     let mut env: Vec<(u8, u32, u32, u32, u32)> = Vec::new();
     for &(side, x, top, bottom, width) in floats {
-        if !x.is_finite() || !top.is_finite() || !bottom.is_finite() || !width.is_finite() {
-            return Err(TemplateUnusable);
-        }
         let x_rel = x - origin_x;
         let top_rel = top - origin_y;
         let bottom_rel = bottom - origin_y;
@@ -663,7 +882,7 @@ mod tests {
 
     fn dummy_entry(id: u32, structure: Vec<u8>, constraint: Vec<u8>) -> TemplateEntry {
         let key = TemplateKey::new(structure.clone(), constraint.clone());
-        TemplateEntry::new(id, key.digest, structure, constraint, Vec::new(), dummy_meta())
+        TemplateEntry::new(id, key.digest, structure, constraint, Vec::new(), dummy_meta(), 0)
     }
 
     #[test]
