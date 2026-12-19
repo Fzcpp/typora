@@ -39,7 +39,7 @@ if (!existsSync(wasmFile)) {
 const bytes = readFileSync(wasmFile);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-const kernel = createWasmKernel(api, { forceV2: true });
+const kernel = createWasmKernel(api);
 const runKernel = (request, treeKey) => kernel.layout({ ...request, tree: treeKey });
 
 // 黄金 → 内核请求：只给结构、样式、文本，一个坐标都不给。

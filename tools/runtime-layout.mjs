@@ -118,7 +118,7 @@ for (const id of cases) {
       const bytes = await wasmResponse.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       const api = instance.exports;
-      const wasmKernel = createWasmKernel(api, { forceV2: true });
+      const wasmKernel = createWasmKernel(api);
       // 黄金只用来给「哪棵树、什么样式」和真值盒；度量一个都不拿。
       const byPath = new Map(goldenNodes.map((node) => [node.path, node]));
       // Chrome 对继承 UA 默认字体的文本，getComputedStyle 会返回 "Times New Roman"，
