@@ -778,6 +778,7 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
     const cacheEntries = schema.entries;
     if (cacheEntries.length >= NEW_STYLE_CONTENT_MAX) cacheEntries.shift();
     cacheEntries.push({ values, signature });
+    rememberStyleSignatureMeta(signature, schema, values);
   }
   return finishStyleSig(detail, deep, deepStarted, signature, "new");
 }
@@ -1470,8 +1471,147 @@ function styleFontMetricsIdOf(source, keys) {
   return id;
 }
 
-function encodeStyleRecordTyped(w, style) {
+function styleEncodeCacheEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableStyleEncodeCache === true);
+}
+
+// E3：StyleRecord 编码元数据缓存（排序键/known/extras/fontMetricsId）。
+// 与 styleSignature 缓存同口径按 style 对象缓存，但编码前逐键逐值 Object.is 校验；
+// 原地 mutate（改值/增删键）会使缓存失效并重算，typed/legacy 开关仅在编码时读取。
+const STYLE_RECORD_META = new WeakMap();
+const STYLE_RECORD_META_BY_SIG = new Map();
+const STYLE_RECORD_META_BY_SIG_MAX = 256;
+
+function styleRecordPlanOf(schema) {
+  if (schema.recordPlan !== undefined) return schema.recordPlan;
+  const known = [];
+  const extras = [];
+  const keyBytes = new Array(schema.sortedKeys.length);
+  for (let index = 0; index < schema.sortedKeys.length; index += 1) {
+    const key = schema.sortedKeys[index];
+    const bytes = textEncoder.encode(key);
+    keyBytes[index] = bytes;
+    const fieldIndex = STYLE_FIELD_INDEX.get(key);
+    if (fieldIndex !== undefined) known.push({ index: fieldIndex, key, bytes });
+    else extras.push({ key, bytes });
+  }
+  known.sort((a, b) => a.index - b.index);
+  schema.recordPlan = { known, extras, keyBytes };
+  return schema.recordPlan;
+}
+
+function computeStyleFontMetricsId(keys, values) {
+  const fontStyle = {};
+  for (let index = 0; index < keys.length; index += 1) {
+    if (typeof values[index] === "string") fontStyle[keys[index]] = values[index];
+  }
+  return fontSignatureOf(fontStyle).hash32 >>> 0;
+}
+
+function buildStyleRecordMetaFromSchemaValues(schema, values) {
+  const plan = styleRecordPlanOf(schema);
+  return {
+    schema,
+    keys: schema.sortedKeys,
+    keyBytes: plan.keyBytes,
+    values,
+    known: plan.known,
+    extras: plan.extras,
+    fontMetricsId: computeStyleFontMetricsId(schema.sortedKeys, values),
+  };
+}
+
+function sameStyleRecordMeta(source, meta) {
+  const rawKeys = Object.keys(source);
+  const keys = meta.keys;
+  const keySet = meta.schema.keySet;
+  let definedCount = 0;
+  for (let index = 0; index < rawKeys.length; index += 1) {
+    const key = rawKeys[index];
+    if (source[key] === undefined) continue;
+    definedCount += 1;
+    if (!keySet.has(key)) return false;
+  }
+  if (definedCount !== keys.length) return false;
+  const values = meta.values;
+  for (let index = 0; index < keys.length; index += 1) {
+    if (!Object.is(source[keys[index]], values[index])) return false;
+  }
+  return true;
+}
+
+function buildStyleRecordMetaForSource(source) {
+  const rawKeys = Object.keys(source);
+  const schema = resolveNewStyleSchemaSlow(source, rawKeys);
+  const keys = schema.sortedKeys;
+  const values = new Array(keys.length);
+  for (let index = 0; index < keys.length; index += 1) values[index] = source[keys[index]];
+  return buildStyleRecordMetaFromSchemaValues(schema, values);
+}
+
+function rememberStyleSignatureMeta(signature, schema, values) {
+  if (!styleEncodeCacheEnabled()) return;
+  if (STYLE_RECORD_META_BY_SIG.has(signature)) return;
+  if (STYLE_RECORD_META_BY_SIG.size >= STYLE_RECORD_META_BY_SIG_MAX) {
+    STYLE_RECORD_META_BY_SIG.delete(STYLE_RECORD_META_BY_SIG.keys().next().value);
+  }
+  STYLE_RECORD_META_BY_SIG.set(signature, { schema, values, meta: null });
+}
+
+function primeStyleRecordMeta(style, styleSig, detail) {
+  if (!styleEncodeCacheEnabled() || !style || typeof style !== "object") return;
+  if (STYLE_RECORD_META.has(style)) return;
+  const descriptor = STYLE_RECORD_META_BY_SIG.get(styleSig);
+  if (descriptor === undefined) return;
+  if (descriptor.meta === null) {
+    descriptor.meta = buildStyleRecordMetaFromSchemaValues(descriptor.schema, descriptor.values);
+    if (detail) detail.styleEncodeMetaBuilds = (detail.styleEncodeMetaBuilds || 0) + 1;
+  }
+  if (!sameStyleRecordMeta(style, descriptor.meta)) return;
+  STYLE_RECORD_META.set(style, descriptor.meta);
+}
+
+function writeStyleKeyCached(w, bytes) {
+  w.varint(bytes.length);
+  w.appendBytes(bytes);
+}
+
+function getStyleRecordMeta(source, detail) {
+  const cached = STYLE_RECORD_META.get(source);
+  if (cached !== undefined && sameStyleRecordMeta(source, cached)) {
+    if (detail) detail.styleEncodeMetaHits = (detail.styleEncodeMetaHits || 0) + 1;
+    return cached;
+  }
+  const meta = buildStyleRecordMetaForSource(source);
+  STYLE_RECORD_META.set(source, meta);
+  if (detail) {
+    detail.styleEncodeMetaMisses = (detail.styleEncodeMetaMisses || 0) + 1;
+    detail.styleEncodeMetaBuilds = (detail.styleEncodeMetaBuilds || 0) + 1;
+  }
+  return meta;
+}
+
+function encodeStyleRecordTyped(w, style, detail = null) {
   const source = style && typeof style === "object" ? style : {};
+  if (styleEncodeCacheEnabled()) {
+    const meta = getStyleRecordMeta(source, detail);
+    w.u8(STYLE_TYPED_MARKER);
+    w.u8(STYLE_SCHEMA_REV);
+    w.u32le(meta.fontMetricsId);
+    w.varint(meta.known.length);
+    for (let index = 0; index < meta.known.length; index += 1) {
+      const entry = meta.known[index];
+      w.varint(entry.index);
+      encodeStyleTaggedValue(w, source[entry.key], entry.key);
+    }
+    w.varint(meta.extras.length);
+    for (let index = 0; index < meta.extras.length; index += 1) {
+      const entry = meta.extras[index];
+      writeStyleKeyCached(w, entry.bytes);
+      encodeStyleTaggedValue(w, source[entry.key], entry.key);
+    }
+    return;
+  }
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
   const known = [];
   const extras = [];
@@ -1497,12 +1637,22 @@ function encodeStyleRecordTyped(w, style) {
   }
 }
 
-function encodeStyleRecord(w, style, typedStyle = isTypedCompiledStyleEnabled()) {
+function encodeStyleRecord(w, style, typedStyle = isTypedCompiledStyleEnabled(), detail = null) {
   if (typedStyle) {
-    encodeStyleRecordTyped(w, style);
+    encodeStyleRecordTyped(w, style, detail);
     return;
   }
   const source = style && typeof style === "object" ? style : {};
+  if (styleEncodeCacheEnabled()) {
+    const meta = getStyleRecordMeta(source, detail);
+    w.varint(meta.keys.length);
+    for (let index = 0; index < meta.keys.length; index += 1) {
+      const key = meta.keys[index];
+      writeStyleKeyCached(w, meta.keyBytes[index]);
+      encodeStyleTaggedValue(w, source[key], key);
+    }
+    return;
+  }
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
   w.varint(keys.length);
   for (const key of keys) {
@@ -2326,7 +2476,9 @@ export function createWasmKernel(api, options = {}) {
       if (detail) detail.styleIdMisses = (detail.styleIdMisses || 0) + 1;
       id = tree.nextStyleId++;
       tree.styles.set(key, id);
-      tree.styleById.set(id, style || {});
+      const storedStyle = style || {};
+      tree.styleById.set(id, storedStyle);
+      primeStyleRecordMeta(storedStyle, key, detail);
     }
     return id;
   }
@@ -2526,7 +2678,7 @@ export function createWasmKernel(api, options = {}) {
     w.varint(usedStyles.size);
     for (const [styleId, style] of usedStyles) {
       w.varint(styleId);
-      encodeStyleRecord(w, style, typedStyle);
+      encodeStyleRecord(w, style, typedStyle, detail);
     }
     w.varint(usedTexts.size);
     for (const [textId, item] of usedTexts) {
@@ -3400,7 +3552,7 @@ export function createWasmKernel(api, options = {}) {
           }
         } else if (op.op === OP_UPSERT_STYLE) {
           w.varint(op.styleId);
-          encodeStyleRecord(w, op.style, typedStyle);
+          encodeStyleRecord(w, op.style, typedStyle, detail);
         } else if (op.op === OP_UPSERT_TEXT) {
           w.varint(op.textId);
           if (op.bytes) w.appendBytes(op.bytes);
