@@ -101,7 +101,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
         } else {
-            for kid in self.kids_of(index) {
+            for kid in self.kids_of(index).iter().copied() {
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                     continue;
                 }
@@ -170,7 +170,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let mut members: Vec<usize> = Vec::new();
             while let Some(node) = stack.pop() {
                 members.push(node);
-                for kid in engine.kids_of(node) {
+                for kid in engine.kids_of(node).iter().copied() {
                     stack.push(kid);
                 }
             }
@@ -203,7 +203,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                 }
             }
-            for kid in self.kids_of(index) {
+            for kid in self.kids_of(index).iter().copied() {
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                     continue;
                 }

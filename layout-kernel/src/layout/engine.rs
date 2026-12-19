@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 fn resolve_edges(cached: &[Option<f32>; 4], style_value: &CompiledStyle, keys: [&str; 4], basis: f32, font: f32) -> Edges {
     let side = |index: usize| {
@@ -18,8 +19,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         self.nodes.inline(index).map(|entries| entries.as_slice()).unwrap_or(&[])
     }
 
-    pub(super) fn kids_of(&self, index: usize) -> Vec<usize> {
-        self.nodes.children(index).to_vec()
+    #[inline]
+    pub(super) fn kids_of(&self, index: usize) -> Cow<'a, [usize]> {
+        if crate::layout::LAYOUT_TRIM_FAST {
+            Cow::Borrowed(self.nodes.children(index))
+        } else {
+            Cow::Owned(self.nodes.children(index).to_vec())
+        }
     }
 
     pub(super) fn display_of(&self, index: usize) -> &str {
@@ -30,16 +36,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         self.style_of(index).is_display_none()
     }
 
-    pub(super) fn position_of(&self, index: usize) -> &str {
-        self.style_of(index).position()
-    }
 
     pub(super) fn is_out_of_flow(&self, index: usize) -> bool {
         self.style_of(index).is_out_of_flow()
     }
 
     pub(super) fn is_fixed(&self, index: usize) -> bool {
-        self.position_of(index) == "fixed"
+        self.style_of(index).is_fixed()
     }
 
     /// 固定定位元素向上找最近的 transform 祖先（元素自身不算）。
@@ -78,6 +81,21 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     pub(super) fn is_flex_container(&self, index: usize) -> bool {
         self.style_of(index).is_flex_container()
+    }
+
+    #[inline]
+    pub(super) fn is_inline_display(&self, index: usize) -> bool {
+        self.style_of(index).is_inline_display()
+    }
+
+    #[inline]
+    pub(super) fn is_inline_start(&self, index: usize) -> bool {
+        self.style_of(index).is_inline_start()
+    }
+
+    #[inline]
+    pub(super) fn is_positioned(&self, index: usize) -> bool {
+        self.style_of(index).is_positioned()
     }
 
     /// 该盒是不是 flex/grid 容器里**在流**的项。这类项的 width:auto 由父级对齐决定

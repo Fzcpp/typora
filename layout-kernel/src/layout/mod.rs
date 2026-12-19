@@ -15,6 +15,10 @@
 /// 一键回退旧行为：把本常量改为 `1`（D1）或 `0`（pre-D1）后重建 wasm。
 pub const MEASURE_ABS_SKIP_MODE: u8 = 2;
 
+/// DeckWasm2 B：布局热路径样式判定缓存与临时分配削减（编译期回退开关）。
+/// 置 false 重建 wasm 恢复基线路径；布局输出 / 固定帧 payload 与 stats 须逐字节一致。
+pub const LAYOUT_TRIM_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
@@ -406,7 +410,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         engine.layout_box(root, root_margin.left, root_y, viewport.width, viewport.height, 16.0, Some(initial), None, &[]);
     }
     let mut fixed_nodes: Vec<(usize, usize)> = live_slots.iter().copied()
-        .filter(|index| engine.position_of(*index) == "fixed")
+        .filter(|index| engine.is_fixed(*index))
         .map(|index| (engine.depth_of(index), index))
         .collect();
     fixed_nodes.sort_by_key(|(depth, index)| (*depth, *index));

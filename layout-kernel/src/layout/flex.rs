@@ -170,7 +170,7 @@ pub(super) fn flex_content_min_width<'a, S: LayoutSource<'a>>(engine: &Engine<'a
             widest = widest.max(inline_w);
         }
     }
-    for kid in engine.kids_of(index) {
+    for kid in engine.kids_of(index).iter().copied() {
         if engine.is_display_none(kid) || engine.is_out_of_flow(kid) { continue; }
         let kid_style = engine.style_of(kid);
         let kid_font = engine.font_size_of(kid, font_size);
@@ -223,7 +223,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if let Some(line) = record.lines.first() {
             return Some(line.baseline);
         }
-        for kid in self.kids_of(index) {
+        for kid in self.kids_of(index).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
             if let Some(baseline) = self.first_line_baseline_abs(kid) {
                 return Some(baseline);
@@ -277,12 +277,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let anon_preserve = white_space.contains("pre");
         let anon_nowrap = white_space.contains("nowrap") || white_space == "pre";
         let rtl = self.keyword(index, "direction", "ltr") == "rtl";
-        let text_align = match self.keyword(index, "textAlign", "start") {
-            "start" => if rtl { "right" } else { "left" },
-            "end" => if rtl { "left" } else { "right" },
-            "-webkit-center" => "center",
-            other => other,
-        }.to_string();
+        let text_align_owned: String;
+        let text_align: &str = if crate::layout::LAYOUT_TRIM_FAST {
+            match self.keyword(index, "textAlign", "start") {
+                "start" => if rtl { "right" } else { "left" },
+                "end" => if rtl { "left" } else { "right" },
+                "-webkit-center" => "center",
+                other => other,
+            }
+        } else {
+            text_align_owned = match self.keyword(index, "textAlign", "start") {
+                "start" => if rtl { "right" } else { "left" },
+                "end" => if rtl { "left" } else { "right" },
+                "-webkit-center" => "center",
+                other => other,
+            }.to_string();
+            text_align_owned.as_str()
+        };
 
         struct Item<'a> {
             node: Option<usize>,
@@ -390,7 +401,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
         } else {
-            for kid in self.kids_of(index) {
+            for kid in self.kids_of(index).iter().copied() {
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                     continue;
                 }
@@ -948,7 +959,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     if let Some(anon) = item.span {
                         let item_width = if row_axis { item.main } else { cross_used };
                         let align_offset = |line_width: f32| -> f32 {
-                            match text_align.as_str() {
+                            match text_align {
                                 "center" => ((item_width - line_width) / 2.0).max(0.0),
                                 "right" | "end" => (item_width - line_width).max(0.0),
                                 _ => 0.0,

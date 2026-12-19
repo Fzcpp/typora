@@ -879,6 +879,17 @@ pub(crate) fn fnv1a32(bytes: &[u8]) -> u32 {
     hash
 }
 
+const LF_DISPLAY_NONE: u16 = 1 << 0;
+const LF_FLEX_CONTAINER: u16 = 1 << 1;
+const LF_GRID_CONTAINER: u16 = 1 << 2;
+const LF_INLINE_DISPLAY: u16 = 1 << 3;
+const LF_INLINE_START: u16 = 1 << 4;
+const LF_TABLE_CONTAINER: u16 = 1 << 5;
+const LF_OUT_OF_FLOW: u16 = 1 << 6;
+const LF_FIXED: u16 = 1 << 7;
+const LF_POSITIONED: u16 = 1 << 8;
+const LF_BFC_STYLE: u16 = 1 << 9;
+
 /// 编译后的节点样式：布局热读键为定长字段（trim 后原文），长度/边距/字号/ch 在编译期预解析；
 /// `raw_pairs` 只用于 SetStyle 的 changed_mask 权威对拍与未编译键兜底，热路径不触碰。
 #[derive(Clone)]
@@ -892,6 +903,7 @@ pub struct CompiledStyle {
     font_size_pre: Option<f32>,
     font_signature: FontSignature,
     font_metrics_id: u32,
+    layout_flags: u16,
     raw_pairs: Vec<(Box<str>, StyleRaw)>,
     template_canonical_cache: RefCell<Option<Rc<Vec<u8>>>>,
 }
@@ -968,6 +980,7 @@ impl CompiledStyle {
             font_size_pre: None,
             font_signature: FontSignature::default(),
             font_metrics_id: 0,
+            layout_flags: 0,
             raw_pairs,
             template_canonical_cache: RefCell::new(None),
         };
@@ -1036,6 +1049,31 @@ impl CompiledStyle {
         let signature = compile_font_signature(self);
         self.font_metrics_id = fnv1a32(&signature.key);
         self.font_signature = signature;
+        self.layout_flags = self.compute_layout_flags();
+    }
+
+    fn compute_layout_flags(&self) -> u16 {
+        let display = self.display();
+        let position = self.position();
+        let overflow = self.keyword("overflow", "visible");
+        let float_value = self.keyword("float", "none");
+        let mut flags = 0u16;
+        if display == "none" { flags |= LF_DISPLAY_NONE; }
+        if display.contains("flex") { flags |= LF_FLEX_CONTAINER; }
+        if display.contains("grid") { flags |= LF_GRID_CONTAINER; }
+        if display.contains("inline") { flags |= LF_INLINE_DISPLAY; }
+        if display.starts_with("inline") { flags |= LF_INLINE_START; }
+        if matches!(display, "table" | "inline-table") { flags |= LF_TABLE_CONTAINER; }
+        if matches!(position, "absolute" | "fixed") { flags |= LF_OUT_OF_FLOW; }
+        if position == "fixed" { flags |= LF_FIXED; }
+        if position != "static" { flags |= LF_POSITIONED; }
+        if overflow != "visible" || float_value != "none" || matches!(position, "absolute" | "fixed")
+            || display.contains("inline-block") || display.contains("inline-flex")
+            || display.contains("inline-grid") || display.contains("inline-table")
+            || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid" {
+            flags |= LF_BFC_STYLE;
+        }
+        flags
     }
 
     #[allow(dead_code)]
@@ -1092,10 +1130,49 @@ impl CompiledStyle {
         let value = self.get(Field::Position);
         if value.is_empty() { "static" } else { value }
     }
-    pub(super) fn is_display_none(&self) -> bool { self.display() == "none" }
-    pub(super) fn is_out_of_flow(&self) -> bool { matches!(self.position(), "absolute" | "fixed") }
-    pub(super) fn is_flex_container(&self) -> bool { self.display().contains("flex") }
-    pub(super) fn is_grid_container(&self) -> bool { self.display().contains("grid") }
+    pub(super) fn is_display_none(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_DISPLAY_NONE) != 0 } else { self.display() == "none" }
+    }
+    pub(super) fn is_out_of_flow(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_OUT_OF_FLOW) != 0 } else { matches!(self.position(), "absolute" | "fixed") }
+    }
+    pub(super) fn is_fixed(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_FIXED) != 0 } else { self.position() == "fixed" }
+    }
+    pub(super) fn is_positioned(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_POSITIONED) != 0 } else { self.position() != "static" }
+    }
+    pub(super) fn is_flex_container(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_FLEX_CONTAINER) != 0 } else { self.display().contains("flex") }
+    }
+    pub(super) fn is_grid_container(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_GRID_CONTAINER) != 0 } else { self.display().contains("grid") }
+    }
+    pub(super) fn is_inline_display(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_INLINE_DISPLAY) != 0 } else { self.display().contains("inline") }
+    }
+    pub(super) fn is_inline_start(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_INLINE_START) != 0 } else { self.display().starts_with("inline") }
+    }
+    pub(super) fn is_table_container(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_TABLE_CONTAINER) != 0 } else { matches!(self.display(), "table" | "inline-table") }
+    }
+    pub(super) fn has_bfc_style(&self) -> bool {
+        if crate::layout::LAYOUT_TRIM_FAST {
+            (self.layout_flags & LF_BFC_STYLE) != 0
+        } else {
+            let display = self.display();
+            let overflow = self.keyword("overflow", "visible");
+            let float_value = self.keyword("float", "none");
+            let position = self.position();
+            !matches!(overflow, "visible") || float_value != "none" || matches!(position, "absolute" | "fixed")
+                || display.contains("inline-block") || display.contains("inline-flex")
+                || display.contains("inline-grid") || display.contains("inline-table")
+                || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid"
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn layout_flags_for_test(&self) -> u16 { self.layout_flags }
 
     pub(super) fn resolved_px(&self, key: &str, basis: f32, font: f32) -> f32 {
         style::resolved(self.raw(key), basis, font, self.ch_width).unwrap_or(0.0)
@@ -1200,5 +1277,54 @@ mod tests {
         let paint = style(serde_json::json!({ "fontSize": "12px", "lineHeight": "20px", "opacity": "0.5" }));
         assert_eq!(paint.font_metrics_id(), base.font_metrics_id());
         assert_eq!(base.changed_mask(&paint), 0);
+    }
+
+    #[test]
+    fn layout_flags_match_string_predicates() {
+        let cases = [
+            serde_json::json!({}),
+            serde_json::json!({ "display": "none" }),
+            serde_json::json!({ "display": "flex" }),
+            serde_json::json!({ "display": "inline-flex" }),
+            serde_json::json!({ "display": "grid" }),
+            serde_json::json!({ "display": "inline-grid" }),
+            serde_json::json!({ "display": "inline" }),
+            serde_json::json!({ "display": "inline-block" }),
+            serde_json::json!({ "display": "table" }),
+            serde_json::json!({ "display": "inline-table" }),
+            serde_json::json!({ "display": "flow-root" }),
+            serde_json::json!({ "display": "table-cell" }),
+            serde_json::json!({ "position": "relative" }),
+            serde_json::json!({ "position": "absolute" }),
+            serde_json::json!({ "position": "fixed" }),
+            serde_json::json!({ "overflow": "hidden" }),
+            serde_json::json!({ "float": "left" }),
+        ];
+        for value in cases {
+            let style = style(value.clone());
+            let display = style.display();
+            let position = style.position();
+            let overflow = style.keyword("overflow", "visible");
+            let float_value = style.keyword("float", "none");
+            let flags = style.layout_flags_for_test();
+            let expect_bfc = !matches!(overflow, "visible") || float_value != "none"
+                || matches!(position, "absolute" | "fixed")
+                || display.contains("inline-block") || display.contains("inline-flex")
+                || display.contains("inline-grid") || display.contains("inline-table")
+                || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid";
+            assert_eq!(style.is_display_none(), display == "none", "{value}");
+            assert_eq!(style.is_out_of_flow(), matches!(position, "absolute" | "fixed"), "{value}");
+            assert_eq!(style.is_fixed(), position == "fixed", "{value}");
+            assert_eq!(style.is_positioned(), position != "static", "{value}");
+            assert_eq!(style.is_flex_container(), display.contains("flex"), "{value}");
+            assert_eq!(style.is_grid_container(), display.contains("grid"), "{value}");
+            assert_eq!(style.is_inline_display(), display.contains("inline"), "{value}");
+            assert_eq!(style.is_inline_start(), display.starts_with("inline"), "{value}");
+            assert_eq!(style.is_table_container(), matches!(display, "table" | "inline-table"), "{value}");
+            assert_eq!(style.has_bfc_style(), expect_bfc, "{value}");
+            assert_eq!((flags & LF_DISPLAY_NONE) != 0, display == "none", "{value}");
+            assert_eq!((flags & LF_OUT_OF_FLOW) != 0, matches!(position, "absolute" | "fixed"), "{value}");
+            assert_eq!((flags & LF_BFC_STYLE) != 0, expect_bfc, "{value}");
+        }
     }
 }

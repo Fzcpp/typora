@@ -534,7 +534,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         add_area_names(&mut col_lines, &areas, false);
         add_area_names(&mut row_lines, &areas, true);
         let mut cells: Vec<Cell> = Vec::new();
-        for kid in self.kids_of(index) {
+        for kid in self.kids_of(index).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
