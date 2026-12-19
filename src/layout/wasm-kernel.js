@@ -175,10 +175,27 @@ function probeBump(name) {
   bumpKernelV2Probe(name);
 }
 
+function byteWriterPreallocEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableByteWriterPrealloc === true);
+}
+
+function byteWriterFastPathEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableByteWriterFastPath === true);
+}
+
 class ByteWriter {
-  constructor() {
-    this.buf = new Uint8Array(256);
+  constructor(capacity = 256) {
+    const size = Number.isFinite(capacity) && capacity > 256 ? Math.ceil(capacity) : 256;
+    this.buf = new Uint8Array(size);
     this.len = 0;
+    this.fast = byteWriterFastPathEnabled();
+  }
+  reset(capacity = 256) {
+    this.len = 0;
+    const size = Number.isFinite(capacity) && capacity > 0 ? Math.ceil(capacity) : 0;
+    if (size > this.buf.length) this.buf = new Uint8Array(size);
+    this.fast = byteWriterFastPathEnabled();
+    return this;
   }
   ensure(n) {
     if (this.len + n <= this.buf.length) return;
@@ -188,21 +205,57 @@ class ByteWriter {
     next.set(this.buf.subarray(0, this.len));
     this.buf = next;
   }
+  reserve(n) {
+    if (this.len + n > this.buf.length) this.ensure(n);
+  }
   u8(v) {
+    if (this.fast) {
+      let len = this.len;
+      if (len >= this.buf.length) { this.ensure(1); len = this.len; }
+      this.buf[len] = v & 0xFF;
+      this.len = len + 1;
+      return;
+    }
     this.ensure(1);
     this.buf[this.len++] = v & 0xFF;
   }
   bool(v) {
+    if (this.fast) {
+      let len = this.len;
+      if (len >= this.buf.length) { this.ensure(1); len = this.len; }
+      this.buf[len] = v ? 1 : 0;
+      this.len = len + 1;
+      return;
+    }
     this.u8(v ? 1 : 0);
   }
   u16le(v) {
+    if (this.fast) {
+      let len = this.len;
+      if (len + 2 > this.buf.length) { this.ensure(2); len = this.len; }
+      this.buf[len] = v & 0xFF;
+      this.buf[len + 1] = (v >>> 8) & 0xFF;
+      this.len = len + 2;
+      return;
+    }
     this.ensure(2);
     this.buf[this.len++] = v & 0xFF;
     this.buf[this.len++] = (v >>> 8) & 0xFF;
   }
   u32le(v) {
-    this.ensure(4);
     const value = v >>> 0;
+    if (this.fast) {
+      let len = this.len;
+      if (len + 4 > this.buf.length) { this.ensure(4); len = this.len; }
+      const buf = this.buf;
+      buf[len] = value & 0xFF;
+      buf[len + 1] = (value >>> 8) & 0xFF;
+      buf[len + 2] = (value >>> 16) & 0xFF;
+      buf[len + 3] = (value >>> 24) & 0xFF;
+      this.len = len + 4;
+      return;
+    }
+    this.ensure(4);
     this.buf[this.len++] = value & 0xFF;
     this.buf[this.len++] = (value >>> 8) & 0xFF;
     this.buf[this.len++] = (value >>> 16) & 0xFF;
@@ -210,27 +263,120 @@ class ByteWriter {
   }
   f32(v) {
     f32Scratch[0] = Number(v);
+    if (this.fast) {
+      let len = this.len;
+      if (len + 4 > this.buf.length) { this.ensure(4); len = this.len; }
+      const buf = this.buf;
+      buf[len] = f32Bytes[0];
+      buf[len + 1] = f32Bytes[1];
+      buf[len + 2] = f32Bytes[2];
+      buf[len + 3] = f32Bytes[3];
+      this.len = len + 4;
+      return;
+    }
     this.ensure(4);
     for (let i = 0; i < 4; i += 1) this.buf[this.len++] = f32Bytes[i];
   }
   f64(v) {
     f64Scratch[0] = Number(v);
+    if (this.fast) {
+      let len = this.len;
+      if (len + 8 > this.buf.length) { this.ensure(8); len = this.len; }
+      const buf = this.buf;
+      buf[len] = f64Bytes[0];
+      buf[len + 1] = f64Bytes[1];
+      buf[len + 2] = f64Bytes[2];
+      buf[len + 3] = f64Bytes[3];
+      buf[len + 4] = f64Bytes[4];
+      buf[len + 5] = f64Bytes[5];
+      buf[len + 6] = f64Bytes[6];
+      buf[len + 7] = f64Bytes[7];
+      this.len = len + 8;
+      return;
+    }
     this.ensure(8);
     for (let i = 0; i < 8; i += 1) this.buf[this.len++] = f64Bytes[i];
   }
   varint(value) {
-    let v = Number(value);
+    const v = Number(value);
     if (!Number.isInteger(v) || v < 0 || v > 0xFFFFFFFF) {
       throw new Error("[typora-kernel-v2] varint out of range: " + String(value));
     }
-    while (v >= 128) {
-      this.u8((v % 128) | 0x80);
-      v = Math.floor(v / 128);
+    if (this.fast) {
+      let len = this.len;
+      if (v < 128) {
+        if (len >= this.buf.length) { this.ensure(1); len = this.len; }
+        this.buf[len] = v;
+        this.len = len + 1;
+        return;
+      }
+      if (len + 5 > this.buf.length) { this.ensure(5); len = this.len; }
+      const buf = this.buf;
+      let n = v;
+      while (n >= 128) {
+        buf[len++] = (n & 0x7F) | 0x80;
+        n >>>= 7;
+      }
+      buf[len++] = n;
+      this.len = len;
+      return;
     }
-    this.u8(v);
+    let n = v;
+    while (n >= 128) {
+      this.u8((n % 128) | 0x80);
+      n = Math.floor(n / 128);
+    }
+    this.u8(n);
   }
   str(value) {
-    const bytes = textEncoder.encode(String(value));
+    const text = String(value);
+    if (this.fast) {
+      const textLength = text.length;
+      let ascii = true;
+      for (let index = 0; index < textLength; index += 1) {
+        if (text.charCodeAt(index) >= 0x80) { ascii = false; break; }
+      }
+      if (ascii) {
+        let vlen = 1;
+        let t = textLength;
+        while (t >= 128) { t >>>= 7; vlen += 1; }
+        let len = this.len;
+        if (len + vlen + textLength > this.buf.length) { this.ensure(vlen + textLength); len = this.len; }
+        const buf = this.buf;
+        if (textLength < 128) {
+          buf[len++] = textLength;
+        } else {
+          let n = textLength;
+          while (n >= 128) { buf[len++] = (n & 0x7F) | 0x80; n >>>= 7; }
+          buf[len++] = n;
+        }
+        for (let index = 0; index < textLength; index += 1) buf[len++] = text.charCodeAt(index);
+        this.len = len;
+        return;
+      }
+      const bytes = textEncoder.encode(text);
+      const count = bytes.length;
+      let vlen = 1;
+      let t = count;
+      while (t >= 128) { t >>>= 7; vlen += 1; }
+      let len = this.len;
+      if (len + vlen + count > this.buf.length) { this.ensure(vlen + count); len = this.len; }
+      const buf = this.buf;
+      if (count < 128) {
+        buf[len++] = count;
+      } else {
+        let n = count;
+        while (n >= 128) { buf[len++] = (n & 0x7F) | 0x80; n >>>= 7; }
+        buf[len++] = n;
+      }
+      if (count > 0) {
+        buf.set(bytes, len);
+        len += count;
+      }
+      this.len = len;
+      return;
+    }
+    const bytes = textEncoder.encode(text);
     this.varint(bytes.length);
     this.ensure(bytes.length);
     this.buf.set(bytes, this.len);
@@ -240,46 +386,104 @@ class ByteWriter {
     if (!(bytes instanceof Uint8Array)) {
       throw new Error("[typora-kernel-v2] appendBytes expects Uint8Array");
     }
-    if (bytes.length === 0) return;
-    this.ensure(bytes.length);
+    const count = bytes.length;
+    if (count === 0) return;
+    if (this.fast) {
+      let len = this.len;
+      if (len + count > this.buf.length) { this.ensure(count); len = this.len; }
+      this.buf.set(bytes, len);
+      this.len = len + count;
+      return;
+    }
+    this.ensure(count);
     this.buf.set(bytes, this.len);
-    this.len += bytes.length;
+    this.len += count;
   }
   optVarint(v) {
     if (v == null) {
       this.u8(0);
-    } else {
+      return;
+    }
+    if (!this.fast) {
       this.u8(1);
       this.varint(v);
+      return;
     }
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0 || n > 0xFFFFFFFF) {
+      throw new Error("[typora-kernel-v2] varint out of range: " + String(v));
+    }
+    let len = this.len;
+    if (len + 6 > this.buf.length) { this.ensure(6); len = this.len; }
+    const buf = this.buf;
+    buf[len++] = 1;
+    let x = n;
+    while (x >= 128) { buf[len++] = (x & 0x7F) | 0x80; x >>>= 7; }
+    buf[len++] = x;
+    this.len = len;
   }
   optF32(v) {
     if (v == null) {
       this.u8(0);
-    } else {
+      return;
+    }
+    if (!this.fast) {
       this.u8(1);
       this.f32(v);
+      return;
     }
+    f32Scratch[0] = Number(v);
+    let len = this.len;
+    if (len + 5 > this.buf.length) { this.ensure(5); len = this.len; }
+    const buf = this.buf;
+    buf[len++] = 1;
+    buf[len++] = f32Bytes[0];
+    buf[len++] = f32Bytes[1];
+    buf[len++] = f32Bytes[2];
+    buf[len++] = f32Bytes[3];
+    this.len = len;
   }
   optStr(v) {
     if (v == null) {
       this.u8(0);
-    } else {
-      this.u8(1);
-      this.str(v);
+      return;
     }
+    this.u8(1);
+    this.str(v);
   }
   optF32Array(values) {
     if (!Array.isArray(values)) {
       this.u8(0);
       return;
     }
+    const count = values.length;
+    if (this.fast) {
+      let len = this.len;
+      if (len + 5 + count * 4 > this.buf.length) { this.ensure(5 + count * 4); len = this.len; }
+      const buf = this.buf;
+      buf[len++] = 1;
+      let n = count;
+      while (n >= 128) { buf[len++] = (n & 0x7F) | 0x80; n >>>= 7; }
+      buf[len++] = n;
+      for (let index = 0; index < count; index += 1) {
+        f32Scratch[0] = Number(values[index]);
+        buf[len++] = f32Bytes[0];
+        buf[len++] = f32Bytes[1];
+        buf[len++] = f32Bytes[2];
+        buf[len++] = f32Bytes[3];
+      }
+      this.len = len;
+      return;
+    }
     this.u8(1);
-    this.varint(values.length);
-    for (const v of values) this.f32(v);
+    this.varint(count);
+    for (let index = 0; index < count; index += 1) this.f32(values[index]);
   }
   finish() {
     return this.buf.slice(0, this.len);
+  }
+  finishView() {
+    return this.buf.subarray(0, this.len);
   }
 }
 
@@ -574,6 +778,7 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
     const cacheEntries = schema.entries;
     if (cacheEntries.length >= NEW_STYLE_CONTENT_MAX) cacheEntries.shift();
     cacheEntries.push({ values, signature });
+    rememberStyleSignatureMeta(signature, schema, values);
   }
   return finishStyleSig(detail, deep, deepStarted, signature, "new");
 }
@@ -1266,8 +1471,147 @@ function styleFontMetricsIdOf(source, keys) {
   return id;
 }
 
-function encodeStyleRecordTyped(w, style) {
+function styleEncodeCacheEnabled() {
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableStyleEncodeCache === true);
+}
+
+// E3：StyleRecord 编码元数据缓存（排序键/known/extras/fontMetricsId）。
+// 与 styleSignature 缓存同口径按 style 对象缓存，但编码前逐键逐值 Object.is 校验；
+// 原地 mutate（改值/增删键）会使缓存失效并重算，typed/legacy 开关仅在编码时读取。
+const STYLE_RECORD_META = new WeakMap();
+const STYLE_RECORD_META_BY_SIG = new Map();
+const STYLE_RECORD_META_BY_SIG_MAX = 256;
+
+function styleRecordPlanOf(schema) {
+  if (schema.recordPlan !== undefined) return schema.recordPlan;
+  const known = [];
+  const extras = [];
+  const keyBytes = new Array(schema.sortedKeys.length);
+  for (let index = 0; index < schema.sortedKeys.length; index += 1) {
+    const key = schema.sortedKeys[index];
+    const bytes = textEncoder.encode(key);
+    keyBytes[index] = bytes;
+    const fieldIndex = STYLE_FIELD_INDEX.get(key);
+    if (fieldIndex !== undefined) known.push({ index: fieldIndex, key, bytes });
+    else extras.push({ key, bytes });
+  }
+  known.sort((a, b) => a.index - b.index);
+  schema.recordPlan = { known, extras, keyBytes };
+  return schema.recordPlan;
+}
+
+function computeStyleFontMetricsId(keys, values) {
+  const fontStyle = {};
+  for (let index = 0; index < keys.length; index += 1) {
+    if (typeof values[index] === "string") fontStyle[keys[index]] = values[index];
+  }
+  return fontSignatureOf(fontStyle).hash32 >>> 0;
+}
+
+function buildStyleRecordMetaFromSchemaValues(schema, values) {
+  const plan = styleRecordPlanOf(schema);
+  return {
+    schema,
+    keys: schema.sortedKeys,
+    keyBytes: plan.keyBytes,
+    values,
+    known: plan.known,
+    extras: plan.extras,
+    fontMetricsId: computeStyleFontMetricsId(schema.sortedKeys, values),
+  };
+}
+
+function sameStyleRecordMeta(source, meta) {
+  const rawKeys = Object.keys(source);
+  const keys = meta.keys;
+  const keySet = meta.schema.keySet;
+  let definedCount = 0;
+  for (let index = 0; index < rawKeys.length; index += 1) {
+    const key = rawKeys[index];
+    if (source[key] === undefined) continue;
+    definedCount += 1;
+    if (!keySet.has(key)) return false;
+  }
+  if (definedCount !== keys.length) return false;
+  const values = meta.values;
+  for (let index = 0; index < keys.length; index += 1) {
+    if (!Object.is(source[keys[index]], values[index])) return false;
+  }
+  return true;
+}
+
+function buildStyleRecordMetaForSource(source) {
+  const rawKeys = Object.keys(source);
+  const schema = resolveNewStyleSchemaSlow(source, rawKeys);
+  const keys = schema.sortedKeys;
+  const values = new Array(keys.length);
+  for (let index = 0; index < keys.length; index += 1) values[index] = source[keys[index]];
+  return buildStyleRecordMetaFromSchemaValues(schema, values);
+}
+
+function rememberStyleSignatureMeta(signature, schema, values) {
+  if (!styleEncodeCacheEnabled()) return;
+  if (STYLE_RECORD_META_BY_SIG.has(signature)) return;
+  if (STYLE_RECORD_META_BY_SIG.size >= STYLE_RECORD_META_BY_SIG_MAX) {
+    STYLE_RECORD_META_BY_SIG.delete(STYLE_RECORD_META_BY_SIG.keys().next().value);
+  }
+  STYLE_RECORD_META_BY_SIG.set(signature, { schema, values, meta: null });
+}
+
+function primeStyleRecordMeta(style, styleSig, detail) {
+  if (!styleEncodeCacheEnabled() || !style || typeof style !== "object") return;
+  if (STYLE_RECORD_META.has(style)) return;
+  const descriptor = STYLE_RECORD_META_BY_SIG.get(styleSig);
+  if (descriptor === undefined) return;
+  if (descriptor.meta === null) {
+    descriptor.meta = buildStyleRecordMetaFromSchemaValues(descriptor.schema, descriptor.values);
+    if (detail) detail.styleEncodeMetaBuilds = (detail.styleEncodeMetaBuilds || 0) + 1;
+  }
+  if (!sameStyleRecordMeta(style, descriptor.meta)) return;
+  STYLE_RECORD_META.set(style, descriptor.meta);
+}
+
+function writeStyleKeyCached(w, bytes) {
+  w.varint(bytes.length);
+  w.appendBytes(bytes);
+}
+
+function getStyleRecordMeta(source, detail) {
+  const cached = STYLE_RECORD_META.get(source);
+  if (cached !== undefined && sameStyleRecordMeta(source, cached)) {
+    if (detail) detail.styleEncodeMetaHits = (detail.styleEncodeMetaHits || 0) + 1;
+    return cached;
+  }
+  const meta = buildStyleRecordMetaForSource(source);
+  STYLE_RECORD_META.set(source, meta);
+  if (detail) {
+    detail.styleEncodeMetaMisses = (detail.styleEncodeMetaMisses || 0) + 1;
+    detail.styleEncodeMetaBuilds = (detail.styleEncodeMetaBuilds || 0) + 1;
+  }
+  return meta;
+}
+
+function encodeStyleRecordTyped(w, style, detail = null) {
   const source = style && typeof style === "object" ? style : {};
+  if (styleEncodeCacheEnabled()) {
+    const meta = getStyleRecordMeta(source, detail);
+    w.u8(STYLE_TYPED_MARKER);
+    w.u8(STYLE_SCHEMA_REV);
+    w.u32le(meta.fontMetricsId);
+    w.varint(meta.known.length);
+    for (let index = 0; index < meta.known.length; index += 1) {
+      const entry = meta.known[index];
+      w.varint(entry.index);
+      encodeStyleTaggedValue(w, source[entry.key], entry.key);
+    }
+    w.varint(meta.extras.length);
+    for (let index = 0; index < meta.extras.length; index += 1) {
+      const entry = meta.extras[index];
+      writeStyleKeyCached(w, entry.bytes);
+      encodeStyleTaggedValue(w, source[entry.key], entry.key);
+    }
+    return;
+  }
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
   const known = [];
   const extras = [];
@@ -1293,12 +1637,22 @@ function encodeStyleRecordTyped(w, style) {
   }
 }
 
-function encodeStyleRecord(w, style, typedStyle = isTypedCompiledStyleEnabled()) {
+function encodeStyleRecord(w, style, typedStyle = isTypedCompiledStyleEnabled(), detail = null) {
   if (typedStyle) {
-    encodeStyleRecordTyped(w, style);
+    encodeStyleRecordTyped(w, style, detail);
     return;
   }
   const source = style && typeof style === "object" ? style : {};
+  if (styleEncodeCacheEnabled()) {
+    const meta = getStyleRecordMeta(source, detail);
+    w.varint(meta.keys.length);
+    for (let index = 0; index < meta.keys.length; index += 1) {
+      const key = meta.keys[index];
+      writeStyleKeyCached(w, meta.keyBytes[index]);
+      encodeStyleTaggedValue(w, source[key], key);
+    }
+    return;
+  }
   const keys = Object.keys(source).filter((key) => source[key] !== undefined).sort();
   w.varint(keys.length);
   for (const key of keys) {
@@ -1307,7 +1661,162 @@ function encodeStyleRecord(w, style, typedStyle = isTypedCompiledStyleEnabled())
   }
 }
 
-function encodeNodeRecord(w, record) {
+function writeFastDeltaOp(w, op) {
+  const code = op.op;
+  if (code === OP_SET_VIEWPORT) {
+    w.reserve(13);
+    const buf = w.buf;
+    let pos = w.len;
+    buf[pos++] = OP_SET_VIEWPORT;
+    pos = writeF32Raw(buf, pos, op.viewport.width);
+    pos = writeF32Raw(buf, pos, op.viewport.height);
+    pos = writeF32Raw(buf, pos, op.viewport.dpr == null ? 1 : op.viewport.dpr);
+    w.len = pos;
+    return true;
+  }
+  if (code === OP_REMOVE_SUBTREE) {
+    const nodeId = Number(op.nodeId);
+    if (!varintNumberValid(nodeId)) return false;
+    w.reserve(6);
+    const buf = w.buf;
+    let pos = w.len;
+    buf[pos++] = OP_REMOVE_SUBTREE;
+    pos = writeVarintRaw(buf, pos, nodeId);
+    w.len = pos;
+    return true;
+  }
+  if (code === OP_MOVE_NODE) {
+    const nodeId = Number(op.nodeId);
+    const parentId = Number(op.parentId == null ? ROOT_SENTINEL : op.parentId);
+    const order = Number(op.order);
+    if (!varintNumberValid(nodeId) || !varintNumberValid(parentId) || !varintNumberValid(order)) return false;
+    w.reserve(16);
+    const buf = w.buf;
+    let pos = w.len;
+    buf[pos++] = OP_MOVE_NODE;
+    pos = writeVarintRaw(buf, pos, nodeId);
+    pos = writeVarintRaw(buf, pos, parentId);
+    pos = writeVarintRaw(buf, pos, order);
+    w.len = pos;
+    return true;
+  }
+  if (code === OP_SET_STYLE) {
+    const nodeId = Number(op.nodeId);
+    const styleId = Number(op.styleId);
+    if (!varintNumberValid(nodeId) || !varintNumberValid(styleId)) return false;
+    w.reserve(11);
+    const buf = w.buf;
+    let pos = w.len;
+    buf[pos++] = OP_SET_STYLE;
+    pos = writeVarintRaw(buf, pos, nodeId);
+    pos = writeVarintRaw(buf, pos, styleId);
+    w.len = pos;
+    return true;
+  }
+  if (code === OP_SET_TEXT) {
+    const nodeId = Number(op.nodeId);
+    const textId = Number(op.textId);
+    if (!varintNumberValid(nodeId) || !varintNumberValid(textId)) return false;
+    w.reserve(11);
+    const buf = w.buf;
+    let pos = w.len;
+    buf[pos++] = OP_SET_TEXT;
+    pos = writeVarintRaw(buf, pos, nodeId);
+    pos = writeVarintRaw(buf, pos, textId);
+    w.len = pos;
+    return true;
+  }
+  if (code === OP_SET_CHILDREN_ORDER) {
+    const childIds = op.childIds;
+    if (!Array.isArray(childIds)) return false;
+    const parentId = Number(op.parentId == null ? ROOT_SENTINEL : op.parentId);
+    const count = Number(childIds.length);
+    if (!varintNumberValid(parentId) || !varintNumberValid(count)) return false;
+    let valid = true;
+    for (let index = 0; index < childIds.length; index += 1) {
+      if (!varintNumberValid(Number(childIds[index]))) { valid = false; break; }
+    }
+    if (!valid) return false;
+    w.reserve(11 + childIds.length * 5);
+    const buf = w.buf;
+    let pos = w.len;
+    buf[pos++] = OP_SET_CHILDREN_ORDER;
+    pos = writeVarintRaw(buf, pos, parentId);
+    pos = writeVarintRaw(buf, pos, count);
+    for (let index = 0; index < childIds.length; index += 1) {
+      pos = writeVarintRaw(buf, pos, Number(childIds[index]));
+    }
+    w.len = pos;
+    return true;
+  }
+  if (code === OP_INVALIDATE) {
+    const hasNode = op.nodeId != null;
+    const nodeId = hasNode ? Number(op.nodeId) : 0;
+    if (hasNode && !varintNumberValid(nodeId)) return false;
+    w.reserve(8);
+    const buf = w.buf;
+    let pos = w.len;
+    buf[pos++] = OP_INVALIDATE;
+    buf[pos++] = op.kind & 0xFF;
+    buf[pos++] = hasNode ? 1 : 0;
+    if (hasNode) pos = writeVarintRaw(buf, pos, nodeId);
+    w.len = pos;
+    return true;
+  }
+  return false;
+}
+
+function varintNumberValid(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xFFFFFFFF;
+}
+
+function writeVarintRaw(buf, pos, value) {
+  let v = value;
+  while (v >= 128) {
+    buf[pos++] = (v & 0x7F) | 0x80;
+    v >>>= 7;
+  }
+  buf[pos++] = v;
+  return pos;
+}
+
+function writeF32Raw(buf, pos, value) {
+  f32Scratch[0] = Number(value);
+  buf[pos] = f32Bytes[0];
+  buf[pos + 1] = f32Bytes[1];
+  buf[pos + 2] = f32Bytes[2];
+  buf[pos + 3] = f32Bytes[3];
+  return pos + 4;
+}
+
+function writeFontMetricsRaw(buf, pos, metrics) {
+  let at = writeF32Raw(buf, pos, metrics.ascent);
+  at = writeF32Raw(buf, at, metrics.descent);
+  at = writeF32Raw(buf, at, metrics.strutAscent);
+  if (metrics.normalLineHeight == null) {
+    buf[at++] = 0;
+  } else {
+    buf[at++] = 1;
+    at = writeF32Raw(buf, at, metrics.normalLineHeight);
+  }
+  at = writeF32Raw(buf, at, metrics.lineAscent);
+  at = writeF32Raw(buf, at, metrics.lineBoxHeight);
+  if (metrics.primaryNormalLineHeight == null) {
+    buf[at++] = 0;
+  } else {
+    buf[at++] = 1;
+    at = writeF32Raw(buf, at, metrics.primaryNormalLineHeight);
+  }
+  if (metrics.primaryLineAscent == null) {
+    buf[at++] = 0;
+  } else {
+    buf[at++] = 1;
+    at = writeF32Raw(buf, at, metrics.primaryLineAscent);
+  }
+  return at;
+}
+
+function encodeNodeRecordSlow(w, record) {
   w.varint(record.id);
   w.varint(record.parentId == null ? ROOT_SENTINEL : record.parentId);
   w.varint(record.order);
@@ -1334,6 +1843,61 @@ function encodeNodeRecord(w, record) {
       encodeFontMetrics(w, record.firstLine.fontMetrics);
     }
   }
+}
+
+function encodeNodeRecord(w, record) {
+  if (w.fast) {
+    const id = Number(record.id);
+    const parentId = Number(record.parentId == null ? ROOT_SENTINEL : record.parentId);
+    const order = Number(record.order);
+    const styleId = Number(record.styleId);
+    const textId = Number(record.textId);
+    const colSpan = Number(record.colSpan);
+    const rowSpan = Number(record.rowSpan);
+    const firstLine = record.firstLine;
+    const firstStyleId = firstLine != null ? Number(firstLine.styleId) : 0;
+    if (varintNumberValid(id) && varintNumberValid(parentId) && varintNumberValid(order)
+      && varintNumberValid(styleId) && varintNumberValid(textId)
+      && varintNumberValid(colSpan) && varintNumberValid(rowSpan)
+      && (firstLine == null || varintNumberValid(firstStyleId))) {
+      w.reserve(25);
+      let buf = w.buf;
+      let pos = w.len;
+      pos = writeVarintRaw(buf, pos, id);
+      pos = writeVarintRaw(buf, pos, parentId);
+      pos = writeVarintRaw(buf, pos, order);
+      pos = writeVarintRaw(buf, pos, styleId);
+      pos = writeVarintRaw(buf, pos, textId);
+      w.len = pos;
+      w.str(record.tag);
+      let flags = 0;
+      if (record.intrinsic != null) flags |= 1;
+      if (firstLine != null) flags |= 2;
+      if (record.transformContainingBlock === true) flags |= 4;
+      w.reserve(64);
+      buf = w.buf;
+      pos = w.len;
+      pos = writeVarintRaw(buf, pos, colSpan);
+      pos = writeVarintRaw(buf, pos, rowSpan);
+      buf[pos++] = flags;
+      if (record.intrinsic != null) {
+        pos = writeF32Raw(buf, pos, record.intrinsic[0]);
+        pos = writeF32Raw(buf, pos, record.intrinsic[1]);
+      }
+      if (firstLine != null) {
+        pos = writeVarintRaw(buf, pos, firstStyleId);
+        if (firstLine.fontMetrics == null) {
+          buf[pos++] = 0;
+        } else {
+          buf[pos++] = 1;
+          pos = writeFontMetricsRaw(buf, pos, firstLine.fontMetrics);
+        }
+      }
+      w.len = pos;
+      return;
+    }
+  }
+  encodeNodeRecordSlow(w, record);
 }
 
 function f32Key(value) {
@@ -1657,6 +2221,36 @@ export function createWasmKernel(api, options = {}) {
     return frameCounter;
   }
 
+  function estimateFrameCapacity(tree, opCount, fullNodeCount = 0, styleCount = 0, textCount = 0) {
+    const last = tree && Number.isFinite(tree.lastInputBytes) ? tree.lastInputBytes : 0;
+    const fromLast = last > 0 ? Math.ceil(last * 1.1) : 0;
+    const fromOps = opCount > 0 ? opCount * 96 + 256 : 0;
+    const fromFull = fullNodeCount > 0 ? fullNodeCount * 48 + styleCount * 128 + textCount * 128 + 256 : 0;
+    return Math.max(256, fromLast, fromOps, fromFull);
+  }
+
+  function acquireFrameWriter(tree, estimate, detail) {
+    if (!byteWriterPreallocEnabled()) return new ByteWriter();
+    const capacity = Math.max(256, Number.isFinite(estimate) ? estimate : 256);
+    let writer = tree.encodeWriter;
+    if (writer === null) {
+      writer = new ByteWriter(capacity);
+      tree.encodeWriter = writer;
+      if (detail) detail.byteWriterNewCalls = (detail.byteWriterNewCalls || 0) + 1;
+    } else {
+      writer.reset(capacity);
+      if (detail) detail.byteWriterReuseCalls = (detail.byteWriterReuseCalls || 0) + 1;
+    }
+    return writer;
+  }
+
+  function finishFrameBytes(writer, detail) {
+    if (detail && writer.fast) detail.byteWriterFastPathFinishes = (detail.byteWriterFastPathFinishes || 0) + 1;
+    if (!byteWriterPreallocEnabled()) return writer.finish();
+    if (detail) detail.byteWriterViewFinishes = (detail.byteWriterViewFinishes || 0) + 1;
+    return writer.finishView();
+  }
+
   function createTreeState(key) {
     return {
       key,
@@ -1679,6 +2273,8 @@ export function createWasmKernel(api, options = {}) {
       lastLines: new Map(),
       initialized: false,
       lastViewport: null,
+      encodeWriter: null,
+      lastInputBytes: 0,
     };
   }
 
@@ -1880,7 +2476,9 @@ export function createWasmKernel(api, options = {}) {
       if (detail) detail.styleIdMisses = (detail.styleIdMisses || 0) + 1;
       id = tree.nextStyleId++;
       tree.styles.set(key, id);
-      tree.styleById.set(id, style || {});
+      const storedStyle = style || {};
+      tree.styleById.set(id, storedStyle);
+      primeStyleRecordMeta(storedStyle, key, detail);
     }
     return id;
   }
@@ -2069,7 +2667,7 @@ export function createWasmKernel(api, options = {}) {
       if (node.parent == null) roots.push(prepared.record.id);
     }
     const frameId = nextFrameId();
-    const w = new ByteWriter();
+    const w = acquireFrameWriter(tree, estimateFrameCapacity(tree, 0, nodes.length, usedStyles.size, usedTexts.size), detail);
     const typedStyle = isTypedCompiledStyleEnabled();
     const headerFlags = (Number(frameOptions.flags) || 0)
       | (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0)
@@ -2080,7 +2678,7 @@ export function createWasmKernel(api, options = {}) {
     w.varint(usedStyles.size);
     for (const [styleId, style] of usedStyles) {
       w.varint(styleId);
-      encodeStyleRecord(w, style, typedStyle);
+      encodeStyleRecord(w, style, typedStyle, detail);
     }
     w.varint(usedTexts.size);
     for (const [textId, item] of usedTexts) {
@@ -2098,7 +2696,8 @@ export function createWasmKernel(api, options = {}) {
         w.varint(mark.templateId);
       }
     }
-    const bytes = w.finish();
+    const bytes = finishFrameBytes(w, detail);
+    if (tree) tree.lastInputBytes = bytes.length;
     if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
     return {
       bytes,
@@ -2912,13 +3511,14 @@ export function createWasmKernel(api, options = {}) {
     const buildDelta = () => {
       const started = detail ? now() : 0;
       const frameId = nextFrameId();
-      const w = new ByteWriter();
+      const w = acquireFrameWriter(tree, estimateFrameCapacity(tree, ops.length), detail);
       const typedStyle = isTypedCompiledStyleEnabled();
       const deltaFlags = (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0)
         | (typedStyle ? FRAME_TYPED_STYLE : 0);
       writeHeader(w, 1, deltaFlags, frameId, viewport, tree.key);
       w.varint(ops.length);
       for (const op of ops) {
+        if (w.fast && writeFastDeltaOp(w, op)) continue;
         w.u8(op.op);
         if (op.op === OP_SET_VIEWPORT) {
           w.f32(op.viewport.width);
@@ -2952,7 +3552,7 @@ export function createWasmKernel(api, options = {}) {
           }
         } else if (op.op === OP_UPSERT_STYLE) {
           w.varint(op.styleId);
-          encodeStyleRecord(w, op.style, typedStyle);
+          encodeStyleRecord(w, op.style, typedStyle, detail);
         } else if (op.op === OP_UPSERT_TEXT) {
           w.varint(op.textId);
           if (op.bytes) w.appendBytes(op.bytes);
@@ -2961,7 +3561,8 @@ export function createWasmKernel(api, options = {}) {
           throw new Error("[typora-kernel-v2] unsupported delta op " + op.op);
         }
       }
-      const bytes = w.finish();
+      const bytes = finishFrameBytes(w, detail);
+      tree.lastInputBytes = bytes.length;
       if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
       return { bytes, frameId };
     };
