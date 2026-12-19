@@ -86,6 +86,11 @@ const INHERITED_MASK: u16 = STYLE_FONT | STYLE_TEXT;
 /// 只影响分配与簿记，不改变任何 wire 字节、缓存/模板统计或事务语义。
 const W3_FRAME_ALLOC_SLIM: bool = true;
 
+/// W4：输出编码固定成本优化开关。true=按输出规模预留 Writer/输出缓冲并在布局阶段
+/// 缓存本帧 template entries/bytes（不回读 thread_local）；false=恢复 W4 之前的
+/// 零预留 Writer 与 encode_output 内 v2_template::stats() 读取。wire 字节不变。
+const W4_OUTPUT_PREALLOC: bool = true;
+
 #[derive(Clone, PartialEq)]
 struct FirstLineRef {
     style_id: u32,
@@ -456,7 +461,7 @@ impl<'a> Reader<'a> {
 struct Writer { buf: Vec<u8> }
 
 impl Writer {
-    fn new() -> Self { Self { buf: Vec::new() } }
+    fn with_capacity(capacity: usize) -> Self { Self { buf: Vec::with_capacity(capacity) } }
     fn u8(&mut self, value: u8) { self.buf.push(value); }
     fn u16le(&mut self, value: u16) { self.buf.extend_from_slice(&value.to_le_bytes()); }
     fn u32le(&mut self, value: u32) { self.buf.extend_from_slice(&value.to_le_bytes()); }
@@ -822,6 +827,9 @@ struct OutputData {
     cache_misses: u32,
     template_hits: u32,
     template_misses: u32,
+    /// W4：布局结束后同一快照里的模板缓存 entries/bytes，encode_output 不再单独借用。
+    template_entries: u32,
+    template_bytes: u32,
 }
 
 fn same_f32_4(a: &[f32; 4], b: &[f32; 4]) -> bool {
@@ -966,6 +974,8 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
     let after_template = v2_template::stats();
     let template_hits = after_template.hits.saturating_sub(before_template.hits).min(u32::MAX as u64) as u32;
     let template_misses = after_template.misses.saturating_sub(before_template.misses).min(u32::MAX as u64) as u32;
+    let template_entries = after_template.entries.min(u32::MAX as usize) as u32;
+    let template_bytes = after_template.bytes.min(u32::MAX as usize) as u32;
     let (entries, cache_hits, cache_misses, reflow_nodes, touched, mut dirty_slots) = cache_out
         .expect("cached layout returns cache")
         .into_parts();
@@ -1043,14 +1053,35 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
         session.dirty = dirty_slots;
     }
     session.last_viewport = Some(*viewport);
-    Ok(OutputData { boxes, lines: lines_out, removed: removed_ids, invalidated_nodes, reflow_nodes, cache_hits, cache_misses, template_hits, template_misses })
+    Ok(OutputData {
+        boxes, lines: lines_out, removed: removed_ids, invalidated_nodes, reflow_nodes,
+        cache_hits, cache_misses, template_hits, template_misses, template_entries, template_bytes,
+    })
 }
 
 #[derive(Clone, Copy)]
 struct Viewport3 { width: f32, height: f32, dpr: f32 }
 
 fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>, full_snapshot: bool) -> Vec<u8> {
-    let mut w = Writer::new();
+    // W4：按输出规模预留编码缓冲，避免小容量 Vec 多次扩容拷贝。
+    let capacity = if W4_OUTPUT_PREALLOC {
+        match (status, output) {
+            (STATUS_OK, Some(data)) => {
+                let removed_len = if full_snapshot { 0 } else { data.removed.len() };
+                let line_items: usize = data.lines.iter().map(|item| item.lines.len()).sum();
+                let mut cap = 64usize;
+                cap = cap.saturating_add(removed_len.saturating_mul(5));
+                cap = cap.saturating_add(data.boxes.len().saturating_mul(40));
+                cap = cap.saturating_add(data.lines.len().saturating_mul(20));
+                cap = cap.saturating_add(line_items.saturating_mul(24));
+                cap
+            }
+            _ => 64,
+        }
+    } else {
+        0
+    };
+    let mut w = Writer::with_capacity(capacity);
     w.buf.extend_from_slice(MAGIC_OUT);
     w.u16le(VERSION);
     w.u8(status);
@@ -1060,11 +1091,19 @@ fn encode_output(status: u8, frame_id: u32, output: Option<&OutputData>, full_sn
         Some(o) => (o.invalidated_nodes, o.reflow_nodes, o.cache_hits, o.cache_misses, o.template_hits, o.template_misses),
         None => (0, 0, 0, 0, 0, 0),
     };
-    let template_stats = v2_template::stats();
-    let (template_entries, template_bytes) = if output.is_some() {
-        (template_stats.entries.min(u32::MAX as usize) as u32, template_stats.bytes.min(u32::MAX as usize) as u32)
+    // W4：produce_output 的 after_template 快照已带 entries/bytes；关闭优化时回退旧回读。
+    let (template_entries, template_bytes) = if W4_OUTPUT_PREALLOC {
+        match output {
+            Some(data) => (data.template_entries, data.template_bytes),
+            None => (0, 0),
+        }
     } else {
-        (0, 0)
+        let template_stats = v2_template::stats();
+        if output.is_some() {
+            (template_stats.entries.min(u32::MAX as usize) as u32, template_stats.bytes.min(u32::MAX as usize) as u32)
+        } else {
+            (0, 0)
+        }
     };
     w.varint(cache_hits);
     w.varint(cache_misses);
@@ -1956,6 +1995,7 @@ fn delta_step_session(
         };
         if session.awaiting_full {
             // Reset 帧：清空后返回空 full snapshot（下一帧必须 Full）。
+            let template_stats = v2_template::stats();
             let output = OutputData {
                 boxes: Vec::new(),
                 lines: Vec::new(),
@@ -1966,6 +2006,8 @@ fn delta_step_session(
                 cache_misses: 0,
                 template_hits: 0,
                 template_misses: 0,
+                template_entries: template_stats.entries.min(u32::MAX as usize) as u32,
+                template_bytes: template_stats.bytes.min(u32::MAX as usize) as u32,
             };
             return encode_output(STATUS_OK, frame_id, Some(&output), false);
         }
