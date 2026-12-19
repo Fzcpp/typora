@@ -1378,6 +1378,378 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return { rootItem, rootNode, removed, subtree };
     };
 
+    // ---- Active-B：scope 内同父连续新可见子树的严格批量插入（回退开关 __typoraDisableScopedMissingVisibleBatch） ----
+    // 仅当全部 missing visible 落在唯一已定位 scope、同一父级、连续新根且无既有后代 item 时尝试；
+    // 任何无法证明插入槽位/上下文/既有 item 稳定性的情况返回 null，交回现有整 scope recollectScopes。
+    const scopedMissingVisibleBatchEnabled = () => globalThis.__typoraDisableScopedMissingVisibleBatch !== true;
+    const batchPlanContainsNode = (plan, node) => {
+      if (!plan || !node) return false;
+      const el = node.nodeType === 3 ? node.parentElement : node;
+      return !!el && plan.subtreeElements.has(el);
+    };
+    const collectChildContext = (parent, parentItem) => {
+      if (!parent || !parentItem || parentItem.node !== parent || parentItem._textPassOnly) return null;
+      if (!parentItem.transform || !parentItem.transform.matrix) return null;
+      const style = parentItem.style;
+      if (!style || !Array.isArray(parentItem.clipChain)) return null;
+      const geometry = boxOf(parent);
+      if (!geometry) return null;
+      const world = parentItem.transform.matrix;
+      const clipX = String(style.overflowX || style.overflow || "visible").trim().toLowerCase();
+      const clipY = String(style.overflowY || style.overflow || "visible").trim().toLowerCase();
+      const clipsOverflow = /^(hidden|clip|auto|scroll|overlay)$/.test(clipX)
+        || /^(hidden|clip|auto|scroll|overlay)$/.test(clipY);
+      const clipPathChain = !!style.clipPath && style.clipPath !== "none"
+        && globalThis.__typoraDisableClipPathChain !== true
+        && globalThis.__typoraDisableCssEffects !== true;
+      const ownClip = clipsOverflow ? { rect: geometry, style, world }
+        : (clipPathChain ? { rect: geometry, style, world, clipPathOnly: true } : null);
+      const clips = ownClip ? parentItem.clipChain.concat([ownClip]) : parentItem.clipChain;
+      return {
+        clips,
+        color: style.color || "#000",
+        opacity: parentItem.ancestorOpacity,
+        world: scrollWorld(world, parent, style),
+        group: parentItem.fixedGroup,
+        chain: parentItem.groupChain || EMPTY_CHAIN
+      };
+    };
+    const incomingCollectFlags = (parent) => {
+      const path = [];
+      let cursor = parent;
+      while (cursor && cursor !== root) {
+        path.unshift(cursor);
+        cursor = cursor.parentElement;
+      }
+      if (!cursor || cursor !== root || !path.length) return null;
+      let insideInline = false;
+      let insidePositioned = false;
+      let prev = root;
+      for (const node of path) {
+        if (!isElement(node) || node.parentElement !== prev) return null;
+        const nodeStyle = styleOfNode(node);
+        if (isPositioned(nodeStyle)) {
+          insidePositioned = true;
+        } else {
+          const prevStyle = styleOfNode(prev);
+          if (String(prevStyle.display || "").includes("inline")) insideInline = true;
+        }
+        prev = node;
+      }
+      return { insideInline, insidePositioned };
+    };
+    const planScopedMissingVisibleBatch = (scopeScan, layoutSourceNodes, deltaStyleChangedItems, overlayRemovalActive, overlayAppendActive) => {
+      if (!scopedMissingVisibleBatchEnabled()) return null;
+      if (overlayRemovalActive || overlayAppendActive) return null;
+      if (deltaRootExternalStyleChanged) return null;
+      if (!Array.isArray(scopeScan) || !scopeScan.length) return null;
+      const withMissing = scopeScan.filter((record) => record.missing.length > 0);
+      if (withMissing.length !== 1) return null;
+      const target = withMissing[0];
+      const scope = target.scope;
+      if (!scope || scope === root || !target.existing.length) return null;
+      if (!isAttachedToRootNode(scope)) return null;
+      const missingRecords = target.missing;
+      const missingNodeSet = new Set();
+      for (const record of missingRecords) {
+        if (!record || !record.node || missingNodeSet.has(record.node)) return null;
+        missingNodeSet.add(record.node);
+      }
+      if (!missingNodeSet.size || !Array.isArray(layoutSourceNodes)) return null;
+      const rootSet = new Set();
+      let parent = null;
+      for (const record of missingRecords) {
+        let top = record.node;
+        if (!isElement(top) || !nodeInsideSubtree(top, scope)) return null;
+        let steps = 0;
+        while (true) {
+          const par = top.parentElement;
+          if (!par) return null;
+          const parItem = itemByNode.get(par);
+          if (parItem) {
+            if (!isElement(par) || parItem.node !== par || parItem._textPassOnly) return null;
+            if (par !== scope && !nodeInsideSubtree(par, scope)) return null;
+            if (!parent) parent = par;
+            else if (parent !== par) return null;
+            if (top === par) return null;
+            rootSet.add(top);
+            break;
+          }
+          top = par;
+          steps += 1;
+          if (top === root || steps > 100000 || !isElement(top)) return null;
+        }
+      }
+      if (!parent || !rootSet.size) return null;
+      const parentItem = itemByNode.get(parent);
+      if (!parentItem || parentItem.node !== parent || parentItem._textPassOnly) return null;
+      const roots = Array.from(rootSet);
+      for (const node of missingNodeSet) {
+        let covered = false;
+        for (const r of rootSet) if (nodeInsideSubtree(node, r)) { covered = true; break; }
+        if (!covered) return null;
+      }
+      const parentKidsArray = parent._children || parent.children || [];
+      const subtreeElements = new Set();
+      for (const r of roots) {
+        if (!isElement(r) || r.parentElement !== parent) return null;
+        if (!parentKidsArray.includes(r)) return null;
+        const rBox = boxOf(r);
+        const rStyle = styleOfNode(r);
+        if (!rBox || !(rBox[2] > 0) || !(rBox[3] > 0)) return null;
+        if (String(rStyle.display || "block") === "none") return null;
+        if (String(rStyle.visibility || "visible") === "hidden") return null;
+        if (!(opacityOf(rStyle) > 0)) return null;
+        const stack = [r];
+        let guard = 0;
+        while (stack.length) {
+          const cur = stack.pop();
+          guard += 1;
+          if (guard > 100000 || !isElement(cur)) return null;
+          if (subtreeElements.has(cur)) return null;
+          subtreeElements.add(cur);
+          if (itemByNode.has(cur)) return null; // 子树必须全新（无既有 item）
+          for (const kid of cur._children || cur.children || []) {
+            if (!isElement(kid)) continue;
+            if (kid.parentElement !== cur) return null;
+            stack.push(kid);
+          }
+        }
+      }
+      for (const node of missingNodeSet) if (!subtreeElements.has(node)) return null;
+      for (const node of layoutSourceNodes) {
+        if (!node) continue;
+        const el = node.nodeType === 3 ? node.parentElement : node;
+        if (!el || !subtreeElements.has(el)) return null; // 外部布局源不局部化
+      }
+      // 既有 scope item 的几何/content 必须与上一帧完全一致（任一变化整 scope 回退）。
+      for (const record of scopeScan) {
+        for (const item of record.existing) {
+          if (!item || !item.node) return null;
+          const box = item.node.layout;
+          if (!box || !Number.isFinite(box.x) || !Number.isFinite(box.y)
+            || !Number.isFinite(box.w) || !Number.isFinite(box.h)) return null;
+          const g = item.geometry;
+          if (!g || g[0] !== box.x || g[1] !== box.y || g[2] !== box.w || g[3] !== box.h) return null;
+          const contentLayout = item.node.contentLayout;
+          const c = item.content;
+          if (contentLayout) {
+            if (!c || c[0] !== contentLayout.x || c[1] !== contentLayout.y
+              || c[2] !== contentLayout.w || c[3] !== contentLayout.h) return null;
+          } else if (item.content !== item.geometry) return null;
+        }
+      }
+      // parent / 祖先链 style 变化必须回退（collect 上下文取自缓存的 parentItem）。
+      const changedStyleNodes = new Set();
+      if (Array.isArray(deltaStyleChangedItems)) {
+        for (const item of deltaStyleChangedItems) if (item && item.node) changedStyleNodes.add(item.node);
+      }
+      {
+        let anc = parent;
+        while (anc) {
+          if (changedStyleNodes.has(anc)) return null;
+          const ancItem = itemByNode.get(anc);
+          if (!ancItem || ancItem.node !== anc || ancItem._textPassOnly) return null;
+          if (renderStyleDiffers(ancItem.style, styleOfNode(anc))) return null;
+          if (anc === root) break;
+          anc = anc.parentElement;
+        }
+        if (!anc) return null;
+      }
+      // 收集排序与连续槽证明：negativeZ(z 稳定) -> flow(DOM) -> normalZ(z 稳定)。
+      const kids = [];
+      const kidStyles = new Map();
+      for (const kid of parentKidsArray) {
+        if (!isElement(kid)) continue;
+        if (kid.parentElement !== parent) return null;
+        kids.push(kid);
+        kidStyles.set(kid, styleOfNode(kid));
+      }
+      const flow = [];
+      const positioned = [];
+      for (const kid of kids) {
+        if (isPositioned(kidStyles.get(kid))) positioned.push(kid);
+        else flow.push(kid);
+      }
+      positioned.sort((left, right) => zValue(kidStyles.get(left)) - zValue(kidStyles.get(right)));
+      const negativeZ = [];
+      const normalZ = [];
+      for (const kid of positioned) {
+        if (zValue(kidStyles.get(kid)) < 0) negativeZ.push(kid);
+        else normalZ.push(kid);
+      }
+      const sortedKids = negativeZ.concat(flow, normalZ);
+      const kidPos = new Map();
+      for (let i = 0; i < kids.length; i += 1) kidPos.set(kids[i], i);
+      const domPositions = [];
+      for (const r of roots) {
+        if (!kidPos.has(r)) return null;
+        domPositions.push(kidPos.get(r));
+      }
+      domPositions.sort((a, b) => a - b);
+      if (domPositions[domPositions.length - 1] - domPositions[0] + 1 !== domPositions.length) return null;
+      const sortedPos = new Map();
+      for (let i = 0; i < sortedKids.length; i += 1) sortedPos.set(sortedKids[i], i);
+      const rootSorted = [];
+      for (const r of roots) {
+        if (!sortedPos.has(r)) return null;
+        rootSorted.push(sortedPos.get(r));
+      }
+      const minSI = Math.min(...rootSorted);
+      const maxSI = Math.max(...rootSorted);
+      if (maxSI - minSI + 1 !== roots.length) return null;
+      const runRoots = sortedKids.slice(minSI, maxSI + 1);
+      for (const r of runRoots) if (!rootSet.has(r)) return null;
+      const kindOf = new Map();
+      for (const r of runRoots) {
+        if (negativeZ.includes(r)) kindOf.set(r, "negativeZ");
+        else if (flow.includes(r)) kindOf.set(r, "flow");
+        else if (normalZ.includes(r)) kindOf.set(r, "normalZ");
+        else return null;
+      }
+      const negCount = negativeZ.length;
+      const parentTextPass = parentItem._textPass || null;
+      if (parentTextPass && (parentTextPass.node !== parent || parentTextPass._textPassOnly !== true)) return null;
+      let parentTextEntry = null;
+      if (parentTextPass) {
+        if (textByItem.has(parentItem)) return null;
+        parentTextEntry = textByItem.get(parentTextPass) || null;
+        if (!parentTextEntry) return null;
+      } else if (textByItem.has(parentItem)) {
+        parentTextEntry = textByItem.get(parentItem);
+      }
+      const addsNegative = runRoots.some((r) => kindOf.get(r) === "negativeZ");
+      if (parentTextPass && minSI < negCount && maxSI + 1 > negCount) return null; // 跨 parent textPass 边界
+      if (addsNegative && !parentTextPass && !!parentTextEntry) return null; // 新增 negativeZ 会新建 parent textPass
+      const pIndex = items.indexOf(parentItem);
+      if (pIndex < 0) return null;
+      let blockEnd = pIndex + 1;
+      while (blockEnd < items.length) {
+        const it = items[blockEnd];
+        if (!it || !it.node) return null;
+        if (it.node === parent || nodeInsideSubtree(it.node, parent)) blockEnd += 1;
+        else break;
+      }
+      const pBlock = items.slice(pIndex + 1, blockEnd);
+      const TEXT_PASS_OWNER = { parentTextPass: true };
+      const ownerOf = (it) => {
+        if (!it || !it.node || it === parentItem) return undefined;
+        if (it.node === parent) {
+          return parentTextPass && it === parentTextPass && it._textPassOnly === true ? TEXT_PASS_OWNER : undefined;
+        }
+        let cur = it.node;
+        let guard = 0;
+        while (cur && cur !== parent) {
+          if (cur.parentElement === parent) return kidStyles.has(cur) ? cur : undefined;
+          cur = cur.parentElement;
+          guard += 1;
+          if (guard > 100000) return undefined;
+        }
+        return undefined;
+      };
+      const childCounts = new Map();
+      const actualOwnerSeq = [];
+      for (const it of pBlock) {
+        const owner = ownerOf(it);
+        if (owner === undefined) return null;
+        childCounts.set(owner, (childCounts.get(owner) || 0) + 1);
+        if (!actualOwnerSeq.length || actualOwnerSeq[actualOwnerSeq.length - 1] !== owner) actualOwnerSeq.push(owner);
+      }
+      const expectedOwnerSeq = [];
+      for (const kid of negativeZ) if ((childCounts.get(kid) || 0) > 0) expectedOwnerSeq.push(kid);
+      if (parentTextPass) expectedOwnerSeq.push(TEXT_PASS_OWNER);
+      for (const kid of flow) if ((childCounts.get(kid) || 0) > 0) expectedOwnerSeq.push(kid);
+      for (const kid of normalZ) if ((childCounts.get(kid) || 0) > 0) expectedOwnerSeq.push(kid);
+      if (actualOwnerSeq.length !== expectedOwnerSeq.length) return null;
+      for (let i = 0; i < expectedOwnerSeq.length; i += 1) if (actualOwnerSeq[i] !== expectedOwnerSeq[i]) return null;
+      if (parentTextPass) {
+        if ((childCounts.get(TEXT_PASS_OWNER) || 0) !== 1) return null;
+      } else if (childCounts.has(TEXT_PASS_OWNER)) return null;
+      let itemIndex = pIndex + 1;
+      for (let i = 0; i < minSI; i += 1) {
+        const kid = sortedKids[i];
+        if (rootSet.has(kid)) return null;
+        itemIndex += childCounts.get(kid) || 0;
+      }
+      if (minSI >= negCount && parentTextPass) itemIndex += 1;
+      if (itemIndex < pIndex + 1 || itemIndex > blockEnd) return null;
+      // textPlan（preorder）：父自身 entry 最先，各顺序子树的文本块连续；证明插入槽位。
+      const itemPositions = new Map();
+      for (let i = 0; i < items.length; i += 1) itemPositions.set(items[i], i);
+      let regionStart = -1;
+      let regionEnd = -1;
+      let regionCount = 0;
+      for (let k = 0; k < textPlan.length; k += 1) {
+        const entry = textPlan[k];
+        const it = entry && entry.item;
+        if (!it || !it.node || !itemPositions.has(it)) return null;
+        const node = it.node;
+        if (node === parent || nodeInsideSubtree(node, parent)) {
+          if (regionStart < 0) regionStart = k;
+          regionEnd = k;
+          regionCount += 1;
+        }
+      }
+      if (regionStart >= 0 && regionEnd - regionStart + 1 !== regionCount) return null;
+      let parentEntryIndex = -1;
+      if (parentTextEntry) {
+        parentEntryIndex = textPlan.indexOf(parentTextEntry);
+        if (parentEntryIndex < 0 || parentEntryIndex !== regionStart) return null;
+        if (parentTextEntry.item !== (parentTextPass || parentItem)) return null;
+      }
+      const afterKids = sortedKids.slice(maxSI + 1);
+      let textIndex = -1;
+      for (let k = 0; k < textPlan.length && textIndex < 0; k += 1) {
+        const node = textPlan[k] && textPlan[k].item && textPlan[k].item.node;
+        if (!node) return null;
+        for (const kid of afterKids) {
+          if (nodeInsideSubtree(node, kid)) { textIndex = k; break; }
+        }
+      }
+      if (textIndex < 0) {
+        textIndex = textPlan.length;
+        for (let k = 0; k < textPlan.length; k += 1) {
+          const pos = itemPositions.get(textPlan[k].item);
+          if (pos === undefined) return null;
+          if (pos >= blockEnd) { textIndex = k; break; }
+        }
+      }
+      if (textIndex < 0 || textIndex > textPlan.length) return null;
+      if (regionStart >= 0) {
+        if (textIndex < regionStart || textIndex > regionEnd + 1) return null;
+        if (parentTextEntry && textIndex <= parentEntryIndex) return null;
+      }
+      // 新增子根可能让 absolute+transform 的 parent 跨过 ownComposite 门槛（>=2 个元素子项）；
+      // 这会把 parentItem.fixedGroup 从继承组切成自身组，必须交回整 scope 重收。
+      const parentPosition = String(parentItem.style.position || "").trim().toLowerCase();
+      const parentTransformRaw = parentItem.style.transform != null ? String(parentItem.style.transform).trim() : "";
+      const parentOwnCompositeNow = parentPosition === "absolute" && parentTransformRaw !== "" && parentTransformRaw !== "none" && kids.length >= 2;
+      const parentOwnGroupNow = parentPosition === "fixed" || parentOwnCompositeNow;
+      if (parentOwnGroupNow !== (parentItem.fixedGroup === parent)) return null;
+      const context = collectChildContext(parent, parentItem);
+      if (!context) return null;
+      const incoming = incomingCollectFlags(parent);
+      if (!incoming) return null;
+      const parentOwnInline = String(parentItem.style.display || "").includes("inline");
+      const rootCalls = [];
+      for (const rootNode of runRoots) {
+        const kind = kindOf.get(rootNode);
+        if (kind === "flow") {
+          rootCalls.push({
+            root: rootNode, kind,
+            insideInline: incoming.insideInline || parentOwnInline,
+            insidePositioned: incoming.insidePositioned
+          });
+        } else {
+          rootCalls.push({ root: rootNode, kind, insideInline: incoming.insideInline, insidePositioned: true });
+        }
+      }
+      return {
+        scope, parent, parentItem, roots, runRoots, rootCalls, subtreeElements, missingNodeSet,
+        itemIndex, textIndex, blockEnd, context, kindOf
+      };
+    };
+
     /**
      * 祖先的累计世界矩阵与透明度。
      *
@@ -1915,23 +2287,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           return null;
         }
       }
-      if (deltaGuard) {
-        for (const node of incLayoutSet) {
-          if (node === root) { deltaScopeGuardNeedsFull = true; return null; }
-          const el = node && node.nodeType === 3 ? node.parentElement : node;
-          if (!el || el === root) { deltaScopeGuardNeedsFull = true; return null; }
-          const item = itemByNode.get(el);
-          if (!item) return null;
-          if (!sameDisplayPosition(item.style, styleOfNode(el))) {
-            deltaScopeGuardNeedsFull = true;
-            return null;
-          }
-        }
-      }
+      const scopeScan = [];
       for (const scope of scopes) {
         if (overlayRemoval && nodeInsideSubtree(scope, overlayRemoval.rootNode)) continue;
         const existing = [];
-        let missingVisible = 0;
+        const missing = [];
         const stack = incScopeStack;
         stack.length = 0;
         stack.push(scope);
@@ -1945,12 +2305,37 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             const style = styleOfNode(node);
             if (geometry && geometry[2] > 0 && geometry[3] > 0
               && String(style.display || "block") !== "none"
-              && String(style.visibility || "visible") !== "hidden") missingVisible += 1;
+              && String(style.visibility || "visible") !== "hidden") {
+              missing.push({ node, style, geometry });
+            }
           }
           for (const kid of node._children || node.children || []) stack.push(kid);
         }
-        if (missingVisible || !existing.length) return null;
-        incScopeRecords.push(existing);
+        scopeScan.push({ scope, existing, missing });
+      }
+      const batchPlan = deltaGuard
+        ? planScopedMissingVisibleBatch(scopeScan, layoutSourceNodes, deltaStyleChangedItems, overlayRemoval, overlayAppend)
+        : null;
+      if (deltaGuard) {
+        for (const node of incLayoutSet) {
+          if (node === root) { deltaScopeGuardNeedsFull = true; return null; }
+          const el = node && node.nodeType === 3 ? node.parentElement : node;
+          if (!el || el === root) { deltaScopeGuardNeedsFull = true; return null; }
+          const item = itemByNode.get(el);
+          if (!item) {
+            if (batchPlan && batchPlanContainsNode(batchPlan, node)) continue;
+            return null;
+          }
+          if (!sameDisplayPosition(item.style, styleOfNode(el))) {
+            deltaScopeGuardNeedsFull = true;
+            return null;
+          }
+        }
+      }
+      for (const record of scopeScan) {
+        const allowedMissing = batchPlan && record.scope === batchPlan.scope;
+        if ((record.missing.length && !allowedMissing) || !record.existing.length) return null;
+        incScopeRecords.push(record.existing);
       }
       const textOnlyEnabled = globalThis.__typoraDisableTextOnlySceneRefresh !== true;
       incPaintNodes.length = 0;
@@ -1959,6 +2344,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       incPaintOwners.length = 0;
       for (const node of tracked) {
         if (!node) continue;
+        if (batchPlan && batchPlanContainsNode(batchPlan, node)) continue;
         if (overlayRemoval && nodeInsideSubtree(node, overlayRemoval.rootNode)) continue;
         if (overlayAppend && nodeInsideSubtree(node, overlayAppend.rootNode)) continue;
         if (incLayoutSet.has(node)) continue;
@@ -2062,6 +2448,57 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
         overlayAdded = { items: addedItems, plan: addedPlan };
       }
+      let batchCollected = null;
+      if (batchPlan) {
+        const outerItems = items;
+        const outerPlan = textPlan;
+        let addedItems = [];
+        let addedPlan = [];
+        items = [];
+        textPlan = [];
+        try {
+          for (const call of batchPlan.rootCalls) {
+            collect(call.root, batchPlan.context.clips, call.insideInline, call.insidePositioned,
+              batchPlan.context.color, batchPlan.context.opacity, batchPlan.context.world,
+              batchPlan.context.group, batchPlan.context.chain);
+          }
+          addedItems = items;
+          addedPlan = textPlan;
+        } finally {
+          items = outerItems;
+          textPlan = outerPlan;
+        }
+        let ok = addedItems.length > 0;
+        const addedSet = new Set(addedItems);
+        if (ok) {
+          for (const item of addedItems) {
+            if (!item || !item.node || item._textPass || item._textPassOnly) { ok = false; break; }
+            if (!batchPlan.subtreeElements.has(item.node)) { ok = false; break; }
+            if (itemByNode.get(item.node) !== item) { ok = false; break; }
+          }
+        }
+        if (ok) {
+          for (const node of batchPlan.missingNodeSet) {
+            if (!itemByNode.has(node)) { ok = false; break; }
+          }
+        }
+        if (ok) {
+          for (const node of batchPlan.roots) {
+            if (!itemByNode.has(node)) { ok = false; break; }
+          }
+        }
+        if (ok) {
+          for (const entry of addedPlan) {
+            const it = entry && entry.item;
+            if (!it || !addedSet.has(it) || !it.node || !batchPlan.subtreeElements.has(it.node)) { ok = false; break; }
+          }
+        }
+        if (!ok) {
+          rollbackOverlayCollect(addedItems);
+          return null; // 回退现有整 scope recollectScopes（不置 deltaScopeGuardNeedsFull）
+        }
+        batchCollected = { items: addedItems, plan: addedPlan };
+      }
       incLastSourceByScope.clear();
       for (let i = 0; i < incPaintOwners.length; i += 1) {
         const owner = incPaintOwners[i];
@@ -2142,6 +2579,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
       };
       for (const node of incLayoutSet) {
+        if (batchPlan && batchPlanContainsNode(batchPlan, node)) continue;
         if (isElement(node)) {
           const own = itemByNode.get(node);
           if (own) markLayoutItem(own);
@@ -2210,6 +2648,20 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         dropRunsContaining(addedSet);
         for (const entry of overlayAdded.plan) textPlan.push(entry);
         for (const item of overlayAdded.items) items.push(item);
+      }
+      // 同父连续新子树：按已证明的 items/textPlan 精确槽位插入，仅失效父项与同 fixedGroup 的既有段。
+      if (batchCollected) {
+        const addedItems = batchCollected.items;
+        const addedPlan = batchCollected.plan;
+        const groups = new Set();
+        for (const item of addedItems) groups.add(item.fixedGroup);
+        const existingSameGroup = new Set();
+        for (const item of items) if (groups.has(item.fixedGroup)) existingSameGroup.add(item);
+        const dropSet = new Set(existingSameGroup);
+        dropSet.add(batchPlan.parentItem);
+        dropRunsContaining(dropSet);
+        if (addedPlan.length) textPlan.splice(batchPlan.textIndex, 0, ...addedPlan);
+        if (addedItems.length) items.splice(batchPlan.itemIndex, 0, ...addedItems);
       }
       const sameLive = incLive.size === previousLiveItems.length && previousLiveItems.every((item) => incLive.has(item));
       if (!sameLive && incLive.size) dropRunsContaining(incLive);
