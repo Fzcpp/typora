@@ -1,6 +1,23 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+/// W1：判定“小 dirty 增量帧”的脏槽上限。捕获帧 idle=3、timer/elixir=6；
+/// 首个 D1 明确正向的捕获帧 dirty=30（deck=333、battle=73），故 16 可稳定分隔。
+const MEASURE_ABS_SKIP_SMALL_DIRTY_LIMIT: usize = 16;
+
+/// W1 按帧策略纯函数（可单测）：`mode` 为 `MEASURE_ABS_SKIP_MODE`，
+/// `has_old_variants` 表示筛选掉 dirty 槽后仍存在可复用旧缓存变体。
+/// 返回 true 表示本帧 measure pass 启用 D1 跳过；false 表示恢复 pre-D1 测量缓存。
+pub(super) fn measure_abs_skip_for_frame(mode: u8, dirty_len: usize, has_old_variants: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => !(dirty_len > 0
+            && dirty_len <= MEASURE_ABS_SKIP_SMALL_DIRTY_LIMIT
+            && has_old_variants),
+    }
+}
+
 use crate::v2_template::{
     self, build_constraint_key, canonicalize_subtree, collect_preorder, CanonicalStructure, TemplateEntry,
     TemplateLine, TemplateNode, TemplateRootMeta,
@@ -131,6 +148,9 @@ pub struct CachedSubtree {
     bottom_margin: f32,
     /// 本帧内刚写入时的原始绝对 Laid：同目标复用时直接返回，避免相对坐标往返的 1 ulp 误差。
     fresh_laid: Option<Laid>,
+    /// W1：measure pass 跳过 out-of-flow 后写入的局部快照（仅含常规流几何）；
+    /// 最终 pass 命中时复用相对盒、补排 abs 子树并回写完整快照。
+    incomplete_out_of_flow: bool,
     nodes: Vec<CachedNode>,
 }
 
@@ -165,6 +185,8 @@ pub struct LayoutCache {
     reflow_nodes: u32,
     template_mode: TemplateMode,
     template_disable: bool,
+    /// W1：本帧 measure pass 是否启用 D1 out-of-flow 跳过。
+    measure_abs_skip: bool,
 }
 
 impl LayoutCache {
@@ -174,11 +196,20 @@ impl LayoutCache {
         for variants in entries.values_mut() {
             for entry in variants { entry.fresh_laid = None; }
         }
+        let has_old_variants = entries.values().any(|variants| !variants.is_empty());
+        let measure_abs_skip = measure_abs_skip_for_frame(
+            MEASURE_ABS_SKIP_MODE,
+            dirty.len(),
+            has_old_variants,
+        );
         Self {
             dirty, touched: HashSet::new(), entries, canon_cache: HashMap::new(), hits: 0, misses: 0,
             reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
+            measure_abs_skip,
         }
     }
+
+    pub(crate) fn measure_abs_skip(&self) -> bool { self.measure_abs_skip }
 
     pub(crate) fn configure_template(&mut self, mode: TemplateMode, disable: bool) {
         self.template_mode = mode;
@@ -310,9 +341,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 {
                     // 本帧新条目暂存绝对坐标：同原点复用直接逐 bit 还原（仍会重队 out 盒，防止被其他变体覆盖）。
                     let laid = self.restore_cached_with(&entry, 0.0, 0.0, false, false);
-                    if let Some(cache) = self.cache.as_mut() {
-                        cache.hits = cache.hits.saturating_add(1);
-                        cache.put_variant(index, entry);
+                    if entry.incomplete_out_of_flow && self.measure_depth == 0 {
+                        self.complete_incomplete_entry(index, &entry, laid);
+                    } else {
+                        if let Some(cache) = self.cache.as_mut() {
+                            cache.hits = cache.hits.saturating_add(1);
+                            cache.put_variant(index, entry);
+                        }
                     }
                     return CacheLookup::Hit(laid);
                 }
@@ -324,9 +359,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
                 entry.last_target_x = target_x;
                 entry.last_target_y = target_y;
-                if let Some(cache) = self.cache.as_mut() {
-                    cache.hits = cache.hits.saturating_add(1);
-                    cache.put_variant(index, entry);
+                if entry.incomplete_out_of_flow && self.measure_depth == 0 {
+                    self.complete_incomplete_entry(index, &entry, laid);
+                } else {
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.hits = cache.hits.saturating_add(1);
+                        cache.put_variant(index, entry);
+                    }
                 }
                 return CacheLookup::Hit(laid);
             }
@@ -597,13 +636,64 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         v2_template::insert_entry(entry);
     }
 
+    /// W1：补排局部测量快照在 measure pass 跳过的 abs 子树（fixed 仍由 run_engine 末尾统一布局）。
+    fn supplement_out_of_flow(&mut self, root: usize, entry: &CachedSubtree) {
+        let root_base = entry.key.base.map(|b| [
+            f32::from_bits(b[0]), f32::from_bits(b[1]), f32::from_bits(b[2]), f32::from_bits(b[3]),
+        ]);
+        let root_font = f32::from_bits(entry.key.font);
+        let mut stack: Vec<(usize, Option<[f32; 4]>, f32)> = vec![(root, root_base, root_font)];
+        while let Some((node, base, inherited_font)) = stack.pop() {
+            let Some(abs_base) = self.padding_boxes.get(node).copied().flatten() else { continue; };
+            let font_size = self.effective_fonts.get(node).copied().flatten().unwrap_or(inherited_font);
+            let positioned = self.position_of(node) != "static";
+            let child_base = if positioned { Some(abs_base) } else { base };
+            let base_for_abs = if positioned { abs_base } else { base.unwrap_or(abs_base) };
+            for &kid in self.nodes.children(node) {
+                if self.is_display_none(kid) { continue; }
+                if self.is_out_of_flow(kid) {
+                    if self.is_fixed(kid) { continue; }
+                    self.layout_absolute(kid, base_for_abs, font_size);
+                    continue;
+                }
+                stack.push((kid, child_base, font_size));
+            }
+        }
+    }
+
+    /// W1：最终 pass 命中局部测量快照后，复用已恢复的相对/常规流盒，只补排 abs，
+    /// 并立即用完整结果替换同键变体，避免后续帧重复补排。
+    fn complete_incomplete_entry(&mut self, index: usize, entry: &CachedSubtree, laid: Laid) {
+        self.supplement_out_of_flow(index, entry);
+        let key = entry.key.clone();
+        let absolute = entry.absolute;
+        let origin_rel_x = entry.origin_rel_x;
+        let origin_rel_y = entry.origin_rel_y;
+        self.cache_store(
+            CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: None },
+            laid,
+        );
+        if let Some(cache) = self.cache.as_mut() {
+            cache.hits = cache.hits.saturating_add(1);
+        }
+    }
+
     pub(super) fn cache_store(&mut self, ticket: CacheTicket, laid: Laid) {
         if self.cache.is_none() { return; }
         let CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template } = ticket;
-        // 测量/探测态下含 out-of-flow 的子树跳过了 abs/fixed 子盒布局，不能写入不完整普通快照；
+        // 测量/探测态下含 out-of-flow 的子树跳过了 abs 子盒布局：
+        // - mode=1（D1 回退）：保持旧行为，直接不写不完整快照；
+        // - mode=2（W1 默认）：写入带 incomplete 标记的局部快照（只含常规流相对盒），
+        //   最终 pass 命中时补排 abs 并回写完整变体；
+        // - mode=0 不增加 measure_depth，不会进入此分支。
         // 相对子树不含 out-of-flow，measure 态行为不变。模板 warm/live 路径在真实调用中不会
         // 对 absolute 子树产生 template（live/warm 均要求 relative）。
-        if self.measure_depth > 0 && absolute { return; }
+        let incomplete_out_of_flow = if self.measure_depth > 0 && absolute {
+            if MEASURE_ABS_SKIP_MODE == 1 { return; }
+            true
+        } else {
+            false
+        };
         let Some(root_record) = self.out.get(index).and_then(|entry| entry.as_ref()) else { return; };
         let origin_x = root_record.content[0];
         let origin_y = root_record.content[1];
@@ -669,7 +759,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     origin_rel_x, origin_rel_y,
                     last_target_x: origin_x, last_target_y: origin_y,
                     laid_rect_rel, laid_content_rel,
-                    bottom_margin: laid.bottom_margin, fresh_laid: Some(laid), nodes,
+                    bottom_margin: laid.bottom_margin, fresh_laid: Some(laid),
+                    incomplete_out_of_flow, nodes,
                 });
             }
         }
@@ -711,8 +802,47 @@ mod tests {
             laid_content_rel: [0.0; 4],
             bottom_margin: 0.0,
             fresh_laid: None,
+            incomplete_out_of_flow: false,
             nodes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn measure_abs_skip_mode_selects_frames() {
+        // 0 = pre-D1 关闭；1 = 恢复 D1 无条件跳过。
+        assert!(!measure_abs_skip_for_frame(0, 0, false));
+        assert!(!measure_abs_skip_for_frame(0, 6, true));
+        assert!(measure_abs_skip_for_frame(1, 0, false));
+        assert!(measure_abs_skip_for_frame(1, 6, true));
+        // 2 = W1 按帧：小 dirty + 旧变体 -> 恢复测量缓存；整屏/无旧变体/大 dirty -> D1。
+        assert!(!measure_abs_skip_for_frame(2, 1, true));
+        assert!(!measure_abs_skip_for_frame(2, 6, true));
+        assert!(!measure_abs_skip_for_frame(2, MEASURE_ABS_SKIP_SMALL_DIRTY_LIMIT, true));
+        assert!(measure_abs_skip_for_frame(2, 0, true));
+        assert!(measure_abs_skip_for_frame(2, 6, false));
+        assert!(measure_abs_skip_for_frame(2, MEASURE_ABS_SKIP_SMALL_DIRTY_LIMIT + 1, true));
+    }
+
+    #[test]
+    fn new_uses_frame_policy_after_dirty_retain() {
+        let mut entries = HashMap::new();
+        entries.insert(2, vec![entry(20)]);
+        let dirty: HashSet<usize> = [1usize].into_iter().collect();
+        let cache = LayoutCache::new(dirty, entries);
+        assert_eq!(
+            cache.measure_abs_skip(),
+            measure_abs_skip_for_frame(MEASURE_ABS_SKIP_MODE, 1, true),
+            "小 dirty + clean 槽旧变体"
+        );
+        let dirty: HashSet<usize> = [2usize].into_iter().collect();
+        let mut entries = HashMap::new();
+        entries.insert(2, vec![entry(20)]);
+        let cache = LayoutCache::new(dirty, entries);
+        assert_eq!(
+            cache.measure_abs_skip(),
+            measure_abs_skip_for_frame(MEASURE_ABS_SKIP_MODE, 1, false),
+            "dirty 槽旧变体被清空后视为无旧变体"
+        );
     }
 
     #[test]
