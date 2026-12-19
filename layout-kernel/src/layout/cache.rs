@@ -237,7 +237,7 @@ impl LayoutCache {
         self.touched.insert(index);
     }
 
-    pub fn into_parts(mut self) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, HashSet<usize>) {
+    pub fn into_parts(mut self) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, HashSet<usize>, HashSet<usize>) {
         for variants in self.entries.values_mut() {
             for entry in variants.iter_mut() {
                 if entry.fresh_laid.is_some() {
@@ -245,7 +245,8 @@ impl LayoutCache {
                 }
             }
         }
-        (self.entries, self.hits, self.misses, self.reflow_nodes, self.touched)
+        // W3：把本帧 dirty 集合一并交还调用方（用于构建输出候选后 clear 回填复用容量）。
+        (self.entries, self.hits, self.misses, self.reflow_nodes, self.touched, self.dirty)
     }
 
     pub fn entry_count(&self) -> usize { self.entries.len() }
