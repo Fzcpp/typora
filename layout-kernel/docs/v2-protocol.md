@@ -253,9 +253,9 @@ LineDelta {
 - **`changed_lines` 唯一口径**：Full 含全部 live 节点（无行 `line_count=0`）；Delta 仅含行盒列表（start/end 与 f32 bits）与上次成功应用快照有变化的节点（含由有行变无行的 `line_count=0` 清除）。`lines_rev` 每节点自 0 起单调递增，仅当本帧输出行变化时递增；JS 保存每节点最后 `lines_rev`，收到 `<=` 已存值（重复/滞后）忽略。`removed_ids` 与同帧 `changed_boxes/changed_lines` 不得重叠；所有 section 按 NodeId 升序，节点内行按行序；Full 与 Delta 的 section 排序一致。
 - 错误/自愈：`status=1(resync_needed)` 或 `status=2(protocol_error)` 时输出 sections 全空（count 均为 0），不得部分应用；JS 保留上一帧绘制，立即以**同一 tree_key 与现存 live NodeId**发 `FrameKind::Full`（不复位 NodeId、不重建 JS 映射；保留版本匹配的 TemplateCache、清除该 tree_key 的 NodeSlot/子树缓存）。`Reset` 不用于自愈。
 
-**ABI 变更（Step 2 落地）**
-- 保留 `alloc(len) / result_ptr()`；删除 `layout_len / layout_session_len / layout_delta_len`；新增 `kernel_step(ptr,len) -> usize`（或 `kernel_step_len` 命名，与 JS 同步）。
-- `src/layout/wasm-kernel.js`（Step2 新建）负责 Uint8Array 编码/解码、FrameId、StyleTable/NodeId 缓存、Resync 与探针计时；过渡期保留 boot.js 内旧 JSON wrapper 作 v1 回退。
+**ABI 变更（Stage J/R 已落地）**
+- 保留 `alloc(len) / result_ptr()`；旧 `layout_len / layout_session_len / layout_delta_len` 已删除；唯一入口 `kernel_step(ptr,len) -> usize`（wasm 导出仅 `alloc/kernel_step/result_ptr/memory` + wasm globals）。
+- `src/layout/wasm-kernel.js` 负责 Uint8Array 编码/解码、FrameId、StyleTable/NodeId 缓存、Resync 与探针计时；旧 JSON wrapper 已在 Stage J 删除，旧 Rust JSON 导出/`DeltaRequest`/`Request.tree` 已在 Stage R 删除。
 
 ## 8. 与现有算法/代码的接缝
 
@@ -359,7 +359,7 @@ pub struct EquivalenceHarness { pub master_seed: u64, pub cases: u32, pub max_st
 | Step 2a | `input.rs` v2 二进制帧/StyleTable/CompiledStyle 编码 + JS StyleCompiler（保持 Full 帧可用） | 全量帧与 oracle 360° 对拍；160 例判定不回退 |
 | Step 2b | NodeId + MutationObserver 四类失效 + NodeSlot 会话 | 随机变异对拍（含 100+ 步）；动态页行为门 PASS |
 | Step 2c | 子树缓存 + 二进制 delta 输出（只发变化盒/行盒） | 对拍 bit 全等 + 缓存命中率/内核段耗时；chrome.lock A/B vs B0 |
-| Step 2d | 删除旧 JSON ABI/DeltaRequest/ordered_nodes_owned/全树签名；JS/wasm 切换 v2；保留 Full 帧自愈 | conformance 160/160、dynamic 门全绿、性能验收（deck/battle 内核段 A/B） |
+| Step 2d（Stage J/R 已落地） | 删除旧 JSON ABI/DeltaRequest/ordered_nodes_owned/全树签名；JS/wasm 切换 v2；保留 Full 帧自愈 | conformance 160/160、dynamic 门全绿、性能验收（deck/battle 内核段 A/B） |
 
 **回退口径**：Step 1 按分支 revert；Step 2 协议切换前保留 JS 侧 v2 开关（默认走全量帧自愈；异常返回 `resync_needed` 自动 Full 重算），验证通过后删开关与旧协议。
 

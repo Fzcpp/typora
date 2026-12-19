@@ -187,24 +187,6 @@ pub struct FontMetrics {
 pub struct Request {
     pub viewport: Viewport,
     pub nodes: Vec<Node>,
-    /// 持久 session 的树标识（stateless 的 layout_len 忽略）。
-    #[serde(default)]
-    pub tree: String,
-}
-
-/// 增量请求：upsert 的节点按 path 覆盖/新增，remove 按 path（子树一并）删除。
-/// reset=true 时先清空该树（首次全量或出错自愈时用）。
-#[derive(Debug, Deserialize)]
-pub struct DeltaRequest {
-    pub viewport: Viewport,
-    #[serde(default)]
-    pub tree: String,
-    #[serde(default)]
-    pub reset: bool,
-    #[serde(default)]
-    pub remove: Vec<String>,
-    #[serde(default)]
-    pub upsert: Vec<Node>,
 }
 
 /// 一行文字：字符区间 + 落点与基线（字符偏移相对 node.text）。
