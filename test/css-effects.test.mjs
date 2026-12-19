@@ -453,3 +453,201 @@ test("clip-path 进链：DisableClipPathChain 一并回退 clipPathOnly 形状",
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// R2a：renderer 绘制样式解析缓存（__typoraDisableDrawStyleCache 回退）
+// ---------------------------------------------------------------------------
+function r2UniformSnapshot(renderer, gl, style, rect = [10, 10, 100, 50], extra = {}) {
+  gl.__events.length = 0;
+  renderer.draw(rect, style, null, null, { matrix: [1, 0, 0, 1, 0, 0], origin: [0, 0] }, null, {
+    groupChain: [], ancestorOpacity: 1, skipOwnOpacity: true, ...extra
+  });
+  return gl.__events.filter((event) => event.type === "uniform").map((event) => ({ fn: event.fn, name: event.name, args: event.args }));
+}
+
+test("R2a 样式缓存：同 style 对象二次绘制命中 radii/shadows/background/tint/effect，不重复解析", () => {
+  delete globalThis.__typoraDisableDrawStyleCache;
+  globalThis.__typoraDrawStyleCacheProbe = {};
+  try {
+    const gl = createFakeGl();
+    const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+    renderer.clear([0, 0, 0, 1]);
+    const style = {
+      backgroundColor: "rgba(10, 20, 30, 0.5)",
+      color: "rgb(255, 255, 255)",
+      borderRadius: "8px",
+      borderTopLeftRadius: "8px", borderTopRightRadius: "8px", borderBottomRightRadius: "8px", borderBottomLeftRadius: "8px",
+      borderTopWidth: "1px", borderRightWidth: "1px", borderBottomWidth: "1px", borderLeftWidth: "1px",
+      borderTopColor: "#ffffff", borderRightColor: "#ffffff", borderBottomColor: "#ffffff", borderLeftColor: "#ffffff",
+      borderTopStyle: "solid", borderRightStyle: "solid", borderBottomStyle: "solid", borderLeftStyle: "solid",
+      boxShadow: "rgba(0, 0, 0, 0.5) 2px 3px 4px 1px",
+      backgroundImage: "linear-gradient(180deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+      filter: "brightness(1.2)",
+      clipPath: "inset(4px 6px round 2px)"
+    };
+    r2UniformSnapshot(renderer, gl, style);
+    const first = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.ok(first.styleMisses >= 1, "首次必须建立缓存");
+    assert.ok(first.radiiMisses >= 1 && first.shadowsMisses >= 1 && first.tintMisses >= 1 && first.backgroundMisses >= 1 && first.effectMisses >= 1);
+    r2UniformSnapshot(renderer, gl, style);
+    const second = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.equal(second.styleMisses, first.styleMisses, "同对象未变不应重建 entry");
+    assert.equal(second.radiiMisses, first.radiiMisses, "radii 不应重新解析");
+    assert.equal(second.shadowsMisses, first.shadowsMisses, "shadows 不应重新解析");
+    assert.equal(second.tintMisses, first.tintMisses, "tint 不应重新解析");
+    assert.equal(second.backgroundMisses, first.backgroundMisses, "background 不应重新解析");
+    assert.equal(second.effectMisses, first.effectMisses, "effect 不应重新解析");
+    assert.ok((second.styleHits || 0) > (first.styleHits || 0) && (second.radiiHits || 0) > (first.radiiHits || 0));
+    assert.ok((second.shadowsHits || 0) > (first.shadowsHits || 0) && (second.tintHits || 0) > (first.tintHits || 0));
+    assert.ok((second.backgroundHits || 0) > (first.backgroundHits || 0) && (second.effectHits || 0) > (first.effectHits || 0));
+  } finally {
+    delete globalThis.__typoraDrawStyleCacheProbe;
+    delete globalThis.__typoraDisableDrawStyleCache;
+  }
+});
+
+test("R2a 样式缓存失效：style 原地变异 / metricsRev / class 切换均重算且输出与基线一致", () => {
+  delete globalThis.__typoraDisableDrawStyleCache;
+  globalThis.__typoraDrawStyleCacheProbe = {};
+  try {
+    const gl = createFakeGl();
+    const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+    renderer.clear([0, 0, 0, 1]);
+    const style = {
+      backgroundColor: "rgb(10, 20, 30)",
+      color: "rgb(255, 255, 255)",
+      borderRadius: "8px",
+      borderTopLeftRadius: "8px", borderTopRightRadius: "8px", borderBottomRightRadius: "8px", borderBottomLeftRadius: "8px",
+      borderTopWidth: "1px", borderRightWidth: "1px", borderBottomWidth: "1px", borderLeftWidth: "1px",
+      borderTopColor: "#ffffff", borderRightColor: "#ffffff", borderBottomColor: "#ffffff", borderLeftColor: "#ffffff",
+      borderTopStyle: "solid", borderRightStyle: "solid", borderBottomStyle: "solid", borderLeftStyle: "solid",
+      boxShadow: "rgba(0, 0, 0, 0.5) 2px 3px 4px 1px",
+      backgroundImage: "linear-gradient(180deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+      filter: "brightness(1.2)",
+      clipPath: "inset(4px 6px round 2px)"
+    };
+    r2UniformSnapshot(renderer, gl, style);
+    const before = { ...globalThis.__typoraDrawStyleCacheProbe };
+    // 原地变异所有缓存相关字段
+    style.backgroundColor = "rgb(200, 10, 10)";
+    style.boxShadow = "rgba(0, 0, 0, 0.8) 9px 9px 2px 0px";
+    style.borderRadius = "16px";
+    style.borderTopLeftRadius = "16px"; style.borderTopRightRadius = "16px"; style.borderBottomRightRadius = "16px"; style.borderBottomLeftRadius = "16px";
+    style.backgroundImage = "linear-gradient(90deg, rgb(0, 255, 0), rgb(0, 0, 255))";
+    style.filter = "brightness(0.5)";
+    style.clipPath = "inset(10px 12px round 4px)";
+    const cachedUniforms = r2UniformSnapshot(renderer, gl, style);
+    const mutated = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.ok(mutated.styleMisses > before.styleMisses, "原地变异必须重建 style entry");
+    assert.ok(mutated.radiiMisses > before.radiiMisses && mutated.shadowsMisses > before.shadowsMisses);
+    assert.ok(mutated.tintMisses > before.tintMisses && mutated.backgroundMisses > before.backgroundMisses && mutated.effectMisses > before.effectMisses);
+    // 与回退开关的原始解析路径逐 uniform 等价
+    globalThis.__typoraDisableDrawStyleCache = true;
+    const glBase = createFakeGl();
+    const base = createRectRenderer(glBase, 120, 80, { directPresent: false });
+    base.clear([0, 0, 0, 1]);
+    const baselineUniforms = r2UniformSnapshot(base, glBase, { ...style });
+    delete globalThis.__typoraDisableDrawStyleCache;
+    assert.deepEqual(cachedUniforms, baselineUniforms, "变异后缓存结果必须与原始解析逐 uniform 一致");
+    // metricsRev 变化：同 style 对象也必须不命中
+    const beforeRev = { ...globalThis.__typoraDrawStyleCacheProbe };
+    globalThis.__typoraV2MetricsRevision = { metricsRev: 7 };
+    try {
+      r2UniformSnapshot(renderer, gl, style);
+      const afterRev = { ...globalThis.__typoraDrawStyleCacheProbe };
+      assert.ok(afterRev.styleMisses > beforeRev.styleMisses, "metricsRev 变化必须重建 entry");
+      assert.ok(afterRev.radiiMisses > beforeRev.radiiMisses && afterRev.shadowsMisses > beforeRev.shadowsMisses);
+    } finally {
+      delete globalThis.__typoraV2MetricsRevision;
+    }
+    // 新 style 对象（class 切换语义）：不命中并按新对象结果绘制
+    const switched = { ...style, backgroundColor: "rgb(1, 2, 3)" };
+    const beforeSwitch = { ...globalThis.__typoraDrawStyleCacheProbe };
+    r2UniformSnapshot(renderer, gl, switched);
+    const afterSwitch = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.ok(afterSwitch.styleMisses > beforeSwitch.styleMisses, "新 style 对象必须 miss");
+  } finally {
+    delete globalThis.__typoraDisableDrawStyleCache;
+    delete globalThis.__typoraDrawStyleCacheProbe;
+    delete globalThis.__typoraV2MetricsRevision;
+  }
+});
+
+test("R2a 回退开关 __typoraDisableDrawStyleCache=true：绕过全部样式缓存、逐次原始解析且结果等价", () => {
+  globalThis.__typoraDisableDrawStyleCache = true;
+  globalThis.__typoraDrawStyleCacheProbe = {};
+  try {
+    const gl = createFakeGl();
+    const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+    renderer.clear([0, 0, 0, 1]);
+    const style = {
+      backgroundColor: "rgb(10, 20, 30)",
+      color: "rgb(255, 255, 255)",
+      borderRadius: "8px",
+      borderTopLeftRadius: "8px", borderTopRightRadius: "8px", borderBottomRightRadius: "8px", borderBottomLeftRadius: "8px",
+      boxShadow: "rgba(0, 0, 0, 0.5) 2px 3px 4px 1px",
+      backgroundImage: "linear-gradient(180deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+      filter: "brightness(1.2)",
+      clipPath: "inset(4px 6px round 2px)"
+    };
+    const first = r2UniformSnapshot(renderer, gl, style);
+    const p1 = { ...globalThis.__typoraDrawStyleCacheProbe };
+    r2UniformSnapshot(renderer, gl, style);
+    const p2 = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.equal(p2.styleHits || 0, 0, "开关置位不得命中样式缓存");
+    assert.equal(p2.styleMisses || 0, 0, "开关置位不得建立新缓存项");
+    assert.equal(p2.radiiHits || 0, 0);
+    assert.equal(p2.shadowsHits || 0, 0);
+    assert.equal(p2.backgroundHits || 0, 0);
+    assert.equal(p2.effectHits || 0, 0);
+    assert.ok((p1.bypass || 0) > 0 && (p2.bypass || 0) > p1.bypass, "每次均应走原始解析绕行路径");
+    // 原地改 backgroundColor 仍立即反映（旧路径按字符串颜色缓存）
+    style.backgroundColor = "rgb(200, 10, 10)";
+    const changed = r2UniformSnapshot(renderer, gl, style);
+    assert.notDeepEqual(changed, first);
+  } finally {
+    delete globalThis.__typoraDisableDrawStyleCache;
+    delete globalThis.__typoraDrawStyleCacheProbe;
+  }
+});
+
+test("R2a clipStencilShapes 缓存：clip 对象复用命中、style/rect 原地变异重算、开关回退等价", () => {
+  delete globalThis.__typoraDisableDrawStyleCache;
+  globalThis.__typoraDrawStyleCacheProbe = {};
+  try {
+    const style = { borderRadius: "12px", clipPath: "inset(24px 32px round 40px)" };
+    const clips = [{ rect: [16, 16, 208, 220], style, world: [1, 0, 0, 1, 0, 0] }];
+    const a = clipStencilShapes(clips);
+    const p1 = { ...globalThis.__typoraDrawStyleCacheProbe };
+    const b = clipStencilShapes(clips);
+    const p2 = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.deepEqual(b, a);
+    assert.equal(p2.clipMisses, p1.clipMisses, "同 clip 对象不应重算");
+    assert.ok((p2.clipHits || 0) > (p1.clipHits || 0));
+    // style 原地变异
+    style.clipPath = "inset(8px 10px round 6px)";
+    const c = clipStencilShapes(clips);
+    const p3 = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.ok(p3.clipMisses > p2.clipMisses, "style 原地变异必须重算 clip shape");
+    assert.deepEqual(c[1].rect, [16 + 10, 16 + 8, 208 - 20, 220 - 16]);
+    assert.deepEqual(c[1].radii[0], [6, 6]);
+    // rect 原地变异
+    clips[0].rect[2] = 320;
+    const d = clipStencilShapes(clips);
+    const p4 = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.ok(p4.clipMisses > p3.clipMisses, "clip.rect 原地变异必须重算");
+    assert.equal(d[1].rect[2], 320 - 20);
+    // 回退开关：原始路径输出集合等价，且不触碰缓存命中计数
+    globalThis.__typoraDisableDrawStyleCache = true;
+    const legacy = clipStencilShapes(clips);
+    const legacy2 = clipStencilShapes(clips, style);
+    delete globalThis.__typoraDisableDrawStyleCache;
+    assert.deepEqual(legacy, d);
+    assert.equal(legacy2.length, 1, "activeStyle 自身 clipPath 不重复进链");
+    const p5 = { ...globalThis.__typoraDrawStyleCacheProbe };
+    assert.equal(p5.clipHits, p4.clipHits, "开关置位不得命中 clip 缓存");
+  } finally {
+    delete globalThis.__typoraDisableDrawStyleCache;
+    delete globalThis.__typoraDrawStyleCacheProbe;
+  }
+});

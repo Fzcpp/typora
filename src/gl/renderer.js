@@ -1267,7 +1267,7 @@ function parseGradients(value, rect) {
   }).filter(Boolean);
 }
 
-function backgroundBox(rect, style, key = "backgroundClip") {
+function backgroundBoxRaw(rect, style, key = "backgroundClip") {
   if (key === "backgroundOrigin") {
     const mode = String(style.backgroundOrigin || "padding-box").split(",")[0].trim();
     const border = (name) => Number.parseFloat(style[name]) || 0;
@@ -1863,6 +1863,11 @@ export function parseCssClipPath(value, width, height) {
  * 自身元素不重复进链：clip-path 已由元素级 effect shader 合成。
  */
 export function clipStencilShapes(clips, activeStyle = null) {
+  if (globalThis.__typoraDisableDrawStyleCache !== true) return clipStencilShapesCached(clips, activeStyle);
+  return clipStencilShapesLegacy(clips, activeStyle);
+}
+
+function clipStencilShapesLegacy(clips, activeStyle = null) {
   const shapes = [];
   if (!clips || !clips.length) return shapes;
   // 回退开关：__typoraDisableClipPathChain=true 恢复旧行为（只按 overflow 圆角裁）。
@@ -1910,6 +1915,335 @@ const cssEffectOf = (style, rect) => {
     clip: clipActive ? clip : null
   };
 };
+
+// ---- R2a：绘制样式解析缓存（按 style 对象身份 WeakMap + 字段快照/metricsRev/flags 校验） ----
+// 缓存对象本身不含 GL 状态；style 原地变异、class 切换（新 style 对象）、metricsRev 变化或
+// 解析相关开关变化都会让 entry 失效重算。__typoraDisableDrawStyleCache=true 时全部回退原始逐次解析。
+const drawStyleCache = new WeakMap();
+const DRAW_STYLE_SNAPSHOT_FIELDS = [
+  "borderRadius", "borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius",
+  "boxShadow", "color", "filter", "clipPath",
+  "backgroundImage", "backgroundSize", "backgroundPosition", "backgroundRepeat", "backgroundClip", "backgroundOrigin", "backgroundColor",
+  "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
+  "borderTopStyle", "borderRightStyle", "borderBottomStyle", "borderLeftStyle",
+  "borderTopColor", "borderRightColor", "borderBottomColor", "borderLeftColor", "borderCollapse",
+  "paddingTop", "paddingRight", "paddingBottom", "paddingLeft"
+];
+
+function bumpDrawStyleProbe(key) {
+  const probe = globalThis.__typoraDrawStyleCacheProbe;
+  if (probe && typeof probe === "object") probe[key] = (probe[key] || 0) + 1;
+}
+
+function currentDrawStyleMetricsRev() {
+  const controller = globalThis.__typoraV2MetricsRevision;
+  if (controller && typeof controller === "object" && controller.metricsRev != null) {
+    const rev = Number(controller.metricsRev);
+    if (Number.isFinite(rev) && rev >= 0) return Math.trunc(rev) >>> 0;
+  }
+  const direct = Number(globalThis.__typoraMetricsRev);
+  return Number.isFinite(direct) && direct >= 0 ? Math.trunc(direct) >>> 0 : 0;
+}
+
+function currentDrawStyleFlags() {
+  return (globalThis.__typoraDisableCssEffects === true ? 1 : 0)
+    | (globalThis.__typoraDisableShadowColorFunction === true ? 2 : 0)
+    | (globalThis.__typoraDisableClipPathChain === true ? 4 : 0);
+}
+
+function captureDrawStyleSnapshot(style) {
+  const snapshot = {};
+  for (let index = 0; index < DRAW_STYLE_SNAPSHOT_FIELDS.length; index += 1) {
+    const key = DRAW_STYLE_SNAPSHOT_FIELDS[index];
+    snapshot[key] = style[key];
+  }
+  return snapshot;
+}
+
+function drawStyleSnapshotMatches(snapshot, style) {
+  for (let index = 0; index < DRAW_STYLE_SNAPSHOT_FIELDS.length; index += 1) {
+    const key = DRAW_STYLE_SNAPSHOT_FIELDS[index];
+    if (snapshot[key] !== style[key]) return false;
+  }
+  return true;
+}
+
+function styleEntryOf(style) {
+  if (!style || typeof style !== "object") return null;
+  const metricsRev = currentDrawStyleMetricsRev();
+  const flags = currentDrawStyleFlags();
+  let entry = drawStyleCache.get(style);
+  if (entry && entry.metricsRev === metricsRev && entry.flags === flags && drawStyleSnapshotMatches(entry.snapshot, style)) {
+    bumpDrawStyleProbe("styleHits");
+    return entry;
+  }
+  entry = {
+    metricsRev,
+    flags,
+    snapshot: captureDrawStyleSnapshot(style),
+    radii: null,
+    shadows: null,
+    tint: null,
+    effects: null,
+    background: null,
+    border: null
+  };
+  drawStyleCache.set(style, entry);
+  bumpDrawStyleProbe("styleMisses");
+  return entry;
+}
+
+function shadowsForStyle(style, entry = undefined) {
+  if (globalThis.__typoraDisableDrawStyleCache === true) {
+    bumpDrawStyleProbe("bypass");
+    return parseShadows(style.boxShadow, style.color);
+  }
+  if (entry === undefined) entry = styleEntryOf(style);
+  if (!entry) return parseShadows(style.boxShadow, style.color);
+  if (entry.shadows) {
+    bumpDrawStyleProbe("shadowsHits");
+    return entry.shadows;
+  }
+  const parsed = parseShadows(style.boxShadow, style.color);
+  const shadows = parsed.map((shadow) => ({ ...shadow, tint: parseColorAlpha(shadow.color) }));
+  entry.shadows = shadows;
+  bumpDrawStyleProbe("shadowsMisses");
+  return shadows;
+}
+
+function tintForStyle(style, entry = undefined) {
+  if (globalThis.__typoraDisableDrawStyleCache === true) {
+    bumpDrawStyleProbe("bypass");
+    return parseColorAlpha(style.backgroundColor);
+  }
+  if (entry === undefined) entry = styleEntryOf(style);
+  if (!entry) return parseColorAlpha(style.backgroundColor);
+  if (entry.tint) {
+    bumpDrawStyleProbe("tintHits");
+    return entry.tint;
+  }
+  entry.tint = parseColorAlpha(style.backgroundColor);
+  bumpDrawStyleProbe("tintMisses");
+  return entry.tint;
+}
+
+function effectForStyle(style, rect, entry = undefined) {
+  if (globalThis.__typoraDisableDrawStyleCache === true) {
+    bumpDrawStyleProbe("bypass");
+    return cssEffectOf(style, rect);
+  }
+  if (!style || !rect) return null;
+  if (globalThis.__typoraDisableCssEffects === true) return null;
+  const filterRaw = style.filter;
+  const clipRaw = style.clipPath;
+  if ((!filterRaw || filterRaw === "none") && (!clipRaw || clipRaw === "none")) return null;
+  if (entry === undefined) entry = styleEntryOf(style);
+  if (!entry) return cssEffectOf(style, rect);
+  const key = rect[2] + "x" + rect[3];
+  let effects = entry.effects;
+  if (effects && effects.has(key)) {
+    bumpDrawStyleProbe("effectHits");
+    return effects.get(key);
+  }
+  const effect = cssEffectOf(style, rect);
+  if (!effects || effects.size >= 32) {
+    effects = new Map();
+    entry.effects = effects;
+  }
+  effects.set(key, effect);
+  bumpDrawStyleProbe("effectMisses");
+  return effect;
+}
+
+function parseBackgroundData(style) {
+  const images = splitTopLevel(style.backgroundImage || "");
+  const sizes = splitTopLevel(style.backgroundSize || "auto");
+  const positions = splitTopLevel(style.backgroundPosition || "0% 0%");
+  const repeats = splitTopLevel(style.backgroundRepeat || "repeat");
+  const layers = new Array(images.length);
+  for (let index = 0; index < images.length; index += 1) {
+    layers[index] = {
+      image: images[index],
+      size: sizes[index] || "auto",
+      position: positions[index] || "0% 0%",
+      repeat: repeats[index] || "repeat"
+    };
+  }
+  const inset = (name) => Number.parseFloat(style[name]) || 0;
+  return {
+    clipText: String(style.backgroundClip || "").includes("text"),
+    clipMode: String(style.backgroundClip || "border-box").split(",")[0].trim(),
+    originMode: String(style.backgroundOrigin || "padding-box").split(",")[0].trim(),
+    border: [inset("borderLeftWidth"), inset("borderTopWidth"), inset("borderRightWidth"), inset("borderBottomWidth")],
+    padding: [inset("paddingLeft"), inset("paddingTop"), inset("paddingRight"), inset("paddingBottom")],
+    layers
+  };
+}
+
+function backgroundDataFromEntry(style, entry) {
+  if (entry.background) {
+    bumpDrawStyleProbe("backgroundHits");
+    return entry.background;
+  }
+  const data = parseBackgroundData(style);
+  entry.background = data;
+  bumpDrawStyleProbe("backgroundMisses");
+  return data;
+}
+
+function backgroundDataForStyle(style, entry = undefined) {
+  if (entry === undefined) entry = styleEntryOf(style);
+  if (!entry) return parseBackgroundData(style);
+  return backgroundDataFromEntry(style, entry);
+}
+
+
+function parseBorderInfo(style) {
+  const collapseHalf = String(style.borderCollapse || "") === "collapse";
+  const widthOf = (name) => {
+    const value = Number.parseFloat(style[name]) || 0;
+    return collapseHalf ? value / 2 : value;
+  };
+  const widths = [widthOf("borderTopWidth"), widthOf("borderRightWidth"), widthOf("borderBottomWidth"), widthOf("borderLeftWidth")];
+  const styles = [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle];
+  const colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
+  const solidFlags = widths.map((width, index) => width > 0
+    && styles[index] !== "none" && styles[index] !== "hidden" && !isTransparent(colors[index]));
+  const rawTints = colors.map((color) => parseColorAlpha(color));
+  return {
+    widths,
+    styles,
+    colors,
+    solidFlags,
+    anySolid: solidFlags.some(Boolean),
+    uniformWidth: widths.every((value) => value === widths[0]),
+    uniformColor: colors.every((value) => value === colors[0]),
+    allSolid: styles.every((value) => value === "solid"),
+    rawTints,
+    outsetTints: null
+  };
+}
+
+function borderInfoForStyle(style, entry = undefined) {
+  if (entry === undefined) entry = styleEntryOf(style);
+  if (!entry) return parseBorderInfo(style);
+  if (entry.border) {
+    bumpDrawStyleProbe("borderHits");
+    return entry.border;
+  }
+  entry.border = parseBorderInfo(style);
+  bumpDrawStyleProbe("borderMisses");
+  return entry.border;
+}
+
+function backgroundBoxFromData(rect, data, key = "backgroundClip") {
+  if (key === "backgroundOrigin") {
+    let left = data.border[0];
+    let top = data.border[1];
+    let right = data.border[2];
+    let bottom = data.border[3];
+    if (data.originMode === "content-box") {
+      left += data.padding[0]; top += data.padding[1]; right += data.padding[2]; bottom += data.padding[3];
+    }
+    if (data.originMode === "border-box") { left = 0; top = 0; right = 0; bottom = 0; }
+    return [rect[0] + left, rect[1] + top, Math.max(0, rect[2] - left - right), Math.max(0, rect[3] - top - bottom)];
+  }
+  let left = 0;
+  let top = 0;
+  let right = 0;
+  let bottom = 0;
+  if (data.clipMode === "padding-box" || data.clipMode === "content-box") {
+    left += data.border[0]; top += data.border[1]; right += data.border[2]; bottom += data.border[3];
+  }
+  if (data.clipMode === "content-box") {
+    left += data.padding[0]; top += data.padding[1]; right += data.padding[2]; bottom += data.padding[3];
+  }
+  return [rect[0] + left, rect[1] + top, Math.max(0, rect[2] - left - right), Math.max(0, rect[3] - top - bottom)];
+}
+
+function backgroundBox(rect, style, key = "backgroundClip", entry = undefined) {
+  if (globalThis.__typoraDisableDrawStyleCache === true) return backgroundBoxRaw(rect, style, key);
+  if (entry === undefined) entry = styleEntryOf(style);
+  if (!entry) return backgroundBoxRaw(rect, style, key);
+  return backgroundBoxFromData(rect, backgroundDataFromEntry(style, entry), key);
+}
+
+const clipShapesCache = new WeakMap();
+
+function clipShapesForClip(clip) {
+  if (!clip || !clip.rect) return null;
+  const rect = clip.rect;
+  const style = clip.style || null;
+  const clipPathOnly = clip.clipPathOnly === true;
+  const effectsDisabled = globalThis.__typoraDisableCssEffects === true
+    || globalThis.__typoraDisableClipPathChain === true;
+  const metricsRev = currentDrawStyleMetricsRev();
+  const clipPathRaw = style ? style.clipPath : undefined;
+  const cached = clipShapesCache.get(clip);
+  if (cached && cached.clipPathOnly === clipPathOnly && cached.effectsDisabled === effectsDisabled
+    && cached.metricsRev === metricsRev && cached.rectRef === rect && cached.world === clip.world
+    && cached.r0 === rect[0] && cached.r1 === rect[1] && cached.r2 === rect[2] && cached.r3 === rect[3]
+    && cached.stylePresent === !!style && cached.clipPathRaw === clipPathRaw
+    && cached.borderRadius === (style ? style.borderRadius : undefined)
+    && cached.borderTopLeftRadius === (style ? style.borderTopLeftRadius : undefined)
+    && cached.borderTopRightRadius === (style ? style.borderTopRightRadius : undefined)
+    && cached.borderBottomRightRadius === (style ? style.borderBottomRightRadius : undefined)
+    && cached.borderBottomLeftRadius === (style ? style.borderBottomLeftRadius : undefined)) {
+    bumpDrawStyleProbe("clipHits");
+    return cached;
+  }
+  let radiusShape = null;
+  if (!clipPathOnly) {
+    radiusShape = {
+      rect,
+      radii: style ? radiusOf(style, rect) : ZERO_RADII,
+      world: clip.world
+    };
+  }
+  let clipShape = null;
+  if (!effectsDisabled && style && clipPathRaw && clipPathRaw !== "none") {
+    const parsed = parseCssClipPath(clipPathRaw, rect[2], rect[3]);
+    if (parsed && parsed.type === 2) {
+      const [left, top, right, bottom] = parsed.a;
+      const width = rect[2] - left - right;
+      const height = rect[3] - top - bottom;
+      const radius = Math.max(0, parsed.b[0] || 0);
+      clipShape = {
+        rect: [rect[0] + left, rect[1] + top, width, height],
+        radii: [[radius, radius], [radius, radius], [radius, radius], [radius, radius]],
+        world: clip.world
+      };
+    }
+  }
+  const result = {
+    clipPathOnly, effectsDisabled, metricsRev, rectRef: rect, world: clip.world,
+    r0: rect[0], r1: rect[1], r2: rect[2], r3: rect[3], stylePresent: !!style, clipPathRaw,
+    borderRadius: style ? style.borderRadius : undefined,
+    borderTopLeftRadius: style ? style.borderTopLeftRadius : undefined,
+    borderTopRightRadius: style ? style.borderTopRightRadius : undefined,
+    borderBottomRightRadius: style ? style.borderBottomRightRadius : undefined,
+    borderBottomLeftRadius: style ? style.borderBottomLeftRadius : undefined,
+    radiusShape, clipShape
+  };
+  clipShapesCache.set(clip, result);
+  bumpDrawStyleProbe("clipMisses");
+  return result;
+}
+
+function clipStencilShapesCached(clips, activeStyle = null) {
+  const shapes = [];
+  if (!clips || !clips.length) return shapes;
+  const effectsDisabled = globalThis.__typoraDisableCssEffects === true
+    || globalThis.__typoraDisableClipPathChain === true;
+  for (const clip of clips) {
+    if (!clip || !clip.rect) continue;
+    const data = clipShapesForClip(clip);
+    if (!data) continue;
+    if (!clip.clipPathOnly && data.radiusShape) shapes.push(data.radiusShape);
+    if (!effectsDisabled && clip.style && clip.style !== activeStyle && data.clipShape) shapes.push(data.clipShape);
+  }
+  return shapes;
+}
 
 const affineInverse3 = (transform) => {
   const matrix = (transform && transform.matrix) || [1, 0, 0, 1, 0, 0];
@@ -3061,33 +3395,55 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
-  const border = (rect, style) => {
+  const border = (rect, style, styleEntry = undefined) => {
     const [x, y, w, h] = rect;
-    // border-collapse：边框居中于格线，每格只画自己那半（邻格画另一半），
-    // 全边画会让共享边双倍宽/双倍 alpha（table-spans 墨重超限）。borderCollapse 是继承属性。
-    const collapseHalf = String(style.borderCollapse || "") === "collapse";
-    const bw = (name) => {
-      const value = Number.parseFloat(style[name]) || 0;
-      return collapseHalf ? value / 2 : value;
-    };
-    const top = bw("borderTopWidth");
-    const bottom = bw("borderBottomWidth");
-    const left = bw("borderLeftWidth");
-    const right = bw("borderRightWidth");
-    const radii = radiusOf(style, rect);
-    const styles = [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle];
-    const colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
-    const widths = [top, right, bottom, left];
-    const solid = (index) => widths[index] > 0 && styles[index] !== "none" && styles[index] !== "hidden" && !isTransparent(colors[index]);
-    const uniformWidth = widths.every((value) => value === widths[0]);
-    const uniformColor = colors.every((value) => value === colors[0]);
-    const allSolid = styles.every((value) => value === "solid");
-    // outset 的四边按 Chrome bevel 规则取色；回退开关关闭时保持旧的直接取原边框色。
-    const tintOf = (index) => {
-      const rgba = parseColorAlpha(colors[index]);
-      if (styles[index] !== "outset" || globalThis.__typoraDisableOutsetBorder === true) return rgba;
-      return outsetSideColor(rgba, index === 1 || index === 2);
-    };
+    const borderCacheOn = globalThis.__typoraDisableDrawStyleCache !== true;
+    const borderInfo = borderCacheOn ? borderInfoForStyle(style, styleEntry) : null;
+    let top, bottom, left, right, radii, styles, colors, widths, solid, uniformWidth, uniformColor, allSolid, tintOf;
+    if (borderInfo) {
+      if (!borderInfo.anySolid) return;
+      widths = borderInfo.widths;
+      top = widths[0]; right = widths[1]; bottom = widths[2]; left = widths[3];
+      styles = borderInfo.styles;
+      colors = borderInfo.colors;
+      radii = radiusOf(style, rect, styleEntry);
+      uniformWidth = borderInfo.uniformWidth;
+      uniformColor = borderInfo.uniformColor;
+      allSolid = borderInfo.allSolid;
+      solid = (index) => borderInfo.solidFlags[index];
+      // outset 的四边按 Chrome bevel 规则取色；回退开关关闭时保持旧的直接取原边框色。
+      tintOf = (index) => {
+        const rgba = borderInfo.rawTints[index];
+        if (styles[index] !== "outset" || globalThis.__typoraDisableOutsetBorder === true) return rgba;
+        if (!borderInfo.outsetTints) borderInfo.outsetTints = [];
+        return borderInfo.outsetTints[index] || (borderInfo.outsetTints[index] = outsetSideColor(rgba, index === 1 || index === 2));
+      };
+    } else {
+      // border-collapse：边框居中于格线，每格只画自己那半（邻格画另一半），
+      // 全边画会让共享边双倍宽/双倍 alpha（table-spans 墨重超限）。borderCollapse 是继承属性。
+      const collapseHalf = String(style.borderCollapse || "") === "collapse";
+      const bw = (name) => {
+        const value = Number.parseFloat(style[name]) || 0;
+        return collapseHalf ? value / 2 : value;
+      };
+      top = bw("borderTopWidth");
+      bottom = bw("borderBottomWidth");
+      left = bw("borderLeftWidth");
+      right = bw("borderRightWidth");
+      radii = radiusOf(style, rect, styleEntry);
+      styles = [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle];
+      colors = [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
+      widths = [top, right, bottom, left];
+      solid = (index) => widths[index] > 0 && styles[index] !== "none" && styles[index] !== "hidden" && !isTransparent(colors[index]);
+      uniformWidth = widths.every((value) => value === widths[0]);
+      uniformColor = colors.every((value) => value === colors[0]);
+      allSolid = styles.every((value) => value === "solid");
+      tintOf = (index) => {
+        const rgba = parseColorAlpha(colors[index]);
+        if (styles[index] !== "outset" || globalThis.__typoraDisableOutsetBorder === true) return rgba;
+        return outsetSideColor(rgba, index === 1 || index === 2);
+      };
+    }
 
     // 四边等宽等色的圆角边框 = 外层圆角环，内孔半径减掉线宽。
     if (radii.some((value) => value[0] > 0 || value[1] > 0) && uniformWidth && uniformColor && allSolid && solid(0)) {
@@ -3819,7 +4175,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
 
   const drawShadow = (rect, radii, shadow) => {
     if (shadow.inset) return;
-    const tint = parseColorAlpha(shadow.color);
+    const tint = shadow.tint || parseColorAlpha(shadow.color);
     if (tint[3] <= 0) return;
     const spread = shadow.spread;
     const srect = [
@@ -3977,15 +4333,21 @@ export function createRectRenderer(gl, width, height, options = {}) {
   let layerTarget = null;
   let layerBaseTarget = null;
   const beginLayer = (slot = 0) => {
+    const layerProbe = globalThis.__typoraRunLayerProbe;
+    const probeOn = !!(layerProbe && typeof layerProbe === "object");
+    const probeStart = probeOn ? performance.now() : 0;
     // 先闭合上一项遗留的组并回到主目标，再记录 layerBaseTarget，避免把组目标当基线。
     flushGroups();
+    const probeFlushed = probeOn ? performance.now() : 0;
     layerTarget = layerPools[slot] || (layerPools[slot] = makeGroupTarget());
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
     gl.viewport(0, 0, PW, PH);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.STENCIL_TEST);
     gl.clearColor(0, 0, 0, 0);
+    const probeClearStart = probeOn ? performance.now() : 0;
     gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    const probeCleared = probeOn ? performance.now() : 0;
     layerBaseTarget = drawTarget;
     drawTarget = layerTarget;
     lastClips = null;
@@ -3993,8 +4355,20 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.enable(gl.BLEND);
     layerMode = true;
     applyBlend();
+    if (probeOn) {
+      const probeEnd = performance.now();
+      layerProbe.beginCalls = (layerProbe.beginCalls || 0) + 1;
+      layerProbe.beginMs = (layerProbe.beginMs || 0) + (probeEnd - probeStart);
+      layerProbe.beginFlushMs = (layerProbe.beginFlushMs || 0) + (probeFlushed - probeStart);
+      layerProbe.beginClearMs = (layerProbe.beginClearMs || 0) + (probeCleared - probeClearStart);
+      layerProbe.beginSetupMs = (layerProbe.beginSetupMs || 0) + ((probeClearStart - probeFlushed) + (probeEnd - probeCleared));
+      layerProbe.beginPixels = (layerProbe.beginPixels || 0) + PW * PH;
+    }
   };
   const endLayer = () => {
+    const layerProbe = globalThis.__typoraRunLayerProbe;
+    const probeOn = !!(layerProbe && typeof layerProbe === "object");
+    const probeStart = probeOn ? performance.now() : 0;
     layerMode = false;
     drawTarget = layerBaseTarget || mainTarget;
     bindDrawTarget();
@@ -4004,20 +4378,32 @@ export function createRectRenderer(gl, width, height, options = {}) {
     lastClipTarget = null;
     gl.enable(gl.BLEND);
     applyBlend();
+    const probeResolveStart = probeOn ? performance.now() : 0;
     if (layerTarget) resolveGroupTarget(layerTarget);
+    if (probeOn) {
+      const probeEnd = performance.now();
+      layerProbe.endCalls = (layerProbe.endCalls || 0) + 1;
+      layerProbe.endMs = (layerProbe.endMs || 0) + (probeEnd - probeStart);
+      layerProbe.endResolveMs = (layerProbe.endResolveMs || 0) + (probeEnd - probeResolveStart);
+    }
     return layerTarget ? layerTarget.texture : null;
   };
   // 把当前图层里的一个屏幕矩形拷成独立小纹理：段与段之间只差几十像素，
   // 存整屏 RGBA 太浪费（1440×900 一张 5MB，11 段就 57MB）。
   const captureLayer = (region, reuse) => {
+    const layerProbe = globalThis.__typoraRunLayerProbe;
+    const probeOn = !!(layerProbe && typeof layerProbe === "object");
+    const probeStart = probeOn ? performance.now() : 0;
     if (!layerTarget) return null;
     // 捕获前先把组栈/ownGroup 冲刷进图层：段尾若还有开着的 opacity/mask 组，
     // 内容还留在组 FBO 里，直接拷图层会把段尾元素吞掉（mask 最后一行整行消失）。
     flushGroups();
+    const probeFlushed = probeOn ? performance.now() : 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
     const [x, y, w, h] = region;
     if (!(w > 0 && h > 0)) return null;
     let texture = reuse || null;
+    const probeCreateStart = probeOn ? performance.now() : 0;
     if (!texture || texture.__w !== Math.round(w * PS) || texture.__h !== Math.round(h * PS)) {
       if (texture) gl.deleteTexture(texture);
       texture = gl.createTexture();
@@ -4031,15 +4417,31 @@ export function createRectRenderer(gl, width, height, options = {}) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       texture.__w = Math.round(w * PS);
       texture.__h = Math.round(h * PS);
+      if (probeOn) layerProbe.captureTextureCreates = (layerProbe.captureTextureCreates || 0) + 1;
     }
+    const probeCreateEnd = probeOn ? performance.now() : 0;
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     // 多采样 FBO 不能直接 copyTexSubImage：先 resolve 到单采样落点再拷。
+    const probeResolveStart = probeOn ? performance.now() : 0;
     resolveGroupTarget(layerTarget);
+    const probeResolved = probeOn ? performance.now() : 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.resolveFramebuffer || layerTarget.framebuffer);
     // copyTexSubImage2D 用左下原点：屏幕 y 对应 GL 行 (height - y - h)。
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, Math.round(x * PS), Math.round(PH - (y + h) * PS), Math.round(w * PS), Math.round(h * PS));
+    const probeCopied = probeOn ? performance.now() : 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
+    if (probeOn) {
+      const probeEnd = performance.now();
+      layerProbe.captureCalls = (layerProbe.captureCalls || 0) + 1;
+      layerProbe.captureMs = (layerProbe.captureMs || 0) + (probeEnd - probeStart);
+      layerProbe.captureFlushMs = (layerProbe.captureFlushMs || 0) + (probeFlushed - probeStart);
+      layerProbe.captureTextureMs = (layerProbe.captureTextureMs || 0) + (probeCreateEnd - probeCreateStart);
+      layerProbe.captureResolveMs = (layerProbe.captureResolveMs || 0) + (probeResolved - probeResolveStart);
+      layerProbe.captureCopyMs = (layerProbe.captureCopyMs || 0) + (probeCopied - probeResolved);
+      layerProbe.captureRegionPixels = (layerProbe.captureRegionPixels || 0) + w * h;
+      layerProbe.captureFullPixels = (layerProbe.captureFullPixels || 0) + PW * PH;
+    }
     return texture;
   };
 
@@ -4152,10 +4554,10 @@ export function createRectRenderer(gl, width, height, options = {}) {
   };
 
   /** 一个图片背景层：cover/contain/auto + position + repeat，按圆角裁剪。 */
-  const drawImageLayer = (rect, radii, style, url, size, position, repeat) => {
+  const drawImageLayer = (rect, radii, style, url, size, position, repeat, styleEntry = undefined) => {
     const entry = backgroundImages.get(url);
     if (!entry) return false;
-    const originRect = backgroundBox(rect, style, "backgroundOrigin");
+    const originRect = backgroundBox(rect, style, "backgroundOrigin", styleEntry);
     const [naturalW, naturalH] = entry.natural;
     const keyword = String(size || "auto").trim().toLowerCase();
     let tileW = naturalW;
@@ -4244,7 +4646,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     return spec;
   };
 
-  const drawBackgrounds = (rect, radii, style, force) => {
+  const drawBackgroundsRaw = (rect, radii, style, force) => {
     // background-clip:text 需要字形遮罩（T2）；现在画整盒会把标题变成一条渐变块。
     if (!force && String(style.backgroundClip || "").includes("text")) return false;
     const images = splitTopLevel(style.backgroundImage || "");
@@ -4270,7 +4672,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       if (size === "auto" && position === "0% 0%" && repeat === "repeat") {
         // 默认铺满时渐变线仍属于 background-origin（padding box）：长度与相位都要按它算。
         // 绘制区域是 background-clip（border box），把中心差作为 u_tOrigin 传给着色器。
-        const originRect = backgroundBox(rect, style, "backgroundOrigin");
+        const originRect = backgroundBoxRaw(rect, style, "backgroundOrigin");
         const spec = cachedGradientSpec(image, originRect[2], originRect[3]);
         if (spec) {
           const offset = [
@@ -4282,7 +4684,58 @@ export function createRectRenderer(gl, width, height, options = {}) {
         }
         continue;
       }
-      const originRect = backgroundBox(rect, style, "backgroundOrigin");
+      const originRect = backgroundBoxRaw(rect, style, "backgroundOrigin");
+      const [tileW, tileH] = backgroundSize(size, originRect);
+      const spec = cachedGradientSpec(image, tileW, tileH);
+      if (!spec) continue;
+      const tiles = backgroundTiles(originRect, size, position, repeat);
+      setScissor(rect);
+      for (const tile of tiles) {
+        const same = tile[0] === rect[0] && tile[1] === rect[1] && tile[2] === rect[2] && tile[3] === rect[3];
+        fillGradient(tile, same ? radii : ZERO_RADII, spec);
+      }
+      setScissor(null);
+      painted = true;
+    }
+    return painted;
+  };
+
+
+  const drawBackgrounds = (rect, radii, style, force, entry = undefined) => {
+    if (globalThis.__typoraDisableDrawStyleCache === true) return drawBackgroundsRaw(rect, radii, style, force);
+    const data = backgroundDataForStyle(style, entry);
+    if (!data) return drawBackgroundsRaw(rect, radii, style, force);
+    if (!force && data.clipText) return false;
+    const layers = data.layers;
+    if (!layers.length) return false;
+    let painted = false;
+    for (let index = layers.length - 1; index >= 0; index -= 1) {
+      const layer = layers[index];
+      const image = layer.image;
+      if (!image || image === "none") continue;
+      const size = layer.size;
+      const position = layer.position;
+      const repeat = layer.repeat;
+      const urlMatch = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]+))\s*\)/.exec(image);
+      if (urlMatch) {
+        const url = urlMatch[1] != null ? urlMatch[1] : (urlMatch[2] != null ? urlMatch[2] : urlMatch[3]);
+        if (drawImageLayer(rect, radii, style, String(url || "").trim(), size, position, repeat, entry)) painted = true;
+        continue;
+      }
+      if (size === "auto" && position === "0% 0%" && repeat === "repeat") {
+        const originRect = backgroundBoxFromData(rect, data, "backgroundOrigin");
+        const spec = cachedGradientSpec(image, originRect[2], originRect[3]);
+        if (spec) {
+          const offset = [
+            (originRect[0] + originRect[2] * 0.5) - (rect[0] + rect[2] * 0.5),
+            (originRect[1] + originRect[3] * 0.5) - (rect[1] + rect[3] * 0.5)
+          ];
+          fillGradient(rect, radii, spec, offset);
+          painted = true;
+        }
+        continue;
+      }
+      const originRect = backgroundBoxFromData(rect, data, "backgroundOrigin");
       const [tileW, tileH] = backgroundSize(size, originRect);
       const spec = cachedGradientSpec(image, tileW, tileH);
       if (!spec) continue;
@@ -4305,19 +4758,20 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const pr = part.rect;
     if (!(pr[2] > 0) || !(pr[3] > 0)) return false;
     const pstyle = part.style;
-    const prRadii = radiusOf(pstyle, pr);
-    const pShadows = parseShadows(pstyle.boxShadow, pstyle.color);
+    const pEntry = globalThis.__typoraDisableDrawStyleCache === true ? null : styleEntryOf(pstyle);
+    const prRadii = radiusOf(pstyle, pr, pEntry);
+    const pShadows = shadowsForStyle(pstyle, pEntry);
     for (let index = pShadows.length - 1; index >= 0; index -= 1) {
       if (!pShadows[index].inset) drawShadow(pr, prRadii, pShadows[index]);
     }
     let paintedPart = false;
-    const pTint = parseColorAlpha(pstyle.backgroundColor);
+    const pTint = tintForStyle(pstyle, pEntry);
     if (pTint[3] > 0) {
       fill(pr, [pTint[0], pTint[1], pTint[2]], prRadii, pTint[3]);
       paintedPart = true;
     }
-    if (drawBackgrounds(pr, prRadii, pstyle)) paintedPart = true;
-    border(pr, pstyle);
+    if (drawBackgrounds(pr, prRadii, pstyle, undefined, pEntry)) paintedPart = true;
+    border(pr, pstyle, pEntry);
     return paintedPart;
   };
 
@@ -4432,7 +4886,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
       if (!rect || rect[2] <= 0 || rect[3] <= 0) return false;
       const savedActiveStyle = activeDrawStyle;
       activeDrawStyle = style;
-      const effect = cssEffectOf(style, rect);
+      const styleEntry = globalThis.__typoraDisableDrawStyleCache === true ? null : styleEntryOf(style);
+      const effect = effectForStyle(style, rect, styleEntry);
       const savedLayerMode = layerMode;
       // 每次元素绘制都会改变后续 backdrop 可采样的画面（背景、组合成、前一个玻璃层），
       // 帧内快照/模糊缓存必须按绘制推进失效；否则后续 backdrop 会采到首块之前的旧帧。
@@ -4518,8 +4973,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
       if (!legacyBackdrop && backdropRadius > 0) {
         if (backdropBlur(rect, backdropRadius, style, null, baseTarget)) painted = true;
       }
-      const radii = radiusOf(style, rect);
-      const shadows = parseShadows(style.boxShadow, style.color);
+      const radii = radiusOf(style, rect, styleEntry);
+      const shadows = shadowsForStyle(style, styleEntry);
       // CSS 的阴影列表：先写的画在上面，所以倒序画。外阴影在背景之前。
       if (!skipBox) {
         for (let index = shadows.length - 1; index >= 0; index -= 1) {
@@ -4528,25 +4983,25 @@ export function createRectRenderer(gl, width, height, options = {}) {
       }
       // background-clip:text：背景不直接上屏，改画进 FBO 由字形遮罩取色。
       const clipText = Boolean(glyphs && glyphs.quads && glyphs.quads.length && String(style.backgroundClip || "").includes("text"));
-      const paintRect = backgroundBox(rect, style);
+      const paintRect = backgroundBox(rect, style, "backgroundClip", styleEntry);
       // background-clip 在多层背景时是**逗号列表**（"border-box, border-box"），
       // 判等会直接落空、把圆角清零（background-layers 因此是直角）。
       const clipList = String(style.backgroundClip || "border-box").split(",").map((value) => value.trim());
       const allBorderClip = clipList.every((value) => value === "" || value === "border-box");
       const paintRadii = allBorderClip ? radii : ZERO_RADII;
-      const tint = parseColorAlpha(style.backgroundColor);
+      const tint = tintForStyle(style, styleEntry);
       if (!skipBox && tint[3] > 0 && !clipText) {
         fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
         painted = true;
       }
       // 背景图层：先写的在上，倒序画；每层自己处理 size / position / repeat。
-      if (!skipBox && !clipText && drawBackgrounds(paintRect, paintRadii, style)) painted = true;
+      if (!skipBox && !clipText && drawBackgrounds(paintRect, paintRadii, style, undefined, styleEntry)) painted = true;
       // inset 阴影画在背景之上、边框之下；目前只支持带 spread 的环。
       for (let index = shadows.length - 1; index >= 0; index -= 1) {
         if (skipBox) break;
         const shadow = shadows[index];
         if (!shadow.inset) continue;
-        const tint = parseColorAlpha(shadow.color);
+        const tint = shadow.tint || parseColorAlpha(shadow.color);
         if (tint[3] <= 0) continue;
         // Chrome 的内阴影从**边框外沿**开始画：孔 = 边框 + spread。只按 spread
         // 内缩时，2px 边框 + 2px 环会算成 2px（css-var 的环少了整整 2px）。
@@ -4613,7 +5068,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         fillTexture(box.rect, bitmap.texture, box.uv, { natural: bitmap.natural });
         painted = true;
       }
-      if (!skipBox) border(rect, style);
+      if (!skipBox) border(rect, style, styleEntry);
       if (!skipBox && options.range) {
         paintRangePart(options.range.track);
         paintRangePart(options.range.thumb);
@@ -4636,7 +5091,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
           const savedTint = currentOpacity;
           currentOpacity = 1;
           if (tint[3] > 0) fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
-          drawBackgrounds(paintRect, paintRadii, style, true);
+          drawBackgrounds(paintRect, paintRadii, style, true, styleEntry);
           currentOpacity = savedTint;
           bindDrawTarget();
           paintTexture = textTarget.texture;
@@ -4722,13 +5177,7 @@ export function objectBox(style, content, natural) {
 // 圆角解析每帧、每个元素都要做一次（盒子 + 阴影 + 裁剪链），字符串解析占了不少 CPU。
 // 样式对象跨帧复用（scene 的 item.style），所以按「样式对象 + 尺寸」缓存。
 const radiusCache = new WeakMap();
-function radiusOf(style, rect) {
-  const w = rect[2];
-  const h = rect[3];
-  const sizeKey = Math.round(w * 100) + "x" + Math.round(h * 100);
-  let sizes = radiusCache.get(style);
-  const hit = sizes && sizes.get(sizeKey);
-  if (hit) return hit;
+function parseRadiusUncached(style, w, h) {
   const names = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
   const radii = names.map((name) => {
     const raw = String(style[name] ?? style.borderRadius ?? "0px").trim().split(/\s+/)[0];
@@ -4746,11 +5195,45 @@ function radiusOf(style, rect) {
   let scale = 1;
   for (const sum of sumsX) if (sum > 0) scale = Math.min(scale, w / sum);
   for (const sum of sumsY) if (sum > 0) scale = Math.min(scale, h / sum);
-  const result = radii.map(([rx, ry]) => [rx * scale, ry * scale]);
+  return radii.map(([rx, ry]) => [rx * scale, ry * scale]);
+}
+function radiusOfLegacy(style, rect) {
+  const w = rect[2];
+  const h = rect[3];
+  const sizeKey = Math.round(w * 100) + "x" + Math.round(h * 100);
+  let sizes = radiusCache.get(style);
+  const hit = sizes && sizes.get(sizeKey);
+  if (hit) return hit;
+  const result = parseRadiusUncached(style, w, h);
   if (!sizes || sizes.size > 64) {
     sizes = new Map();
     radiusCache.set(style, sizes);
   }
   sizes.set(sizeKey, result);
+  return result;
+}
+function radiusOf(style, rect, entry = undefined) {
+  if (globalThis.__typoraDisableDrawStyleCache === true) {
+    bumpDrawStyleProbe("bypass");
+    return radiusOfLegacy(style, rect);
+  }
+  if (entry === undefined) entry = styleEntryOf(style);
+  if (!entry) return parseRadiusUncached(style, rect[2], rect[3]);
+  const w = rect[2];
+  const h = rect[3];
+  const sizeKey = Math.round(w * 100) + "x" + Math.round(h * 100);
+  let sizes = entry.radii;
+  const hit = sizes && sizes.get(sizeKey);
+  if (hit) {
+    bumpDrawStyleProbe("radiiHits");
+    return hit;
+  }
+  const result = parseRadiusUncached(style, w, h);
+  if (!sizes || sizes.size > 64) {
+    sizes = new Map();
+    entry.radii = sizes;
+  }
+  sizes.set(sizeKey, result);
+  bumpDrawStyleProbe("radiiMisses");
   return result;
 }
