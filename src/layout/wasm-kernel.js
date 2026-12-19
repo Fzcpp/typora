@@ -1559,20 +1559,23 @@ export function createWasmKernel(api, options = {}) {
     tree.initialized = true;
   }
 
-  function linesCopy(entry) {
-    if (!entry || !Array.isArray(entry.lines)) return [];
-    return entry.lines.map((line) => ({
-      start: line.start,
-      end: line.end,
-      x: line.x,
-      width: line.width,
-      baseline: line.baseline,
-    }));
+  // Gate B deck 切口4：物化计数口径为函数内显式对象/数组分配（含响应、状态拷贝、跟踪结构；
+  // 不含 decodeOutputFrame 已分配数据与引擎内部）。linesCopy 次数与分配数用于前后对比。
+  function addMaterializeMetrics(detail, lineCopyCalls, lineCopies, lineArrays, boxCopies, allocations, nodes) {
+    if (!detail) return;
+    detail.materializeLinesCopyCalls = (detail.materializeLinesCopyCalls || 0) + lineCopyCalls;
+    detail.materializeLineCopies = (detail.materializeLineCopies || 0) + lineCopies;
+    detail.materializeLineArrays = (detail.materializeLineArrays || 0) + lineArrays;
+    detail.materializeBoxCopies = (detail.materializeBoxCopies || 0) + boxCopies;
+    detail.materializeAllocations = (detail.materializeAllocations || 0) + allocations;
+    detail.materializeNodes = (detail.materializeNodes || 0) + nodes;
   }
 
-  function decodedToResponse(tree, decoded) {
+  function decodedToResponse(tree, decoded, detail = null) {
     const removedKeyById = tree.removedKeyById || null;
     if (decoded.status !== 0) throw invariantError("decode_invariant", "unexpected non-ok status in response conversion");
+    let allocations = 0;
+    let responseNodes = 0;
     const full = (decoded.flags & 1) === 1;
     if (full) {
       tree.removedKeyById = null;
@@ -1583,6 +1586,7 @@ export function createWasmKernel(api, options = {}) {
         throw invariantError("decode_invariant", "full_snapshot box count mismatch");
       }
       const seenIds = new Set();
+      allocations += 1;
       for (const box of decoded.boxes) {
         if (seenIds.has(box.id)) throw invariantError("decode_invariant", "duplicate box node id");
         seenIds.add(box.id);
@@ -1590,15 +1594,14 @@ export function createWasmKernel(api, options = {}) {
         if (path === undefined || !tree.liveNodes.has(path)) {
           throw invariantError("decode_invariant", "output box references unknown node id " + box.id);
         }
-        tree.boxStates.set(box.id, {
-          rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
-          content: [box.content[0], box.content[1], box.content[2], box.content[3]],
-        });
+        // 直接复用解码盒对象与 rect/content 扁平数组，避免状态层二次拷贝。
+        tree.boxStates.set(box.id, box);
       }
       if (decoded.lines.length !== tree.liveNodes.size) {
         throw invariantError("decode_invariant", "full_snapshot line entry count mismatch");
       }
       const seenLineIds = new Set();
+      allocations += 1;
       for (const entry of decoded.lines) {
         if (seenLineIds.has(entry.id)) throw invariantError("decode_invariant", "duplicate line entry node id");
         seenLineIds.add(entry.id);
@@ -1607,50 +1610,71 @@ export function createWasmKernel(api, options = {}) {
           throw invariantError("decode_invariant", "line entry references unknown node id " + entry.id);
         }
         tree.lastLineRevs.set(path, entry.rev);
-        tree.lastLines.set(path, linesCopy(entry));
+        let lines = entry.lines;
+        if (!Array.isArray(lines)) {
+          lines = [];
+          allocations += 1;
+        }
+        tree.lastLines.set(path, lines);
       }
-      const entries = [];
+      const ids = [];
+      allocations += 1;
       for (const path of tree.liveNodes.keys()) {
         const id = tree.pathToId.get(path);
         if (id === undefined) throw invariantError("state_invariant", "live node missing id for " + path);
-        const live = tree.liveNodes.get(path);
-        entries.push({ path: live && typeof live.applyPath === "string" ? live.applyPath : path, key: path, id });
+        ids.push(id);
       }
-      entries.sort((a, b) => a.id - b.id);
+      if (ids.length > 1) ids.sort((a, b) => a - b);
       const nodes = [];
-      for (const { path, key, id } of entries) {
+      allocations += 1;
+      responseNodes = ids.length;
+      allocations += responseNodes;
+      for (const id of ids) {
+        const key = tree.idToPath.get(id);
+        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
         const box = tree.boxStates.get(id);
         if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + id);
-        const lines = tree.lastLines.get(key) || [];
+        let lines = tree.lastLines.get(key);
+        if (lines === undefined) {
+          lines = [];
+          allocations += 1;
+        }
         nodes.push({
           path,
-          rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
-          content: [box.content[0], box.content[1], box.content[2], box.content[3]],
-          lines: lines.map((line) => ({ ...line })),
+          rect: box.rect,
+          content: box.content,
+          lines,
         });
       }
-      return { version: 0, engine: "typora-layout-rust", nodes };
+      const response = { version: 0, engine: "typora-layout-rust", nodes };
+      allocations += 1;
+      addMaterializeMetrics(detail, 0, 0, 0, 0, allocations, responseNodes);
+      return response;
     }
 
     // R3：Delta 只物化本帧 dirty（changed boxes/lines）与 removed 键，不再遍历全部 liveNodes；
     // 校验范围也收敛到 dirty 集，未变节点缺盒不再拖垮整帧（完整校验只在 Full 做）。
     const removed = [];
+    allocations += 1;
     for (const id of decoded.removedIds || []) {
       tree.boxStates.delete(id);
       const key = removedKeyById ? removedKeyById.get(id) : undefined;
       if (key !== undefined) removed.push(key);
     }
-    const dirty = new Map();
+    // dirty 直接按 NodeId 收集；排序后相邻去重，等价旧 Map<key,id> + sort。
+    let dirtyIds = null;
     for (const box of decoded.boxes) {
       const key = tree.idToPath.get(box.id);
       if (key === undefined || !tree.liveNodes.has(key)) {
         throw invariantError("decode_invariant", "changed box references unknown node id " + box.id);
       }
-      tree.boxStates.set(box.id, {
-        rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
-        content: [box.content[0], box.content[1], box.content[2], box.content[3]],
-      });
-      dirty.set(key, box.id);
+      tree.boxStates.set(box.id, box);
+      if (dirtyIds === null) {
+        dirtyIds = [];
+        allocations += 1;
+      }
+      dirtyIds.push(box.id);
     }
     for (const entry of decoded.lines) {
       const key = tree.idToPath.get(entry.id);
@@ -1660,34 +1684,61 @@ export function createWasmKernel(api, options = {}) {
       const previousRev = tree.lastLineRevs.get(key);
       if (previousRev === undefined || entry.rev > previousRev) {
         tree.lastLineRevs.set(key, entry.rev);
-        tree.lastLines.set(key, linesCopy(entry));
-        dirty.set(key, entry.id);
+        let lines = entry.lines;
+        if (!Array.isArray(lines)) {
+          lines = [];
+          allocations += 1;
+        }
+        tree.lastLines.set(key, lines);
+        if (dirtyIds === null) {
+          dirtyIds = [];
+          allocations += 1;
+        }
+        dirtyIds.push(entry.id);
       }
     }
-    const ordered = [...dirty.entries()].sort((a, b) => a[1] - b[1]);
     const nodes = [];
-    for (const [key, id] of ordered) {
-      const live = tree.liveNodes.get(key);
-      const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
-      const box = tree.boxStates.get(id);
-      if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + id);
-      const lines = tree.lastLines.get(key) || [];
-      nodes.push({
-        path,
-        key,
-        rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],
-        content: [box.content[0], box.content[1], box.content[2], box.content[3]],
-        lines: lines.map((line) => ({ ...line })),
-      });
+    allocations += 1;
+    if (dirtyIds !== null) {
+      if (dirtyIds.length > 1) dirtyIds.sort((a, b) => a - b);
+      let previousId;
+      let hasPrevious = false;
+      for (const id of dirtyIds) {
+        if (hasPrevious && id === previousId) continue;
+        previousId = id;
+        hasPrevious = true;
+        const key = tree.idToPath.get(id);
+        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
+        const box = tree.boxStates.get(id);
+        if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + id);
+        let lines = tree.lastLines.get(key);
+        if (lines === undefined) {
+          lines = [];
+          allocations += 1;
+        }
+        nodes.push({
+          path,
+          key,
+          rect: box.rect,
+          content: box.content,
+          lines,
+        });
+        responseNodes += 1;
+        allocations += 1;
+      }
     }
     if (tree.removedKeyById === removedKeyById) tree.removedKeyById = null;
-    return { version: 0, engine: "typora-layout-rust", delta: true, nodes, removed };
+    const response = { version: 0, engine: "typora-layout-rust", delta: true, nodes, removed };
+    allocations += 1;
+    addMaterializeMetrics(detail, 0, 0, 0, 0, allocations, responseNodes);
+    return response;
   }
 
   function decodedToResponseTimed(tree, decoded, detail) {
     const started = detail ? now() : 0;
     try {
-      return decodedToResponse(tree, decoded);
+      return decodedToResponse(tree, decoded, detail);
     } catch (error) {
       if (error && error.kind === "decode_invariant") {
         probeBump("decodeErrors");

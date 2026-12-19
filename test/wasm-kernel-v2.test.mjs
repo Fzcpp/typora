@@ -1651,3 +1651,450 @@ test('Gate B ops-clone：删除/移动/重加后的布局状态与 oracle 逐盒
     resetGlobals();
   }
 });
+
+// Gate B ops-materialize 对照：把现行 wasm-kernel.js 的 decodedToResponse 替换为旧全量物化实现后以 data URL 加载，
+// 不向产品代码引入测试开关；用于逐帧响应字节/字段对拍，并记录旧路径 linesCopy 与显式分配次数。
+let legacyFullMaterializeKernelPromise = null;
+function loadLegacyFullMaterializeKernel() {
+  if (!legacyFullMaterializeKernelPromise) {
+    legacyFullMaterializeKernelPromise = (async () => {
+      let source = readFileSync(path.join(rootDir, 'src/layout/wasm-kernel.js'), 'utf8');
+      const fontImport = 'from "../text/font-signature.js"';
+      assert.ok(source.includes(fontImport), '全量物化对照：font-signature 导入标记必须存在');
+      const fontUrl = pathToFileURL(path.join(rootDir, 'src/text/font-signature.js')).href;
+      source = source.replace(fontImport, 'from "' + fontUrl + '"');
+      const startMarker = '  function decodedToResponse(tree, decoded, detail = null) {';
+      const endMarker = '  function decodedToResponseTimed(tree, decoded, detail) {';
+      const start = source.indexOf(startMarker);
+      const end = source.indexOf(endMarker, start);
+      assert.ok(start >= 0 && end > start, '全量物化对照：必须定位 decodedToResponse');
+      const legacyMaterialize = [
+        '  function legacyMaterializeLinesCopy(entry) {',
+        '    if (!entry || !Array.isArray(entry.lines)) return [];',
+        '    return entry.lines.map((line) => ({',
+        '      start: line.start,',
+        '      end: line.end,',
+        '      x: line.x,',
+        '      width: line.width,',
+        '      baseline: line.baseline,',
+        '    }));',
+        '  }',
+        '',
+        '  function decodedToResponse(tree, decoded, detail = null) {',
+        '    let lineCopyCalls = 0;',
+        '    let lineCopies = 0;',
+        '    let lineArrays = 0;',
+        '    let boxCopies = 0;',
+        '    let allocations = 0;',
+        '    let responseNodes = 0;',
+        '    const removedKeyById = tree.removedKeyById || null;',
+        '    if (decoded.status !== 0) throw invariantError("decode_invariant", "unexpected non-ok status in response conversion");',
+        '    const full = (decoded.flags & 1) === 1;',
+        '    if (full) {',
+        '      tree.removedKeyById = null;',
+        '      tree.boxStates.clear();',
+        '      tree.lastLineRevs.clear();',
+        '      tree.lastLines.clear();',
+        '      if (decoded.boxes.length !== tree.liveNodes.size) {',
+        '        throw invariantError("decode_invariant", "full_snapshot box count mismatch");',
+        '      }',
+        '      const seenIds = new Set();',
+        '      allocations += 1;',
+        '      for (const box of decoded.boxes) {',
+        '        if (seenIds.has(box.id)) throw invariantError("decode_invariant", "duplicate box node id");',
+        '        seenIds.add(box.id);',
+        '        const path = tree.idToPath.get(box.id);',
+        '        if (path === undefined || !tree.liveNodes.has(path)) {',
+        '          throw invariantError("decode_invariant", "output box references unknown node id " + box.id);',
+        '        }',
+        '        tree.boxStates.set(box.id, {',
+        '          rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],',
+        '          content: [box.content[0], box.content[1], box.content[2], box.content[3]],',
+        '        });',
+        '        boxCopies += 1;',
+        '        allocations += 3;',
+        '      }',
+        '      if (decoded.lines.length !== tree.liveNodes.size) {',
+        '        throw invariantError("decode_invariant", "full_snapshot line entry count mismatch");',
+        '      }',
+        '      const seenLineIds = new Set();',
+        '      allocations += 1;',
+        '      for (const entry of decoded.lines) {',
+        '        if (seenLineIds.has(entry.id)) throw invariantError("decode_invariant", "duplicate line entry node id");',
+        '        seenLineIds.add(entry.id);',
+        '        const path = tree.idToPath.get(entry.id);',
+        '        if (path === undefined || !tree.liveNodes.has(path)) {',
+        '          throw invariantError("decode_invariant", "line entry references unknown node id " + entry.id);',
+        '        }',
+        '        tree.lastLineRevs.set(path, entry.rev);',
+        '        const copied = legacyMaterializeLinesCopy(entry);',
+        '        lineCopyCalls += 1;',
+        '        lineArrays += 1;',
+        '        lineCopies += copied.length;',
+        '        allocations += 1 + copied.length;',
+        '        tree.lastLines.set(path, copied);',
+        '      }',
+        '      const entries = [];',
+        '      allocations += 1;',
+        '      for (const path of tree.liveNodes.keys()) {',
+        '        const id = tree.pathToId.get(path);',
+        '        if (id === undefined) throw invariantError("state_invariant", "live node missing id for " + path);',
+        '        const live = tree.liveNodes.get(path);',
+        '        entries.push({ path: live && typeof live.applyPath === "string" ? live.applyPath : path, key: path, id });',
+        '        allocations += 1;',
+        '      }',
+        '      entries.sort((a, b) => a.id - b.id);',
+        '      const nodes = [];',
+        '      allocations += 1;',
+        '      responseNodes = entries.length;',
+        '      for (const { path, key, id } of entries) {',
+        '        const box = tree.boxStates.get(id);',
+        '        if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + id);',
+        '        const lines = tree.lastLines.get(key) || [];',
+        '        const copied = lines.map((line) => ({',
+        '          start: line.start,',
+        '          end: line.end,',
+        '          x: line.x,',
+        '          width: line.width,',
+        '          baseline: line.baseline,',
+        '        }));',
+        '        lineArrays += 1;',
+        '        lineCopies += copied.length;',
+        '        boxCopies += 1;',
+        '        allocations += 4 + copied.length;',
+        '        nodes.push({',
+        '          path,',
+        '          rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],',
+        '          content: [box.content[0], box.content[1], box.content[2], box.content[3]],',
+        '          lines: copied,',
+        '        });',
+        '      }',
+        '      const response = { version: 0, engine: "typora-layout-rust", nodes };',
+        '      allocations += 1;',
+        '      addMaterializeMetrics(detail, lineCopyCalls, lineCopies, lineArrays, boxCopies, allocations, responseNodes);',
+        '      return response;',
+        '    }',
+        '    const removed = [];',
+        '    allocations += 1;',
+        '    for (const id of decoded.removedIds || []) {',
+        '      tree.boxStates.delete(id);',
+        '      const key = removedKeyById ? removedKeyById.get(id) : undefined;',
+        '      if (key !== undefined) removed.push(key);',
+        '    }',
+        '    const dirty = new Map();',
+        '    allocations += 1;',
+        '    for (const box of decoded.boxes) {',
+        '      const key = tree.idToPath.get(box.id);',
+        '      if (key === undefined || !tree.liveNodes.has(key)) {',
+        '        throw invariantError("decode_invariant", "changed box references unknown node id " + box.id);',
+        '      }',
+        '      tree.boxStates.set(box.id, {',
+        '        rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],',
+        '        content: [box.content[0], box.content[1], box.content[2], box.content[3]],',
+        '      });',
+        '      boxCopies += 1;',
+        '      allocations += 3;',
+        '      dirty.set(key, box.id);',
+        '    }',
+        '    for (const entry of decoded.lines) {',
+        '      const key = tree.idToPath.get(entry.id);',
+        '      if (key === undefined || !tree.liveNodes.has(key)) {',
+        '        throw invariantError("decode_invariant", "changed line entry references unknown node id " + entry.id);',
+        '      }',
+        '      const previousRev = tree.lastLineRevs.get(key);',
+        '      if (previousRev === undefined || entry.rev > previousRev) {',
+        '        tree.lastLineRevs.set(key, entry.rev);',
+        '        const copied = legacyMaterializeLinesCopy(entry);',
+        '        lineCopyCalls += 1;',
+        '        lineArrays += 1;',
+        '        lineCopies += copied.length;',
+        '        allocations += 1 + copied.length;',
+        '        tree.lastLines.set(key, copied);',
+        '        dirty.set(key, entry.id);',
+        '      }',
+        '    }',
+        '    const ordered = [...dirty.entries()].sort((a, b) => a[1] - b[1]);',
+        '    allocations += 1 + dirty.size;',
+        '    const nodes = [];',
+        '    allocations += 1;',
+        '    for (const [key, id] of ordered) {',
+        '      const live = tree.liveNodes.get(key);',
+        '      const path = live && typeof live.applyPath === "string" ? live.applyPath : key;',
+        '      const box = tree.boxStates.get(id);',
+        '      if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + id);',
+        '      const lines = tree.lastLines.get(key) || [];',
+        '      const copied = lines.map((line) => ({',
+        '        start: line.start,',
+        '        end: line.end,',
+        '        x: line.x,',
+        '        width: line.width,',
+        '        baseline: line.baseline,',
+        '      }));',
+        '      lineArrays += 1;',
+        '      lineCopies += copied.length;',
+        '      boxCopies += 1;',
+        '      allocations += 4 + copied.length;',
+        '      responseNodes += 1;',
+        '      nodes.push({',
+        '        path,',
+        '        key,',
+        '        rect: [box.rect[0], box.rect[1], box.rect[2], box.rect[3]],',
+        '        content: [box.content[0], box.content[1], box.content[2], box.content[3]],',
+        '        lines: copied,',
+        '      });',
+        '    }',
+        '    if (tree.removedKeyById === removedKeyById) tree.removedKeyById = null;',
+        '    const response = { version: 0, engine: "typora-layout-rust", delta: true, nodes, removed };',
+        '    allocations += 1;',
+        '    addMaterializeMetrics(detail, lineCopyCalls, lineCopies, lineArrays, boxCopies, allocations, responseNodes);',
+        '    return response;',
+        '  }',
+      ].join('\n');
+      source = source.slice(0, start) + legacyMaterialize + '\n\n' + source.slice(end);
+      return import('data:text/javascript;base64,' + Buffer.from(source, 'utf8').toString('base64'));
+    })();
+  }
+  return legacyFullMaterializeKernelPromise;
+}
+
+test('Gate B ops-materialize：复用与全量物化逐帧响应一致，linesCopy/分配计数下降', async () => {
+  resetGlobals();
+  const legacyModule = await loadLegacyFullMaterializeKernel();
+  const VP = { width: 800, height: 600 };
+  const VP2 = { width: 640, height: 480 };
+  const buildScenarioTree = () => {
+    const tree = buildHudTree();
+    const extraA = el('div', { fontSize: '14px', lineHeight: '20px', marginTop: '6px' }, [], textOf('A'));
+    const extraB = el('div', { fontSize: '14px', lineHeight: '20px', marginTop: '6px' }, [], textOf('B'));
+    return { tree, extraA, extraB };
+  };
+  const run = async (module) => {
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      kernel_step: (pointer, length) => {
+        frames.push(Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length)));
+        return exp.kernel_step(pointer, length);
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = module.createWasmKernel(wrapped, { textRegistry: registry, forceV2: true });
+    const { tree, extraA, extraB } = buildScenarioTree();
+    const details = {};
+    const responses = {};
+    const stepFrames = {};
+    const treeKey = 'deck_ops_materialize4';
+    const step = (name, fn) => {
+      const detail = {};
+      const before = frames.length;
+      const response = fn(detail);
+      details[name] = detail;
+      responses[name] = response;
+      stepFrames[name] = frames.length - before;
+    };
+    step('full', (detail) => kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: treeKey }, detail));
+    step('empty', (detail) => kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: [] }, detail));
+    step('text-style', (detail) => {
+      tree.num.style = { ...tree.num.style, marginTop: '12px' };
+      tree.numText.text = '100';
+      tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('box-style', (detail) => {
+      tree.num.style = { ...tree.num.style, marginTop: '18px' };
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('add-new', (detail) => {
+      tree.hud.children.push(extraA, extraB);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('move', (detail) => {
+      const req = buildRequest(tree.body, VP, measureOptions);
+      const nodes = req.nodes.map((node) => (node.path === 'body/div[1]/div[1]' ? { ...node, orderIndex: 9 } : node));
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: nodes }, detail);
+    });
+    step('move-back', (detail) => {
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('remove-single-tail', (detail) => {
+      const removePath = 'body/div[1]/div[4]';
+      tree.hud.children.splice(tree.hud.children.indexOf(extraB), 1);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [removePath], upsert: req.nodes }, detail);
+    });
+    step('readd-after-delete', (detail) => {
+      tree.hud.children.push(extraB);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('remove-subtree', (detail) => {
+      tree.body.children.splice(tree.body.children.indexOf(tree.hud), 1);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: ['body/div[1]'], upsert: req.nodes }, detail);
+    });
+    step('readd-subtree', (detail) => {
+      tree.body.children.push(tree.hud);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('needfull', (detail) => {
+      tree.label.colSpan = 2;
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('post-full-style', (detail) => {
+      tree.num.style = { ...tree.num.style, marginLeft: '3px' };
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('viewport', (detail) => {
+      tree.labelText.text = 'BACK';
+      tree.labelText.textContent = 'BACK';
+      const req = buildRequest(tree.body, VP2, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP2, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    return { frames, details, responses, stepFrames };
+  };
+  try {
+    const optimized = await run({ createWasmKernel });
+    const legacy = await run(legacyModule);
+    assert.equal(optimized.frames.length, legacy.frames.length, '物化路径不得影响 wire 帧数');
+    for (let index = 0; index < optimized.frames.length; index += 1) {
+      assert.deepEqual(optimized.frames[index], legacy.frames[index], 'wire frame ' + index + ' 应一致');
+    }
+    for (const name of Object.keys(optimized.responses)) {
+      assert.equal(
+        JSON.stringify(optimized.responses[name]),
+        JSON.stringify(legacy.responses[name]),
+        name + ' 响应逐字节/逐字段一致'
+      );
+      assert.deepEqual(optimized.responses[name], legacy.responses[name], name + ' 响应深等');
+    }
+
+    const od = optimized.details;
+    const ld = legacy.details;
+    let optAllocTotal = 0;
+    let legacyAllocTotal = 0;
+    let optNodesTotal = 0;
+    let legacyNodesTotal = 0;
+    let legacyLineCopiesTotal = 0;
+    let legacyLinesCopyCallsTotal = 0;
+    let legacyBoxCopiesTotal = 0;
+    for (const name of Object.keys(od)) {
+      assert.equal(od[name].materializeLinesCopyCalls, 0, name + ' 新路径不得调用 linesCopy');
+      assert.equal(od[name].materializeLineCopies, 0, name + ' 新路径不得复制 line 对象');
+      assert.equal(od[name].materializeLineArrays, 0, name + ' 新路径不得复制 lines 数组');
+      assert.equal(od[name].materializeBoxCopies, 0, name + ' 新路径不得复制 box/rect/content');
+      assert.equal(od[name].materializeNodes, ld[name].materializeNodes, name + ' 响应节点数一致');
+      assert.ok(od[name].materializeAllocations < ld[name].materializeAllocations, name + ' 显式分配数必须下降');
+      optAllocTotal += od[name].materializeAllocations;
+      legacyAllocTotal += ld[name].materializeAllocations;
+      optNodesTotal += od[name].materializeNodes;
+      legacyNodesTotal += ld[name].materializeNodes;
+      legacyLineCopiesTotal += ld[name].materializeLineCopies;
+      legacyLinesCopyCallsTotal += ld[name].materializeLinesCopyCalls;
+      legacyBoxCopiesTotal += ld[name].materializeBoxCopies;
+    }
+    assert.equal(optNodesTotal, legacyNodesTotal, '总物化节点数一致');
+    assert.equal(legacyLinesCopyCallsTotal, 29, '旧路径 linesCopy 调用累计');
+    assert.equal(legacyLineCopiesTotal, 50, '旧路径 line 对象复制累计');
+    assert.equal(legacyBoxCopiesTotal, 91, '旧路径 box 复制累计');
+    assert.equal(optAllocTotal, 104, '新路径显式分配累计');
+    assert.equal(legacyAllocTotal, 514, '旧路径显式分配累计');
+    assert.ok(optAllocTotal * 2 < legacyAllocTotal, '新路径显式分配总数应显著低于旧全量物化');
+
+    assert.equal(od.empty.materializeNodes, 0);
+    assert.equal(od.empty.materializeAllocations, 3, '空 Delta 仅 removed/nodes/return 3 个数组/对象');
+    assert.equal(ld.empty.materializeAllocations, 5, '旧空 Delta 多建 Map/ordered 数组/entry pairs');
+    assert.equal(ld.full.materializeLinesCopyCalls, 4);
+    assert.equal(ld.full.materializeLineCopies, 4);
+    assert.equal(ld.full.materializeLineArrays, 8);
+    assert.equal(ld.full.materializeBoxCopies, 8);
+    assert.equal(ld.full.materializeAllocations, 45);
+    assert.equal(od.full.materializeAllocations, 9, 'Full 4 节点新路径仅响应/校验/跟踪 9 个显式分配');
+    assert.ok(od.full.materializeAllocations < ld.full.materializeAllocations);
+    assert.equal(od['text-style'].materializeNodes, 3);
+    assert.equal(od['text-style'].materializeAllocations, 7);
+    assert.equal(ld['text-style'].materializeAllocations, 32);
+    assert.equal(ld['text-style'].materializeLinesCopyCalls, 1, '文本变化 Delta 旧路径 linesCopy 可测');
+    assert.equal(od['move'].materializeAllocations, 10);
+    assert.equal(ld['move'].materializeAllocations, 65);
+    assert.equal(od['needfull'].materializeAllocations, 11);
+    assert.equal(ld['needfull'].materializeAllocations, 67);
+    assert.ok(od['remove-single-tail'].materializeNodes >= 0);
+    assert.ok(optimized.responses['remove-single-tail'].removed.includes('body/div[1]/div[4]'));
+    assert.ok(optimized.responses['remove-subtree'].removed.includes('body/div[1]'));
+    assert.ok(optimized.responses['remove-subtree'].removed.includes('body/div[1]/div[1]'));
+    assert.equal(legacy.responses.needfull.delta, undefined);
+    assert.equal(optimized.responses.needfull.delta, undefined, 'needFull 应走 Full 物化');
+    assert.ok(od.needfull.materializeNodes >= 5);
+    assert.equal(optimized.stepFrames.empty, 0, '空 Delta 仍 0 内核调用');
+  } finally {
+    resetGlobals();
+  }
+});
+
+test('Gate B ops-materialize：删后重加/子树删重加/needFull 后布局与 oracle 逐盒一致', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  const v2Kernel = createWasmKernel(api);
+  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
+  const v1Tree = buildHudTree();
+  const v2Tree = buildHudTree();
+  v1Backend.mount(v1Tree.body);
+  v2Backend.mount(v2Tree.body);
+  const viewport = { width: 800, height: 600 };
+  const step = (label, mutate) => {
+    if (mutate) mutate(v1Tree, v2Tree);
+    v1Backend.compute(viewport);
+    v2Backend.compute(viewport);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+  };
+  try {
+    step('initial', null);
+    step('text+style', (a, b) => {
+      for (const tree of [a, b]) {
+        tree.numText.text = '100';
+        tree.numText.textContent = '100';
+        tree.num.style = { ...tree.num.style, marginTop: '12px' };
+      }
+    });
+    step('reorder reverse', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.reverse();
+    });
+    step('remove label', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.splice(tree.hud.children.indexOf(tree.label), 1);
+    });
+    step('readd label front', (a, b) => {
+      for (const tree of [a, b]) tree.hud.children.unshift(tree.label);
+    });
+    step('remove hud subtree', (a, b) => {
+      for (const tree of [a, b]) tree.body.children.splice(tree.body.children.indexOf(tree.hud), 1);
+    });
+    step('readd hud subtree', (a, b) => {
+      for (const tree of [a, b]) tree.body.children.push(tree.hud);
+    });
+    step('needfull colSpan', (a, b) => {
+      for (const tree of [a, b]) tree.label.colSpan = 2;
+    });
+    step('post needfull style+text', (a, b) => {
+      for (const tree of [a, b]) {
+        tree.label.style = { ...tree.label.style, paddingTop: '4px' };
+        tree.labelText.text = 'BACK';
+        tree.labelText.textContent = 'BACK';
+        tree.num.style = { ...tree.num.style, marginLeft: '3px' };
+      }
+    });
+  } finally {
+    resetGlobals();
+  }
+});
