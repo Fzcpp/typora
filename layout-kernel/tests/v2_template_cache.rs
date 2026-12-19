@@ -799,3 +799,75 @@ fn measure_pass_with_abs_fixed_and_template_hit_stays_bit_exact() {
         }
     }
 }
+
+#[test]
+fn template_disabled_full_and_delta_frames_keep_zero_template_stats_and_bit_exact() {
+    v2_template::reset_for_tests();
+    let vp = (480.0, 600.0);
+    let warm = decode(&step(&warm_scene("warm:disw1", 1, vp, 0x01, 0, &[(2, 1)])));
+    assert_eq!(warm.status, 0);
+    assert_eq!(warm.stats.template_entries, 1);
+    let entries_before = warm.stats.template_entries;
+    let bytes_before = warm.stats.template_bytes;
+    assert!(bytes_before > 0);
+
+    // 关模板 Flag 的 Full：不查不写、既有模板条目/字节预算保留、模板统计全 0。
+    let full_texts = scene_texts(0);
+    let disabled_full = decode(&step(&full_frame(
+        "live:disw1", 1, vp, 0x02, &[10], &styles(), &full_texts,
+        &[NodeSpec::new(10, None, 0, 1, 1)], &[],
+    )));
+    assert_eq!(disabled_full.status, 0);
+    assert_eq!(disabled_full.stats.template_hits, 0);
+    assert_eq!(disabled_full.stats.template_misses, 0);
+    assert_eq!(disabled_full.stats.template_entries, entries_before, "disable 不删已有模板条目");
+    assert_eq!(disabled_full.stats.template_bytes, bytes_before, "disable 不改模板字节预算");
+
+    // 关模板 Flag 的 Delta 插入 + 文本变化：每帧模板 hits/misses 恒 0，条目保留，几何仍与 oracle 逐 bit 一致。
+    let card = NodeSpec::new(11, Some(10), 0, 2, 1);
+    let label = NodeSpec::new(12, Some(11), 0, 3, 2);
+    let inserted = decode(&step(&delta_frame("live:disw1", 2, vp, 0x02, &[
+        insert_node(&card), insert_node(&label),
+    ])));
+    assert_eq!(inserted.status, 0);
+    assert_eq!(inserted.stats.template_hits, 0);
+    assert_eq!(inserted.stats.template_misses, 0);
+    assert_eq!(inserted.stats.template_entries, entries_before);
+    assert_eq!(inserted.stats.template_bytes, bytes_before);
+
+    let changed_text = label_bundle("ABCDE", 50.0, &[10.0, 10.0, 10.0, 10.0, 10.0], 0);
+    let upsert = delta_op(0x0A, |w| { w.varint(3); w.buf.extend_from_slice(&changed_text); });
+    let delta_text = decode(&step(&delta_frame("live:disw1", 3, vp, 0x02, &[upsert, set_text_op(12, 3)])));
+    assert_eq!(delta_text.status, 0);
+    assert_eq!(delta_text.stats.template_hits, 0);
+    assert_eq!(delta_text.stats.template_misses, 0);
+    assert_eq!(delta_text.stats.template_entries, entries_before);
+    assert_eq!(delta_text.stats.template_bytes, bytes_before);
+
+    let mut texts = full_texts.clone();
+    texts.push((3, changed_text));
+    let oracle = decode(&step(&full_frame(
+        "oracle:disw1", 1, vp, 0x02, &[10], &styles(), &texts,
+        &[
+            NodeSpec::new(10, None, 0, 1, 1),
+            card,
+            NodeSpec::new(12, Some(11), 0, 3, 3),
+        ], &[],
+    )));
+    assert_eq!(oracle.status, 0);
+    assert_eq!(oracle.stats.template_hits, 0);
+    assert_eq!(oracle.stats.template_misses, 0);
+    let mut boxes = BTreeMap::new();
+    let mut lines = BTreeMap::new();
+    for out in [&disabled_full, &inserted, &delta_text] {
+        snapshot_apply(&mut boxes, &mut lines, out);
+    }
+    for id in [10u32, 11, 12] {
+        let want = oracle.boxes.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(boxes.get(&id).unwrap(), want, "disable frame box bit-exact id={id}");
+        let want_lines = oracle.lines.iter().find(|item| item.id == id).unwrap();
+        if !want_lines.lines.is_empty() {
+            assert_eq!(lines.get(&id).unwrap().lines, want_lines.lines, "disable frame lines bit-exact id={id}");
+        }
+    }
+}

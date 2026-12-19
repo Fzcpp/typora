@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { createWasmKernel, isKernelV2Enabled, styleSignature, extraKeyOf, extraKeyPartsOf } from '../src/layout/wasm-kernel.js';
+import { createWasmKernel, isKernelV2Enabled, styleSignature, extraKeyOf, extraKeyPartsOf, STYLE_SCHEMA_REV } from '../src/layout/wasm-kernel.js';
 import { buildRequest, applyBoxes, createRustBackend } from '../src/layout/rust-backend.js';
 import { createTextRegistry, viewportBitsOf } from '../src/layout/text-registry.js';
 
@@ -2865,4 +2865,243 @@ test('E1+E2+E3 开关组合 x deep on/off：随机 op 矩阵捕获帧 wire 逐�
     delete globalThis.__typoraKernelV2OpsPrepDeep;
     resetGlobals();
   }
+});
+
+function stagevOutputCorruptor(apiRef, mode) {
+  const state = { armed: false, tampered: 0 };
+  const wrapped = {
+    memory: apiRef.memory,
+    alloc: (...args) => apiRef.alloc(...args),
+    result_ptr: () => apiRef.result_ptr(),
+    kernel_step: (pointer, length) => {
+      const out = apiRef.kernel_step(pointer, length);
+      if (!state.armed) return out;
+      const view = new Uint8Array(apiRef.memory.buffer, apiRef.result_ptr(), out);
+      const full = (view[11] & 1) === 1;
+      if (view[6] !== 0 || full !== (mode === 'full')) return out;
+      let pos = 12; // magic4 + version2 + status1 + frameId4 + flags1
+      const readVarint = () => {
+        let value = 0;
+        let shift = 0;
+        while (pos < view.length) {
+          const byte = view[pos++];
+          value |= (byte & 0x7F) << shift;
+          if ((byte & 0x80) === 0) break;
+          shift += 7;
+        }
+        return value >>> 0;
+      };
+      for (let index = 0; index < 8; index += 1) readVarint(); // stats
+      if (!full) {
+        const removedCount = readVarint();
+        for (let index = 0; index < removedCount; index += 1) readVarint();
+      }
+      const boxCount = readVarint();
+      if (boxCount > 0 && view[pos] < 0x80) {
+        view[pos] = 0; // 首个 box / changed box NodeId 改为未知 id 0（等长单字节）
+        state.armed = false;
+        state.tampered += 1;
+      }
+      return out;
+    },
+  };
+  return { wrapped, state };
+}
+
+function stagevStatusCorruptor(apiRef) {
+  const state = { armed: false };
+  const wrapped = {
+    memory: apiRef.memory,
+    alloc: (...args) => apiRef.alloc(...args),
+    result_ptr: () => apiRef.result_ptr(),
+    kernel_step: (pointer, length) => {
+      const out = apiRef.kernel_step(pointer, length);
+      if (state.armed) {
+        const view = new Uint8Array(apiRef.memory.buffer, apiRef.result_ptr(), out);
+        if (view[6] === 0) view[6] = 2;
+      }
+      return out;
+    },
+  };
+  return { wrapped, state };
+}
+
+test('Stage V R5 直断言：篡改稀疏 Delta 首个 changed box id 抛 V2_DECODE_INVARIANT，且 structured 错误不落 fallbackCount', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  const viewport = { width: 800, height: 600 };
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map(String).join(' '));
+  try {
+    const corruptor = stagevOutputCorruptor(api, 'delta');
+    const kernel = createWasmKernel(corruptor.wrapped);
+    const tree = buildHudTree();
+    const initial = buildRequest(tree.body, viewport, measureOptions);
+    const first = kernel.layout({ ...initial, tree: 'stagev_delta_changed_box' });
+    assert.ok(first && Array.isArray(first.nodes), '初始 Full 正常');
+    tree.num.style = { ...tree.num.style, marginTop: '12px' };
+    const next = buildRequest(tree.body, viewport, measureOptions);
+    corruptor.state.armed = true;
+    const detail = {};
+    let returned = false;
+    let caught = null;
+    try {
+      kernel.layoutDelta({
+        tree: 'stagev_delta_changed_box', viewport, reset: false, remove: [], upsert: next.nodes,
+      }, detail);
+      returned = true;
+    } catch (error) { caught = error; }
+    assert.equal(corruptor.state.tampered, 1, '必须真实篡改首个 changed box id');
+    assert.equal(returned, false, '损坏帧不得返回旧响应');
+    assert.ok(caught, '损坏 changed box id 必须抛结构化错误');
+    assert.equal(caught.kind, 'decode_invariant');
+    assert.equal(caught.code, 'V2_DECODE_INVARIANT');
+    assert.equal(caught.needsFullRebuild, true);
+    const probe = globalThis.__typoraKernelV2Probe;
+    assert.equal(probe.decodeErrors, 1, 'decodeErrors 精确 +1');
+    assert.equal(probe.fallbackCount, 0, 'needsFullRebuild 不得被 catch 吞成 fallbackCount');
+    assert.equal(detail.decodeErrors, 1);
+    assert.equal(typeof detail.materializeMs, 'number', '错误帧也须记录 materializeMs');
+    assert.equal(detail.fallbackCount, undefined, 'structured 错误不写 fallbackCount');
+    assert.equal(warnings.length, 0, 'structured 错误不得走 logStepFailure');
+  } finally {
+    console.warn = originalWarn;
+    resetGlobals();
+  }
+});
+
+test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加 fallbackCount，普通错误才计数并 warn', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  const viewport = { width: 800, height: 600 };
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map(String).join(' '));
+  try {
+    // ① Full 路径 decode 不变量：layout() catch 必须原样上抛，不累加 fallbackCount、不报 step failure。
+    globalThis.__typoraKernelV2Probe = {};
+    const fullCorruptor = stagevOutputCorruptor(api, 'full');
+    const fullKernel = createWasmKernel(fullCorruptor.wrapped);
+    const fullTree = buildHudTree();
+    const fullRequest = buildRequest(fullTree.body, viewport, measureOptions);
+    fullCorruptor.state.armed = true;
+    const fullDetail = {};
+    let fullReturned = false;
+    let fullCaught = null;
+    try {
+      fullKernel.layout({ ...fullRequest, tree: 'stagev_legacy_full' }, fullDetail);
+      fullReturned = true;
+    } catch (error) { fullCaught = error; }
+    assert.equal(fullCorruptor.state.tampered, 1, 'Full 首个 box id 篡改生效');
+    assert.equal(fullReturned, false);
+    assert.equal(fullCaught && fullCaught.kind, 'decode_invariant');
+    assert.equal(fullCaught && fullCaught.code, 'V2_DECODE_INVARIANT');
+    assert.equal(fullCaught && fullCaught.needsFullRebuild, true);
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0, 'Full needsFullRebuild 不得累加 fallbackCount');
+    assert.equal(fullDetail.fallbackCount, undefined);
+    assert.equal(warnings.length, 0, 'Full structured 错误不得 warn');
+
+    // ② Delta 路径 decode 不变量：layoutDelta() catch 同样不得累加 fallbackCount。
+    globalThis.__typoraKernelV2Probe = {};
+    const deltaCorruptor = stagevOutputCorruptor(api, 'delta');
+    const deltaKernel = createWasmKernel(deltaCorruptor.wrapped);
+    const deltaTree = buildHudTree();
+    const deltaInitial = buildRequest(deltaTree.body, viewport, measureOptions);
+    deltaKernel.layout({ ...deltaInitial, tree: 'stagev_legacy_delta' });
+    deltaTree.num.style = { ...deltaTree.num.style, marginTop: '12px' };
+    const deltaNext = buildRequest(deltaTree.body, viewport, measureOptions);
+    deltaCorruptor.state.armed = true;
+    const deltaDetail = {};
+    let deltaReturned = false;
+    let deltaCaught = null;
+    try {
+      deltaKernel.layoutDelta({
+        tree: 'stagev_legacy_delta', viewport, reset: false, remove: [], upsert: deltaNext.nodes,
+      }, deltaDetail);
+      deltaReturned = true;
+    } catch (error) { deltaCaught = error; }
+    assert.equal(deltaCorruptor.state.tampered, 1, 'Delta 首个 changed box id 篡改生效');
+    assert.equal(deltaReturned, false);
+    assert.equal(deltaCaught && deltaCaught.kind, 'decode_invariant');
+    assert.equal(deltaCaught && deltaCaught.code, 'V2_DECODE_INVARIANT');
+    assert.equal(deltaCaught && deltaCaught.needsFullRebuild, true);
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0, 'Delta needsFullRebuild 不得累加 fallbackCount');
+    assert.equal(deltaDetail.fallbackCount, undefined);
+    assert.equal(warnings.length, 0, 'Delta structured 错误不得 warn');
+
+    // ③ 对照：非 needsFullRebuild 的普通 transport 错误才计入 fallbackCount 并 warn 一次。
+    globalThis.__typoraKernelV2Probe = {};
+    const plainKernel = createWasmKernel({
+      memory: api.memory,
+      alloc: (...args) => api.alloc(...args),
+      result_ptr: () => api.result_ptr(),
+      kernel_step: () => { throw new Error('stagev transport down'); },
+    });
+    const plainTree = buildHudTree();
+    const plainRequest = buildRequest(plainTree.body, viewport, measureOptions);
+    const plainDetail = {};
+    let plainReturned = false;
+    let plainCaught = null;
+    try {
+      plainKernel.layout({ ...plainRequest, tree: 'stagev_legacy_plain' }, plainDetail);
+      plainReturned = true;
+    } catch (error) { plainCaught = error; }
+    assert.equal(plainReturned, false);
+    assert.equal(plainCaught && plainCaught.message, 'stagev transport down');
+    assert.equal(plainCaught && plainCaught.needsFullRebuild, undefined);
+    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 1, '普通错误才累加 fallbackCount');
+    assert.equal(plainDetail.fallbackCount, 1);
+    assert.equal(warnings.length, 1, '普通错误 warn 一次');
+    assert.ok(warnings[0].includes('kernel step failure'), 'warn 文案应为 step failure');
+  } finally {
+    console.warn = originalWarn;
+    resetGlobals();
+  }
+});
+
+test('Stage V R5 状态错误码直断言：Delta 与同帧 Full 重试均 status=2 抛 V2_STATE_INVARIANT', () => {
+  resetGlobals();
+  globalThis.__typoraKernelV2 = true;
+  globalThis.__typoraKernelV2Probe = {};
+  const viewport = { width: 800, height: 600 };
+  try {
+    const corruptor = stagevStatusCorruptor(api);
+    const kernel = createWasmKernel(corruptor.wrapped);
+    const tree = buildHudTree();
+    const initial = buildRequest(tree.body, viewport, measureOptions);
+    kernel.layout({ ...initial, tree: 'stagev_state_delta' });
+    tree.num.style = { ...tree.num.style, marginTop: '12px' };
+    const next = buildRequest(tree.body, viewport, measureOptions);
+    globalThis.__typoraKernelV2Probe = {};
+    corruptor.state.armed = true;
+    let returned = false;
+    let caught = null;
+    try {
+      kernel.layoutDelta({
+        tree: 'stagev_state_delta', viewport, reset: false, remove: [], upsert: next.nodes,
+      });
+      returned = true;
+    } catch (error) { caught = error; }
+    assert.equal(returned, false, '持续 status=2 不得返回响应');
+    assert.ok(caught, '必须抛结构化错误');
+    assert.equal(caught.kind, 'state_invariant');
+    assert.equal(caught.code, 'V2_STATE_INVARIANT');
+    assert.equal(caught.needsFullRebuild, true);
+    const probe = globalThis.__typoraKernelV2Probe;
+    assert.equal(probe.frames, 2, 'Delta 初始帧 + 同帧 Full 重试');
+    assert.equal(probe.delta, 1);
+    assert.equal(probe.full, 1);
+    assert.equal(probe.protocol_error, 2);
+    assert.equal(probe.resync, 1);
+    assert.equal(probe.decodeErrors, 0);
+    assert.equal(probe.fallbackCount, 0, 'state structured 错误不得累加 fallbackCount');
+  } finally {
+    resetGlobals();
+  }
+});
+
+test('Stage V 守卫：JS typed style schema rev 与 Rust 双端口径一致', () => {
+  assert.equal(STYLE_SCHEMA_REV, 2, 'STYLE_SCHEMA_REV 与 Rust v2::STYLE_SCHEMA_REV/TEMPLATE_STYLE_SCHEMA_REV 同步');
 });
