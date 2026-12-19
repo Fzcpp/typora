@@ -21,22 +21,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 建 BFC 的盒不会和自己的子盒合并外边距（CSS 2.1 §8.3.1）。
     /// 少了这一条：`overflow:hidden` 的面板会把子元素的 12px 边距顶到 body 外面。
     pub(super) fn is_bfc_root(&self, index: usize) -> bool {
-        let display = self.display_of(index);
-        let overflow = self.keyword(index, "overflow", "visible");
-        let float_value = self.keyword(index, "float", "none");
-        let position = self.position_of(index);
-        !matches!(overflow, "visible")
-            || float_value != "none"
-            || matches!(position, "absolute" | "fixed")
-            || display.contains("inline-block")
-            || display.contains("inline-flex")
-            || display.contains("inline-grid")
-            || display.contains("inline-table")
-            || display == "flow-root"
-            || display == "table-cell"
-            || display == "flex"
-            || display == "grid"
-            || self.is_flex_or_grid_item(index)
+        self.style_of(index).has_bfc_style() || self.is_flex_or_grid_item(index)
     }
 
 
@@ -50,11 +35,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if border.top > 0.0 || padding.top > 0.0 || !self.nodes.text(index).trim().is_empty() || self.is_bfc_root(index) {
             return margin.top;
         }
-        for kid in self.kids_of(index) {
+        for kid in self.kids_of(index).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
-            if self.display_of(kid).contains("inline") {
+            if self.is_inline_display(kid) {
                 return margin.top;
             }
             return collapse(margin.top, self.escaping_top(kid, containing_width, font_size));
@@ -252,7 +237,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // <button> 作为网格项会被 stretch 到列宽。不加这个判断，模式卡会先被量成
         // 99.15 宽（46 + 12 + 9.15）并把行高算成 113.5，外层再按它定行高——
         // 打砖块与水果忍者的模式卡都因此高 45px。
-        let inline_level = self.display_of(index).starts_with("inline");
+        let inline_level = self.is_inline_start(index);
         // 收缩到内容宽适用于「行内级」以及「不在 flex/grid 容器里的块级」控件；
         // 被父级 stretch 的项（网格/弹性项）由对齐算宽，不能在这里先量一遍内容宽。
         let shrinkable_control = inline_level || !self.is_stretched_item(index);
@@ -335,7 +320,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
 
-        let positioned = self.position_of(index) != "static";
+        let positioned = self.is_positioned(index);
         let abs_base = [
             border_x + border.left,
             border_y + border.top,

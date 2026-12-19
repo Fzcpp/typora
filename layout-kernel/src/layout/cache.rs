@@ -747,7 +747,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         while let Some((node, base, inherited_font)) = stack.pop() {
             let Some(abs_base) = self.padding_boxes.get(node).copied().flatten() else { continue; };
             let font_size = self.effective_fonts.get(node).copied().flatten().unwrap_or(inherited_font);
-            let positioned = self.position_of(node) != "static";
+            let positioned = self.is_positioned(node);
             let child_base = if positioned { Some(abs_base) } else { base };
             let base_for_abs = if positioned { abs_base } else { base.unwrap_or(abs_base) };
             for &kid in self.nodes.children(node) {

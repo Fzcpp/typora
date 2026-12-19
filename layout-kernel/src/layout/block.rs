@@ -140,7 +140,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             pending = 0.0;
             first = false;
         }
-        for kid in self.kids_of(index) {
+        for kid in self.kids_of(index).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
@@ -221,7 +221,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let kid_style = self.style_of(kid);
                 let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
                 let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-                let first_child = self.kids_of(kid).into_iter().find(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k));
+                let first_child = self.kids_of(kid).iter().copied().find(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k));
                 // 有元素子盒（inline-flex/inline-grid/含元素 inline-block）沿用首子盒底边的合成基线；
                 // 纯文本 inline-block 的基线是最后行盒的文本基线，不是底边框（PAT-22）。
                 let mut text_baseline = false;

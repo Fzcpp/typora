@@ -3,6 +3,16 @@ use super::*;
 use super::block::{float_line_insets, FloatBox};
 use super::text::{can_break_between, push_unit};
 
+#[inline]
+fn canonical_valign(raw: &str, fast: bool) -> String {
+    if fast && raw == "baseline" { String::new() } else { raw.to_string() }
+}
+
+#[inline]
+fn valign_text(value: &str, fast: bool) -> &str {
+    if fast && value.is_empty() { "baseline" } else { value }
+}
+
 
 /// ::first-line 下的同一单元的宽度与垂直度量。
 #[derive(Clone)]
@@ -53,11 +63,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 原因（h1 连 layout_box 都没进过）。CSS 的语义是：有块级子盒时容器是块格式化上下文。
     pub(super) fn has_inline_content(&self, index: usize) -> bool {
         let mut saw_inline = false;
-        for kid in self.kids_of(index) {
+        for kid in self.kids_of(index).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
-            if !self.display_of(kid).contains("inline") {
+            if !self.is_inline_display(kid) {
                 return false;
             }
             saw_inline = true;
@@ -88,7 +98,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             margin_left: 0.0,
             margin_right: 0.0,
             margin_top: 0.0,
-            valign: "baseline".to_string(),
+            valign: if crate::layout::LAYOUT_TRIM_FAST { String::new() } else { "baseline".to_string() },
             line_metrics: None,
             run: None,
             start: 0,
@@ -198,20 +208,29 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         };
         let mut line_metrics = line_metrics;
-        let mut valign = kid_style.keyword("verticalAlign", "baseline").to_string();
+        let mut valign = canonical_valign(kid_style.keyword("verticalAlign", "baseline"), crate::layout::LAYOUT_TRIM_FAST);
         // 嵌套行内扁平化（单子情形）：display:inline 包装本身不建行盒（CSS 行内盒扁平化），
         // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
         // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
         // 在这里按 span 自己的小行盒排会整体偏低一截。
         if self.display_of(kid) == "inline" && self.nodes.text(kid).trim().is_empty() {
-            let kids: Vec<usize> = self.kids_of(kid).into_iter()
-                .filter(|k| !self.is_display_none(*k) && !self.is_out_of_flow(*k))
-                .collect();
-            if kids.len() == 1 && self.display_of(kids[0]).contains("inline") {
-                let inner = self.inline_element_item(kids[0], cw, ch, font_size, base);
-                border_ascent = kid_border.top + kid_padding.top + inner.ascent;
-                valign = inner.valign;
-                line_metrics = None;
+            let mut only_kid: Option<usize> = None;
+            let mut inline_kid_count = 0usize;
+            for candidate in self.kids_of(kid).iter().copied() {
+                if self.is_display_none(candidate) || self.is_out_of_flow(candidate) { continue; }
+                inline_kid_count += 1;
+                if inline_kid_count > 1 { break; }
+                only_kid = Some(candidate);
+            }
+            if inline_kid_count == 1 {
+                if let Some(inner_kid) = only_kid {
+                    if self.is_inline_display(inner_kid) {
+                        let inner = self.inline_element_item(inner_kid, cw, ch, font_size, base);
+                        border_ascent = kid_border.top + kid_padding.top + inner.ascent;
+                        valign = inner.valign;
+                        line_metrics = None;
+                    }
+                }
             }
         }
         InlineItem {
@@ -453,12 +472,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let nowrap = white_space.contains("nowrap") || white_space == "pre";
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
         let rtl = self.keyword(index, "direction", "ltr") == "rtl";
-        let align = match self.keyword(index, "textAlign", "start") {
-            "start" => if rtl { "right".to_string() } else { "left".to_string() },
-            "end" => if rtl { "left".to_string() } else { "right".to_string() },
-            // Blink 给 <caption> 的 UA 值是内部关键字 -webkit-center，计算样式原样带出。
-            "-webkit-center" => "center".to_string(),
-            other => other.to_string(),
+        let align_owned: String;
+        let align: &str = if crate::layout::LAYOUT_TRIM_FAST {
+            match self.keyword(index, "textAlign", "start") {
+                "start" => if rtl { "right" } else { "left" },
+                "end" => if rtl { "left" } else { "right" },
+                // Blink 给 <caption> 的 UA 值是内部关键字 -webkit-center，计算样式原样带出。
+                "-webkit-center" => "center",
+                other => other,
+            }
+        } else {
+            align_owned = match self.keyword(index, "textAlign", "start") {
+                "start" => if rtl { "right".to_string() } else { "left".to_string() },
+                "end" => if rtl { "left".to_string() } else { "right".to_string() },
+                "-webkit-center" => "center".to_string(),
+                other => other.to_string(),
+            };
+            align_owned.as_str()
         };
         let indent = self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0);
         let x_height = match self.nodes.text_metrics(index) {
@@ -555,7 +585,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                             continue;
                         }
-                        if !self.display_of(kid).contains("inline") {
+                        if !self.is_inline_display(kid) {
                             continue;
                         }
                         // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
@@ -575,14 +605,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 item.run = Some(0);
                 items.push(item);
             }
-            for kid in self.kids_of(index) {
+            for kid in self.kids_of(index).iter().copied() {
                 if text_only {
                     break;
                 }
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                     continue;
                 }
-                if !self.display_of(kid).contains("inline") {
+                if !self.is_inline_display(kid) {
                     continue;
                 }
                 let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
@@ -630,7 +660,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut group_descent = first_descent;
         let note_vertical = |item: &InlineItem, item_ascent: f32, item_descent: f32, ascent: &mut f32, descent: &mut f32| {
             let height = item_ascent + item_descent;
-            match item.valign.as_str() {
+            match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
                 "middle" => {
                     let above = height / 2.0 + x_height / 2.0;
                     *ascent = ascent.max(above);
@@ -720,7 +750,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let item = &items[*slot];
                 let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
                 let height = item_ascent + item_descent;
-                match item.valign.as_str() {
+                match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
                     "middle" => {
                         let above = height / 2.0 + x_height / 2.0;
                         ascent = ascent.max(above);
@@ -742,7 +772,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if height <= line_height + 0.01 {
                     continue;
                 }
-                match item.valign.as_str() {
+                match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
                     "top" | "text-top" => descent = descent.max(height - ascent),
                     "bottom" | "text-bottom" => ascent = ascent.max(height - descent),
                     _ => {}
@@ -762,7 +792,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     visible += item.margin_left + width_for(item, is_first_line) + item.margin_right;
                 }
             }
-            let aligned = match align.as_str() {
+            let aligned = match align {
                 "center" => ((line_limit - visible) / 2.0).max(0.0),
                 "right" | "end" => (line_limit - visible).max(0.0),
                 _ => 0.0,
@@ -783,7 +813,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 cursor += item.margin_left;
                 if let Some(kid) = item.index {
                     let height = item.ascent + item.descent;
-                    let offset = match item.valign.as_str() {
+                    let offset = match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
                         "middle" => ascent - (height / 2.0 + x_height / 2.0),
                         "top" | "text-top" => 0.0,
                         "bottom" | "text-bottom" => line_height - height,
@@ -926,7 +956,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                         continue;
                     }
-                    if !self.display_of(kid).contains("inline") {
+                    if !self.is_inline_display(kid) {
                         flush_run(&mut widest, &mut run_full, &mut run_entries, &mut run_single_text);
                         continue;
                     }
@@ -945,5 +975,21 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         flush_run(&mut widest, &mut run_full, &mut run_entries, &mut run_single_text);
         if saw_inline_entry { Some(widest.max(0.0)) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_valign_fast_matches_slow_semantics() {
+        for raw in ["baseline", "middle", "top", "text-top", "bottom", "text-bottom", "sub", "super"] {
+            let fast = canonical_valign(raw, true);
+            let slow = canonical_valign(raw, false);
+            assert_eq!(valign_text(&fast, true), valign_text(&slow, false), "{raw}");
+            if raw == "baseline" { assert!(fast.is_empty(), "baseline sentinel must not allocate"); }
+            else { assert_eq!(fast, raw); }
+        }
     }
 }

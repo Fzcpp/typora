@@ -158,7 +158,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     count += 1;
                 }
             } else {
-                for kid in self.kids_of(index) {
+                for kid in self.kids_of(index).iter().copied() {
                     if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
                     let kid_style = self.style_of(kid);
                     let kid_font = self.font_size_of(kid, font_size);
@@ -206,7 +206,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if let Some(metrics) = self.nodes.text_metrics(index) {
                 widest = widest.max(metrics.width);
             }
-            for kid in self.kids_of(index) {
+            for kid in self.kids_of(index).iter().copied() {
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
                 let kid_style = self.style_of(kid);
                 let kid_font = self.font_size_of(kid, font_size);
@@ -234,7 +234,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 widest = widest.max(text_min_content_width(*width, *trim_width, text.as_deref(), advances.as_deref(), nowrap, preserve));
             }
         }
-        for kid in self.kids_of(index) {
+        for kid in self.kids_of(index).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
@@ -367,7 +367,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 return total;
             }
-            for kid in self.kids_of(index) {
+            for kid in self.kids_of(index).iter().copied() {
                 if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                     continue;
                 }
@@ -390,7 +390,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else if let Some(metrics) = self.nodes.text_metrics(index) {
             widest = widest.max(metrics.width);
         }
-        for kid in self.kids_of(index) {
+        for kid in self.kids_of(index).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }

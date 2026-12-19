@@ -26,7 +26,7 @@ pub(super) struct TableGrid {
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     pub(super) fn is_table_container(&self, index: usize) -> bool {
-        matches!(self.display_of(index), "table" | "inline-table")
+        self.style_of(index).is_table_container()
     }
 
 
@@ -154,7 +154,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         caps_top: &mut Vec<usize>,
         caps_bottom: &mut Vec<usize>,
     ) {
-        for kid in self.kids_of(parent) {
+        for kid in self.kids_of(parent).iter().copied() {
             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
                 continue;
             }
@@ -174,7 +174,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 "table-row" => {
                     let mut cells = Vec::new();
-                    for cell in self.kids_of(kid) {
+                    for cell in self.kids_of(kid).iter().copied() {
                         if self.is_display_none(cell) || self.is_out_of_flow(cell) {
                             continue;
                         }
