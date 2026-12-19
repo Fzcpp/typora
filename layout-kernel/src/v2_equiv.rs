@@ -2,15 +2,15 @@
 //!
 //! 目标接口见 `layout-kernel/docs/v2-protocol.md` §9：
 //! - FullOracle：累计完整树 → `layout::run_nodes` 全量结果；
-//! - DeltaDriver：初始全量 + 增量操作（v2 将接二进制 `kernel_step`；当前骨架复用现有
-//!   `apply_delta` + `run_nodes` 会话增量路径，证明 v1 增量输入与全量输入逐盒等价）；
+//! - DeltaDriver：初始全量 + 增量操作（本地测试 helper 复现旧会话合并语义 +
+//!   `layout::run_nodes`，保留 native oracle 10 例回归；不进入 wasm cdylib）；
 //! - ExactComparator：路径集合、rect/content、lines 全部按 f32 bit 与整数精确比较。
 //!
 //! 10 例确定性变异覆盖：宽/高、盒模型边、flex row/column、grid 三列、隐藏子项、
 //! 文本度量变化、插入子项、删除子项+兄弟重排。
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::input::{InlineEntry, Node, Response, Viewport};
 
@@ -84,6 +84,142 @@ fn spawned_leaf() -> Node {
         "path": "body/box/leaf4", "parent": "body/box", "tag": "div", "orderIndex": 3,
         "style": { "display": "block", "width": "80px", "height": "24px", "marginTop": "2px", "marginBottom": "2px" }
     })).expect("spawned leaf")
+}
+
+fn ordered_nodes_owned(map: HashMap<String, Node>) -> Vec<Node> {
+    let mut order: Vec<String> = Vec::with_capacity(map.len());
+    {
+        let mut children: HashMap<Option<&str>, Vec<&Node>> = HashMap::new();
+        for node in map.values() {
+            children.entry(node.parent.as_deref()).or_default().push(node);
+        }
+        for kids in children.values_mut() {
+            kids.sort_by(|a, b| a.order_index.cmp(&b.order_index).then_with(|| a.path.cmp(&b.path)));
+        }
+        fn walk<'a>(
+            children: &HashMap<Option<&'a str>, Vec<&'a Node>>,
+            parent: Option<&'a str>,
+            out: &mut Vec<String>,
+        ) {
+            if let Some(kids) = children.get(&parent) {
+                for kid in kids {
+                    out.push(kid.path.clone());
+                    walk(children, Some(kid.path.as_str()), out);
+                }
+            }
+        }
+        walk(&children, None, &mut order);
+        if order.len() < map.len() {
+            let placed: HashSet<&str> = order.iter().map(|path| path.as_str()).collect();
+            let mut rest: Vec<&str> = map
+                .values()
+                .filter(|node| !placed.contains(node.path.as_str()))
+                .map(|node| node.path.as_str())
+                .collect();
+            rest.sort_unstable();
+            for path in rest {
+                order.push(path.to_string());
+            }
+        }
+    }
+    let mut map = map;
+    let mut ordered = Vec::with_capacity(order.len());
+    for path in order {
+        if let Some(node) = map.remove(&path) {
+            ordered.push(node);
+        }
+    }
+    ordered
+}
+
+fn is_deterministic_preorder(nodes: &[Node]) -> bool {
+    if nodes.is_empty() {
+        return true;
+    }
+    let mut path_index: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        if path_index.insert(node.path.as_str(), index).is_some() {
+            return false;
+        }
+    }
+    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        children.entry(node.parent.as_deref()).or_default().push(index);
+    }
+    for kids in children.values_mut() {
+        kids.sort_by(|a, b| {
+            nodes[*a].order_index.cmp(&nodes[*b].order_index)
+                .then_with(|| nodes[*a].path.cmp(&nodes[*b].path))
+        });
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    if let Some(roots) = children.get(&None) {
+        stack.extend(roots.iter().rev().copied());
+    }
+    let mut cursor = 0usize;
+    while let Some(index) = stack.pop() {
+        if index != cursor {
+            return false;
+        }
+        cursor += 1;
+        if let Some(kids) = children.get(&Some(nodes[index].path.as_str())) {
+            stack.extend(kids.iter().rev().copied());
+        }
+    }
+    cursor == nodes.len()
+}
+
+fn apply_delta(nodes: &mut Vec<Node>, reset: bool, remove: &[String], upsert: Vec<Node>) {
+    if reset {
+        nodes.clear();
+        if upsert.is_empty() {
+            return;
+        }
+        if is_deterministic_preorder(&upsert) {
+            *nodes = upsert;
+            return;
+        }
+        let mut map: HashMap<String, Node> = HashMap::with_capacity(upsert.len());
+        for node in upsert {
+            map.insert(node.path.clone(), node);
+        }
+        *nodes = ordered_nodes_owned(map);
+        return;
+    }
+    if !remove.is_empty() {
+        let specs: Vec<(String, String, String)> = remove
+            .iter()
+            .map(|path| (path.clone(), format!("{path}/"), format!("{path}::")))
+            .collect();
+        nodes.retain(|node| !specs.iter().any(|(exact, slash, colon)| {
+            node.path == *exact || node.path.starts_with(slash) || node.path.starts_with(colon)
+        }));
+    }
+    if upsert.is_empty() {
+        return;
+    }
+    let mut indices = Vec::with_capacity(upsert.len());
+    let mut in_place = true;
+    for node in &upsert {
+        match nodes.iter().position(|existing| existing.path == node.path) {
+            Some(index) if nodes[index].parent == node.parent && nodes[index].order_index == node.order_index => indices.push(index),
+            _ => { in_place = false; break; }
+        }
+    }
+    if in_place {
+        for (node, index) in upsert.into_iter().zip(indices) {
+            nodes[index] = node;
+        }
+        return;
+    }
+    let mut map: HashMap<String, Node> = nodes
+        .drain(..)
+        .map(|node| (node.path.clone(), node))
+        .collect();
+    for node in upsert {
+        map.insert(node.path.clone(), node);
+    }
+    *nodes = ordered_nodes_owned(map);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -208,7 +344,7 @@ fn apply_mutation(scene: &mut Scene, m: Mutation) -> Effect {
 
 fn ordered(scene: &Scene) -> Vec<Node> {
     let map: HashMap<String, Node> = scene.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    crate::ordered_nodes_owned(map)
+    ordered_nodes_owned(map)
 }
 
 fn snapshot_key(resp: &Response, path: &str) -> Option<String> {
@@ -246,7 +382,7 @@ fn run_case(mutation: Mutation) {
 
     let effect = apply_mutation(&mut state, mutation);
     let upsert: Vec<Node> = effect.upsert.iter().map(|p| state.get(p).unwrap_or_else(|| panic!("missing upsert {p}")).clone()).collect();
-    crate::apply_delta(&mut delta_nodes, false, &effect.remove, upsert);
+    apply_delta(&mut delta_nodes, false, &effect.remove, upsert);
     let full = crate::layout::run_nodes(&viewport, &ordered(&state));
     let delta = crate::layout::run_nodes(&viewport, &delta_nodes);
     assert_equivalent(&full, &delta, mutation_name(mutation));
