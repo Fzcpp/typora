@@ -2593,3 +2593,89 @@ test('E1：ByteWriter 预分配/复用/finishView 与 __typoraDisableByteWriterP
     resetGlobals();
   }
 });
+test('E2：ByteWriter 快写开关 wire 逐字节一致，覆盖多字节 varint/UTF8/f64/f32 与 op 矩阵', async () => {
+  const VP = { width: 390, height: 844 };
+  const makeNodes = () => {
+    const nodes = [{
+      path: 'body', parent: null, tag: 'body', orderIndex: 0,
+      style: { display: 'block', width: '390px', height: '844px', opacity: 0.5, myNum: 12345.6789, myBool: true, myNull: null, myText: '中文😀' },
+      text: '' ,
+    }];
+    for (let i = 0; i < 140; i += 1) {
+      nodes.push({
+        path: 'body/div[' + (i + 1) + ']', parent: 'body', tag: i % 3 === 0 ? 'span' : 'div', orderIndex: i + 1,
+        style: {
+          display: 'block', width: (100 + (i % 17)) + 'px', height: '20px', fontSize: '14px', lineHeight: '20px',
+          marginTop: (i % 5) + 'px', opacity: (i % 10) / 10, myBool: i % 2 === 0, myNull: null, myNum: i * 1.25,
+          myText: '值-' + i + '-文😀-' + 'x'.repeat(i % 40),
+          ['extra' + (i % 7)]: 'unicode-中文-😀-' + 'y'.repeat(150),
+        },
+        text: i % 4 === 0 ? '' : ('文本😀' + i + '-') .repeat(i % 3 === 0 ? 45 : 1),
+        intrinsic: i % 11 === 0 ? [i * 0.3333333, -(i % 7) * 0.25] : undefined,
+        firstLine: i % 13 === 0 ? { style: { fontSize: '16px', color: 'red' }, fontMetrics: { ascent: 12, descent: 4, strutAscent: 14, normalLineHeight: 20, lineAscent: 12, lineBoxHeight: 20, primaryNormalLineHeight: 22, primaryLineAscent: 13 } } : undefined,
+      });
+    }
+    return nodes;
+  };
+  const run = async (disabledFast) => {
+    resetGlobals();
+    if (disabledFast) globalThis.__typoraDisableByteWriterFastPath = true;
+    else delete globalThis.__typoraDisableByteWriterFastPath;
+    delete globalThis.__typoraDisableByteWriterPrealloc;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const details = [];
+    const d0 = {};
+    details.push(d0);
+    kernel.layout({ tree: 'e2_writer', viewport: VP, nodes: makeNodes() }, d0);
+    const next = makeNodes();
+    next[1].style = { ...next[1].style, marginTop: '9px', extraX: '新值😀'.repeat(30) };
+    next[2].text = 'changed-text😀'.repeat(20);
+    next[3].orderIndex = 139;
+    next.splice(4, 0, { path: 'body/div[200]', parent: 'body', tag: 'div', orderIndex: 5, style: { display: 'block', width: '55px', height: '10px', opacity: 0.25 }, text: 'inserted' });
+    const d1 = {};
+    details.push(d1);
+    kernel.layoutDelta({ tree: 'e2_writer', viewport: VP, reset: false, remove: [], upsert: next }, d1);
+    const reduced = next.filter((node) => node.path !== 'body/div[5]' && node.path !== 'body/div[6]');
+    for (const node of reduced) if (node.path === 'body/div[1]') node.style = { ...node.style, opacity: 0.75, myNum: -98765.4321 };
+    const d2 = {};
+    details.push(d2);
+    kernel.layoutDelta({ tree: 'e2_writer', viewport: VP, reset: false, remove: ['body/div[5]', 'body/div[6]'], upsert: reduced }, d2);
+    const d3 = {};
+    details.push(d3);
+    kernel.layoutDelta({ tree: 'e2_writer', viewport: { width: 400, height: 844 }, reset: false, remove: [], upsert: reduced }, d3);
+    return { frames, details };
+  };
+  try {
+    const disabled = await run(true);
+    const enabled = await run(false);
+    assert.equal(enabled.frames.length, disabled.frames.length, '帧数一致');
+    assert.ok(enabled.frames.length >= 4);
+    for (let index = 0; index < enabled.frames.length; index += 1) {
+      assert.ok(enabled.frames[index].input.equals(disabled.frames[index].input), 'E2 输入帧 ' + index + ' 逐字节一致');
+      assert.ok(enabled.frames[index].output.equals(disabled.frames[index].output), 'E2 输出帧 ' + index + ' 逐字节一致');
+    }
+    const sum = (details, field) => details.reduce((total, detail) => total + (Number(detail[field]) || 0), 0);
+    assert.ok(sum(enabled.details, 'byteWriterFastPathFinishes') >= enabled.frames.length, '快写路径确实执行');
+    assert.equal(sum(disabled.details, 'byteWriterFastPathFinishes'), 0, '回退开关禁用快写');
+  } finally {
+    delete globalThis.__typoraDisableByteWriterFastPath;
+    delete globalThis.__typoraDisableByteWriterPrealloc;
+    resetGlobals();
+  }
+});
