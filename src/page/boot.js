@@ -898,6 +898,7 @@ export async function startTypora(options = {}) {
   let lastLayoutSources = '';
   let lastLayoutDeltaScoped = false;
   let lastLayoutSkipRootSource = false;
+  let pendingHandComposite = null;
   const layoutLabel = (node) => {
     if (!node) return 'root';
     const tag = String(node.tagName || node.tag || '?').toLowerCase();
@@ -922,6 +923,50 @@ export async function startTypora(options = {}) {
     return typeof observer.pendingCount === 'function' ? observer.pendingCount(root) : 0;
   };
   const pendingV2MetricsRemeasure = () => observerV2Active() && v2MetricsRevision.pendingFullRemeasure === true;
+  // Active-C：从本帧 structure 失效记录定位显式结构父集与其唯一 absolute/fixed 容器 scope；
+  // 仅作为新事务分支候选，scene 侧全部条件不满足时仍回退既有 detached 守卫。
+  const deriveHandCompositeCandidate = (records) => {
+    if (globalThis.__typoraDisableHandCompositeRefresh === true) return null;
+    if (!Array.isArray(records) || !records.length) return null;
+    const structuralParents = new Set();
+    let structureCount = 0;
+    for (const record of records) {
+      if (!record || record.kind !== "structure") continue;
+      structureCount += 1;
+      const parent = record.parent || record.node;
+      if (!parent || parent.nodeType !== 1) continue;
+      let attached = parent;
+      while (attached && attached !== root) attached = attached.parentElement;
+      if (attached !== root) continue;
+      structuralParents.add(parent);
+    }
+    if (!structureCount || !structuralParents.size) return null;
+    const topParents = [];
+    for (const parent of structuralParents) {
+      let ancestor = parent.parentElement;
+      let covered = false;
+      while (ancestor && ancestor !== root) {
+        if (structuralParents.has(ancestor)) { covered = true; break; }
+        ancestor = ancestor.parentElement;
+      }
+      if (!covered) topParents.push(parent);
+    }
+    if (!topParents.length) return null;
+    let scope = null;
+    for (const parent of topParents) {
+      let found = null;
+      for (let cursor = parent; cursor && cursor !== root; cursor = cursor.parentElement) {
+        const style = compat.layoutStyleOf(cursor);
+        const position = String(style && style.position || "").trim().toLowerCase();
+        if (position === "absolute" || position === "fixed") { found = cursor; break; }
+      }
+      if (!found) return null;
+      if (!scope) scope = found;
+      else if (scope !== found) return null;
+    }
+    if (!scope || scope === root) return null;
+    return { scope, parents: topParents };
+  };
   const runPendingLayout = (force) => {
     const observerPending = pendingObserverInvalidations();
     const metricsRemeasure = pendingV2MetricsRemeasure();
@@ -932,6 +977,7 @@ export async function startTypora(options = {}) {
     lastLayoutDeltaScoped = false;
     lastLayoutSkipRootSource = false;
     if (force) {
+      pendingHandComposite = null;
       compat.layout(root, viewport);
       lastLayoutScopes = null;
       lastLayoutSourceNodes = null;
@@ -943,6 +989,9 @@ export async function startTypora(options = {}) {
       // R1：先用与 v1 scoped 相同的 layoutPlan 求外围 scope；开关关闭或 plan 不可局部化时
       // scopes=null，scene 仍走现状 fullCollect。
       let deltaScopes = null;
+      const pendingInv = compat.TreeMutationObserver && typeof compat.TreeMutationObserver.peekInvalidations === "function"
+        ? compat.TreeMutationObserver.peekInvalidations(root) : null;
+      const handCandidate = deriveHandCompositeCandidate(pendingInv);
       const deltaPlanInfo = planV2DeltaLayoutScopes(root, viewport, compat.layoutPlan);
       if (deltaPlanInfo) {
         deltaScopes = deltaPlanInfo.scopes;
@@ -955,6 +1004,14 @@ export async function startTypora(options = {}) {
       lastLayoutKind = 'delta';
       lastLayoutWho = layoutLabel(root);
       lastLayoutSources = '';
+      if (handCandidate) {
+        if (!pendingHandComposite) pendingHandComposite = { scope: handCandidate.scope, parents: new Set(handCandidate.parents) };
+        else if (!pendingHandComposite.conflict && pendingHandComposite.scope === handCandidate.scope) {
+          for (const parent of handCandidate.parents) pendingHandComposite.parents.add(parent);
+        } else {
+          pendingHandComposite = { conflict: true };
+        }
+      }
     } else {
       const plan = compat.layoutPlan(root, viewport);
       lastLayoutSources = (plan.sources || []).slice(0, 12).join(',');
@@ -1350,7 +1407,11 @@ export async function startTypora(options = {}) {
         layoutDirty,
         layoutScopes: lastLayoutScopes,
         layoutSourceNodes: layoutDirty ? lastLayoutSourceNodes : null,
-        layoutDeltaScoped: layoutDirty && lastLayoutKind === 'delta' && lastLayoutDeltaScoped === true
+        layoutDeltaScoped: layoutDirty && lastLayoutKind === 'delta' && lastLayoutDeltaScoped === true,
+        handComposite: globalThis.__typoraDisableHandCompositeRefresh === true ? null
+          : (pendingHandComposite && !pendingHandComposite.conflict
+            ? { scope: pendingHandComposite.scope, parents: Array.from(pendingHandComposite.parents) }
+            : null)
       });
       renderer.gpuEnd();
       // 诊断字段：tools/frame-budget 与性能排查用，不影响绘制。
@@ -1435,6 +1496,7 @@ export async function startTypora(options = {}) {
       }
       lastSyncLayout = null;
       lastLayoutScopes = null;
+      pendingHandComposite = null;
       lastLayoutKind = 'none';
       lastLayoutWho = '';
       lastLayoutSources = '';

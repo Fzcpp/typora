@@ -1757,3 +1757,376 @@ test("Active-B 样式/歧义负例：parent/祖先 style 变化、rootExternalSt
     assert.deepEqual(offView, oracle.view, "开关置位回退结果与 fullCollect oracle 一致");
   }
 });
+
+// ---------------------------------------------------------------------------
+// Active-C：手牌复合结构事务局部化（__typoraDisableHandCompositeRefresh 回退现有全量路径）
+// ---------------------------------------------------------------------------
+function detachDomChild(parent, child) {
+  const ki = parent._children ? parent._children.indexOf(child) : -1;
+  if (ki >= 0) parent._children.splice(ki, 1);
+  const ci = parent.childNodes ? parent.childNodes.indexOf(child) : -1;
+  if (ci >= 0) parent.childNodes.splice(ci, 1);
+  child.parentElement = null;
+}
+function addCardSubtree(h, parent, options = {}) {
+  const cardLayout = options.layout || { x: 60, y: 56, w: 30, h: 14 };
+  const card = addBatchElement(h, parent, {
+    tag: "BUTTON", className: options.className || "card hand-card",
+    layout: cardLayout,
+    style: { position: "relative", backgroundColor: "rgb(50, 60, 70)", ...(options.style || {}) },
+    at: options.at
+  });
+  if (options.textPass) {
+    addOwnTextLine(h, card, options.ownText || "PT");
+    addBatchElement(h, card, {
+      tag: "SPAN", layout: { x: cardLayout.x + 2, y: cardLayout.y + 2, w: 8, h: 8 },
+      style: { position: "relative", zIndex: -1, backgroundColor: "rgb(5, 6, 7)" }
+    });
+    return card;
+  }
+  addBatchElement(h, card, { tag: "SPAN", className: "cost", text: options.cost || "1", layout: { x: cardLayout.x + 1, y: cardLayout.y + 1, w: 7, h: 7 }, style: { position: "absolute", backgroundColor: "rgb(70, 80, 90)" } });
+  const art = addBatchElement(h, card, { tag: "SPAN", className: "art", layout: { x: cardLayout.x + 2, y: cardLayout.y + 8, w: 9, h: 5 }, style: { position: "absolute", backgroundColor: "rgb(80, 90, 100)" } });
+  addBatchElement(h, art, { tag: "IMG", layout: { x: cardLayout.x + 2, y: cardLayout.y + 8, w: 9, h: 5 }, style: { backgroundColor: "rgb(90, 100, 110)" } });
+  addBatchElement(h, card, { tag: "SPAN", className: "name", text: options.name || "CARD", layout: { x: cardLayout.x + 10, y: cardLayout.y + 1, w: 18, h: 7 }, style: { position: "absolute", backgroundColor: "rgb(100, 110, 120)" } });
+  return card;
+}
+function makeHandScene(sceneOpts = {}) {
+  const h = makeHarness();
+  h.bottom = addBatchElement(h, h.scope, {
+    layout: { x: 20, y: 44, w: 160, h: 30 },
+    style: { position: "absolute", transform: "translateX(-50%)", backgroundColor: "rgb(15, 25, 35)" }
+  });
+  h.elixirRow = addBatchElement(h, h.bottom, { layout: { x: 22, y: 44, w: 140, h: 8 }, style: { backgroundColor: "rgb(20, 30, 40)" } });
+  h.elixirCount = addBatchElement(h, h.elixirRow, { tag: "B", text: "5", layout: { x: 24, y: 44, w: 8, h: 8 }, style: { backgroundColor: "rgb(30, 40, 50)" } });
+  h.bar = addBatchElement(h, h.elixirRow, { tag: "I", layout: { x: 40, y: 45, w: 60, h: 6 }, style: { backgroundColor: "rgb(35, 45, 55)" } });
+  h.barSpan = addBatchElement(h, h.bar, { tag: "SPAN", layout: { x: 40, y: 45, w: 30, h: 6 }, style: { backgroundColor: "rgb(40, 50, 60)" } });
+  h.handRow = addBatchElement(h, h.bottom, { layout: { x: 22, y: 54, w: 150, h: 18 }, style: { backgroundColor: "rgb(25, 35, 45)" } });
+  h.nextWrap = addBatchElement(h, h.handRow, { layout: { x: 22, y: 54, w: 30, h: 18 }, style: { backgroundColor: "rgb(26, 36, 46)" } });
+  h.nextCard = addBatchElement(h, h.nextWrap, { layout: { x: 22, y: 56, w: 26, h: 12 }, style: { backgroundColor: "rgb(27, 37, 47)" } });
+  h.hand = addBatchElement(h, h.handRow, { layout: { x: 56, y: 54, w: 110, h: 18 }, style: { backgroundColor: "rgb(28, 38, 48)" } });
+  h.deployHint = addBatchElement(h, h.bottom, {
+    tag: "DIV", className: "deploy-hint", layout: { x: 50, y: 68, w: 100, h: 6 },
+    style: { position: sceneOpts.deployStatic ? "static" : "absolute", transform: sceneOpts.deployStatic ? "none" : "translateX(-50%)", backgroundColor: "rgb(220, 180, 50)" }
+  });
+  h.hintB = addBatchElement(h, h.deployHint, { tag: "B", text: "GO", layout: { x: 52, y: 68, w: 30, h: 6 }, style: { backgroundColor: "rgb(200, 200, 200)" } });
+  h.hintSpan = addBatchElement(h, h.deployHint, { tag: "SPAN", text: "HERE", layout: { x: 86, y: 68, w: 40, h: 6 }, style: { backgroundColor: "rgb(210, 210, 210)" } });
+  if (sceneOpts.extraHint) {
+    h.extraHint = addBatchElement(h, h.bottom, {
+      tag: "DIV", className: "extra-hint", layout: { x: 142, y: 69, w: 34, h: 6 },
+      style: { position: "absolute", transform: "translateX(-50%)", backgroundColor: "rgb(180, 120, 40)" }
+    });
+    h.extraHintChild = addBatchElement(h, h.extraHint, { tag: "B", text: "EX", layout: { x: 144, y: 69, w: 18, h: 6 }, style: { backgroundColor: "rgb(190, 130, 50)" } });
+  }
+  addCardSubtree(h, h.nextCard, { layout: { x: 23, y: 57, w: 22, h: 10 }, name: "NEXT", cost: "2" });
+  addCardSubtree(h, h.hand, { layout: { x: 58, y: 56, w: 40, h: 14 }, name: "ONE", cost: "3" });
+  addCardSubtree(h, h.hand, { layout: { x: 100, y: 56, w: 40, h: 14 }, name: "TWO", cost: "4" });
+  warmSteady(h, [h.active]);
+  return h;
+}
+function applyHandCompositeFrame(h, opts = {}) {
+  for (const kid of [...h.hand._children]) detachDomChild(h.hand, kid);
+  for (const kid of [...h.nextCard._children]) detachDomChild(h.nextCard, kid);
+  const newCards = [];
+  const handCount = opts.newHandCount == null ? 2 : opts.newHandCount;
+  for (let i = 0; i < handCount; i += 1) {
+    const x = 58 + i * 42;
+    newCards.push(addCardSubtree(h, h.hand, {
+      layout: { x, y: 56, w: 40, h: 14 }, name: "NEW" + (i + 1), cost: String(i + 1),
+      textPass: opts.textPass === true && i === 0
+    }));
+  }
+  newCards.push(addCardSubtree(h, h.nextCard, { layout: { x: 23, y: 57, w: 22, h: 10 }, name: "NXT", cost: "5" }));
+  h.newCards = newCards;
+  h.elixirCount.layout = { x: 24, y: 44, w: opts.elixirWidth == null ? 14 : opts.elixirWidth, h: 8 };
+  if (h.elixirCount._textNode) h.elixirCount._textNode.textContent = "10";
+  h.elixirCount.lines = [{ start: 0, end: 2, text: "10", x: 24, baseline: 52, width: 16 }];
+  setNodeStyle(h, h.barSpan, { backgroundColor: "rgb(55, 65, 75)" });
+  if (opts.hideDeployHint !== false) {
+    if (opts.deployPosition) setNodeStyle(h, h.deployHint, { position: opts.deployPosition });
+    setNodeStyle(h, h.deployHint, { display: "none" });
+    for (const el of [h.deployHint, h.hintB, h.hintSpan]) el.layout = { x: 0, y: 0, w: 0, h: 0 };
+  }
+  if (opts.hideExtraHint && h.extraHint) {
+    setNodeStyle(h, h.extraHint, { display: "none" });
+    for (const el of [h.extraHint, h.extraHintChild]) el.layout = { x: 0, y: 0, w: 0, h: 0 };
+  }
+  if (opts.siblingGeometry) h.elixirRow.layout = { ...h.elixirRow.layout, y: 45 };
+  if (opts.outsideGeometry) h.s1.layout = { ...h.s1.layout, x: 110 };
+  if (opts.outsideStyle) setNodeStyle(h, h.s1, { backgroundColor: "rgb(1, 2, 3)" });
+  if (opts.rootStyle) setNodeStyle(h, h.root, { backgroundColor: "rgb(9, 8, 7)" });
+  markPaintSource(h.active);
+  return h;
+}
+function handFrameOptions(h, extra = {}) {
+  markPaintSource(h.active);
+  const tracked = [h.active, h.hand, h.nextCard, h.deployHint, h.elixirCount, ...(h.newCards || [])];
+  return {
+    layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+    layoutScopes: [], layoutSourceNodes: [],
+    paintSources: tracked,
+    handComposite: { scope: h.bottom, parents: [h.hand, h.nextCard] },
+    ...extra
+  };
+}
+function captureFullDraws(h, from) {
+  return h.renderer.calls.draws.slice(from).map((draw) => {
+    const style = draw.style || {};
+    const styleFlat = {};
+    for (const key of Object.keys(style).sort()) {
+      const value = style[key];
+      if (value === null) styleFlat[key] = null;
+      else if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") styleFlat[key] = value;
+      else if (Array.isArray(value)) styleFlat[key] = value.map((x) => (x && typeof x === "object" ? JSON.stringify(x) : x));
+    }
+    const extra = draw.extra || null;
+    const glyphs = draw.glyphs ? {
+      quads: (draw.glyphs.quads || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color], sdf: q.sdf === true })),
+      shadows: (draw.glyphs.shadows || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color] })),
+      decorations: (draw.glyphs.decorations || []).map((de) => ({ rect: [...de.rect], color: [...de.color], alpha: de.alpha }))
+    } : null;
+    const clip = Array.isArray(draw.clip) ? draw.clip.map((entry) => ({
+      rect: entry && entry.rect ? [...entry.rect] : null,
+      clipPathOnly: !!(entry && entry.clipPathOnly),
+      world: entry && entry.world ? [...entry.world] : null
+    })) : [];
+    return {
+      rect: [...draw.rect],
+      content: draw.content ? [...draw.content] : null,
+      transform: draw.transform ? [...(draw.transform.matrix || draw.transform)] : null,
+      style: styleFlat,
+      extra: extra ? {
+        ancestorOpacity: extra.ancestorOpacity, skipOwnOpacity: extra.skipOwnOpacity,
+        skipBox: !!extra.skipBox, skipText: !!extra.skipText, backdrop: extra.backdrop || 0,
+        groupChain: (extra.groupChain || []).map((level) => ({ kind: level.kind, value: level.value }))
+      } : null,
+      clip,
+      glyphs
+    };
+  });
+}
+function redrawFullView(h) {
+  const from = h.renderer.calls.draws.length;
+  const frame = h.painter.paint(h.root, { treeDirty: false, redrawUi: true });
+  return { items: frame.items, texts: frame.texts, drawCalls: frame.drawCalls, draws: captureFullDraws(h, from) };
+}
+function runHandModes(drive, config = {}) {
+  const run = (mode) => {
+    delete globalThis.__typoraDisableHandCompositeRefresh;
+    delete globalThis.__typoraDisableOverlayLocalRefresh;
+    delete globalThis.__typoraDisableScopedIncrementalRefresh;
+    delete globalThis.__typoraDisableScopedMissingVisibleBatch;
+    if (mode === "off") globalThis.__typoraDisableHandCompositeRefresh = true;
+    try {
+      const h = makeHandScene(config.scene || {});
+      const spec = drive(h, mode) || {};
+      const options = handFrameOptions(h, { ...(config.options || {}), ...(spec.options || {}) });
+      if (spec.paintSources) options.paintSources = spec.paintSources;
+      if (spec.addPaintSources) options.paintSources = [...options.paintSources, ...spec.addPaintSources];
+      if (mode === "oracle") options.handComposite = null;
+      const frame = h.painter.paint(h.root, options);
+      let next = null;
+      if (config.onNext && mode === "on") {
+        markPaintSource(h.active);
+        next = h.painter.paint(h.root, { treeDirty: true, paintSources: [h.active] });
+      }
+      const view = redrawFullView(h);
+      const after = spec.after ? spec.after(h, mode, frame, view) : null;
+      return { frame, next, view, after };
+    } finally {
+      delete globalThis.__typoraDisableHandCompositeRefresh;
+    }
+  };
+  return { on: run("on"), off: run("off"), oracle: run("oracle") };
+}
+function runHandCompositeModes(opts = {}, extra = {}, sceneOpts = {}) {
+  return runHandModes((h) => {
+    applyHandCompositeFrame(h, opts);
+    return {};
+  }, { options: extra, scene: sceneOpts, onNext: true });
+}
+function assertHandLocalMatchesOracle(label, result) {
+  const { on, off, oracle } = result;
+  assert.equal(on.frame.liveCount, 1, label + " ON 应保留 scope 外 active live");
+  assert.equal(off.frame.liveCount, 0, label + " 开关置位回退 fullCollect（live=0）");
+  assert.equal(oracle.frame.liveCount, 0, label + " oracle fullCollect live=0");
+  assert.equal(on.frame.items, oracle.frame.items, label + " ON items 一致");
+  assert.equal(on.frame.texts, oracle.frame.texts, label + " ON texts 一致");
+  assert.equal(off.frame.items, oracle.frame.items, label + " OFF items 一致");
+  assert.equal(off.frame.texts, oracle.frame.texts, label + " OFF texts 一致");
+  assert.equal(off.frame.runBuilds, oracle.frame.runBuilds, label + " OFF runBuilds 回到基线");
+  assert.equal(off.frame.runHits, oracle.frame.runHits, label + " OFF runHits 回到基线");
+  assert.equal(on.next.runBuilds, 0, label + " 事务后无变化帧应 0 重建");
+  assert.equal(on.next.items, oracle.frame.items);
+  assert.equal(on.next.texts, oracle.frame.texts);
+  assert.deepEqual(on.view, oracle.view, label + " ON 局部事务与 fullCollect oracle 逐项一致");
+  assert.deepEqual(off.view, oracle.view, label + " OFF 开关回退与 fullCollect oracle 逐像素/逐绘制一致");
+}
+function assertHandFallbackMatchesOracle(label, result) {
+  const { on, off, oracle } = result;
+  assert.equal(on.frame.liveCount, 0, label + " ON 必须回退 fullCollect（live=0）");
+  assert.equal(on.frame.liveCount, oracle.frame.liveCount, label + " liveCount 回到基线");
+  assert.equal(on.frame.items, oracle.frame.items, label + " items 回到基线");
+  assert.equal(on.frame.texts, oracle.frame.texts, label + " texts 回到基线");
+  assert.equal(on.frame.runBuilds, oracle.frame.runBuilds, label + " runBuilds 回到基线");
+  assert.equal(on.frame.runHits, oracle.frame.runHits, label + " runHits 回到基线");
+  assert.equal(on.frame.segCount, oracle.frame.segCount, label + " segCount 回到基线");
+  assert.deepEqual(on.view, oracle.view, label + " ON 回退逐项与 fullCollect oracle 一致");
+  assert.equal(off.frame.liveCount, 0, label + " 开关置位 live=0");
+  assert.equal(off.frame.items, oracle.frame.items, label + " 开关置位 items 一致");
+  assert.equal(off.frame.texts, oracle.frame.texts, label + " 开关置位 texts 一致");
+  assert.equal(off.frame.runBuilds, oracle.frame.runBuilds, label + " 开关置位 runBuilds 回到基线");
+  assert.equal(off.frame.runHits, oracle.frame.runHits, label + " 开关置位 runHits 回到基线");
+  assert.deepEqual(off.view, oracle.view, label + " 开关置位回退逐项与 fullCollect oracle 一致");
+}
+test("Active-C 正例 oracle：手牌结构替换 + detached 清理 + deploy-hint 隐藏 + 同 scope 几何/样式变化局部事务与 fullCollect 逐项一致", () => {
+  const result = runHandCompositeModes();
+  assertHandLocalMatchesOracle("手牌复合事务", result);
+  assert.ok(result.on.frame.runHits >= 1, "局部事务应保留未受影响静态段命中");
+});
+test("Active-C 连续两轮局部事务：第二轮另一个 out-of-flow 根同步隐藏 + 手牌替换仍与连续 fullCollect oracle 一致且无幽灵", () => {
+  const result = runHandModes((h) => {
+    applyHandCompositeFrame(h, {});
+    return {
+      after: (hh, mode) => {
+        applyHandCompositeFrame(hh, { newHandCount: 1, hideExtraHint: true });
+        const options = handFrameOptions(hh);
+        if (mode === "oracle") options.handComposite = null;
+        const frame = hh.painter.paint(hh.root, options);
+        let next = null;
+        if (mode === "on") {
+          markPaintSource(hh.active);
+          next = hh.painter.paint(hh.root, { treeDirty: true, paintSources: [hh.active] });
+        }
+        return { frame, next, view: redrawFullView(hh) };
+      }
+    };
+  }, { scene: { extraHint: true } });
+  assert.deepEqual(result.on.view, result.oracle.view, "首轮视图与 oracle 一致");
+  const on2 = result.on.after;
+  const off2 = result.off.after;
+  const oracle2 = result.oracle.after;
+  assert.equal(on2.frame.liveCount, 1, "第二轮事务仍应局部化保留 active live");
+  assert.equal(off2.frame.liveCount, 0, "OFF 第二轮 fullCollect");
+  assert.equal(oracle2.frame.liveCount, 0, "oracle 第二轮 fullCollect");
+  assert.equal(on2.frame.items, oracle2.frame.items, "第二轮 items 一致");
+  assert.equal(on2.frame.texts, oracle2.frame.texts, "第二轮 texts 一致");
+  assert.equal(off2.frame.items, oracle2.frame.items, "OFF 第二轮 items 一致");
+  assert.equal(off2.frame.texts, oracle2.frame.texts, "OFF 第二轮 texts 一致");
+  assert.equal(off2.frame.runBuilds, oracle2.frame.runBuilds, "OFF 第二轮 runBuilds 回到基线");
+  assert.equal(off2.frame.runHits, oracle2.frame.runHits, "OFF 第二轮 runHits 回到基线");
+  assert.equal(on2.next.runBuilds, 0, "第二轮事务后无变化帧 0 重建（无幽灵）");
+  assert.equal(on2.next.items, oracle2.frame.items);
+  assert.equal(on2.next.texts, oracle2.frame.texts);
+  assert.deepEqual(on2.view, oracle2.view, "第二轮局部事务与连续 fullCollect oracle 逐项一致");
+  assert.deepEqual(off2.view, oracle2.view, "OFF 第二轮与连续 fullCollect oracle 逐项一致");
+});
+function assertHandReject(label, drive, config = {}) {
+  const result = runHandModes(drive, config);
+  assertHandFallbackMatchesOracle(label, result);
+  return result;
+}
+function assertHandRollbackNoGhost(label, drive, config = {}) {
+  const result = runHandModes((h) => {
+    const spec = drive(h) || {};
+    return {
+      ...spec,
+      after: (hh) => {
+        markPaintSource(hh.active);
+        const next = hh.painter.paint(hh.root, { treeDirty: true, paintSources: [hh.active] });
+        return { next, view: redrawFullView(hh) };
+      }
+    };
+  }, config);
+  assertHandFallbackMatchesOracle(label, result);
+  assert.equal(result.on.after.next.liveCount, result.oracle.after.next.liveCount, label + " 回滚后次帧 live 一致");
+  assert.equal(result.on.after.next.items, result.oracle.after.next.items, label + " 回滚后次帧 items 一致");
+  assert.equal(result.on.after.next.texts, result.oracle.after.next.texts, label + " 回滚后次帧 texts 一致");
+  assert.equal(result.on.after.next.runBuilds, result.oracle.after.next.runBuilds, label + " 回滚后次帧 runBuilds 一致");
+  assert.equal(result.on.after.next.runHits, result.oracle.after.next.runHits, label + " 回滚后次帧 runHits 一致");
+  assert.deepEqual(result.on.after.view, result.oracle.after.view, label + " 回滚后次帧视图一致");
+}
+test("Active-C 负例：部分事务（scope 内额外可见子项 / detached 父不在 parentSet / collect 校验失败回滚）整批回退并与强制 fullCollect 一致", () => {
+  assertHandReject("部分事务：scope 内额外可见子项不在 parentSet 新根", (h) => {
+    applyHandCompositeFrame(h, {});
+    addBatchElement(h, h.bottom, {
+      tag: "DIV", className: "stray", layout: { x: 28, y: 64, w: 18, h: 6 },
+      style: { backgroundColor: "rgb(9, 9, 9)" }
+    });
+    return {};
+  });
+  assertHandReject("部分事务：detached 旧子树父不在 parentSet", (h) => {
+    applyHandCompositeFrame(h, {});
+    detachDomChild(h.bar, h.barSpan);
+    return {};
+  });
+  assertHandRollbackNoGhost("部分事务：collect 后 mustSurvive 缺失回滚", (h) => {
+    applyHandCompositeFrame(h, {});
+    setNodeStyle(h, h.handRow, { opacity: "0" });
+    return {};
+  });
+});
+test("Active-C 负例：几何覆盖外溢（scope 外几何 / content 变化）、layoutSource 子树外、外部样式或 root 样式变化均整批回退", () => {
+  assertHandReject("几何覆盖外溢：scope 外兄弟几何变化", (h) => {
+    applyHandCompositeFrame(h, { outsideGeometry: true });
+    return {};
+  });
+  assertHandReject("几何覆盖外溢：scope 外兄弟 contentLayout 变化", (h) => {
+    applyHandCompositeFrame(h, {});
+    h.s1.contentLayout = { x: 101, y: 10, w: 40, h: 20 };
+    return {};
+  });
+  assertHandReject("几何覆盖外溢：scope 外 tracked active 几何变化", (h) => {
+    applyHandCompositeFrame(h, {});
+    h.active.layout = { ...h.active.layout, x: 200 };
+    return {};
+  });
+  assertHandReject("layoutSource 子树外", (h) => {
+    applyHandCompositeFrame(h, {});
+    return { options: { layoutSourceNodes: [h.s1] } };
+  });
+  assertHandReject("外部样式：scope 外兄弟样式变化", (h) => {
+    applyHandCompositeFrame(h, { outsideStyle: true });
+    return {};
+  });
+  assertHandReject("外部样式：候选 scope 父容器样式变化", (h) => {
+    applyHandCompositeFrame(h, {});
+    setNodeStyle(h, h.scope, { backgroundColor: "rgb(8, 8, 8)" });
+    return {};
+  });
+  assertHandReject("外部样式：root 样式变化且 root 为 paintSource", (h) => {
+    applyHandCompositeFrame(h, { rootStyle: true });
+    markPaintSource(h.root);
+    return { addPaintSources: [h.root] };
+  });
+  assertHandReject("外部样式：root 带 layout 脏标记", (h) => {
+    applyHandCompositeFrame(h, {});
+    markPaintSource(h.root);
+    h.root.dirty = { ...(h.root.dirty || {}), layout: true };
+    return { addPaintSources: [h.root] };
+  });
+});
+test("Active-C 负例：deploy-hint 未同步隐藏、非 out-of-flow、父/直接兄弟几何变化均整批回退", () => {
+  assertHandReject("deploy 未同步隐藏", (h) => {
+    applyHandCompositeFrame(h, { hideDeployHint: false });
+    return {};
+  }, {});
+  assertHandReject("deploy 隐藏但非 out-of-flow（static）", (h) => {
+    applyHandCompositeFrame(h, {});
+    return {};
+  }, { scene: { deployStatic: true } });
+  assertHandReject("deploy 隐藏但父容器 bottom 几何变化", (h) => {
+    applyHandCompositeFrame(h, {});
+    h.bottom.layout = { ...h.bottom.layout, w: 150 };
+    return {};
+  });
+  assertHandReject("deploy 隐藏但父直接兄弟 elixirRow 几何变化", (h) => {
+    applyHandCompositeFrame(h, { siblingGeometry: true });
+    return {};
+  });
+});
+test("Active-C 负例：新子树产生新 textPass 节点必须回滚并整批回退，次帧无幽灵", () => {
+  assertHandRollbackNoGhost("textPass 新增", (h) => {
+    applyHandCompositeFrame(h, { textPass: true });
+    return {};
+  });
+});
