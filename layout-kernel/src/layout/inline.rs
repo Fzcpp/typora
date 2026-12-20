@@ -192,6 +192,30 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         !self.nodes.text(index).trim().is_empty()
     }
 
+    pub(super) fn has_inline_content_with_text(&self, index: usize, self_has_text: bool) -> bool {
+        let mut saw_inline = false;
+        for kid in self.kids_of(index).iter().copied() {
+            if crate::layout::WASM_BODY2_FAST {
+                let kid_style = self.style_of(kid);
+                if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                    continue;
+                }
+                if !kid_style.is_inline_display() {
+                    return false;
+                }
+            } else {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                if !self.is_inline_display(kid) {
+                    return false;
+                }
+            }
+            saw_inline = true;
+        }
+        saw_inline || self_has_text
+    }
+
 
     /// 行内项：文本段或 inline 级子盒。
     /// 文本项的上下沿：优先用 DOM 探针量到的行盒上沿（CJK 回退字体才对），
@@ -753,7 +777,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             Some(style) => self.font_size_for(style, font),
             None => self.font_size_of(index, font),
         };
-        let mut strut = self.line_height_of(index, font_size);
+        let line_height_value = if crate::layout::WASM_BODY5_FAST {
+            match container_style {
+                Some(style) => self.line_height_of_for_style(index, style, font_size),
+                None => self.line_height_of(index, font_size),
+            }
+        } else {
+            self.line_height_of(index, font_size)
+        };
+        let mut strut = line_height_value;
         let line_height_kind = match container_style {
             Some(style) => style.line_height_kind(),
             None => self.style_of(index).line_height_kind(),
@@ -810,7 +842,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
             _ => font_size * 0.5,
         };
-        let (strut_ascent, strut_descent) = self.strut_of(index, font_size);
+        let (strut_ascent, strut_descent) = if crate::layout::WASM_BODY5_FAST {
+            match container_style {
+                Some(style) => self.strut_of_for_style(index, style, line_height_value, line_height_kind),
+                None => self.strut_of(index, font_size),
+            }
+        } else {
+            self.strut_of(index, font_size)
+        };
         // ::first-line 的行盒 strut（没有首行样式时为 None，沿用基础 strut）。
         let first_strut = self.first_line_strut(index, font_size);
         let first_strut_line = first_strut.map(|(height, _, _)| height).unwrap_or(strut);
@@ -847,7 +886,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                         let units = advances.as_ref().filter(|list| !list.is_empty());
                         // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
-                        let blank_text = text.as_deref().map(|value| value.trim().is_empty()).unwrap_or(false);
+                        let blank_text = if crate::layout::WASM_BODY5_FAST {
+                            false
+                        } else {
+                            text.as_deref().map(|value| value.trim().is_empty()).unwrap_or(false)
+                        };
                         // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
                         let natural = natural_line_height.or(*normal_line_height);
                         match (text.as_deref(), units) {
@@ -856,6 +899,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
+                                let blank_text = if crate::layout::WASM_BODY5_FAST {
+                                    text.as_deref().map(|value| value.trim().is_empty()).unwrap_or(false)
+                                } else {
+                                    blank_text
+                                };
                                 let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural, *strut_ascent);
                                 if *line_ascent > 0.0 {
                                     item.ascent = *line_ascent;
@@ -1005,8 +1053,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         };
         for (slot, item) in items.iter().enumerate() {
             let base_extra = item.margin_left + item.width + item.margin_right;
-            let first_extra = item.margin_left + width_for(item, true) + item.margin_right;
-            let extra = if first_line { first_extra } else { base_extra };
+            let extra = if first_line {
+                if crate::layout::WASM_BODY5_FAST {
+                    match item.first.as_ref() {
+                        Some(first) => item.margin_left + first.width + item.margin_right,
+                        None => base_extra,
+                    }
+                } else {
+                    item.margin_left + width_for(item, true) + item.margin_right
+                }
+            } else {
+                base_extra
+            };
             if item.force_break {
                 // <br> 自己的盒子落在**本行行尾**（宽 0、高为字体盒）：先把它挂进本行再封行，
                 // 否则它的 rect 停在 (0,0,0,0)，盒对拍恒差一个。
@@ -1037,9 +1095,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
                 continue;
             }
-            let (inset_left, inset_right) = float_line_insets(
-                floats, cx, cw, group_line_top, group_line_top + group_ascent + group_descent,
-            );
+            let (inset_left, inset_right) = if crate::layout::WASM_BODY5_FAST && floats.is_empty() {
+                (0.0, 0.0)
+            } else {
+                float_line_insets(
+                    floats, cx, cw, group_line_top, group_line_top + group_ascent + group_descent,
+                )
+            };
             let available = (cw - inset_left - inset_right).max(0.0);
             let limit = if nowrap { f32::INFINITY } else if first_line { (available - indent).max(0.0) } else { available };
             let need = used + pending_gap + extra;

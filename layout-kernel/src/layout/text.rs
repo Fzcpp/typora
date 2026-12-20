@@ -64,6 +64,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// strut 行盒：优先用平台给的字体度量（ascent/descent 或 normal 行高），
     /// 没有再退回 font*1.2 的估计。
     pub(super) fn strut_of(&self, index: usize, font: f32) -> (f32, f32) {
+        if crate::layout::WASM_BODY5_FAST {
+            let style = self.style_of(index);
+            let font_size = self.font_size_for(style, font);
+            let line_height = self.line_height_with_style(index, style, font_size);
+            return self.strut_of_for_style(index, style, line_height, style.line_height_kind());
+        }
         let font_size = self.font_size_of(index, font);
         let line_height = self.line_height_of(index, font_size);
         let raw = self.raw(index, "lineHeight");
@@ -99,6 +105,61 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             _ => (line_height * 0.8, line_height * 0.2),
         };
         // 下沿不夹到 0：line-height 小于字身时它是负的，夹了行盒就会高出来。
+        (ascent.max(0.0), descent)
+    }
+
+    fn line_height_with_style(&self, index: usize, style_value: &CompiledStyle, font_size: f32) -> f32 {
+        match style_value.line_height_kind() {
+            LineHeightKind::Normal => {
+                if let Some(metrics) = self.nodes.font_metrics(index) {
+                    if let Some(natural) = metrics.normal_line_height {
+                        if natural > 0.0 { return natural; }
+                    }
+                }
+                font_size * 1.2
+            }
+            LineHeightKind::Factor(factor) => factor * font_size,
+            LineHeightKind::Absolute(value) => value,
+            LineHeightKind::Dynamic => {
+                let value = style_value.resolved_px("lineHeight", font_size * 1.2, font_size);
+                if value > 0.0 { value } else { font_size * 1.2 }
+            }
+        }
+    }
+
+    pub(super) fn line_height_of_for_style(&self, index: usize, style_value: &CompiledStyle, font_size: f32) -> f32 {
+        if crate::layout::WASM_BODY5_FAST {
+            self.line_height_with_style(index, style_value, font_size)
+        } else {
+            self.line_height_of(index, font_size)
+        }
+    }
+
+    pub(super) fn strut_of_for_style(&self, index: usize, style_value: &CompiledStyle, line_height: f32, kind: LineHeightKind) -> (f32, f32) {
+        let raw = style_value.raw("lineHeight");
+        if matches!(kind, LineHeightKind::Normal) {
+            if let Some(metrics) = self.nodes.font_metrics(index) {
+                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
+                    let ascent = metrics.primary_line_ascent.unwrap_or(metrics.ascent);
+                    if ascent > 0.0 {
+                        return (ascent, natural - ascent);
+                    }
+                }
+            }
+        }
+        let (ascent, descent) = match self.nodes.font_metrics(index) {
+            Some(metrics) if metrics.line_ascent > 0.0 => {
+                (metrics.line_ascent, line_height - metrics.line_ascent)
+            }
+            Some(metrics) if metrics.strut_ascent > 0.0 || metrics.ascent > 0.0 || metrics.descent > 0.0 => {
+                let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
+                let natural = metrics.normal_line_height.unwrap_or(base_ascent + metrics.descent);
+                let line_box = if raw == "normal" || raw.is_empty() { natural } else { line_height };
+                let half = (line_box - natural) / 2.0;
+                (half + base_ascent, half + (natural - base_ascent).max(0.0))
+            }
+            _ => (line_height * 0.8, line_height * 0.2),
+        };
         (ascent.max(0.0), descent)
     }
 
@@ -158,6 +219,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
 
     pub(super) fn line_height_of(&self, index: usize, font: f32) -> f32 {
+        if crate::layout::WASM_BODY5_FAST {
+            let style = self.style_of(index);
+            let font_size = self.font_size_for(style, font);
+            return self.line_height_with_style(index, style, font_size);
+        }
         let font_size = self.font_size_of(index, font);
         // line-height: normal 用平台量到的自然行高（DOM 探针版，CJK 回退字体才对）；
         // 退回 font*1.2 会让行内盒半行距多算 2px（line-height-normal 的 p[5]/span）。

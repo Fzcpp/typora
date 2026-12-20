@@ -645,8 +645,22 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // 缺省 flex-shrink 是 CSS 初值 1（resolved_px_key 的 1.0 只是百分比 basis，
             // 属性缺省时会落到 unwrap_or(0.0)，定宽 flex 子项因此不收缩）。
             let shrink = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("flexShrink", 1.0, kid_font).unwrap_or(1.0) } else { self.length_key(kid, "flexShrink", 1.0, kid_font).unwrap_or(1.0) };
-            let basis_raw = if crate::layout::WASM_BODY2_FAST { kid_style.raw("flexBasis") } else { self.raw(kid, "flexBasis") };
-            let basis = if main_extent > 0.0 { style::resolved(&basis_raw, main_extent, kid_font, kid_ch) } else { style::length(&basis_raw) };
+            let basis_raw = if crate::layout::WASM_BODY5_FAST && main_extent > 0.0 {
+                ""
+            } else if crate::layout::WASM_BODY2_FAST {
+                kid_style.raw("flexBasis")
+            } else {
+                self.raw(kid, "flexBasis")
+            };
+            let basis = if main_extent > 0.0 {
+                if crate::layout::WASM_BODY5_FAST {
+                    kid_style.length_key("flexBasis", main_extent, kid_font)
+                } else {
+                    style::resolved(&basis_raw, main_extent, kid_font, kid_ch)
+                }
+            } else {
+                style::length(&basis_raw)
+            };
             let size_css = if row_axis {
                 if crate::layout::WASM_BODY2_FAST { kid_style.length_key("width", cw, kid_font) } else { self.length_key(kid, "width", cw, kid_font) }
             } else if crate::layout::WASM_BODY2_FAST {
@@ -654,11 +668,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 self.length_key(kid, "height", if ch > 0.0 { ch } else { 0.0 }, kid_font)
             };
-            let cross_raw = if crate::layout::WASM_BODY2_FAST {
-                if row_axis { kid_style.raw("height") } else { kid_style.raw("width") }
-            } else if row_axis { self.raw(kid, "height") } else { self.raw(kid, "width") };
+            let cross_key = if row_axis { "height" } else { "width" };
+            let cross_basis = if cross_extent > 0.0 { cross_extent } else { cw };
+            let cross_raw = if crate::layout::WASM_BODY5_FAST {
+                ""
+            } else if crate::layout::WASM_BODY2_FAST {
+                kid_style.raw(cross_key)
+            } else {
+                self.raw(kid, cross_key)
+            };
             let border_box_early = if crate::layout::WASM_BODY3_FAST { Some(kid_style.is_border_box()) } else { None };
-            let mut cross_css = if cross_raw.trim() == "auto" { None } else { style::resolved(&cross_raw, if cross_extent > 0.0 { cross_extent } else { cw }, kid_font, kid_ch) };
+            let mut cross_css = if crate::layout::WASM_BODY5_FAST {
+                kid_style.length_key(cross_key, cross_basis, kid_font)
+            } else if cross_raw.trim() == "auto" {
+                None
+            } else {
+                style::resolved(&cross_raw, cross_basis, kid_font, kid_ch)
+            };
             if let Some(value) = cross_css {
                 if border_box_early.unwrap_or_else(|| kid_style.is_border_box()) {
                     let chrome_cross = if row_axis {

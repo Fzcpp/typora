@@ -255,11 +255,21 @@ impl LayoutCache {
     pub fn into_parts(mut self) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, HashSet<usize>, HashSet<usize>) {
         if crate::layout::WASM_BODY4_FAST {
             let fresh_slots = std::mem::take(&mut self.fresh_slots);
-            for slot in fresh_slots {
-                if let Some(variants) = self.entries.get_mut(&slot) {
+            if crate::layout::WASM_BODY5_FAST && fresh_slots.len() * 2 >= self.entries.len() {
+                for variants in self.entries.values_mut() {
                     for entry in variants.iter_mut() {
                         if entry.fresh_laid.is_some() {
                             entry.convert_fresh_to_relative();
+                        }
+                    }
+                }
+            } else {
+                for slot in fresh_slots {
+                    if let Some(variants) = self.entries.get_mut(&slot) {
+                        for entry in variants.iter_mut() {
+                            if entry.fresh_laid.is_some() {
+                                entry.convert_fresh_to_relative();
+                            }
                         }
                     }
                 }
@@ -413,8 +423,35 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if self.cache.is_none() { return CacheLookup::None; }
         // subgrid/网格子项依赖父轨约束，第一版保守不缓存。
         if !self.grid_parents.is_empty() { return CacheLookup::None; }
-        if !self.is_bfc_root(index) { return CacheLookup::None; }
-        let relative = !self.subtree_has_out_of_flow(index);
+        let relative = if crate::layout::WASM_BODY5_FAST {
+            let style = self.style_of(index);
+            if !self.is_bfc_root_with_style(index, style) { return CacheLookup::None; }
+            if crate::layout::WASM_BODY2_FAST {
+                let cached = self.out_of_flow_cache_fast.get(index).copied().unwrap_or(0);
+                if cached != 0 {
+                    cached == 1
+                } else {
+                    let found = if style.is_out_of_flow() {
+                        true
+                    } else {
+                        let mut any = false;
+                        for &kid in self.nodes.children(index) {
+                            if self.subtree_has_out_of_flow(kid) { any = true; break; }
+                        }
+                        any
+                    };
+                    if let Some(slot) = self.out_of_flow_cache_fast.get_mut(index) {
+                        *slot = if found { 2 } else { 1 };
+                    }
+                    !found
+                }
+            } else {
+                !self.subtree_has_out_of_flow(index)
+            }
+        } else {
+            if !self.is_bfc_root(index) { return CacheLookup::None; }
+            !self.subtree_has_out_of_flow(index)
+        };
         let absolute = !relative;
         let origin_rel_x = origin_x - border_x;
         let origin_rel_y = origin_y - border_y;
@@ -951,24 +988,28 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 node.has_out = true;
                 node.rect_rel = record.rect;
                 node.content_rel = record.content;
-                node.out_lines = record.lines.iter().map(|line| CachedLine {
-                    start: line.start,
-                    end: line.end,
-                    x_rel: line.x,
-                    width: line.width,
-                    baseline_rel: line.baseline,
-                }).collect();
-            }
-            if !self.lines_of.is_empty() {
-                if let Some(lines) = self.lines_of.get(&current) {
-                    node.has_lines_map = true;
-                    node.lines_map = lines.iter().map(|line| CachedLine {
+                if !crate::layout::WASM_BODY5_FAST || !record.lines.is_empty() {
+                    node.out_lines = record.lines.iter().map(|line| CachedLine {
                         start: line.start,
                         end: line.end,
                         x_rel: line.x,
                         width: line.width,
                         baseline_rel: line.baseline,
                     }).collect();
+                }
+            }
+            if !self.lines_of.is_empty() {
+                if let Some(lines) = self.lines_of.get(&current) {
+                    node.has_lines_map = true;
+                    if !crate::layout::WASM_BODY5_FAST || !lines.is_empty() {
+                        node.lines_map = lines.iter().map(|line| CachedLine {
+                            start: line.start,
+                            end: line.end,
+                            x_rel: line.x,
+                            width: line.width,
+                            baseline_rel: line.baseline,
+                        }).collect();
+                    }
                 }
             }
             if let Some(pad) = self.padding_boxes[current] {
