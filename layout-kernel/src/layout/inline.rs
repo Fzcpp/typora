@@ -1330,7 +1330,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             is_first_line = false;
         }
         if append_lines {
-            self.lines_of.entry(index).or_default().extend(emitted);
+            self.lines_of.append(index, emitted);
         } else {
             self.lines_of.insert(index, emitted);
         }
