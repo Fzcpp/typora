@@ -325,3 +325,37 @@ test('TextRegistry.preload/lookupPreload：长度前缀键近碰撞不串扰，�
   assert.equal(tiny.lookupPreload(lookupOf(t1)), null);
   assert.equal(tiny.stats().preloadEntries, 0);
 });
+
+test('TextRegistry：touchBundleByIdAtEpoch 与双向链表 LRU 顺序/淘汰语义保持', () => {
+  const registry = createTextRegistry({ viewportBits: VP_BITS, maxBundles: 3, maxBundleBytes: 65536 });
+  const mk = (text) => ({ text, inline: null, textMetrics: null, fontMetrics: null, metricsRev: 0 });
+  const a = registry.internBundle(mk('lru-a'));
+  const b = registry.internBundle(mk('lru-b'));
+  const c = registry.internBundle(mk('lru-c'));
+  const epoch = registry.getBundleEpoch();
+  assert.equal(registry.touchBundleByIdAtEpoch(a.textId, epoch), true, 'epoch 匹配 touch 成功');
+  assert.equal(registry.touchBundleByIdAtEpoch(a.textId, epoch - 1), false, 'epoch 不匹配拒绝');
+  assert.equal(registry.touchBundleByIdAtEpoch(999999, epoch), false, '未知 id 拒绝');
+  const d = registry.internBundle(mk('lru-d'));
+  assert.equal(registry.lookupBundle(b.textId), null, '最久未使用 b 被淘汰');
+  assert.equal(registry.lookupBundle(a.textId).bundle.text, 'lru-a', 'a 因 touch 保留');
+  assert.equal(registry.lookupBundle(c.textId).bundle.text, 'lru-c');
+  assert.equal(registry.lookupBundle(d.textId).bundle.text, 'lru-d');
+  registry.internBundle(mk('lru-c'));
+  const e = registry.internBundle(mk('lru-e'));
+  assert.equal(registry.lookupBundle(a.textId), null, 'internBundle 命中 touch 后 a 被淘汰');
+  assert.equal(registry.lookupBundle(c.textId).bundle.text, 'lru-c');
+  assert.equal(registry.lookupBundle(e.textId).bundle.text, 'lru-e');
+  const epochAfter = registry.getBundleEpoch();
+  assert.notEqual(epochAfter, epoch, '淘汰推进 bundleEpoch');
+  assert.equal(registry.touchBundleByIdAtEpoch(c.textId, epoch), false, 'epoch 变化后旧 epoch 快路径拒绝');
+  assert.equal(registry.touchBundleByIdAtEpoch(c.textId, epochAfter), true, '新 epoch touch 成功');
+  assert.equal(registry.stats().bundles, 3);
+  registry.clear();
+  assert.equal(registry.stats().bundles, 0, 'clear 清空条目');
+  const f = registry.internBundle(mk('lru-f'));
+  const g = registry.internBundle(mk('lru-g'));
+  assert.equal(registry.touchBundleByIdAtEpoch(f.textId, registry.getBundleEpoch()), true);
+  assert.equal(registry.lookupBundle(g.textId).bundle.text, 'lru-g');
+  assert.equal(registry.stats().bundles, 2, 'clear 后链表重建正常');
+});
