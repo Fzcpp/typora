@@ -98,6 +98,7 @@ function captureOpsPrepFrameFlags(detail) {
     deckOps2: !disabled("__typoraDisableDeckOps2"),
     deckOps3: !disabled("__typoraDisableDeckOps3"),
     deckOps4: !disabled("__typoraDisableDeckOps4"),
+    deckOps5: !disabled("__typoraDisableDeckOps5"),
     newNodeStyleSigCache: !disabled("__typoraDisableNewNodeStyleSigCache"),
     styleSigLastHit: !disabled("__typoraDisableStyleSigLastHit"),
     bundleEncodeReuse,
@@ -135,8 +136,43 @@ function finishStyleSig(detail, deep, started, signature, scope = "") {
   return signature;
 }
 
+function flushDeltaOpsCounters(ops, detail) {
+  const total = ops.length;
+  if (total === 0) return;
+  detail.opsPushCalls = (detail.opsPushCalls || 0) + total;
+  detail.opsTotal = (detail.opsTotal || 0) + total;
+  let viewport = 0, insert = 0, remove = 0, move = 0, setStyle = 0, setText = 0, childOrder = 0, invalidate = 0, upsertStyle = 0, upsertText = 0, reset = 0;
+  for (let index = 0; index < total; index += 1) {
+    switch (ops[index].op) {
+      case OP_SET_VIEWPORT: viewport += 1; break;
+      case OP_INSERT_NODE: insert += 1; break;
+      case OP_REMOVE_SUBTREE: remove += 1; break;
+      case OP_MOVE_NODE: move += 1; break;
+      case OP_SET_STYLE: setStyle += 1; break;
+      case OP_SET_TEXT: setText += 1; break;
+      case OP_SET_CHILDREN_ORDER: childOrder += 1; break;
+      case OP_INVALIDATE: invalidate += 1; break;
+      case OP_UPSERT_STYLE: upsertStyle += 1; break;
+      case OP_UPSERT_TEXT: upsertText += 1; break;
+      case OP_RESET: reset += 1; break;
+      default: break;
+    }
+  }
+  if (viewport) detail.opsSetViewport = (detail.opsSetViewport || 0) + viewport;
+  if (insert) detail.opsInsertNode = (detail.opsInsertNode || 0) + insert;
+  if (remove) detail.opsRemoveSubtree = (detail.opsRemoveSubtree || 0) + remove;
+  if (move) detail.opsMoveNode = (detail.opsMoveNode || 0) + move;
+  if (setStyle) detail.opsSetStyle = (detail.opsSetStyle || 0) + setStyle;
+  if (setText) detail.opsSetText = (detail.opsSetText || 0) + setText;
+  if (childOrder) detail.opsSetChildrenOrder = (detail.opsSetChildrenOrder || 0) + childOrder;
+  if (invalidate) detail.opsInvalidate = (detail.opsInvalidate || 0) + invalidate;
+  if (upsertStyle) detail.opsUpsertStyle = (detail.opsUpsertStyle || 0) + upsertStyle;
+  if (upsertText) detail.opsUpsertText = (detail.opsUpsertText || 0) + upsertText;
+  if (reset) detail.opsReset = (detail.opsReset || 0) + reset;
+}
 function makeOpsPusher(ops, detail, deep) {
   if (!detail) return (op) => { ops.push(op); };
+  if (!deep && activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5) return (op) => { ops.push(op); };
   return (op) => {
     if (deep) {
       const started = now();
@@ -638,6 +674,12 @@ function deckOps4Enabled() {
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps4 === true);
 }
 
+// DeckOps5：opsPrep existing 样式签名快路径与 NewLoop 细化回退开关；置 true 回到 9bf6538 基线行为。
+function deckOps5Enabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.deckOps5;
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps5 === true);
+}
+
 // J3：new 节点样式签名的预索引 schema + 内容候选缓存（按 schema 候选逐值 Object.is）。
 // 仅原始值（null/string/number/boolean）进入跨对象缓存，命中前逐值精确校验，
 // 原地 mutate 会失效重建；非原始值不进入新缓存。schema/内容缓存均有界。
@@ -921,7 +963,8 @@ function styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKey
   }
   const signature = buildNewStyleSignature(values, schema);
   if (primitive) pushNewStyleEntry(schema, values, signature);
-  return finishStyleSig(detail, deep, deepStarted, signature, "new");
+  if (deep) return finishStyleSig(detail, deep, deepStarted, signature, "new");
+  return signature;
 }
 
 function styleSignatureNew(source, detail, deep, deepStarted) {
@@ -969,7 +1012,8 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
         detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + keys.length;
         detail.styleSigLastHitHits = (detail.styleSigLastHitHits || 0) + 1;
       }
-      return finishStyleSig(detail, deep, deepStarted, lastHit.signature, "new");
+      if (deep) return finishStyleSig(detail, deep, deepStarted, lastHit.signature, "new");
+      return lastHit.signature;
     }
   }
   const entryCount = entries.length;
@@ -992,7 +1036,8 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
       detail.styleSigContentHits = (detail.styleSigContentHits || 0) + 1;
       detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + keys.length;
     }
-    return finishStyleSig(detail, deep, deepStarted, entry.signature, "new");
+    if (deep) return finishStyleSig(detail, deep, deepStarted, entry.signature, "new");
+    return entry.signature;
   }
   const read = readNewStyleValues(source, schema);
   if (read === null) {
@@ -1001,6 +1046,78 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
   return styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKeys, read.values, read.primitive, false);
 }
 
+// DeckOps5：existing 作用域样式签名快路径。WeakMap 命中保持基线计数；未命中时用 schema/内容缓存
+// 避免每次对新建样式对象做 Object.keys().filter().sort() + JSON.stringify；命中前仍逐值严格校验，
+// 签名与基线计数（styleSigBuilds/styleSigPairsTotal）完全一致。
+function styleSignatureExistingFast(source, detail, deep, deepStarted) {
+  const cached = STYLE_SIGNATURE_CACHE.get(source);
+  if (cached !== undefined) {
+    if (detail) detail.styleSigCacheHits = (detail.styleSigCacheHits || 0) + 1;
+    if (deep) return finishStyleSig(detail, deep, deepStarted, cached, "existing");
+    return cached;
+  }
+  const rawKeys = Object.keys(source);
+  const orderHash = deck4StyleOrderHash(rawKeys);
+  let schema = resolveDeck4StyleOrder(orderHash, rawKeys);
+  if (schema === null) {
+    schema = newStyleSchemaFor(source, rawKeys);
+    rememberDeck4StyleOrder(orderHash, rawKeys, schema);
+  }
+  const keys = schema.sortedKeys;
+  if (keys.length !== rawKeys.length) {
+    return styleSignatureBaseline(source, detail, deep, deepStarted, "existing");
+  }
+  let entries = schema.existingEntries;
+  if (entries === undefined) { entries = []; schema.existingEntries = entries; }
+  const lastHit = schema.lastHitExisting !== undefined ? schema.lastHitExisting : null;
+  const useLastHit = activeOpsPrepFlags !== null
+    ? activeOpsPrepFlags.styleSigLastHit
+    : !(typeof globalThis !== "undefined" && globalThis.__typoraDisableStyleSigLastHit === true);
+  let signature;
+  if (useLastHit && lastHit !== null) {
+    const stored = lastHit.values;
+    let same = true;
+    for (let index = 0; index < keys.length; index += 1) {
+      if (source[keys[index]] !== stored[index]) { same = false; break; }
+    }
+    if (same) signature = lastHit.signature;
+  }
+  if (signature === undefined) {
+    const entryCount = entries.length;
+    for (let scan = 0; scan < entryCount; scan += 1) {
+      const entry = entries[entryCount - 1 - scan];
+      if (useLastHit && entry === lastHit) continue;
+      const stored = entry.values;
+      let same = true;
+      for (let index = 0; index < keys.length; index += 1) {
+        if (source[keys[index]] !== stored[index]) { same = false; break; }
+      }
+      if (same) {
+        schema.lastHitExisting = entry;
+        signature = entry.signature;
+        break;
+      }
+    }
+  }
+  if (signature === undefined) {
+    const read = readNewStyleValues(source, schema);
+    if (read === null) return styleSignatureBaseline(source, detail, deep, deepStarted, "existing");
+    signature = buildNewStyleSignature(read.values, schema);
+    if (read.primitive) {
+      if (entries.length >= NEW_STYLE_CONTENT_MAX) entries.shift();
+      const created = { values: read.values, signature };
+      entries.push(created);
+      schema.lastHitExisting = created;
+    }
+  }
+  STYLE_SIGNATURE_CACHE.set(source, signature);
+  if (detail) {
+    detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
+    detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keys.length;
+  }
+  if (deep) return finishStyleSig(detail, deep, deepStarted, signature, "existing");
+  return signature;
+}
 export function styleSignature(style, detail = null, scope = "") {
   const frameFlags = activeOpsPrepFlags;
   const deep = detail ? (frameFlags !== null ? frameFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
@@ -1010,6 +1127,9 @@ export function styleSignature(style, detail = null, scope = "") {
   if (!source) return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
   if (scope === "new" && (frameFlags !== null ? frameFlags.newNodeStyleSigCache : newNodeStyleSigCacheEnabled())) {
     return styleSignatureNew(source, detail, deep, deepStarted);
+  }
+  if (scope === "existing" && (frameFlags !== null ? frameFlags.deckOps5 : deckOps5Enabled())) {
+    return styleSignatureExistingFast(source, detail, deep, deepStarted);
   }
   return styleSignatureBaseline(source, detail, deep, deepStarted, scope);
 }
@@ -2336,6 +2456,13 @@ function buildStyleRecordMetaFromSchemaValues(schema, values) {
 function sameStyleRecordMeta(source, meta) {
   const rawKeys = Object.keys(source);
   const keys = meta.keys;
+  if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5 && rawKeys.length === keys.length) {
+    const values = meta.values;
+    for (let index = 0; index < keys.length; index += 1) {
+      if (!Object.is(source[keys[index]], values[index])) return false;
+    }
+    return true;
+  }
   const keySet = meta.schema.keySet;
   let definedCount = 0;
   for (let index = 0; index < rawKeys.length; index += 1) {
@@ -2804,6 +2931,11 @@ export function extraKeyPartsOf(node, detail = null, scope = "") {
 
 // DeckOps3：新节点额外字段一次换算，同时产出 record 需要的 intrinsic f32 数组，
 // 避免 prepareNodePayload 与 record 重复做 tag/span/intrinsic 转换。
+// DeckOps5：prepareNodePayload 同步消费返回值；复用模块级 scratch 消除每节点临时对象分配。
+const DECK5_EXTRA_PARTS_SCRATCH = {
+  tag: "", colSpan: 1, rowSpan: 1, tcb: 0, intrinsic0: null, intrinsic1: null, intrinsicRecord: null,
+  firstPresent: false, firstStyleRef: null, firstStyleSig: undefined, firstFontMetrics: null,
+};
 function extraKeyPartsForNewNodeDeckOps3(node, detail = null) {
   const deep = detail ? (activeOpsPrepFlags !== null ? activeOpsPrepFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
   const started = deep ? now() : 0;
@@ -2839,6 +2971,21 @@ function extraKeyPartsForNewNodeDeckOps3(node, detail = null) {
     const elapsed = now() - started;
     detail.opsPrepExtraKeyMs = (detail.opsPrepExtraKeyMs || 0) + elapsed;
     detail.opsPrepNewExtraKeyMs = (detail.opsPrepNewExtraKeyMs || 0) + elapsed;
+  }
+  if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5) {
+    const scratch = DECK5_EXTRA_PARTS_SCRATCH;
+    scratch.tag = tag;
+    scratch.colSpan = colSpan;
+    scratch.rowSpan = rowSpan;
+    scratch.tcb = tcb;
+    scratch.intrinsic0 = intrinsic0;
+    scratch.intrinsic1 = intrinsic1;
+    scratch.intrinsicRecord = intrinsicRecord;
+    scratch.firstPresent = firstPresent;
+    scratch.firstStyleRef = firstStyleRef;
+    scratch.firstStyleSig = firstStyleSig;
+    scratch.firstFontMetrics = firstFontMetrics;
+    return scratch;
   }
   return { tag, colSpan, rowSpan, tcb, intrinsic0, intrinsic1, intrinsicRecord, firstPresent, firstStyleRef, firstStyleSig, firstFontMetrics };
 }
@@ -3606,10 +3753,11 @@ export function createWasmKernel(api, options = {}) {
       const sigStarted = deep ? now() : 0;
       if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
       styleSig = styleSignatureNew(styleRef, detail, deep, sigStarted);
+      if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + 1;
     } else {
       styleSig = styleSignature(styleRef, detail, "new");
+      if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + ((detail.styleSigBuilds || 0) - styleBuildsBefore);
     }
-    if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + ((detail.styleSigBuilds || 0) - styleBuildsBefore);
     const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig, detail);
     const deckOps3Extra = deckOps3 && deckOps2;
     const extraParts = deckOps3Extra
@@ -4208,6 +4356,7 @@ export function createWasmKernel(api, options = {}) {
     if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
     if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
     if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
+    if (detail && activeOpsPrepFlags.deckOps5) detail.opsPrepDeckOps5 = true;
     try {
       return layoutV2Core(request, detail);
     } finally {
@@ -4222,6 +4371,9 @@ export function createWasmKernel(api, options = {}) {
     let pendingStyles = null;
     let pendingTexts = null;
     let metaOverlay = null;
+    let newMetaPaths = null;
+    let newMetaValues = null;
+    const deckOps5State = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5;
     let removedKeyById = null;
     tree.removedKeyById = null;
     if (detail) {
@@ -4262,8 +4414,24 @@ export function createWasmKernel(api, options = {}) {
         if (metaOverlay !== null) metaOverlay.delete(path);
       },
       writeMeta(path, meta) {
-        if (metaOverlay === null) metaOverlay = new Map();
-        metaOverlay.set(path, meta);
+        if (deckOps5State) {
+          if (newMetaPaths === null) { newMetaPaths = []; newMetaValues = []; }
+          newMetaPaths.push(path);
+          newMetaValues.push(meta);
+        } else {
+          if (metaOverlay === null) metaOverlay = new Map();
+          metaOverlay.set(path, meta);
+        }
+        if (detail) detail.metaOverlayWrites += 1;
+      },
+      writeExistingMeta(path, meta) {
+        if (deckOps5State) {
+          if (metaOverlay === null) metaOverlay = new Map();
+          metaOverlay.set(path, meta);
+        } else {
+          if (metaOverlay === null) metaOverlay = new Map();
+          metaOverlay.set(path, meta);
+        }
         if (detail) detail.metaOverlayWrites += 1;
       },
       removedMap() {
@@ -4288,8 +4456,12 @@ export function createWasmKernel(api, options = {}) {
         let commitMetaEntries = 0;
         let commitStyleEntries = 0;
         let commitTextEntries = 0;
+        if (newMetaPaths !== null) {
+          commitMetaEntries += newMetaPaths.length;
+          for (let index = 0; index < newMetaPaths.length; index += 1) tree.meta.set(newMetaPaths[index], newMetaValues[index]);
+        }
         if (metaOverlay !== null) {
-          commitMetaEntries = metaOverlay.size;
+          commitMetaEntries += metaOverlay.size;
           for (const [path, meta] of metaOverlay) tree.meta.set(path, meta);
         }
         if (pendingStyles !== null) {
@@ -4314,9 +4486,11 @@ export function createWasmKernel(api, options = {}) {
   function layoutDeltaV2(delta, detail) {
     const previousOpsPrepFlags = activeOpsPrepFlags;
     activeOpsPrepFlags = captureOpsPrepFrameFlags(detail);
+    let opsForFlush = null;
     if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
     if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
     if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
+    if (detail && activeOpsPrepFlags.deckOps5) detail.opsPrepDeckOps5 = true;
     try {
     markOpsPrepDeep(detail);
     const deep = opsPrepDeepActive(detail);
@@ -4350,6 +4524,7 @@ export function createWasmKernel(api, options = {}) {
     const prep = createDeltaOpsPrepState(tree, detail);
     if (deep) detail.opsPrepCreateStateMs = (detail.opsPrepCreateStateMs || 0) + (now() - createStateStarted);
     const ops = [];
+    if (detail && !deep && activeOpsPrepFlags.deckOps5) opsForFlush = ops;
     const pushOp = makeOpsPusher(ops, detail, deep);
     let needFull = false;
 
@@ -4389,7 +4564,9 @@ export function createWasmKernel(api, options = {}) {
       if (detail) detail.removalSorts = (detail.removalSorts || 0) + 1;
     }
     if (deckOps2Enabled()) {
-      if (topRemovals.length > 0) deleteTopRemovalsBatch(tree, topRemovals, pushOp, () => prep.removedMap());
+      if (topRemovals.length > 0) {
+        deleteTopRemovalsBatch(tree, topRemovals, pushOp, () => prep.removedMap());
+      }
     } else {
       for (const path of topRemovals) {
         const id = tree.pathToId.get(path);
@@ -4477,9 +4654,10 @@ export function createWasmKernel(api, options = {}) {
           tree.liveNodes.set(node.path, node);
         }
         newNodesMonotonicComputed = true;
-        for (const node of upserts) {
+        const syncEntries = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5 ? oldUpserts : upserts;
+        for (const node of syncEntries) {
           if (!node || typeof node.path !== "string") continue;
-          if (!oldEntries.has(node.path)) continue;
+          if (syncEntries === upserts && !oldEntries.has(node.path)) continue;
           const id = tree.pathToId.get(node.path);
           if (id === undefined) allocateNodeId(tree, node.path, node);
           else syncEntryNodeId(node, id);
@@ -4746,7 +4924,8 @@ export function createWasmKernel(api, options = {}) {
         detail.opsPrepExistingMetaBuildMs = (detail.opsPrepExistingMetaBuildMs || 0) + elapsed;
       }
       const metaWriteStarted = deep ? now() : 0;
-      prep.writeMeta(node.path, nextMeta);
+      if (prep.writeExistingMeta) prep.writeExistingMeta(node.path, nextMeta);
+      else prep.writeMeta(node.path, nextMeta);
       if (deep) {
         const elapsed = now() - metaWriteStarted;
         detail.opsPrepMetaWriteMs = (detail.opsPrepMetaWriteMs || 0) + elapsed;
@@ -4858,6 +5037,7 @@ export function createWasmKernel(api, options = {}) {
     }
     return response;
     } finally {
+      if (opsForFlush !== null && activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5) flushDeltaOpsCounters(opsForFlush, detail);
       activeOpsPrepFlags = previousOpsPrepFlags;
     }
   }
