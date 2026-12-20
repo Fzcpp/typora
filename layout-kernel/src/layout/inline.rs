@@ -39,6 +39,21 @@ fn no_break_after_fast(ch: char) -> bool {
 }
 
 #[inline]
+fn ascii_can_break_between_fast(prev: u8, cur: u8) -> bool {
+    if matches!(prev, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+        || matches!(cur, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    {
+        return true;
+    }
+    if matches!(cur, b',' | b'.' | b':' | b';' | b'!' | b'?' | b')' | b']' | b'}' | b'%')
+        || matches!(prev, b'(' | b'[' | b'{')
+    {
+        return false;
+    }
+    prev == b'-' || prev == b'/'
+}
+
+#[inline]
 pub(super) fn can_break_between_fast(prev: char, cur: char) -> bool {
     if prev.is_ascii() && cur.is_ascii() {
         if matches!(prev, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
@@ -419,6 +434,86 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             });
         }
         if crate::layout::INLINE_BOX_FLEX_FAST {
+            if crate::layout::WASM_BODY4_FAST && text.is_ascii() {
+                let bytes = text.as_bytes();
+                let has_first = template.first.is_some();
+                let first_advances = if has_first { first_line.and_then(|first| first.advances.as_deref()) } else { None };
+                let mut start_original = 0usize;
+                let mut unit_space = false;
+                let mut width = 0.0f32;
+                let mut first_width = 0.0f32;
+                let mut open = false;
+                let mut prev: Option<u8> = None;
+                let mut total = 0usize;
+                let mut prev_emitted_space = false;
+                for (index, &byte) in bytes.iter().enumerate() {
+                    total = index + 1;
+                    if byte == b'\r' { continue; }
+                    let raw_space = matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c);
+                    let mut ch = byte;
+                    if raw_space && !preserve {
+                        if prev_emitted_space { continue; }
+                        prev_emitted_space = true;
+                        ch = b' ';
+                    } else {
+                        prev_emitted_space = false;
+                    }
+                    let advance = advances.get(index).copied().unwrap_or(0.0);
+                    let first_advance = if has_first {
+                        match first_advances {
+                            Some(list) => list.get(index).copied().unwrap_or(advance),
+                            None => advance,
+                        }
+                    } else {
+                        0.0
+                    };
+                    if ch == b'\n' && preserve {
+                        if open && index > start_original {
+                            push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                        }
+                        let mut forced = template.clone();
+                        forced.run = Some(run);
+                        forced.start = offset + index;
+                        forced.end = offset + index;
+                        forced.width = 0.0;
+                        if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
+                        forced.force_break = true;
+                        items.push(forced);
+                        open = false;
+                        width = 0.0;
+                        first_width = 0.0;
+                        prev = None;
+                        start_original = index + 1;
+                        unit_space = false;
+                        continue;
+                    }
+                    let space = raw_space;
+                    let breakable = match prev {
+                        Some(previous) => ascii_can_break_between_fast(previous, ch),
+                        None => false,
+                    };
+                    if open && breakable {
+                        push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                        start_original = index;
+                        unit_space = space;
+                        width = 0.0;
+                        first_width = 0.0;
+                    } else if !open {
+                        start_original = index;
+                        unit_space = space;
+                        width = 0.0;
+                        first_width = 0.0;
+                    }
+                    open = true;
+                    width += advance;
+                    if has_first { first_width += first_advance; }
+                    prev = Some(ch);
+                }
+                if open {
+                    push_unit(items, &template, run, offset, start_original, total, width, first_width, unit_space, strut);
+                }
+                return;
+            }
             let first_advances = first_line.and_then(|first| first.advances.as_deref());
             let mut start_original = 0usize;
             let mut unit_space = false;
@@ -1267,6 +1362,11 @@ mod tests {
         for &a in &chars {
             for &b in &chars {
                 assert_eq!(can_break_between_fast(a, b), can_break_between(a, b), "pair {:#x} {:#x}", a as u32, b as u32);
+            }
+        }
+        for a in 0u8..=0x7F {
+            for b in 0u8..=0x7F {
+                assert_eq!(ascii_can_break_between_fast(a, b), can_break_between_fast(a as char, b as char), "ascii {:#x} {:#x}", a, b);
             }
         }
     }

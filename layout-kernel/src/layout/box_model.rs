@@ -18,10 +18,21 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
 
+    #[inline]
+    fn is_bfc_root_with_style(&self, index: usize, style: &CompiledStyle) -> bool {
+        if style.has_bfc_style() { return true; }
+        if style.is_out_of_flow() { return false; }
+        let Some(parent) = self.nodes.parent(index) else { return false; };
+        let parent_style = self.style_of(parent);
+        parent_style.is_flex_container() || parent_style.is_grid_container()
+    }
+
     /// 建 BFC 的盒不会和自己的子盒合并外边距（CSS 2.1 §8.3.1）。
     /// 少了这一条：`overflow:hidden` 的面板会把子元素的 12px 边距顶到 body 外面。
     pub(super) fn is_bfc_root(&self, index: usize) -> bool {
-        if crate::layout::WASM_BODY2_FAST {
+        if crate::layout::WASM_BODY4_FAST {
+            self.is_bfc_root_with_style(index, self.style_of(index))
+        } else if crate::layout::WASM_BODY2_FAST {
             let style = self.style_of(index);
             if style.has_bfc_style() { return true; }
             if style.is_out_of_flow() { return false; }
@@ -41,7 +52,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
-        if border.top > 0.0 || padding.top > 0.0 || !self.nodes.text(index).trim().is_empty() || self.is_bfc_root(index) {
+        if border.top > 0.0 || padding.top > 0.0 || !self.nodes.text(index).trim().is_empty()
+            || if crate::layout::WASM_BODY4_FAST { self.is_bfc_root_with_style(index, style_value) } else { self.is_bfc_root(index) }
+        {
             return margin.top;
         }
         for kid in self.kids_of(index).iter().copied() {
@@ -128,12 +141,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         floats: &[FloatBox],
         ignore_height: bool,
     ) -> Laid {
-        if self.is_display_none(index) {
+        let early_style = if crate::layout::WASM_BODY4_FAST { Some(self.style_of(index)) } else { None };
+        let display_none = match early_style {
+            Some(style) => style.is_display_none(),
+            None => self.is_display_none(index),
+        };
+        if display_none {
             return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
         }
         let call_border_x = border_x;
         let call_border_y = border_y;
-        let style_value = self.style_of(index);
+        let style_value = match early_style {
+            Some(style) => style,
+            None => self.style_of(index),
+        };
         let font_size = if crate::layout::WASM_BODY2_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
@@ -474,7 +495,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
 
-        let escapes_self = border.bottom == 0.0 && padding.bottom == 0.0 && !self.is_bfc_root(index);
+        let escapes_self = border.bottom == 0.0 && padding.bottom == 0.0
+            && !if crate::layout::WASM_BODY4_FAST { self.is_bfc_root_with_style(index, style_value) } else { self.is_bfc_root(index) };
         let bottom_margin = if escapes_self { collapse(margin.bottom, escaped_bottom) } else { margin.bottom };
         let laid = Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin };
         if let Some(ticket) = cache_ticket { self.cache_store(ticket, laid); }
