@@ -96,6 +96,7 @@ function captureOpsPrepFrameFlags(detail) {
   const bundleEncodeReuse = !disabled("__typoraDisableBundleEncodeReuse");
   return {
     deckOps2: !disabled("__typoraDisableDeckOps2"),
+    deckOps3: !disabled("__typoraDisableDeckOps3"),
     newNodeStyleSigCache: !disabled("__typoraDisableNewNodeStyleSigCache"),
     styleSigLastHit: !disabled("__typoraDisableStyleSigLastHit"),
     bundleEncodeReuse,
@@ -621,6 +622,12 @@ function deckOps2Enabled() {
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps2 === true);
 }
 
+// DeckOps3：opsPrep new 路径深化优化总回退开关；置 true 回到基线逐字节行为。
+function deckOps3Enabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.deckOps3;
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps3 === true);
+}
+
 // J3：new 节点样式签名的预索引 schema + 内容候选缓存（按 schema 候选逐值 Object.is）。
 // 仅原始值（null/string/number/boolean）进入跨对象缓存，命中前逐值精确校验，
 // 原地 mutate 会失效重建；非原始值不进入新缓存。schema/内容缓存均有界。
@@ -839,9 +846,15 @@ function styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKey
 function styleSignatureNew(source, detail, deep, deepStarted) {
   const rawKeys = Object.keys(source);
   if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
-  const useLastHit = styleSigLastHitEnabled();
+  const frameFlags = activeOpsPrepFlags;
+  const useLastHit = frameFlags !== null
+    ? frameFlags.styleSigLastHit
+    : !(typeof globalThis !== "undefined" && globalThis.__typoraDisableStyleSigLastHit === true);
   // DeckOps2：交替样式节点优先命中最近 schema 的键序缓存，未命中再走原有解析。
-  const schema = deckOps2Enabled() ? (resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys)) : newStyleSchemaFor(source, rawKeys);
+  const recentEnabled = frameFlags !== null
+    ? frameFlags.deckOps2
+    : !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps2 === true);
+  const schema = recentEnabled ? (resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys)) : newStyleSchemaFor(source, rawKeys);
   const keys = schema.sortedKeys;
   const entries = schema.entries;
   const lastHit = schema.lastHit !== undefined ? schema.lastHit : null;
@@ -893,12 +906,13 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
 }
 
 export function styleSignature(style, detail = null, scope = "") {
-  const deep = opsPrepDeepActive(detail);
+  const frameFlags = activeOpsPrepFlags;
+  const deep = detail ? (frameFlags !== null ? frameFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
   const deepStarted = deep ? now() : 0;
   if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
   const source = style && typeof style === "object" ? style : null;
   if (!source) return finishStyleSig(detail, deep, deepStarted, EMPTY_STYLE_SIGNATURE, scope);
-  if (scope === "new" && newNodeStyleSigCacheEnabled()) {
+  if (scope === "new" && (frameFlags !== null ? frameFlags.newNodeStyleSigCache : newNodeStyleSigCacheEnabled())) {
     return styleSignatureNew(source, detail, deep, deepStarted);
   }
   return styleSignatureBaseline(source, detail, deep, deepStarted, scope);
@@ -1096,6 +1110,8 @@ const SIMPLE_TEXT_BUNDLE_CACHE_MAX = 512;
 const SIMPLE_TEXT_BUNDLE_CACHE_MAX_TEXT = 256;
 const PRE_NORMALIZED_BUNDLE_OPTIONS = { preNormalized: true };
 const PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS = { preNormalized: true, trustBundle: true };
+const PRE_NORMALIZED_BUNDLE_OPTIONS_DECK3 = { preNormalized: true, fastPath: true };
+const PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS_DECK3 = { preNormalized: true, trustBundle: true, fastPath: true };
 
 function simpleTextBundleCacheKey(bundle) {
   if (!bundle || bundle.textMetrics != null || bundle.fontMetrics != null) return null;
@@ -1586,7 +1602,17 @@ function sameA2InlineEntryDirect(entry, snap) {
     && Object.is(entry.trimWidth, nums[4]) && Object.is(entry.strutAscent, nums[5])
     && Object.is(entry.textOffset, nums[6]) && Object.is(entry.lineAscent, nums[7])
     && Object.is(entry.lineBoxHeight, nums[8]) && Object.is(entry.naturalLineHeight, nums[9]))) return false;
-  return sameA2Advances(entry.advances, snap.advances) && sameA2FirstLineDirect(entry.firstLine, snap.firstLine);
+  if (snap.advances === null) {
+    if (Array.isArray(entry.advances)) return false;
+  } else if (!sameA2Advances(entry.advances, snap.advances)) {
+    return false;
+  }
+  if (snap.firstLine === null) {
+    if (entry.firstLine != null) return false;
+  } else if (!sameA2FirstLineDirect(entry.firstLine, snap.firstLine)) {
+    return false;
+  }
+  return true;
 }
 
 function snapshotA2InlineDirect(inline) {
@@ -1630,6 +1656,59 @@ function sameNewTextRawSourceDirect(source, snap, defaultMetricsRev) {
   return sameA2InlineDirect(source.inline, snap.inline);
 }
 
+function hashA2CacheScalar(hash, value) {
+  if (typeof value === "number") {
+    BUNDLE_HASH_F64[0] = value;
+    hash = Math.imul(hash ^ BUNDLE_HASH_U32[0], 16777619);
+    return Math.imul(hash ^ BUNDLE_HASH_U32[1], 16777619);
+  }
+  if (value === undefined) return Math.imul(hash ^ 0x1a2b3c, 16777619);
+  if (value === null) return Math.imul(hash ^ 0x2b3c4d, 16777619);
+  if (typeof value === "string") return hashBundleString(hash, value, true);
+  if (typeof value === "boolean") return Math.imul(hash ^ (value ? 0x3c4d5e : 0x4d5e6f), 16777619);
+  return Math.imul(hash ^ 0x5e6f70, 16777619);
+}
+
+// DeckOps3：A2 new 文本构建缓存改用数值哈希桶（命中前仍逐字段精确校验），
+// 并把 inline element 节点纳入缓存；键不再拼接字符串，元素节点在快照中记录解析后的 NodeId。
+function newTextBuildCacheHash(source, defaultMetricsRev) {
+  let hash = 0x811c9dc5;
+  const inline = source.inline;
+  let inlineTag = 0x2000;
+  if (Array.isArray(inline)) {
+    for (let index = 0; index < inline.length; index += 1) {
+      const entry = inline[index];
+      if (entry && entry.type === "element") return null;
+    }
+    inlineTag = 0x1000 + inline.length * 2;
+  }
+  hash = Math.imul(hash ^ inlineTag, 16777619);
+  const text = source.text == null ? "" : String(source.text);
+  hash = hashBundleString(hash, text, true);
+  hash = hashBundleNumber(hash, textMetricsRevOf(source, defaultMetricsRev));
+  const tm = source.textMetrics;
+  if (tm && typeof tm === "object") {
+    hash = Math.imul(hash ^ 0x31, 16777619);
+    hash = hashA2CacheScalar(hash, tm.width);
+    hash = hashA2CacheScalar(hash, tm.ascent);
+    hash = hashA2CacheScalar(hash, tm.descent);
+    hash = hashA2CacheScalar(hash, tm.normalLineHeight);
+  } else {
+    hash = Math.imul(hash ^ (tm ? 0x32 : 0x33), 16777619);
+  }
+  const fm = source.fontMetrics;
+  if (fm && typeof fm === "object") {
+    hash = Math.imul(hash ^ 0x41, 16777619);
+    hash = hashA2CacheScalar(hash, fm.ascent);
+    hash = hashA2CacheScalar(hash, fm.descent);
+    hash = hashA2CacheScalar(hash, fm.normalLineHeight);
+    hash = hashA2CacheScalar(hash, fm.lineBoxHeight);
+  } else {
+    hash = Math.imul(hash ^ (fm ? 0x42 : 0x43), 16777619);
+  }
+  return hash >>> 0;
+}
+
 function newTextBuildCacheKey(source, defaultMetricsRev) {
   const inline = source.inline;
   let inlineTag = "n";
@@ -1667,7 +1746,115 @@ function lookupNewTextBuildCache(cache, key, source, defaultMetricsRev, direct =
   return null;
 }
 
-function insertNewTextBuildCache(cache, order, key, bundle, bytes, bundleKey, raw) {
+// DeckOps3：含 inline element 的 new 节点使用独立有界缓存，快照记录解析后的 NodeId；
+// 命中前重新解析路径并校验 NodeId，ID 变化或路径失效自动回退构建，不污染 A2 缓存。
+function snapshotElementInlineDirect(inline, pathToId) {
+  if (!Array.isArray(inline)) return A2_UNSUPPORTED;
+  const entries = new Array(inline.length);
+  for (let index = 0; index < inline.length; index += 1) {
+    const entry = inline[index];
+    if (entry && entry.type === "element") {
+      if (typeof entry.path !== "string") return A2_UNSUPPORTED;
+      const nodeId = pathToId.get(entry.path);
+      if (!Number.isInteger(nodeId) || nodeId <= 0 || nodeId > MAX_NODE_ID) return A2_UNSUPPORTED;
+      entries[index] = { element: true, path: entry.path, nodeId };
+      continue;
+    }
+    const snap = snapshotA2InlineEntryDirect(entry);
+    if (snap === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+    entries[index] = snap;
+  }
+  return { kind: 1, entries };
+}
+
+function sameElementInlineDirect(inline, snap, pathToId) {
+  if (!Array.isArray(inline) || inline.length !== snap.entries.length) return false;
+  for (let index = 0; index < inline.length; index += 1) {
+    const entry = inline[index];
+    const expected = snap.entries[index];
+    if (expected.element === true) {
+      if (!entry || entry.type !== "element") return false;
+      if (entry.path !== expected.path) return false;
+      if (pathToId.get(entry.path) !== expected.nodeId) return false;
+      continue;
+    }
+    if (entry && entry.type === "element") return false;
+    if (!sameA2InlineEntryDirect(entry, expected)) return false;
+  }
+  return true;
+}
+
+function snapshotElementRawSourceDirect(source, defaultMetricsRev, pathToId) {
+  const text = source.text == null ? "" : String(source.text);
+  const textMetrics = snapshotA2TextMetricsDirect(source.textMetrics);
+  if (textMetrics === A2_UNSUPPORTED) return null;
+  const fontMetrics = snapshotA2FontMetricsDirect(source.fontMetrics);
+  if (fontMetrics === A2_UNSUPPORTED) return null;
+  const inline = snapshotElementInlineDirect(source.inline, pathToId);
+  if (inline === A2_UNSUPPORTED) return null;
+  return { text, rev: textMetricsRevOf(source, defaultMetricsRev), textMetrics, fontMetrics, inline };
+}
+
+function sameElementRawSourceDirect(source, snap, defaultMetricsRev, pathToId) {
+  if ((source.text == null ? "" : String(source.text)) !== snap.text) return false;
+  if (textMetricsRevOf(source, defaultMetricsRev) !== snap.rev) return false;
+  if (!sameA2TextMetricsDirect(source.textMetrics, snap.textMetrics)) return false;
+  if (!sameA2FontMetricsDirect(source.fontMetrics, snap.fontMetrics)) return false;
+  return sameElementInlineDirect(source.inline, snap.inline, pathToId);
+}
+
+function lookupElementTextBuildCache(cache, key, source, defaultMetricsRev, pathToId) {
+  const bucket = cache.get(key);
+  if (bucket === undefined) return null;
+  for (let index = bucket.length - 1; index >= 0; index -= 1) {
+    const entry = bucket[index];
+    if (sameElementRawSourceDirect(source, entry.raw, defaultMetricsRev, pathToId)) return entry;
+  }
+  return null;
+}
+
+function newElementTextBuildHash(source, defaultMetricsRev) {
+  const inline = source.inline;
+  if (!Array.isArray(inline)) return null;
+  let hash = 0x811c9dc5;
+  hash = Math.imul(hash ^ (0x3000 + inline.length), 16777619);
+  let elements = 0;
+  for (let index = 0; index < inline.length; index += 1) {
+    const entry = inline[index];
+    if (entry && entry.type === "element") {
+      elements += 1;
+      hash = hashBundleString(hash, typeof entry.path === "string" ? entry.path : String(entry.path), true);
+      hash = Math.imul(hash ^ 0x51, 16777619);
+    }
+  }
+  if (elements === 0) return null;
+  const text = source.text == null ? "" : String(source.text);
+  hash = hashBundleString(hash, text, true);
+  hash = hashBundleNumber(hash, textMetricsRevOf(source, defaultMetricsRev));
+  const tm = source.textMetrics;
+  if (tm && typeof tm === "object") {
+    hash = Math.imul(hash ^ 0x31, 16777619);
+    hash = hashA2CacheScalar(hash, tm.width);
+    hash = hashA2CacheScalar(hash, tm.ascent);
+    hash = hashA2CacheScalar(hash, tm.descent);
+    hash = hashA2CacheScalar(hash, tm.normalLineHeight);
+  } else {
+    hash = Math.imul(hash ^ (tm ? 0x32 : 0x33), 16777619);
+  }
+  const fm = source.fontMetrics;
+  if (fm && typeof fm === "object") {
+    hash = Math.imul(hash ^ 0x41, 16777619);
+    hash = hashA2CacheScalar(hash, fm.ascent);
+    hash = hashA2CacheScalar(hash, fm.descent);
+    hash = hashA2CacheScalar(hash, fm.normalLineHeight);
+    hash = hashA2CacheScalar(hash, fm.lineBoxHeight);
+  } else {
+    hash = Math.imul(hash ^ (fm ? 0x42 : 0x43), 16777619);
+  }
+  return hash >>> 0;
+}
+
+function insertNewTextBuildCache(cache, order, key, bundle, bytes, bundleKey, raw, fastPath = false, textId = 0, bundleEpoch = -1) {
   let bucket = cache.get(key);
   if (bucket === undefined) {
     bucket = [];
@@ -1677,7 +1864,14 @@ function insertNewTextBuildCache(cache, order, key, bundle, bytes, bundleKey, ra
     key,
     bundle,
     raw,
-    options: { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey } },
+    options: fastPath
+      ? { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey }, fastPath: true }
+      : { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey } },
+    textId,
+    bundleEpoch,
+    cachedResult: textId > 0 && bytes instanceof Uint8Array && typeof bundleKey === "string"
+      ? { textId, bundleKey, bytes }
+      : null,
   };
   bucket.push(entry);
   order.push(entry);
@@ -1727,17 +1921,21 @@ function buildTextBundle(node, resolveNodeId, defaultMetricsRev = 0, detail = nu
   let inline = null;
   let inlineLength = 0;
   if (Array.isArray(source.inline)) {
-    inlineLength = source.inline.length;
-    inline = source.inline.map((entry) => {
+    const sourceInline = source.inline;
+    inlineLength = sourceInline.length;
+    inline = new Array(inlineLength);
+    for (let index = 0; index < inlineLength; index += 1) {
+      const entry = sourceInline[index];
       if (entry && entry.type === "element") {
         const id = resolveNodeId(entry.path);
         if (!Number.isInteger(id) || id <= 0 || id > MAX_NODE_ID) {
           throw new Error("[typora-kernel-v2] inline element path missing node id: " + String(entry.path));
         }
-        return { kind: "element", nodeId: id };
+        inline[index] = { kind: "element", nodeId: id };
+      } else {
+        inline[index] = normalizeInlineTextEntry(entry);
       }
-      return normalizeInlineTextEntry(entry);
-    });
+    }
   }
   const bundle = {
     text: source.text == null ? "" : String(source.text),
@@ -2472,6 +2670,47 @@ export function extraKeyPartsOf(node, detail = null, scope = "") {
   return parts;
 }
 
+// DeckOps3：新节点额外字段一次换算，同时产出 record 需要的 intrinsic f32 数组，
+// 避免 prepareNodePayload 与 record 重复做 tag/span/intrinsic 转换。
+function extraKeyPartsForNewNodeDeckOps3(node, detail = null) {
+  const deep = detail ? (activeOpsPrepFlags !== null ? activeOpsPrepFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
+  const started = deep ? now() : 0;
+  const source = node || {};
+  const tag = String(source.tag == null ? "" : source.tag);
+  const rawColSpan = source.colSpan;
+  const colSpan = rawColSpan == null ? 1 : intOf(rawColSpan);
+  const rawRowSpan = source.rowSpan;
+  const rowSpan = rawRowSpan == null ? 1 : intOf(rawRowSpan);
+  const tcb = source.transformContainingBlock === true ? 1 : 0;
+  const rawIntrinsic = source.intrinsic;
+  let intrinsic0 = null;
+  let intrinsic1 = null;
+  let intrinsicRecord = null;
+  if (Array.isArray(rawIntrinsic) && rawIntrinsic.length >= 2) {
+    const f0 = f32Of(rawIntrinsic[0]);
+    const f1 = f32Of(rawIntrinsic[1]);
+    intrinsicRecord = [f0, f1];
+    intrinsic0 = f0 === 0 ? 0 : f0;
+    intrinsic1 = f1 === 0 ? 0 : f1;
+  }
+  let firstPresent = false;
+  let firstStyleRef = null;
+  let firstStyleSig;
+  let firstFontMetrics = null;
+  if (source.firstLine) {
+    firstPresent = true;
+    firstStyleRef = styleInputRefOf(source.firstLine.style);
+    firstStyleSig = firstStyleRef ? styleSignature(firstStyleRef, detail, "new") : EMPTY_STYLE_SIGNATURE;
+    firstFontMetrics = source.firstLine.fontMetrics ? normalizeFontMetrics(source.firstLine.fontMetrics) : null;
+  }
+  if (deep) {
+    const elapsed = now() - started;
+    detail.opsPrepExtraKeyMs = (detail.opsPrepExtraKeyMs || 0) + elapsed;
+    detail.opsPrepNewExtraKeyMs = (detail.opsPrepNewExtraKeyMs || 0) + elapsed;
+  }
+  return { tag, colSpan, rowSpan, tcb, intrinsic0, intrinsic1, intrinsicRecord, firstPresent, firstStyleRef, firstStyleSig, firstFontMetrics };
+}
+
 // DeckOps2：新节点首帧 meta 只保留后续帧比较真正读取的额外字段，省掉未消费的
 // intrinsic/first/extraKey 字符串与中间对象；首行样式签名仍走 new 路径。
 function extraKeyPartsForNewNode(node, detail = null) {
@@ -2696,6 +2935,8 @@ export function createWasmKernel(api, options = {}) {
   // A2：new 节点文本构建缓存随内核实例隔离，与 J2 规范缓存同生命周期。
   const newTextBuildCache = new Map();
   const newTextBuildCacheOrder = [];
+  const elementTextBuildCache = new Map();
+  const elementTextBuildCacheOrder = [];
   const trees = new Map();
   let frameCounter = 0;
   const lastTemplateStats = { hits: 0, misses: 0, entries: 0, bytes: 0 };
@@ -3077,17 +3318,55 @@ export function createWasmKernel(api, options = {}) {
     return id;
   }
 
-  function getOrCreateTextId(tree, bundle, detail = null, scope = "", presetOptions = null) {
-    const deep = opsPrepDeepActive(detail);
+  function getOrCreateTextId(tree, bundle, detail = null, scope = "", presetOptions = null, skipNormalizedCache = false, cachedEntry = null) {
+    const frameFlags = activeOpsPrepFlags;
+    const deep = detail ? (frameFlags !== null ? frameFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
     if (textRegistry && typeof textRegistry.internBundle === "function") {
       const started = deep ? now() : 0;
       const encodeBefore = deep ? (detail.opsPrepInternEncodeMs || 0) : 0;
-      const reuseEnabled = bundleEncodeReuseEnabled();
-      const deckOps2 = deckOps2Enabled();
-      let options = reuseEnabled ? (presetOptions !== null ? presetOptions : (deckOps2 ? PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS : PRE_NORMALIZED_BUNDLE_OPTIONS)) : null;
+      const reuseEnabled = frameFlags !== null ? frameFlags.bundleEncodeReuse : bundleEncodeReuseEnabled();
+      const deckOps2 = frameFlags !== null ? frameFlags.deckOps2 : deckOps2Enabled();
+      const deckOps3 = frameFlags !== null ? frameFlags.deckOps3 : deckOps3Enabled();
+      if (cachedEntry !== null && deckOps3 && reuseEnabled && cachedEntry.textId > 0 && cachedEntry.cachedResult !== null
+        && typeof textRegistry.getBundleEpoch === "function" && typeof textRegistry.touchBundleById === "function"
+        && cachedEntry.bundleEpoch === textRegistry.getBundleEpoch()) {
+        const cachedResult = cachedEntry.cachedResult;
+        const cachedBytes = cachedResult.bytes;
+        const cachedKey = cachedResult.bundleKey;
+        if (cachedBytes instanceof Uint8Array && typeof cachedKey === "string"
+          && textRegistry.touchBundleById(cachedEntry.textId)) {
+          const cachedId = cachedEntry.textId;
+          if (deckOps2) {
+            tree.textById.set(cachedId, bundle);
+          } else {
+            tree.texts.set(cachedKey, cachedId);
+            tree.textById.set(cachedId, bundle);
+          }
+          if (detail) {
+            detail.internCalls = (detail.internCalls || 0) + 1;
+            detail.internTotalBytes = (detail.internTotalBytes || 0) + cachedBytes.byteLength;
+            detail.internKeyChars = (detail.internKeyChars || 0) + cachedKey.length;
+          }
+          if (deep) {
+            const elapsed = now() - started;
+            detail.opsPrepInternTotalMs = (detail.opsPrepInternTotalMs || 0) + elapsed;
+            detail.opsPrepInternKeyMapMs = (detail.opsPrepInternKeyMapMs || 0) + elapsed;
+            if (scope === "new") detail.opsPrepNewInternMs = (detail.opsPrepNewInternMs || 0) + elapsed;
+            else if (scope === "existing") detail.opsPrepExistingInternMs = (detail.opsPrepExistingInternMs || 0) + elapsed;
+          }
+          return cachedResult;
+        }
+      }
+      let options = reuseEnabled
+        ? (presetOptions !== null
+          ? presetOptions
+          : (deckOps2
+            ? (deckOps3 ? PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS_DECK3 : PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS)
+            : (deckOps3 ? PRE_NORMALIZED_BUNDLE_OPTIONS_DECK3 : PRE_NORMALIZED_BUNDLE_OPTIONS)))
+        : null;
       let simpleCacheKey = null;
       let normalizedCacheLookup = null;
-      if (reuseEnabled && presetOptions === null) {
+      if (reuseEnabled && presetOptions === null && !skipNormalizedCache) {
         simpleCacheKey = simpleTextBundleCacheKey(bundle);
         if (simpleCacheKey !== null) {
           const cached = simpleTextBundleCache.get(simpleCacheKey);
@@ -3114,16 +3393,24 @@ export function createWasmKernel(api, options = {}) {
       if (id <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
       const key = interned && interned.key != null ? interned.key : (interned && interned.canonicalBytes ? String(interned.canonicalBytes.length) : JSON.stringify(bundle));
       const bytes = interned && interned.canonicalBytes instanceof Uint8Array ? interned.canonicalBytes : null;
+      if (cachedEntry !== null && deckOps3 && reuseEnabled && typeof textRegistry.getBundleEpoch === "function"
+        && Number.isInteger(id) && bytes && typeof key === "string") {
+        cachedEntry.textId = id;
+        cachedEntry.bundleEpoch = textRegistry.getBundleEpoch();
+        cachedEntry.cachedResult = { textId: id, bundleKey: key, bytes };
+      }
       if (reuseEnabled && bytes && typeof key === "string") {
         if (simpleCacheKey !== null) {
           if (!simpleTextBundleCache.has(simpleCacheKey)) {
             if (simpleTextBundleCache.size >= SIMPLE_TEXT_BUNDLE_CACHE_MAX) {
               simpleTextBundleCache.delete(simpleTextBundleCache.keys().next().value);
             }
-            simpleTextBundleCache.set(simpleCacheKey, {
-              preNormalized: true,
-              precomputed: { canonicalBytes: bytes, key },
-            });
+            simpleTextBundleCache.set(simpleCacheKey, deckOps3
+              ? { preNormalized: true, precomputed: { canonicalBytes: bytes, key }, fastPath: true }
+              : {
+                preNormalized: true,
+                precomputed: { canonicalBytes: bytes, key },
+              });
           }
         } else if (normalizedCacheLookup !== null && normalizedCacheLookup.entry === null) {
           insertNormalizedBundleCache(normalizedBundleCache, normalizedBundleCacheOrder, normalizedCacheLookup.hash, bundle, bytes, key);
@@ -3167,11 +3454,13 @@ export function createWasmKernel(api, options = {}) {
     return id;
   }
 
-  function prepareNodePayload(tree, node, detail = null) {
-    const deep = opsPrepDeepActive(detail);
-    const deckOps2 = deckOps2Enabled();
+  function prepareNodePayload(tree, node, detail = null, knownParentId = undefined, frameMetricsRev = undefined, knownId = undefined) {
+    const frameFlags = activeOpsPrepFlags;
+    const deep = detail ? (frameFlags !== null ? frameFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
+    const deckOps2 = frameFlags !== null ? frameFlags.deckOps2 : deckOps2Enabled();
+    const deckOps3 = frameFlags !== null ? frameFlags.deckOps3 : deckOps3Enabled();
     if (detail) detail.prepareNodePayloadCalls = (detail.prepareNodePayloadCalls || 0) + 1;
-    const id = tree.pathToId.get(node.path);
+    const id = knownId !== undefined ? knownId : tree.pathToId.get(node.path);
     if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
     const nodeStyle = node.style || {};
     const styleRef = styleInputRefOf(node.style);
@@ -3180,7 +3469,10 @@ export function createWasmKernel(api, options = {}) {
     const styleSig = styleRef ? styleSignature(styleRef, detail, "new") : EMPTY_STYLE_SIGNATURE;
     if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + ((detail.styleSigBuilds || 0) - styleBuildsBefore);
     const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig, detail);
-    const extraParts = deckOps2 ? extraKeyPartsForNewNode(node, detail) : extraKeyPartsOf(node, detail, "new");
+    const deckOps3Extra = deckOps3 && deckOps2;
+    const extraParts = deckOps3Extra
+      ? extraKeyPartsForNewNodeDeckOps3(node, detail)
+      : (deckOps2 ? extraKeyPartsForNewNode(node, detail) : extraKeyPartsOf(node, detail, "new"));
     if (detail) detail.extraKeyNewBuilds = (detail.extraKeyNewBuilds || 0) + 1;
     let firstLine = null;
     if (node.firstLine) {
@@ -3190,22 +3482,48 @@ export function createWasmKernel(api, options = {}) {
         fontMetrics: extraParts.firstFontMetrics,
       };
     }
-    const defaultMetricsRev = currentMetricsRev();
+    const defaultMetricsRev = frameMetricsRev !== undefined ? frameMetricsRev : currentMetricsRev();
     let resolveNodeId = null;
     if (!deckOps2) resolveNodeId = (path) => resolveInlineId(tree, path);
     let bundle;
     let interned;
     let buildCacheEntry = null;
     let buildCacheKey = null;
+    let elementBuildHash = null;
+    let elementCacheAllowed = false;
     let buildCacheElapsed = 0;
-    const useBuildCache = !!(textRegistry && typeof textRegistry.internBundle === "function") && newTextBundleBuildCacheEnabled();
+    const useBuildCache = !!(textRegistry && typeof textRegistry.internBundle === "function")
+      && (frameFlags !== null ? frameFlags.newTextBundleBuildCache : newTextBundleBuildCacheEnabled());
     if (useBuildCache) {
       const cacheStarted = deep ? now() : 0;
-      buildCacheKey = newTextBuildCacheKey(node, defaultMetricsRev);
-      if (buildCacheKey !== null) {
-        buildCacheEntry = lookupNewTextBuildCache(newTextBuildCache, buildCacheKey, node, defaultMetricsRev, deckOps2);
-        buildCacheElapsed = deep ? now() - cacheStarted : 0;
+      if (deckOps3) {
+        buildCacheKey = newTextBuildCacheHash(node, defaultMetricsRev);
+        if (buildCacheKey !== null) {
+          buildCacheEntry = lookupNewTextBuildCache(newTextBuildCache, buildCacheKey, node, defaultMetricsRev, deckOps2);
+        } else {
+          // 仅当 inline element 目标均为既有稳定节点时才走元素缓存；同批新节点 NodeId 会变化，缓存无复用价值。
+          const nodeInline = node.inline;
+          elementCacheAllowed = true;
+          for (let index = 0; index < nodeInline.length; index += 1) {
+            const entry = nodeInline[index];
+            if (entry && entry.type === "element") {
+              if (!tree.meta.has(entry.path)) { elementCacheAllowed = false; break; }
+            }
+          }
+          if (elementCacheAllowed) {
+            elementBuildHash = newElementTextBuildHash(node, defaultMetricsRev);
+            if (elementBuildHash !== null) {
+              buildCacheEntry = lookupElementTextBuildCache(elementTextBuildCache, elementBuildHash, node, defaultMetricsRev, tree.pathToId);
+            }
+          }
+        }
+      } else {
+        buildCacheKey = newTextBuildCacheKey(node, defaultMetricsRev);
+        if (buildCacheKey !== null) {
+          buildCacheEntry = lookupNewTextBuildCache(newTextBuildCache, buildCacheKey, node, defaultMetricsRev, deckOps2);
+        }
       }
+      buildCacheElapsed = deep ? now() - cacheStarted : 0;
     }
     if (buildCacheEntry !== null) {
       bundle = buildCacheEntry.bundle;
@@ -3218,15 +3536,36 @@ export function createWasmKernel(api, options = {}) {
         detail.opsPrepTextBuildMs = (detail.opsPrepTextBuildMs || 0) + buildCacheElapsed;
         detail.opsPrepNewTextBuildMs = (detail.opsPrepNewTextBuildMs || 0) + buildCacheElapsed;
       }
-      interned = getOrCreateTextId(tree, bundle, detail, "new", buildCacheEntry.options);
+      interned = getOrCreateTextId(tree, bundle, detail, "new", buildCacheEntry.options, false, deckOps3 ? buildCacheEntry : null);
     } else {
       if (resolveNodeId === null) resolveNodeId = (path) => resolveInlineId(tree, path);
-      bundle = buildTextBundle(node, resolveNodeId, defaultMetricsRev, detail, "new");
-      interned = getOrCreateTextId(tree, bundle, detail, "new");
-      if (useBuildCache && buildCacheKey !== null && interned && interned.bytes instanceof Uint8Array && typeof interned.bundleKey === "string") {
-        const rawSnapshot = deckOps2 ? snapshotNewTextRawSourceDirect(node, defaultMetricsRev) : snapshotNewTextRawSource(node, defaultMetricsRev);
-        if (rawSnapshot !== null) {
-          insertNewTextBuildCache(newTextBuildCache, newTextBuildCacheOrder, buildCacheKey, bundle, interned.bytes, interned.bundleKey, rawSnapshot);
+      if (deckOps3) {
+        let rawSnapshot = null;
+        if (useBuildCache && buildCacheKey !== null) {
+          rawSnapshot = snapshotNewTextRawSourceDirect(node, defaultMetricsRev);
+        } else if (useBuildCache && elementCacheAllowed && elementBuildHash !== null) {
+          rawSnapshot = snapshotElementRawSourceDirect(node, defaultMetricsRev, tree.pathToId);
+        }
+        bundle = buildTextBundle(node, resolveNodeId, defaultMetricsRev, detail, "new");
+        const skipNormalizedCache = useBuildCache
+          && (buildCacheKey !== null ? rawSnapshot !== null : (!elementCacheAllowed || rawSnapshot !== null));
+        interned = getOrCreateTextId(tree, bundle, detail, "new", null, skipNormalizedCache);
+        if (useBuildCache && rawSnapshot !== null && interned && interned.bytes instanceof Uint8Array && typeof interned.bundleKey === "string") {
+          const bundleEpoch = typeof textRegistry.getBundleEpoch === "function" ? textRegistry.getBundleEpoch() : -1;
+          if (buildCacheKey !== null) {
+            insertNewTextBuildCache(newTextBuildCache, newTextBuildCacheOrder, buildCacheKey, bundle, interned.bytes, interned.bundleKey, rawSnapshot, true, interned.textId, bundleEpoch);
+          } else if (elementBuildHash !== null) {
+            insertNewTextBuildCache(elementTextBuildCache, elementTextBuildCacheOrder, elementBuildHash, bundle, interned.bytes, interned.bundleKey, rawSnapshot, true, interned.textId, bundleEpoch);
+          }
+        }
+      } else {
+        bundle = buildTextBundle(node, resolveNodeId, defaultMetricsRev, detail, "new");
+        interned = getOrCreateTextId(tree, bundle, detail, "new");
+        if (useBuildCache && buildCacheKey !== null && interned && interned.bytes instanceof Uint8Array && typeof interned.bundleKey === "string") {
+          const rawSnapshot = deckOps2 ? snapshotNewTextRawSourceDirect(node, defaultMetricsRev) : snapshotNewTextRawSource(node, defaultMetricsRev);
+          if (rawSnapshot !== null) {
+            insertNewTextBuildCache(newTextBuildCache, newTextBuildCacheOrder, buildCacheKey, bundle, interned.bytes, interned.bundleKey, rawSnapshot);
+          }
         }
       }
       if (deep && buildCacheElapsed > 0) {
@@ -3237,24 +3576,28 @@ export function createWasmKernel(api, options = {}) {
     const textId = interned.textId;
     const bundleKey = interned.bundleKey;
     const metaBuildStarted = deep ? now() : 0;
-    const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
+    const parentId = knownParentId !== undefined
+      ? knownParentId
+      : (node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent));
     if (node.parent != null && parentId === undefined) {
       throw invariantError("state_invariant", "missing parent node id for " + String(node.parent));
     }
-    const intrinsic = Array.isArray(node.intrinsic) && node.intrinsic.length >= 2
-      ? [f32Of(node.intrinsic[0]), f32Of(node.intrinsic[1])]
-      : null;
+    const intrinsic = deckOps3Extra
+      ? extraParts.intrinsicRecord
+      : (Array.isArray(node.intrinsic) && node.intrinsic.length >= 2
+        ? [f32Of(node.intrinsic[0]), f32Of(node.intrinsic[1])]
+        : null);
     const record = {
       id,
       parentId,
       order: intOf(node.orderIndex == null ? 0 : node.orderIndex),
       styleId,
       textId,
-      tag: String(node.tag == null ? "" : node.tag),
-      colSpan: intOf(node.colSpan == null ? 1 : node.colSpan),
-      rowSpan: intOf(node.rowSpan == null ? 1 : node.rowSpan),
+      tag: deckOps3 ? extraParts.tag : String(node.tag == null ? "" : node.tag),
+      colSpan: deckOps3 ? extraParts.colSpan : intOf(node.colSpan == null ? 1 : node.colSpan),
+      rowSpan: deckOps3 ? extraParts.rowSpan : intOf(node.rowSpan == null ? 1 : node.rowSpan),
       intrinsic,
-      transformContainingBlock: node.transformContainingBlock === true,
+      transformContainingBlock: deckOps3 ? extraParts.tcb === 1 : node.transformContainingBlock === true,
       firstLine,
     };
     const meta = deckOps2 ? {
@@ -3689,6 +4032,7 @@ export function createWasmKernel(api, options = {}) {
     const previous = activeOpsPrepFlags;
     activeOpsPrepFlags = captureOpsPrepFrameFlags(detail);
     if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
+    if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
     try {
       return layoutV2Core(request, detail);
     } finally {
@@ -3796,6 +4140,7 @@ export function createWasmKernel(api, options = {}) {
     const previousOpsPrepFlags = activeOpsPrepFlags;
     activeOpsPrepFlags = captureOpsPrepFrameFlags(detail);
     if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
+    if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
     try {
     markOpsPrepDeep(detail);
     const deep = opsPrepDeepActive(detail);
@@ -3908,8 +4253,10 @@ export function createWasmKernel(api, options = {}) {
       detail.extraKeyReuseHits = detail.extraKeyReuseHits || 0;
     }
     const useDeckOps2 = deckOps2Enabled();
+    const useDeckOps3 = deckOps3Enabled();
     const splitScanStarted = deep ? now() : 0;
     const oldEntries = new Map();
+    const oldUpserts = useDeckOps3 ? [] : null;
     const newNodes = [];
     if (useDeckOps2) {
       for (const node of upserts) {
@@ -3917,6 +4264,7 @@ export function createWasmKernel(api, options = {}) {
         const liveEntry = tree.liveNodes.get(node.path);
         if (liveEntry !== undefined && tree.meta.has(node.path)) {
           oldEntries.set(node.path, liveEntry);
+          if (oldUpserts !== null) oldUpserts.push(node);
         } else {
           newNodes.push(node);
         }
@@ -3926,6 +4274,7 @@ export function createWasmKernel(api, options = {}) {
         if (!node || typeof node.path !== "string") continue;
         if (tree.liveNodes.has(node.path) && tree.meta.has(node.path)) {
           oldEntries.set(node.path, tree.liveNodes.get(node.path));
+          if (oldUpserts !== null) oldUpserts.push(node);
         } else {
           newNodes.push(node);
         }
@@ -3933,16 +4282,44 @@ export function createWasmKernel(api, options = {}) {
     }
     if (deep) detail.opsPrepSplitScanMs = (detail.opsPrepSplitScanMs || 0) + (now() - splitScanStarted);
     const allocateIdsStarted = deep ? now() : 0;
+    let newNodesMonotonic = true;
+    let newNodesMonotonicComputed = false;
+    let newIds = null;
     if (useDeckOps2) {
-      // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
-      for (const node of newNodes) allocateNodeId(tree, node.path, node);
-      // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
-      for (const node of upserts) {
-        if (!node || typeof node.path !== "string") continue;
-        const id = tree.pathToId.get(node.path);
-        if (id === undefined) allocateNodeId(tree, node.path, node);
-        else syncEntryNodeId(node, id);
-        tree.liveNodes.set(node.path, node);
+      if (useDeckOps3) {
+        // DeckOps3：分配新节点 NodeId 时顺带记录单调性/ID 列表与 liveNodes，省掉整轮二次查表。
+        newIds = new Array(newNodes.length);
+        let previousNewId = -1;
+        let hasPreviousNewId = false;
+        for (let index = 0; index < newNodes.length; index += 1) {
+          const node = newNodes[index];
+          const id = allocateNodeId(tree, node.path, node);
+          newIds[index] = id;
+          if (hasPreviousNewId && previousNewId > id) newNodesMonotonic = false;
+          previousNewId = id;
+          hasPreviousNewId = true;
+          tree.liveNodes.set(node.path, node);
+        }
+        newNodesMonotonicComputed = true;
+        for (const node of upserts) {
+          if (!node || typeof node.path !== "string") continue;
+          if (!oldEntries.has(node.path)) continue;
+          const id = tree.pathToId.get(node.path);
+          if (id === undefined) allocateNodeId(tree, node.path, node);
+          else syncEntryNodeId(node, id);
+          tree.liveNodes.set(node.path, node);
+        }
+      } else {
+        // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
+        for (const node of newNodes) allocateNodeId(tree, node.path, node);
+        // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
+        for (const node of upserts) {
+          if (!node || typeof node.path !== "string") continue;
+          const id = tree.pathToId.get(node.path);
+          if (id === undefined) allocateNodeId(tree, node.path, node);
+          else syncEntryNodeId(node, id);
+          tree.liveNodes.set(node.path, node);
+        }
       }
       // 增量 overlay 在 newLoop 首次 writeMeta 前恒为 null，旧 deleteMeta 清理循环为空操作，置 true 时跳过。
     } else {
@@ -3968,6 +4345,7 @@ export function createWasmKernel(api, options = {}) {
       prepPhase = splitEnd;
     }
 
+    const frameMetricsRev = useDeckOps3 ? currentMetricsRev() : undefined;
     const newLoopPhase = prepPhase;
     const newSortSetupStarted = deep ? now() : 0;
     const ensureStyleOp = (styleId) => {
@@ -3991,8 +4369,7 @@ export function createWasmKernel(api, options = {}) {
 
     // 新节点：按已分配 NodeId 升序 InsertNode（父先于子；内核要求 id 单调 > high_water）。
     // allocateNodeId 按请求顺序分配，NodeId 通常已单调；仅检测到非单调才回退排序。
-    let newNodesMonotonic = true;
-    if (newNodes.length > 1) {
+    if (!newNodesMonotonicComputed && newNodes.length > 1) {
       let previousId = tree.pathToId.get(newNodes[0].path);
       for (let index = 1; index < newNodes.length; index += 1) {
         const id = tree.pathToId.get(newNodes[index].path);
@@ -4016,13 +4393,26 @@ export function createWasmKernel(api, options = {}) {
       if (detail) detail.newNodeSorts = (detail.newNodeSorts || 0) + 1;
     }
     if (deep) detail.opsPrepNewSortSetupMs = (detail.opsPrepNewSortSetupMs || 0) + (now() - newSortSetupStarted);
-    for (const node of sortedNew) {
-      const parentId = node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent);
+    let lastParentPath = null;
+    let lastParentId = undefined;
+    for (let newNodeIndex = 0; newNodeIndex < sortedNew.length; newNodeIndex += 1) {
+      const node = sortedNew[newNodeIndex];
+      let parentId;
+      if (node.parent == null) {
+        parentId = ROOT_SENTINEL;
+      } else if (node.parent === lastParentPath) {
+        parentId = lastParentId;
+      } else {
+        parentId = tree.pathToId.get(node.parent);
+        lastParentPath = node.parent;
+        lastParentId = parentId;
+      }
       if (node.parent != null && parentId === undefined) {
         throw invariantError("state_invariant", "new node missing parent " + String(node.parent));
       }
+      const knownId = useDeckOps3 && sortedNew === newNodes && newIds !== null ? newIds[newNodeIndex] : undefined;
       const prepareStarted = deep ? now() : 0;
-      const prepared = prepareNodePayload(tree, node, detail);
+      const prepared = prepareNodePayload(tree, node, detail, parentId, frameMetricsRev, knownId);
       if (deep) detail.opsPrepNewPrepareMs = (detail.opsPrepNewPrepareMs || 0) + (now() - prepareStarted);
       ensureStyleOp(prepared.record.styleId);
       if (prepared.record.firstLine) ensureStyleOp(prepared.record.firstLine.styleId);
@@ -4045,7 +4435,8 @@ export function createWasmKernel(api, options = {}) {
     // 既有节点：移动/样式/文本/附加字段差异。
     const existingLoopPhase = prepPhase;
     const resolveInlinePath = (path) => resolveInlineId(tree, path);
-    for (const node of upserts) {
+    const existingUpserts = oldUpserts !== null ? oldUpserts : upserts;
+    for (const node of existingUpserts) {
       if (!node || typeof node.path !== "string") continue;
       if (!oldEntries.has(node.path)) continue;
       const oldNode = oldEntries.get(node.path);
@@ -4089,7 +4480,7 @@ export function createWasmKernel(api, options = {}) {
           pushOp({ op: OP_SET_STYLE, nodeId: tree.pathToId.get(node.path), styleId });
         }
       }
-      const defaultMetricsRev = currentMetricsRev();
+      const defaultMetricsRev = frameMetricsRev !== undefined ? frameMetricsRev : currentMetricsRev();
       const metricsRev = textMetricsRevOf(node, defaultMetricsRev);
       const oldBundle = oldMeta.bundleId != null ? tree.textById.get(oldMeta.bundleId) : undefined;
       let bundle = null;
