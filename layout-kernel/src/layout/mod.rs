@@ -19,6 +19,10 @@ pub const MEASURE_ABS_SKIP_MODE: u8 = 2;
 /// 置 false 重建 wasm 恢复基线路径；布局输出 / 固定帧 payload 与 stats 须逐字节一致。
 pub const LAYOUT_TRIM_FAST: bool = true;
 
+/// InlineBoxFlex2：inline/box/flex 进一步裁剪热路径分配与重复样式判定（独立编译期回退开关）。
+/// 置 false 重建恢复 afeeb82 基线路径；固定帧 payload/stats 须逐字节一致。
+pub const INLINE_BOX_FLEX_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};

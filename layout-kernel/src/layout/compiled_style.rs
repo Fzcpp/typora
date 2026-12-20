@@ -879,6 +879,17 @@ pub(crate) fn fnv1a32(bytes: &[u8]) -> u32 {
     hash
 }
 
+/// 与 inline/flex 对齐分支等价的 textAlign 归一分类：0=left/other，1=right/end，2=center。
+#[inline]
+fn normalized_text_align_kind(raw: &str, rtl: bool) -> u8 {
+    match raw {
+        "start" => if rtl { 1 } else { 0 },
+        "end" => if rtl { 0 } else { 1 },
+        "-webkit-center" => 2,
+        other => match other { "center" => 2, "right" | "end" => 1, _ => 0 },
+    }
+}
+
 const LF_DISPLAY_NONE: u16 = 1 << 0;
 const LF_FLEX_CONTAINER: u16 = 1 << 1;
 const LF_GRID_CONTAINER: u16 = 1 << 2;
@@ -904,6 +915,7 @@ pub struct CompiledStyle {
     font_signature: FontSignature,
     font_metrics_id: u32,
     layout_flags: u16,
+    text_align_kind: u8,
     raw_pairs: Vec<(Box<str>, StyleRaw)>,
     template_canonical_cache: RefCell<Option<Rc<Vec<u8>>>>,
 }
@@ -981,6 +993,7 @@ impl CompiledStyle {
             font_signature: FontSignature::default(),
             font_metrics_id: 0,
             layout_flags: 0,
+            text_align_kind: 0,
             raw_pairs,
             template_canonical_cache: RefCell::new(None),
         };
@@ -1050,6 +1063,11 @@ impl CompiledStyle {
         self.font_metrics_id = fnv1a32(&signature.key);
         self.font_signature = signature;
         self.layout_flags = self.compute_layout_flags();
+        self.text_align_kind = self.compute_text_align_kind();
+    }
+
+    fn compute_text_align_kind(&self) -> u8 {
+        normalized_text_align_kind(self.keyword("textAlign", "start"), self.keyword("direction", "ltr") == "rtl")
     }
 
     fn compute_layout_flags(&self) -> u16 {
@@ -1171,6 +1189,13 @@ impl CompiledStyle {
                 || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid"
         }
     }
+    pub(super) fn text_align_kind(&self) -> u8 {
+        if crate::layout::INLINE_BOX_FLEX_FAST {
+            self.text_align_kind
+        } else {
+            normalized_text_align_kind(self.keyword("textAlign", "start"), self.keyword("direction", "ltr") == "rtl")
+        }
+    }
     #[cfg(test)]
     pub(crate) fn layout_flags_for_test(&self) -> u16 { self.layout_flags }
 
@@ -1277,6 +1302,26 @@ mod tests {
         let paint = style(serde_json::json!({ "fontSize": "12px", "lineHeight": "20px", "opacity": "0.5" }));
         assert_eq!(paint.font_metrics_id(), base.font_metrics_id());
         assert_eq!(base.changed_mask(&paint), 0);
+    }
+
+    #[test]
+    fn text_align_kind_matches_baseline_normalization() {
+        let cases = [
+            ("start", 0u8), ("end", 1), ("center", 2), ("right", 1), ("left", 0),
+            ("-webkit-center", 2), ("unknown", 0),
+        ];
+        for (align, expected_ltr) in cases {
+            for (direction, rtl) in [("ltr", false), ("rtl", true)] {
+                let style = style(serde_json::json!({ "textAlign": align, "direction": direction }));
+                let raw = style.keyword("textAlign", "start");
+                let actual = style.text_align_kind();
+                assert_eq!(actual, normalized_text_align_kind(raw, rtl), "align={align} dir={direction}");
+                if !rtl { assert_eq!(actual, expected_ltr, "align={align} ltr"); }
+                else if align == "start" { assert_eq!(actual, 1); }
+                else if align == "end" { assert_eq!(actual, 0); }
+                else { assert_eq!(actual, expected_ltr, "align={align} rtl"); }
+            }
+        }
     }
 
     #[test]
