@@ -651,3 +651,97 @@ test("R2a clipStencilShapes 缓存：clip 对象复用命中、style/rect 原地
     delete globalThis.__typoraDrawStyleCacheProbe;
   }
 });
+test("R2a 关态同对象圆角原地变异：radiusOf 逐次解析，开/关 uniform 逐项一致且关态仅 bypass", () => {
+  const makeStyle = () => ({
+    backgroundColor: "rgb(10, 20, 30)", color: "#ffffff",
+    borderRadius: "8px",
+    borderTopLeftRadius: "8px", borderTopRightRadius: "8px", borderBottomRightRadius: "8px", borderBottomLeftRadius: "8px"
+  });
+  const run = (disabled) => {
+    if (disabled) globalThis.__typoraDisableDrawStyleCache = true;
+    else delete globalThis.__typoraDisableDrawStyleCache;
+    globalThis.__typoraDrawStyleCacheProbe = {};
+    try {
+      const gl = createFakeGl();
+      const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+      renderer.clear([0, 0, 0, 1]);
+      const style = makeStyle();
+      const first = r2UniformSnapshot(renderer, gl, style);
+      const second = r2UniformSnapshot(renderer, gl, style);
+      const beforeProbe = { ...globalThis.__typoraDrawStyleCacheProbe };
+      style.borderRadius = "16px";
+      style.borderTopLeftRadius = "16px"; style.borderTopRightRadius = "16px";
+      style.borderBottomRightRadius = "16px"; style.borderBottomLeftRadius = "16px";
+      const after = r2UniformSnapshot(renderer, gl, style);
+      const afterProbe = { ...globalThis.__typoraDrawStyleCacheProbe };
+      const radiusArgs = (events) => events.filter((event) => /^u_r[0-3]$/.test(event.name)).map((event) => event.args);
+      return { first, second, after, beforeProbe, afterProbe, firstRadii: radiusArgs(first), afterRadii: radiusArgs(after) };
+    } finally {
+      delete globalThis.__typoraDisableDrawStyleCache;
+      delete globalThis.__typoraDrawStyleCacheProbe;
+    }
+  };
+  const on = run(false);
+  const off = run(true);
+  assert.deepEqual(on.firstRadii, [[8, 8], [8, 8], [8, 8], [8, 8]], "开态首次半径应为 8px");
+  assert.deepEqual(on.afterRadii, [[16, 16], [16, 16], [16, 16], [16, 16]], "开态原地变异后半径应失效为 16px");
+  assert.deepEqual(off.firstRadii, on.firstRadii, "关态初始半径应与开态一致");
+  assert.deepEqual(off.afterRadii, on.afterRadii, "关态同对象原地变异半径必须与开态同为 16px");
+  assert.deepEqual(off.first, on.first, "初始 draw uniform 逐项一致");
+  assert.deepEqual(off.second, on.second, "二次 draw uniform 逐项一致");
+  assert.deepEqual(off.after, on.after, "变异后 draw uniform 逐项一致");
+  assert.notDeepEqual(on.first, on.after, "原地变异必须改变开态输出");
+  assert.ok(on.beforeProbe.radiiHits >= 1, "开态第二次应命中 radii 缓存");
+  assert.ok(on.afterProbe.radiiMisses > on.beforeProbe.radiiMisses, "开态原地变异必须失效重算 radii");
+  assert.equal(on.afterProbe.bypass || 0, 0, "开态不得走 bypass");
+  assert.ok(off.afterProbe.bypass > off.beforeProbe.bypass, "关态每次 radiusOf 都应走 bypass 逐次解析");
+  for (const key of ["styleHits", "styleMisses", "radiiHits", "radiiMisses", "shadowsHits", "shadowsMisses", "tintHits", "tintMisses", "backgroundHits", "backgroundMisses", "effectHits", "effectMisses", "borderHits", "borderMisses", "clipHits", "clipMisses"]) {
+    assert.equal(off.afterProbe[key] || 0, 0, "关态不得产生缓存计数 " + key);
+  }
+});
+test("R2a 关态 clipStencilShapes 同对象原地圆角变异逐次解析且与开态一致", () => {
+  const run = (disabled) => {
+    if (disabled) globalThis.__typoraDisableDrawStyleCache = true;
+    else delete globalThis.__typoraDisableDrawStyleCache;
+    globalThis.__typoraDrawStyleCacheProbe = {};
+    try {
+      const style = {
+        borderRadius: "12px",
+        borderTopLeftRadius: "12px", borderTopRightRadius: "12px", borderBottomRightRadius: "12px", borderBottomLeftRadius: "12px",
+        clipPath: "inset(24px 32px round 40px)"
+      };
+      const clips = [{ rect: [16, 16, 208, 220], style, world: [1, 0, 0, 1, 0, 0] }];
+      const snap = (shapes) => shapes.map((shape) => ({
+        rect: [...shape.rect],
+        radii: shape.radii.map((radius) => [...radius]),
+        world: [...shape.world]
+      }));
+      const first = snap(clipStencilShapes(clips));
+      const second = snap(clipStencilShapes(clips));
+      const beforeProbe = { ...globalThis.__typoraDrawStyleCacheProbe };
+      style.borderRadius = "20px";
+      style.borderTopLeftRadius = "20px"; style.borderTopRightRadius = "20px";
+      style.borderBottomRightRadius = "20px"; style.borderBottomLeftRadius = "20px";
+      const after = snap(clipStencilShapes(clips));
+      const afterProbe = { ...globalThis.__typoraDrawStyleCacheProbe };
+      return { first, second, after, beforeProbe, afterProbe };
+    } finally {
+      delete globalThis.__typoraDisableDrawStyleCache;
+      delete globalThis.__typoraDrawStyleCacheProbe;
+    }
+  };
+  const on = run(false);
+  const off = run(true);
+  assert.deepEqual(on.first[0].radii[0], [12, 12], "开态初始圆角 12px");
+  assert.deepEqual(on.after[0].radii[0], [20, 20], "开态原地变异后圆角 20px");
+  assert.deepEqual(off.first, on.first, "初始 clipStencilShapes 应与开态一致");
+  assert.deepEqual(off.second, on.second, "二次 clipStencilShapes 应与开态一致");
+  assert.deepEqual(off.after, on.after, "同对象原地变异后 clipStencilShapes 必须与开态一致");
+  assert.notDeepEqual(on.first, on.after, "原地变异必须改变裁剪形状");
+  assert.ok(on.beforeProbe.clipHits >= 1, "开态第二次应命中 clip 缓存");
+  assert.ok(on.afterProbe.clipMisses > on.beforeProbe.clipMisses, "开态原地变异必须重算 clip shape");
+  assert.ok(off.afterProbe.bypass > off.beforeProbe.bypass, "关态 radiusOf 走 bypass 逐次解析");
+  for (const key of ["styleHits", "styleMisses", "radiiHits", "radiiMisses", "clipHits", "clipMisses"]) {
+    assert.equal(off.afterProbe[key] || 0, 0, "关态不得产生缓存计数 " + key);
+  }
+});

@@ -5175,8 +5175,9 @@ export function objectBox(style, content, natural) {
 
 // CSS 顺序：左上、右上、右下、左下；百分比按 border box 的宽/高解析。
 // 圆角解析每帧、每个元素都要做一次（盒子 + 阴影 + 裁剪链），字符串解析占了不少 CPU。
-// 样式对象跨帧复用（scene 的 item.style），所以按「样式对象 + 尺寸」缓存。
-const radiusCache = new WeakMap();
+// 开态由 drawStyleCache entry 的 radii 按「样式快照 + 尺寸」缓存并显式校验失效；
+// 关态（__typoraDisableDrawStyleCache=true）逐次调用 parseRadiusUncached，不得复用按
+// style 对象身份建立的 WeakMap 缓存（同一对象原地变异也必须读到新值）。
 function parseRadiusUncached(style, w, h) {
   const names = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
   const radii = names.map((name) => {
@@ -5198,19 +5199,8 @@ function parseRadiusUncached(style, w, h) {
   return radii.map(([rx, ry]) => [rx * scale, ry * scale]);
 }
 function radiusOfLegacy(style, rect) {
-  const w = rect[2];
-  const h = rect[3];
-  const sizeKey = Math.round(w * 100) + "x" + Math.round(h * 100);
-  let sizes = radiusCache.get(style);
-  const hit = sizes && sizes.get(sizeKey);
-  if (hit) return hit;
-  const result = parseRadiusUncached(style, w, h);
-  if (!sizes || sizes.size > 64) {
-    sizes = new Map();
-    radiusCache.set(style, sizes);
-  }
-  sizes.set(sizeKey, result);
-  return result;
+  // 关态逐次解析：不复用任何按 style 对象身份的缓存，style 原地变异立即生效。
+  return parseRadiusUncached(style, rect[2], rect[3]);
 }
 function radiusOf(style, rect, entry = undefined) {
   if (globalThis.__typoraDisableDrawStyleCache === true) {
