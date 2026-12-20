@@ -27,6 +27,10 @@ pub const INLINE_BOX_FLEX_FAST: bool = true;
 /// 置 false 重建恢复 e07acd5 基线路径；固定帧 payload/stats 须逐字节一致。
 pub const WASM_BODY2_FAST: bool = true;
 
+/// WasmBody3：inline/box/flex/cache 热路径剩余分配与重复判定削减（独立编译期回退开关）。
+/// 置 false 重建恢复 97327ae 基线路径；固定帧 payload/stats 须逐字节一致。
+pub const WASM_BODY3_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
@@ -240,6 +244,8 @@ struct Engine<'a, S: LayoutSource<'a>> {
     out_of_flow_cache: HashMap<usize, bool>,
     /// WasmBody2：按 slot 下标直存的 out-of-flow 判定（0=未算，1=无，2=有），避免热路径 HashMap 哈希。
     out_of_flow_cache_fast: Vec<u8>,
+    /// WasmBody3：cache_store 遍历子树复用的显式栈，避免每次写入分配临时 Vec。
+    cache_store_stack: Vec<usize>,
     /// 测量/探测态深度：>0 时跳过 out-of-flow 子树布局（mode=2 时改存局部测量变体，最终 pass 补排 abs）。
     measure_depth: u32,
     /// W1：本帧是否启用测量态 out-of-flow 跳过（由 LayoutCache 按帧条件决定）。
@@ -398,6 +404,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         subgrid_origins: HashMap::new(),
         out_of_flow_cache: HashMap::new(),
         out_of_flow_cache_fast: if crate::layout::WASM_BODY2_FAST { vec![0u8; slot_count] } else { Vec::new() },
+        cache_store_stack: Vec::new(),
         measure_depth: 0,
         measure_abs_skip,
         cache,

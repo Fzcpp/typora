@@ -271,6 +271,18 @@ impl LayoutCache {
         list.push(entry);
     }
 
+    /// 命中取出后放回 MRU 尾：同键变体已取出且取出后长度必小于上限，无需重复键扫描/插入表项。
+    #[inline]
+    fn put_variant_back(&mut self, index: usize, entry: CachedSubtree) {
+        if let Some(list) = self.entries.get_mut(&index) {
+            if list.len() < VARIANT_CAP {
+                list.push(entry);
+                return;
+            }
+        }
+        self.put_variant(index, entry);
+    }
+
     pub(super) fn note_reflow(&mut self) {
         self.reflow_nodes = self.reflow_nodes.saturating_add(1);
     }
@@ -408,14 +420,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     } else {
                         if let Some(cache) = self.cache.as_mut() {
                             cache.hits = cache.hits.saturating_add(1);
-                            cache.put_variant(index, entry);
+                            if crate::layout::WASM_BODY3_FAST { cache.put_variant_back(index, entry); } else { cache.put_variant(index, entry); }
                         }
                     }
                     return CacheLookup::Hit(laid);
                 }
                 // 本帧新条目但布局原点不同：相对恢复可能 1 ulp 偏离重排，按 miss 重新布局保证 bit-exact。
                 if let Some(cache) = self.cache.as_mut() {
-                    cache.put_variant(index, entry);
+                    if crate::layout::WASM_BODY3_FAST { cache.put_variant_back(index, entry); } else { cache.put_variant(index, entry); }
                 }
             } else {
                 let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
@@ -426,7 +438,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 } else {
                     if let Some(cache) = self.cache.as_mut() {
                         cache.hits = cache.hits.saturating_add(1);
-                        cache.put_variant(index, entry);
+                        if crate::layout::WASM_BODY3_FAST { cache.put_variant_back(index, entry); } else { cache.put_variant(index, entry); }
                     }
                 }
                 return CacheLookup::Hit(laid);
@@ -566,6 +578,28 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// add=true：按 target 平移恢复（相对坐标快照）；add=false：原值写回（本帧新条目的绝对坐标快照）。
     fn restore_cached_with(&mut self, entry: &CachedSubtree, target_x: f32, target_y: f32, add: bool, touch: bool) -> Laid {
+        let map_lines = |source: &[CachedLine]| -> Vec<LineBox> {
+            if crate::layout::WASM_BODY3_FAST && source.is_empty() {
+                return Vec::new();
+            }
+            if add {
+                source.iter().map(|line| LineBox {
+                    start: line.start,
+                    end: line.end,
+                    x: line.x_rel + target_x,
+                    width: line.width,
+                    baseline: line.baseline_rel + target_y,
+                }).collect()
+            } else {
+                source.iter().map(|line| LineBox {
+                    start: line.start,
+                    end: line.end,
+                    x: line.x_rel,
+                    width: line.width,
+                    baseline: line.baseline_rel,
+                }).collect()
+            }
+        };
         for node in &entry.nodes {
             let index = node.index;
             if touch { self.mark_touched(index); }
@@ -580,25 +614,33 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 } else {
                     node.content_rel
                 };
-                let lines: Vec<LineBox> = node.out_lines.iter().map(|line| LineBox {
-                    start: line.start,
-                    end: line.end,
-                    x: if add { line.x_rel + target_x } else { line.x_rel },
-                    width: line.width,
-                    baseline: if add { line.baseline_rel + target_y } else { line.baseline_rel },
-                }).collect();
+                let lines: Vec<LineBox> = if crate::layout::WASM_BODY3_FAST {
+                    map_lines(&node.out_lines)
+                } else {
+                    node.out_lines.iter().map(|line| LineBox {
+                        start: line.start,
+                        end: line.end,
+                        x: if add { line.x_rel + target_x } else { line.x_rel },
+                        width: line.width,
+                        baseline: if add { line.baseline_rel + target_y } else { line.baseline_rel },
+                    }).collect()
+                };
                 self.out[index] = Some(BoxRecord { rect, content, lines });
             } else {
                 self.out[index] = None;
             }
             if node.has_lines_map {
-                let lines: Vec<LineBox> = node.lines_map.iter().map(|line| LineBox {
-                    start: line.start,
-                    end: line.end,
-                    x: if add { line.x_rel + target_x } else { line.x_rel },
-                    width: line.width,
-                    baseline: if add { line.baseline_rel + target_y } else { line.baseline_rel },
-                }).collect();
+                let lines: Vec<LineBox> = if crate::layout::WASM_BODY3_FAST {
+                    map_lines(&node.lines_map)
+                } else {
+                    node.lines_map.iter().map(|line| LineBox {
+                        start: line.start,
+                        end: line.end,
+                        x: if add { line.x_rel + target_x } else { line.x_rel },
+                        width: line.width,
+                        baseline: if add { line.baseline_rel + target_y } else { line.baseline_rel },
+                    }).collect()
+                };
                 self.lines_of.insert(index, lines);
             } else if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
                 self.lines_of.remove(&index);
@@ -651,13 +693,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     node.content_rel[2],
                     node.content_rel[3],
                 ];
-                let lines: Vec<LineBox> = node.lines.iter().map(|line| LineBox {
-                    start: line.start as usize,
-                    end: line.end as usize,
-                    x: line.x_rel + target_x,
-                    width: line.width,
-                    baseline: line.baseline_rel + target_y,
-                }).collect();
+                let lines: Vec<LineBox> = if crate::layout::WASM_BODY3_FAST && node.lines.is_empty() {
+                    Vec::new()
+                } else {
+                    node.lines.iter().map(|line| LineBox {
+                        start: line.start as usize,
+                        end: line.end as usize,
+                        x: line.x_rel + target_x,
+                        width: line.width,
+                        baseline: line.baseline_rel + target_y,
+                    }).collect()
+                };
                 self.out[index] = Some(BoxRecord { rect, content, lines });
                 if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
                     self.lines_of.remove(&index);
@@ -831,8 +877,22 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let Some(root_record) = self.out.get(index).and_then(|entry| entry.as_ref()) else { return; };
         let origin_x = root_record.content[0];
         let origin_y = root_record.content[1];
-        let dirty_slot = self.cache.as_ref().map(|cache| cache.dirty.contains(&index)).unwrap_or(false);
-        let mut stack = vec![index];
+        let dirty_slot = if crate::layout::WASM_BODY3_FAST {
+            match self.cache.as_ref() {
+                Some(cache) if !cache.dirty.is_empty() => cache.dirty.contains(&index),
+                _ => false,
+            }
+        } else {
+            self.cache.as_ref().map(|cache| cache.dirty.contains(&index)).unwrap_or(false)
+        };
+        let mut stack = if crate::layout::WASM_BODY3_FAST {
+            let mut stack = std::mem::take(&mut self.cache_store_stack);
+            stack.clear();
+            stack.push(index);
+            stack
+        } else {
+            vec![index]
+        };
         let mut nodes: Vec<CachedNode> = Vec::with_capacity(8);
         let mut too_large_dirty = false;
         while let Some(current) = stack.pop() {
@@ -883,6 +943,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             nodes.push(node);
             for &kid in self.nodes.children(current) { stack.push(kid); }
+        }
+        if crate::layout::WASM_BODY3_FAST {
+            stack.clear();
+            self.cache_store_stack = stack;
         }
         let laid_rect_rel = laid.rect;
         let laid_content_rel = laid.content;
@@ -1002,6 +1066,30 @@ mod tests {
         assert!(list.iter().all(|item| item.key.containing_width > 1), "最久未用变体被淘汰");
         assert!(cache.take_variant(7, &key(newest)).is_some());
         assert!(cache.take_variant(7, &key(1)).is_none(), "被淘汰变体不再命中");
+    }
+
+    #[test]
+    fn variant_cache_put_back_preserves_mru_tail_and_cap() {
+        let mut cache = LayoutCache::new(HashSet::new(), HashMap::new());
+        cache.put_variant(3, entry(1));
+        cache.put_variant(3, entry(2));
+        let taken = cache.take_variant(3, &key(1)).expect("matching variant");
+        cache.put_variant_back(3, taken);
+        let list = cache.entries.get(&3).expect("variant list");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.last().map(|item| item.key.containing_width), Some(1), "命中放回后位于 MRU 尾");
+        cache.put_variant_back(9, entry(5));
+        assert_eq!(cache.entries.get(&9).map(|items| items.len()), Some(1), "缺失槽位回退 put_variant");
+        for id in 3..=(VARIANT_CAP as u32 + 2) {
+            cache.put_variant(3, entry(id));
+        }
+        let newest = VARIANT_CAP as u32 + 2;
+        let taken = cache.take_variant(3, &key(newest)).expect("newest variant");
+        cache.put_variant_back(3, taken);
+        let list = cache.entries.get(&3).expect("variant list");
+        assert_eq!(list.len(), VARIANT_CAP);
+        assert_eq!(list.last().map(|item| item.key.containing_width), Some(newest));
+        assert!(list.iter().all(|item| item.key.containing_width >= newest - (VARIANT_CAP as u32 - 1)), "满列表取出放回不误淘汰");
     }
 
     #[test]

@@ -112,13 +112,25 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// （默认 stretch 到整条轨道），不吃表单控件的 fit-content。
     /// 反过来，普通块流里的 <button> width:auto 就是收缩到内容宽（dom-runtime 的 .btn）。
     pub(super) fn is_stretched_item(&self, index: usize) -> bool {
-        if self.is_out_of_flow(index) {
-            return false;
+        if crate::layout::WASM_BODY3_FAST {
+            let style = self.style_of(index);
+            if style.is_out_of_flow() {
+                return false;
+            }
+            let Some(parent) = self.nodes.parent(index) else {
+                return false;
+            };
+            let parent_style = self.style_of(parent);
+            parent_style.is_flex_container() || parent_style.is_grid_container()
+        } else {
+            if self.is_out_of_flow(index) {
+                return false;
+            }
+            let Some(parent) = self.nodes.parent(index) else {
+                return false;
+            };
+            self.is_flex_container(parent) || self.is_grid_container(parent)
         }
-        let Some(parent) = self.nodes.parent(index) else {
-            return false;
-        };
-        self.is_flex_container(parent) || self.is_grid_container(parent)
     }
 
     pub(super) fn ch_width(&self, index: usize) -> f32 {
