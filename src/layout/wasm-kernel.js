@@ -97,6 +97,7 @@ function captureOpsPrepFrameFlags(detail) {
   return {
     deckOps2: !disabled("__typoraDisableDeckOps2"),
     deckOps3: !disabled("__typoraDisableDeckOps3"),
+    deckOps4: !disabled("__typoraDisableDeckOps4"),
     newNodeStyleSigCache: !disabled("__typoraDisableNewNodeStyleSigCache"),
     styleSigLastHit: !disabled("__typoraDisableStyleSigLastHit"),
     bundleEncodeReuse,
@@ -562,17 +563,20 @@ class ByteReader {
 }
 
 function f32Of(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? Math.fround(value) : 0;
   const number = Number(value);
   return Number.isFinite(number) ? Math.fround(number) : 0;
 }
 
 function intOf(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? Math.trunc(value) : 0;
   const number = Number(value);
   if (!Number.isFinite(number)) return 0;
   return Math.trunc(number);
 }
 
 function uintOf(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
   const number = Number(value);
   if (!Number.isFinite(number) || number < 0) return 0;
   return Math.trunc(number);
@@ -628,6 +632,12 @@ function deckOps3Enabled() {
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps3 === true);
 }
 
+// DeckOps4：opsPrep NewLoop 深水区第二轮回退开关；置 true 回到 54ef689 基线行为。
+function deckOps4Enabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.deckOps4;
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps4 === true);
+}
+
 // J3：new 节点样式签名的预索引 schema + 内容候选缓存（按 schema 候选逐值 Object.is）。
 // 仅原始值（null/string/number/boolean）进入跨对象缓存，命中前逐值精确校验，
 // 原地 mutate 会失效重建；非原始值不进入新缓存。schema/内容缓存均有界。
@@ -659,6 +669,76 @@ function noteRecentStyleSchema(schema) {
   if (at > 0) list.splice(at, 1);
   list.unshift(schema);
   if (list.length > NEW_STYLE_RECENT_MAX) list.pop();
+}
+
+// DeckOps4：按原始键序采样哈希直接索引样式 schema，跳过 recent 列表线性扫描与 Set 逐键比较；
+// 命中前仍用完整键序数组严格校验，键序变化或冲突自动回退既有解析路径。
+const DECK4_STYLE_ORDER_MAX = 96;
+const DECK4_STYLE_ORDER_BUCKETS = new Map();
+const DECK4_STYLE_ORDER_FIFO = [];
+
+function deck4MixStyleKey(hash, key) {
+  const length = key.length;
+  if (length === 0) return Math.imul(hash ^ 0x10, 16777619);
+  return Math.imul(hash ^ (length + (key.charCodeAt(0) << 8) + (key.charCodeAt(length - 1) << 16)), 16777619);
+}
+
+function deck4StyleOrderHash(rawKeys) {
+  const length = rawKeys.length;
+  let hash = 0x811c9dc5 ^ Math.imul(length, 0x9e3779b1);
+  if (length > 0) {
+    hash = deck4MixStyleKey(hash, rawKeys[0]);
+    if (length > 1) hash = deck4MixStyleKey(hash, rawKeys[length - 1]);
+    if (length > 2) hash = deck4MixStyleKey(hash, rawKeys[length >> 1]);
+    if (length > 4) hash = deck4MixStyleKey(hash, rawKeys[length >> 2]);
+    if (length > 5) hash = deck4MixStyleKey(hash, rawKeys[(length * 3) >> 2]);
+  }
+  return hash >>> 0;
+}
+
+function resolveDeck4StyleOrder(hash, rawKeys) {
+  const bucket = DECK4_STYLE_ORDER_BUCKETS.get(hash);
+  if (bucket === undefined) return null;
+  for (let index = bucket.length - 1; index >= 0; index -= 1) {
+    const schema = bucket[index];
+    const keys = schema.rawKeys;
+    if (keys !== null && keys.length === rawKeys.length && sameStringArray(keys, rawKeys)) return schema;
+  }
+  return null;
+}
+
+function rememberDeck4StyleOrder(hash, rawKeys, schema) {
+  const keys = schema.rawKeys;
+  if (keys === null || keys.length !== rawKeys.length || !sameStringArray(keys, rawKeys)) return;
+  let bucket = DECK4_STYLE_ORDER_BUCKETS.get(hash);
+  if (bucket === undefined) {
+    bucket = [];
+    DECK4_STYLE_ORDER_BUCKETS.set(hash, bucket);
+  }
+  if (bucket.indexOf(schema) >= 0) return;
+  bucket.push(schema);
+  DECK4_STYLE_ORDER_FIFO.push({ hash, schema });
+  if (DECK4_STYLE_ORDER_FIFO.length > DECK4_STYLE_ORDER_MAX) {
+    const old = DECK4_STYLE_ORDER_FIFO.shift();
+    const oldBucket = DECK4_STYLE_ORDER_BUCKETS.get(old.hash);
+    if (oldBucket !== undefined) {
+      const at = oldBucket.indexOf(old.schema);
+      if (at >= 0) oldBucket.splice(at, 1);
+      if (oldBucket.length === 0) DECK4_STYLE_ORDER_BUCKETS.delete(old.hash);
+    }
+  }
+}
+
+function forgetDeck4StyleOrderSchema(schema) {
+  if (DECK4_STYLE_ORDER_BUCKETS.size === 0) return;
+  for (const [hash, bucket] of DECK4_STYLE_ORDER_BUCKETS) {
+    const at = bucket.indexOf(schema);
+    if (at >= 0) bucket.splice(at, 1);
+    if (bucket.length === 0) DECK4_STYLE_ORDER_BUCKETS.delete(hash);
+  }
+  for (let index = DECK4_STYLE_ORDER_FIFO.length - 1; index >= 0; index -= 1) {
+    if (DECK4_STYLE_ORDER_FIFO[index].schema === schema) DECK4_STYLE_ORDER_FIFO.splice(index, 1);
+  }
 }
 
 function resolveRecentStyleSchema(rawKeys) {
@@ -717,6 +797,7 @@ function resolveNewStyleSchemaSlow(source, rawKeys) {
     }
     if (NEW_STYLE_SCHEMA_ORDER.length >= NEW_STYLE_SCHEMA_MAX) {
       const evicted = NEW_STYLE_SCHEMA_ORDER.shift();
+      forgetDeck4StyleOrderSchema(evicted);
       const recentAt = NEW_STYLE_RECENT_SCHEMAS.indexOf(evicted);
       if (recentAt >= 0) NEW_STYLE_RECENT_SCHEMAS.splice(recentAt, 1);
       const evictedBucket = NEW_STYLE_SCHEMA_BY_LENGTH.get(evicted.sortedKeys.length);
@@ -854,7 +935,20 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
   const recentEnabled = frameFlags !== null
     ? frameFlags.deckOps2
     : !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps2 === true);
-  const schema = recentEnabled ? (resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys)) : newStyleSchemaFor(source, rawKeys);
+  const deckOps4 = frameFlags !== null
+    ? frameFlags.deckOps4
+    : !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps4 === true);
+  let schema;
+  if (deckOps4) {
+    const orderHash = deck4StyleOrderHash(rawKeys);
+    schema = resolveDeck4StyleOrder(orderHash, rawKeys);
+    if (schema === null) {
+      schema = recentEnabled ? (resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys)) : newStyleSchemaFor(source, rawKeys);
+      rememberDeck4StyleOrder(orderHash, rawKeys, schema);
+    }
+  } else {
+    schema = recentEnabled ? (resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys)) : newStyleSchemaFor(source, rawKeys);
+  }
   const keys = schema.sortedKeys;
   const entries = schema.entries;
   const lastHit = schema.lastHit !== undefined ? schema.lastHit : null;
@@ -878,7 +972,9 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
       return finishStyleSig(detail, deep, deepStarted, lastHit.signature, "new");
     }
   }
-  for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+  const entryCount = entries.length;
+  for (let scan = 0; scan < entryCount; scan += 1) {
+    const entryIndex = deckOps4 ? entryCount - 1 - scan : scan;
     const entry = entries[entryIndex];
     if (useLastHit && entry === lastHit) continue;
     const stored = entry.values;
@@ -1402,7 +1498,9 @@ function sameA2Advances(advances, snap) {
   if (snap === null) return !Array.isArray(advances);
   if (!Array.isArray(advances) || advances.length !== snap.length) return false;
   for (let index = 0; index < advances.length; index += 1) {
-    if (!Object.is(advances[index], snap[index])) return false;
+    const left = advances[index];
+    const right = snap[index];
+    if (left !== right && !Object.is(left, right)) return false;
   }
   return true;
 }
@@ -1509,10 +1607,16 @@ function snapshotA2TextMetricsDirect(metrics) {
 function sameA2TextMetricsDirect(metrics, snap) {
   if (snap === null) return !metrics;
   if (!metrics || typeof metrics !== "object") return false;
-  return Object.is(metrics.width, snap[0]) && Object.is(metrics.ascent, snap[1])
-    && Object.is(metrics.descent, snap[2]) && Object.is(metrics.normalLineHeight, snap[3])
-    && Object.is(metrics.xHeight, snap[4]) && Object.is(metrics.strutAscent, snap[5])
-    && Object.is(metrics.lineAscent, snap[6]) && Object.is(metrics.lineBoxHeight, snap[7]);
+  let left;
+  left = metrics.width; if (left !== snap[0] && !Object.is(left, snap[0])) return false;
+  left = metrics.ascent; if (left !== snap[1] && !Object.is(left, snap[1])) return false;
+  left = metrics.descent; if (left !== snap[2] && !Object.is(left, snap[2])) return false;
+  left = metrics.normalLineHeight; if (left !== snap[3] && !Object.is(left, snap[3])) return false;
+  left = metrics.xHeight; if (left !== snap[4] && !Object.is(left, snap[4])) return false;
+  left = metrics.strutAscent; if (left !== snap[5] && !Object.is(left, snap[5])) return false;
+  left = metrics.lineAscent; if (left !== snap[6] && !Object.is(left, snap[6])) return false;
+  left = metrics.lineBoxHeight;
+  return left === snap[7] || Object.is(left, snap[7]);
 }
 
 function snapshotA2FontMetricsDirect(metrics) {
@@ -1532,10 +1636,16 @@ function snapshotA2FontMetricsDirect(metrics) {
 function sameA2FontMetricsDirect(metrics, snap) {
   if (snap === null) return !metrics;
   if (!metrics || typeof metrics !== "object") return false;
-  return Object.is(metrics.ascent, snap[0]) && Object.is(metrics.descent, snap[1])
-    && Object.is(metrics.strutAscent, snap[2]) && Object.is(metrics.normalLineHeight, snap[3])
-    && Object.is(metrics.lineAscent, snap[4]) && Object.is(metrics.lineBoxHeight, snap[5])
-    && Object.is(metrics.primaryNormalLineHeight, snap[6]) && Object.is(metrics.primaryLineAscent, snap[7]);
+  let left;
+  left = metrics.ascent; if (left !== snap[0] && !Object.is(left, snap[0])) return false;
+  left = metrics.descent; if (left !== snap[1] && !Object.is(left, snap[1])) return false;
+  left = metrics.strutAscent; if (left !== snap[2] && !Object.is(left, snap[2])) return false;
+  left = metrics.normalLineHeight; if (left !== snap[3] && !Object.is(left, snap[3])) return false;
+  left = metrics.lineAscent; if (left !== snap[4] && !Object.is(left, snap[4])) return false;
+  left = metrics.lineBoxHeight; if (left !== snap[5] && !Object.is(left, snap[5])) return false;
+  left = metrics.primaryNormalLineHeight; if (left !== snap[6] && !Object.is(left, snap[6])) return false;
+  left = metrics.primaryLineAscent;
+  return left === snap[7] || Object.is(left, snap[7]);
 }
 
 function snapshotA2FirstLineDirect(firstLine) {
@@ -1559,11 +1669,16 @@ function sameA2FirstLineDirect(firstLine, snap) {
   if (snap === null) return firstLine == null;
   if (firstLine == null || typeof firstLine !== "object") return false;
   const nums = snap.nums;
-  if (!(Object.is(firstLine.width, nums[0]) && Object.is(firstLine.ascent, nums[1])
-    && Object.is(firstLine.descent, nums[2]) && Object.is(firstLine.normalLineHeight, nums[3])
-    && Object.is(firstLine.trimWidth, nums[4]) && Object.is(firstLine.strutAscent, nums[5])
-    && Object.is(firstLine.naturalLineHeight, nums[6]) && Object.is(firstLine.lineAscent, nums[7])
-    && Object.is(firstLine.lineBoxHeight, nums[8]))) return false;
+  let left;
+  left = firstLine.width; if (left !== nums[0] && !Object.is(left, nums[0])) return false;
+  left = firstLine.ascent; if (left !== nums[1] && !Object.is(left, nums[1])) return false;
+  left = firstLine.descent; if (left !== nums[2] && !Object.is(left, nums[2])) return false;
+  left = firstLine.normalLineHeight; if (left !== nums[3] && !Object.is(left, nums[3])) return false;
+  left = firstLine.trimWidth; if (left !== nums[4] && !Object.is(left, nums[4])) return false;
+  left = firstLine.strutAscent; if (left !== nums[5] && !Object.is(left, nums[5])) return false;
+  left = firstLine.naturalLineHeight; if (left !== nums[6] && !Object.is(left, nums[6])) return false;
+  left = firstLine.lineAscent; if (left !== nums[7] && !Object.is(left, nums[7])) return false;
+  left = firstLine.lineBoxHeight; if (left !== nums[8] && !Object.is(left, nums[8])) return false;
   return sameA2Advances(firstLine.advances, snap.advances);
 }
 
@@ -1597,11 +1712,17 @@ function sameA2InlineEntryDirect(entry, snap) {
   if ((entry.advanceOnly === true) !== snap.advanceOnly) return false;
   if ((entry.text == null ? null : String(entry.text)) !== snap.text) return false;
   const nums = snap.nums;
-  if (!(Object.is(entry.width, nums[0]) && Object.is(entry.ascent, nums[1])
-    && Object.is(entry.descent, nums[2]) && Object.is(entry.normalLineHeight, nums[3])
-    && Object.is(entry.trimWidth, nums[4]) && Object.is(entry.strutAscent, nums[5])
-    && Object.is(entry.textOffset, nums[6]) && Object.is(entry.lineAscent, nums[7])
-    && Object.is(entry.lineBoxHeight, nums[8]) && Object.is(entry.naturalLineHeight, nums[9]))) return false;
+  let left;
+  left = entry.width; if (left !== nums[0] && !Object.is(left, nums[0])) return false;
+  left = entry.ascent; if (left !== nums[1] && !Object.is(left, nums[1])) return false;
+  left = entry.descent; if (left !== nums[2] && !Object.is(left, nums[2])) return false;
+  left = entry.normalLineHeight; if (left !== nums[3] && !Object.is(left, nums[3])) return false;
+  left = entry.trimWidth; if (left !== nums[4] && !Object.is(left, nums[4])) return false;
+  left = entry.strutAscent; if (left !== nums[5] && !Object.is(left, nums[5])) return false;
+  left = entry.textOffset; if (left !== nums[6] && !Object.is(left, nums[6])) return false;
+  left = entry.lineAscent; if (left !== nums[7] && !Object.is(left, nums[7])) return false;
+  left = entry.lineBoxHeight; if (left !== nums[8] && !Object.is(left, nums[8])) return false;
+  left = entry.naturalLineHeight; if (left !== nums[9] && !Object.is(left, nums[9])) return false;
   if (snap.advances === null) {
     if (Array.isArray(entry.advances)) return false;
   } else if (!sameA2Advances(entry.advances, snap.advances)) {
@@ -1886,6 +2007,8 @@ function insertNewTextBuildCache(cache, order, key, bundle, bytes, bundleKey, ra
   }
 }
 
+const TEXT_BUNDLE_WRITER_POOL = [];
+
 /**
  * 确定性 TextBundle 字节编码（与 LK2 wire 字段顺序一致），供 TextRegistry 内容寻址复用。
  * preNormalized=true 时 bundle 已由 buildTextBundle 规范化，跳过一次 normalizeTextBundleForWire。
@@ -1895,9 +2018,18 @@ export function encodeTextBundleBytes(bundle, preNormalized = false) {
   const deep = detail !== null && opsPrepDeepActive(detail);
   const started = deep ? now() : 0;
   const normalized = preNormalized === true ? bundle : normalizeTextBundleForWire(bundle);
-  const w = new ByteWriter();
-  encodeTextBundle(w, normalized);
-  const bytes = w.finish();
+  const pooled = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps4 === true;
+  const w = pooled ? (TEXT_BUNDLE_WRITER_POOL.pop() || new ByteWriter(512)) : new ByteWriter();
+  let bytes;
+  try {
+    encodeTextBundle(w, normalized);
+    bytes = w.finish();
+  } finally {
+    if (pooled) {
+      w.reset(512);
+      if (TEXT_BUNDLE_WRITER_POOL.length < 4) TEXT_BUNDLE_WRITER_POOL.push(w);
+    }
+  }
   if (deep) {
     detail.opsPrepInternEncodeCalls = (detail.opsPrepInternEncodeCalls || 0) + 1;
     detail.opsPrepInternEncodeBytes = (detail.opsPrepInternEncodeBytes || 0) + bytes.length;
@@ -2928,6 +3060,7 @@ export function createWasmKernel(api, options = {}) {
     throw new Error("[typora-kernel-v2] 需要 wasm exports（alloc/result_ptr）");
   }
   const textRegistry = options && options.textRegistry && typeof options.textRegistry === "object" ? options.textRegistry : null;
+  const registryFastTouch = textRegistry !== null && typeof textRegistry.touchBundleByIdAtEpoch === "function";
   // J2：规范 bundle/bytes 复用缓存随内核实例隔离（同一内核跨帧命中，换实例/测试互不污染）。
   const simpleTextBundleCache = new Map();
   const normalizedBundleCache = new Map();
@@ -3328,13 +3461,12 @@ export function createWasmKernel(api, options = {}) {
       const deckOps2 = frameFlags !== null ? frameFlags.deckOps2 : deckOps2Enabled();
       const deckOps3 = frameFlags !== null ? frameFlags.deckOps3 : deckOps3Enabled();
       if (cachedEntry !== null && deckOps3 && reuseEnabled && cachedEntry.textId > 0 && cachedEntry.cachedResult !== null
-        && typeof textRegistry.getBundleEpoch === "function" && typeof textRegistry.touchBundleById === "function"
-        && cachedEntry.bundleEpoch === textRegistry.getBundleEpoch()) {
+        && registryFastTouch) {
         const cachedResult = cachedEntry.cachedResult;
         const cachedBytes = cachedResult.bytes;
         const cachedKey = cachedResult.bundleKey;
         if (cachedBytes instanceof Uint8Array && typeof cachedKey === "string"
-          && textRegistry.touchBundleById(cachedEntry.textId)) {
+          && textRegistry.touchBundleByIdAtEpoch(cachedEntry.textId, cachedEntry.bundleEpoch)) {
           const cachedId = cachedEntry.textId;
           if (deckOps2) {
             tree.textById.set(cachedId, bundle);
@@ -3459,6 +3591,7 @@ export function createWasmKernel(api, options = {}) {
     const deep = detail ? (frameFlags !== null ? frameFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
     const deckOps2 = frameFlags !== null ? frameFlags.deckOps2 : deckOps2Enabled();
     const deckOps3 = frameFlags !== null ? frameFlags.deckOps3 : deckOps3Enabled();
+    const deckOps4 = frameFlags !== null ? frameFlags.deckOps4 : deckOps4Enabled();
     if (detail) detail.prepareNodePayloadCalls = (detail.prepareNodePayloadCalls || 0) + 1;
     const id = knownId !== undefined ? knownId : tree.pathToId.get(node.path);
     if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
@@ -3466,7 +3599,16 @@ export function createWasmKernel(api, options = {}) {
     const styleRef = styleInputRefOf(node.style);
     const styleBuildsBefore = detail ? (detail.styleSigBuilds || 0) : 0;
     if (detail && styleRef) detail.styleSigNewCalls = (detail.styleSigNewCalls || 0) + 1;
-    const styleSig = styleRef ? styleSignature(styleRef, detail, "new") : EMPTY_STYLE_SIGNATURE;
+    let styleSig;
+    if (!styleRef) {
+      styleSig = EMPTY_STYLE_SIGNATURE;
+    } else if (deckOps4 && frameFlags !== null && frameFlags.newNodeStyleSigCache) {
+      const sigStarted = deep ? now() : 0;
+      if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
+      styleSig = styleSignatureNew(styleRef, detail, deep, sigStarted);
+    } else {
+      styleSig = styleSignature(styleRef, detail, "new");
+    }
     if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + ((detail.styleSigBuilds || 0) - styleBuildsBefore);
     const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig, detail);
     const deckOps3Extra = deckOps3 && deckOps2;
@@ -3536,7 +3678,39 @@ export function createWasmKernel(api, options = {}) {
         detail.opsPrepTextBuildMs = (detail.opsPrepTextBuildMs || 0) + buildCacheElapsed;
         detail.opsPrepNewTextBuildMs = (detail.opsPrepNewTextBuildMs || 0) + buildCacheElapsed;
       }
-      interned = getOrCreateTextId(tree, bundle, detail, "new", buildCacheEntry.options, false, deckOps3 ? buildCacheEntry : null);
+      let reusedFast = false;
+      if (deckOps4 && registryFastTouch && buildCacheEntry.cachedResult !== null && buildCacheEntry.textId > 0
+        && (frameFlags === null || frameFlags.bundleEncodeReuse)) {
+        const fastStarted = deep ? now() : 0;
+        if (textRegistry.touchBundleByIdAtEpoch(buildCacheEntry.textId, buildCacheEntry.bundleEpoch)) {
+          const cachedResult = buildCacheEntry.cachedResult;
+          const cachedBytes = cachedResult.bytes;
+          const cachedKey = cachedResult.bundleKey;
+          if (cachedBytes instanceof Uint8Array && typeof cachedKey === "string") {
+            const cachedId = buildCacheEntry.textId;
+            if (deckOps2) {
+              tree.textById.set(cachedId, bundle);
+            } else {
+              tree.texts.set(cachedKey, cachedId);
+              tree.textById.set(cachedId, bundle);
+            }
+            if (detail) {
+              detail.internCalls = (detail.internCalls || 0) + 1;
+              detail.internTotalBytes = (detail.internTotalBytes || 0) + cachedBytes.byteLength;
+              detail.internKeyChars = (detail.internKeyChars || 0) + cachedKey.length;
+            }
+            if (deep) {
+              const resultElapsed = now() - fastStarted;
+              detail.opsPrepInternTotalMs = (detail.opsPrepInternTotalMs || 0) + resultElapsed;
+              detail.opsPrepInternKeyMapMs = (detail.opsPrepInternKeyMapMs || 0) + resultElapsed;
+              detail.opsPrepNewInternMs = (detail.opsPrepNewInternMs || 0) + resultElapsed;
+            }
+            interned = cachedResult;
+            reusedFast = true;
+          }
+        }
+      }
+      if (!reusedFast) interned = getOrCreateTextId(tree, bundle, detail, "new", buildCacheEntry.options, false, deckOps3 ? buildCacheEntry : null);
     } else {
       if (resolveNodeId === null) resolveNodeId = (path) => resolveInlineId(tree, path);
       if (deckOps3) {
@@ -4033,6 +4207,7 @@ export function createWasmKernel(api, options = {}) {
     activeOpsPrepFlags = captureOpsPrepFrameFlags(detail);
     if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
     if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
+    if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
     try {
       return layoutV2Core(request, detail);
     } finally {
@@ -4141,6 +4316,7 @@ export function createWasmKernel(api, options = {}) {
     activeOpsPrepFlags = captureOpsPrepFrameFlags(detail);
     if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
     if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
+    if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
     try {
     markOpsPrepDeep(detail);
     const deep = opsPrepDeepActive(detail);

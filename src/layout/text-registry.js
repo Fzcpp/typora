@@ -178,12 +178,38 @@ export function createTextRegistry(options = {}) {
   const bundleEntries = new Map();
   const bundleById = new Map();
   const reservedTextIds = new Map();
-  let lastTouchedBundleKey = null;
+  let bundleHead = null;
+  let bundleTail = null;
   let bundleEpoch = 0;
 
   function rejectPreload(reason) {
     preloadRejectedByReason[reason] = (preloadRejectedByReason[reason] || 0) + 1;
     return { ok: false, reason };
+  }
+
+  function linkBundleTail(entry) {
+    entry.lruPrev = bundleTail;
+    entry.lruNext = null;
+    if (bundleTail !== null) bundleTail.lruNext = entry;
+    else bundleHead = entry;
+    bundleTail = entry;
+  }
+
+  function unlinkBundleEntry(entry) {
+    const prev = entry.lruPrev;
+    const next = entry.lruNext;
+    if (prev !== null && prev !== undefined) prev.lruNext = next;
+    else if (bundleHead === entry) bundleHead = next;
+    if (next !== null && next !== undefined) next.lruPrev = prev;
+    else if (bundleTail === entry) bundleTail = prev;
+    entry.lruPrev = null;
+    entry.lruNext = null;
+  }
+
+  function touchBundleEntry(entry) {
+    if (entry === bundleTail) return;
+    unlinkBundleEntry(entry);
+    linkBundleTail(entry);
   }
 
   function clearPreload() {
@@ -199,17 +225,18 @@ export function createTextRegistry(options = {}) {
     bundleById.clear();
     bundleBytes = 0;
     reservedTextIds.clear();
-    lastTouchedBundleKey = null;
+    bundleHead = null;
+    bundleTail = null;
     bundleEpoch = (bundleEpoch + 1) >>> 0;
     return cleared;
   }
 
   function pruneBundleEntry(entry) {
     if (!entry) return;
+    unlinkBundleEntry(entry);
     bundleEntries.delete(entry.key);
     if (bundleById.get(entry.textId) === entry) bundleById.delete(entry.textId);
     bundleBytes = Math.max(0, bundleBytes - entry.accountedBytes);
-    if (lastTouchedBundleKey === entry.key) lastTouchedBundleKey = null;
     bundleEpoch = (bundleEpoch + 1) >>> 0;
   }
 
@@ -220,11 +247,15 @@ export function createTextRegistry(options = {}) {
   function touchBundleById(textId) {
     const entry = bundleById.get(textId);
     if (!entry) return false;
-    if (lastTouchedBundleKey !== entry.key) {
-      bundleEntries.delete(entry.key);
-      bundleEntries.set(entry.key, entry);
-      lastTouchedBundleKey = entry.key;
-    }
+    touchBundleEntry(entry);
+    return true;
+  }
+
+  function touchBundleByIdAtEpoch(textId, epoch) {
+    if (epoch !== bundleEpoch) return false;
+    const entry = bundleById.get(textId);
+    if (!entry) return false;
+    touchBundleEntry(entry);
     return true;
   }
 
@@ -360,11 +391,7 @@ export function createTextRegistry(options = {}) {
     }
     const existing = bundleEntries.get(key);
     if (existing) {
-      if (!fastPath || lastTouchedBundleKey !== key) {
-        bundleEntries.delete(key);
-        bundleEntries.set(key, existing);
-        lastTouchedBundleKey = key;
-      }
+      touchBundleEntry(existing);
       return { textId: existing.textId, key, canonicalBytes: existing.canonicalBytes, created: false };
     }
     const text = bundle.text == null ? "" : String(bundle.text);
@@ -372,9 +399,8 @@ export function createTextRegistry(options = {}) {
     const accounted = canonicalBytes.byteLength + 128 + key.length * 2;
     if (accounted > maxBundleBytes) throw new Error("[typora-text-registry] TextBundle exceeds max bundle bytes");
     while (bundleEntries.size >= maxBundles || bundleBytes + accounted > maxBundleBytes) {
-      const oldestKey = bundleEntries.keys().next().value;
-      if (oldestKey === undefined) break;
-      pruneBundleEntry(bundleEntries.get(oldestKey));
+      if (bundleHead === null) break;
+      pruneBundleEntry(bundleHead);
     }
     const entry = {
       key,
@@ -386,8 +412,8 @@ export function createTextRegistry(options = {}) {
     };
     bundleEntries.set(key, entry);
     bundleById.set(textId, entry);
+    linkBundleTail(entry);
     bundleBytes += accounted;
-    lastTouchedBundleKey = key;
     return { textId, key, canonicalBytes, created: true };
   }
 
@@ -395,9 +421,7 @@ export function createTextRegistry(options = {}) {
     const id = normalizeRev(textId);
     const entry = bundleById.get(id);
     if (!entry) return null;
-    bundleEntries.delete(entry.key);
-    bundleEntries.set(entry.key, entry);
-    lastTouchedBundleKey = entry.key;
+    touchBundleEntry(entry);
     return { bundle: clonePlain(entry.bundle), canonicalBytes: entry.canonicalBytes };
   }
 
@@ -464,6 +488,7 @@ export function createTextRegistry(options = {}) {
     lookupBundle,
     getBundleEpoch,
     touchBundleById,
+    touchBundleByIdAtEpoch,
     setMetricsRev,
     getMetricsRev() { return currentMetricsRev; },
     setViewportBits,
