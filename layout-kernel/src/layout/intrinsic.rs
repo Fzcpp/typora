@@ -30,6 +30,46 @@ pub(super) fn text_min_content_width(
     if value.is_empty() || list.is_empty() {
         return fallback;
     }
+    if crate::layout::WASM_BODY6_FAST && value.is_ascii() {
+        let bytes = value.as_bytes();
+        let mut widest = 0.0f32;
+        let mut run = 0.0f32;
+        let mut has_run = false;
+        let mut prev: Option<u8> = None;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let advance = list.get(index).copied().unwrap_or(0.0);
+            if byte == b'\r' { continue; }
+            if preserve && byte == b'\n' {
+                if has_run {
+                    widest = widest.max(run);
+                    run = 0.0;
+                    has_run = false;
+                }
+                prev = None;
+                continue;
+            }
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) && !preserve {
+                if has_run {
+                    widest = widest.max(run);
+                    run = 0.0;
+                    has_run = false;
+                }
+                prev = None;
+                continue;
+            }
+            if let Some(previous) = prev {
+                if super::inline::ascii_can_break_between_fast(previous, byte) {
+                    if has_run { widest = widest.max(run); }
+                    run = 0.0;
+                }
+            }
+            run += advance.max(0.0);
+            has_run = true;
+            prev = Some(byte);
+        }
+        if has_run { widest = widest.max(run); }
+        return widest.max(0.0);
+    }
     let mut widest = 0.0f32;
     let mut run = 0.0f32;
     let mut has_run = false;
@@ -76,17 +116,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// wrap 容器会按被低估的宽定宽，随后子项在窄宽内被迫换行（PAT-34 #169）。
     pub(super) fn clamp_intrinsic_width(&self, index: usize, containing_width: f32, font: f32, content_w: f32) -> f32 {
         let style_value = self.style_of(index);
-        let font_size = self.font_size_of(index, font);
+        let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
         let chrome = padding.horizontal() + border.horizontal();
-        let border_box = self.keyword(index, "boxSizing", "content-box") == "border-box";
+        let box_sizing = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "boxSizing", "content-box") };
+        let border_box = if crate::layout::WASM_BODY6_FAST { style_value.is_border_box() } else { box_sizing == "border-box" };
         let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px.max(0.0) });
         // Percentage min/max-width is indefinite during intrinsic sizing (CSS
         // Sizing): treat it as auto/none instead of resolving against the
         // containing block width, which would make max-content depend on it.
-        let min_w = if pure_percentage(self.raw(index, "minWidth")) { None } else { shrink(self.length_key(index, "minWidth", containing_width, font_size)) };
-        let max_w = if pure_percentage(self.raw(index, "maxWidth")) { None } else { shrink(self.length_key(index, "maxWidth", containing_width, font_size)) };
+        let min_w = if pure_percentage(if crate::layout::WASM_BODY6_FAST { style_value.raw("minWidth") } else { self.raw(index, "minWidth") }) {
+            None
+        } else {
+            shrink(if crate::layout::WASM_BODY6_FAST { style_value.min_width_len(containing_width, font_size) } else { self.length_key(index, "minWidth", containing_width, font_size) })
+        };
+        let max_w = if pure_percentage(if crate::layout::WASM_BODY6_FAST { style_value.raw("maxWidth") } else { self.raw(index, "maxWidth") }) {
+            None
+        } else {
+            shrink(if crate::layout::WASM_BODY6_FAST { style_value.max_width_len(containing_width, font_size) } else { self.length_key(index, "maxWidth", containing_width, font_size) })
+        };
         clamp_to(content_w, min_w, max_w)
     }
 
@@ -94,15 +143,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 显式 width（非纯百分比）按 width 尺寸，否则按内容 min-content。
     fn min_content_outer_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
-        let font_size = self.font_size_of(index, font);
+        let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
         let chrome = padding.horizontal() + border.horizontal();
-        let box_sizing = self.keyword(index, "boxSizing", "content-box");
-        let width_raw = self.raw(index, "width");
+        let box_sizing = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "boxSizing", "content-box") };
+        let border_box = if crate::layout::WASM_BODY6_FAST { style_value.is_border_box() } else { box_sizing == "border-box" };
+        let width_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("width") } else { self.raw(index, "width") };
         let base_content = if !pure_percentage(width_raw) {
-            if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
-                if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) }
+            if let Some(value) = if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { self.length_key(index, "width", containing_width, font_size) } {
+                if border_box { (value - chrome).max(0.0) } else { value.max(0.0) }
             } else {
                 self.min_content_width(index, containing_width, font_size)
             }
@@ -117,20 +167,24 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 文本取最长不可断片段；row flex 各项 outer min-content contribution（wrap 取最大、
     /// 单行求和+gap）；column flex/块容器取最大；replaced 取固有宽。
     pub(super) fn min_content_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
-        let font_size = self.font_size_of(index, font);
-        let container_type = self.keyword(index, "containerType", "normal");
-        if container_type == "size" || container_type == "inline-size" {
+        let style_value = self.style_of(index);
+        let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
+        let container_type = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "containerType", "normal") };
+        if if crate::layout::WASM_BODY6_FAST { style_value.is_size_container() } else { container_type == "size" || container_type == "inline-size" } {
             return 0.0;
         }
-        if self.is_table_container(index) {
+        if if crate::layout::WASM_BODY6_FAST { style_value.is_table_container() } else { self.is_table_container(index) } {
             return self.table_natural_width(index, containing_width, font);
         }
-        let white_space = self.keyword(index, "whiteSpace", "normal");
-        let nowrap = white_space.contains("nowrap") || white_space == "pre";
-        let preserve = white_space.contains("pre");
-        if self.is_flex_container(index) {
-            let row_flex = self.keyword(index, "flexDirection", "row").starts_with("row");
-            let wrap_value = self.keyword(index, "flexWrap", "nowrap");
+        let (preserve, nowrap) = if crate::layout::WASM_BODY6_FAST {
+            style_value.white_space_flags()
+        } else {
+            let white_space = self.keyword(index, "whiteSpace", "normal");
+            (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
+        };
+        if if crate::layout::WASM_BODY6_FAST { style_value.is_flex_container() } else { self.is_flex_container(index) } {
+            let row_flex = if crate::layout::WASM_BODY6_FAST { style_value.keyword("flexDirection", "row") } else { self.keyword(index, "flexDirection", "row") }.starts_with("row");
+            let wrap_value = if crate::layout::WASM_BODY6_FAST { style_value.keyword("flexWrap", "nowrap") } else { self.keyword(index, "flexWrap", "nowrap") };
             let wraps = wrap_value == "wrap" || wrap_value == "wrap-reverse";
             let mut single = 0.0f32;
             let mut total = 0.0f32;
@@ -146,9 +200,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                         InlineEntry::Element { path } => {
                             let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
                             let kid_style = self.style_of(kid);
-                            let kid_font = self.font_size_of(kid, font_size);
+                            if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } { continue; }
+                            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                             let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                             self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal()
                         }
@@ -159,9 +213,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             } else {
                 for kid in self.kids_of(index).iter().copied() {
-                    if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
                     let kid_style = self.style_of(kid);
-                    let kid_font = self.font_size_of(kid, font_size);
+                    if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } { continue; }
+                    let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                     let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                     let outer = self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal();
                     single = single.max(outer);
@@ -171,7 +225,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             if row_flex {
                 if wraps { return single; }
-                let gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
+                let gap = if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
                 if count > 1 { total += gap * (count as f32 - 1.0); }
                 return total.max(0.0);
             }
@@ -193,9 +247,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                         InlineEntry::Element { path } => {
                             let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
                             let kid_style = self.style_of(kid);
-                            let kid_font = self.font_size_of(kid, font_size);
+                            if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } { continue; }
+                            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                             let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                             widest = widest.max(self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal());
                         }
@@ -207,9 +261,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 widest = widest.max(metrics.width);
             }
             for kid in self.kids_of(index).iter().copied() {
-                if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
                 let kid_style = self.style_of(kid);
-                let kid_font = self.font_size_of(kid, font_size);
+                if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } { continue; }
+                let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                 let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                 widest = widest.max(self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal());
             }
@@ -235,9 +289,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
         for kid in self.kids_of(index).iter().copied() {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
             let kid_style = self.style_of(kid);
-            let kid_font = self.font_size_of(kid, font_size);
+            if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } { continue; }
+            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
             let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
             widest = widest.max(self.min_content_outer_width(kid, containing_width, kid_font) + kid_margin.horizontal());
         }
@@ -255,8 +309,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         font: f32,
         forced_width: Option<f32>,
     ) -> f32 {
-        let container_type = self.keyword(index, "containerType", "normal");
-        if container_type == "size" || container_type == "inline-size" {
+        let container_type = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "containerType", "normal") };
+        let is_size_container = if crate::layout::WASM_BODY6_FAST { self.style_of(index).is_size_container() } else { container_type == "size" || container_type == "inline-size" };
+        if is_size_container {
             return 0.0;
         }
         let laid = self.layout_box_auto_height(
@@ -268,35 +323,36 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。
     pub(super) fn intrinsic_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
-        let font_size = self.font_size_of(index, font);
+        let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
         let chrome = padding.horizontal() + border.horizontal();
-        let box_sizing = self.keyword(index, "boxSizing", "content-box");
+        let box_sizing = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "boxSizing", "content-box") };
+        let border_box = if crate::layout::WASM_BODY6_FAST { style_value.is_border_box() } else { box_sizing == "border-box" };
         // Percentage width is indefinite for max-content sizing: a child with
         // width:100% (e.g. boxhead .hpbar i) must contribute its own content
         // width, not 100% of the containing block — otherwise shrink-to-fit
         // ancestors (.hud-bl) get stretched to the available width.
-        let width_raw = self.raw(index, "width");
+        let width_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("width") } else { self.raw(index, "width") };
         if !pure_percentage(width_raw) {
-            if let Some(value) = self.length_key(index, "width", containing_width, font_size) {
-                return if box_sizing == "border-box" { (value - chrome).max(0.0) } else { value.max(0.0) };
+            if let Some(value) = if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { self.length_key(index, "width", containing_width, font_size) } {
+                return if border_box { (value - chrome).max(0.0) } else { value.max(0.0) };
             }
         }
         // 尺寸 containment：auto 宽的 max-content 就是 0（不看内容）。
-        let container_type = self.keyword(index, "containerType", "normal");
-        if container_type == "size" || container_type == "inline-size" {
+        let container_type = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "containerType", "normal") };
+        if if crate::layout::WASM_BODY6_FAST { style_value.is_size_container() } else { container_type == "size" || container_type == "inline-size" } {
             return 0.0;
         }
         // 表格的 max-content 就是自然列宽总和（+间距/半边框）。
-        if self.is_table_container(index) {
+        if if crate::layout::WASM_BODY6_FAST { style_value.is_table_container() } else { self.is_table_container(index) } {
             return self.table_natural_width(index, containing_width, font);
         }
         // flex 容器的 max-content 按 inline 序列算：文本段用**裁掉首尾空白**的宽度
         // （匿名 flex item 就是裁过的，直接拿 text_metrics 会多算一截空白），
         // 行方向是各 item 之和 + gap；列方向取最宽的那一项。
-        if self.is_flex_container(index) {
-            let row_flex = self.keyword(index, "flexDirection", "row").starts_with("row");
+        if if crate::layout::WASM_BODY6_FAST { style_value.is_flex_container() } else { self.is_flex_container(index) } {
+            let row_flex = if crate::layout::WASM_BODY6_FAST { style_value.keyword("flexDirection", "row") } else { self.keyword(index, "flexDirection", "row") }.starts_with("row");
             let mut single = 0.0f32;
             let mut total = 0.0f32;
             let mut count = 0usize;
@@ -311,11 +367,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                     InlineEntry::Element { path } => {
                         let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                        if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                        let kid_style = self.style_of(kid);
+                        if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
                             continue;
                         }
-                        let kid_style = self.style_of(kid);
-                        let kid_font = self.font_size_of(kid, font_size);
+                        let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                         let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                         let intrinsic = self.intrinsic_width(kid, containing_width, kid_font);
                         self.clamp_intrinsic_width(kid, containing_width, kid_font, intrinsic)
@@ -328,7 +384,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 count += 1;
             }
             if row_flex {
-                let gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
+                let gap = if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
                 if count > 1 {
                     total += gap * (count as f32 - 1.0);
                 }
@@ -353,11 +409,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         InlineEntry::Text { width, .. } => total += *width,
                         InlineEntry::Element { path } => {
                             let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                            let kid_style = self.style_of(kid);
+                            if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
                                 continue;
                             }
-                            let kid_style = self.style_of(kid);
-                            let kid_font = self.font_size_of(kid, font_size);
+                            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                             let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                             total += self.intrinsic_width(kid, containing_width, kid_font)
                                 + kid_margin.horizontal()
@@ -368,11 +424,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 return total;
             }
             for kid in self.kids_of(index).iter().copied() {
-                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                let kid_style = self.style_of(kid);
+                if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
                     continue;
                 }
-                let kid_style = self.style_of(kid);
-                let kid_font = self.font_size_of(kid, font_size);
+                let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                 let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                 total += self.intrinsic_width(kid, containing_width, kid_font)
                     + kid_margin.horizontal()
@@ -391,11 +447,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             widest = widest.max(metrics.width);
         }
         for kid in self.kids_of(index).iter().copied() {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+            let kid_style = self.style_of(kid);
+            if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
                 continue;
             }
-            let kid_style = self.style_of(kid);
-            let kid_font = self.font_size_of(kid, font_size);
+            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
             let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
             widest = widest.max(self.intrinsic_width(kid, containing_width, kid_font) + kid_margin.horizontal());
         }
@@ -407,6 +463,19 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// against the definite containing width here; only max-content contribution
     /// calculations treat it as indefinite/auto.
     pub(super) fn used_content_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+        if crate::layout::WASM_BODY6_FAST {
+            let style_value = self.style_of(index);
+            if style_value.raw("width").contains('%') {
+                let font_size = self.font_size_for(style_value, font);
+                if let Some(value) = style_value.width_len(containing_width, font_size) {
+                    let padding = self.padding_edges(index, &style_value, containing_width, font_size);
+                    let border = self.border_edges(index, &style_value, containing_width, font_size);
+                    let chrome = padding.horizontal() + border.horizontal();
+                    return if style_value.is_border_box() { (value - chrome).max(0.0) } else { value.max(0.0) };
+                }
+            }
+            return self.intrinsic_width(index, containing_width, font);
+        }
         if self.raw(index, "width").contains('%') {
             let style_value = self.style_of(index);
             let font_size = self.font_size_of(index, font);
@@ -423,7 +492,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     pub(super) fn intrinsic_chrome(&self, index: usize, cw: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
-        let font_size = self.font_size_of(index, font);
+        let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let padding = self.padding_edges(index, &style_value, cw, font_size);
         let border = self.border_edges(index, &style_value, cw, font_size);
         padding.horizontal() + border.horizontal()

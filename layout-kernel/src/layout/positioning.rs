@@ -38,28 +38,29 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// 绝对定位：containing block 是最近定位祖先的 padding box。
     pub(super) fn layout_absolute(&mut self, index: usize, base: [f32; 4], font: f32) -> Laid {
-        if self.is_display_none(index) {
+        let style_value = self.style_of(index);
+        if if crate::layout::WASM_BODY6_FAST { style_value.is_display_none() } else { self.is_display_none(index) } {
             return Laid { rect: [0.0, 0.0, 0.0, 0.0], content: [0.0, 0.0, 0.0, 0.0], bottom_margin: 0.0 };
         }
-        let style_value = self.style_of(index);
-        let font_size = self.font_size_of(index, font);
+        let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let margin = self.margin_edges(index, &style_value, base[2], font_size);
         let padding = self.padding_edges(index, &style_value, base[2], font_size);
         let border = self.border_edges(index, &style_value, base[2], font_size);
-        let box_sizing = self.keyword(index, "boxSizing", "content-box");
+        let box_sizing = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "boxSizing", "content-box") };
+        let border_box = if crate::layout::WASM_BODY6_FAST { style_value.is_border_box() } else { box_sizing == "border-box" };
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();
-        let left = self.length_key(index, "left", base[2], font_size);
-        let right = self.length_key(index, "right", base[2], font_size);
-        let top = self.length_key(index, "top", base[3], font_size);
-        let bottom = self.length_key(index, "bottom", base[3], font_size);
-        let width_css = self.length_key(index, "width", base[2], font_size);
-        let height_css = self.length_key(index, "height", base[3], font_size);
+        let left = if crate::layout::WASM_BODY6_FAST { style_value.left_len(base[2], font_size) } else { self.length_key(index, "left", base[2], font_size) };
+        let right = if crate::layout::WASM_BODY6_FAST { style_value.right_len(base[2], font_size) } else { self.length_key(index, "right", base[2], font_size) };
+        let top = if crate::layout::WASM_BODY6_FAST { style_value.top_len(base[3], font_size) } else { self.length_key(index, "top", base[3], font_size) };
+        let bottom = if crate::layout::WASM_BODY6_FAST { style_value.bottom_len(base[3], font_size) } else { self.length_key(index, "bottom", base[3], font_size) };
+        let width_css = if crate::layout::WASM_BODY6_FAST { style_value.width_len(base[2], font_size) } else { self.length_key(index, "width", base[2], font_size) };
+        let height_css = if crate::layout::WASM_BODY6_FAST { style_value.height_len(base[3], font_size) } else { self.length_key(index, "height", base[3], font_size) };
 
         let content_w = match width_css {
             Some(value) => {
                 let mut inner = value;
-                if box_sizing == "border-box" { inner -= chrome; }
+                if border_box { inner -= chrome; }
                 inner.max(0.0)
             }
             None => match (left, right) {
@@ -77,7 +78,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let content_h = match height_css {
             Some(value) => {
                 let mut inner = value;
-                if box_sizing == "border-box" { inner -= chrome_v; }
+                if border_box { inner -= chrome_v; }
                 inner.max(0.0)
             }
             None => match (top, bottom) {
@@ -90,12 +91,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // derived from the unclamped shrink-to-fit size and overflow the inset
         // (boxhead .hud-tr right:1.2rem + min-width:7rem). Same box-sizing
         // semantics as layout_box; percentage min/max resolve against base as usual.
-        let shrink_w = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome).max(0.0) } else { px.max(0.0) });
-        let min_w = shrink_w(self.length_key(index, "minWidth", base[2], font_size));
-        let max_w = shrink_w(self.length_key(index, "maxWidth", base[2], font_size));
-        let shrink_h = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome_v).max(0.0) } else { px.max(0.0) });
-        let min_h = shrink_h(self.length_key(index, "minHeight", base[3], font_size));
-        let max_h = shrink_h(self.length_key(index, "maxHeight", base[3], font_size));
+        let shrink_w = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px.max(0.0) });
+        let min_w = shrink_w(if crate::layout::WASM_BODY6_FAST { style_value.min_width_len(base[2], font_size) } else { self.length_key(index, "minWidth", base[2], font_size) });
+        let max_w = shrink_w(if crate::layout::WASM_BODY6_FAST { style_value.max_width_len(base[2], font_size) } else { self.length_key(index, "maxWidth", base[2], font_size) });
+        let shrink_h = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_v).max(0.0) } else { px.max(0.0) });
+        let min_h = shrink_h(if crate::layout::WASM_BODY6_FAST { style_value.min_height_len(base[3], font_size) } else { self.length_key(index, "minHeight", base[3], font_size) });
+        let max_h = shrink_h(if crate::layout::WASM_BODY6_FAST { style_value.max_height_len(base[3], font_size) } else { self.length_key(index, "maxHeight", base[3], font_size) });
         let content_w = clamp_to(content_w, min_w, max_w);
         let content_h = clamp_to(content_h, min_h, max_h);
         let border_x = match (left, right) {

@@ -330,7 +330,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             return Some(line.baseline);
         }
         for kid in self.kids_of(index).iter().copied() {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
+            if crate::layout::WASM_BODY6_FAST {
+                let kid_style = self.style_of(kid);
+                if kid_style.is_display_none() || kid_style.is_out_of_flow() { continue; }
+            } else if self.is_display_none(kid) || self.is_out_of_flow(kid) { continue; }
             if let Some(baseline) = self.first_line_baseline_abs(kid) {
                 return Some(baseline);
             }
@@ -374,8 +377,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if align_items.is_empty() || align_items == "normal" { align_items = "stretch"; }
         if align_items == "flow-start" { align_items = "flex-start"; }
         if align_items == "flow-end" { align_items = "flex-end"; }
-        let column_gap = if crate::layout::WASM_BODY2_FAST { container_style.length_key("columnGap", 0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
-        let row_gap = if crate::layout::WASM_BODY2_FAST { container_style.length_key("rowGap", 0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "rowGap", 0.0, font_size) };
+        let column_gap = if crate::layout::WASM_BODY6_FAST { container_style.column_gap_len(0.0, font_size).unwrap_or(0.0) } else if crate::layout::WASM_BODY2_FAST { container_style.length_key("columnGap", 0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
+        let row_gap = if crate::layout::WASM_BODY6_FAST { container_style.row_gap_len(0.0, font_size).unwrap_or(0.0) } else if crate::layout::WASM_BODY2_FAST { container_style.length_key("rowGap", 0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "rowGap", 0.0, font_size) };
         let gap_main = if row_axis { column_gap } else { row_gap };
         let gap_cross = if row_axis { row_gap } else { column_gap };
         let main_extent = if row_axis { cw } else { ch };
@@ -493,11 +496,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         let mut trimmed_end = count;
                         if crate::layout::INLINE_BOX_FLEX_FAST {
                             if let Some(value) = text_ref {
-                                let total = value.chars().count();
-                                let leading = value.chars().take_while(|ch| ch.is_whitespace()).count();
-                                let trailing = value.chars().rev().take_while(|ch| ch.is_whitespace()).count();
-                                trimmed_start = leading.min(total);
-                                trimmed_end = (total - trailing).max(trimmed_start);
+                                if crate::layout::WASM_BODY6_FAST {
+                                    let total = count;
+                                    let leading = if value.chars().next().map(|ch| ch.is_whitespace()).unwrap_or(false) {
+                                        value.chars().take_while(|ch| ch.is_whitespace()).count()
+                                    } else { 0 };
+                                    let trailing = if value.chars().next_back().map(|ch| ch.is_whitespace()).unwrap_or(false) {
+                                        value.chars().rev().take_while(|ch| ch.is_whitespace()).count()
+                                    } else { 0 };
+                                    trimmed_start = leading.min(total);
+                                    trimmed_end = (total - trailing).max(trimmed_start);
+                                } else {
+                                    let total = value.chars().count();
+                                    let leading = value.chars().take_while(|ch| ch.is_whitespace()).count();
+                                    let trailing = value.chars().rev().take_while(|ch| ch.is_whitespace()).count();
+                                    trimmed_start = leading.min(total);
+                                    trimmed_end = (total - trailing).max(trimmed_start);
+                                }
                             }
                         } else if let Some(value) = text_ref {
                             let chars: Vec<char> = value.chars().collect();
@@ -533,7 +548,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             if kid_style.is_display_none() || kid_style.is_out_of_flow() {
                                 continue;
                             }
-                            let order = kid_style.length_key("order", 0.0, font_size).unwrap_or(0.0);
+                            let order = if crate::layout::WASM_BODY6_FAST { kid_style.order_len(0.0, font_size).unwrap_or(0.0) } else { kid_style.length_key("order", 0.0, font_size).unwrap_or(0.0) };
                             raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None, auto_min: 0.0, span: None });
                         } else {
                             if self.is_display_none(kid) || self.is_out_of_flow(kid) {
@@ -552,7 +567,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     if kid_style.is_display_none() || kid_style.is_out_of_flow() {
                         continue;
                     }
-                    let order = kid_style.length_key("order", 0.0, font_size).unwrap_or(0.0);
+                    let order = if crate::layout::WASM_BODY6_FAST { kid_style.order_len(0.0, font_size).unwrap_or(0.0) } else { kid_style.length_key("order", 0.0, font_size).unwrap_or(0.0) };
                     raw.push(Raw { order, node: Some(kid), width: 0.0, cross: None, auto_min: 0.0, span: None });
                 } else {
                     if self.is_display_none(kid) || self.is_out_of_flow(kid) {
@@ -641,10 +656,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let auto_bottom = kid_style.margin_bottom_auto();
             let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
             let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-            let grow = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("flexGrow", 0.0, kid_font).unwrap_or(0.0) } else { self.resolved_px_key(kid, "flexGrow", 0.0, kid_font) };
+            let grow = if crate::layout::WASM_BODY6_FAST { kid_style.flex_grow_len(0.0, kid_font).unwrap_or(0.0) } else if crate::layout::WASM_BODY2_FAST { kid_style.length_key("flexGrow", 0.0, kid_font).unwrap_or(0.0) } else { self.resolved_px_key(kid, "flexGrow", 0.0, kid_font) };
             // 缺省 flex-shrink 是 CSS 初值 1（resolved_px_key 的 1.0 只是百分比 basis，
             // 属性缺省时会落到 unwrap_or(0.0)，定宽 flex 子项因此不收缩）。
-            let shrink = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("flexShrink", 1.0, kid_font).unwrap_or(1.0) } else { self.length_key(kid, "flexShrink", 1.0, kid_font).unwrap_or(1.0) };
+            let shrink = if crate::layout::WASM_BODY6_FAST { kid_style.flex_shrink_len(1.0, kid_font).unwrap_or(1.0) } else if crate::layout::WASM_BODY2_FAST { kid_style.length_key("flexShrink", 1.0, kid_font).unwrap_or(1.0) } else { self.length_key(kid, "flexShrink", 1.0, kid_font).unwrap_or(1.0) };
             let basis_raw = if crate::layout::WASM_BODY5_FAST && main_extent > 0.0 {
                 ""
             } else if crate::layout::WASM_BODY2_FAST {
@@ -653,7 +668,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 self.raw(kid, "flexBasis")
             };
             let basis = if main_extent > 0.0 {
-                if crate::layout::WASM_BODY5_FAST {
+                if crate::layout::WASM_BODY6_FAST {
+                    kid_style.flex_basis_len(main_extent, kid_font)
+                } else if crate::layout::WASM_BODY5_FAST {
                     kid_style.length_key("flexBasis", main_extent, kid_font)
                 } else {
                     style::resolved(&basis_raw, main_extent, kid_font, kid_ch)
@@ -662,7 +679,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 style::length(&basis_raw)
             };
             let size_css = if row_axis {
-                if crate::layout::WASM_BODY2_FAST { kid_style.length_key("width", cw, kid_font) } else { self.length_key(kid, "width", cw, kid_font) }
+                if crate::layout::WASM_BODY6_FAST { kid_style.width_len(cw, kid_font) } else if crate::layout::WASM_BODY2_FAST { kid_style.length_key("width", cw, kid_font) } else { self.length_key(kid, "width", cw, kid_font) }
+            } else if crate::layout::WASM_BODY6_FAST {
+                kid_style.height_len(if ch > 0.0 { ch } else { 0.0 }, kid_font)
             } else if crate::layout::WASM_BODY2_FAST {
                 kid_style.length_key("height", if ch > 0.0 { ch } else { 0.0 }, kid_font)
             } else {
@@ -678,7 +697,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 self.raw(kid, cross_key)
             };
             let border_box_early = if crate::layout::WASM_BODY3_FAST { Some(kid_style.is_border_box()) } else { None };
-            let mut cross_css = if crate::layout::WASM_BODY5_FAST {
+            let mut cross_css = if crate::layout::WASM_BODY6_FAST {
+                if row_axis { kid_style.height_len(cross_basis, kid_font) } else { kid_style.width_len(cross_basis, kid_font) }
+            } else if crate::layout::WASM_BODY5_FAST {
                 kid_style.length_key(cross_key, cross_basis, kid_font)
             } else if cross_raw.trim() == "auto" {
                 None
@@ -714,8 +735,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let (min_axis_key, max_axis_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
             let (min_css_early, max_css_early, max_grow_early) = if crate::layout::WASM_BODY4_FAST {
                 let shrink_main = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
-                let min_val = shrink_main(kid_style.length_key(min_axis_key, main_basis, kid_font));
-                let max_val = shrink_main(kid_style.length_key(max_axis_key, main_basis, kid_font));
+                let min_val = shrink_main(if crate::layout::WASM_BODY6_FAST {
+                    if row_axis { kid_style.min_width_len(main_basis, kid_font) } else { kid_style.min_height_len(main_basis, kid_font) }
+                } else {
+                    kid_style.length_key(min_axis_key, main_basis, kid_font)
+                });
+                let max_val = shrink_main(if crate::layout::WASM_BODY6_FAST {
+                    if row_axis { kid_style.max_width_len(main_basis, kid_font) } else { kid_style.max_height_len(main_basis, kid_font) }
+                } else {
+                    kid_style.length_key(max_axis_key, main_basis, kid_font)
+                });
                 let max_grow = max_val.map(|px| if border_box { px } else { px.max(0.0) });
                 (min_val, max_val, max_grow)
             } else {

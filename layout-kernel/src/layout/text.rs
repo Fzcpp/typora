@@ -136,7 +136,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     pub(super) fn strut_of_for_style(&self, index: usize, style_value: &CompiledStyle, line_height: f32, kind: LineHeightKind) -> (f32, f32) {
-        let raw = style_value.raw("lineHeight");
+        let raw = if crate::layout::WASM_BODY6_FAST { "" } else { style_value.raw("lineHeight") };
         if matches!(kind, LineHeightKind::Normal) {
             if let Some(metrics) = self.nodes.font_metrics(index) {
                 if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
@@ -154,7 +154,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             Some(metrics) if metrics.strut_ascent > 0.0 || metrics.ascent > 0.0 || metrics.descent > 0.0 => {
                 let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
                 let natural = metrics.normal_line_height.unwrap_or(base_ascent + metrics.descent);
-                let line_box = if raw == "normal" || raw.is_empty() { natural } else { line_height };
+                let line_box = if crate::layout::WASM_BODY6_FAST {
+                    let raw = style_value.raw("lineHeight");
+                    if raw == "normal" || raw.is_empty() { natural } else { line_height }
+                } else if raw == "normal" || raw.is_empty() { natural } else { line_height };
                 let half = (line_box - natural) / 2.0;
                 (half + base_ascent, half + (natural - base_ascent).max(0.0))
             }

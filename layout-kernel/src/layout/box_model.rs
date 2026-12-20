@@ -58,11 +58,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             return margin.top;
         }
         for kid in self.kids_of(index).iter().copied() {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                continue;
-            }
-            if self.is_inline_display(kid) {
-                return margin.top;
+            if crate::layout::WASM_BODY6_FAST {
+                let kid_style = self.style_of(kid);
+                if kid_style.is_display_none() || kid_style.is_out_of_flow() { continue; }
+                if kid_style.is_inline_display() { return margin.top; }
+            } else {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                if self.is_inline_display(kid) {
+                    return margin.top;
+                }
             }
             return collapse(margin.top, self.escaping_top(kid, containing_width, font_size));
         }
@@ -167,7 +173,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let is_flex_container = if crate::layout::WASM_BODY2_FAST { style_value.is_flex_container() } else { self.is_flex_container(index) };
         let is_table_container = if crate::layout::WASM_BODY2_FAST { style_value.is_table_container() } else { self.is_table_container(index) };
         let is_grid_container = if crate::layout::WASM_BODY2_FAST { style_value.is_grid_container() } else { self.is_grid_container(index) };
-        let width_css = style_value.length_key("width", containing_width, font_size);
+        let width_css = if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { style_value.length_key("width", containing_width, font_size) };
         let mut content_w = match forced {
             Some((value, _)) => value,
             None => match width_css {
@@ -181,8 +187,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // min/max-width 也受 box-sizing 影响：border-box 时它包含 padding+border，
         // 直接当内容宽 clamp 会让 `min-width:131px; padding:0 24px` 的按钮宽出 50px。
         let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px });
-        let min_w = shrink(style_value.length_key("minWidth", containing_width, font_size));
-        let max_w = shrink(style_value.length_key("maxWidth", containing_width, font_size));
+        let min_w = if crate::layout::WASM_BODY6_FAST {
+            shrink(style_value.min_width_len(containing_width, font_size))
+        } else {
+            shrink(style_value.length_key("minWidth", containing_width, font_size))
+        };
+        let max_w = if crate::layout::WASM_BODY6_FAST {
+            shrink(style_value.max_width_len(containing_width, font_size))
+        } else {
+            shrink(style_value.length_key("maxWidth", containing_width, font_size))
+        };
         content_w = clamp_to(content_w, min_w, max_w);
         // 表格 auto 宽是 shrink-to-fit（列自然宽 + 间距），不是填满包含块。
         if is_table_container && width_css.is_none() && forced.is_none() {
@@ -206,12 +220,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
         let shrink_v = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_v).max(0.0) } else { px });
         let (min_h_css, max_h_css) = if crate::layout::WASM_BODY2_FAST {
-            let min_h = match style_value.length_key("minHeight", containing_height, font_size) {
+            let min_h_raw = if crate::layout::WASM_BODY6_FAST { style_value.min_height_len(containing_height, font_size) } else { style_value.length_key("minHeight", containing_height, font_size) };
+            let min_h = match min_h_raw {
                 // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
                 Some(_) if containing_height <= 0.0 && style_value.raw("minHeight").contains('%') => None,
                 other => shrink_v(other),
             };
-            let max_h = match style_value.length_key("maxHeight", containing_height, font_size) {
+            let max_h_raw = if crate::layout::WASM_BODY6_FAST { style_value.max_height_len(containing_height, font_size) } else { style_value.length_key("maxHeight", containing_height, font_size) };
+            let max_h = match max_h_raw {
                 Some(_) if containing_height <= 0.0 && style_value.raw("maxHeight").contains('%') => None,
                 other => shrink_v(other),
             };
@@ -264,7 +280,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let height_css = if ignore_height {
             None
         } else if crate::layout::WASM_BODY2_FAST {
-            match style_value.length_key("height", containing_height, font_size) {
+            match if crate::layout::WASM_BODY6_FAST { style_value.height_len(containing_height, font_size) } else { style_value.length_key("height", containing_height, font_size) } {
                 Some(_) if containing_height <= 0.0 && style_value.raw("height").contains('%') => None,
                 other => other,
             }
@@ -431,7 +447,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             (self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if is_grid_container {
             (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
-        } else if self.multicol_params(index, content_w, font_size).is_some() {
+        } else if if crate::layout::WASM_BODY6_FAST {
+            style_value.has_multicol_style() && self.multicol_params(index, content_w, font_size).is_some()
+        } else {
+            self.multicol_params(index, content_w, font_size).is_some()
+        } {
             self.multicol_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
         } else if inline_content {
             (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base, false, floats), 0.0)
@@ -473,7 +493,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 !self.nodes.text(index).trim().is_empty()
             };
-            let text_h = if has_text { self.line_height_of(index, font_size) } else { 0.0 };
+            let text_h = if has_text {
+                if crate::layout::WASM_BODY6_FAST { self.line_height_of_for_style(index, style_value, font_size) } else { self.line_height_of(index, font_size) }
+            } else { 0.0 };
             content_h = match height_css {
                 Some(value) if border_box => (value - chrome_v).max(0.0),
                 Some(value) => value.max(0.0),
@@ -483,9 +505,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
             let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.raw("webkitLineClamp") } else { self.raw(index, "webkitLineClamp") };
-            if let Ok(limit) = line_clamp_raw.parse::<f32>() {
-                if limit > 0.0 {
-                    content_h = content_h.min(limit * self.line_height_of(index, font_size));
+            if !crate::layout::WASM_BODY6_FAST || !line_clamp_raw.is_empty() {
+                if let Ok(limit) = line_clamp_raw.parse::<f32>() {
+                    if limit > 0.0 {
+                        let line_height = if crate::layout::WASM_BODY6_FAST {
+                            self.line_height_of_for_style(index, style_value, font_size)
+                        } else {
+                            self.line_height_of(index, font_size)
+                        };
+                        content_h = content_h.min(limit * line_height);
+                    }
                 }
             }
             content_h = clamp_to(content_h, min_h_css, max_h_css);
@@ -505,7 +534,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 最终 pass 仍会为每个 abs 槽位完整排一次。fixed 本就在主流程后统一布局。
         if self.measure_depth == 0 {
             for &kid in self.nodes.children(index) {
-                if self.is_out_of_flow(kid) && !self.is_display_none(kid) {
+                if crate::layout::WASM_BODY6_FAST {
+                    let kid_style = self.style_of(kid);
+                    if kid_style.is_out_of_flow() && !kid_style.is_display_none() {
+                        if kid_style.is_fixed() { continue; }
+                        self.layout_absolute(kid, base_for_abs, font_size);
+                    }
+                } else if self.is_out_of_flow(kid) && !self.is_display_none(kid) {
                     // fixed 一律延后到主流程结束后按包含块规则统一布局（相对视口或最近 transform 祖先）。
                     if self.is_fixed(kid) { continue; }
                     self.layout_absolute(kid, base_for_abs, font_size);
