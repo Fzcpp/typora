@@ -323,6 +323,7 @@ export function createTextRegistry(options = {}) {
     const reuseAllowed = !(typeof globalThis !== "undefined" && globalThis.__typoraDisableBundleEncodeReuse === true);
     const preNormalized = reuseAllowed && options != null && options.preNormalized === true;
     const precomputed = reuseAllowed && options != null && options.precomputed != null ? options.precomputed : null;
+    const trustBundle = reuseAllowed && options != null && options.trustBundle === true;
     let canonicalBytes;
     let key;
     if (precomputed && precomputed.canonicalBytes instanceof Uint8Array && typeof precomputed.key === "string") {
@@ -350,7 +351,7 @@ export function createTextRegistry(options = {}) {
     const entry = {
       key,
       textId,
-      bundle: clonePlain(bundle),
+      bundle: trustBundle ? bundle : clonePlain(bundle),
       canonicalBytes,
       accountedBytes: accounted,
       metricsRev: normalizeRev(bundle.metricsRev != null ? bundle.metricsRev : 0),

@@ -3664,3 +3664,314 @@ describe('StageV V3a 布局开关矩阵', () => {
     }
   });
 });
+
+test('DeckOps2：__typoraDisableDeckOps2 回退 wire/响应逐字节一致，14 帧显式分配与计数对账', async () => {
+  const VP = { width: 800, height: 600 };
+  const VP2 = { width: 640, height: 480 };
+  const buildScenarioTree = () => {
+    const tree = buildHudTree();
+    const extraA = el('div', { fontSize: '14px', lineHeight: '20px', marginTop: '6px' }, [], textOf('A'));
+    const extraB = el('div', { fontSize: '14px', lineHeight: '20px', marginTop: '6px' }, [], textOf('B'));
+    return { tree, extraA, extraB };
+  };
+  const run = async (disabled, deep) => {
+    resetGlobals();
+    delete globalThis.__typoraDisableBundleEncodeReuse;
+    delete globalThis.__typoraDisableNewTextBundleBuildCache;
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    delete globalThis.__typoraDisableStyleSigLastHit;
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    if (disabled) globalThis.__typoraDisableDeckOps2 = true; else delete globalThis.__typoraDisableDeckOps2;
+    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const { tree, extraA, extraB } = buildScenarioTree();
+    const details = {};
+    const responses = {};
+    const stepFrames = {};
+    const treeKey = 'deck_ops2_quota14';
+    const step = (name, fn) => {
+      const detail = {};
+      const before = frames.length;
+      const response = fn(detail);
+      details[name] = detail;
+      responses[name] = response;
+      stepFrames[name] = frames.length - before;
+    };
+    step('full', (detail) => kernel.layout({ ...buildRequest(tree.body, VP, measureOptions), tree: treeKey }, detail));
+    step('empty', (detail) => kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: [] }, detail));
+    step('text-style', (detail) => {
+      tree.num.style = { ...tree.num.style, marginTop: '12px' };
+      tree.numText.text = '100';
+      tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('box-style', (detail) => {
+      tree.num.style = { ...tree.num.style, marginTop: '18px' };
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('add-new', (detail) => {
+      tree.hud.children.push(extraA, extraB);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('move', (detail) => {
+      const req = buildRequest(tree.body, VP, measureOptions);
+      const nodes = req.nodes.map((node) => (node.path === 'body/div[1]/div[1]' ? { ...node, orderIndex: 9 } : node));
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: nodes }, detail);
+    });
+    step('move-back', (detail) => {
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('remove-single-tail', (detail) => {
+      const removePath = 'body/div[1]/div[4]';
+      tree.hud.children.splice(tree.hud.children.indexOf(extraB), 1);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [removePath], upsert: req.nodes }, detail);
+    });
+    step('readd-after-delete', (detail) => {
+      tree.hud.children.push(extraB);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('remove-subtree', (detail) => {
+      tree.body.children.splice(tree.body.children.indexOf(tree.hud), 1);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: ['body/div[1]'], upsert: req.nodes }, detail);
+    });
+    step('readd-subtree', (detail) => {
+      tree.body.children.push(tree.hud);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('needfull', (detail) => {
+      tree.label.colSpan = 2;
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('post-full-style', (detail) => {
+      tree.num.style = { ...tree.num.style, marginLeft: '3px' };
+      const req = buildRequest(tree.body, VP, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    step('viewport', (detail) => {
+      tree.labelText.text = 'BACK';
+      tree.labelText.textContent = 'BACK';
+      const req = buildRequest(tree.body, VP2, measureOptions);
+      return kernel.layoutDelta({ tree: treeKey, viewport: VP2, reset: false, remove: [], upsert: req.nodes }, detail);
+    });
+    return { frames, details, responses, stepFrames };
+  };
+  try {
+    const off = await run(true, false);
+    const on = await run(false, false);
+    const offDeep = await run(true, true);
+    const onDeep = await run(false, true);
+    const arms = [off, on, offDeep, onDeep];
+    assert.equal(Object.keys(off.details).length, 14, '14 帧场景完整');
+    for (const arm of arms) {
+      assert.equal(arm.frames.length, off.frames.length, '四臂 wire 帧数一致');
+      for (let index = 0; index < off.frames.length; index += 1) {
+        assert.ok(arm.frames[index].input.equals(off.frames[index].input), 'input frame ' + index + ' 逐字节一致');
+        assert.ok(arm.frames[index].output.equals(off.frames[index].output), 'output frame ' + index + ' 逐字节一致');
+      }
+      assert.deepEqual(JSON.parse(JSON.stringify(arm.responses)), JSON.parse(JSON.stringify(off.responses)), '四臂响应一致');
+    }
+    assert.equal(on.details.full.opsPrepDeckOps2, true, '开态 Full 标记 DeckOps2');
+    assert.equal(on.details['add-new'].opsPrepDeckOps2, true, '开态 Delta 标记 DeckOps2');
+    assert.equal(off.details['add-new'].opsPrepDeckOps2, undefined, '回退态不标记 DeckOps2');
+    assert.equal(onDeep.details['add-new'].opsPrepDeckOps2, true, '开态深剖析也标记 DeckOps2');
+    assert.equal(off.details['add-new'].opsPrepDeep, undefined, '回退态深剖析关');
+    assert.equal(offDeep.details['add-new'].opsPrepDeep, true, '回退态深剖析开');
+    assert.equal(onDeep.details['add-new'].opsPrepDeep, true, '开态深剖析开');
+    assert.ok(onDeep.details['add-new'].opsPrepNewPrepareMs > 0, '开态深剖析 NewPrepare 有计时');
+    assert.ok(onDeep.details['add-new'].opsPrepRemoveMs >= 0, '开态深剖析 Remove 计时存在');
+    const deterministicFields = [
+      'upserts', 'newNodesCount', 'oldEntriesCount', 'removeCount', 'topRemovalsCount',
+      'prepareNodePayloadCalls', 'newTextBuildCalls', 'existingTextBuildCalls', 'textInlineEntriesBuilt',
+      'styleSigPairsTotal', 'styleSigNewCalls', 'styleSigNewBuilds',
+      'extraKeyNewBuilds', 'extraKeyChecks', 'extraKeyReuseHits',
+      'textChanged', 'textBuilds', 'textReuseHits', 'textRefHits', 'textCompareHits', 'textCompareSkipped',
+      'styleSigCalls', 'styleSigBuilds', 'styleSigCacheHits', 'styleSigReuseHits',
+      'textRefChecks', 'textDeepChecks', 'textInlineEntriesCompared', 'textMetricFieldsCompared',
+      'internCalls', 'internCreated', 'internTotalBytes', 'internKeyChars',
+      'styleIdLookups', 'styleIdMisses', 'styleOpChecks', 'styleOpAdded', 'textOpChecks', 'textOpAdded',
+      'prepCommitCalls', 'prepCommitMetaEntries', 'prepCommitStyleEntries', 'prepCommitTextEntries',
+      'cloneEntries', 'cloneEntriesBaseline', 'metaOverlayWrites', 'sentStylesAdded', 'sentTextsAdded',
+      'removeSetAllocations', 'removedMapAllocations', 'removalSorts', 'removalSortsBaseline',
+      'newNodeSorts', 'newNodeSortsBaseline',
+      'materializeLinesCopyCalls', 'materializeLineCopies', 'materializeLineArrays', 'materializeBoxCopies',
+      'materializeAllocations', 'materializeNodes', 'opsPrepInternEncodeCalls', 'opsPrepInternEncodeBytes',
+    ];
+    const opcodeFields = [
+      'opsSetViewport', 'opsInsertNode', 'opsRemoveSubtree', 'opsMoveNode', 'opsSetStyle', 'opsSetText',
+      'opsSetChildrenOrder', 'opsInvalidate', 'opsUpsertStyle', 'opsUpsertText', 'opsReset',
+    ];
+    let offAllocTotal = 0;
+    let onAllocTotal = 0;
+    let offNodesTotal = 0;
+    let onNodesTotal = 0;
+    for (const name of Object.keys(off.details)) {
+      const d = off.details[name];
+      const e = on.details[name];
+      const response = off.responses[name];
+      for (const key of deterministicFields) {
+        assert.equal(Number(e[key]) || 0, Number(d[key]) || 0, name + '.' + key + ' 开/关计数对账');
+      }
+      offAllocTotal += Number(d.materializeAllocations) || 0;
+      onAllocTotal += Number(e.materializeAllocations) || 0;
+      offNodesTotal += Number(d.materializeNodes) || 0;
+      onNodesTotal += Number(e.materializeNodes) || 0;
+      if (name === 'full') continue;
+      const opSum = opcodeFields.reduce((sum, key) => sum + (Number(d[key]) || 0), 0);
+      assert.equal(opSum, Number(d.opsTotal) || 0, name + ' opcode 计数之和等于 opsTotal');
+      assert.equal(Number(d.opsPushCalls) || 0, Number(d.opsTotal) || 0, name + ' opsPushCalls 等于 opsTotal');
+      assert.equal(Number(d.cloneEntries) || 0, 0, name + ' 增量路径不得整表克隆');
+      if (!response || response.delta !== true) continue;
+      assert.equal(Number(d.prepareNodePayloadCalls) || 0, Number(d.newNodesCount) || 0, name + ' 新节点 prepare 次数对账');
+      assert.equal(
+        (Number(d.newNodesCount) || 0) + (Number(d.oldEntriesCount) || 0),
+        Number(d.upserts) || 0,
+        name + ' 新老节点拆分计数对账'
+      );
+    }
+    assert.equal(offAllocTotal, 104, '回退态 14 帧显式分配合计 104');
+    assert.equal(onAllocTotal, 104, '开态 14 帧显式分配合计 104');
+    assert.equal(onAllocTotal, offAllocTotal, '显式分配开/关一致');
+    assert.equal(onNodesTotal, offNodesTotal, '物化节点数开/关一致');
+    assert.equal(onAllocTotal, 104, '显式分配计数基线逐帧对账');
+  } finally {
+    delete globalThis.__typoraDisableDeckOps2;
+    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraDisableBundleEncodeReuse;
+    delete globalThis.__typoraDisableNewTextBundleBuildCache;
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    delete globalThis.__typoraDisableStyleSigLastHit;
+    resetGlobals();
+  }
+});
+
+test('DeckOps2：批量删除覆盖非前缀父链与多顶层根，开关开/关 wire 逐字节一致', async () => {
+  const VP = { width: 800, height: 600 };
+  const run = async (disabled) => {
+    resetGlobals();
+    if (disabled) globalThis.__typoraDisableDeckOps2 = true; else delete globalThis.__typoraDisableDeckOps2;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const nodeStyle = { display: 'block', width: '20px', height: '20px' };
+    const mkNode = (nodePath, parent, orderIndex) => ({ path: nodePath, parent, tag: 'div', text: '', style: { ...nodeStyle }, orderIndex });
+    const nodes = [
+      mkNode('root', null, 0),
+      mkNode('root/hud', 'root', 0),
+      mkNode('root/hud/label', 'root/hud', 0),
+      mkNode('root/hud/num', 'root/hud', 1),
+      mkNode('legacy-orphan', 'root/hud', 2),
+      mkNode('alias', 'root', 1),
+      mkNode('alias/child', 'alias', 2),
+      mkNode('sibling', 'root', 3),
+    ];
+    const kernel = createWasmKernel(wrapped);
+    const fullDetail = {};
+    const parentDetail = {};
+    const aliasDetail = {};
+    const treeKey = 'deck_ops2_remove_batch';
+    const full = kernel.layout({ tree: treeKey, viewport: VP, nodes }, fullDetail);
+    const removedParent = kernel.layoutDelta({
+      tree: treeKey, viewport: VP, reset: false, remove: ['root/hud', 'legacy-orphan'], upsert: [],
+    }, parentDetail);
+    const removedAlias = kernel.layoutDelta({
+      tree: treeKey, viewport: VP, reset: false, remove: ['alias', 'alias/child', 'sibling'], upsert: [],
+    }, aliasDetail);
+    return { frames, full, removedParent, removedAlias, details: { fullDetail, parentDetail, aliasDetail } };
+  };
+  try {
+    const off = await run(true);
+    const on = await run(false);
+    assert.equal(on.frames.length, off.frames.length, '批量删除开/关帧数一致');
+    for (let index = 0; index < off.frames.length; index += 1) {
+      assert.ok(on.frames[index].input.equals(off.frames[index].input), '批量删除 input frame ' + index + ' 逐字节一致');
+      assert.ok(on.frames[index].output.equals(off.frames[index].output), '批量删除 output frame ' + index + ' 逐字节一致');
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(on.removedParent)), JSON.parse(JSON.stringify(off.removedParent)), '非前缀父链子树删除响应一致');
+    assert.deepEqual(JSON.parse(JSON.stringify(on.removedAlias)), JSON.parse(JSON.stringify(off.removedAlias)), '重叠顶层根删除响应一致');
+    assert.ok((off.removedParent.removed || []).includes('legacy-orphan'), '回退态删除前子树带走非前缀父链子节点');
+    assert.ok((on.removedParent.removed || []).includes('legacy-orphan'), '开态批量删除带走非前缀父链子节点');
+    assert.ok((on.removedParent.removed || []).includes('root/hud'), '开态移除子树根');
+    assert.ok((off.removedParent.removed || []).includes('legacy-orphan'), '回退态移除非前缀父链子节点');
+    assert.ok((on.removedAlias.removed || []).includes('alias/child'), '开态多根删除带走父子链子节点');
+    assert.ok((on.removedAlias.removed || []).includes('sibling'), '开态多根删除包含第二顶层根');
+    assert.equal(Number(on.details.parentDetail.topRemovalsCount) || 0, 1, '开态祖先-后代重复删除仅 1 个顶层根');
+    assert.equal(Number(on.details.parentDetail.opsRemoveSubtree) || 0, 1, '开态祖先-后代重复删除仅 1 个 Remove 操作');
+    assert.equal(Number(on.details.aliasDetail.topRemovalsCount) || 0, 2, '开态多顶层根计数 2');
+    assert.equal(Number(off.details.aliasDetail.topRemovalsCount) || 0, 2, '回退态多顶层根计数 2');
+    assert.equal(Number(on.details.aliasDetail.opsRemoveSubtree) || 0, 2, '开态多顶层根出 2 个 Remove 操作');
+    assert.equal(Number(off.details.aliasDetail.opsRemoveSubtree) || 0, 2, '回退态多顶层根出 2 个 Remove 操作');
+    assert.equal(on.details.parentDetail.opsPrepDeckOps2, true, '开态批量删除执行 DeckOps2');
+    assert.equal(off.details.parentDetail.opsPrepDeckOps2, undefined, '回退态批量删除不标记 DeckOps2');
+  } finally {
+    delete globalThis.__typoraDisableDeckOps2;
+    resetGlobals();
+  }
+});
+
+test('DeckOps2：样式 schema 最近缓存支持交替键集合/键序与原地 mutate，签名与基线一致', () => {
+  resetGlobals();
+  delete globalThis.__typoraDisableDeckOps2;
+  delete globalThis.__typoraDisableNewNodeStyleSigCache;
+  delete globalThis.__typoraDisableStyleSigLastHit;
+  const baselineOf = (style) => styleSignature({ ...style }, {}, '');
+  try {
+    const a = { fontSize: '14px', color: 'red', lineHeight: '20px' };
+    const b = { display: 'block', width: '10px', position: 'absolute' };
+    const stats = {};
+    for (let round = 0; round < 8; round += 1) {
+      assert.equal(styleSignature({ ...a }, stats, 'new'), baselineOf(a), '交替 schema A round ' + round);
+      assert.equal(styleSignature({ ...b }, stats, 'new'), baselineOf(b), '交替 schema B round ' + round);
+      const reversed = {};
+      for (const key of Object.keys(a).reverse()) reversed[key] = a[key];
+      assert.equal(styleSignature(reversed, stats, 'new'), baselineOf(a), '键序反转签名一致 round ' + round);
+    }
+    const mutable = { ...a };
+    const first = styleSignature(mutable, stats, 'new');
+    mutable.fontSize = '18px';
+    assert.equal(styleSignature(mutable, stats, 'new'), baselineOf(mutable), '原地 mutate 新签名与基线一致');
+    mutable.fontSize = '14px';
+    assert.equal(styleSignature(mutable, stats, 'new'), first, '原地改回原值回到原签名');
+  } finally {
+    delete globalThis.__typoraDisableDeckOps2;
+    delete globalThis.__typoraDisableNewNodeStyleSigCache;
+    delete globalThis.__typoraDisableStyleSigLastHit;
+    resetGlobals();
+  }
+});
