@@ -915,6 +915,7 @@ const LF_RTL: u32 = 1 << 21;
 const LF_CONTAINER_SIZE_INLINE: u32 = 1 << 22;
 const LF_CONTAINER_STRICT_SIZE: u32 = 1 << 23;
 const LF_HAS_ASPECT_RATIO: u32 = 1 << 24;
+const LF_MULTICOL_RAW: u32 = 1 << 25;
 
 #[inline]
 fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
@@ -1167,6 +1168,13 @@ impl CompiledStyle {
         if container_type == "size" { flags |= LF_CONTAINER_STRICT_SIZE; }
         let aspect_ratio = self.raw("aspectRatio");
         if !aspect_ratio.is_empty() && aspect_ratio != "auto" { flags |= LF_HAS_ASPECT_RATIO; }
+        if crate::layout::WASM_BODY6_FAST
+            && (!self.get(Field::ColumnCount).is_empty()
+                || !self.get(Field::ColumnWidth).is_empty()
+                || !self.get(Field::Columns).is_empty())
+        {
+            flags |= LF_MULTICOL_RAW;
+        }
         flags
     }
 
@@ -1342,6 +1350,49 @@ impl CompiledStyle {
     pub(super) fn resolved_px(&self, key: &str, basis: f32, font: f32) -> f32 {
         style::resolved(self.raw(key), basis, font, self.ch_width).unwrap_or(0.0)
     }
+
+    #[inline]
+    pub(super) fn has_multicol_style(&self) -> bool {
+        if crate::layout::WASM_BODY6_FAST {
+            (self.layout_flags & LF_MULTICOL_RAW) != 0
+        } else {
+            !self.get(Field::ColumnCount).is_empty()
+                || !self.get(Field::ColumnWidth).is_empty()
+                || !self.get(Field::Columns).is_empty()
+        }
+    }
+
+    #[inline]
+    fn resolve_length_slot(&self, slot: CachedLength, key: &str, basis: f32, font: f32) -> Option<f32> {
+        match slot {
+            CachedLength::Known(value) => value,
+            CachedLength::Percent(value) => Some(basis * value / 100.0),
+            CachedLength::Em(value) => Some(value * font),
+            CachedLength::Rem(value) => Some(value * 16.0),
+            CachedLength::Ch(value) => if self.ch_width > 0.0 { Some(value * self.ch_width) } else { None },
+            _ => style::resolved(self.raw(key), basis, font, self.ch_width),
+        }
+    }
+
+    #[inline] pub(super) fn line_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.line_height, "lineHeight", basis, font) }
+    #[inline] pub(super) fn width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.width, "width", basis, font) }
+    #[inline] pub(super) fn height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.height, "height", basis, font) }
+    #[inline] pub(super) fn min_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_width, "minWidth", basis, font) }
+    #[inline] pub(super) fn min_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_height, "minHeight", basis, font) }
+    #[inline] pub(super) fn max_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_width, "maxWidth", basis, font) }
+    #[inline] pub(super) fn max_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_height, "maxHeight", basis, font) }
+    #[inline] pub(super) fn top_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.top, "top", basis, font) }
+    #[inline] pub(super) fn right_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.right, "right", basis, font) }
+    #[inline] pub(super) fn bottom_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.bottom, "bottom", basis, font) }
+    #[inline] pub(super) fn left_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.left, "left", basis, font) }
+    #[inline] pub(super) fn column_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_width, "columnWidth", basis, font) }
+    #[inline] pub(super) fn column_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_gap, "columnGap", basis, font) }
+    #[inline] pub(super) fn row_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.row_gap, "rowGap", basis, font) }
+    #[inline] pub(super) fn flex_basis_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_basis, "flexBasis", basis, font) }
+    #[inline] pub(super) fn flex_grow_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_grow, "flexGrow", basis, font) }
+    #[inline] pub(super) fn flex_shrink_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_shrink, "flexShrink", basis, font) }
+    #[inline] pub(super) fn order_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.order, "order", basis, font) }
+    #[inline] pub(super) fn text_indent_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.text_indent, "textIndent", basis, font) }
 
     pub(super) fn length_key(&self, key: &str, basis: f32, font: f32) -> Option<f32> {
         let lengths = &self.lengths;

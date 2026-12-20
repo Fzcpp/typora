@@ -95,6 +95,9 @@ pub(super) fn track_min(token: &str, available: f32) -> f32 {
 /// 以及 `repeat(auto-fill/auto-fit, minmax(...))` 的轨道数计算（需要 gap）。
 /// 方括号命名线词条在这里直接跳过（命名轨道走 parse_named_tracks）。
 pub(super) fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> Vec<TrackSpec> {
+    if crate::layout::WASM_BODY6_FAST {
+        return parse_tracks_b6(text, available, font, gap);
+    }
     let mut out: Vec<TrackSpec> = Vec::new();
     for token in split_track_tokens(text.trim()) {
         if token.starts_with('[') {
@@ -183,6 +186,149 @@ pub(super) fn split_track_tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// WasmBody6：借用切片版轨道分词（零逐 token 分配），语义与 split_top/split_track_tokens 一致。
+pub(super) fn split_top_b6(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' => { depth += 1; if start.is_none() { start = Some(index); } }
+            ')' => { depth -= 1; if start.is_none() { start = Some(index); } }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() { out.push(&text[s..index]); }
+            }
+            _ => { if start.is_none() { start = Some(index); } }
+        }
+    }
+    if let Some(s) = start { out.push(&text[s..]); }
+    out
+}
+
+pub(super) fn split_track_tokens_b6(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' | '[' => { depth += 1; if start.is_none() { start = Some(index); } }
+            ')' | ']' => { depth -= 1; if start.is_none() { start = Some(index); } }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() { out.push(&text[s..index]); }
+            }
+            _ => { if start.is_none() { start = Some(index); } }
+        }
+    }
+    if let Some(s) = start { out.push(&text[s..]); }
+    out
+}
+
+pub(super) fn parse_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -> Vec<TrackSpec> {
+    let mut out: Vec<TrackSpec> = Vec::new();
+    let trimmed = text.trim();
+    if trimmed.is_empty() { return out; }
+    for token in split_track_tokens_b6(trimmed) {
+        if token.starts_with('[') { continue; }
+        if let Some(inner) = token.strip_prefix("repeat(") {
+            let inner = inner.trim_end_matches(')');
+            let mut parts = inner.splitn(2, ',');
+            let head = parts.next().unwrap_or("1").trim();
+            let rest = parts.next().unwrap_or("");
+            let single = parse_tracks_b6(rest, available, font, gap);
+            if head == "auto-fill" || head == "auto-fit" {
+                let inner_tokens = split_top_b6(rest.trim());
+                let inner_count = inner_tokens.len().max(1);
+                let min_total: f32 = inner_tokens.iter().map(|item| track_min(item, available)).sum();
+                let per_repeat = min_total + gap * inner_count as f32;
+                let count = if per_repeat > 0.01 {
+                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                } else {
+                    inner_count
+                };
+                let repeats = (count / inner_count).max(1);
+                for _ in 0..repeats {
+                    out.extend(single.iter().map(|spec| clone_track(spec)));
+                }
+                continue;
+            }
+            let count = head.parse::<usize>().unwrap_or(1);
+            for _ in 0..count.max(1) {
+                out.extend(single.iter().map(|spec| clone_track(spec)));
+            }
+            continue;
+        }
+        let resolved = if let Some(inner) = token.strip_prefix("minmax(") {
+            inner.trim_end_matches(')').splitn(2, ',').nth(1).unwrap_or("0px").trim()
+        } else {
+            token
+        };
+        out.push(match resolved {
+            "auto" | "none" => TrackSpec::Auto,
+            _ => {
+                if let Some(value) = resolved.strip_suffix("fr") {
+                    TrackSpec::Fr(value.trim().parse::<f32>().unwrap_or(0.0))
+                } else if let Some(value) = resolved.strip_suffix('%') {
+                    TrackSpec::Fixed(available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0)
+                } else if let Some(value) = resolved.strip_suffix("px") {
+                    TrackSpec::Fixed(value.trim().parse::<f32>().unwrap_or(0.0))
+                } else {
+                    TrackSpec::Fixed(style::length(resolved).unwrap_or(0.0))
+                }
+            }
+        });
+    }
+    let _ = font;
+    out
+}
+
+pub(super) fn parse_named_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -> (Vec<TrackSpec>, Vec<Vec<String>>) {
+    let mut tracks: Vec<TrackSpec> = Vec::new();
+    let mut lines: Vec<Vec<String>> = vec![Vec::new()];
+    let trimmed = text.trim();
+    if trimmed.is_empty() { return (tracks, lines); }
+    for token in split_track_tokens_b6(trimmed) {
+        if token.starts_with('[') && token.ends_with(']') {
+            let names = token[1..token.len() - 1].split_whitespace().map(|s| s.to_string());
+            lines.last_mut().unwrap().extend(names);
+            continue;
+        }
+        if let Some(inner) = token.strip_prefix("repeat(") {
+            let inner = inner.trim_end_matches(')');
+            let mut parts = inner.splitn(2, ',');
+            let head = parts.next().unwrap_or("1").trim();
+            let rest = parts.next().unwrap_or("");
+            let (inner_tracks, inner_lines) = parse_named_tracks_b6(rest, available, font, gap);
+            let repeats = if head == "auto-fill" || head == "auto-fit" {
+                let inner_tokens = split_track_tokens_b6(rest.trim());
+                let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1);
+                let min_total: f32 = inner_tokens.iter().filter(|t| !t.starts_with('[')).map(|item| track_min(item, available)).sum();
+                let per_repeat = min_total + gap * inner_count as f32;
+                let count = if per_repeat > 0.01 {
+                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                } else {
+                    inner_count
+                };
+                (count / inner_count).max(1)
+            } else {
+                head.parse::<usize>().unwrap_or(1).max(1)
+            };
+            for _ in 0..repeats {
+                for (i, spec) in inner_tracks.iter().enumerate() {
+                    lines.last_mut().unwrap().extend(inner_lines[i].iter().cloned());
+                    tracks.push(copy_track(spec));
+                    lines.push(Vec::new());
+                }
+                lines.last_mut().unwrap().extend(inner_lines[inner_tracks.len()].iter().cloned());
+            }
+            continue;
+        }
+        tracks.push(parse_track_token(token, available));
+        lines.push(Vec::new());
+    }
+    let _ = font;
+    (tracks, lines)
+}
+
 /// 单条轨道尺寸：`minmax(a,b)` 取上限（收缩留给 min-width），其余按后缀分发。
 pub(super) fn parse_track_token(token: &str, available: f32) -> TrackSpec {
     let token = if let Some(inner) = token.strip_prefix("minmax(") {
@@ -217,6 +363,9 @@ pub(super) fn copy_track(spec: &TrackSpec) -> TrackSpec {
 /// 带命名线的轨道列表解析：返回轨道与每条线（0 基，共轨道数+1 条）的名字表。
 /// `[a b] 100px [c]`：a、b 挂在 0 号线，c 挂在 1 号线。repeat 内部的命名线随复制展开。
 pub(super) fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32) -> (Vec<TrackSpec>, Vec<Vec<String>>) {
+    if crate::layout::WASM_BODY6_FAST {
+        return parse_named_tracks_b6(text, available, font, gap);
+    }
     let mut tracks: Vec<TrackSpec> = Vec::new();
     let mut lines: Vec<Vec<String>> = vec![Vec::new()];
     for token in split_track_tokens(text.trim()) {
@@ -431,6 +580,14 @@ pub(super) fn subgrid_extra_names(raw: &str) -> Vec<String> {
     if let Some(stripped) = rest.strip_prefix("subgrid") {
         rest = stripped;
     }
+    if crate::layout::WASM_BODY6_FAST {
+        for token in split_track_tokens_b6(rest) {
+            if token.starts_with('[') && token.ends_with(']') {
+                out.extend(token[1..token.len() - 1].split_whitespace().map(|s| s.to_string()));
+            }
+        }
+        return out;
+    }
     for token in split_track_tokens(rest) {
         if token.starts_with('[') && token.ends_with(']') {
             out.extend(token[1..token.len() - 1].split_whitespace().map(|s| s.to_string()));
@@ -498,11 +655,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         font: f32,
         base: Option<[f32; 4]>,
     ) -> f32 {
-        let font_size = self.font_size_of(index, font);
-        let column_gap = self.resolved_px_key(index, "columnGap", 0.0, font_size);
-        let row_gap = self.resolved_px_key(index, "rowGap", 0.0, font_size);
-        let cols_raw = self.raw(index, "gridTemplateColumns");
-        let rows_raw = self.raw(index, "gridTemplateRows");
+        let style_value = self.style_of(index);
+        let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
+        let column_gap = if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
+        let row_gap = if crate::layout::WASM_BODY6_FAST { style_value.row_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "rowGap", 0.0, font_size) };
+        let cols_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("gridTemplateColumns") } else { self.raw(index, "gridTemplateColumns") };
+        let rows_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("gridTemplateRows") } else { self.raw(index, "gridTemplateRows") };
         // subgrid：沿父网格的轨道与命名线切片（起源在父格定型时已登记在 subgrid_origins）；
         // 没有父网格信息时退回普通模板解析（auto 轨道）。
         let (mut columns, mut col_lines) = if template_is_subgrid(&cols_raw) {
@@ -530,15 +688,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let explicit_cols = columns.len();
         let explicit_rows = rows.len();
 
-        let areas = parse_areas(&self.raw(index, "gridTemplateAreas"));
+        let areas_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("gridTemplateAreas") } else { self.raw(index, "gridTemplateAreas") };
+        let areas = parse_areas(areas_raw);
         add_area_names(&mut col_lines, &areas, false);
         add_area_names(&mut row_lines, &areas, true);
         let mut cells: Vec<Cell> = Vec::new();
         for kid in self.kids_of(index).iter().copied() {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+            let kid_style = self.style_of(kid);
+            if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
                 continue;
             }
-            let kid_style = self.style_of(kid);
             let area_name = kid_style.raw("gridArea");
             let row_start_raw = kid_style.raw("gridRowStart");
             let row_end_raw = kid_style.raw("gridRowEnd");
@@ -785,7 +944,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // auto-fit：没有用到的尾部轨道会塌缩，剩余空间分给有内容的轨道。
         // auto-fill 保留空轨道（本函数上面已按可用宽算好数量）。
-        if self.raw(index, "gridTemplateColumns").contains("auto-fit") {
+        if cols_raw.contains("auto-fit") {
             let used_columns = cells.iter().map(|cell| cell.col + cell.col_span).max().unwrap_or(0);
             if used_columns > 0 && used_columns < columns.len() {
                 columns.truncate(used_columns);
@@ -797,8 +956,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 否则退回 auto。`repeat(auto-fill)` 已经展开成显式轨道，这里只补放置产生的额外行列。
         let explicit_columns = columns.len();
         let explicit_rows = rows.len();
-        let auto_columns = parse_tracks(&self.raw(index, "gridAutoColumns"), cw, font_size, column_gap);
-        let auto_rows = parse_tracks(&self.raw(index, "gridAutoRows"), ch, font_size, row_gap);
+        let auto_cols_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("gridAutoColumns") } else { self.raw(index, "gridAutoColumns") };
+        let auto_rows_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("gridAutoRows") } else { self.raw(index, "gridAutoRows") };
+        let auto_columns = parse_tracks(auto_cols_raw, cw, font_size, column_gap);
+        let auto_rows = parse_tracks(auto_rows_raw, ch, font_size, row_gap);
         while columns.len() < column_count {
             let index = columns.len() - explicit_columns;
             columns.push(if auto_columns.is_empty() {
@@ -885,10 +1046,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // 跨行项不参与 per-row 的 max：它按 CSS Grid §8.5 均摊（见下面那趟）。
             if cell.row_span > 1 { continue; }
             let height = if cell.index == ANON {
-                self.line_height_of(index, font_size)
+                if crate::layout::WASM_BODY6_FAST { self.line_height_of_for_style(index, style_value, font_size) } else { self.line_height_of(index, font_size) }
             } else {
-                let kid_font = self.font_size_of(cell.index, font_size);
-                match self.length_key(cell.index, "height", 0.0, kid_font) {
+                let kid_style = self.style_of(cell.index);
+                let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(cell.index, font_size) };
+                match if crate::layout::WASM_BODY6_FAST { kid_style.height_len(0.0, kid_font) } else { self.length_key(cell.index, "height", 0.0, kid_font) } {
                     Some(value) => value,
                     None => {
                         let laid = self.layout_box_measure(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None, &[]);
@@ -904,10 +1066,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         spanning.sort_by_key(|cell| cell.row_span);
         for cell in spanning {
             let height = if cell.index == ANON {
-                self.line_height_of(index, font_size) * cell.row_span as f32
+                (if crate::layout::WASM_BODY6_FAST { self.line_height_of_for_style(index, style_value, font_size) } else { self.line_height_of(index, font_size) }) * cell.row_span as f32
             } else {
-                let kid_font = self.font_size_of(cell.index, font_size);
-                match self.length_key(cell.index, "height", 0.0, kid_font) {
+                let kid_style = self.style_of(cell.index);
+                let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(cell.index, font_size) };
+                match if crate::layout::WASM_BODY6_FAST { kid_style.height_len(0.0, kid_font) } else { self.length_key(cell.index, "height", 0.0, kid_font) } {
                     Some(value) => value,
                     None => {
                         let col_last = (cell.col + cell.col_span).min(column_sizes.len());
@@ -972,7 +1135,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let used = match self.out.get(cell.index).and_then(|slot| slot.as_ref()) {
                 Some(entry) => {
                     let kid_style = self.style_of(cell.index);
-                    let kid_font = self.font_size_of(cell.index, font_size);
+                    let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(cell.index, font_size) };
                     let margin = self.margin_edges(cell.index, &kid_style, cw, kid_font);
                     entry.rect[3] + margin.vertical()
                 }
@@ -1018,8 +1181,17 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         // 第一趟按自然尺寸排（行高要靠它回算），第二趟才把 stretch 的项撑到行高。
         final_pass: bool,
     ) {
-        let justify = grid_align_keyword(&self.keyword(container, "justifyItems", "normal"));
-        let align = grid_align_keyword(&self.keyword(container, "alignItems", "normal"));
+        let container_style = if crate::layout::WASM_BODY6_FAST { Some(self.style_of(container)) } else { None };
+        let justify = grid_align_keyword(if let Some(style_value) = container_style {
+            style_value.keyword("justifyItems", "normal")
+        } else {
+            self.keyword(container, "justifyItems", "normal")
+        });
+        let align = grid_align_keyword(if let Some(style_value) = container_style {
+            style_value.keyword("alignItems", "normal")
+        } else {
+            self.keyword(container, "alignItems", "normal")
+        });
         let _ = rows;
         for cell in cells {
             let mut x = cx;
@@ -1058,10 +1230,10 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 continue;
             }
 
-            let kid_font = self.font_size_of(cell.index, font_size);
             let kid_style = self.style_of(cell.index);
-            let self_justify = self.keyword(cell.index, "justifySelf", "auto");
-            let self_align = self.keyword(cell.index, "alignSelf", "auto");
+            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(cell.index, font_size) };
+            let self_justify = if crate::layout::WASM_BODY6_FAST { kid_style.keyword("justifySelf", "auto") } else { self.keyword(cell.index, "justifySelf", "auto") };
+            let self_align = if crate::layout::WASM_BODY6_FAST { kid_style.keyword("alignSelf", "auto") } else { self.keyword(cell.index, "alignSelf", "auto") };
             let cell_justify = if self_justify.is_empty() || self_justify == "auto" || self_justify == "normal" {
                 justify
             } else {

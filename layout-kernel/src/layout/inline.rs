@@ -43,7 +43,7 @@ fn no_break_after_fast(ch: char) -> bool {
 }
 
 #[inline]
-fn ascii_can_break_between_fast(prev: u8, cur: u8) -> bool {
+pub(super) fn ascii_can_break_between_fast(prev: u8, cur: u8) -> bool {
     if matches!(prev, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
         || matches!(cur, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
     {
@@ -193,6 +193,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     pub(super) fn has_inline_content_with_text(&self, index: usize, self_has_text: bool) -> bool {
+        if crate::layout::WASM_BODY6_FAST && self.nodes.children(index).is_empty() {
+            return self_has_text;
+        }
         let mut saw_inline = false;
         for kid in self.kids_of(index).iter().copied() {
             if crate::layout::WASM_BODY2_FAST {
@@ -835,7 +838,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             match align { "center" => 2, "right" | "end" => 1, _ => 0 }
         };
         let indent = match container_style {
-            Some(style) => style.length_key("textIndent", cw, font_size).unwrap_or(0.0),
+            Some(style) => if crate::layout::WASM_BODY6_FAST {
+                style.text_indent_len(cw, font_size).unwrap_or(0.0)
+            } else {
+                style.length_key("textIndent", cw, font_size).unwrap_or(0.0)
+            },
             None => self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0),
         };
         let x_height = match self.nodes.text_metrics(index) {
@@ -950,11 +957,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             continue;
                         }
                         let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                        if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                            continue;
-                        }
-                        if !self.is_inline_display(kid) {
-                            continue;
+                        if crate::layout::WASM_BODY6_FAST {
+                            let kid_style = self.style_of(kid);
+                            if kid_style.is_display_none() || kid_style.is_out_of_flow() { continue; }
+                            if !kid_style.is_inline_display() { continue; }
+                        } else {
+                            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                                continue;
+                            }
+                            if !self.is_inline_display(kid) {
+                                continue;
+                            }
                         }
                         // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
                         // 不认它时两句话接成一长串（羊了个羊的提示行差 8142px）。
@@ -1138,6 +1151,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         for line in &lines {
             let mut ascent = if is_first_line { first_ascent } else { strut_ascent };
             let mut descent = if is_first_line { first_descent } else { strut_descent };
+            let mut has_edge_valign = false;
             for slot in line {
                 let item = &items[*slot];
                 let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
@@ -1148,7 +1162,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         ascent = ascent.max(above);
                         descent = descent.max(height - above);
                     }
-                    VALIGN_TOP | VALIGN_BOTTOM => {}
+                    VALIGN_TOP | VALIGN_BOTTOM => {
+                        if crate::layout::WASM_BODY6_FAST { has_edge_valign = true; }
+                    }
                     _ => {
                         ascent = ascent.max(item_ascent);
                         descent = descent.max(item_descent);
@@ -1156,32 +1172,40 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
             // top/bottom 只贴行盒边缘：行盒本来就够高就不动它，只有装不下才往上/往下长。
-            for slot in line {
-                let item = &items[*slot];
-                let (item_ascent, item_descent) = ascent_descent_for(item, is_first_line);
-                let height = item_ascent + item_descent;
-                let line_height = ascent + descent;
-                if height <= line_height + 0.01 {
-                    continue;
-                }
-                match item_valign_kind(item) {
-                    VALIGN_TOP => descent = descent.max(height - ascent),
-                    VALIGN_BOTTOM => ascent = ascent.max(height - descent),
-                    _ => {}
+            if !crate::layout::WASM_BODY6_FAST || has_edge_valign {
+                for slot in line {
+                    let item = &items[*slot];
+                    let (item_ascent, item_descent) = ascent_descent_for(item, is_first_line);
+                    let height = item_ascent + item_descent;
+                    let line_height = ascent + descent;
+                    if height <= line_height + 0.01 {
+                        continue;
+                    }
+                    match item_valign_kind(item) {
+                        VALIGN_TOP => descent = descent.max(height - ascent),
+                        VALIGN_BOTTOM => ascent = ascent.max(height - descent),
+                        _ => {}
+                    }
                 }
             }
             let line_height = ascent + descent;
-            let (inset_left, inset_right) = float_line_insets(floats, cx, cw, line_top, line_top + line_height);
+            let (inset_left, inset_right) = if crate::layout::WASM_BODY6_FAST && floats.is_empty() {
+                (0.0, 0.0)
+            } else {
+                float_line_insets(floats, cx, cw, line_top, line_top + line_height)
+            };
             let line_avail = (cw - inset_left - inset_right).max(0.0);
             let line_limit = if nowrap { line_avail } else if is_first_line { (line_avail - indent).max(0.0) } else { line_avail };
             // 可见宽度：首尾空白之后的区间，对齐只用它。
-            let first_vis = line.iter().position(|slot| !items[*slot].space).unwrap_or(line.len());
-            let last_vis = line.iter().rposition(|slot| !items[*slot].space).map(|value| value + 1).unwrap_or(first_vis);
             let mut visible = 0.0f32;
-            if first_vis < last_vis {
-                for slot in &line[first_vis..last_vis] {
-                    let item = &items[*slot];
-                    visible += item.margin_left + width_for(item, is_first_line) + item.margin_right;
+            if !(crate::layout::WASM_BODY6_FAST && align_kind == 0) {
+                let first_vis = line.iter().position(|slot| !items[*slot].space).unwrap_or(line.len());
+                let last_vis = line.iter().rposition(|slot| !items[*slot].space).map(|value| value + 1).unwrap_or(first_vis);
+                if first_vis < last_vis {
+                    for slot in &line[first_vis..last_vis] {
+                        let item = &items[*slot];
+                        visible += item.margin_left + width_for(item, is_first_line) + item.margin_right;
+                    }
                 }
             }
             let aligned = match align_kind {
@@ -1350,16 +1374,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 InlineEntry::Element { path } => {
                     let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                    if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    let kid_style = self.style_of(kid);
+                    if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
                         continue;
                     }
-                    if !self.is_inline_display(kid) {
+                    if if crate::layout::WASM_BODY6_FAST { !kid_style.is_inline_display() } else { !self.is_inline_display(kid) } {
                         flush_run(&mut widest, &mut run_full, &mut run_entries, &mut run_single_text);
                         continue;
                     }
                     saw_inline_entry = true;
-                    let kid_style = self.style_of(kid);
-                    let kid_font = self.font_size_of(kid, font_size);
+                    let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                     let kid_margin = self.margin_edges(kid, &kid_style, containing_width, kid_font);
                     let kid_width = self.intrinsic_width(kid, containing_width, kid_font)
                         + self.intrinsic_chrome(kid, containing_width, kid_font)

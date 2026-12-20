@@ -39,6 +39,10 @@ pub const WASM_BODY4_FAST: bool = true;
 /// 置 false 重建恢复 8eedf2a 基线路径；固定帧 payload/stats 须逐字节一致。
 pub const WASM_BODY5_FAST: bool = true;
 
+/// WasmBody6：deck 本体盒/行内/弹性/网格/定位热路径复用、分配裁剪与编译样式快查（独立编译期回退开关）。
+/// 置 false 重建恢复 54ef689 基线路径；固定帧 payload/stats 须逐字节一致。
+pub const WASM_BODY6_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
