@@ -244,6 +244,8 @@ struct Engine<'a, S: LayoutSource<'a>> {
     out_of_flow_cache: HashMap<usize, bool>,
     /// WasmBody2：按 slot 下标直存的 out-of-flow 判定（0=未算，1=无，2=有），避免热路径 HashMap 哈希。
     out_of_flow_cache_fast: Vec<u8>,
+    /// WasmBody3：cache_store 遍历子树复用的显式栈，避免每次写入分配临时 Vec。
+    cache_store_stack: Vec<usize>,
     /// 测量/探测态深度：>0 时跳过 out-of-flow 子树布局（mode=2 时改存局部测量变体，最终 pass 补排 abs）。
     measure_depth: u32,
     /// W1：本帧是否启用测量态 out-of-flow 跳过（由 LayoutCache 按帧条件决定）。
@@ -402,6 +404,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         subgrid_origins: HashMap::new(),
         out_of_flow_cache: HashMap::new(),
         out_of_flow_cache_fast: if crate::layout::WASM_BODY2_FAST { vec![0u8; slot_count] } else { Vec::new() },
+        cache_store_stack: Vec::new(),
         measure_depth: 0,
         measure_abs_skip,
         cache,
