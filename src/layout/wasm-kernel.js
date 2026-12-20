@@ -86,9 +86,27 @@ const OP_TRACE_FIELD = {
   [OP_RESET]: "opsReset",
 };
 let activeInternDetail = null;
+let activeOpsPrepFlags = null;
+
+// DeckOps2：每帧首次进入 layout 时把热路径开关与深剖析标志读取一次，避免每个新节点
+// 反复访问 globalThis（Window 命名属性）造成数百次慢查找；离开帧恢复旧值。
+function captureOpsPrepFrameFlags(detail) {
+  const scope = typeof globalThis !== "undefined" ? globalThis : null;
+  const disabled = (name) => scope !== null && scope[name] === true;
+  const bundleEncodeReuse = !disabled("__typoraDisableBundleEncodeReuse");
+  return {
+    deckOps2: !disabled("__typoraDisableDeckOps2"),
+    newNodeStyleSigCache: !disabled("__typoraDisableNewNodeStyleSigCache"),
+    styleSigLastHit: !disabled("__typoraDisableStyleSigLastHit"),
+    bundleEncodeReuse,
+    newTextBundleBuildCache: bundleEncodeReuse && !disabled("__typoraDisableNewTextBundleBuildCache"),
+    opsPrepDeep: !!(detail && detail.opsPrepDeep === true) || disabled("__typoraKernelV2OpsPrepDeep"),
+  };
+}
 
 function opsPrepDeepActive(detail) {
   if (!detail) return false;
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.opsPrepDeep;
   if (detail.opsPrepDeep === true) return true;
   return typeof globalThis !== "undefined" && globalThis.__typoraKernelV2OpsPrepDeep === true;
 }
@@ -593,7 +611,14 @@ function styleSignatureBaseline(source, detail, deep, deepStarted, scope) {
 }
 
 function newNodeStyleSigCacheEnabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.newNodeStyleSigCache;
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableNewNodeStyleSigCache === true);
+}
+
+// DeckOps2：opsPrep NewLoop/State 热路径优化总回退开关；置 true 回到基线逐字节行为。
+function deckOps2Enabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.deckOps2;
+  return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableDeckOps2 === true);
 }
 
 // J3：new 节点样式签名的预索引 schema + 内容候选缓存（按 schema 候选逐值 Object.is）。
@@ -606,6 +631,8 @@ const NEW_STYLE_SCHEMA_ORDER = [];
 const NEW_STYLE_SCHEMA_BY_LENGTH = new Map();
 const NEW_STYLE_SCHEMA_MAX = 64;
 const NEW_STYLE_CONTENT_MAX = 64;
+const NEW_STYLE_RECENT_MAX = 8;
+const NEW_STYLE_RECENT_SCHEMAS = [];
 let newStyleLastSchema = null;
 
 function sameStringArray(a, b) {
@@ -614,6 +641,32 @@ function sameStringArray(a, b) {
     if (a[index] !== b[index]) return false;
   }
   return true;
+}
+
+// DeckOps2：样式 key 集合在交替节点间变化时，最近 schema 的原始键序命中可直接
+// 复用 schema，避免每次走 newStyleSchemaFor 的 Set 线性扫描。
+function noteRecentStyleSchema(schema) {
+  const list = NEW_STYLE_RECENT_SCHEMAS;
+  const at = list.indexOf(schema);
+  if (at === 0) return;
+  if (at > 0) list.splice(at, 1);
+  list.unshift(schema);
+  if (list.length > NEW_STYLE_RECENT_MAX) list.pop();
+}
+
+function resolveRecentStyleSchema(rawKeys) {
+  const list = NEW_STYLE_RECENT_SCHEMAS;
+  const length = rawKeys.length;
+  for (let index = 0; index < list.length; index += 1) {
+    const schema = list[index];
+    const keys = schema.rawKeys;
+    if (keys === null || keys.length !== length) continue;
+    if (length > 0 && keys[0] !== rawKeys[0]) continue;
+    if (!sameStringArray(keys, rawKeys)) continue;
+    if (index !== 0) noteRecentStyleSchema(schema);
+    return schema;
+  }
+  return null;
 }
 
 function sameStyleKeySet(schema, rawKeys) {
@@ -657,6 +710,8 @@ function resolveNewStyleSchemaSlow(source, rawKeys) {
     }
     if (NEW_STYLE_SCHEMA_ORDER.length >= NEW_STYLE_SCHEMA_MAX) {
       const evicted = NEW_STYLE_SCHEMA_ORDER.shift();
+      const recentAt = NEW_STYLE_RECENT_SCHEMAS.indexOf(evicted);
+      if (recentAt >= 0) NEW_STYLE_RECENT_SCHEMAS.splice(recentAt, 1);
       const evictedBucket = NEW_STYLE_SCHEMA_BY_LENGTH.get(evicted.sortedKeys.length);
       if (evictedBucket !== undefined) {
         const at = evictedBucket.indexOf(evicted);
@@ -670,6 +725,7 @@ function resolveNewStyleSchemaSlow(source, rawKeys) {
   if (defined.length === rawKeys.length) {
     schema.rawKeys = rawKeys;
     newStyleLastSchema = schema;
+    if (deckOps2Enabled()) noteRecentStyleSchema(schema);
   }
   return schema;
 }
@@ -677,8 +733,14 @@ function resolveNewStyleSchemaSlow(source, rawKeys) {
 function newStyleSchemaFor(source, rawKeys) {
   const last = newStyleLastSchema;
   if (last !== null) {
-    if (last.rawKeys !== null && sameStringArray(rawKeys, last.rawKeys)) return last;
-    if (sameStyleKeySet(last, rawKeys)) return last;
+    if (last.rawKeys !== null && sameStringArray(rawKeys, last.rawKeys)) {
+      if (deckOps2Enabled()) noteRecentStyleSchema(last);
+      return last;
+    }
+    if (sameStyleKeySet(last, rawKeys)) {
+      if (deckOps2Enabled()) noteRecentStyleSchema(last);
+      return last;
+    }
   }
   const byLength = NEW_STYLE_SCHEMA_BY_LENGTH.get(rawKeys.length);
   if (byLength !== undefined) {
@@ -687,6 +749,7 @@ function newStyleSchemaFor(source, rawKeys) {
       if (sameStyleKeySet(schema, rawKeys)) {
         schema.rawKeys = rawKeys;
         newStyleLastSchema = schema;
+        if (deckOps2Enabled()) noteRecentStyleSchema(schema);
         return schema;
       }
     }
@@ -737,6 +800,7 @@ function readNewStyleValues(source, schema) {
 }
 
 function styleSigLastHitEnabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.styleSigLastHit;
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableStyleSigLastHit === true);
 }
 
@@ -775,10 +839,11 @@ function styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKey
 function styleSignatureNew(source, detail, deep, deepStarted) {
   const rawKeys = Object.keys(source);
   if (detail) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
-  const schema = newStyleSchemaFor(source, rawKeys);
+  const useLastHit = styleSigLastHitEnabled();
+  // DeckOps2：交替样式节点优先命中最近 schema 的键序缓存，未命中再走原有解析。
+  const schema = deckOps2Enabled() ? (resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys)) : newStyleSchemaFor(source, rawKeys);
   const keys = schema.sortedKeys;
   const entries = schema.entries;
-  const useLastHit = styleSigLastHitEnabled();
   const lastHit = schema.lastHit !== undefined ? schema.lastHit : null;
   if (useLastHit && lastHit !== null) {
     if (detail) detail.styleSigLastHitChecks = (detail.styleSigLastHitChecks || 0) + 1;
@@ -1021,6 +1086,7 @@ function normalizeTextBundleForWire(bundle) {
 }
 
 function bundleEncodeReuseEnabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.bundleEncodeReuse;
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableBundleEncodeReuse === true);
 }
 
@@ -1029,6 +1095,7 @@ function bundleEncodeReuseEnabled() {
 const SIMPLE_TEXT_BUNDLE_CACHE_MAX = 512;
 const SIMPLE_TEXT_BUNDLE_CACHE_MAX_TEXT = 256;
 const PRE_NORMALIZED_BUNDLE_OPTIONS = { preNormalized: true };
+const PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS = { preNormalized: true, trustBundle: true };
 
 function simpleTextBundleCacheKey(bundle) {
   if (!bundle || bundle.textMetrics != null || bundle.fontMetrics != null) return null;
@@ -1266,6 +1333,7 @@ const A2_FIRST_LINE_FIELDS = ["width", "ascent", "descent", "normalLineHeight", 
 const A2_INLINE_SCALAR_FIELDS = ["width", "ascent", "descent", "normalLineHeight", "trimWidth", "strutAscent", "textOffset", "lineAscent", "lineBoxHeight", "naturalLineHeight"];
 
 function newTextBundleBuildCacheEnabled() {
+  if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.newTextBundleBuildCache;
   if (!bundleEncodeReuseEnabled()) return false;
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableNewTextBundleBuildCache === true);
 }
@@ -1406,6 +1474,162 @@ function sameNewTextRawSource(source, snap, defaultMetricsRev) {
   return sameA2Inline(source.inline, snap.inline);
 }
 
+// DeckOps2：A2 文本构建缓存命中校验改为固定字段直读，避免逐字段动态键查表；
+// 快照结构与旧实现完全一致，开关切换前后的缓存条目可互相校验。
+function snapshotA2TextMetricsDirect(metrics) {
+  if (!metrics) return null;
+  if (typeof metrics !== "object") return A2_UNSUPPORTED;
+  const width = metrics.width; if (!a2Primitive(width)) return A2_UNSUPPORTED;
+  const ascent = metrics.ascent; if (!a2Primitive(ascent)) return A2_UNSUPPORTED;
+  const descent = metrics.descent; if (!a2Primitive(descent)) return A2_UNSUPPORTED;
+  const normalLineHeight = metrics.normalLineHeight; if (!a2Primitive(normalLineHeight)) return A2_UNSUPPORTED;
+  const xHeight = metrics.xHeight; if (!a2Primitive(xHeight)) return A2_UNSUPPORTED;
+  const strutAscent = metrics.strutAscent; if (!a2Primitive(strutAscent)) return A2_UNSUPPORTED;
+  const lineAscent = metrics.lineAscent; if (!a2Primitive(lineAscent)) return A2_UNSUPPORTED;
+  const lineBoxHeight = metrics.lineBoxHeight; if (!a2Primitive(lineBoxHeight)) return A2_UNSUPPORTED;
+  return [width, ascent, descent, normalLineHeight, xHeight, strutAscent, lineAscent, lineBoxHeight];
+}
+
+function sameA2TextMetricsDirect(metrics, snap) {
+  if (snap === null) return !metrics;
+  if (!metrics || typeof metrics !== "object") return false;
+  return Object.is(metrics.width, snap[0]) && Object.is(metrics.ascent, snap[1])
+    && Object.is(metrics.descent, snap[2]) && Object.is(metrics.normalLineHeight, snap[3])
+    && Object.is(metrics.xHeight, snap[4]) && Object.is(metrics.strutAscent, snap[5])
+    && Object.is(metrics.lineAscent, snap[6]) && Object.is(metrics.lineBoxHeight, snap[7]);
+}
+
+function snapshotA2FontMetricsDirect(metrics) {
+  if (!metrics) return null;
+  if (typeof metrics !== "object") return A2_UNSUPPORTED;
+  const ascent = metrics.ascent; if (!a2Primitive(ascent)) return A2_UNSUPPORTED;
+  const descent = metrics.descent; if (!a2Primitive(descent)) return A2_UNSUPPORTED;
+  const strutAscent = metrics.strutAscent; if (!a2Primitive(strutAscent)) return A2_UNSUPPORTED;
+  const normalLineHeight = metrics.normalLineHeight; if (!a2Primitive(normalLineHeight)) return A2_UNSUPPORTED;
+  const lineAscent = metrics.lineAscent; if (!a2Primitive(lineAscent)) return A2_UNSUPPORTED;
+  const lineBoxHeight = metrics.lineBoxHeight; if (!a2Primitive(lineBoxHeight)) return A2_UNSUPPORTED;
+  const primaryNormalLineHeight = metrics.primaryNormalLineHeight; if (!a2Primitive(primaryNormalLineHeight)) return A2_UNSUPPORTED;
+  const primaryLineAscent = metrics.primaryLineAscent; if (!a2Primitive(primaryLineAscent)) return A2_UNSUPPORTED;
+  return [ascent, descent, strutAscent, normalLineHeight, lineAscent, lineBoxHeight, primaryNormalLineHeight, primaryLineAscent];
+}
+
+function sameA2FontMetricsDirect(metrics, snap) {
+  if (snap === null) return !metrics;
+  if (!metrics || typeof metrics !== "object") return false;
+  return Object.is(metrics.ascent, snap[0]) && Object.is(metrics.descent, snap[1])
+    && Object.is(metrics.strutAscent, snap[2]) && Object.is(metrics.normalLineHeight, snap[3])
+    && Object.is(metrics.lineAscent, snap[4]) && Object.is(metrics.lineBoxHeight, snap[5])
+    && Object.is(metrics.primaryNormalLineHeight, snap[6]) && Object.is(metrics.primaryLineAscent, snap[7]);
+}
+
+function snapshotA2FirstLineDirect(firstLine) {
+  if (firstLine == null) return null;
+  if (typeof firstLine !== "object") return A2_UNSUPPORTED;
+  const width = firstLine.width; if (!a2Primitive(width)) return A2_UNSUPPORTED;
+  const ascent = firstLine.ascent; if (!a2Primitive(ascent)) return A2_UNSUPPORTED;
+  const descent = firstLine.descent; if (!a2Primitive(descent)) return A2_UNSUPPORTED;
+  const normalLineHeight = firstLine.normalLineHeight; if (!a2Primitive(normalLineHeight)) return A2_UNSUPPORTED;
+  const trimWidth = firstLine.trimWidth; if (!a2Primitive(trimWidth)) return A2_UNSUPPORTED;
+  const strutAscent = firstLine.strutAscent; if (!a2Primitive(strutAscent)) return A2_UNSUPPORTED;
+  const naturalLineHeight = firstLine.naturalLineHeight; if (!a2Primitive(naturalLineHeight)) return A2_UNSUPPORTED;
+  const lineAscent = firstLine.lineAscent; if (!a2Primitive(lineAscent)) return A2_UNSUPPORTED;
+  const lineBoxHeight = firstLine.lineBoxHeight; if (!a2Primitive(lineBoxHeight)) return A2_UNSUPPORTED;
+  const advances = snapshotA2Advances(firstLine.advances);
+  if (advances === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  return { nums: [width, ascent, descent, normalLineHeight, trimWidth, strutAscent, naturalLineHeight, lineAscent, lineBoxHeight], advances };
+}
+
+function sameA2FirstLineDirect(firstLine, snap) {
+  if (snap === null) return firstLine == null;
+  if (firstLine == null || typeof firstLine !== "object") return false;
+  const nums = snap.nums;
+  if (!(Object.is(firstLine.width, nums[0]) && Object.is(firstLine.ascent, nums[1])
+    && Object.is(firstLine.descent, nums[2]) && Object.is(firstLine.normalLineHeight, nums[3])
+    && Object.is(firstLine.trimWidth, nums[4]) && Object.is(firstLine.strutAscent, nums[5])
+    && Object.is(firstLine.naturalLineHeight, nums[6]) && Object.is(firstLine.lineAscent, nums[7])
+    && Object.is(firstLine.lineBoxHeight, nums[8]))) return false;
+  return sameA2Advances(firstLine.advances, snap.advances);
+}
+
+function snapshotA2InlineEntryDirect(entry) {
+  if (!entry) return { falsy: true };
+  if (typeof entry !== "object") return A2_UNSUPPORTED;
+  if (entry.type === "element") return A2_UNSUPPORTED;
+  const width = entry.width; if (!a2Primitive(width)) return A2_UNSUPPORTED;
+  const ascent = entry.ascent; if (!a2Primitive(ascent)) return A2_UNSUPPORTED;
+  const descent = entry.descent; if (!a2Primitive(descent)) return A2_UNSUPPORTED;
+  const normalLineHeight = entry.normalLineHeight; if (!a2Primitive(normalLineHeight)) return A2_UNSUPPORTED;
+  const trimWidth = entry.trimWidth; if (!a2Primitive(trimWidth)) return A2_UNSUPPORTED;
+  const strutAscent = entry.strutAscent; if (!a2Primitive(strutAscent)) return A2_UNSUPPORTED;
+  const textOffset = entry.textOffset; if (!a2Primitive(textOffset)) return A2_UNSUPPORTED;
+  const lineAscent = entry.lineAscent; if (!a2Primitive(lineAscent)) return A2_UNSUPPORTED;
+  const lineBoxHeight = entry.lineBoxHeight; if (!a2Primitive(lineBoxHeight)) return A2_UNSUPPORTED;
+  const naturalLineHeight = entry.naturalLineHeight; if (!a2Primitive(naturalLineHeight)) return A2_UNSUPPORTED;
+  const advances = snapshotA2Advances(entry.advances);
+  if (advances === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  const firstLine = snapshotA2FirstLineDirect(entry.firstLine);
+  if (firstLine === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+  const text = entry.text == null ? null : String(entry.text);
+  if (!a2Primitive(text)) return A2_UNSUPPORTED;
+  return { falsy: false, nums: [width, ascent, descent, normalLineHeight, trimWidth, strutAscent, textOffset, lineAscent, lineBoxHeight, naturalLineHeight], advances, firstLine, text, advanceOnly: entry.advanceOnly === true };
+}
+
+function sameA2InlineEntryDirect(entry, snap) {
+  if (snap.falsy) return !entry;
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.type === "element") return false;
+  if ((entry.advanceOnly === true) !== snap.advanceOnly) return false;
+  if ((entry.text == null ? null : String(entry.text)) !== snap.text) return false;
+  const nums = snap.nums;
+  if (!(Object.is(entry.width, nums[0]) && Object.is(entry.ascent, nums[1])
+    && Object.is(entry.descent, nums[2]) && Object.is(entry.normalLineHeight, nums[3])
+    && Object.is(entry.trimWidth, nums[4]) && Object.is(entry.strutAscent, nums[5])
+    && Object.is(entry.textOffset, nums[6]) && Object.is(entry.lineAscent, nums[7])
+    && Object.is(entry.lineBoxHeight, nums[8]) && Object.is(entry.naturalLineHeight, nums[9]))) return false;
+  return sameA2Advances(entry.advances, snap.advances) && sameA2FirstLineDirect(entry.firstLine, snap.firstLine);
+}
+
+function snapshotA2InlineDirect(inline) {
+  if (!Array.isArray(inline)) return { kind: 0, entries: null };
+  const entries = new Array(inline.length);
+  for (let index = 0; index < inline.length; index += 1) {
+    const entry = inline[index];
+    if (entry && entry.type === "element") return A2_UNSUPPORTED;
+    const snap = snapshotA2InlineEntryDirect(entry);
+    if (snap === A2_UNSUPPORTED) return A2_UNSUPPORTED;
+    entries[index] = snap;
+  }
+  return { kind: 1, entries };
+}
+
+function sameA2InlineDirect(inline, snap) {
+  if (snap.kind === 0) return !Array.isArray(inline);
+  if (!Array.isArray(inline) || inline.length !== snap.entries.length) return false;
+  for (let index = 0; index < inline.length; index += 1) {
+    if (!sameA2InlineEntryDirect(inline[index], snap.entries[index])) return false;
+  }
+  return true;
+}
+
+function snapshotNewTextRawSourceDirect(source, defaultMetricsRev) {
+  const text = source.text == null ? "" : String(source.text);
+  const textMetrics = snapshotA2TextMetricsDirect(source.textMetrics);
+  if (textMetrics === A2_UNSUPPORTED) return null;
+  const fontMetrics = snapshotA2FontMetricsDirect(source.fontMetrics);
+  if (fontMetrics === A2_UNSUPPORTED) return null;
+  const inline = snapshotA2InlineDirect(source.inline);
+  if (inline === A2_UNSUPPORTED) return null;
+  return { text, rev: textMetricsRevOf(source, defaultMetricsRev), textMetrics, fontMetrics, inline };
+}
+
+function sameNewTextRawSourceDirect(source, snap, defaultMetricsRev) {
+  if ((source.text == null ? "" : String(source.text)) !== snap.text) return false;
+  if (textMetricsRevOf(source, defaultMetricsRev) !== snap.rev) return false;
+  if (!sameA2TextMetricsDirect(source.textMetrics, snap.textMetrics)) return false;
+  if (!sameA2FontMetricsDirect(source.fontMetrics, snap.fontMetrics)) return false;
+  return sameA2InlineDirect(source.inline, snap.inline);
+}
+
 function newTextBuildCacheKey(source, defaultMetricsRev) {
   const inline = source.inline;
   let inlineTag = "n";
@@ -1433,12 +1657,12 @@ function newTextBuildCacheKey(source, defaultMetricsRev) {
   return key;
 }
 
-function lookupNewTextBuildCache(cache, key, source, defaultMetricsRev) {
+function lookupNewTextBuildCache(cache, key, source, defaultMetricsRev, direct = false) {
   const bucket = cache.get(key);
   if (bucket === undefined) return null;
   for (let index = bucket.length - 1; index >= 0; index -= 1) {
     const entry = bucket[index];
-    if (sameNewTextRawSource(source, entry.raw, defaultMetricsRev)) return entry;
+    if ((direct ? sameNewTextRawSourceDirect : sameNewTextRawSource)(source, entry.raw, defaultMetricsRev)) return entry;
   }
   return null;
 }
@@ -1816,7 +2040,7 @@ function rememberStyleSignatureMeta(signature, schema, values) {
   STYLE_RECORD_META_BY_SIG.set(signature, { schema, values, meta: null });
 }
 
-function primeStyleRecordMeta(style, styleSig, detail) {
+function primeStyleRecordMeta(style, styleSig, detail, trusted = false) {
   if (!styleEncodeCacheEnabled() || !style || typeof style !== "object") return;
   if (STYLE_RECORD_META.has(style)) return;
   const descriptor = STYLE_RECORD_META_BY_SIG.get(styleSig);
@@ -1825,7 +2049,7 @@ function primeStyleRecordMeta(style, styleSig, detail) {
     descriptor.meta = buildStyleRecordMetaFromSchemaValues(descriptor.schema, descriptor.values);
     if (detail) detail.styleEncodeMetaBuilds = (detail.styleEncodeMetaBuilds || 0) + 1;
   }
-  if (!sameStyleRecordMeta(style, descriptor.meta)) return;
+  if (!trusted && !sameStyleRecordMeta(style, descriptor.meta)) return;
   STYLE_RECORD_META.set(style, descriptor.meta);
 }
 
@@ -2248,6 +2472,37 @@ export function extraKeyPartsOf(node, detail = null, scope = "") {
   return parts;
 }
 
+// DeckOps2：新节点首帧 meta 只保留后续帧比较真正读取的额外字段，省掉未消费的
+// intrinsic/first/extraKey 字符串与中间对象；首行样式签名仍走 new 路径。
+function extraKeyPartsForNewNode(node, detail = null) {
+  const deep = opsPrepDeepActive(detail);
+  const started = deep ? now() : 0;
+  const source = node || {};
+  const tag = String(source.tag == null ? "" : source.tag);
+  const colSpan = intOf(source.colSpan == null ? 1 : source.colSpan);
+  const rowSpan = intOf(source.rowSpan == null ? 1 : source.rowSpan);
+  const tcb = source.transformContainingBlock === true ? 1 : 0;
+  const hasIntrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2;
+  const intrinsic0 = hasIntrinsic ? f32KeyNumber(source.intrinsic[0]) : null;
+  const intrinsic1 = hasIntrinsic ? f32KeyNumber(source.intrinsic[1]) : null;
+  let firstPresent = false;
+  let firstStyleRef = null;
+  let firstStyleSig;
+  let firstFontMetrics = null;
+  if (source.firstLine) {
+    firstPresent = true;
+    firstStyleRef = styleInputRefOf(source.firstLine.style);
+    firstStyleSig = firstStyleRef ? styleSignature(firstStyleRef, detail, "new") : EMPTY_STYLE_SIGNATURE;
+    firstFontMetrics = source.firstLine.fontMetrics ? normalizeFontMetrics(source.firstLine.fontMetrics) : null;
+  }
+  if (deep) {
+    const elapsed = now() - started;
+    detail.opsPrepExtraKeyMs = (detail.opsPrepExtraKeyMs || 0) + elapsed;
+    detail.opsPrepNewExtraKeyMs = (detail.opsPrepNewExtraKeyMs || 0) + elapsed;
+  }
+  return { tag, colSpan, rowSpan, tcb, intrinsic0, intrinsic1, firstPresent, firstStyleRef, firstStyleSig, firstFontMetrics };
+}
+
 export function extraKeyOf(node, detail = null) {
   return extraKeyStringOf(extraKeyPartsOf(node, detail));
 }
@@ -2635,6 +2890,85 @@ export function createWasmKernel(api, options = {}) {
     }
   }
 
+  // DeckOps2：同一帧多个顶层删除共享一次前缀归类与父子索引，按 topRemovals 原顺序
+  // 逐个出 op 并删除；若前一根通过父链已带走后续根（pathToId 已无该 id）则同旧路径跳过。
+  function deleteTopRemovalsBatch(tree, roots, pushOp, getRemovedMap) {
+    const rootCount = roots.length;
+    const prefixBuckets = new Array(rootCount);
+    const slashPrefixes = new Array(rootCount);
+    const colonPrefixes = new Array(rootCount);
+    for (let index = 0; index < rootCount; index += 1) {
+      prefixBuckets[index] = null;
+      const root = roots[index];
+      slashPrefixes[index] = root + "/";
+      colonPrefixes[index] = root + "::";
+    }
+    for (const path of tree.pathToId.keys()) {
+      for (let index = 0; index < rootCount; index += 1) {
+        if (path !== roots[index] && !path.startsWith(slashPrefixes[index]) && !path.startsWith(colonPrefixes[index])) continue;
+        let bucket = prefixBuckets[index];
+        if (bucket === null) {
+          bucket = [];
+          prefixBuckets[index] = bucket;
+        }
+        bucket.push(path);
+      }
+    }
+    const childrenByParent = new Map();
+    for (const [path, node] of tree.liveNodes) {
+      if (typeof path !== "string" || !node) continue;
+      const parent = node.parent != null ? node.parent : node.parentPath;
+      if (parent == null) continue;
+      let list = childrenByParent.get(parent);
+      if (!list) { list = []; childrenByParent.set(parent, list); }
+      list.push(path);
+    }
+    for (const [path, node] of tree.meta) {
+      if (typeof path !== "string" || !node) continue;
+      const parent = node.parent != null ? node.parent : node.parentPath;
+      if (parent == null) continue;
+      let list = childrenByParent.get(parent);
+      if (!list) { list = []; childrenByParent.set(parent, list); }
+      list.push(path);
+    }
+    const deleted = new Set();
+    for (let index = 0; index < rootCount; index += 1) {
+      const root = roots[index];
+      const rootId = tree.pathToId.get(root);
+      if (rootId === undefined) continue;
+      pushOp({ op: OP_REMOVE_SUBTREE, nodeId: rootId });
+      const doomed = new Set([root]);
+      const bucket = prefixBuckets[index];
+      if (bucket !== null) {
+        for (let b = 0; b < bucket.length; b += 1) {
+          const path = bucket[b];
+          if (!deleted.has(path)) doomed.add(path);
+        }
+      }
+      const queue = [...doomed];
+      while (queue.length) {
+        const parent = queue.pop();
+        const kids = childrenByParent.get(parent);
+        if (!kids) continue;
+        for (let k = 0; k < kids.length; k += 1) {
+          const kid = kids[k];
+          if (deleted.has(kid) || doomed.has(kid)) continue;
+          doomed.add(kid);
+          queue.push(kid);
+        }
+      }
+      const removedKeyById = getRemovedMap();
+      for (const path of doomed) {
+        deleted.add(path);
+        const id = tree.pathToId.get(path);
+        if (removedKeyById && id !== undefined) removedKeyById.set(id, path);
+        tree.liveNodes.delete(path);
+        if (id !== undefined) tree.idToPath.delete(id);
+        clearPathState(tree, path);
+      }
+    }
+  }
+
   function removeLivePath(tree, path) {
     const id = tree.pathToId.get(path);
     if (id !== undefined) tree.idToPath.delete(id);
@@ -2738,7 +3072,7 @@ export function createWasmKernel(api, options = {}) {
       tree.styles.set(key, id);
       const storedStyle = style || {};
       tree.styleById.set(id, storedStyle);
-      primeStyleRecordMeta(storedStyle, key, detail);
+      primeStyleRecordMeta(storedStyle, key, detail, deckOps2Enabled());
     }
     return id;
   }
@@ -2749,7 +3083,8 @@ export function createWasmKernel(api, options = {}) {
       const started = deep ? now() : 0;
       const encodeBefore = deep ? (detail.opsPrepInternEncodeMs || 0) : 0;
       const reuseEnabled = bundleEncodeReuseEnabled();
-      let options = reuseEnabled ? (presetOptions !== null ? presetOptions : PRE_NORMALIZED_BUNDLE_OPTIONS) : null;
+      const deckOps2 = deckOps2Enabled();
+      let options = reuseEnabled ? (presetOptions !== null ? presetOptions : (deckOps2 ? PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS : PRE_NORMALIZED_BUNDLE_OPTIONS)) : null;
       let simpleCacheKey = null;
       let normalizedCacheLookup = null;
       if (reuseEnabled && presetOptions === null) {
@@ -2794,8 +3129,13 @@ export function createWasmKernel(api, options = {}) {
           insertNormalizedBundleCache(normalizedBundleCache, normalizedBundleCacheOrder, normalizedCacheLookup.hash, bundle, bytes, key);
         }
       }
-      tree.texts.set(key, id);
-      tree.textById.set(id, bundle);
+      if (deckOps2Enabled()) {
+        // registry 路径不再读取 tree.texts（仅无 registry 的旧回退分支使用）。
+        tree.textById.set(id, bundle);
+      } else {
+        tree.texts.set(key, id);
+        tree.textById.set(id, bundle);
+      }
       if (detail) {
         detail.internCalls = (detail.internCalls || 0) + 1;
         if (interned && interned.created === true) detail.internCreated = (detail.internCreated || 0) + 1;
@@ -2829,6 +3169,7 @@ export function createWasmKernel(api, options = {}) {
 
   function prepareNodePayload(tree, node, detail = null) {
     const deep = opsPrepDeepActive(detail);
+    const deckOps2 = deckOps2Enabled();
     if (detail) detail.prepareNodePayloadCalls = (detail.prepareNodePayloadCalls || 0) + 1;
     const id = tree.pathToId.get(node.path);
     if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
@@ -2839,7 +3180,7 @@ export function createWasmKernel(api, options = {}) {
     const styleSig = styleRef ? styleSignature(styleRef, detail, "new") : EMPTY_STYLE_SIGNATURE;
     if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + ((detail.styleSigBuilds || 0) - styleBuildsBefore);
     const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig, detail);
-    const extraParts = extraKeyPartsOf(node, detail, "new");
+    const extraParts = deckOps2 ? extraKeyPartsForNewNode(node, detail) : extraKeyPartsOf(node, detail, "new");
     if (detail) detail.extraKeyNewBuilds = (detail.extraKeyNewBuilds || 0) + 1;
     let firstLine = null;
     if (node.firstLine) {
@@ -2850,7 +3191,8 @@ export function createWasmKernel(api, options = {}) {
       };
     }
     const defaultMetricsRev = currentMetricsRev();
-    const resolveNodeId = (path) => resolveInlineId(tree, path);
+    let resolveNodeId = null;
+    if (!deckOps2) resolveNodeId = (path) => resolveInlineId(tree, path);
     let bundle;
     let interned;
     let buildCacheEntry = null;
@@ -2861,7 +3203,7 @@ export function createWasmKernel(api, options = {}) {
       const cacheStarted = deep ? now() : 0;
       buildCacheKey = newTextBuildCacheKey(node, defaultMetricsRev);
       if (buildCacheKey !== null) {
-        buildCacheEntry = lookupNewTextBuildCache(newTextBuildCache, buildCacheKey, node, defaultMetricsRev);
+        buildCacheEntry = lookupNewTextBuildCache(newTextBuildCache, buildCacheKey, node, defaultMetricsRev, deckOps2);
         buildCacheElapsed = deep ? now() - cacheStarted : 0;
       }
     }
@@ -2878,10 +3220,11 @@ export function createWasmKernel(api, options = {}) {
       }
       interned = getOrCreateTextId(tree, bundle, detail, "new", buildCacheEntry.options);
     } else {
+      if (resolveNodeId === null) resolveNodeId = (path) => resolveInlineId(tree, path);
       bundle = buildTextBundle(node, resolveNodeId, defaultMetricsRev, detail, "new");
       interned = getOrCreateTextId(tree, bundle, detail, "new");
       if (useBuildCache && buildCacheKey !== null && interned && interned.bytes instanceof Uint8Array && typeof interned.bundleKey === "string") {
-        const rawSnapshot = snapshotNewTextRawSource(node, defaultMetricsRev);
+        const rawSnapshot = deckOps2 ? snapshotNewTextRawSourceDirect(node, defaultMetricsRev) : snapshotNewTextRawSource(node, defaultMetricsRev);
         if (rawSnapshot !== null) {
           insertNewTextBuildCache(newTextBuildCache, newTextBuildCacheOrder, buildCacheKey, bundle, interned.bytes, interned.bundleKey, rawSnapshot);
         }
@@ -2914,7 +3257,25 @@ export function createWasmKernel(api, options = {}) {
       transformContainingBlock: node.transformContainingBlock === true,
       firstLine,
     };
-    const meta = {
+    const meta = deckOps2 ? {
+      styleId,
+      styleSig,
+      styleRef,
+      bundleId: textId,
+      bundleKey,
+      extraTag: extraParts.tag,
+      extraColSpan: extraParts.colSpan,
+      extraRowSpan: extraParts.rowSpan,
+      extraTcb: extraParts.tcb,
+      extraIntrinsic0: extraParts.intrinsic0,
+      extraIntrinsic1: extraParts.intrinsic1,
+      extraFirstPresent: extraParts.firstPresent,
+      extraFirstStyleRef: extraParts.firstStyleRef,
+      extraFirstStyleSig: extraParts.firstStyleSig,
+      extraFirstFontMetrics: extraParts.firstFontMetrics,
+      order: record.order,
+      parentPath: node.parent == null ? null : node.parent,
+    } : {
       styleId,
       styleSig,
       styleRef,
@@ -3305,7 +3666,7 @@ export function createWasmKernel(api, options = {}) {
     }
   }
 
-  function layoutV2(request, detail) {
+  function layoutV2Core(request, detail) {
     markOpsPrepDeep(detail);
     const treeKey = String(request && request.tree != null && request.tree !== "" ? request.tree : "default");
     const tree = treeFor(treeKey);
@@ -3322,6 +3683,17 @@ export function createWasmKernel(api, options = {}) {
     const response = decodedToResponseTimed(tree, result.decoded, detail);
     commitFull(tree, result.built, viewport);
     return response;
+  }
+
+  function layoutV2(request, detail) {
+    const previous = activeOpsPrepFlags;
+    activeOpsPrepFlags = captureOpsPrepFrameFlags(detail);
+    if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
+    try {
+      return layoutV2Core(request, detail);
+    } finally {
+      activeOpsPrepFlags = previous;
+    }
   }
 
   // Gate B deck 切口3：opsPrep 簿记改为增量/按需分配，不再整表克隆 meta 与 sent 集合。
@@ -3421,6 +3793,10 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function layoutDeltaV2(delta, detail) {
+    const previousOpsPrepFlags = activeOpsPrepFlags;
+    activeOpsPrepFlags = captureOpsPrepFrameFlags(detail);
+    if (detail && activeOpsPrepFlags.deckOps2) detail.opsPrepDeckOps2 = true;
+    try {
     markOpsPrepDeep(detail);
     const deep = opsPrepDeepActive(detail);
     const treeKey = String(delta && delta.tree != null ? delta.tree : "default");
@@ -3491,11 +3867,15 @@ export function createWasmKernel(api, options = {}) {
       topRemovals.sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
       if (detail) detail.removalSorts = (detail.removalSorts || 0) + 1;
     }
-    for (const path of topRemovals) {
-      const id = tree.pathToId.get(path);
-      if (id === undefined) continue;
-      pushOp({ op: OP_REMOVE_SUBTREE, nodeId: id });
-      deleteSubtreeState(tree, path, prep.removedMap());
+    if (deckOps2Enabled()) {
+      if (topRemovals.length > 0) deleteTopRemovalsBatch(tree, topRemovals, pushOp, () => prep.removedMap());
+    } else {
+      for (const path of topRemovals) {
+        const id = tree.pathToId.get(path);
+        if (id === undefined) continue;
+        pushOp({ op: OP_REMOVE_SUBTREE, nodeId: id });
+        deleteSubtreeState(tree, path, prep.removedMap());
+      }
     }
     // 兜底：remove 列表里仍残留在 live 的路径（例如祖先不在 live）直接清理。
     if (removeList !== null) {
@@ -3527,31 +3907,58 @@ export function createWasmKernel(api, options = {}) {
       detail.extraKeyChecks = detail.extraKeyChecks || 0;
       detail.extraKeyReuseHits = detail.extraKeyReuseHits || 0;
     }
+    const useDeckOps2 = deckOps2Enabled();
     const splitScanStarted = deep ? now() : 0;
     const oldEntries = new Map();
     const newNodes = [];
-    for (const node of upserts) {
-      if (!node || typeof node.path !== "string") continue;
-      if (tree.liveNodes.has(node.path) && tree.meta.has(node.path)) {
-        oldEntries.set(node.path, tree.liveNodes.get(node.path));
-      } else {
-        newNodes.push(node);
+    if (useDeckOps2) {
+      for (const node of upserts) {
+        if (!node || typeof node.path !== "string") continue;
+        const liveEntry = tree.liveNodes.get(node.path);
+        if (liveEntry !== undefined && tree.meta.has(node.path)) {
+          oldEntries.set(node.path, liveEntry);
+        } else {
+          newNodes.push(node);
+        }
+      }
+    } else {
+      for (const node of upserts) {
+        if (!node || typeof node.path !== "string") continue;
+        if (tree.liveNodes.has(node.path) && tree.meta.has(node.path)) {
+          oldEntries.set(node.path, tree.liveNodes.get(node.path));
+        } else {
+          newNodes.push(node);
+        }
       }
     }
     if (deep) detail.opsPrepSplitScanMs = (detail.opsPrepSplitScanMs || 0) + (now() - splitScanStarted);
     const allocateIdsStarted = deep ? now() : 0;
-    // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
-    for (const node of newNodes) allocateNodeId(tree, node.path, node);
-    // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
-    for (const node of upserts) {
-      if (!node || typeof node.path !== "string") continue;
-      if (!tree.pathToId.has(node.path)) allocateNodeId(tree, node.path, node);
-      else syncEntryNodeId(node, tree.pathToId.get(node.path));
-      tree.liveNodes.set(node.path, node);
+    if (useDeckOps2) {
+      // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
+      for (const node of newNodes) allocateNodeId(tree, node.path, node);
+      // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
+      for (const node of upserts) {
+        if (!node || typeof node.path !== "string") continue;
+        const id = tree.pathToId.get(node.path);
+        if (id === undefined) allocateNodeId(tree, node.path, node);
+        else syncEntryNodeId(node, id);
+        tree.liveNodes.set(node.path, node);
+      }
+      // 增量 overlay 在 newLoop 首次 writeMeta 前恒为 null，旧 deleteMeta 清理循环为空操作，置 true 时跳过。
+    } else {
+      // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
+      for (const node of newNodes) allocateNodeId(tree, node.path, node);
+      // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
+      for (const node of upserts) {
+        if (!node || typeof node.path !== "string") continue;
+        if (!tree.pathToId.has(node.path)) allocateNodeId(tree, node.path, node);
+        else syncEntryNodeId(node, tree.pathToId.get(node.path));
+        tree.liveNodes.set(node.path, node);
+      }
+      // 伪节点/旧 path 清理：删除 upsert 中但 meta 缺失的旧残影（正常不会发生）。
+      for (const path of oldEntries.keys()) prep.deleteMeta(path);
+      for (const node of newNodes) prep.deleteMeta(node.path);
     }
-    // 伪节点/旧 path 清理：删除 upsert 中但 meta 缺失的旧残影（正常不会发生）。
-    for (const path of oldEntries.keys()) prep.deleteMeta(path);
-    for (const node of newNodes) prep.deleteMeta(node.path);
     if (deep) detail.opsPrepAllocateIdsMs = (detail.opsPrepAllocateIdsMs || 0) + (now() - allocateIdsStarted);
     if (detail) {
       const splitEnd = now();
@@ -3883,6 +4290,9 @@ export function createWasmKernel(api, options = {}) {
       tree.initialized = true;
     }
     return response;
+    } finally {
+      activeOpsPrepFlags = previousOpsPrepFlags;
+    }
   }
 
   function layout(request, detail) {
