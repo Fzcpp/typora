@@ -90,11 +90,21 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     pub(super) fn has_inline_content(&self, index: usize) -> bool {
         let mut saw_inline = false;
         for kid in self.kids_of(index).iter().copied() {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                continue;
-            }
-            if !self.is_inline_display(kid) {
-                return false;
+            if crate::layout::WASM_BODY2_FAST {
+                let kid_style = self.style_of(kid);
+                if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                    continue;
+                }
+                if !kid_style.is_inline_display() {
+                    return false;
+                }
+            } else {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                if !self.is_inline_display(kid) {
+                    return false;
+                }
             }
             saw_inline = true;
         }
@@ -146,7 +156,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, kid_font, base, Some((content_w, None)), &[]);
         let border_box_h = laid.rect[3];
         // display:inline 的垂直外边距不适用；inline-block/inline-flex/inline-grid 的上下外边距属于行盒对齐尺寸。
-        let is_inline_display = self.display_of(kid) == "inline";
+        let is_inline_display = if crate::layout::WASM_BODY2_FAST {
+            kid_style.is_display_inline_exact()
+        } else {
+            self.display_of(kid) == "inline"
+        };
         let margin_top = if is_inline_display { 0.0 } else { kid_margin.top };
         let margin_bottom = if is_inline_display { 0.0 } else { kid_margin.bottom };
         // 平台实测的「行盒顶到基线」距离：有它就直用（已含半行距，且用的是这段文本
@@ -157,7 +171,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             .max(self.nodes.text_metrics(kid).map(|metrics| metrics.line_ascent).unwrap_or(0.0));
         let kid_line_box = self.line_height_of(kid, kid_font);
         // 非原子行内盒（display: inline）的垂直内边距与边框只外溢，不撑行盒。
-        let line_metrics = if self.display_of(kid) == "inline" && measured_line_ascent > 0.0 && kid_line_box > 0.0 {
+        let line_metrics = if is_inline_display && measured_line_ascent > 0.0 && kid_line_box > 0.0 {
             Some((measured_line_ascent, kid_line_box - measured_line_ascent))
         } else {
             None
@@ -242,11 +256,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
         // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
         // 在这里按 span 自己的小行盒排会整体偏低一截。
-        if self.display_of(kid) == "inline" && self.nodes.text(kid).trim().is_empty() {
+        if is_inline_display && self.nodes.text(kid).trim().is_empty() {
             let mut only_kid: Option<usize> = None;
             let mut inline_kid_count = 0usize;
             for candidate in self.kids_of(kid).iter().copied() {
-                if self.is_display_none(candidate) || self.is_out_of_flow(candidate) { continue; }
+                if crate::layout::WASM_BODY2_FAST {
+                    let candidate_style = self.style_of(candidate);
+                    if candidate_style.is_display_none() || candidate_style.is_out_of_flow() { continue; }
+                } else if self.is_display_none(candidate) || self.is_out_of_flow(candidate) { continue; }
                 inline_kid_count += 1;
                 if inline_kid_count > 1 { break; }
                 only_kid = Some(candidate);
@@ -350,18 +367,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             for (index, raw_ch) in text.chars().enumerate() {
                 total = index + 1;
                 if raw_ch == '\r' { continue; }
+                let raw_space = raw_ch.is_whitespace();
                 let mut ch = raw_ch;
-                if raw_ch.is_whitespace() && !preserve {
+                if raw_space && !preserve {
                     if prev_emitted_space { continue; }
                     prev_emitted_space = true;
                     ch = ' ';
                 } else {
                     prev_emitted_space = false;
                 }
-                let advance = *advances.get(index).unwrap_or(&0.0);
-                let first_advance = first_advances
-                    .and_then(|list| list.get(index).copied())
-                    .unwrap_or(advance);
+                let advance = advances.get(index).copied().unwrap_or(0.0);
+                let first_advance = match first_advances {
+                    Some(list) => list.get(index).copied().unwrap_or(advance),
+                    None => advance,
+                };
                 if ch == '\n' && preserve {
                     if open && index > start_original {
                         push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
@@ -382,7 +401,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     unit_space = false;
                     continue;
                 }
-                let space = ch.is_whitespace();
+                let space = raw_space;
                 let breakable = match prev {
                     Some(previous) => can_break_between(previous, ch),
                     None => false,
@@ -570,14 +589,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
         }
-        let white_space = self.keyword(index, "whiteSpace", "normal");
-        let preserve = white_space.contains("pre");
-        let nowrap = white_space.contains("nowrap") || white_space == "pre";
+        let (preserve, nowrap) = if crate::layout::WASM_BODY2_FAST {
+            self.style_of(index).white_space_flags()
+        } else {
+            let white_space = self.keyword(index, "whiteSpace", "normal");
+            (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
+        };
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
-        let rtl = self.keyword(index, "direction", "ltr") == "rtl";
         let align_kind: u8 = if crate::layout::INLINE_BOX_FLEX_FAST {
             self.style_of(index).text_align_kind()
         } else {
+            let rtl = self.keyword(index, "direction", "ltr") == "rtl";
             let align_owned: String;
             let align: &str = if crate::layout::LAYOUT_TRIM_FAST {
                 match self.keyword(index, "textAlign", "start") {
@@ -611,8 +633,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             .map(|(_, ascent, descent)| (ascent, descent))
             .unwrap_or((strut_ascent, strut_descent));
 
-        let mut items: Vec<InlineItem> = Vec::new();
         let entries = self.inline_of(index);
+        let mut items: Vec<InlineItem> = if crate::layout::WASM_BODY2_FAST {
+            let capacity = if use_entries { entries.len().max(2) + 2 } else { 4 };
+            Vec::with_capacity(capacity)
+        } else {
+            Vec::new()
+        };
         let mut run = 0usize;
         if use_entries && !entries.is_empty() {
             let (range_start, range_end) = entry_range.unwrap_or((0, entries.len()));
@@ -717,11 +744,21 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if text_only {
                     break;
                 }
-                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                    continue;
-                }
-                if !self.is_inline_display(kid) {
-                    continue;
+                if crate::layout::WASM_BODY2_FAST {
+                    let kid_style = self.style_of(kid);
+                    if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                        continue;
+                    }
+                    if !kid_style.is_inline_display() {
+                        continue;
+                    }
+                } else {
+                    if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                        continue;
+                    }
+                    if !self.is_inline_display(kid) {
+                        continue;
+                    }
                 }
                 let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
                 if self.nodes.tag(kid) == "br" {
@@ -758,8 +795,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             (item.ascent, item.descent)
         };
-        let mut lines: Vec<Vec<usize>> = Vec::new();
-        let mut current: Vec<usize> = Vec::new();
+        let mut lines: Vec<Vec<usize>> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(2) } else { Vec::new() };
+        let mut current: Vec<usize> = if crate::layout::WASM_BODY2_FAST && !items.is_empty() { Vec::with_capacity(items.len()) } else { Vec::new() };
         let mut used = 0.0f32;
         let mut pending_gap = 0.0f32;
         let mut first_line = true;
@@ -849,7 +886,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // 行盒：先按基线组与 middle 求上下沿，再让 top/bottom 贴到行盒边缘。
         let mut line_top = cy;
-        let mut emitted: Vec<LineBox> = Vec::new();
+        let mut emitted: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(4) } else { Vec::new() };
         let mut is_first_line = true;
         for line in &lines {
             let mut ascent = if is_first_line { first_ascent } else { strut_ascent };

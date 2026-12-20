@@ -23,6 +23,10 @@ pub const LAYOUT_TRIM_FAST: bool = true;
 /// 置 false 重建恢复 afeeb82 基线路径；固定帧 payload/stats 须逐字节一致。
 pub const INLINE_BOX_FLEX_FAST: bool = true;
 
+/// WasmBody2：inline/box/flex/cache 热路径剩余分配与重复判定削减（独立编译期回退开关）。
+/// 置 false 重建恢复 e07acd5 基线路径；固定帧 payload/stats 须逐字节一致。
+pub const WASM_BODY2_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};

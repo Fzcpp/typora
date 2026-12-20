@@ -2,10 +2,20 @@ use super::*;
 use std::borrow::Cow;
 
 fn resolve_edges(cached: &[Option<f32>; 4], style_value: &CompiledStyle, keys: [&str; 4], basis: f32, font: f32) -> Edges {
-    let side = |index: usize| {
-        cached[index].unwrap_or_else(|| style_value.resolved_px(keys[index], basis, font))
-    };
-    Edges { top: side(0), right: side(1), bottom: side(2), left: side(3) }
+    if crate::layout::WASM_BODY2_FAST {
+        let [top, right, bottom, left] = *cached;
+        Edges {
+            top: top.unwrap_or_else(|| style_value.resolved_px(keys[0], basis, font)),
+            right: right.unwrap_or_else(|| style_value.resolved_px(keys[1], basis, font)),
+            bottom: bottom.unwrap_or_else(|| style_value.resolved_px(keys[2], basis, font)),
+            left: left.unwrap_or_else(|| style_value.resolved_px(keys[3], basis, font)),
+        }
+    } else {
+        let side = |index: usize| {
+            cached[index].unwrap_or_else(|| style_value.resolved_px(keys[index], basis, font))
+        };
+        Edges { top: side(0), right: side(1), bottom: side(2), left: side(3) }
+    }
 }
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
@@ -115,12 +125,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         self.style_of(index).ch_width()
     }
 
-    pub(super) fn font_size_of(&self, index: usize, fallback: f32) -> f32 {
-        if let Some(size) = self.style_of(index).font_size_pre() {
+    pub(super) fn font_size_for(&self, style_value: &CompiledStyle, fallback: f32) -> f32 {
+        if let Some(size) = style_value.font_size_pre() {
             return size;
         }
-        let size = self.style_of(index).resolved_px("fontSize", 16.0, fallback);
+        let size = style_value.resolved_px("fontSize", 16.0, fallback);
         if size > 0.0 { size } else { fallback }
+    }
+
+    pub(super) fn font_size_of(&self, index: usize, fallback: f32) -> f32 {
+        self.font_size_for(self.style_of(index), fallback)
     }
 
     #[inline]
@@ -169,8 +183,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     pub(super) fn margin_edges(&self, index: usize, style_value: &CompiledStyle, basis: f32, font: f32) -> Edges {
+        let cached = if crate::layout::WASM_BODY2_FAST { style_value.margin_px() } else { self.style_of(index).margin_px() };
         resolve_edges(
-            self.style_of(index).margin_px(),
+            cached,
             style_value,
             ["marginTop", "marginRight", "marginBottom", "marginLeft"],
             basis,
@@ -179,8 +194,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     pub(super) fn padding_edges(&self, index: usize, style_value: &CompiledStyle, basis: f32, font: f32) -> Edges {
+        let cached = if crate::layout::WASM_BODY2_FAST { style_value.padding_px() } else { self.style_of(index).padding_px() };
         resolve_edges(
-            self.style_of(index).padding_px(),
+            cached,
             style_value,
             ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"],
             basis,
@@ -189,8 +205,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     pub(super) fn border_edges(&self, index: usize, style_value: &CompiledStyle, basis: f32, font: f32) -> Edges {
+        let cached = if crate::layout::WASM_BODY2_FAST { style_value.border_px() } else { self.style_of(index).border_px() };
         resolve_edges(
-            self.style_of(index).border_px(),
+            cached,
             style_value,
             ["borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"],
             basis,

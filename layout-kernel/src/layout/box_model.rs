@@ -21,14 +21,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 建 BFC 的盒不会和自己的子盒合并外边距（CSS 2.1 §8.3.1）。
     /// 少了这一条：`overflow:hidden` 的面板会把子元素的 12px 边距顶到 body 外面。
     pub(super) fn is_bfc_root(&self, index: usize) -> bool {
-        self.style_of(index).has_bfc_style() || self.is_flex_or_grid_item(index)
+        if crate::layout::WASM_BODY2_FAST {
+            let style = self.style_of(index);
+            if style.has_bfc_style() { return true; }
+            if style.is_out_of_flow() { return false; }
+            let Some(parent) = self.nodes.parent(index) else { return false; };
+            let parent_style = self.style_of(parent);
+            parent_style.is_flex_container() || parent_style.is_grid_container()
+        } else {
+            self.style_of(index).has_bfc_style() || self.is_flex_or_grid_item(index)
+        }
     }
 
 
     /// 可穿透到父级外面的顶边距（自身没有上边框/内边距/文本、且不建 BFC 时）。
     pub(super) fn escaping_top(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
-        let font_size = self.font_size_of(index, font);
+        let font_size = if crate::layout::WASM_BODY2_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
@@ -125,7 +134,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let call_border_x = border_x;
         let call_border_y = border_y;
         let style_value = self.style_of(index);
-        let font_size = self.font_size_of(index, font);
+        let font_size = if crate::layout::WASM_BODY2_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
@@ -134,7 +143,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let chrome_v = padding.vertical() + border.vertical();
 
         let is_cell = style_value.is_table_cell();
-        let width_css = self.length_key(index, "width", containing_width, font_size);
+        let is_flex_container = if crate::layout::WASM_BODY2_FAST { style_value.is_flex_container() } else { self.is_flex_container(index) };
+        let is_table_container = if crate::layout::WASM_BODY2_FAST { style_value.is_table_container() } else { self.is_table_container(index) };
+        let is_grid_container = if crate::layout::WASM_BODY2_FAST { style_value.is_grid_container() } else { self.is_grid_container(index) };
+        let width_css = style_value.length_key("width", containing_width, font_size);
         let mut content_w = match forced {
             Some((value, _)) => value,
             None => match width_css {
@@ -148,35 +160,53 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // min/max-width 也受 box-sizing 影响：border-box 时它包含 padding+border，
         // 直接当内容宽 clamp 会让 `min-width:131px; padding:0 24px` 的按钮宽出 50px。
         let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px });
-        let min_w = shrink(self.length_key(index, "minWidth", containing_width, font_size));
-        let max_w = shrink(self.length_key(index, "maxWidth", containing_width, font_size));
+        let min_w = shrink(style_value.length_key("minWidth", containing_width, font_size));
+        let max_w = shrink(style_value.length_key("maxWidth", containing_width, font_size));
         content_w = clamp_to(content_w, min_w, max_w);
         // 表格 auto 宽是 shrink-to-fit（列自然宽 + 间距），不是填满包含块。
-        if self.is_table_container(index) && width_css.is_none() && forced.is_none() {
+        if is_table_container && width_css.is_none() && forced.is_none() {
             let natural = self.table_natural_width(index, containing_width, font_size);
             let avail = (containing_width - margin.horizontal() - chrome).max(0.0);
             content_w = clamp_to(natural.min(avail).max(0.0), min_w, max_w);
         }
         // 容器尺寸 containment（container-type: size/inline-size）：auto 宽按 0 内容尺寸算
         // （spec §尺寸 containment 不看内容）。显式 width / forced 不受影响。
-        let container_type = self.keyword(index, "containerType", "normal");
-        if (container_type == "size" || container_type == "inline-size") && width_css.is_none() && forced.is_none() {
+        let (container_size, container_strict_size) = if crate::layout::WASM_BODY2_FAST {
+            (style_value.is_size_container(), style_value.is_strict_size_container())
+        } else {
+            let container_type = self.keyword(index, "containerType", "normal");
+            (container_type == "size" || container_type == "inline-size", container_type == "size")
+        };
+        if container_size && width_css.is_none() && forced.is_none() {
             content_w = clamp_to(0.0, min_w, max_w);
         }
         // min/max-height 同样是边框盒语义（CSS 2.1 §10.7）：border-box 时先减掉 padding+border。
         // 直接当内容盒夹会让 `min-height:84px; padding:16px 18px; border:1px` 的卡片高 118
         // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
         let shrink_v = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_v).max(0.0) } else { px });
-        let min_h_raw = self.raw(index, "minHeight");
-        let min_h_css = match self.length_key(index, "minHeight", containing_height, font_size) {
-            // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
-            Some(_) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
-            other => shrink_v(other),
-        };
-        let max_h_raw = self.raw(index, "maxHeight");
-        let max_h_css = match self.length_key(index, "maxHeight", containing_height, font_size) {
-            Some(_) if max_h_raw.contains('%') && containing_height <= 0.0 => None,
-            other => shrink_v(other),
+        let (min_h_css, max_h_css) = if crate::layout::WASM_BODY2_FAST {
+            let min_h = match style_value.length_key("minHeight", containing_height, font_size) {
+                // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
+                Some(_) if containing_height <= 0.0 && style_value.raw("minHeight").contains('%') => None,
+                other => shrink_v(other),
+            };
+            let max_h = match style_value.length_key("maxHeight", containing_height, font_size) {
+                Some(_) if containing_height <= 0.0 && style_value.raw("maxHeight").contains('%') => None,
+                other => shrink_v(other),
+            };
+            (min_h, max_h)
+        } else {
+            let min_h_raw = self.raw(index, "minHeight");
+            let min_h_css = match self.length_key(index, "minHeight", containing_height, font_size) {
+                Some(_) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
+                other => shrink_v(other),
+            };
+            let max_h_raw = self.raw(index, "maxHeight");
+            let max_h_css = match self.length_key(index, "maxHeight", containing_height, font_size) {
+                Some(_) if max_h_raw.contains('%') && containing_height <= 0.0 => None,
+                other => shrink_v(other),
+            };
+            (min_h_css, max_h_css)
         };
 
         // `margin-left/right: auto`：定宽/受限宽块级盒的水平居中（CSS 2.1 §10.3.3）。
@@ -210,10 +240,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if let Some(cache) = self.cache.as_mut() { cache.note_reflow(); }
         }
         // 百分比高度按包含块的内容高度解；包含块高度不确定（auto）时按 CSS 语义退回 auto。
-        let height_raw = self.raw(index, "height");
         let height_css = if ignore_height {
             None
+        } else if crate::layout::WASM_BODY2_FAST {
+            match style_value.length_key("height", containing_height, font_size) {
+                Some(_) if containing_height <= 0.0 && style_value.raw("height").contains('%') => None,
+                other => other,
+            }
         } else {
+            let height_raw = self.raw(index, "height");
             match self.length_key(index, "height", containing_height, font_size) {
                 Some(_) if height_raw.contains('%') && containing_height <= 0.0 => None,
                 other => other,
@@ -237,7 +272,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // <button> 作为网格项会被 stretch 到列宽。不加这个判断，模式卡会先被量成
         // 99.15 宽（46 + 12 + 9.15）并把行高算成 113.5，外层再按它定行高——
         // 打砖块与水果忍者的模式卡都因此高 45px。
-        let inline_level = self.is_inline_start(index);
+        let inline_level = if crate::layout::WASM_BODY2_FAST { style_value.is_inline_start() } else { self.is_inline_start(index) };
         // 收缩到内容宽适用于「行内级」以及「不在 flex/grid 容器里的块级」控件；
         // 被父级 stretch 的项（网格/弹性项）由对齐算宽，不能在这里先量一遍内容宽。
         let shrinkable_control = inline_level || !self.is_stretched_item(index);
@@ -264,15 +299,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     let width = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
                     content_w = clamp_to(
                         width,
-                        self.length_key(index, "minWidth", containing_width, font_size),
-                        self.length_key(index, "maxWidth", containing_width, font_size),
+                        style_value.length_key("minWidth", containing_width, font_size),
+                        style_value.length_key("maxWidth", containing_width, font_size),
                     );
                 }
                 (None, None) => {
                     content_w = clamp_to(
                         intrinsic_w,
-                        self.length_key(index, "minWidth", containing_width, font_size),
-                        self.length_key(index, "maxWidth", containing_width, font_size),
+                        style_value.length_key("minWidth", containing_width, font_size),
+                        style_value.length_key("maxWidth", containing_width, font_size),
                     );
                     replaced_h = Some(intrinsic_h);
                 }
@@ -282,7 +317,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // aspect-ratio：高定算宽、宽定算高、两轴都 auto 时按宽度算高度。
         // 比例作用在**内容盒**上（border-box 的宽高已经在上面折算过了）。
         if replaced_h.is_none() {
-            let ratio_text = self.raw(index, "aspectRatio");
+            let ratio_text = if crate::layout::WASM_BODY2_FAST {
+            if style_value.has_aspect_ratio() { style_value.raw("aspectRatio") } else { "" }
+        } else {
+            self.raw(index, "aspectRatio")
+        };
             if !ratio_text.is_empty() && ratio_text != "auto" {
                 let mut parts = ratio_text.split('/');
                 let rw = parts.next().unwrap_or("").trim().parse::<f32>().unwrap_or(0.0);
@@ -300,8 +339,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     } else if width_auto {
                         content_w = clamp_to(
                             content_h / per_width,
-                            self.length_key(index, "minWidth", containing_width, font_size),
-                            self.length_key(index, "maxWidth", containing_width, font_size),
+                            style_value.length_key("minWidth", containing_width, font_size),
+                            style_value.length_key("maxWidth", containing_width, font_size),
                         );
                     }
                 }
@@ -320,7 +359,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
 
-        let positioned = self.is_positioned(index);
+        let positioned = if crate::layout::WASM_BODY2_FAST { style_value.is_positioned() } else { self.is_positioned(index) };
         let abs_base = [
             border_x + border.left,
             border_y + border.top,
@@ -332,14 +371,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let child_base = if positioned { Some(abs_base) } else { base };
 
         let inline_content = self.has_inline_content(index);
-        let (mut used_h, mut escaped_bottom) = if self.is_flex_container(index) {
+        let (mut used_h, mut escaped_bottom) = if is_flex_container {
             // 只有显式 height / forced 才算“确定高度”；height:auto 时 content_h 可能被
             // min-height 预置成下限，但那不是确定交叉尺寸（row flex 的 line 仍可长大）。
             let height_definite = height_css.is_some() || forced_h.is_some();
             (self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, height_definite), 0.0)
-        } else if self.is_table_container(index) {
+        } else if is_table_container {
             (self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
-        } else if self.is_grid_container(index) {
+        } else if is_grid_container {
             (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if self.multicol_params(index, content_w, font_size).is_some() {
             self.multicol_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
@@ -357,9 +396,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // the inline fallback here would overwrite that layout with an inline
             // flow (e.g. .btn { display:inline-flex; align-items:center } loses both
             // axes and its label lands at the content-box's left/top edge).
-            && !self.is_flex_container(index)
-            && !self.is_grid_container(index)
-            && !self.is_table_container(index)
+            && !is_flex_container
+            && !is_grid_container
+            && !is_table_container
             && (forced_h.is_some() || height_css.is_some())
             && content_h > used_h + 0.01
         {
@@ -381,11 +420,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 Some(value) if border_box => (value - chrome_v).max(0.0),
                 Some(value) => value.max(0.0),
                 // size containment：auto 高的内容尺寸为 0（子盒照常排、溢出可见），min/max 随后仍夹。
-                None if container_type == "size" => 0.0,
+                None if container_strict_size => 0.0,
                 None => used_h.max(text_h).max(0.0),
             };
             // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
-            if let Ok(limit) = self.raw(index, "webkitLineClamp").parse::<f32>() {
+            let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.raw("webkitLineClamp") } else { self.raw(index, "webkitLineClamp") };
+            if let Ok(limit) = line_clamp_raw.parse::<f32>() {
                 if limit > 0.0 {
                     content_h = content_h.min(limit * self.line_height_of(index, font_size));
                 }
