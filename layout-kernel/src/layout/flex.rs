@@ -2,6 +2,73 @@ use super::*;
 use super::intrinsic::text_min_content_width;
 use super::text::can_break_between;
 
+/// flex 对齐关键字分类（fast 路径避免每 item 分配 String）。
+const FLEX_ALIGN_OTHER: u8 = 0;
+const FLEX_ALIGN_STRETCH: u8 = 1;
+const FLEX_ALIGN_BASELINE: u8 = 2;
+const FLEX_ALIGN_CENTER: u8 = 3;
+const FLEX_ALIGN_FLEX_END: u8 = 4;
+const FLEX_ALIGN_END: u8 = 5;
+
+#[inline]
+fn flex_align_kind_of(align: &str) -> u8 {
+    match align {
+        "stretch" => FLEX_ALIGN_STRETCH,
+        "baseline" => FLEX_ALIGN_BASELINE,
+        "center" => FLEX_ALIGN_CENTER,
+        "flex-end" => FLEX_ALIGN_FLEX_END,
+        "end" => FLEX_ALIGN_END,
+        _ => FLEX_ALIGN_OTHER,
+    }
+}
+
+#[inline]
+fn flex_align_is_stretch(align: &str, align_kind: u8) -> bool {
+    if crate::layout::INLINE_BOX_FLEX_FAST { align_kind == FLEX_ALIGN_STRETCH } else { align == "stretch" }
+}
+
+#[inline]
+fn flex_align_is_baseline(align: &str, align_kind: u8) -> bool {
+    if crate::layout::INLINE_BOX_FLEX_FAST { align_kind == FLEX_ALIGN_BASELINE } else { align == "baseline" }
+}
+
+/// 把一段非换行匿名文本单元并入 units（空白折叠/可断点/词拼接语义与原实现一致）。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_anon_unit(
+    units: &mut Vec<AnonUnit>,
+    prev_kept: &mut Option<char>,
+    text_offset: usize,
+    start_local: usize,
+    end_local: usize,
+    ch: char,
+    advance: f32,
+    space: bool,
+) {
+    let breakable = match *prev_kept {
+        Some(previous) => can_break_between(previous, ch),
+        None => false,
+    };
+    let abs_start = text_offset + start_local;
+    let abs_end = text_offset + end_local;
+    let last_is_word = units.last().map(|unit| !unit.space && !unit.force_break).unwrap_or(false);
+    if space {
+        if last_is_word {
+            units.push(AnonUnit { start: abs_start, end: abs_end, width: advance, space: true, force_break: false });
+        }
+    } else if let Some(last) = units.last_mut() {
+        if last.space || last.force_break || breakable {
+            units.push(AnonUnit { start: abs_start, end: abs_end, width: advance, space: false, force_break: false });
+        } else {
+            last.end = abs_end;
+            last.width += advance;
+        }
+    } else {
+        units.push(AnonUnit { start: abs_start, end: abs_end, width: advance, space: false, force_break: false });
+    }
+    *prev_kept = Some(ch);
+}
+
 
 /// flex 匿名文本 item 的文本源：trim 后的字符区间、行高与首基线偏移。
 #[derive(Clone, Copy)]
@@ -46,67 +113,88 @@ fn wrap_anon_lines(anon: &AnonText, max_width: f32, nowrap: bool, preserve: bool
     let (Some(text), Some(advances)) = (anon.text, anon.advances) else {
         return vec![single];
     };
-    let chars: Vec<char> = text.chars().collect();
-    if anon.trim_end <= anon.trim_start || chars.is_empty() || advances.is_empty() {
+    if anon.trim_end <= anon.trim_start || text.is_empty() || advances.is_empty() {
         return Vec::new();
     }
     let mut units: Vec<AnonUnit> = Vec::new();
     let mut prev_kept: Option<char> = None;
-    let mut i = anon.trim_start;
-    while i < anon.trim_end {
-        let ch = chars.get(i).copied().unwrap_or(' ');
-        if ch == '\r' {
-            i += 1;
-            continue;
-        }
-        let advance = advances.get(i).copied().unwrap_or(0.0).max(0.0);
-        let start_local = i;
-        let space = ch.is_whitespace();
-        if preserve && ch == '\n' {
-            units.push(AnonUnit {
-                start: anon.text_offset + start_local,
-                end: anon.text_offset + start_local,
-                width: 0.0,
-                space: false,
-                force_break: true,
-            });
-            prev_kept = None;
-            i += 1;
-            continue;
-        }
-        let mut end_local = i + 1;
-        if space && !preserve {
-            while end_local < anon.trim_end {
-                let next = chars.get(end_local).copied().unwrap_or(' ');
-                if !next.is_whitespace() || next == '\r' {
-                    break;
+    if crate::layout::INLINE_BOX_FLEX_FAST {
+        let mut iter = text
+            .chars()
+            .enumerate()
+            .skip(anon.trim_start)
+            .take_while(|&(idx, _)| idx < anon.trim_end)
+            .peekable();
+        while let Some((i, ch)) = iter.next() {
+            if ch == '\r' {
+                continue;
+            }
+            let advance = advances.get(i).copied().unwrap_or(0.0).max(0.0);
+            let start_local = i;
+            let space = ch.is_whitespace();
+            if preserve && ch == '\n' {
+                units.push(AnonUnit {
+                    start: anon.text_offset + start_local,
+                    end: anon.text_offset + start_local,
+                    width: 0.0,
+                    space: false,
+                    force_break: true,
+                });
+                prev_kept = None;
+                continue;
+            }
+            let mut end_local = i + 1;
+            if space && !preserve {
+                while let Some(&(next_idx, next)) = iter.peek() {
+                    if !next.is_whitespace() || next == '\r' {
+                        break;
+                    }
+                    iter.next();
+                    end_local = next_idx + 1;
                 }
-                end_local += 1;
             }
+            push_anon_unit(&mut units, &mut prev_kept, anon.text_offset, start_local, end_local, ch, advance, space);
         }
-        i = end_local;
-        let breakable = match prev_kept {
-            Some(previous) => can_break_between(previous, ch),
-            None => false,
-        };
-        let abs_start = anon.text_offset + start_local;
-        let abs_end = anon.text_offset + end_local;
-        let last_is_word = units.last().map(|unit| !unit.space && !unit.force_break).unwrap_or(false);
-        if space {
-            if last_is_word {
-                units.push(AnonUnit { start: abs_start, end: abs_end, width: advance, space: true, force_break: false });
-            }
-        } else if let Some(last) = units.last_mut() {
-            if last.space || last.force_break || breakable {
-                units.push(AnonUnit { start: abs_start, end: abs_end, width: advance, space: false, force_break: false });
-            } else {
-                last.end = abs_end;
-                last.width += advance;
-            }
-        } else {
-            units.push(AnonUnit { start: abs_start, end: abs_end, width: advance, space: false, force_break: false });
+    } else {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            return Vec::new();
         }
-        prev_kept = Some(ch);
+        let mut i = anon.trim_start;
+        while i < anon.trim_end {
+            let ch = chars.get(i).copied().unwrap_or(' ');
+            if ch == '\r' {
+                i += 1;
+                continue;
+            }
+            let advance = advances.get(i).copied().unwrap_or(0.0).max(0.0);
+            let start_local = i;
+            let space = ch.is_whitespace();
+            if preserve && ch == '\n' {
+                units.push(AnonUnit {
+                    start: anon.text_offset + start_local,
+                    end: anon.text_offset + start_local,
+                    width: 0.0,
+                    space: false,
+                    force_break: true,
+                });
+                prev_kept = None;
+                i += 1;
+                continue;
+            }
+            let mut end_local = i + 1;
+            if space && !preserve {
+                while end_local < anon.trim_end {
+                    let next = chars.get(end_local).copied().unwrap_or(' ');
+                    if !next.is_whitespace() || next == '\r' {
+                        break;
+                    }
+                    end_local += 1;
+                }
+            }
+            i = end_local;
+            push_anon_unit(&mut units, &mut prev_kept, anon.text_offset, start_local, end_local, ch, advance, space);
+        }
     }
     let limit = max_width.max(0.0);
     let mut lines: Vec<AnonLine> = Vec::new();
@@ -178,7 +266,7 @@ pub(super) fn flex_content_min_width<'a, S: LayoutSource<'a>>(engine: &Engine<'a
         let kid_padding = engine.padding_edges(kid, &kid_style, containing_width, kid_font);
         let kid_border = engine.border_edges(kid, &kid_style, containing_width, kid_font);
         let chrome = kid_padding.horizontal() + kid_border.horizontal();
-        let border_box = engine.keyword(kid, "boxSizing", "content-box") == "border-box";
+        let border_box = kid_style.is_border_box();
         let outer = match engine.length_key(kid, "width", containing_width, kid_font) {
             Some(value) => if border_box { value.max(0.0) } else { value.max(0.0) + chrome },
             None => {
@@ -197,7 +285,7 @@ pub(super) fn flex_content_min_width<'a, S: LayoutSource<'a>>(engine: &Engine<'a
 
 /// flex item 主轴的有效最小值：显式 min-width/min-height 优先，缺省（auto）回落到自动最小值。
 pub(super) fn flex_min_main<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, auto_min: f32) -> f32 {
-    let border_box = engine.keyword(index, "boxSizing", "content-box") == "border-box";
+    let border_box = engine.style_of(index).is_border_box();
     let (min_key, _) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
     let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
     shrink(engine.length_key(index, min_key, basis, font)).unwrap_or(auto_min)
@@ -206,7 +294,7 @@ pub(super) fn flex_min_main<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, ind
 /// flex item 的主轴尺寸按 min/max 夹一遍（box-sizing 语义与 layout_box 一致：
 /// border-box 时 min/max 含 padding+border）。
 pub(super) fn clamp_main_size<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, index: usize, row_axis: bool, chrome_main: f32, basis: f32, font: f32, main: f32, auto_min: f32) -> f32 {
-    let border_box = engine.keyword(index, "boxSizing", "content-box") == "border-box";
+    let border_box = engine.style_of(index).is_border_box();
     let (_, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
     let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
     let min = Some(flex_min_main(engine, index, row_axis, chrome_main, basis, font, auto_min));
@@ -277,22 +365,19 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let anon_preserve = white_space.contains("pre");
         let anon_nowrap = white_space.contains("nowrap") || white_space == "pre";
         let rtl = self.keyword(index, "direction", "ltr") == "rtl";
-        let text_align_owned: String;
-        let text_align: &str = if crate::layout::LAYOUT_TRIM_FAST {
-            match self.keyword(index, "textAlign", "start") {
-                "start" => if rtl { "right" } else { "left" },
-                "end" => if rtl { "left" } else { "right" },
-                "-webkit-center" => "center",
-                other => other,
-            }
+        let text_align_kind: u8 = if crate::layout::INLINE_BOX_FLEX_FAST {
+            self.style_of(index).text_align_kind()
         } else {
-            text_align_owned = match self.keyword(index, "textAlign", "start") {
-                "start" => if rtl { "right" } else { "left" },
-                "end" => if rtl { "left" } else { "right" },
-                "-webkit-center" => "center",
-                other => other,
-            }.to_string();
-            text_align_owned.as_str()
+            match self.keyword(index, "textAlign", "start") {
+                "start" => if rtl { 1 } else { 0 },
+                "end" => if rtl { 0 } else { 1 },
+                "-webkit-center" => 2,
+                other => match other {
+                    "center" => 2,
+                    "right" | "end" => 1,
+                    _ => 0,
+                },
+            }
         };
 
         struct Item<'a> {
@@ -310,6 +395,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             cross_trail: f32,
             cross_css: Option<f32>,
             align: String,
+            align_kind: u8,
             chrome_main: f32,
             /// 交叉轴上的内边距 + 边框：行高与对齐按**边框盒**算，强制尺寸按内容盒传。
             chrome_cross: f32,
@@ -336,8 +422,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             auto_min: f32,
             span: Option<AnonText<'a>>,
         }
-        let mut raw: Vec<Raw> = Vec::new();
         let entries = self.inline_of(index);
+        let raw_cap = if crate::layout::INLINE_BOX_FLEX_FAST {
+            if !entries.is_empty() { entries.len() } else { self.nodes.children(index).len() }
+        } else { 0 };
+        let mut raw: Vec<Raw> = if raw_cap > 0 { Vec::with_capacity(raw_cap) } else { Vec::new() };
         if !entries.is_empty() {
             for entry in entries {
                 match entry {
@@ -363,7 +452,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         let advances_ref = advances.as_deref();
                         let mut trimmed_start = 0usize;
                         let mut trimmed_end = count;
-                        if let Some(value) = text_ref {
+                        if crate::layout::INLINE_BOX_FLEX_FAST {
+                            if let Some(value) = text_ref {
+                                let total = value.chars().count();
+                                let leading = value.chars().take_while(|ch| ch.is_whitespace()).count();
+                                let trailing = value.chars().rev().take_while(|ch| ch.is_whitespace()).count();
+                                trimmed_start = leading.min(total);
+                                trimmed_end = (total - trailing).max(trimmed_start);
+                            }
+                        } else if let Some(value) = text_ref {
                             let chars: Vec<char> = value.chars().collect();
                             while trimmed_start < chars.len() && chars[trimmed_start].is_whitespace() { trimmed_start += 1; }
                             while trimmed_end > trimmed_start && chars[trimmed_end - 1].is_whitespace() { trimmed_end -= 1; }
@@ -411,7 +508,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         raw.sort_by(|left, right| left.order.partial_cmp(&right.order).unwrap_or(std::cmp::Ordering::Equal));
 
-        let mut items: Vec<Item<'a>> = Vec::new();
+        let raw_len = raw.len();
+        let mut items: Vec<Item<'a>> = if crate::layout::INLINE_BOX_FLEX_FAST && raw_len > 0 { Vec::with_capacity(raw_len) } else { Vec::new() };
         for entry in raw {
             let kid = match entry.node {
                 None => {
@@ -451,7 +549,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         cross_lead: 0.0,
                         cross_trail: 0.0,
                         cross_css,
-                        align: align_items.to_string(),
+                        align: if crate::layout::INLINE_BOX_FLEX_FAST { String::new() } else { align_items.to_string() },
+                        align_kind: flex_align_kind_of(align_items),
                         chrome_main: 0.0,
                         chrome_cross: 0.0,
                         span,
@@ -469,10 +568,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // margin:auto 在主轴上要先于 justify-content 吸收剩余空间（CSS Flexbox §9.5），
             // 不能靠 layout_box 里那条**块级**居中规则——那是按整行宽减自身宽算的，
             // 会把 .progress-note 推到行外 122px。
-            let auto_left = self.raw(kid, "marginLeft") == "auto";
-            let auto_right = self.raw(kid, "marginRight") == "auto";
-            let auto_top = self.raw(kid, "marginTop") == "auto";
-            let auto_bottom = self.raw(kid, "marginBottom") == "auto";
+            let auto_left = kid_style.margin_left_auto();
+            let auto_right = kid_style.margin_right_auto();
+            let auto_top = kid_style.margin_top_auto();
+            let auto_bottom = kid_style.margin_bottom_auto();
             let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
             let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
             let grow = self.resolved_px_key(kid, "flexGrow", 0.0, kid_font);
@@ -489,7 +588,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let cross_raw = if row_axis { self.raw(kid, "height") } else { self.raw(kid, "width") };
             let mut cross_css = if cross_raw.trim() == "auto" { None } else { style::resolved(&cross_raw, if cross_extent > 0.0 { cross_extent } else { cw }, kid_font, kid_ch) };
             if let Some(value) = cross_css {
-                if self.keyword(kid, "boxSizing", "content-box") == "border-box" {
+                if kid_style.is_border_box() {
                     let chrome_cross = if row_axis {
                         kid_padding.vertical() + kid_border.vertical()
                     } else {
@@ -502,7 +601,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if align == "flow-end" { align = "flex-end"; }
             if align == "flow-start" { align = "flex-start"; }
             if align == "auto" || align == "normal" { align = align_items; }
-            let box_sizing = self.keyword(kid, "boxSizing", "content-box");
+            let border_box = kid_style.is_border_box();
             let chrome_main = if row_axis {
                 kid_padding.horizontal() + kid_border.horizontal()
             } else {
@@ -515,7 +614,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             let mut main = basis.or(size_css).unwrap_or(-1.0);
             let auto_main = main < 0.0;
-            if main >= 0.0 && box_sizing == "border-box" {
+            if main >= 0.0 && border_box {
                 main = (main - chrome_main).max(0.0);
             }
             // CSS Flexbox §4.5 自动最小主轴尺寸：
@@ -524,19 +623,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             //   360 溢出的子块把 min-content 顶到 360、再被 width:320 夹回 320，于是拒收缩。
             let mut auto_min = 0.0f32;
             if row_axis {
-                let overflow_x = kid_style.raw("overflowX");
-                let overflow_main = if overflow_x.trim().is_empty() { kid_style.raw("overflow") } else { overflow_x };
-                let overflow_token = overflow_main.split_whitespace().next().unwrap_or("visible");
-                let overflow_visible = overflow_token.is_empty() || overflow_token == "visible";
+                let overflow_visible = kid_style.overflow_visible_axis(true);
                 if overflow_visible {
                     let mut content_min = self.min_content_width(kid, cw, kid_font);
                     if let Some(max_css) = self.length_key(kid, "maxWidth", cw, kid_font) {
-                        let max_content = if box_sizing == "border-box" { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
+                        let max_content = if border_box { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
                         content_min = content_min.min(max_content);
                     }
                     auto_min = match size_css {
                         Some(spec_css) => {
-                            let spec_content = if box_sizing == "border-box" { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
+                            let spec_content = if border_box { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
                             spec_content.min(content_min).max(0.0)
                         }
                         None => content_min.max(0.0),
@@ -555,7 +651,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 cross_lead: if row_axis { kid_margin.top } else { kid_margin.left },
                 cross_trail: if row_axis { kid_margin.bottom } else { kid_margin.right },
                 cross_css,
-                align: align.to_string(),
+                align: if crate::layout::INLINE_BOX_FLEX_FAST { String::new() } else { align.to_string() },
+                align_kind: flex_align_kind_of(align),
                 chrome_main,
                 chrome_cross,
                 margin_auto_lead: if row_axis { auto_left } else { auto_top },
@@ -594,10 +691,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let kid = match items[slot].node { Some(value) => value, None => continue };
                 let kid_style = self.style_of(kid);
                 let kid_font = self.font_size_of(kid, font_size);
-                let overflow_y = kid_style.raw("overflowY");
-                let overflow_main = if overflow_y.trim().is_empty() { kid_style.raw("overflow") } else { overflow_y };
-                let overflow_token = overflow_main.split_whitespace().next().unwrap_or("visible");
-                let overflow_visible = overflow_token.is_empty() || overflow_token == "visible";
+                let overflow_visible = kid_style.overflow_visible_axis(false);
                 if !overflow_visible {
                     items[slot].auto_min = 0.0;
                     continue;
@@ -605,12 +699,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
                 let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
                 let chrome_main = kid_padding.vertical() + kid_border.vertical();
-                let box_sizing = self.keyword(kid, "boxSizing", "content-box");
+                let border_box = kid_style.is_border_box();
                 let height_basis = if ch > 0.0 { ch } else { 0.0 };
                 let height_css = self.length_key(kid, "height", height_basis, kid_font);
                 let cross_css = items[slot].cross_css;
                 let cross_auto = items[slot].margin_auto_cross_lead || items[slot].margin_auto_cross_trail;
-                let stretch_width = items[slot].align == "stretch" && cross_css.is_none() && !cross_auto;
+                let stretch_width = flex_align_is_stretch(&items[slot].align, items[slot].align_kind) && cross_css.is_none() && !cross_auto;
                 let mut forced_width = cross_css;
                 if !stretch_width && forced_width.is_none() {
                     let fit = self.intrinsic_width(kid, cw, kid_font);
@@ -624,12 +718,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     self.min_content_height(kid, cw, ch, kid_font, forced_width)
                 };
                 if let Some(max_css) = self.length_key(kid, "maxHeight", height_basis, kid_font) {
-                    let max_content = if box_sizing == "border-box" { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
+                    let max_content = if border_box { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
                     content_min = content_min.min(max_content);
                 }
                 items[slot].auto_min = match height_css {
                     Some(spec_css) => {
-                        let spec_content = if box_sizing == "border-box" { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
+                        let spec_content = if border_box { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
                         spec_content.min(content_min).max(0.0)
                     }
                     None => content_min.max(0.0),
@@ -656,7 +750,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             let basis = if row_axis { cw } else { ch };
             if items[slot].grow > 0.0 {
-                let border_box = self.keyword(kid, "boxSizing", "content-box") == "border-box";
+                let border_box = kid_style.is_border_box();
                 let (_, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
                 let max = self.length_key(kid, max_key, basis, kid_font)
                     .map(|px| if border_box { (px - chrome_main).max(0.0) } else { px.max(0.0) });
@@ -668,8 +762,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // 分行。
         let limit = if main_extent > 0.0 { main_extent } else { f32::INFINITY };
-        let mut lines: Vec<Vec<usize>> = Vec::new();
-        let mut current: Vec<usize> = Vec::new();
+        let mut lines: Vec<Vec<usize>> = if crate::layout::INLINE_BOX_FLEX_FAST {
+            Vec::with_capacity(if wrap { 2 } else { 1 })
+        } else {
+            Vec::new()
+        };
+        let mut current: Vec<usize> = if crate::layout::INLINE_BOX_FLEX_FAST && items.len() > 0 {
+            Vec::with_capacity(items.len())
+        } else {
+            Vec::new()
+        };
         let mut used = 0.0f32;
         for slot in 0..items.len() {
             let outer = items[slot].main + items[slot].main_lead + items[slot].main_trail + items[slot].chrome_main;
@@ -818,7 +920,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 // 行高与对齐按边框盒：content 尺寸 + 交叉轴 chrome。
                 let outer_cross = value + item.cross_lead + item.cross_trail + item.chrome_cross;
                 natural[*slot] = outer_cross;
-                if row_axis && item.align == "baseline" {
+                if row_axis && flex_align_is_baseline(&item.align, item.align_kind) {
                     // 无可用基线时按**边框盒底**合成：ascent 到外边距盒顶 = margin-top + 边框盒高，
                     // 剩余 cross_trail（margin-bottom）落到 descent（Chrome 实测空项/clip 包底）。
                     let synth_ascent = outer_cross - item.cross_trail;
@@ -850,7 +952,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if row_axis {
                 for slot in line {
                     let item = &items[*slot];
-                    if item.align != "baseline" { continue; }
+                    if !flex_align_is_baseline(&item.align, item.align_kind) { continue; }
                     has_baseline = true;
                     let ascent = baselines[*slot];
                     let descent = (natural[*slot] - ascent).max(0.0);
@@ -926,7 +1028,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let cross_auto_trail = item.margin_auto_cross_trail;
                 let cross_auto = cross_auto_lead || cross_auto_trail;
                 let outer_cross = line_cross - item.cross_lead - item.cross_trail - item.chrome_cross;
-                let cross_used = if item.align == "stretch" && item.cross_css.is_none() && !cross_auto {
+                let cross_used = if flex_align_is_stretch(&item.align, item.align_kind) && item.cross_css.is_none() && !cross_auto {
                     outer_cross.max(0.0)
                 } else {
                     (natural[*slot] - item.cross_lead - item.cross_trail - item.chrome_cross).max(0.0)
@@ -939,11 +1041,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     else if cross_auto_lead { free }
                     else { 0.0 }
                 } else {
-                    match item.align.as_str() {
-                        "center" => (line_cross - outer) / 2.0,
-                        "flex-end" | "end" => line_cross - outer,
-                        "baseline" if row_axis && has_baseline => baseline_ascent - baselines[*slot],
-                        _ => 0.0,
+                    if crate::layout::INLINE_BOX_FLEX_FAST {
+                        match item.align_kind {
+                            FLEX_ALIGN_CENTER => (line_cross - outer) / 2.0,
+                            FLEX_ALIGN_FLEX_END | FLEX_ALIGN_END => line_cross - outer,
+                            FLEX_ALIGN_BASELINE if row_axis && has_baseline => baseline_ascent - baselines[*slot],
+                            _ => 0.0,
+                        }
+                    } else {
+                        match item.align.as_str() {
+                            "center" => (line_cross - outer) / 2.0,
+                            "flex-end" | "end" => line_cross - outer,
+                            "baseline" if row_axis && has_baseline => baseline_ascent - baselines[*slot],
+                            _ => 0.0,
+                        }
                     }
                 };
                 let main_pos = main_cursor + item.main_lead;
@@ -959,9 +1070,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     if let Some(anon) = item.span {
                         let item_width = if row_axis { item.main } else { cross_used };
                         let align_offset = |line_width: f32| -> f32 {
-                            match text_align {
-                                "center" => ((item_width - line_width) / 2.0).max(0.0),
-                                "right" | "end" => (item_width - line_width).max(0.0),
+                            match text_align_kind {
+                                2 => ((item_width - line_width) / 2.0).max(0.0),
+                                1 => (item_width - line_width).max(0.0),
                                 _ => 0.0,
                             }
                         };
