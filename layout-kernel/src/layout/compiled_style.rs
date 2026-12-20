@@ -908,6 +908,13 @@ const LF_MARGIN_BOTTOM_AUTO: u32 = 1 << 14;
 const LF_MARGIN_LEFT_AUTO: u32 = 1 << 15;
 const LF_OVERFLOW_X_VISIBLE: u32 = 1 << 16;
 const LF_OVERFLOW_Y_VISIBLE: u32 = 1 << 17;
+const LF_DISPLAY_INLINE_EXACT: u32 = 1 << 18;
+const LF_WHITE_SPACE_PRE: u32 = 1 << 19;
+const LF_WHITE_SPACE_NOWRAP: u32 = 1 << 20;
+const LF_RTL: u32 = 1 << 21;
+const LF_CONTAINER_SIZE_INLINE: u32 = 1 << 22;
+const LF_CONTAINER_STRICT_SIZE: u32 = 1 << 23;
+const LF_HAS_ASPECT_RATIO: u32 = 1 << 24;
 
 #[inline]
 fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
@@ -1115,6 +1122,16 @@ impl CompiledStyle {
         let overflow = self.raw("overflow");
         if overflow_axis_visible_raw(self.raw("overflowX"), overflow) { flags |= LF_OVERFLOW_X_VISIBLE; }
         if overflow_axis_visible_raw(self.raw("overflowY"), overflow) { flags |= LF_OVERFLOW_Y_VISIBLE; }
+        if display == "inline" { flags |= LF_DISPLAY_INLINE_EXACT; }
+        let white_space = self.keyword("whiteSpace", "normal");
+        if white_space.contains("pre") { flags |= LF_WHITE_SPACE_PRE; }
+        if white_space.contains("nowrap") || white_space == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
+        if self.keyword("direction", "ltr") == "rtl" { flags |= LF_RTL; }
+        let container_type = self.keyword("containerType", "normal");
+        if container_type == "size" || container_type == "inline-size" { flags |= LF_CONTAINER_SIZE_INLINE; }
+        if container_type == "size" { flags |= LF_CONTAINER_STRICT_SIZE; }
+        let aspect_ratio = self.raw("aspectRatio");
+        if !aspect_ratio.is_empty() && aspect_ratio != "auto" { flags |= LF_HAS_ASPECT_RATIO; }
         flags
     }
 
@@ -1245,6 +1262,43 @@ impl CompiledStyle {
             overflow_axis_visible_raw(self.raw("overflowX"), self.raw("overflow"))
         } else {
             overflow_axis_visible_raw(self.raw("overflowY"), self.raw("overflow"))
+        }
+    }
+    pub(super) fn is_display_inline_exact(&self) -> bool {
+        if crate::layout::WASM_BODY2_FAST { (self.layout_flags & LF_DISPLAY_INLINE_EXACT) != 0 } else { self.display() == "inline" }
+    }
+    pub(super) fn white_space_flags(&self) -> (bool, bool) {
+        if crate::layout::WASM_BODY2_FAST {
+            ((self.layout_flags & LF_WHITE_SPACE_PRE) != 0, (self.layout_flags & LF_WHITE_SPACE_NOWRAP) != 0)
+        } else {
+            let white_space = self.keyword("whiteSpace", "normal");
+            (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
+        }
+    }
+    pub(super) fn is_rtl(&self) -> bool {
+        if crate::layout::WASM_BODY2_FAST { (self.layout_flags & LF_RTL) != 0 } else { self.keyword("direction", "ltr") == "rtl" }
+    }
+    pub(super) fn is_size_container(&self) -> bool {
+        if crate::layout::WASM_BODY2_FAST {
+            (self.layout_flags & LF_CONTAINER_SIZE_INLINE) != 0
+        } else {
+            let container_type = self.keyword("containerType", "normal");
+            container_type == "size" || container_type == "inline-size"
+        }
+    }
+    pub(super) fn is_strict_size_container(&self) -> bool {
+        if crate::layout::WASM_BODY2_FAST {
+            (self.layout_flags & LF_CONTAINER_STRICT_SIZE) != 0
+        } else {
+            self.keyword("containerType", "normal") == "size"
+        }
+    }
+    pub(super) fn has_aspect_ratio(&self) -> bool {
+        if crate::layout::WASM_BODY2_FAST {
+            (self.layout_flags & LF_HAS_ASPECT_RATIO) != 0
+        } else {
+            let raw = self.raw("aspectRatio");
+            !raw.is_empty() && raw != "auto"
         }
     }
     #[cfg(test)]
@@ -1473,6 +1527,57 @@ mod tests {
             assert_eq!(style.overflow_visible_axis(false), y_visible, "{value}");
             assert_eq!((flags & LF_OVERFLOW_X_VISIBLE) != 0, x_visible, "{value}");
             assert_eq!((flags & LF_OVERFLOW_Y_VISIBLE) != 0, y_visible, "{value}");
+        }
+    }
+
+    #[test]
+    fn layout_flags_body2_predicates_match_baseline() {
+        let cases = [
+            serde_json::json!({}),
+            serde_json::json!({ "display": "inline" }),
+            serde_json::json!({ "display": "inline-block" }),
+            serde_json::json!({ "display": "block" }),
+            serde_json::json!({ "whiteSpace": "normal" }),
+            serde_json::json!({ "whiteSpace": "pre" }),
+            serde_json::json!({ "whiteSpace": "pre-wrap" }),
+            serde_json::json!({ "whiteSpace": "nowrap" }),
+            serde_json::json!({ "whiteSpace": "pre-line" }),
+            serde_json::json!({ "direction": "ltr" }),
+            serde_json::json!({ "direction": "rtl" }),
+            serde_json::json!({ "containerType": "size" }),
+            serde_json::json!({ "containerType": "inline-size" }),
+            serde_json::json!({ "containerType": "normal" }),
+            serde_json::json!({ "aspectRatio": "16 / 9" }),
+            serde_json::json!({ "aspectRatio": "auto" }),
+            serde_json::json!({ "aspectRatio": "" }),
+            serde_json::json!({ "aspectRatio": "1" }),
+        ];
+        for value in cases {
+            let style = style(value.clone());
+            let flags = style.layout_flags_for_test();
+            let display_inline = style.display() == "inline";
+            let white_space = style.keyword("whiteSpace", "normal");
+            let preserve = white_space.contains("pre");
+            let nowrap = white_space.contains("nowrap") || white_space == "pre";
+            let rtl = style.keyword("direction", "ltr") == "rtl";
+            let container_type = style.keyword("containerType", "normal");
+            let size_any = container_type == "size" || container_type == "inline-size";
+            let size_strict = container_type == "size";
+            let aspect = style.raw("aspectRatio");
+            let has_aspect = !aspect.is_empty() && aspect != "auto";
+            assert_eq!(style.is_display_inline_exact(), display_inline, "{value}");
+            assert_eq!((flags & LF_DISPLAY_INLINE_EXACT) != 0, display_inline, "{value}");
+            assert_eq!(style.white_space_flags(), (preserve, nowrap), "{value}");
+            assert_eq!((flags & LF_WHITE_SPACE_PRE) != 0, preserve, "{value}");
+            assert_eq!((flags & LF_WHITE_SPACE_NOWRAP) != 0, nowrap, "{value}");
+            assert_eq!(style.is_rtl(), rtl, "{value}");
+            assert_eq!((flags & LF_RTL) != 0, rtl, "{value}");
+            assert_eq!(style.is_size_container(), size_any, "{value}");
+            assert_eq!((flags & LF_CONTAINER_SIZE_INLINE) != 0, size_any, "{value}");
+            assert_eq!(style.is_strict_size_container(), size_strict, "{value}");
+            assert_eq!((flags & LF_CONTAINER_STRICT_SIZE) != 0, size_strict, "{value}");
+            assert_eq!(style.has_aspect_ratio(), has_aspect, "{value}");
+            assert_eq!((flags & LF_HAS_ASPECT_RATIO) != 0, has_aspect, "{value}");
         }
     }
 }
