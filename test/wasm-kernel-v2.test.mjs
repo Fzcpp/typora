@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -3327,4 +3328,339 @@ test('Stage V R5 状态错误码直断言：Delta 与同帧 Full 重试均 statu
 
 test('Stage V 守卫：JS typed style schema rev 与 Rust 双端口径一致', () => {
   assert.equal(STYLE_SCHEMA_REV, 2, 'STYLE_SCHEMA_REV 与 Rust v2::STYLE_SCHEMA_REV/TEMPLATE_STYLE_SCHEMA_REV 同步');
+});
+
+describe('StageV V3a 布局开关矩阵', () => {
+  const SEVEN_SWITCHES = [
+    ['J2', '__typoraDisableBundleEncodeReuse', 1],
+    ['J3', '__typoraDisableNewNodeStyleSigCache', 2],
+    ['A1', '__typoraDisableStyleSigLastHit', 4],
+    ['A2', '__typoraDisableNewTextBundleBuildCache', 8],
+    ['E1', '__typoraDisableByteWriterPrealloc', 16],
+    ['E2', '__typoraDisableByteWriterFastPath', 32],
+    ['E3', '__typoraDisableStyleEncodeCache', 64],
+  ];
+  const V3A_VP_BASE = { width: 390, height: 844 };
+  const V3A_VP_NEXT = { width: 420, height: 844 };
+  const V3A_STEPS = [
+    { kind: 'text', target: 'label', text: '文本😀长-0123456789' },
+    { kind: 'style', target: 'num', patch: { marginTop: '3px', paddingLeft: '2px' } },
+    { kind: 'add', index: 0, text: 'ADD0😀', style: { fontSize: '13px', lineHeight: '18px', color: 'green' } },
+    { kind: 'style', target: 'label', patch: { color: 'rgb(240, 10, 20)', opacity: '0.6' } },
+    { kind: 'resize', viewport: V3A_VP_NEXT },
+    { kind: 'text', target: 'num', text: 'x'.repeat(140) },
+    { kind: 'add', index: 1, text: '', style: { fontSize: '15px', lineHeight: '20px', color: 'purple' } },
+    { kind: 'reorder' },
+    { kind: 'reset' },
+    { kind: 'style', target: 'num', patch: { fontSize: '17px', lineHeight: '23px', letterSpacing: '0.5px' } },
+    { kind: 'text', target: 'label', text: 'LINE-😀-中文' },
+  ];
+  function clearSevenSwitches() {
+    for (const [, name] of SEVEN_SWITCHES) delete globalThis[name];
+  }
+  function setSevenSwitches(mask) {
+    for (const [, name, bit] of SEVEN_SWITCHES) {
+      if (mask & bit) globalThis[name] = true;
+      else delete globalThis[name];
+    }
+  }
+  function buildV3aMatrixTree() {
+    const tree = buildHudTree();
+    for (let index = 0; index < 6; index += 1) {
+      const item = el('div', { fontSize: (12 + (index % 4)) + 'px', lineHeight: '20px', color: index % 2 ? 'red' : 'blue', padding: '2px' }, [], textOf('DUP' + (index % 2)));
+      tree.hud.children.push(item);
+    }
+    return tree;
+  }
+  function applyV3aStep(tree, step) {
+    if (step.kind === 'text') {
+      const node = step.target === 'label' ? tree.labelText : tree.numText;
+      node.text = step.text;
+      node.textContent = step.text;
+    } else if (step.kind === 'style') {
+      const node = step.target === 'label' ? tree.label : tree.num;
+      node.style = { ...node.style, ...step.patch };
+    } else if (step.kind === 'add') {
+      const item = el('div', step.style, [], textOf(step.text));
+      if (step.index === 0) tree.hud.children.unshift(item);
+      else if (step.index === 1) tree.hud.children.splice(1, 0, item);
+      else tree.hud.children.push(item);
+    } else if (step.kind === 'reorder') {
+      tree.hud.children.reverse();
+    }
+  }
+  async function runV3aMask(mask) {
+    resetGlobals();
+    setSevenSwitches(mask);
+    globalThis.__typoraKernelV2OpsPrepDeep = true;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: wasm.memory,
+      alloc: (...args) => wasm.alloc(...args),
+      result_ptr: () => wasm.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(wasm.memory.buffer, pointer, length));
+        const outLen = wasm.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(wasm.memory.buffer, wasm.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(V3A_VP_BASE), metricsRev: 7 });
+    const kernel = createWasmKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const tree = buildV3aMatrixTree();
+    let viewport = V3A_VP_BASE;
+    const details = [];
+    const d0 = {};
+    details.push(d0);
+    kernel.layout({ ...buildRequest(tree.body, viewport, measureOptions), tree: 'v3a_matrix' }, d0);
+    for (const step of V3A_STEPS) {
+      if (step.kind === 'resize') viewport = step.viewport;
+      else if (step.kind !== 'reset') applyV3aStep(tree, step);
+      const request = buildRequest(tree.body, viewport, measureOptions);
+      const detail = {};
+      details.push(detail);
+      if (step.kind === 'reset') kernel.layoutDelta({ tree: 'v3a_matrix', viewport, reset: true, remove: [], upsert: request.nodes }, detail);
+      else kernel.layoutDelta({ tree: 'v3a_matrix', viewport, reset: false, remove: [], upsert: request.nodes }, detail);
+    }
+    const aggregate = {};
+    for (const detail of details) {
+      for (const [key, value] of Object.entries(detail)) {
+        if (typeof value === 'number' && !key.endsWith('Ms')) aggregate[key] = (aggregate[key] || 0) + value;
+      }
+    }
+    return { frames, aggregate };
+  }
+  function wireDigest(frames) {
+    const inputHash = createHash('sha256');
+    const outputHash = createHash('sha256');
+    let inputBytes = 0;
+    let outputBytes = 0;
+    for (const frame of frames) {
+      inputHash.update(frame.input);
+      outputHash.update(frame.output);
+      inputBytes += frame.input.length;
+      outputBytes += frame.output.length;
+    }
+    return {
+      frameCount: frames.length,
+      inputBytes,
+      outputBytes,
+      inputSha256: inputHash.digest('hex'),
+      outputSha256: outputHash.digest('hex'),
+    };
+  }
+  test('七开关逐一与 128 全组合：wire 逐字节一致且关态计数回基线口径', async () => {
+    try {
+      const results = [];
+      for (let mask = 0; mask < 128; mask += 1) results.push(await runV3aMask(mask));
+      const reference = results[0];
+      const allOff = results[127];
+      const referenceAggregate = reference.aggregate;
+      const allOffAggregate = allOff.aggregate;
+      assert.equal(reference.frames.length, 12, '矩阵固定 12 帧');
+      const mismatches = [];
+      const groups = [];
+      const invariantKeys = ['opsTotal', 'internCalls', 'internCreated', 'internTotalBytes', 'internKeyChars', 'newTextBuildCalls', 'textInlineEntriesBuilt', 'styleSigCalls', 'styleSigNewCalls', 'prepareNodePayloadCalls'];
+      for (let mask = 0; mask < 128; mask += 1) {
+        const current = results[mask];
+        const aggregate = current.aggregate;
+        const label = 'mask=' + mask;
+        assert.equal(current.frames.length, reference.frames.length, label + ' 帧数一致');
+        for (let index = 0; index < reference.frames.length; index += 1) {
+          const sameInput = current.frames[index].input.equals(reference.frames[index].input);
+          const sameOutput = current.frames[index].output.equals(reference.frames[index].output);
+          if (!sameInput || !sameOutput) {
+            mismatches.push({ mask, frame: index, input: sameInput, output: sameOutput });
+            assert.fail(label + ' wire 帧 ' + index + ' 与全开基线不一致');
+          }
+        }
+        for (const key of invariantKeys) {
+          assert.equal(aggregate[key] || 0, referenceAggregate[key] || 0, label + ' ' + key + ' 计数口径一致');
+        }
+        const j2Disabled = (mask & 1) !== 0;
+        const j3Disabled = (mask & 2) !== 0;
+        const a1Disabled = (mask & 4) !== 0;
+        const a2Disabled = (mask & 8) !== 0;
+        const e1Disabled = (mask & 16) !== 0;
+        const e2Disabled = (mask & 32) !== 0;
+        const e3Disabled = (mask & 64) !== 0;
+        assert.equal((aggregate.styleSigLastHitChecks || 0) > 0, !j3Disabled && !a1Disabled, label + ' A1/J3 last-hit 路径');
+        assert.equal((aggregate.styleSigLastHitHits || 0) > 0, !j3Disabled && !a1Disabled, label + ' A1 last-hit 命中牙');
+        assert.equal((aggregate.newTextBuildCacheHits || 0) > 0, !j2Disabled && !a2Disabled, label + ' A2/J2 文本构建缓存路径');
+        if (j2Disabled) {
+          assert.equal(aggregate.newTextBuildCacheHits || 0, 0, label + ' J2 关态无文本构建缓存命中');
+          assert.equal(aggregate.opsPrepInternEncodeCalls || 0, allOffAggregate.opsPrepInternEncodeCalls || 0, label + ' J2 关态 encode 调用回基线');
+          assert.equal(aggregate.opsPrepInternEncodeBytes || 0, allOffAggregate.opsPrepInternEncodeBytes || 0, label + ' J2 关态 encode 字节回基线');
+        } else {
+          assert.ok((aggregate.opsPrepInternEncodeCalls || 0) < (aggregate.internCalls || 1), label + ' J2 开态复用减少 encode 调用');
+        }
+        if (j3Disabled) {
+          assert.equal(aggregate.styleSigContentHits || 0, 0, label + ' J3 关态无内容缓存命中');
+          assert.equal(aggregate.styleSigPairsEncoded || 0, 0, label + ' J3 关态无 pairsEncoded');
+          assert.equal(aggregate.styleSigPairsReused || 0, 0, label + ' J3 关态无 pairsReused');
+          assert.equal(aggregate.styleSigPairsTotal || 0, allOffAggregate.styleSigPairsTotal || 0, label + ' J3 关态 pairsTotal 回基线');
+          assert.equal(aggregate.styleSigNewBuilds || 0, allOffAggregate.styleSigNewBuilds || 0, label + ' J3 关态 newBuilds 回基线');
+        } else {
+          assert.ok((aggregate.styleSigContentHits || 0) > 0, label + ' J3 开态内容缓存有命中');
+          assert.ok((aggregate.styleSigNewBuilds || 0) > 0, label + ' J3 开态 new 构建计数有牙');
+        }
+        if (a2Disabled) assert.equal(aggregate.newTextBuildCacheHits || 0, 0, label + ' A2 关态无构建缓存命中');
+        if (a1Disabled) assert.equal(aggregate.styleSigLastHitChecks || 0, 0, label + ' A1 关态无 last-hit 校验');
+        if (e1Disabled) {
+          assert.equal(aggregate.byteWriterNewCalls || 0, 0, label + ' E1 关态不预分配');
+          assert.equal(aggregate.byteWriterReuseCalls || 0, 0, label + ' E1 关态不复用 writer');
+          assert.equal(aggregate.byteWriterViewFinishes || 0, 0, label + ' E1 关态不走 finishView');
+        } else {
+          assert.ok((aggregate.byteWriterNewCalls || 0) >= 1, label + ' E1 开态创建 writer');
+          assert.ok((aggregate.byteWriterReuseCalls || 0) >= 1, label + ' E1 开态复用 writer');
+          assert.ok((aggregate.byteWriterViewFinishes || 0) >= reference.frames.length, label + ' E1 开态 finishView');
+        }
+        if (e2Disabled) assert.equal(aggregate.byteWriterFastPathFinishes || 0, 0, label + ' E2 关态无快写 finish');
+        else assert.ok((aggregate.byteWriterFastPathFinishes || 0) > 0, label + ' E2 开态快写 finish 有牙');
+        if (e3Disabled) {
+          assert.equal(aggregate.styleEncodeMetaHits || 0, 0, label + ' E3 关态无元数据命中');
+          assert.equal(aggregate.styleEncodeMetaMisses || 0, 0, label + ' E3 关态无元数据 miss');
+          assert.equal(aggregate.styleEncodeMetaBuilds || 0, 0, label + ' E3 关态无元数据构建');
+        } else {
+          assert.ok(((aggregate.styleEncodeMetaHits || 0) + (aggregate.styleEncodeMetaMisses || 0)) > 0, label + ' E3 开态元数据缓存有牙');
+        }
+        groups.push({
+          mask,
+          disabled: SEVEN_SWITCHES.filter(([, , bit]) => (mask & bit) !== 0).map(([name]) => name),
+          wireMatched: true,
+          wire: wireDigest(current.frames),
+          counters: aggregate,
+        });
+      }
+      assert.deepEqual(mismatches, [], 'wire 不一致项须为 0');
+      assert.equal(groups.length, 128, '矩阵覆盖 128 组');
+      assert.equal(groups.filter((group) => group.disabled.length === 1).length, 7, '含 7 个单开关关态组');
+      assert.equal(groups[127].disabled.length, 7, '含全关态组');
+      const evidenceDir = path.join(rootDir, 'out', 'stagev-v3a');
+      mkdirSync(evidenceDir, { recursive: true });
+      writeFileSync(path.join(evidenceDir, 'wire-matrix.json'), JSON.stringify({
+        tool: 'stagev-v3a-layout-matrix',
+        baseline: '8ec4d830b3d89edb0840f4d1ff702e892490d3c9',
+        switches: SEVEN_SWITCHES.map(([name, globalName, bit]) => ({ name, globalName, bit })),
+        groups: 128,
+        singleOffMasks: [1, 2, 4, 8, 16, 32, 64],
+        allOffMask: 127,
+        mismatches,
+        results: groups,
+      }, null, 2) + '\n');
+    } finally {
+      clearSevenSwitches();
+      delete globalThis.__typoraKernelV2OpsPrepDeep;
+      resetGlobals();
+    }
+  });
+
+  test('template DISABLE 路径复核：hits/misses 恒 0 且模板快照保留', async () => {
+    resetGlobals();
+    const prevV2 = globalThis.__typoraKernelV2;
+    const prevDisable = globalThis.__typoraDisableTemplateCache;
+    const prevProbe = globalThis.__typoraKernelV2Probe;
+    globalThis.__typoraKernelV2 = true;
+    delete globalThis.__typoraDisableTemplateCache;
+    try {
+      const VP = { width: 480, height: 600 };
+      const labelText = textOf('AB');
+      const label = el('div', { display: 'block', fontSize: '15px', lineHeight: '20px' }, [], labelText);
+      const card = el('div', {
+        display: 'block', overflow: 'hidden', boxSizing: 'border-box', width: '240px',
+        margin: '4px', padding: '4px', borderWidth: '1px', borderStyle: 'solid', fontSize: '15px', lineHeight: '20px',
+      }, [label]);
+      const bodyStyle = { display: 'block', width: '480px', fontSize: '15px', lineHeight: '20px' };
+      const body = el('body', { ...bodyStyle }, [card]);
+      const bodyOnly = el('body', { ...bodyStyle });
+      const fullEntries = buildRequest(body, VP, measureOptions).nodes;
+      const bodyOnlyEntries = buildRequest(bodyOnly, VP, measureOptions).nodes;
+      const cardEntry = fullEntries.find((entry) => entry && entry.tag === 'div' && entry.path.split('/').length === 2);
+      const labelEntry = fullEntries.find((entry) => entry && entry.tag === 'div' && entry.path.split('/').length === 3);
+      assert.ok(cardEntry && labelEntry, '模板夹具条目存在');
+      async function freshKernel() {
+        const { instance } = await WebAssembly.instantiate(bytes, {});
+        return createWasmKernel(instance.exports);
+      }
+      const kernel = await freshKernel();
+      const warm = kernel.warmTemplateFrame({
+        treeKey: 'warm:v3a:dis', viewport: VP, entries: fullEntries,
+        templateMarks: [{ path: cardEntry.path, templateId: 1 }],
+      });
+      assert.equal(warm.ok, true, 'warm 成功');
+      assert.equal(warm.templateHits, 0);
+      assert.equal(warm.templateMisses, 0);
+      assert.ok(warm.templateEntries >= 1, 'warm 写入模板条目');
+      assert.ok(warm.templateBytes > 0, 'warm 写入模板字节');
+      const snapshot = { entries: warm.templateEntries, bytes: warm.templateBytes };
+      globalThis.__typoraDisableTemplateCache = true;
+      globalThis.__typoraKernelV2Probe = {};
+      const liveFull = kernel.layout({ tree: 'live:v3a:dis:full', viewport: VP, nodes: bodyOnlyEntries });
+      assert.ok(Array.isArray(liveFull.nodes), 'disable live Full 有响应');
+      let stats = kernel.getTemplateStats();
+      assert.equal(stats.last.hits, 0, 'disable live Full hits=0');
+      assert.equal(stats.last.misses, 0, 'disable live Full misses=0');
+      assert.equal(stats.last.entries, snapshot.entries, 'disable live Full 保留模板条目快照');
+      assert.equal(stats.last.bytes, snapshot.bytes, 'disable live Full 保留模板字节快照');
+      const liveDelta = kernel.layoutDelta({
+        tree: 'live:v3a:dis:full', viewport: VP, reset: false, remove: [],
+        upsert: [cardEntry, labelEntry],
+      });
+      assert.ok(liveDelta && Array.isArray(liveDelta.nodes), 'disable live Delta 有响应');
+      stats = kernel.getTemplateStats();
+      assert.equal(stats.last.hits, 0, 'disable live Delta hits=0');
+      assert.equal(stats.last.misses, 0, 'disable live Delta misses=0');
+      assert.equal(stats.last.entries, snapshot.entries, 'disable live Delta 保留模板快照');
+      assert.equal(stats.last.bytes, snapshot.bytes, 'disable live Delta 保留字节快照');
+      const probe = globalThis.__typoraKernelV2Probe;
+      assert.equal(Number(probe.templateHits) || 0, 0, 'disable probe.templateHits 不增');
+      assert.equal(Number(probe.templateMisses) || 0, 0, 'disable probe.templateMisses 不增');
+      const oracleKernel = await freshKernel();
+      const oracle = oracleKernel.layout({ tree: 'oracle:v3a:dis', viewport: VP, nodes: fullEntries });
+      assert.ok(Array.isArray(oracle.nodes) && oracle.nodes.length >= 3, 'disable oracle Full 完整');
+      const liveCard = kernel.layout({ tree: 'live:v3a:dis:card', viewport: VP, nodes: fullEntries });
+      assert.equal(liveCard.nodes.length, oracle.nodes.length, 'disable Full 与 oracle 节点数一致');
+      stats = kernel.getTemplateStats();
+      assert.equal(stats.last.hits, 0, 'disable 带模板子树 Full hits=0');
+      assert.equal(stats.last.misses, 0, 'disable 带模板子树 Full misses=0');
+      assert.equal(stats.last.entries, snapshot.entries, 'disable Full 保留条目快照');
+      const reset = kernel.resetWarmTree('warm:v3a:dis', VP);
+      assert.equal(reset.ok, true, 'disable resetWarmTree 成功');
+      assert.equal(reset.templateHits, 0, 'disable reset hits=0');
+      assert.equal(reset.templateMisses, 0, 'disable reset misses=0');
+      assert.equal(reset.templateEntries, snapshot.entries, 'disable reset 保留模板条目快照');
+      assert.equal(reset.templateBytes, snapshot.bytes, 'disable reset 保留模板字节快照');
+      stats = kernel.getTemplateStats();
+      assert.equal(stats.last.hits, 0, 'disable reset 后 last hits=0');
+      assert.equal(stats.last.misses, 0, 'disable reset 后 last misses=0');
+      assert.equal(stats.last.entries, snapshot.entries, 'disable reset 后条目快照保留');
+      delete globalThis.__typoraDisableTemplateCache;
+      kernel.layout({ tree: 'live:v3a:on', viewport: VP, nodes: bodyOnlyEntries });
+      const liveOn = kernel.layoutDelta({
+        tree: 'live:v3a:on', viewport: VP, reset: false, remove: [],
+        upsert: [cardEntry, labelEntry],
+      });
+      assert.ok(liveOn && Array.isArray(liveOn.nodes), '恢复后 live Delta 有响应');
+      stats = kernel.getTemplateStats();
+      assert.ok(stats.last.hits >= 1, '恢复后旧模板快照仍可命中');
+      assert.equal(stats.last.entries, snapshot.entries, '恢复后条目快照一致');
+      assert.equal(stats.last.bytes, snapshot.bytes, '恢复后字节快照一致');
+      const evidenceDir = path.join(rootDir, 'out', 'stagev-v3a');
+      mkdirSync(evidenceDir, { recursive: true });
+      writeFileSync(path.join(evidenceDir, 'template-disable.json'), JSON.stringify({
+        snapshot,
+        disableFrames: { fullHits: 0, fullMisses: 0, deltaHits: 0, deltaMisses: 0, entries: stats.last.entries, bytes: stats.last.bytes },
+        resetRetained: true,
+        reenabledHits: stats.last.hits,
+      }, null, 2) + '\n');
+    } finally {
+      if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
+      if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
+      if (prevProbe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prevProbe;
+      resetGlobals();
+    }
+  });
 });
