@@ -214,13 +214,16 @@ impl LayoutCache {
             for entry in variants { entry.fresh_laid = None; }
         }
         let has_old_variants = entries.values().any(|variants| !variants.is_empty());
+        let touched_capacity = if crate::layout::WASM_BODY2_FAST { dirty.len().max(8) } else { 0 };
         let measure_abs_skip = measure_abs_skip_for_frame(
             MEASURE_ABS_SKIP_MODE,
             dirty.len(),
             has_old_variants,
         );
         Self {
-            dirty, touched: HashSet::new(), entries, canon_cache: HashMap::new(), hits: 0, misses: 0,
+            dirty,
+            touched: if crate::layout::WASM_BODY2_FAST { HashSet::with_capacity(touched_capacity) } else { HashSet::new() },
+            entries, canon_cache: HashMap::new(), hits: 0, misses: 0,
             reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
             measure_abs_skip,
         }
@@ -313,6 +316,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 相对坐标缓存只服务纯流式子树：含 absolute/fixed（依赖外部 base）的子树
     /// 仍用绝对键，避免平移恢复把外部锚定的绝对盒一起搬走。
     pub(super) fn subtree_has_out_of_flow(&mut self, index: usize) -> bool {
+        if crate::layout::WASM_BODY2_FAST {
+            let cached = self.out_of_flow_cache_fast.get(index).copied().unwrap_or(0);
+            if cached != 0 { return cached == 2; }
+            let found = if self.style_of(index).is_out_of_flow() {
+                true
+            } else {
+                let mut any = false;
+                for &kid in self.nodes.children(index) {
+                    if self.subtree_has_out_of_flow(kid) {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            };
+            if let Some(slot) = self.out_of_flow_cache_fast.get_mut(index) {
+                *slot = if found { 2 } else { 1 };
+            }
+            return found;
+        }
         if let Some(cached) = self.out_of_flow_cache.get(&index) {
             return *cached;
         }
@@ -577,7 +600,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     baseline: if add { line.baseline_rel + target_y } else { line.baseline_rel },
                 }).collect();
                 self.lines_of.insert(index, lines);
-            } else {
+            } else if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
                 self.lines_of.remove(&index);
             }
             self.padding_boxes[index] = if node.has_padding {
@@ -592,7 +615,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             self.effective_fonts[index] = node.effective_font;
             match node.subgrid_origin {
                 Some(origin) => { self.subgrid_origins.insert(index, origin); }
-                None => { self.subgrid_origins.remove(&index); }
+                None => {
+                    if !crate::layout::WASM_BODY2_FAST || !self.subgrid_origins.is_empty() {
+                        self.subgrid_origins.remove(&index);
+                    }
+                }
             }
         }
         let (rect, content) = if add {
@@ -632,10 +659,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     baseline: line.baseline_rel + target_y,
                 }).collect();
                 self.out[index] = Some(BoxRecord { rect, content, lines });
-                self.lines_of.remove(&index);
+                if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
+                    self.lines_of.remove(&index);
+                }
             } else {
                 self.out[index] = None;
-                self.lines_of.remove(&index);
+                if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
+                    self.lines_of.remove(&index);
+                }
             }
             self.padding_boxes[index] = if node.has_padding {
                 Some([
@@ -648,7 +679,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None
             };
             self.effective_fonts[index] = node.effective_font;
-            self.subgrid_origins.remove(&index);
+            if !crate::layout::WASM_BODY2_FAST || !self.subgrid_origins.is_empty() {
+                self.subgrid_origins.remove(&index);
+            }
         }
         let meta = &entry.meta;
         Some(Laid {
