@@ -275,11 +275,22 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let inline_level = if crate::layout::WASM_BODY2_FAST { style_value.is_inline_start() } else { self.is_inline_start(index) };
         // 收缩到内容宽适用于「行内级」以及「不在 flex/grid 容器里的块级」控件；
         // 被父级 stretch 的项（网格/弹性项）由对齐算宽，不能在这里先量一遍内容宽。
-        let shrinkable_control = inline_level || !self.is_stretched_item(index);
-        if form_control && shrinkable_control && width_css.is_none() && !matches!(forced, Some(_)) {
-            let fit = self.intrinsic_width(index, containing_width, font_size);
-            if fit > 0.0 && fit < content_w {
-                content_w = fit;
+        if crate::layout::WASM_BODY3_FAST {
+            if form_control && width_css.is_none() && !matches!(forced, Some(_))
+                && (inline_level || !self.is_stretched_item(index))
+            {
+                let fit = self.intrinsic_width(index, containing_width, font_size);
+                if fit > 0.0 && fit < content_w {
+                    content_w = fit;
+                }
+            }
+        } else {
+            let shrinkable_control = inline_level || !self.is_stretched_item(index);
+            if form_control && shrinkable_control && width_css.is_none() && !matches!(forced, Some(_)) {
+                let fit = self.intrinsic_width(index, containing_width, font_size);
+                if fit > 0.0 && fit < content_w {
+                    content_w = fit;
+                }
             }
         }
 
@@ -370,7 +381,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         self.effective_fonts[index] = Some(font_size);
         let child_base = if positioned { Some(abs_base) } else { base };
 
-        let inline_content = self.has_inline_content(index);
+        let inline_content = if crate::layout::WASM_BODY3_FAST {
+            if is_flex_container || is_table_container || is_grid_container {
+                false
+            } else {
+                self.has_inline_content(index)
+            }
+        } else {
+            self.has_inline_content(index)
+        };
         let (mut used_h, mut escaped_bottom) = if is_flex_container {
             // 只有显式 height / forced 才算“确定高度”；height:auto 时 content_h 可能被
             // min-height 预置成下限，但那不是确定交叉尺寸（row flex 的 line 仍可长大）。

@@ -3,6 +3,62 @@ use super::*;
 use super::block::{float_line_insets, FloatBox};
 use super::text::{can_break_between, push_unit};
 
+/// 与 text.rs 同语义的 ASCII 快路径：避免逐字符 Unicode 空白表与跨模块断点查询。
+#[inline]
+fn char_is_whitespace_fast(ch: char) -> bool {
+    if ch.is_ascii() {
+        matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+    } else {
+        ch.is_whitespace()
+    }
+}
+
+#[inline]
+fn is_cjk_fast(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2E80..=0x9FFF | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF)
+}
+
+#[inline]
+fn no_break_before_fast(ch: char) -> bool {
+    if ch.is_ascii() {
+        matches!(ch, ',' | '.' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '%')
+    } else {
+        super::text::NO_BREAK_BEFORE.contains(ch)
+    }
+}
+
+#[inline]
+fn no_break_after_fast(ch: char) -> bool {
+    if ch.is_ascii() {
+        matches!(ch, '(' | '[' | '{')
+    } else {
+        super::text::NO_BREAK_AFTER.contains(ch)
+    }
+}
+
+#[inline]
+fn can_break_between_fast(prev: char, cur: char) -> bool {
+    if prev.is_ascii() && cur.is_ascii() {
+        if matches!(prev, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+            || matches!(cur, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+        {
+            return true;
+        }
+        if matches!(cur, ',' | '.' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '%')
+            || matches!(prev, '(' | '[' | '{')
+        {
+            return false;
+        }
+        return prev == '-' || prev == '/';
+    }
+    if char_is_whitespace_fast(prev) || char_is_whitespace_fast(cur) { return true; }
+    if no_break_before_fast(cur) || no_break_after_fast(prev) { return false; }
+    if prev == '-' || prev == '/' { return true; }
+    is_cjk_fast(prev) || is_cjk_fast(cur)
+}
+
 #[inline]
 fn canonical_valign(raw: &str, fast: bool) -> String {
     if fast && raw == "baseline" { String::new() } else { raw.to_string() }
@@ -88,6 +144,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 行内流，后面的块级 h1 / p.lead 被行内流直接跳过——打砖块的标题区整块消失就是这个
     /// 原因（h1 连 layout_box 都没进过）。CSS 的语义是：有块级子盒时容器是块格式化上下文。
     pub(super) fn has_inline_content(&self, index: usize) -> bool {
+        if crate::layout::WASM_BODY3_FAST && self.nodes.children(index).is_empty() {
+            return !self.nodes.text(index).trim().is_empty();
+        }
         let mut saw_inline = false;
         for kid in self.kids_of(index).iter().copied() {
             if crate::layout::WASM_BODY2_FAST {
@@ -148,7 +207,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     pub(super) fn inline_element_item(&mut self, kid: usize, cw: f32, ch: f32, font_size: f32, base: Option<[f32; 4]>) -> InlineItem {
         let kid_style = self.style_of(kid);
-        let kid_font = self.font_size_of(kid, font_size);
+        let kid_font = if crate::layout::WASM_BODY3_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
         let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
         let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
         let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
@@ -180,7 +239,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // - inline-flex / inline-grid：取**第一个 item** 的基线（flex 规范如此）；
         // - 有文本的 inline-block：取它第一行的基线（含半行距）；
         // - 都没文本：底外边距边。
-        let mut border_ascent = if self.is_flex_container(kid) || self.is_grid_container(kid) {
+        let flex_or_grid = if crate::layout::WASM_BODY3_FAST {
+            kid_style.is_flex_container() || kid_style.is_grid_container()
+        } else {
+            self.is_flex_container(kid) || self.is_grid_container(kid)
+        };
+        let mut border_ascent = if flex_or_grid {
             let mut item_base = border_box_h + margin_bottom;
             let entries = self.inline_of(kid);
             for entry in entries {
@@ -367,7 +431,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             for (index, raw_ch) in text.chars().enumerate() {
                 total = index + 1;
                 if raw_ch == '\r' { continue; }
-                let raw_space = raw_ch.is_whitespace();
+                let raw_space = if crate::layout::WASM_BODY3_FAST { char_is_whitespace_fast(raw_ch) } else { raw_ch.is_whitespace() };
                 let mut ch = raw_ch;
                 if raw_space && !preserve {
                     if prev_emitted_space { continue; }
@@ -403,7 +467,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 let space = raw_space;
                 let breakable = match prev {
-                    Some(previous) => can_break_between(previous, ch),
+                    Some(previous) => if crate::layout::WASM_BODY3_FAST { can_break_between_fast(previous, ch) } else { can_break_between(previous, ch) },
                     None => false,
                 };
                 if open && breakable {
@@ -580,9 +644,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         use_entries: bool,
         append_lines: bool,
     ) -> f32 {
-        let font_size = self.font_size_of(index, font);
+        let container_style = if crate::layout::WASM_BODY3_FAST { Some(self.style_of(index)) } else { None };
+        let font_size = match container_style {
+            Some(style) => self.font_size_for(style, font),
+            None => self.font_size_of(index, font),
+        };
         let mut strut = self.line_height_of(index, font_size);
-        if matches!(self.style_of(index).line_height_kind(), LineHeightKind::Normal) {
+        let line_height_kind = match container_style {
+            Some(style) => style.line_height_kind(),
+            None => self.style_of(index).line_height_kind(),
+        };
+        if matches!(line_height_kind, LineHeightKind::Normal) {
             if let Some(metrics) = self.nodes.font_metrics(index) {
                 if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
                     strut = natural;
@@ -590,14 +662,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
         let (preserve, nowrap) = if crate::layout::WASM_BODY2_FAST {
-            self.style_of(index).white_space_flags()
+            match container_style {
+                Some(style) => style.white_space_flags(),
+                None => self.style_of(index).white_space_flags(),
+            }
         } else {
             let white_space = self.keyword(index, "whiteSpace", "normal");
             (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
         };
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
         let align_kind: u8 = if crate::layout::INLINE_BOX_FLEX_FAST {
-            self.style_of(index).text_align_kind()
+            match container_style {
+                Some(style) => style.text_align_kind(),
+                None => self.style_of(index).text_align_kind(),
+            }
         } else {
             let rtl = self.keyword(index, "direction", "ltr") == "rtl";
             let align_owned: String;
@@ -620,7 +698,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             match align { "center" => 2, "right" | "end" => 1, _ => 0 }
         };
-        let indent = self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0);
+        let indent = match container_style {
+            Some(style) => style.length_key("textIndent", cw, font_size).unwrap_or(0.0),
+            None => self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0),
+        };
         let x_height = match self.nodes.text_metrics(index) {
             Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,
             _ => font_size * 0.5,
@@ -971,10 +1052,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
                     // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
                     // 行盒，不决定这个盒自己的高度（gradient-text 的 .tag 因此差 4px）。
-                    if self.display_of(kid) == "inline" {
+                    let is_inline_box = if crate::layout::WASM_BODY3_FAST {
+                        self.style_of(kid).is_display_inline_exact()
+                    } else {
+                        self.display_of(kid) == "inline"
+                    };
+                    if is_inline_box {
                         if let Some(metrics) = self.nodes.text_metrics(kid).cloned() {
                             let kid_style = self.style_of(kid);
-                            let kid_font = self.font_size_of(kid, font_size);
+                            let kid_font = if crate::layout::WASM_BODY3_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
                             let padding = self.padding_edges(kid, &kid_style, cw, kid_font);
                             let border = self.border_edges(kid, &kid_style, cw, kid_font);
                             let content_top = y + item.ascent - metrics.ascent;
@@ -1150,5 +1236,38 @@ mod tests {
         assert_eq!(valign_kind_of("top"), VALIGN_TOP);
         assert_eq!(valign_kind_of("text-bottom"), VALIGN_BOTTOM);
         assert_eq!(valign_kind_of("super"), VALIGN_BASELINE);
+    }
+
+    #[test]
+    fn whitespace_and_break_fast_match_text_semantics() {
+        let mut chars: Vec<char> = Vec::new();
+        for code in 0u32..=0x7F {
+            chars.push(char::from_u32(code).unwrap());
+        }
+        for ch in super::text::NO_BREAK_BEFORE.chars().chain(super::text::NO_BREAK_AFTER.chars()) {
+            chars.push(ch);
+        }
+        for ch in [
+            '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2003}', '\u{200B}',
+            '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}', '\u{2E80}',
+            '\u{3008}', '\u{303F}', '\u{3040}', '\u{30FF}', '\u{9FFF}', '\u{AC00}',
+            '\u{D7AF}', '\u{F900}', '\u{FAFF}', '\u{FE30}', '\u{FE4F}', '\u{FF00}',
+            '\u{FFEF}', '\u{1F600}',
+        ] {
+            chars.push(ch);
+        }
+        chars.sort_unstable();
+        chars.dedup();
+        for &ch in &chars {
+            assert_eq!(char_is_whitespace_fast(ch), ch.is_whitespace(), "ws {:#x}", ch as u32);
+            assert_eq!(is_cjk_fast(ch), super::text::is_cjk(ch), "cjk {:#x}", ch as u32);
+            assert_eq!(no_break_before_fast(ch), super::text::NO_BREAK_BEFORE.contains(ch), "nbb {:#x}", ch as u32);
+            assert_eq!(no_break_after_fast(ch), super::text::NO_BREAK_AFTER.contains(ch), "nba {:#x}", ch as u32);
+        }
+        for &a in &chars {
+            for &b in &chars {
+                assert_eq!(can_break_between_fast(a, b), can_break_between(a, b), "pair {:#x} {:#x}", a as u32, b as u32);
+            }
+        }
     }
 }
