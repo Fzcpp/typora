@@ -129,17 +129,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
-        let box_sizing = self.keyword(index, "boxSizing", "content-box");
+        let border_box = style_value.is_border_box();
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();
 
-        let is_cell = self.display_of(index) == "table-cell";
+        let is_cell = style_value.is_table_cell();
         let width_css = self.length_key(index, "width", containing_width, font_size);
         let mut content_w = match forced {
             Some((value, _)) => value,
             None => match width_css {
                 // 表格格子的 width 也是边框盒（见 cell_outer_width）。
-                Some(value) if box_sizing == "border-box" || is_cell => value - chrome,
+                Some(value) if border_box || is_cell => value - chrome,
                 Some(value) => value,
                 None => containing_width - margin.horizontal() - chrome,
             },
@@ -147,7 +147,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if content_w < 0.0 { content_w = 0.0; }
         // min/max-width 也受 box-sizing 影响：border-box 时它包含 padding+border，
         // 直接当内容宽 clamp 会让 `min-width:131px; padding:0 24px` 的按钮宽出 50px。
-        let shrink = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome).max(0.0) } else { px });
+        let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px });
         let min_w = shrink(self.length_key(index, "minWidth", containing_width, font_size));
         let max_w = shrink(self.length_key(index, "maxWidth", containing_width, font_size));
         content_w = clamp_to(content_w, min_w, max_w);
@@ -166,7 +166,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // min/max-height 同样是边框盒语义（CSS 2.1 §10.7）：border-box 时先减掉 padding+border。
         // 直接当内容盒夹会让 `min-height:84px; padding:16px 18px; border:1px` 的卡片高 118
         // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
-        let shrink_v = |value: Option<f32>| value.map(|px| if box_sizing == "border-box" { (px - chrome_v).max(0.0) } else { px });
+        let shrink_v = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_v).max(0.0) } else { px });
         let min_h_raw = self.raw(index, "minHeight");
         let min_h_css = match self.length_key(index, "minHeight", containing_height, font_size) {
             // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
@@ -181,8 +181,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // `margin-left/right: auto`：定宽/受限宽块级盒的水平居中（CSS 2.1 §10.3.3）。
         // 少了它，`max-width:540px; margin:0 auto` 的文字整体贴左。
-        let auto_left = self.raw(index, "marginLeft") == "auto";
-        let auto_right = self.raw(index, "marginRight") == "auto";
+        let auto_left = style_value.margin_left_auto();
+        let auto_right = style_value.margin_right_auto();
         let mut border_x = border_x;
         // 只在**普通块流**里做：flex/grid 项的主轴 auto 外边距由父级的 flex 算法吸收
         // （§9.5），这里再按整行宽居中会叠加两次。
@@ -223,7 +223,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut content_h = match forced_h {
             Some(value) => value.max(0.0),
             None => match height_css {
-                Some(value) if box_sizing == "border-box" => (value - chrome_v).max(0.0),
+                Some(value) if border_box => (value - chrome_v).max(0.0),
                 Some(value) => value.max(0.0),
                 None => 0.0,
             },
@@ -260,7 +260,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                 }
                 (None, Some(value)) => {
-                    let inner_h = if box_sizing == "border-box" { (value - chrome_v).max(0.0) } else { value };
+                    let inner_h = if border_box { (value - chrome_v).max(0.0) } else { value };
                     let width = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
                     content_w = clamp_to(
                         width,
@@ -378,7 +378,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let has_text = !self.nodes.text(index).trim().is_empty();
             let text_h = if has_text { self.line_height_of(index, font_size) } else { 0.0 };
             content_h = match height_css {
-                Some(value) if box_sizing == "border-box" => (value - chrome_v).max(0.0),
+                Some(value) if border_box => (value - chrome_v).max(0.0),
                 Some(value) => value.max(0.0),
                 // size containment：auto 高的内容尺寸为 0（子盒照常排、溢出可见），min/max 随后仍夹。
                 None if container_type == "size" => 0.0,
