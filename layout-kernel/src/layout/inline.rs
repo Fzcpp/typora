@@ -192,6 +192,30 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         !self.nodes.text(index).trim().is_empty()
     }
 
+    pub(super) fn has_inline_content_with_text(&self, index: usize, self_has_text: bool) -> bool {
+        let mut saw_inline = false;
+        for kid in self.kids_of(index).iter().copied() {
+            if crate::layout::WASM_BODY2_FAST {
+                let kid_style = self.style_of(kid);
+                if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                    continue;
+                }
+                if !kid_style.is_inline_display() {
+                    return false;
+                }
+            } else {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                if !self.is_inline_display(kid) {
+                    return false;
+                }
+            }
+            saw_inline = true;
+        }
+        saw_inline || self_has_text
+    }
+
 
     /// 行内项：文本段或 inline 级子盒。
     /// 文本项的上下沿：优先用 DOM 探针量到的行盒上沿（CJK 回退字体才对），

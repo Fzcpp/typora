@@ -19,7 +19,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
 
     #[inline]
-    fn is_bfc_root_with_style(&self, index: usize, style: &CompiledStyle) -> bool {
+    pub(super) fn is_bfc_root_with_style(&self, index: usize, style: &CompiledStyle) -> bool {
         if style.has_bfc_style() { return true; }
         if style.is_out_of_flow() { return false; }
         let Some(parent) = self.nodes.parent(index) else { return false; };
@@ -402,9 +402,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         self.effective_fonts[index] = Some(font_size);
         let child_base = if positioned { Some(abs_base) } else { base };
 
+        let self_text_early = if crate::layout::WASM_BODY5_FAST {
+            if is_flex_container || is_table_container || is_grid_container {
+                None
+            } else {
+                Some(!self.nodes.text(index).trim().is_empty())
+            }
+        } else {
+            None
+        };
         let inline_content = if crate::layout::WASM_BODY3_FAST {
             if is_flex_container || is_table_container || is_grid_container {
                 false
+            } else if crate::layout::WASM_BODY5_FAST {
+                self.has_inline_content_with_text(index, self_text_early.unwrap_or(false))
             } else {
                 self.has_inline_content(index)
             }
@@ -454,7 +465,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // replaced 元素的高度已经由固有尺寸定下来了，别再按子内容算一遍。
         if forced_h.is_none() && replaced_h.is_none() {
-            let has_text = !self.nodes.text(index).trim().is_empty();
+            let has_text = if crate::layout::WASM_BODY5_FAST {
+                match self_text_early {
+                    Some(value) => value,
+                    None => !self.nodes.text(index).trim().is_empty(),
+                }
+            } else {
+                !self.nodes.text(index).trim().is_empty()
+            };
             let text_h = if has_text { self.line_height_of(index, font_size) } else { 0.0 };
             content_h = match height_css {
                 Some(value) if border_box => (value - chrome_v).max(0.0),

@@ -964,6 +964,37 @@ impl CompiledStyle {
     }
 
     pub(crate) fn from_entries(entries: Vec<(Box<str>, StyleRaw)>) -> Self {
+        if crate::layout::WASM_BODY5_FAST {
+            // W5：按 key 原地稳定排序并保留同键最后写入，等价于 BTreeMap 插入后的升序表；
+            // 字段一次直填，省去 BTreeMap 分配与逐字段查表。raw_pairs 有序性（changed_mask/
+            // template canonical bytes 依赖）与同键后写覆盖语义保持不变。
+            let mut raw_pairs = entries;
+            raw_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut write = 0usize;
+            let len = raw_pairs.len();
+            for read in 0..len {
+                if read + 1 < len && raw_pairs[read].0 == raw_pairs[read + 1].0 {
+                    continue;
+                }
+                if write != read {
+                    raw_pairs.swap(write, read);
+                }
+                write += 1;
+            }
+            raw_pairs.truncate(write);
+            let mut fields: Vec<Option<Box<str>>> = vec![None; FIELD_COUNT];
+            for (key, value) in &raw_pairs {
+                if let StyleRaw::Str(text) = value {
+                    if let Some(index) = field_index(key.as_ref()) {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            fields[index] = Some(trimmed.to_string().into_boxed_str());
+                        }
+                    }
+                }
+            }
+            return Self::from_fields_and_raw(fields, raw_pairs);
+        }
         // 同键后写覆盖（与 serde_json Map 行为一致）。
         let mut pairs: BTreeMap<Box<str>, StyleRaw> = BTreeMap::new();
         for (key, value) in entries {
@@ -983,6 +1014,10 @@ impl CompiledStyle {
             }
         }
         let raw_pairs: Vec<(Box<str>, StyleRaw)> = pairs.into_iter().collect();
+        Self::from_fields_and_raw(fields, raw_pairs)
+    }
+
+    fn from_fields_and_raw(fields: Vec<Option<Box<str>>>, raw_pairs: Vec<(Box<str>, StyleRaw)>) -> Self {
         let mut style = CompiledStyle {
             fields,
             lengths: StyleLengths {
