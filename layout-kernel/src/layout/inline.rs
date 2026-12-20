@@ -5,7 +5,7 @@ use super::text::{can_break_between, push_unit};
 
 /// 与 text.rs 同语义的 ASCII 快路径：避免逐字符 Unicode 空白表与跨模块断点查询。
 #[inline]
-fn char_is_whitespace_fast(ch: char) -> bool {
+pub(super) fn char_is_whitespace_fast(ch: char) -> bool {
     if ch.is_ascii() {
         matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
     } else {
@@ -39,7 +39,7 @@ fn no_break_after_fast(ch: char) -> bool {
 }
 
 #[inline]
-fn can_break_between_fast(prev: char, cur: char) -> bool {
+pub(super) fn can_break_between_fast(prev: char, cur: char) -> bool {
     if prev.is_ascii() && cur.is_ascii() {
         if matches!(prev, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
             || matches!(cur, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
