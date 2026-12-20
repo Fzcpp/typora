@@ -595,6 +595,15 @@ pub(crate) struct CanonicalStructure {
 
 fn subtree_is_grid<'a, S: LayoutSource<'a>>(source: &S, index: usize, styles: &[CompiledStyle]) -> bool {
     let Some(style) = styles.get(source.style_index(index)) else { return true; };
+    if crate::layout::WASM_BODY4_FAST {
+        if style.is_grid_container() { return true; }
+        if let Some(parent) = source.parent(index) {
+            if let Some(parent_style) = styles.get(source.style_index(parent)) {
+                if parent_style.is_grid_container() { return true; }
+            }
+        }
+        return false;
+    }
     if style.display().contains("grid") { return true; }
     if let Some(parent) = source.parent(index) {
         if let Some(parent_style) = styles.get(source.style_index(parent)) {
@@ -619,7 +628,12 @@ pub(crate) fn canonicalize_subtree<'a, S: LayoutSource<'a>>(
     for index in preorder.iter().copied() {
         let style_idx = source.style_index(index);
         let style = styles.get(style_idx).ok_or(TemplateUnusable)?;
-        if matches!(style.position(), "absolute" | "fixed") { return Err(TemplateUnusable); }
+        let out_of_flow = if crate::layout::WASM_BODY4_FAST {
+            style.is_out_of_flow()
+        } else {
+            matches!(style.position(), "absolute" | "fixed")
+        };
+        if out_of_flow { return Err(TemplateUnusable); }
         if subtree_is_grid(source, index, styles) { return Err(TemplateUnusable); }
         let intrinsic = source.intrinsic(index);
         let first_style_idx = source.first_line_style_index(index);
@@ -708,7 +722,12 @@ pub(crate) fn fast_structure_key<'a, S: LayoutSource<'a>>(
         if count > TEMPLATE_MAX_NODES { return Err(TemplateUnusable); }
         let style_idx = source.style_index(index);
         let style = styles.get(style_idx).ok_or(TemplateUnusable)?;
-        if matches!(style.position(), "absolute" | "fixed") { return Err(TemplateUnusable); }
+        let out_of_flow = if crate::layout::WASM_BODY4_FAST {
+            style.is_out_of_flow()
+        } else {
+            matches!(style.position(), "absolute" | "fixed")
+        };
+        if out_of_flow { return Err(TemplateUnusable); }
         if subtree_is_grid(source, index, styles) { return Err(TemplateUnusable); }
         let intrinsic = source.intrinsic(index);
         let has_first_line = source.first_line_style_index(index).is_some()

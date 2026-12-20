@@ -411,6 +411,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             auto_min: f32,
             /// 主轴来自 auto（进分配前未定，由量内容得到）。
             auto_main: bool,
+            /// WasmBody4：构造时按主轴解析的 min/max/size，避免 clamps 循环重复查样式。
+            min_css: Option<f32>,
+            max_css: Option<f32>,
+            max_grow: Option<f32>,
+            size_css: Option<f32>,
             main_lead: f32,
             main_trail: f32,
             cross_lead: f32,
@@ -598,6 +603,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         main,
                         auto_min,
                         auto_main: false,
+                        min_css: None,
+                        max_css: None,
+                        max_grow: None,
+                        size_css: None,
                         main_lead: 0.0,
                         main_trail: 0.0,
                         margin_auto_lead: false,
@@ -675,6 +684,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 kid_padding.horizontal() + kid_border.horizontal()
             };
+            let main_basis = if row_axis { cw } else { ch };
+            let (min_axis_key, max_axis_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
+            let (min_css_early, max_css_early, max_grow_early) = if crate::layout::WASM_BODY4_FAST {
+                let shrink_main = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_main).max(0.0) } else { px });
+                let min_val = shrink_main(kid_style.length_key(min_axis_key, main_basis, kid_font));
+                let max_val = shrink_main(kid_style.length_key(max_axis_key, main_basis, kid_font));
+                let max_grow = max_val.map(|px| if border_box { px } else { px.max(0.0) });
+                (min_val, max_val, max_grow)
+            } else {
+                (None, None, None)
+            };
             let mut main = basis.or(size_css).unwrap_or(-1.0);
             let auto_main = main < 0.0;
             if main >= 0.0 && border_box {
@@ -687,14 +707,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let mut auto_min = 0.0f32;
             if row_axis {
                 let overflow_visible = kid_style.overflow_visible_axis(true);
-                let explicit_min = crate::layout::WASM_BODY3_FAST
-                    && kid_style.length_key("minWidth", cw, kid_font).is_some();
+                let explicit_min = if crate::layout::WASM_BODY4_FAST {
+                    min_css_early.is_some()
+                } else {
+                    crate::layout::WASM_BODY3_FAST && kid_style.length_key("minWidth", cw, kid_font).is_some()
+                };
                 if overflow_visible && !explicit_min {
                     let mut content_min = self.min_content_width(kid, cw, kid_font);
-                    let max_width = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("maxWidth", cw, kid_font) } else { self.length_key(kid, "maxWidth", cw, kid_font) };
-                    if let Some(max_css) = max_width {
-                        let max_content = if border_box { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
-                        content_min = content_min.min(max_content);
+                    if crate::layout::WASM_BODY4_FAST {
+                        if let Some(max_content) = max_grow_early {
+                            content_min = content_min.min(max_content);
+                        }
+                    } else {
+                        let max_width = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("maxWidth", cw, kid_font) } else { self.length_key(kid, "maxWidth", cw, kid_font) };
+                        if let Some(max_css) = max_width {
+                            let max_content = if border_box { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
+                            content_min = content_min.min(max_content);
+                        }
                     }
                     auto_min = match size_css {
                         Some(spec_css) => {
@@ -712,6 +741,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 main,
                 auto_min,
                 auto_main,
+                min_css: min_css_early,
+                max_css: max_css_early,
+                max_grow: max_grow_early,
+                size_css,
                 main_lead: if row_axis { kid_margin.left } else { kid_margin.top },
                 main_trail: if row_axis { kid_margin.right } else { kid_margin.bottom },
                 cross_lead: if row_axis { kid_margin.top } else { kid_margin.left },
@@ -755,9 +788,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if !row_axis {
             for slot in 0..items.len() {
                 let kid = match items[slot].node { Some(value) => value, None => continue };
+                if crate::layout::WASM_BODY4_FAST && items[slot].min_css.is_some() {
+                    items[slot].auto_min = 0.0;
+                    continue;
+                }
                 let kid_style = self.style_of(kid);
                 let kid_font = if crate::layout::WASM_BODY2_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
-                if crate::layout::WASM_BODY3_FAST && kid_style.length_key("minHeight", ch, kid_font).is_some() {
+                if !crate::layout::WASM_BODY4_FAST && crate::layout::WASM_BODY3_FAST && kid_style.length_key("minHeight", ch, kid_font).is_some() {
                     items[slot].auto_min = 0.0;
                     continue;
                 }
@@ -775,7 +812,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 };
                 let border_box = kid_style.is_border_box();
                 let height_basis = if ch > 0.0 { ch } else { 0.0 };
-                let height_css = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("height", height_basis, kid_font) } else { self.length_key(kid, "height", height_basis, kid_font) };
+                let height_css = if crate::layout::WASM_BODY4_FAST {
+                    items[slot].size_css
+                } else if crate::layout::WASM_BODY2_FAST {
+                    kid_style.length_key("height", height_basis, kid_font)
+                } else {
+                    self.length_key(kid, "height", height_basis, kid_font)
+                };
                 let cross_css = items[slot].cross_css;
                 let cross_auto = items[slot].margin_auto_cross_lead || items[slot].margin_auto_cross_trail;
                 let stretch_width = flex_align_is_stretch(&items[slot].align, items[slot].align_kind) && cross_css.is_none() && !cross_auto;
@@ -814,6 +857,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // space 被低估（boxhead 390 的 #start-btn 宽 221 vs 原版 190）。
         for slot in 0..items.len() {
             let kid = match items[slot].node { Some(value) => value, None => continue };
+            if crate::layout::WASM_BODY4_FAST {
+                if items[slot].grow > 0.0 {
+                    items[slot].main = clamp_to(items[slot].main, None, items[slot].max_grow);
+                } else {
+                    let min = Some(items[slot].min_css.unwrap_or(items[slot].auto_min));
+                    items[slot].main = clamp_to(items[slot].main, min, items[slot].max_css);
+                }
+                continue;
+            }
             let kid_style = self.style_of(kid);
             let kid_font = if crate::layout::WASM_BODY2_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
             let chrome_main = if crate::layout::WASM_BODY3_FAST {
@@ -931,14 +983,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         let tentative = items[*slot].main - (-free_now) * weight / shrink_sum;
                         let min_main = match items[*slot].node {
                             Some(kid) => {
-                                let basis = if row_axis { cw } else { ch };
-                                if crate::layout::WASM_BODY3_FAST {
-                                    let kid_style = self.style_of(kid);
-                                    let kid_font = self.font_size_for(kid_style, font_size);
-                                    flex_min_main_with_style(kid_style, row_axis, items[*slot].chrome_main, basis, kid_font, items[*slot].auto_min)
+                                if crate::layout::WASM_BODY4_FAST {
+                                    items[*slot].min_css.unwrap_or(items[*slot].auto_min)
                                 } else {
-                                    let kid_font = self.font_size_of(kid, font_size);
-                                    flex_min_main(self, kid, row_axis, items[*slot].chrome_main, basis, kid_font, items[*slot].auto_min)
+                                    let basis = if row_axis { cw } else { ch };
+                                    if crate::layout::WASM_BODY3_FAST {
+                                        let kid_style = self.style_of(kid);
+                                        let kid_font = self.font_size_for(kid_style, font_size);
+                                        flex_min_main_with_style(kid_style, row_axis, items[*slot].chrome_main, basis, kid_font, items[*slot].auto_min)
+                                    } else {
+                                        let kid_font = self.font_size_of(kid, font_size);
+                                        flex_min_main(self, kid, row_axis, items[*slot].chrome_main, basis, kid_font, items[*slot].auto_min)
+                                    }
                                 }
                             }
                             // 匿名文本 item 没有 CSS min-*：自动最小值就是文本 min-content 宽/内容高。
@@ -972,6 +1028,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 分配完再夹一次：min/max 是硬约束，grow 出来的尺寸也不能越过 max-width。
         for slot in 0..items.len() {
             let kid = match items[slot].node { Some(value) => value, None => continue };
+            if crate::layout::WASM_BODY4_FAST {
+                let min = Some(items[slot].min_css.unwrap_or(items[slot].auto_min));
+                items[slot].main = clamp_to(items[slot].main, min, items[slot].max_css);
+                continue;
+            }
             let kid_style = self.style_of(kid);
             let kid_font = if crate::layout::WASM_BODY2_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
             let chrome_main = if crate::layout::WASM_BODY3_FAST {

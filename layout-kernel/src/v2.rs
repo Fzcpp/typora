@@ -168,6 +168,9 @@ struct V2Session {
     warm: Option<bool>,
     /// warm 帧 TemplateMark 映射：稳定 slot 下标 → template_id（warm/live 隔离）。
     marks: HashMap<usize, u32>,
+    /// WasmBody4：position:fixed 槽位全集（随 Insert/Remove/SetStyle/Reset 维护），
+    /// 使 layout 终局 fixed 扫描不再遍历全量 live_slots。
+    fixed_slots: Vec<usize>,
     /// W3：Delta 帧可复用的事务日志/校验/延迟排序暂存（帧末 clear 保留容量）。
     journal_scratch: Vec<Undo>,
     validation_scratch: DeltaValidation,
@@ -851,6 +854,7 @@ struct V2Source<'a> {
     id_to_slot: &'a HashMap<u32, usize>,
     live_slots: &'a [usize],
     roots: &'a [usize],
+    fixed_slots: &'a [usize],
 }
 
 impl<'a> LayoutSource<'a> for V2Source<'a> {
@@ -910,6 +914,7 @@ impl<'a> LayoutSource<'a> for V2Source<'a> {
         let slot = self.slots[index].as_ref().expect("live slot");
         self.texts.get(&slot.text_ref).expect("text bundle").metrics_rev
     }
+    fn fixed_slots(&self) -> Option<&'a [usize]> { Some(self.fixed_slots) }
 }
 
 fn line_sig_eq(previous: &[LineSig], lines: &[LineBox]) -> bool {
@@ -968,6 +973,7 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
             id_to_slot: &session.id_to_slot,
             live_slots: &session.live_slots,
             roots: &session.roots,
+            fixed_slots: &session.fixed_slots,
         };
         run_layout_source(&layout_viewport, source, &session.styles, Some(cache))
     };
@@ -1333,6 +1339,9 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool,
         roots.push(slot_index);
     }
     sort_roots(&slots, &mut roots);
+    let fixed_slots: Vec<usize> = (0..slots.len())
+        .filter(|slot| slots[*slot].as_ref().map(|node| styles[node.style_idx].is_fixed()).unwrap_or(false))
+        .collect();
     let live_slots: Vec<usize> = (0..slots.len()).collect();
     let mut session = V2Session {
         high_water,
@@ -1353,6 +1362,7 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool,
         last_viewport: None,
         warm: Some(warm),
         marks,
+        fixed_slots,
         journal_scratch: Vec::new(),
         validation_scratch: DeltaValidation::default(),
         sorts_scratch: PendingSorts::default(),
@@ -1508,6 +1518,16 @@ fn rollback_delta(session: &mut V2Session, journal: &mut Vec<Undo>) {
     session.dirty.clear();
     session.force_output.clear();
     session.pending_removed.clear();
+    if crate::layout::WASM_BODY4_FAST {
+        session.fixed_slots.clear();
+        for (slot, node) in session.slots.iter().enumerate() {
+            if let Some(node) = node {
+                if session.styles.get(node.style_idx).map(|style| style.is_fixed()).unwrap_or(false) {
+                    session.fixed_slots.push(slot);
+                }
+            }
+        }
+    }
 }
 
 fn apply_delta(
@@ -1544,6 +1564,7 @@ fn apply_delta(
         session.force_output.clear();
         session.subtree_cache.clear();
         session.marks.clear();
+        session.fixed_slots.clear();
         session.last_viewport = None;
         session.awaiting_full = true;
         return Ok(header_viewport);
@@ -1633,6 +1654,9 @@ fn apply_delta_op(
             session.id_to_slot.insert(node_id, slot_index);
             session.high_water = node_id;
             session.live_slots.push(slot_index);
+            if session.styles[style_idx].is_fixed() {
+                session.fixed_slots.push(slot_index);
+            }
             match parent_slot {
                 Some(parent) => {
                     if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
@@ -1691,6 +1715,7 @@ fn apply_delta_op(
                 parent: removed_parent,
             });
             session.live_slots.retain(|slot| !removed_set.contains(slot));
+            session.fixed_slots.retain(|slot| !removed_set.contains(slot));
             match removed_parent {
                 Some(parent) => {
                     if let Some(Some(parent_node)) = session.slots.get_mut(parent) {
@@ -1774,9 +1799,18 @@ fn apply_delta_op(
             let changed_mask = session.styles[old_style_idx].changed_mask(&session.styles[new_style_idx]);
             let old_display_none = session.styles[old_style_idx].display() == "none";
             let new_display_none = session.styles[new_style_idx].display() == "none";
+            let old_fixed = session.styles[old_style_idx].is_fixed();
+            let new_fixed = session.styles[new_style_idx].is_fixed();
             journal.push(Undo::SetStyle { slot: slot_index, old_style_idx });
             if let Some(Some(node)) = session.slots.get_mut(slot_index) {
                 node.style_idx = new_style_idx;
+            }
+            if crate::layout::WASM_BODY4_FAST && old_fixed != new_fixed {
+                if new_fixed {
+                    if !session.fixed_slots.contains(&slot_index) { session.fixed_slots.push(slot_index); }
+                } else {
+                    session.fixed_slots.retain(|slot| *slot != slot_index);
+                }
             }
             if old_display_none != new_display_none {
                 // 隐藏/显示切换：布局会跳过 display:none 子树，后代不会被 record/touch；

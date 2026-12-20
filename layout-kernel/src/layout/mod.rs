@@ -31,6 +31,10 @@ pub const WASM_BODY2_FAST: bool = true;
 /// 置 false 重建恢复 97327ae 基线路径；固定帧 payload/stats 须逐字节一致。
 pub const WASM_BODY3_FAST: bool = true;
 
+/// WasmBody4：inline/box/flex 热路径剩余裁剪、稳态工作集扫描与模板快拒标志化（独立编译期回退开关）。
+/// 置 false 重建恢复 405bc22 基线路径；固定帧 payload/stats 须逐字节一致。
+pub const WASM_BODY4_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
@@ -224,6 +228,8 @@ pub(crate) trait LayoutSource<'a>: Copy {
     fn inline(&self, index: usize) -> Option<&'a Vec<InlineEntry>>;
     /// TextBundle 的 bundle-level metrics_rev（v1/oracle 恒 0；v2 来自 TextBundle）。
     fn metrics_rev(&self, _index: usize) -> u32 { 0 }
+    /// WasmBody4：v2 会话维护的 position:fixed 槽位全集；None 时走全量 live_slots 扫描。
+    fn fixed_slots(&self) -> Option<&'a [usize]> { None }
 }
 
 struct Engine<'a, S: LayoutSource<'a>> {
@@ -427,10 +433,22 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         let initial = [0.0, 0.0, viewport.width, viewport.height];
         engine.layout_box(root, root_margin.left, root_y, viewport.width, viewport.height, 16.0, Some(initial), None, &[]);
     }
-    let mut fixed_nodes: Vec<(usize, usize)> = live_slots.iter().copied()
-        .filter(|index| engine.is_fixed(*index))
-        .map(|index| (engine.depth_of(index), index))
-        .collect();
+    let mut fixed_nodes: Vec<(usize, usize)> = if crate::layout::WASM_BODY4_FAST {
+        match source.fixed_slots() {
+            Some(fixed_slots) => fixed_slots.iter().copied()
+                .map(|index| (engine.depth_of(index), index))
+                .collect(),
+            None => live_slots.iter().copied()
+                .filter(|index| engine.is_fixed(*index))
+                .map(|index| (engine.depth_of(index), index))
+                .collect(),
+        }
+    } else {
+        live_slots.iter().copied()
+            .filter(|index| engine.is_fixed(*index))
+            .map(|index| (engine.depth_of(index), index))
+            .collect()
+    };
     fixed_nodes.sort_by_key(|(depth, index)| (*depth, *index));
     for (_, index) in fixed_nodes {
         if engine.is_display_none(index) || engine.has_display_none_ancestor(index) { continue; }
