@@ -197,6 +197,8 @@ pub struct LayoutCache {
     entries: HashMap<usize, Vec<CachedSubtree>>,
     /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位只规范一次。
     canon_cache: HashMap<usize, CanonCacheEntry>,
+    /// WasmBody4：本帧写入过的 fresh 变体槽位，into_parts 只转换这些槽位而不是扫全表。
+    fresh_slots: Vec<usize>,
     hits: u32,
     misses: u32,
     reflow_nodes: u32,
@@ -209,9 +211,19 @@ pub struct LayoutCache {
 impl LayoutCache {
     pub fn new(dirty: HashSet<usize>, mut entries: HashMap<usize, Vec<CachedSubtree>>) -> Self {
         // 脏槽位的旧变体全部作废；本帧重新布局写入的新变体可直接参与普通命中。
-        entries.retain(|slot, _| !dirty.contains(slot));
-        for variants in entries.values_mut() {
-            for entry in variants { entry.fresh_laid = None; }
+        if crate::layout::WASM_BODY4_FAST {
+            if dirty.len() * 2 < entries.len() {
+                for slot in dirty.iter() { entries.remove(slot); }
+            } else {
+                entries.retain(|slot, _| !dirty.contains(slot));
+            }
+            // 帧间 entries 由 into_parts 交还，fresh_laid 已在上一帧全部转换并清空；
+            // 此处不再全表扫描清零（真值仅 cache_store 本帧新建变体持有）。
+        } else {
+            entries.retain(|slot, _| !dirty.contains(slot));
+            for variants in entries.values_mut() {
+                for entry in variants { entry.fresh_laid = None; }
+            }
         }
         let has_old_variants = entries.values().any(|variants| !variants.is_empty());
         let touched_capacity = if crate::layout::WASM_BODY2_FAST { dirty.len().max(8) } else { 0 };
@@ -223,7 +235,7 @@ impl LayoutCache {
         Self {
             dirty,
             touched: if crate::layout::WASM_BODY2_FAST { HashSet::with_capacity(touched_capacity) } else { HashSet::new() },
-            entries, canon_cache: HashMap::new(), hits: 0, misses: 0,
+            entries, canon_cache: HashMap::new(), fresh_slots: Vec::new(), hits: 0, misses: 0,
             reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
             measure_abs_skip,
         }
@@ -241,10 +253,23 @@ impl LayoutCache {
     }
 
     pub fn into_parts(mut self) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, HashSet<usize>, HashSet<usize>) {
-        for variants in self.entries.values_mut() {
-            for entry in variants.iter_mut() {
-                if entry.fresh_laid.is_some() {
-                    entry.convert_fresh_to_relative();
+        if crate::layout::WASM_BODY4_FAST {
+            let fresh_slots = std::mem::take(&mut self.fresh_slots);
+            for slot in fresh_slots {
+                if let Some(variants) = self.entries.get_mut(&slot) {
+                    for entry in variants.iter_mut() {
+                        if entry.fresh_laid.is_some() {
+                            entry.convert_fresh_to_relative();
+                        }
+                    }
+                }
+            }
+        } else {
+            for variants in self.entries.values_mut() {
+                for entry in variants.iter_mut() {
+                    if entry.fresh_laid.is_some() {
+                        entry.convert_fresh_to_relative();
+                    }
                 }
             }
         }
@@ -261,8 +286,16 @@ impl LayoutCache {
         Some(list.remove(pos))
     }
 
+    #[inline]
+    fn track_fresh(&mut self, index: usize, entry: &CachedSubtree) {
+        if crate::layout::WASM_BODY4_FAST && entry.fresh_laid.is_some() {
+            self.fresh_slots.push(index);
+        }
+    }
+
     /// 写入变体：同键替换并移到 MRU 尾，超上限淘汰最久未用变体。
     fn put_variant(&mut self, index: usize, entry: CachedSubtree) {
+        self.track_fresh(index, &entry);
         let list = self.entries.entry(index).or_default();
         if let Some(pos) = list.iter().position(|item| item.key == entry.key) {
             list.remove(pos);
@@ -274,6 +307,7 @@ impl LayoutCache {
     /// 命中取出后放回 MRU 尾：同键变体已取出且取出后长度必小于上限，无需重复键扫描/插入表项。
     #[inline]
     fn put_variant_back(&mut self, index: usize, entry: CachedSubtree) {
+        self.track_fresh(index, &entry);
         if let Some(list) = self.entries.get_mut(&index) {
             if list.len() < VARIANT_CAP {
                 list.push(entry);

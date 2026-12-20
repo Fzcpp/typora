@@ -8,6 +8,8 @@ use super::text::{can_break_between, push_unit};
 pub(super) fn char_is_whitespace_fast(ch: char) -> bool {
     if ch.is_ascii() {
         matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+    } else if (ch as u32) > 0x3000 {
+        false
     } else {
         ch.is_whitespace()
     }
@@ -25,7 +27,9 @@ fn no_break_before_fast(ch: char) -> bool {
     if ch.is_ascii() {
         matches!(ch, ',' | '.' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '%')
     } else {
-        super::text::NO_BREAK_BEFORE.contains(ch)
+        matches!(ch,
+            '。' | '、' | '，' | '．' | '：' | '；' | '！' | '？' | '）' | '］' | '｝'
+            | '〉' | '》' | '」' | '』' | '】' | '〕' | '…' | '‥' | '％' | '‰' | '℃')
     }
 }
 
@@ -34,7 +38,7 @@ fn no_break_after_fast(ch: char) -> bool {
     if ch.is_ascii() {
         matches!(ch, '(' | '[' | '{')
     } else {
-        super::text::NO_BREAK_AFTER.contains(ch)
+        matches!(ch, '（' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〔')
     }
 }
 
@@ -514,7 +518,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 return;
             }
-            let first_advances = first_line.and_then(|first| first.advances.as_deref());
+            let has_first = template.first.is_some();
+            let first_advances = if has_first { first_line.and_then(|first| first.advances.as_deref()) } else { None };
             let mut start_original = 0usize;
             let mut unit_space = false;
             let mut width = 0.0f32;
@@ -536,9 +541,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     prev_emitted_space = false;
                 }
                 let advance = advances.get(index).copied().unwrap_or(0.0);
-                let first_advance = match first_advances {
-                    Some(list) => list.get(index).copied().unwrap_or(advance),
-                    None => advance,
+                let first_advance = if has_first {
+                    match first_advances {
+                        Some(list) => list.get(index).copied().unwrap_or(advance),
+                        None => advance,
+                    }
+                } else {
+                    0.0
                 };
                 if ch == '\n' && preserve {
                     if open && index > start_original {
@@ -579,7 +588,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 open = true;
                 width += advance;
-                first_width += first_advance;
+                if has_first { first_width += first_advance; }
                 prev = Some(ch);
             }
             if open {
@@ -1368,6 +1377,13 @@ mod tests {
             for b in 0u8..=0x7F {
                 assert_eq!(ascii_can_break_between_fast(a, b), can_break_between_fast(a as char, b as char), "ascii {:#x} {:#x}", a, b);
             }
+        }
+        for code in 0u32..=0xFFFF {
+            let Some(ch) = char::from_u32(code) else { continue; };
+            assert_eq!(char_is_whitespace_fast(ch), ch.is_whitespace(), "bmp ws {:#x}", code);
+            assert_eq!(is_cjk_fast(ch), super::text::is_cjk(ch), "bmp cjk {:#x}", code);
+            assert_eq!(no_break_before_fast(ch), super::text::NO_BREAK_BEFORE.contains(ch), "bmp nbb {:#x}", code);
+            assert_eq!(no_break_after_fast(ch), super::text::NO_BREAK_AFTER.contains(ch), "bmp nba {:#x}", code);
         }
     }
 }

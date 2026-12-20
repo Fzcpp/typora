@@ -1192,10 +1192,10 @@ impl CompiledStyle {
     pub(super) fn is_display_none(&self) -> bool {
         if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_DISPLAY_NONE) != 0 } else { self.display() == "none" }
     }
-    pub(super) fn is_out_of_flow(&self) -> bool {
+    pub(crate) fn is_out_of_flow(&self) -> bool {
         if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_OUT_OF_FLOW) != 0 } else { matches!(self.position(), "absolute" | "fixed") }
     }
-    pub(super) fn is_fixed(&self) -> bool {
+    pub(crate) fn is_fixed(&self) -> bool {
         if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_FIXED) != 0 } else { self.position() == "fixed" }
     }
     pub(super) fn is_positioned(&self) -> bool {
@@ -1204,7 +1204,7 @@ impl CompiledStyle {
     pub(super) fn is_flex_container(&self) -> bool {
         if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_FLEX_CONTAINER) != 0 } else { self.display().contains("flex") }
     }
-    pub(super) fn is_grid_container(&self) -> bool {
+    pub(crate) fn is_grid_container(&self) -> bool {
         if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_GRID_CONTAINER) != 0 } else { self.display().contains("grid") }
     }
     pub(super) fn is_inline_display(&self) -> bool {
