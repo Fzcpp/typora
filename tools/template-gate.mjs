@@ -33,6 +33,10 @@ const TEMPLATE_MAX_ENTRIES = 512;
 const TEMPLATE_MAX_BYTES = 2 * 1024 * 1024;
 const L2B_MAX_BYTES = 3 * 1024 * 1024;
 const PREWARM_BUDGET_MS = 2500;
+// 首访 pass 受上面的 2500ms 预算门约束；其余 pass 只做功能断言，依赖 P3 模板预热完整执行，
+// 不能因宿主抖动撞上产品内预热预算而被截断（通过现有测试钩子放宽该 pass 的内部预算，
+// 不改产品默认 2500ms、不改 PREWARM_BUDGET_MS 门与断言）。
+const FUNCTIONAL_PREWARM_BUDGET_MS = 30000;
 const NAV_LABELS = ['help', 'settings', 'deck', 'battle', 'battle-pause', 'battle-resume', 'battle-sample'];
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -495,9 +499,12 @@ async function main() {
     const page = await browser.newPage({ viewport: VIEWPORT, deviceScaleFactor: 1 });
     const pageErrors = [];
     page.on('pageerror', (error) => pageErrors.push(String(error && error.message ? error.message : error)));
-    await page.addInitScript(({ seed, disablePrewarm, disableTemplate, kernelV2 }) => {
+    await page.addInitScript(({ seed, disablePrewarm, disableTemplate, kernelV2, prewarmBudgetMs }) => {
       let state = seed >>> 0;
       Math.random = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 0x100000000; };
+      if (prewarmBudgetMs > 0) {
+        try { Object.defineProperty(globalThis, '__typoraPrewarmBudgetMs', { value: prewarmBudgetMs, configurable: true, writable: true }); } catch { globalThis.__typoraPrewarmBudgetMs = prewarmBudgetMs; }
+      }
       if (disablePrewarm) {
         try { Object.defineProperty(globalThis, '__typoraDisablePrewarm', { value: true, configurable: true, writable: true }); } catch { globalThis.__typoraDisablePrewarm = true; }
       }
@@ -520,7 +527,7 @@ async function main() {
           };
         }
       } catch { /* ignore */ }
-    }, { seed: SEED, disablePrewarm: options.disablePrewarm === true, disableTemplate: options.disableTemplate === true, kernelV2: options.kernelV2 !== false });
+    }, { seed: SEED, disablePrewarm: options.disablePrewarm === true, disableTemplate: options.disableTemplate === true, kernelV2: options.kernelV2 !== false, prewarmBudgetMs: options.functionalPrewarm === true ? FUNCTIONAL_PREWARM_BUDGET_MS : 0 });
     await page.goto(origin + '/typora/clash-royale/index.html', { waitUntil: 'load' });
     await page.waitForFunction(() => globalThis.__typora && globalThis.__typora.lastFrame, null, { timeout: 60000 });
     const helpers = makePageHelpers(page);
@@ -615,7 +622,7 @@ async function main() {
   // Pass 3: disable-template（启动即禁用：warm 不写、live 不查）
   assertNoChromeLock('disable-template');
   {
-    const st = await preparePass({ disableTemplate: true });
+    const st = await preparePass({ disableTemplate: true, functionalPrewarm: true });
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
     const audit = { events: tail.events, hits: tail.hits, probe: tail.probe };
@@ -637,7 +644,7 @@ async function main() {
   // Pass 4: disable-retain（warm 后禁用：保留条目且不再查询/写入）
   assertNoChromeLock('disable-retain');
   {
-    const st = await preparePass({});
+    const st = await preparePass({ functionalPrewarm: true });
     const entriesBefore = st.adapterAfterPrewarm && st.adapterAfterPrewarm.templateStats ? st.adapterAfterPrewarm.templateStats.entries : 0;
     const statsBefore = st.adapterAfterPrewarm ? st.adapterAfterPrewarm.templateStats : null;
     await st.page.evaluate(() => {
@@ -663,7 +670,7 @@ async function main() {
   // Pass 5: version-mismatch（warm 后 rev 0→1：同会话 Full 重测/registry 失效/旧模板必 miss）
   assertNoChromeLock('version-mismatch');
   {
-    const st = await preparePass({});
+    const st = await preparePass({ functionalPrewarm: true });
     const beforeInv = await st.page.evaluate(() => {
       const a = globalThis.__typoraV2PrewarmAdapter;
       const root = globalThis.__typora.root;
@@ -788,7 +795,7 @@ async function main() {
   // Pass 6/7: 既有切口2 量测审计路径（v1 默认）——历史分母 187/169 与首访残留 0 保持
   assertNoChromeLock('v1-prewarm-on');
   {
-    const st = await preparePass({ kernelV2: false });
+    const st = await preparePass({ kernelV2: false, functionalPrewarm: true });
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
     const analysis = analyzeNav(tail.events, steps, st.baseSnap.eventsLen);

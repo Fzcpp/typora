@@ -13,6 +13,31 @@ fn valign_text(value: &str, fast: bool) -> &str {
     if fast && value.is_empty() { "baseline" } else { value }
 }
 
+const VALIGN_BASELINE: u8 = 0;
+const VALIGN_MIDDLE: u8 = 1;
+const VALIGN_TOP: u8 = 2;
+const VALIGN_BOTTOM: u8 = 3;
+
+#[inline]
+fn valign_kind_of(raw: &str) -> u8 {
+    match raw {
+        "middle" => VALIGN_MIDDLE,
+        "top" | "text-top" => VALIGN_TOP,
+        "bottom" | "text-bottom" => VALIGN_BOTTOM,
+        _ => VALIGN_BASELINE,
+    }
+}
+
+#[inline]
+fn item_valign_kind(item: &InlineItem) -> u8 {
+    if crate::layout::INLINE_BOX_FLEX_FAST {
+        item.valign_kind
+    } else {
+        let _ = VALIGN_BASELINE;
+        valign_kind_of(valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST))
+    }
+}
+
 
 /// ::first-line 下的同一单元的宽度与垂直度量。
 #[derive(Clone)]
@@ -44,6 +69,7 @@ pub(super) struct InlineItem {
     /// 行内级盒的垂直外边距参与行盒基线对齐（display:inline 的上下外边距不适用，恒 0）。
     pub(super) margin_top: f32,
     pub(super) valign: String,
+    pub(super) valign_kind: u8,
     /// 文本单元：属于哪一段（inline 序列里的序号）。
     pub(super) run: Option<usize>,
     /// 单元在 node.text 里的字符区间（结束不含）。
@@ -98,7 +124,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             margin_left: 0.0,
             margin_right: 0.0,
             margin_top: 0.0,
-            valign: if crate::layout::LAYOUT_TRIM_FAST { String::new() } else { "baseline".to_string() },
+            valign: if crate::layout::INLINE_BOX_FLEX_FAST || crate::layout::LAYOUT_TRIM_FAST { String::new() } else { "baseline".to_string() },
+            valign_kind: VALIGN_BASELINE,
             line_metrics: None,
             run: None,
             start: 0,
@@ -208,7 +235,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         };
         let mut line_metrics = line_metrics;
-        let mut valign = canonical_valign(kid_style.keyword("verticalAlign", "baseline"), crate::layout::LAYOUT_TRIM_FAST);
+        let __valign_raw = kid_style.keyword("verticalAlign", "baseline");
+        let mut valign_kind = valign_kind_of(__valign_raw);
+        let mut valign = if crate::layout::INLINE_BOX_FLEX_FAST { String::new() } else { canonical_valign(__valign_raw, crate::layout::LAYOUT_TRIM_FAST) };
         // 嵌套行内扁平化（单子情形）：display:inline 包装本身不建行盒（CSS 行内盒扁平化），
         // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
         // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
@@ -228,6 +257,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         let inner = self.inline_element_item(inner_kid, cw, ch, font_size, base);
                         border_ascent = kid_border.top + kid_padding.top + inner.ascent;
                         valign = inner.valign;
+                        valign_kind = inner.valign_kind;
                         line_metrics = None;
                     }
                 }
@@ -244,6 +274,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             margin_right: kid_margin.right,
             margin_top,
             valign,
+            valign_kind,
             line_metrics,
             run: None,
             start: 0,
@@ -305,6 +336,78 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 descent: first_item.descent,
                 line_metrics: first_item.line_metrics,
             });
+        }
+        if crate::layout::INLINE_BOX_FLEX_FAST {
+            let first_advances = first_line.and_then(|first| first.advances.as_deref());
+            let mut start_original = 0usize;
+            let mut unit_space = false;
+            let mut width = 0.0f32;
+            let mut first_width = 0.0f32;
+            let mut open = false;
+            let mut prev: Option<char> = None;
+            let mut total = 0usize;
+            let mut prev_emitted_space = false;
+            for (index, raw_ch) in text.chars().enumerate() {
+                total = index + 1;
+                if raw_ch == '\r' { continue; }
+                let mut ch = raw_ch;
+                if raw_ch.is_whitespace() && !preserve {
+                    if prev_emitted_space { continue; }
+                    prev_emitted_space = true;
+                    ch = ' ';
+                } else {
+                    prev_emitted_space = false;
+                }
+                let advance = *advances.get(index).unwrap_or(&0.0);
+                let first_advance = first_advances
+                    .and_then(|list| list.get(index).copied())
+                    .unwrap_or(advance);
+                if ch == '\n' && preserve {
+                    if open && index > start_original {
+                        push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                    }
+                    let mut forced = template.clone();
+                    forced.run = Some(run);
+                    forced.start = offset + index;
+                    forced.end = offset + index;
+                    forced.width = 0.0;
+                    if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
+                    forced.force_break = true;
+                    items.push(forced);
+                    open = false;
+                    width = 0.0;
+                    first_width = 0.0;
+                    prev = None;
+                    start_original = index + 1;
+                    unit_space = false;
+                    continue;
+                }
+                let space = ch.is_whitespace();
+                let breakable = match prev {
+                    Some(previous) => can_break_between(previous, ch),
+                    None => false,
+                };
+                if open && breakable {
+                    push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                    start_original = index;
+                    unit_space = space;
+                    width = 0.0;
+                    first_width = 0.0;
+                } else if !open {
+                    start_original = index;
+                    unit_space = space;
+                    width = 0.0;
+                    first_width = 0.0;
+                }
+                open = true;
+                width += advance;
+                first_width += first_advance;
+                prev = Some(ch);
+            }
+            if open {
+                push_unit(items, &template, run, offset, start_original, total, width, first_width, unit_space, strut);
+            }
+            return;
         }
         let first_advances = first_line.and_then(|first| first.advances.as_deref());
         let total = text.chars().count();
@@ -472,23 +575,28 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let nowrap = white_space.contains("nowrap") || white_space == "pre";
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
         let rtl = self.keyword(index, "direction", "ltr") == "rtl";
-        let align_owned: String;
-        let align: &str = if crate::layout::LAYOUT_TRIM_FAST {
-            match self.keyword(index, "textAlign", "start") {
-                "start" => if rtl { "right" } else { "left" },
-                "end" => if rtl { "left" } else { "right" },
-                // Blink 给 <caption> 的 UA 值是内部关键字 -webkit-center，计算样式原样带出。
-                "-webkit-center" => "center",
-                other => other,
-            }
+        let align_kind: u8 = if crate::layout::INLINE_BOX_FLEX_FAST {
+            self.style_of(index).text_align_kind()
         } else {
-            align_owned = match self.keyword(index, "textAlign", "start") {
-                "start" => if rtl { "right".to_string() } else { "left".to_string() },
-                "end" => if rtl { "left".to_string() } else { "right".to_string() },
-                "-webkit-center" => "center".to_string(),
-                other => other.to_string(),
+            let align_owned: String;
+            let align: &str = if crate::layout::LAYOUT_TRIM_FAST {
+                match self.keyword(index, "textAlign", "start") {
+                    "start" => if rtl { "right" } else { "left" },
+                    "end" => if rtl { "left" } else { "right" },
+                    // Blink 给 <caption> 的 UA 值是内部关键字 -webkit-center，计算样式原样带出。
+                    "-webkit-center" => "center",
+                    other => other,
+                }
+            } else {
+                align_owned = match self.keyword(index, "textAlign", "start") {
+                    "start" => if rtl { "right".to_string() } else { "left".to_string() },
+                    "end" => if rtl { "left".to_string() } else { "right".to_string() },
+                    "-webkit-center" => "center".to_string(),
+                    other => other.to_string(),
+                };
+                align_owned.as_str()
             };
-            align_owned.as_str()
+            match align { "center" => 2, "right" | "end" => 1, _ => 0 }
         };
         let indent = self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0);
         let x_height = match self.nodes.text_metrics(index) {
@@ -660,13 +768,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut group_descent = first_descent;
         let note_vertical = |item: &InlineItem, item_ascent: f32, item_descent: f32, ascent: &mut f32, descent: &mut f32| {
             let height = item_ascent + item_descent;
-            match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
-                "middle" => {
+            match item_valign_kind(item) {
+                VALIGN_MIDDLE => {
                     let above = height / 2.0 + x_height / 2.0;
                     *ascent = ascent.max(above);
                     *descent = descent.max(height - above);
                 }
-                "top" | "text-top" | "bottom" | "text-bottom" => {}
+                VALIGN_TOP | VALIGN_BOTTOM => {}
                 _ => {
                     *ascent = ascent.max(item_ascent);
                     *descent = descent.max(item_descent);
@@ -750,13 +858,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let item = &items[*slot];
                 let (item_ascent, item_descent) = line_metrics_for(item, is_first_line);
                 let height = item_ascent + item_descent;
-                match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
-                    "middle" => {
+                match item_valign_kind(item) {
+                    VALIGN_MIDDLE => {
                         let above = height / 2.0 + x_height / 2.0;
                         ascent = ascent.max(above);
                         descent = descent.max(height - above);
                     }
-                    "top" | "text-top" | "bottom" | "text-bottom" => {}
+                    VALIGN_TOP | VALIGN_BOTTOM => {}
                     _ => {
                         ascent = ascent.max(item_ascent);
                         descent = descent.max(item_descent);
@@ -772,9 +880,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if height <= line_height + 0.01 {
                     continue;
                 }
-                match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
-                    "top" | "text-top" => descent = descent.max(height - ascent),
-                    "bottom" | "text-bottom" => ascent = ascent.max(height - descent),
+                match item_valign_kind(item) {
+                    VALIGN_TOP => descent = descent.max(height - ascent),
+                    VALIGN_BOTTOM => ascent = ascent.max(height - descent),
                     _ => {}
                 }
             }
@@ -792,9 +900,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     visible += item.margin_left + width_for(item, is_first_line) + item.margin_right;
                 }
             }
-            let aligned = match align {
-                "center" => ((line_limit - visible) / 2.0).max(0.0),
-                "right" | "end" => (line_limit - visible).max(0.0),
+            let aligned = match align_kind {
+                2 => ((line_limit - visible) / 2.0).max(0.0),
+                1 => (line_limit - visible).max(0.0),
                 _ => 0.0,
             };
             let mut cursor = cx + inset_left + if is_first_line { indent } else { 0.0 } + aligned;
@@ -813,10 +921,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 cursor += item.margin_left;
                 if let Some(kid) = item.index {
                     let height = item.ascent + item.descent;
-                    let offset = match valign_text(&item.valign, crate::layout::LAYOUT_TRIM_FAST) {
-                        "middle" => ascent - (height / 2.0 + x_height / 2.0),
-                        "top" | "text-top" => 0.0,
-                        "bottom" | "text-bottom" => line_height - height,
+                    let offset = match item_valign_kind(item) {
+                        VALIGN_MIDDLE => ascent - (height / 2.0 + x_height / 2.0),
+                        VALIGN_TOP => 0.0,
+                        VALIGN_BOTTOM => line_height - height,
                         _ => ascent - item.ascent,
                     };
                     // offset 对齐的是外边距盒顶；layout_box 的位置是边框盒顶，要加回 margin-top。
@@ -991,5 +1099,19 @@ mod tests {
             if raw == "baseline" { assert!(fast.is_empty(), "baseline sentinel must not allocate"); }
             else { assert_eq!(fast, raw); }
         }
+    }
+
+    #[test]
+    fn valign_kind_dispatch_matches_text_semantics() {
+        for raw in ["baseline", "middle", "top", "text-top", "bottom", "text-bottom", "sub", "super"] {
+            let slow = valign_kind_of(valign_text(&canonical_valign(raw, false), false));
+            let fast = valign_kind_of(raw);
+            assert_eq!(fast, slow, "{raw}");
+        }
+        assert_eq!(valign_kind_of("baseline"), VALIGN_BASELINE);
+        assert_eq!(valign_kind_of("middle"), VALIGN_MIDDLE);
+        assert_eq!(valign_kind_of("top"), VALIGN_TOP);
+        assert_eq!(valign_kind_of("text-bottom"), VALIGN_BOTTOM);
+        assert_eq!(valign_kind_of("super"), VALIGN_BASELINE);
     }
 }

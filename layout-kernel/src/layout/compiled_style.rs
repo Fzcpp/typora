@@ -879,16 +879,42 @@ pub(crate) fn fnv1a32(bytes: &[u8]) -> u32 {
     hash
 }
 
-const LF_DISPLAY_NONE: u16 = 1 << 0;
-const LF_FLEX_CONTAINER: u16 = 1 << 1;
-const LF_GRID_CONTAINER: u16 = 1 << 2;
-const LF_INLINE_DISPLAY: u16 = 1 << 3;
-const LF_INLINE_START: u16 = 1 << 4;
-const LF_TABLE_CONTAINER: u16 = 1 << 5;
-const LF_OUT_OF_FLOW: u16 = 1 << 6;
-const LF_FIXED: u16 = 1 << 7;
-const LF_POSITIONED: u16 = 1 << 8;
-const LF_BFC_STYLE: u16 = 1 << 9;
+/// 与 inline/flex 对齐分支等价的 textAlign 归一分类：0=left/other，1=right/end，2=center。
+#[inline]
+fn normalized_text_align_kind(raw: &str, rtl: bool) -> u8 {
+    match raw {
+        "start" => if rtl { 1 } else { 0 },
+        "end" => if rtl { 0 } else { 1 },
+        "-webkit-center" => 2,
+        other => match other { "center" => 2, "right" | "end" => 1, _ => 0 },
+    }
+}
+
+const LF_DISPLAY_NONE: u32 = 1 << 0;
+const LF_FLEX_CONTAINER: u32 = 1 << 1;
+const LF_GRID_CONTAINER: u32 = 1 << 2;
+const LF_INLINE_DISPLAY: u32 = 1 << 3;
+const LF_INLINE_START: u32 = 1 << 4;
+const LF_TABLE_CONTAINER: u32 = 1 << 5;
+const LF_OUT_OF_FLOW: u32 = 1 << 6;
+const LF_FIXED: u32 = 1 << 7;
+const LF_POSITIONED: u32 = 1 << 8;
+const LF_BFC_STYLE: u32 = 1 << 9;
+const LF_BOX_SIZING_BORDER_BOX: u32 = 1 << 10;
+const LF_TABLE_CELL: u32 = 1 << 11;
+const LF_MARGIN_TOP_AUTO: u32 = 1 << 12;
+const LF_MARGIN_RIGHT_AUTO: u32 = 1 << 13;
+const LF_MARGIN_BOTTOM_AUTO: u32 = 1 << 14;
+const LF_MARGIN_LEFT_AUTO: u32 = 1 << 15;
+const LF_OVERFLOW_X_VISIBLE: u32 = 1 << 16;
+const LF_OVERFLOW_Y_VISIBLE: u32 = 1 << 17;
+
+#[inline]
+fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
+    let chosen = if primary.trim().is_empty() { fallback } else { primary };
+    let token = chosen.split_whitespace().next().unwrap_or("visible");
+    token.is_empty() || token == "visible"
+}
 
 /// 编译后的节点样式：布局热读键为定长字段（trim 后原文），长度/边距/字号/ch 在编译期预解析；
 /// `raw_pairs` 只用于 SetStyle 的 changed_mask 权威对拍与未编译键兜底，热路径不触碰。
@@ -903,7 +929,8 @@ pub struct CompiledStyle {
     font_size_pre: Option<f32>,
     font_signature: FontSignature,
     font_metrics_id: u32,
-    layout_flags: u16,
+    layout_flags: u32,
+    text_align_kind: u8,
     raw_pairs: Vec<(Box<str>, StyleRaw)>,
     template_canonical_cache: RefCell<Option<Rc<Vec<u8>>>>,
 }
@@ -981,6 +1008,7 @@ impl CompiledStyle {
             font_signature: FontSignature::default(),
             font_metrics_id: 0,
             layout_flags: 0,
+            text_align_kind: 0,
             raw_pairs,
             template_canonical_cache: RefCell::new(None),
         };
@@ -1050,14 +1078,19 @@ impl CompiledStyle {
         self.font_metrics_id = fnv1a32(&signature.key);
         self.font_signature = signature;
         self.layout_flags = self.compute_layout_flags();
+        self.text_align_kind = self.compute_text_align_kind();
     }
 
-    fn compute_layout_flags(&self) -> u16 {
+    fn compute_text_align_kind(&self) -> u8 {
+        normalized_text_align_kind(self.keyword("textAlign", "start"), self.keyword("direction", "ltr") == "rtl")
+    }
+
+    fn compute_layout_flags(&self) -> u32 {
         let display = self.display();
         let position = self.position();
         let overflow = self.keyword("overflow", "visible");
         let float_value = self.keyword("float", "none");
-        let mut flags = 0u16;
+        let mut flags = 0u32;
         if display == "none" { flags |= LF_DISPLAY_NONE; }
         if display.contains("flex") { flags |= LF_FLEX_CONTAINER; }
         if display.contains("grid") { flags |= LF_GRID_CONTAINER; }
@@ -1073,6 +1106,15 @@ impl CompiledStyle {
             || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid" {
             flags |= LF_BFC_STYLE;
         }
+        if self.keyword("boxSizing", "content-box") == "border-box" { flags |= LF_BOX_SIZING_BORDER_BOX; }
+        if display == "table-cell" { flags |= LF_TABLE_CELL; }
+        if self.raw("marginTop") == "auto" { flags |= LF_MARGIN_TOP_AUTO; }
+        if self.raw("marginRight") == "auto" { flags |= LF_MARGIN_RIGHT_AUTO; }
+        if self.raw("marginBottom") == "auto" { flags |= LF_MARGIN_BOTTOM_AUTO; }
+        if self.raw("marginLeft") == "auto" { flags |= LF_MARGIN_LEFT_AUTO; }
+        let overflow = self.raw("overflow");
+        if overflow_axis_visible_raw(self.raw("overflowX"), overflow) { flags |= LF_OVERFLOW_X_VISIBLE; }
+        if overflow_axis_visible_raw(self.raw("overflowY"), overflow) { flags |= LF_OVERFLOW_Y_VISIBLE; }
         flags
     }
 
@@ -1171,8 +1213,42 @@ impl CompiledStyle {
                 || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid"
         }
     }
+    pub(super) fn text_align_kind(&self) -> u8 {
+        if crate::layout::INLINE_BOX_FLEX_FAST {
+            self.text_align_kind
+        } else {
+            normalized_text_align_kind(self.keyword("textAlign", "start"), self.keyword("direction", "ltr") == "rtl")
+        }
+    }
+    pub(super) fn is_border_box(&self) -> bool {
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_BOX_SIZING_BORDER_BOX) != 0 } else { self.keyword("boxSizing", "content-box") == "border-box" }
+    }
+    pub(super) fn is_table_cell(&self) -> bool {
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_TABLE_CELL) != 0 } else { self.display() == "table-cell" }
+    }
+    pub(super) fn margin_top_auto(&self) -> bool {
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_TOP_AUTO) != 0 } else { self.raw("marginTop") == "auto" }
+    }
+    pub(super) fn margin_right_auto(&self) -> bool {
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_RIGHT_AUTO) != 0 } else { self.raw("marginRight") == "auto" }
+    }
+    pub(super) fn margin_bottom_auto(&self) -> bool {
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_BOTTOM_AUTO) != 0 } else { self.raw("marginBottom") == "auto" }
+    }
+    pub(super) fn margin_left_auto(&self) -> bool {
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_LEFT_AUTO) != 0 } else { self.raw("marginLeft") == "auto" }
+    }
+    pub(super) fn overflow_visible_axis(&self, row_axis: bool) -> bool {
+        if crate::layout::INLINE_BOX_FLEX_FAST {
+            if row_axis { (self.layout_flags & LF_OVERFLOW_X_VISIBLE) != 0 } else { (self.layout_flags & LF_OVERFLOW_Y_VISIBLE) != 0 }
+        } else if row_axis {
+            overflow_axis_visible_raw(self.raw("overflowX"), self.raw("overflow"))
+        } else {
+            overflow_axis_visible_raw(self.raw("overflowY"), self.raw("overflow"))
+        }
+    }
     #[cfg(test)]
-    pub(crate) fn layout_flags_for_test(&self) -> u16 { self.layout_flags }
+    pub(crate) fn layout_flags_for_test(&self) -> u32 { self.layout_flags }
 
     pub(super) fn resolved_px(&self, key: &str, basis: f32, font: f32) -> f32 {
         style::resolved(self.raw(key), basis, font, self.ch_width).unwrap_or(0.0)
@@ -1280,6 +1356,26 @@ mod tests {
     }
 
     #[test]
+    fn text_align_kind_matches_baseline_normalization() {
+        let cases = [
+            ("start", 0u8), ("end", 1), ("center", 2), ("right", 1), ("left", 0),
+            ("-webkit-center", 2), ("unknown", 0),
+        ];
+        for (align, expected_ltr) in cases {
+            for (direction, rtl) in [("ltr", false), ("rtl", true)] {
+                let style = style(serde_json::json!({ "textAlign": align, "direction": direction }));
+                let raw = style.keyword("textAlign", "start");
+                let actual = style.text_align_kind();
+                assert_eq!(actual, normalized_text_align_kind(raw, rtl), "align={align} dir={direction}");
+                if !rtl { assert_eq!(actual, expected_ltr, "align={align} ltr"); }
+                else if align == "start" { assert_eq!(actual, 1); }
+                else if align == "end" { assert_eq!(actual, 0); }
+                else { assert_eq!(actual, expected_ltr, "align={align} rtl"); }
+            }
+        }
+    }
+
+    #[test]
     fn layout_flags_match_string_predicates() {
         let cases = [
             serde_json::json!({}),
@@ -1325,6 +1421,58 @@ mod tests {
             assert_eq!((flags & LF_DISPLAY_NONE) != 0, display == "none", "{value}");
             assert_eq!((flags & LF_OUT_OF_FLOW) != 0, matches!(position, "absolute" | "fixed"), "{value}");
             assert_eq!((flags & LF_BFC_STYLE) != 0, expect_bfc, "{value}");
+        }
+    }
+
+    #[test]
+    fn layout_flags_extra_box_predicates_match_baseline() {
+        let cases = [
+            serde_json::json!({}),
+            serde_json::json!({ "boxSizing": "border-box" }),
+            serde_json::json!({ "boxSizing": "content-box" }),
+            serde_json::json!({ "display": "table-cell" }),
+            serde_json::json!({ "display": "table-cell", "boxSizing": "border-box" }),
+            serde_json::json!({ "marginTop": "auto", "marginLeft": "auto" }),
+            serde_json::json!({ "marginRight": "auto", "marginBottom": "auto" }),
+            serde_json::json!({ "marginTop": "4px", "marginRight": "0px", "marginBottom": "auto", "marginLeft": "auto" }),
+            serde_json::json!({ "overflow": "hidden" }),
+            serde_json::json!({ "overflow": "visible" }),
+            serde_json::json!({ "overflow": "hidden", "overflowX": "visible" }),
+            serde_json::json!({ "overflow": "hidden", "overflowY": "visible" }),
+            serde_json::json!({ "overflow": "auto", "overflowX": "hidden visible" }),
+            serde_json::json!({ "overflowX": "scroll", "overflowY": "visible" }),
+            serde_json::json!({ "overflow": "hidden", "overflowX": "   ", "overflowY": "" }),
+            serde_json::json!({ "overflow": " visible  hidden ", "overflowX": "  " }),
+        ];
+        let axis_visible = |primary: &str, fallback: &str| -> bool {
+            let chosen = if primary.trim().is_empty() { fallback } else { primary };
+            let token = chosen.split_whitespace().next().unwrap_or("visible");
+            token.is_empty() || token == "visible"
+        };
+        for value in cases {
+            let style = style(value.clone());
+            let flags = style.layout_flags_for_test();
+            let border_box = style.keyword("boxSizing", "content-box") == "border-box";
+            let table_cell = style.display() == "table-cell";
+            assert_eq!(style.is_border_box(), border_box, "{value}");
+            assert_eq!((flags & LF_BOX_SIZING_BORDER_BOX) != 0, border_box, "{value}");
+            assert_eq!(style.is_table_cell(), table_cell, "{value}");
+            assert_eq!((flags & LF_TABLE_CELL) != 0, table_cell, "{value}");
+            assert_eq!(style.margin_top_auto(), style.raw("marginTop") == "auto", "{value}");
+            assert_eq!(style.margin_right_auto(), style.raw("marginRight") == "auto", "{value}");
+            assert_eq!(style.margin_bottom_auto(), style.raw("marginBottom") == "auto", "{value}");
+            assert_eq!(style.margin_left_auto(), style.raw("marginLeft") == "auto", "{value}");
+            assert_eq!((flags & LF_MARGIN_TOP_AUTO) != 0, style.raw("marginTop") == "auto", "{value}");
+            assert_eq!((flags & LF_MARGIN_RIGHT_AUTO) != 0, style.raw("marginRight") == "auto", "{value}");
+            assert_eq!((flags & LF_MARGIN_BOTTOM_AUTO) != 0, style.raw("marginBottom") == "auto", "{value}");
+            assert_eq!((flags & LF_MARGIN_LEFT_AUTO) != 0, style.raw("marginLeft") == "auto", "{value}");
+            let overflow = style.raw("overflow");
+            let x_visible = axis_visible(style.raw("overflowX"), overflow);
+            let y_visible = axis_visible(style.raw("overflowY"), overflow);
+            assert_eq!(style.overflow_visible_axis(true), x_visible, "{value}");
+            assert_eq!(style.overflow_visible_axis(false), y_visible, "{value}");
+            assert_eq!((flags & LF_OVERFLOW_X_VISIBLE) != 0, x_visible, "{value}");
+            assert_eq!((flags & LF_OVERFLOW_Y_VISIBLE) != 0, y_visible, "{value}");
         }
     }
 }
