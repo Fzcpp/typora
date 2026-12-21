@@ -102,7 +102,8 @@ struct CachedNode {
     has_padding: bool,
     padding_rel: [f32; 4],
     effective_font: Option<f32>,
-    subgrid_origin: Option<(usize, usize, usize, usize)>,
+    /// WasmBody8：极少出现的 subgrid 起源改为稀疏 Box 存储，CachedNode 从约 160B 压到约 128B。
+    subgrid_origin: Option<Box<(usize, usize, usize, usize)>>,
 }
 
 impl CachedSubtree {
@@ -226,7 +227,12 @@ impl LayoutCache {
                 for entry in variants { entry.fresh_laid = None; }
             }
         }
-        let has_old_variants = entries.values().any(|variants| !variants.is_empty());
+        // WasmBody8：entries 交还链路不会残留空变体列表，快路径直接判表非空避免稳态全表扫描。
+        let has_old_variants = if crate::layout::WASM_BODY8_FAST {
+            !entries.is_empty()
+        } else {
+            entries.values().any(|variants| !variants.is_empty())
+        };
         let touched_capacity = if crate::layout::WASM_BODY2_FAST { dirty.len().max(8) } else { 0 };
         let measure_abs_skip = measure_abs_skip_for_frame(
             MEASURE_ABS_SKIP_MODE,
@@ -547,14 +553,31 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     ) {
                         let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
                         if let Some(entry) = v2_template::probe_live_parts(&canon.bytes, &constraint, digest) {
-                            let indices = collect_preorder(&self.nodes, index);
                             let target_x = border_x + entry.meta.origin_rel_x;
                             let target_y = border_y + entry.meta.origin_rel_y;
-                            if let Some(laid) = self.restore_template(&indices, entry.as_ref(), target_x, target_y) {
-                                // 模板命中后写入普通 LayoutCache，后续帧直接普通相对缓存命中。
-                                let ticket = CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: None };
-                                self.cache_store(ticket, laid);
-                                return CacheLookup::Hit(laid);
+                            if crate::layout::WASM_BODY8_FAST {
+                                // WasmBody8：模板命中恢复几何的同时直接构造普通缓存快照，
+                                // 省掉 restore_template 后再由 cache_store 重扫子树/回读字段。
+                                let mut indices = std::mem::take(&mut self.template_preorder_scratch);
+                                self.fill_preorder(index, &mut indices);
+                                if indices.len() == entry.nodes.len() {
+                                    // 长度对齐才进入命中恢复；此处移动 key，避免命中路径克隆 CallKey.floats。
+                                    let laid = self.restore_template_and_store(
+                                        index, key, absolute, origin_rel_x, origin_rel_y,
+                                        &indices, entry.as_ref(), target_x, target_y,
+                                    );
+                                    self.template_preorder_scratch = indices;
+                                    return CacheLookup::Hit(laid);
+                                }
+                                self.template_preorder_scratch = indices;
+                            } else {
+                                let indices = collect_preorder(&self.nodes, index);
+                                if let Some(laid) = self.restore_template(&indices, entry.as_ref(), target_x, target_y) {
+                                    // 模板命中后写入普通 LayoutCache，后续帧直接普通相对缓存命中。
+                                    let ticket = CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: None };
+                                    self.cache_store(ticket, laid);
+                                    return CacheLookup::Hit(laid);
+                                }
                             }
                         }
                     }
@@ -733,8 +756,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None
             };
             self.effective_fonts[index] = node.effective_font;
-            match node.subgrid_origin {
-                Some(origin) => { self.subgrid_origins.insert(index, origin); }
+            match node.subgrid_origin.as_deref() {
+                Some(origin) => { self.subgrid_origins.insert(index, *origin); }
                 None => {
                     if !crate::layout::WASM_BODY2_FAST || !self.subgrid_origins.is_empty() {
                         self.subgrid_origins.remove(&index);
@@ -823,6 +846,166 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             ],
             bottom_margin: meta.bottom_margin,
         })
+    }
+
+    /// WasmBody8：把模板子树前序下标写入复用缓冲（顺序与 collect_preorder 完全一致）。
+    #[inline(never)]
+    fn fill_preorder(&mut self, root: usize, out: &mut Vec<usize>) {
+        out.clear();
+        let mut stack = std::mem::take(&mut self.cache_store_stack);
+        stack.clear();
+        stack.push(root);
+        while let Some(current) = stack.pop() {
+            out.push(current);
+            let kids = self.nodes.children(current);
+            for kid in kids.iter().rev() { stack.push(*kid); }
+        }
+        stack.clear();
+        self.cache_store_stack = stack;
+    }
+
+    /// WasmBody8：模板命中时一次前序遍历同时恢复几何并构造 LayoutCache 快照。
+    /// 写入的 out/padding/effective_fonts 与 restore_template 逐 bit 一致，缓存快照与
+    /// 原 restore_template + cache_store 的落盘值一致（仅内部 nodes 顺序改为前序）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn restore_template_and_store(
+        &mut self,
+        root: usize,
+        key: CallKey,
+        absolute: bool,
+        origin_rel_x: f32,
+        origin_rel_y: f32,
+        indices: &[usize],
+        entry: &TemplateEntry,
+        target_x: f32,
+        target_y: f32,
+    ) -> Laid {
+        let dirty_slot = match self.cache.as_ref() {
+            Some(cache) if !cache.dirty.is_empty() => cache.dirty.contains(&root),
+            _ => false,
+        };
+        let mut cached_nodes: Vec<CachedNode> = Vec::with_capacity(8);
+        let mut too_large_dirty = false;
+        for (position, node_index) in indices.iter().copied().enumerate() {
+            self.mark_touched(node_index);
+            let node = &entry.nodes[position];
+            let mut has_out = false;
+            let mut rect = [0.0f32; 4];
+            let mut content = [0.0f32; 4];
+            let mut cached_lines: Vec<CachedLine> = Vec::new();
+            if node.has_out {
+                has_out = true;
+                rect = [
+                    node.rect_rel[0] + target_x,
+                    node.rect_rel[1] + target_y,
+                    node.rect_rel[2],
+                    node.rect_rel[3],
+                ];
+                content = [
+                    node.content_rel[0] + target_x,
+                    node.content_rel[1] + target_y,
+                    node.content_rel[2],
+                    node.content_rel[3],
+                ];
+                let mut lines: Vec<LineBox> = Vec::new();
+                if !node.lines.is_empty() {
+                    lines.reserve(node.lines.len());
+                    cached_lines.reserve(node.lines.len());
+                    for line in &node.lines {
+                        let start = line.start as usize;
+                        let end = line.end as usize;
+                        let x = line.x_rel + target_x;
+                        let baseline = line.baseline_rel + target_y;
+                        lines.push(LineBox { start, end, x, width: line.width, baseline });
+                        cached_lines.push(CachedLine {
+                            start, end, x_rel: x, width: line.width, baseline_rel: baseline,
+                        });
+                    }
+                }
+                self.out[node_index] = Some(BoxRecord { rect, content, lines });
+            } else {
+                self.out[node_index] = None;
+            }
+            if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
+                self.lines_of.remove(node_index);
+            }
+            let padding = if node.has_padding {
+                Some([
+                    node.padding_rel[0] + target_x,
+                    node.padding_rel[1] + target_y,
+                    node.padding_rel[2],
+                    node.padding_rel[3],
+                ])
+            } else {
+                None
+            };
+            self.padding_boxes[node_index] = padding;
+            self.effective_fonts[node_index] = node.effective_font;
+            if !crate::layout::WASM_BODY2_FAST || !self.subgrid_origins.is_empty() {
+                self.subgrid_origins.remove(&node_index);
+            }
+            if dirty_slot && cached_nodes.len() >= DIRTY_STORE_NODE_LIMIT {
+                too_large_dirty = true;
+            }
+            if !too_large_dirty {
+                cached_nodes.push(CachedNode {
+                    index: node_index,
+                    has_out,
+                    rect_rel: rect,
+                    content_rel: content,
+                    out_lines: cached_lines,
+                    has_lines_map: false,
+                    lines_map: Vec::new(),
+                    has_padding: node.has_padding,
+                    padding_rel: padding.unwrap_or([0.0; 4]),
+                    effective_font: node.effective_font,
+                    subgrid_origin: None,
+                });
+            }
+        }
+        let meta = &entry.meta;
+        let laid = Laid {
+            rect: [
+                meta.laid_rect_rel[0] + target_x,
+                meta.laid_rect_rel[1] + target_y,
+                meta.laid_rect_rel[2],
+                meta.laid_rect_rel[3],
+            ],
+            content: [
+                meta.laid_content_rel[0] + target_x,
+                meta.laid_content_rel[1] + target_y,
+                meta.laid_content_rel[2],
+                meta.laid_content_rel[3],
+            ],
+            bottom_margin: meta.bottom_margin,
+        };
+        let (origin_x, origin_y) = match self.out.get(root).and_then(|item| item.as_ref()) {
+            Some(record) => (record.content[0], record.content[1]),
+            None => return laid,
+        };
+        let incomplete_out_of_flow = self.measure_depth > 0 && absolute;
+        if !too_large_dirty {
+            if let Some(cache) = self.cache.as_mut() {
+                cache.put_variant(root, CachedSubtree {
+                    key,
+                    absolute,
+                    origin_abs_x: origin_x,
+                    origin_abs_y: origin_y,
+                    origin_rel_x,
+                    origin_rel_y,
+                    last_target_x: origin_x,
+                    last_target_y: origin_y,
+                    laid_rect_rel: laid.rect,
+                    laid_content_rel: laid.content,
+                    bottom_margin: laid.bottom_margin,
+                    fresh_laid: Some(laid),
+                    incomplete_out_of_flow,
+                    nodes: cached_nodes,
+                });
+            }
+        }
+        laid
     }
 
     fn capture_template(&mut self, root_index: usize, pending: PendingTemplate, laid: Laid) {
@@ -971,7 +1154,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             vec![index]
         };
-        let mut nodes: Vec<CachedNode> = Vec::with_capacity(8);
+        let mut nodes: Vec<CachedNode>;
+        if crate::layout::WASM_BODY8_FAST {
+            // WasmBody8：先数子树节点，按与基线相同的 2 的幂容量一次分配，避免大子树反复扩容搬移；
+            // dirty 槽最多数到上限+1，超过则回退基线容量/遍历路径（仍按原语义构满上限后丢弃）。
+            let mut count = 0usize;
+            while let Some(current) = stack.pop() {
+                count += 1;
+                if dirty_slot && count > DIRTY_STORE_NODE_LIMIT { break; }
+                for &kid in self.nodes.children(current) { stack.push(kid); }
+            }
+            stack.clear();
+            stack.push(index);
+            if dirty_slot && count > DIRTY_STORE_NODE_LIMIT {
+                nodes = Vec::with_capacity(8);
+            } else {
+                nodes = Vec::with_capacity(count.next_power_of_two().max(8));
+            }
+        } else {
+            nodes = Vec::with_capacity(8);
+        }
         let mut too_large_dirty = false;
         while let Some(current) = stack.pop() {
             if dirty_slot && nodes.len() >= DIRTY_STORE_NODE_LIMIT {
@@ -989,7 +1191,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 has_padding: false,
                 padding_rel: [0.0; 4],
                 effective_font: self.effective_fonts[current],
-                subgrid_origin: if self.subgrid_origins.is_empty() { None } else { self.subgrid_origins.get(&current).copied() },
+                subgrid_origin: if self.subgrid_origins.is_empty() { None } else { self.subgrid_origins.get(&current).copied().map(Box::new) },
             };
             if let Some(record) = self.out[current].as_ref() {
                 node.has_out = true;
