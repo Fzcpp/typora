@@ -1,0 +1,10 @@
+/* #183 syncPseudo 增量：只考元素增删/类变更后伪盒增减是否被增量同步正确带上（规则热变更全量失效在代码面由 compat 测试锁）。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/26px Arial, sans-serif; }
+.item { position: relative; width: 420px; margin: 0 0 14px; padding: 10px 14px 10px 64px; background: #16202b; }
+.item::before { content: attr(data-tag); position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; line-height: 40px; text-align: center; background: #2d6cdf; color: #fff; font-weight: 700; }
+.item.on::after { content: ""; position: absolute; right: 12px; top: 12px; width: 56px; height: 56px; background: #2fbf71; }
+.item.off::after { content: none; }
+.cells { display: flex; gap: 4px; margin-top: 8px; }
+.cell { width: 100px; height: 120px; display: flex; align-items: flex-start; justify-content: center; padding-top: 10px; box-sizing: border-box; color: #0b0f14; font: 700 26px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }

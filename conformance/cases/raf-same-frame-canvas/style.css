@@ -1,0 +1,14 @@
+/* #186 同帧画布：JS 帧计数画布 + CSS paused 钉帧动画。判定只看同逻辑帧像素（既有双门），不放宽阈值、不加豁免。 */
+body { margin: 0; background: #0b0f14; color: #e6edf3; font: 12px/1.4 monospace; }
+.stage { display: flex; gap: 12px; margin: 12px; align-items: flex-start; }
+#cv { display: block; background: #0f1520; }
+.csscell { width: 120px; height: 200px; background: #2d6cdf; animation: slidepulse 2s linear infinite paused; animation-delay: -1s; }
+@keyframes slidepulse {
+  0% { transform: translateX(0) scale(1); background: #2d6cdf; }
+  50% { transform: translateX(60px) scale(0.5); background: #2fbf71; }
+  100% { transform: translateX(0) scale(1); background: #2d6cdf; }
+}
+.cells { display: flex; gap: 4px; margin: 0 12px 12px; flex-wrap: wrap; }
+.cell { width: 100px; height: 200px; display: flex; align-items: flex-start; justify-content: center; padding-top: 10px; box-sizing: border-box; color: #0b0f14; font: 700 26px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }

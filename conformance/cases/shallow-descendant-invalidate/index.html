@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · shallow-descendant-invalidate</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<div class="wrap" id="wrap">
+  <div class="mid" id="mid">
+    <div class="leaf" id="leaf-a">浅层后代甲行</div>
+    <div class="leaf" id="leaf-b">浅层后代乙行加长文本检查失效传递</div>
+  </div>
+  <div class="sib" id="sib">兄弟区保持不变</div>
+</div>
+<div id="cells" class="cells"></div>
+</body>
+</html>

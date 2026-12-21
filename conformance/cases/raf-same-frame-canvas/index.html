@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · raf-same-frame-canvas</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<!-- #186 同帧画布：rAF 按帧计数推进（不用墙钟），跑满 60 帧后停在最后一帧；CSS 动画 paused+负 delay 钉帧（#59 手法）。
+     两臂在同一逻辑帧截图必须一致——不断言绝对时间戳数值（两臂时间戳必然不同），只验帧序/单调/数字与最终帧像素。 -->
+<div class="stage">
+  <canvas id="cv" width="360" height="200"></canvas>
+  <div class="csscell" id="csscell"></div>
+</div>
+<div id="cells" class="cells"></div>
+</body>
+</html>

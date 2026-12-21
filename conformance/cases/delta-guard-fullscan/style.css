@@ -1,0 +1,12 @@
+/* #185 deltaGuard 计算样式失效回全扫：增量守卫只在来源具备脏源契约且计数不溢出时信任 _computed 身份；
+   任一来源失效/溢出/root 源都必须回全量 style 扫描。本例让一隐藏行经 display 切换失效——守卫若误信任旧样式，
+   隐藏行会残留半截盒/半截像素（全量扫描应整行消失）。代码面回退由 test/scoped-incremental-refresh.test.mjs 锁。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/26px Arial, sans-serif; }
+.panel { width: 480px; background: #111827; padding: 12px; }
+.row { background: #1d2f45; margin: 0 0 10px; padding: 10px 12px; }
+.row.gone { display: none; }
+.row.keep { background: #2d6cdf; }
+.cells { display: flex; gap: 4px; margin-top: 12px; }
+.cell { width: 100px; height: 120px; display: flex; align-items: flex-start; justify-content: center; padding-top: 10px; box-sizing: border-box; color: #0b0f14; font: 700 26px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
