@@ -1,38 +1,32 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
 use std::rc::Rc;
 
 use serde_json::Value;
 
 use super::*;
 
+type StyleKey = Cow<'static, str>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StyleSpan {
+    start: u32,
+    len: u32,
+}
+
 /// 原始样式值（仅用于 changed_mask 对拍与未编译键兜底，热布局路径不读）。
+/// WasmBody9 快路径用 Span 引用 CompiledStyle.arena 内的连续字符串，解码零散分配。
 #[allow(dead_code)]
 #[derive(Clone, PartialEq)]
 pub(crate) enum StyleRaw {
     Null,
-    Str(Box<str>),
+    Str(Rc<str>),
+    Span(u32, u32),
     Num(f64),
     Bool(bool),
     Other(Box<str>),
-}
-
-impl StyleRaw {
-    fn from_value(value: &Value) -> Self {
-        match value {
-            Value::Null => StyleRaw::Null,
-            Value::String(text) => StyleRaw::Str(text.clone().into_boxed_str()),
-            Value::Number(number) => StyleRaw::Num(number.as_f64().unwrap_or(0.0)),
-            Value::Bool(flag) => StyleRaw::Bool(*flag),
-            other => StyleRaw::Other(format!("{:?}", other).into_boxed_str()),
-        }
-    }
-    fn as_text(&self) -> &str {
-        match self {
-            StyleRaw::Str(text) => text,
-            _ => "",
-        }
-    }
 }
 
 macro_rules! style_fields {
@@ -45,6 +39,11 @@ macro_rules! style_fields {
         fn field_index(key: &str) -> Option<usize> {
             match key { $($key => Some(Field::$name as usize),)* _ => None }
         }
+        /// Field 下标 → 该 key 在 FIELD_SPECS 全部 key 字典序中的 rank（测试校验用）。
+        #[cfg(test)]
+        const FIELD_SORT_RANK: [u16; FIELD_COUNT] = [23, 75, 11, 87, 52, 66, 65, 64, 63, 62, 61, 59, 60, 74, 73, 71, 72, 9, 7, 4, 6, 82, 76, 10, 56, 29, 14, 69, 70, 25, 28, 26, 27, 24, 53, 54, 1, 2, 0, 55, 68, 77, 17, 38, 15, 18, 16, 19, 50, 51, 49, 41, 40, 42, 45, 44, 48, 47, 39, 43, 46, 78, 5, 8, 12, 21, 20, 3, 85, 33, 58, 57, 88, 81, 79, 80, 86, 22, 30, 37, 35, 34, 36, 31, 32, 83, 13, 67, 84, 89];
+        /// rank → Field 下标（typed 无 extra 时按此顺序直接产出有序 raw_pairs，免排序）。
+        const FIELD_SORT_ORDER: [u16; FIELD_COUNT] = [38, 36, 37, 67, 19, 62, 20, 18, 63, 17, 23, 2, 64, 86, 26, 44, 46, 42, 45, 47, 66, 65, 77, 0, 33, 29, 31, 32, 30, 25, 78, 83, 84, 69, 81, 80, 82, 79, 43, 58, 52, 51, 53, 59, 55, 54, 60, 57, 56, 50, 48, 49, 4, 34, 35, 39, 24, 71, 70, 11, 12, 10, 9, 8, 7, 6, 5, 87, 40, 27, 28, 15, 16, 14, 13, 1, 22, 41, 61, 74, 75, 73, 21, 85, 88, 68, 76, 3, 72, 89];
     };
 }
 
@@ -207,7 +206,7 @@ impl FsStyleField {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FontSignature {
-    pub(crate) family: Vec<String>,
+    pub(crate) family: Rc<Vec<String>>,
     pub(crate) size_bits: Option<u32>,
     pub(crate) size_raw: String,
     pub(crate) weight: Option<u16>,
@@ -238,8 +237,47 @@ pub(crate) struct FontSignature {
     pub(crate) key: Vec<u8>,
 }
 
-fn fs_trim_collapse(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+/// 与 split_whitespace + join(" ") 语义一致；输入已规范时借用零分配。
+fn fs_trim_collapse_cow(value: &str) -> Cow<'_, str> {
+    let mut words = value.split_whitespace();
+    let Some(first) = words.next() else { return Cow::Borrowed(""); };
+    let base = value.as_ptr() as usize;
+    let start = first.as_ptr() as usize - base;
+    let mut end = start + first.len();
+    let mut contiguous = true;
+    for word in words {
+        let word_start = word.as_ptr() as usize - base;
+        if word_start != end + 1 || value.as_bytes()[end] != b' ' {
+            contiguous = false;
+            break;
+        }
+        end = word_start + word.len();
+    }
+    if contiguous {
+        return Cow::Borrowed(&value[start..end]);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut first = true;
+    for word in value.split_whitespace() {
+        if !first { out.push(' '); }
+        first = false;
+        out.push_str(word);
+    }
+    Cow::Owned(out)
+}
+
+fn fs_ascii_lowercase_cow(value: Cow<'_, str>) -> Cow<'_, str> {
+    if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(value.to_ascii_lowercase())
+    } else {
+        value
+    }
+}
+
+fn fs_ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    let text = text.as_bytes();
+    let suffix = suffix.as_bytes();
+    text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 fn fs_is_number(text: &str) -> bool {
@@ -273,15 +311,18 @@ fn fs_f32_bits(value: f32) -> u32 {
     if value == 0.0 { 0 } else { value.to_bits() }
 }
 
-fn fs_parse_px(raw: &str) -> FsPx {
-    let normalized = fs_trim_collapse(raw);
+/// 入参必须已 fs_trim_collapse。
+fn fs_parse_px(normalized: &str) -> FsPx {
     if normalized.is_empty() { return FsPx::Raw(String::new()); }
-    let lower = normalized.to_ascii_lowercase();
-    let number_part = if lower.ends_with("px") {
+    let bytes = normalized.as_bytes();
+    let has_px_suffix = bytes.len() >= 2
+        && (bytes[bytes.len() - 2] == b'p' || bytes[bytes.len() - 2] == b'P')
+        && (bytes[bytes.len() - 1] == b'x' || bytes[bytes.len() - 1] == b'X');
+    let number_part = if has_px_suffix {
         let prefix = normalized[..normalized.len() - 2].trim();
         if fs_is_number(prefix) { Some(prefix) } else { None }
-    } else if fs_is_number(&normalized) {
-        Some(normalized.as_str())
+    } else if fs_is_number(normalized) {
+        Some(normalized)
     } else {
         None
     };
@@ -290,88 +331,112 @@ fn fs_parse_px(raw: &str) -> FsPx {
             return FsPx::Resolved(fs_f32_bits(number as f32));
         }
     }
-    FsPx::Raw(normalized)
+    FsPx::Raw(normalized.to_string())
 }
 
 fn fs_is_generic_family(token: &str) -> bool {
-    matches!(
-        token.to_ascii_lowercase().as_str(),
-        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
-            | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "math" | "emoji" | "fangsong"
-    )
+    const GENERIC: [&str; 13] = [
+        "sans-serif", "serif", "monospace", "cursive", "fantasy", "system-ui",
+        "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "math", "emoji", "fangsong",
+    ];
+    GENERIC.iter().any(|item| token.eq_ignore_ascii_case(item))
+}
+
+fn fs_push_family_token(part: String, tokens: &mut Vec<String>) {
+    if part.is_empty() { return; }
+    let whole = match fs_trim_collapse_cow(&part) {
+        Cow::Borrowed(text) => text.len() == part.len(),
+        Cow::Owned(_) => false,
+    };
+    let mut token = if whole { part } else { fs_trim_collapse_cow(&part).into_owned() };
+    if token.is_empty() { return; }
+    if fs_is_generic_family(&token) {
+        token.make_ascii_lowercase();
+        tokens.push(token);
+    } else {
+        tokens.push(token);
+    }
+}
+
+const FAMILY_CACHE_LIMIT: usize = 16;
+
+thread_local! {
+    static FAMILY_PARSE_CACHE: RefCell<Vec<(String, Rc<Vec<String>>)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cached_parse_family(raw: &str) -> Rc<Vec<String>> {
+    let hit = FAMILY_PARSE_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        for (key, value) in cache.iter().rev() {
+            if key.as_str() == raw { return Some(Rc::clone(value)); }
+        }
+        None
+    });
+    if let Some(hit) = hit { return hit; }
+    let parsed = Rc::new(fs_parse_family(raw));
+    FAMILY_PARSE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= FAMILY_CACHE_LIMIT { cache.remove(0); }
+        cache.push((raw.to_string(), Rc::clone(&parsed)));
+    });
+    parsed
 }
 
 fn fs_parse_family(raw: &str) -> Vec<String> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut parts: Vec<String> = Vec::new();
-    let mut buffer = String::new();
+    let mut tokens: Vec<String> = Vec::with_capacity(6);
+    let mut current = String::with_capacity(32);
     let mut quote: Option<char> = None;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
         if let Some(q) = quote {
-            if ch == '\\' && i + 1 < chars.len() {
-                buffer.push(chars[i + 1]);
-                i += 2;
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                } else {
+                    current.push(ch);
+                }
                 continue;
             }
             if ch == q {
                 quote = None;
-                i += 1;
                 continue;
             }
-            buffer.push(ch);
-            i += 1;
+            current.push(ch);
             continue;
         }
         if ch == '"' || ch == '\'' {
             quote = Some(ch);
-            i += 1;
             continue;
         }
         if ch == ',' {
-            parts.push(buffer);
-            buffer = String::new();
-            i += 1;
+            let finished = std::mem::replace(&mut current, String::with_capacity(32));
+            fs_push_family_token(finished, &mut tokens);
             continue;
         }
-        buffer.push(ch);
-        i += 1;
+        current.push(ch);
     }
-    parts.push(buffer);
-    let mut tokens = Vec::new();
-    for part in parts {
-        let token = fs_trim_collapse(&part);
-        if token.is_empty() { continue; }
-        if fs_is_generic_family(&token) {
-            tokens.push(token.to_ascii_lowercase());
-        } else {
-            tokens.push(token);
-        }
-    }
+    fs_push_family_token(current, &mut tokens);
     if tokens.is_empty() { tokens.push("sans-serif".to_string()); }
     tokens
 }
 
 fn fs_parse_weight(raw: &str) -> FsField<u16> {
-    let normalized = fs_trim_collapse(raw);
+    let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() { return FsField::Value(400); }
-    let lower = normalized.to_ascii_lowercase();
-    if lower == "normal" { return FsField::Value(400); }
-    if lower == "bold" { return FsField::Value(700); }
+    if normalized.eq_ignore_ascii_case("normal") { return FsField::Value(400); }
+    if normalized.eq_ignore_ascii_case("bold") { return FsField::Value(700); }
     if let Some(number) = fs_parse_number(&normalized) {
         let clamped = (number.round() as i64).clamp(1, 1000) as u16;
         return FsField::Value(clamped);
     }
-    FsField::Raw(normalized)
+    FsField::Raw(normalized.into_owned())
 }
 
 fn fs_parse_angle_bits(raw: &str) -> Option<u32> {
-    let normalized = fs_trim_collapse(raw);
-    let lower = normalized.to_ascii_lowercase();
+    let normalized = fs_trim_collapse_cow(raw);
     let suffixes = [("deg", 1u8), ("grad", 2), ("rad", 3), ("turn", 4)];
     for (suffix, kind) in suffixes {
-        if lower.ends_with(suffix) {
+        if fs_ends_with_ignore_ascii_case(&normalized, suffix) {
             let prefix = normalized[..normalized.len() - suffix.len()].trim();
             let number = fs_parse_number(prefix)?;
             let degrees = match kind {
@@ -387,19 +452,18 @@ fn fs_parse_angle_bits(raw: &str) -> Option<u32> {
 }
 
 fn fs_parse_style(raw: &str) -> FsStyleField {
-    let normalized = fs_trim_collapse(raw);
+    let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() { return FsStyleField::normal(); }
-    let lower = normalized.to_ascii_lowercase();
-    if lower == "normal" {
+    if normalized.eq_ignore_ascii_case("normal") {
         return FsStyleField::normal();
     }
-    if lower == "italic" {
+    if normalized.eq_ignore_ascii_case("italic") {
         return FsStyleField { kind: 1, angle_bits: None, raw: String::new() };
     }
-    if lower == "oblique" {
+    if normalized.eq_ignore_ascii_case("oblique") {
         return FsStyleField { kind: 2, angle_bits: None, raw: String::new() };
     }
-    if lower.starts_with("oblique") {
+    if normalized.len() >= 7 && normalized.as_bytes()[..7].eq_ignore_ascii_case(b"oblique") {
         let rest = normalized[7..].trim();
         if !rest.is_empty() {
             if let Some(bits) = fs_parse_angle_bits(rest) {
@@ -407,39 +471,36 @@ fn fs_parse_style(raw: &str) -> FsStyleField {
             }
         }
     }
-    FsStyleField { kind: 3, angle_bits: None, raw: normalized }
+    FsStyleField { kind: 3, angle_bits: None, raw: normalized.into_owned() }
 }
 
 fn fs_parse_stretch(raw: &str) -> FsField<u32> {
-    let normalized = fs_trim_collapse(raw);
+    let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() { return FsField::Value(fs_f32_bits(100.0)); }
-    let lower = normalized.to_ascii_lowercase();
-    let keyword = match lower.as_str() {
-        "ultra-condensed" => Some(50.0f64),
-        "extra-condensed" => Some(62.5),
-        "condensed" => Some(75.0),
-        "semi-condensed" => Some(87.5),
-        "normal" => Some(100.0),
-        "semi-expanded" => Some(112.5),
-        "expanded" => Some(125.0),
-        "extra-expanded" => Some(150.0),
-        "ultra-expanded" => Some(200.0),
-        _ => None,
-    };
+    let keyword = if normalized.eq_ignore_ascii_case("ultra-condensed") { Some(50.0f64) }
+        else if normalized.eq_ignore_ascii_case("extra-condensed") { Some(62.5) }
+        else if normalized.eq_ignore_ascii_case("condensed") { Some(75.0) }
+        else if normalized.eq_ignore_ascii_case("semi-condensed") { Some(87.5) }
+        else if normalized.eq_ignore_ascii_case("normal") { Some(100.0) }
+        else if normalized.eq_ignore_ascii_case("semi-expanded") { Some(112.5) }
+        else if normalized.eq_ignore_ascii_case("expanded") { Some(125.0) }
+        else if normalized.eq_ignore_ascii_case("extra-expanded") { Some(150.0) }
+        else if normalized.eq_ignore_ascii_case("ultra-expanded") { Some(200.0) }
+        else { None };
     if let Some(value) = keyword {
         return FsField::Value(fs_f32_bits(value as f32));
     }
-    if lower.ends_with('%') {
+    if normalized.ends_with('%') {
         let prefix = normalized[..normalized.len() - 1].trim();
         if let Some(number) = fs_parse_number(prefix) {
             return FsField::Value(fs_f32_bits(number as f32));
         }
     }
-    FsField::Raw(normalized)
+    FsField::Raw(normalized.into_owned())
 }
 
 fn fs_parse_spacing(raw: &str) -> FsField<u32> {
-    let normalized = fs_trim_collapse(raw);
+    let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
         return FsField::Value(0);
     }
@@ -450,52 +511,54 @@ fn fs_parse_spacing(raw: &str) -> FsField<u32> {
 }
 
 fn fs_parse_enum(raw: &str, default: &str, allowed: &[&str]) -> FsField<String> {
-    let normalized = fs_trim_collapse(raw);
+    let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() {
         return FsField::Value(default.to_string());
     }
-    let lower = normalized.to_ascii_lowercase();
-    if allowed.iter().any(|item| *item == lower) {
-        return FsField::Value(lower);
+    if let Some(item) = allowed.iter().find(|item| normalized.eq_ignore_ascii_case(item)) {
+        return FsField::Value((*item).to_string());
     }
-    FsField::Raw(normalized)
+    FsField::Raw(normalized.into_owned())
 }
 
 fn fs_parse_variant_numeric(raw: &str) -> (Vec<String>, bool, String) {
-    let normalized = fs_trim_collapse(raw);
+    let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
         return (Vec::new(), false, String::new());
     }
     let mut tokens: Vec<String> = Vec::new();
     let mut unresolved = false;
-    for token in normalized.to_ascii_lowercase().split_whitespace() {
-        if token == "normal" {
+    for token in normalized.split_whitespace() {
+        if token.eq_ignore_ascii_case("normal") {
             unresolved = true;
             continue;
         }
-        let mapped = match token {
-            "tnum" => "tabular-nums",
-            "lnum" => "lining-nums",
-            "onum" => "oldstyle-nums",
-            "pnum" => "proportional-nums",
-            "zero" => "slashed-zero",
-            "ordn" => "ordinal",
-            "frac" => "diagonal-fractions",
-            "afrc" => "stacked-fractions",
-            other => other,
-        };
+        let mapped = if token.eq_ignore_ascii_case("tnum") { Some("tabular-nums") }
+            else if token.eq_ignore_ascii_case("lnum") { Some("lining-nums") }
+            else if token.eq_ignore_ascii_case("onum") { Some("oldstyle-nums") }
+            else if token.eq_ignore_ascii_case("pnum") { Some("proportional-nums") }
+            else if token.eq_ignore_ascii_case("zero") { Some("slashed-zero") }
+            else if token.eq_ignore_ascii_case("ordn") { Some("ordinal") }
+            else if token.eq_ignore_ascii_case("frac") { Some("diagonal-fractions") }
+            else if token.eq_ignore_ascii_case("afrc") { Some("stacked-fractions") }
+            else { None };
+        if let Some(mapped) = mapped {
+            tokens.push(mapped.to_string());
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
         if !matches!(
-            mapped,
+            lower.as_str(),
             "ordinal" | "slashed-zero" | "lining-nums" | "oldstyle-nums" | "proportional-nums"
                 | "tabular-nums" | "diagonal-fractions" | "stacked-fractions" | "small-caps"
         ) {
             unresolved = true;
         }
-        tokens.push(mapped.to_string());
+        tokens.push(lower);
     }
     tokens.sort();
     tokens.dedup();
-    let raw = if unresolved { normalized } else { String::new() };
+    let raw = if unresolved { normalized.into_owned() } else { String::new() };
     (tokens, unresolved, raw)
 }
 
@@ -518,7 +581,10 @@ fn fs_is_signed_integer(raw: &str) -> bool {
 }
 
 fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
-    let normalized = fs_trim_collapse(raw);
+    if raw.is_empty() || raw.eq_ignore_ascii_case("normal") {
+        return FsField::Value(Vec::new());
+    }
+    let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
         return FsField::Value(Vec::new());
     }
@@ -566,12 +632,13 @@ fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
         map.insert(tag, value);
     }
     if unresolved {
-        return FsField::Raw(normalized);
+        return FsField::Raw(normalized.into_owned());
     }
     FsField::Value(map.into_iter().collect())
 }
 
 fn fs_push_quote(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
     for unit in text.encode_utf16() {
         if unit == 0x22 {
@@ -581,7 +648,11 @@ fn fs_push_quote(out: &mut String, text: &str) {
         } else if (0x20..=0x7e).contains(&unit) {
             out.push(unit as u8 as char);
         } else {
-            out.push_str(&format!("\\u{:04x}", unit));
+            out.push_str("\\u");
+            out.push(HEX[((unit >> 12) & 0xF) as usize] as char);
+            out.push(HEX[((unit >> 8) & 0xF) as usize] as char);
+            out.push(HEX[((unit >> 4) & 0xF) as usize] as char);
+            out.push(HEX[(unit & 0xF) as usize] as char);
         }
     }
     out.push('"');
@@ -602,7 +673,7 @@ fn fs_push_tagged_bits(out: &mut String, tag: &str, field: &FsField<u32>) {
             out.push_str("[\"");
             out.push_str(tag);
             out.push_str("\",");
-            out.push_str(&bits.to_string());
+            let _ = write!(out, "{}", bits);
             out.push(']');
         }
         FsField::Raw(raw) => {
@@ -617,7 +688,7 @@ fn fs_push_weight_rep(out: &mut String, field: &FsField<u16>) {
     match field {
         FsField::Value(weight) => {
             out.push_str("[\"w\",");
-            out.push_str(&weight.to_string());
+            let _ = write!(out, "{}", weight);
             out.push(']');
         }
         FsField::Raw(raw) => {
@@ -635,7 +706,7 @@ fn fs_push_style_rep(out: &mut String, field: &FsStyleField) {
         2 => {
             if let Some(bits) = field.angle_bits {
                 out.push_str("[\"o\",");
-                out.push_str(&bits.to_string());
+                let _ = write!(out, "{}", bits);
                 out.push(']');
             } else {
                 out.push_str("[\"o\"]");
@@ -678,13 +749,126 @@ fn fs_push_feature_rep(out: &mut String, field: &FsField<Vec<(String, String)>>)
     }
 }
 
+struct FontSignatureCacheEntry {
+    fingerprint: u64,
+    packed: Vec<u8>,
+    signature: Rc<FontSignature>,
+    font_metrics_id: u32,
+}
+
+const FONT_SIGNATURE_CACHE_LIMIT: usize = 32;
+const FONT_SIGNATURE_EXTRA_KEYS: [&str; 7] = [
+    "writingMode", "textOrientation", "unicodeBidi", "lang",
+    "opticalSizing", "variationSettings", "synthesis",
+];
+
+thread_local! {
+    static FONT_SIGNATURE_CACHE: RefCell<Vec<FontSignatureCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn font_signature_inputs(style: &CompiledStyle) -> [&str; 19] {
+    let mut inputs: [&str; 19] = [""; 19];
+    inputs[0] = style.get(Field::FontFamily);
+    inputs[1] = style.get(Field::FontSize);
+    inputs[2] = style.get(Field::FontWeight);
+    inputs[3] = style.get(Field::FontStyle);
+    inputs[4] = style.get(Field::FontStretch);
+    inputs[5] = style.get(Field::LetterSpacing);
+    inputs[6] = style.get(Field::WordSpacing);
+    inputs[7] = style.get(Field::TextTransform);
+    inputs[8] = style.get(Field::FontVariantNumeric);
+    inputs[9] = style.get(Field::FontFeatureSettings);
+    inputs[10] = style.get(Field::FontKerning);
+    inputs[11] = style.get(Field::Direction);
+    if style.has_extra_keys {
+        for (slot, key) in inputs[12..].iter_mut().zip(FONT_SIGNATURE_EXTRA_KEYS) {
+            *slot = style.raw(key);
+        }
+    }
+    inputs
+}
+
+fn font_inputs_fingerprint(inputs: &[&str; 19]) -> u64 {
+    let mut hash: u64 = 0x9e3779b97f4a7c15;
+    for input in inputs {
+        let bytes = input.as_bytes();
+        hash ^= bytes.len() as u64;
+        hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            hash ^= word;
+            hash = hash.wrapping_mul(0x94d049bb133111eb).rotate_left(27);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            hash ^= u64::from_le_bytes(tail);
+            hash = hash.wrapping_mul(0x94d049bb133111eb).rotate_left(31);
+        }
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+    hash ^ (hash >> 33)
+}
+
+fn packed_inputs_equal(packed: &[u8], inputs: &[&str; 19]) -> bool {
+    let mut pos = 0usize;
+    for input in inputs {
+        if pos + 4 > packed.len() { return false; }
+        let len = u32::from_le_bytes([packed[pos], packed[pos + 1], packed[pos + 2], packed[pos + 3]]) as usize;
+        pos += 4;
+        if len != input.len() || packed.len() - pos < len { return false; }
+        if &packed[pos..pos + len] != input.as_bytes() { return false; }
+        pos += len;
+    }
+    pos == packed.len()
+}
+
+/// WasmBody9：复用同字体输入组合的 FontSignature 与 font_metrics_id，避免重复解析与哈希。
+/// 指纹先筛候选，再按长度前缀打包字节精确比对；命中/未命中路径均不按输入串逐项分配。
+fn cached_font_signature(style: &CompiledStyle) -> (Rc<FontSignature>, u32) {
+    let inputs = font_signature_inputs(style);
+    let fingerprint = font_inputs_fingerprint(&inputs);
+    let hit = FONT_SIGNATURE_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        for entry in cache.iter().rev() {
+            if entry.fingerprint == fingerprint && packed_inputs_equal(&entry.packed, &inputs) {
+                return Some((Rc::clone(&entry.signature), entry.font_metrics_id));
+            }
+        }
+        None
+    });
+    if let Some(hit) = hit { return hit; }
+    let signature = compile_font_signature(style);
+    let font_metrics_id = fnv1a32(&signature.key);
+    let signature = Rc::new(signature);
+    let mut packed: Vec<u8> = Vec::with_capacity(16 + inputs.iter().map(|input| input.len() + 4).sum::<usize>());
+    for input in &inputs {
+        packed.extend_from_slice(&(input.len() as u32).to_le_bytes());
+        packed.extend_from_slice(input.as_bytes());
+    }
+    FONT_SIGNATURE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= FONT_SIGNATURE_CACHE_LIMIT { cache.remove(0); }
+        cache.push(FontSignatureCacheEntry {
+            fingerprint,
+            packed,
+            signature: Rc::clone(&signature),
+            font_metrics_id,
+        });
+    });
+    (signature, font_metrics_id)
+}
+
 fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
-    let family = fs_parse_family(style.get(Field::FontFamily));
-    let size_raw_input = fs_trim_collapse(style.get(Field::FontSize));
+    let family = cached_parse_family(style.get(Field::FontFamily));
+    let size_raw_input = fs_trim_collapse_cow(style.get(Field::FontSize));
     let size_field = if size_raw_input.is_empty() {
         FsField::Value(fs_f32_bits(16.0))
     } else {
-        match fs_parse_px(&size_raw_input) {
+        match fs_parse_px(size_raw_input.as_ref()) {
             FsPx::Resolved(bits) => FsField::Value(bits),
             FsPx::Raw(raw) => FsField::Raw(raw),
         }
@@ -708,38 +892,59 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     let mut extra: Vec<String> = Vec::new();
     let mut optional: Vec<String> = Vec::new();
     let mut unsupported: Vec<String> = Vec::new();
-    let writing_mode = fs_trim_collapse(style.raw("writingMode")).to_ascii_lowercase();
-    if !writing_mode.is_empty() && writing_mode != "horizontal-tb" {
-        extra.push(format!("writingMode={}", writing_mode));
+    let raw_writing_mode = style.raw("writingMode");
+    if !raw_writing_mode.is_empty() {
+        let writing_mode = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_writing_mode));
+        if !writing_mode.is_empty() && writing_mode != "horizontal-tb" {
+            extra.push(format!("writingMode={}", writing_mode.as_ref()));
+        }
     }
-    let text_orientation = fs_trim_collapse(style.raw("textOrientation")).to_ascii_lowercase();
-    if !text_orientation.is_empty() && text_orientation != "mixed" {
-        extra.push(format!("textOrientation={}", text_orientation));
+    let raw_text_orientation = style.raw("textOrientation");
+    if !raw_text_orientation.is_empty() {
+        let text_orientation = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_text_orientation));
+        if !text_orientation.is_empty() && text_orientation != "mixed" {
+            extra.push(format!("textOrientation={}", text_orientation.as_ref()));
+        }
     }
-    let unicode_bidi = fs_trim_collapse(style.raw("unicodeBidi")).to_ascii_lowercase();
-    if !unicode_bidi.is_empty() && unicode_bidi != "normal" {
-        extra.push(format!("unicodeBidi={}", unicode_bidi));
+    let raw_unicode_bidi = style.raw("unicodeBidi");
+    if !raw_unicode_bidi.is_empty() {
+        let unicode_bidi = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_unicode_bidi));
+        if !unicode_bidi.is_empty() && unicode_bidi != "normal" {
+            extra.push(format!("unicodeBidi={}", unicode_bidi.as_ref()));
+        }
     }
     extra.sort();
-    let lang = fs_trim_collapse(style.raw("lang"));
-    if !lang.is_empty() {
-        optional.push(format!("lang={}", lang.to_ascii_lowercase()));
-        unsupported.push("lang".to_string());
+    let raw_lang = style.raw("lang");
+    if !raw_lang.is_empty() {
+        let lang = fs_trim_collapse_cow(raw_lang);
+        if !lang.is_empty() {
+            optional.push(format!("lang={}", fs_ascii_lowercase_cow(lang).as_ref()));
+            unsupported.push("lang".to_string());
+        }
     }
-    let optical_sizing = fs_trim_collapse(style.raw("opticalSizing")).to_ascii_lowercase();
-    if !optical_sizing.is_empty() && optical_sizing != "auto" {
-        optional.push(format!("opticalSizing={}", optical_sizing));
-        unsupported.push("opticalSizing".to_string());
+    let raw_optical_sizing = style.raw("opticalSizing");
+    if !raw_optical_sizing.is_empty() {
+        let optical_sizing = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_optical_sizing));
+        if !optical_sizing.is_empty() && optical_sizing != "auto" {
+            optional.push(format!("opticalSizing={}", optical_sizing.as_ref()));
+            unsupported.push("opticalSizing".to_string());
+        }
     }
-    let variation_settings = fs_trim_collapse(style.raw("variationSettings")).to_ascii_lowercase();
-    if !variation_settings.is_empty() {
-        optional.push(format!("variationSettings={}", variation_settings));
-        unsupported.push("variationSettings".to_string());
+    let raw_variation_settings = style.raw("variationSettings");
+    if !raw_variation_settings.is_empty() {
+        let variation_settings = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_variation_settings));
+        if !variation_settings.is_empty() {
+            optional.push(format!("variationSettings={}", variation_settings.as_ref()));
+            unsupported.push("variationSettings".to_string());
+        }
     }
-    let synthesis = fs_trim_collapse(style.raw("synthesis")).to_ascii_lowercase();
-    if !synthesis.is_empty() && synthesis != "weight style" {
-        optional.push(format!("synthesis={}", synthesis));
-        unsupported.push("synthesis".to_string());
+    let raw_synthesis = style.raw("synthesis");
+    if !raw_synthesis.is_empty() {
+        let synthesis = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_synthesis));
+        if !synthesis.is_empty() && synthesis != "weight style" {
+            optional.push(format!("synthesis={}", synthesis.as_ref()));
+            unsupported.push("synthesis".to_string());
+        }
     }
     optional.sort();
     unsupported.sort();
@@ -758,8 +963,9 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     if matches!(direction, FsField::Raw(_)) { unresolved.push("direction".to_string()); }
     unresolved.sort();
 
-    let mut key = String::from("[\"L2FS1\",");
-    fs_push_str_array(&mut key, &family);
+    let mut key = String::with_capacity(160 + style.get(Field::FontFamily).len());
+    key.push_str("[\"L2FS1\",");
+    fs_push_str_array(&mut key, family.as_slice());
     key.push(',');
     fs_push_tagged_bits(&mut key, "px", &size_field);
     key.push(',');
@@ -788,41 +994,41 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     fs_push_str_array(&mut key, &optional);
     key.push(']');
 
-    let (size_bits, size_raw) = match &size_field {
-        FsField::Value(bits) => (Some(*bits), String::new()),
-        FsField::Raw(raw) => (None, raw.clone()),
+    let (size_bits, size_raw) = match size_field {
+        FsField::Value(bits) => (Some(bits), String::new()),
+        FsField::Raw(raw) => (None, raw),
     };
-    let (weight, weight_raw) = match &weight_field {
-        FsField::Value(value) => (Some(*value), String::new()),
-        FsField::Raw(raw) => (None, raw.clone()),
+    let (weight, weight_raw) = match weight_field {
+        FsField::Value(value) => (Some(value), String::new()),
+        FsField::Raw(raw) => (None, raw),
     };
-    let (stretch_bits, stretch_raw) = match &stretch_field {
-        FsField::Value(bits) => (Some(*bits), String::new()),
-        FsField::Raw(raw) => (None, raw.clone()),
+    let (stretch_bits, stretch_raw) = match stretch_field {
+        FsField::Value(bits) => (Some(bits), String::new()),
+        FsField::Raw(raw) => (None, raw),
     };
-    let (letter_spacing_bits, letter_spacing_raw) = match &letter_spacing_field {
-        FsField::Value(bits) => (Some(*bits), String::new()),
-        FsField::Raw(raw) => (None, raw.clone()),
+    let (letter_spacing_bits, letter_spacing_raw) = match letter_spacing_field {
+        FsField::Value(bits) => (Some(bits), String::new()),
+        FsField::Raw(raw) => (None, raw),
     };
-    let (word_spacing_bits, word_spacing_raw) = match &word_spacing_field {
-        FsField::Value(bits) => (Some(*bits), String::new()),
-        FsField::Raw(raw) => (None, raw.clone()),
+    let (word_spacing_bits, word_spacing_raw) = match word_spacing_field {
+        FsField::Value(bits) => (Some(bits), String::new()),
+        FsField::Raw(raw) => (None, raw),
     };
-    let (text_transform_value, text_transform_raw) = match &text_transform {
-        FsField::Value(value) => (value.clone(), String::new()),
-        FsField::Raw(raw) => (raw.clone(), raw.clone()),
+    let (text_transform_value, text_transform_raw) = match text_transform {
+        FsField::Value(value) => (value, String::new()),
+        FsField::Raw(raw) => (raw.clone(), raw),
     };
-    let (feature_entries, feature_raw) = match &feature_field {
-        FsField::Value(entries) => (entries.clone(), String::new()),
-        FsField::Raw(raw) => (Vec::new(), raw.clone()),
+    let (feature_entries, feature_raw) = match feature_field {
+        FsField::Value(entries) => (entries, String::new()),
+        FsField::Raw(raw) => (Vec::new(), raw),
     };
-    let (kerning_value, kerning_raw) = match &kerning {
-        FsField::Value(value) => (value.clone(), String::new()),
-        FsField::Raw(raw) => (raw.clone(), raw.clone()),
+    let (kerning_value, kerning_raw) = match kerning {
+        FsField::Value(value) => (value, String::new()),
+        FsField::Raw(raw) => (raw.clone(), raw),
     };
-    let (direction_value, direction_raw) = match &direction {
-        FsField::Value(value) => (value.clone(), String::new()),
-        FsField::Raw(raw) => (raw.clone(), raw.clone()),
+    let (direction_value, direction_raw) = match direction {
+        FsField::Value(value) => (value, String::new()),
+        FsField::Raw(raw) => (raw.clone(), raw),
     };
 
     FontSignature {
@@ -924,47 +1130,154 @@ fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
     token.is_empty() || token == "visible"
 }
 
+#[inline]
+fn raw_text_in<'a>(arena: &'a str, value: &'a StyleRaw) -> &'a str {
+    match value {
+        StyleRaw::Span(start, len) => {
+            let start = *start as usize;
+            &arena[start..start + *len as usize]
+        }
+        StyleRaw::Str(text) => text.as_ref(),
+        _ => "",
+    }
+}
+
+#[inline]
+fn raw_kind(value: &StyleRaw) -> u8 {
+    match value {
+        StyleRaw::Null => 0,
+        StyleRaw::Str(_) | StyleRaw::Span(..) => 1,
+        StyleRaw::Num(_) => 2,
+        StyleRaw::Bool(_) => 3,
+        StyleRaw::Other(_) => 4,
+    }
+}
+
+fn raw_value_eq(a_arena: &str, a: &StyleRaw, b_arena: &str, b: &StyleRaw) -> bool {
+    if raw_kind(a) != raw_kind(b) { return false; }
+    match a {
+        StyleRaw::Null => true,
+        StyleRaw::Str(_) | StyleRaw::Span(..) => raw_text_in(a_arena, a) == raw_text_in(b_arena, b),
+        StyleRaw::Num(x) => matches!(b, StyleRaw::Num(y) if x == y),
+        StyleRaw::Bool(x) => matches!(b, StyleRaw::Bool(y) if x == y),
+        StyleRaw::Other(x) => matches!(b, StyleRaw::Other(y) if x == y),
+    }
+}
+
+#[inline]
+fn field_span_from_value(arena: &str, value: &StyleRaw) -> Option<StyleSpan> {
+    let StyleRaw::Span(start, len) = value else { return None; };
+    let start = *start as usize;
+    let text = &arena[start..start + *len as usize];
+    let trimmed_start = text.trim_start();
+    let lead = text.len() - trimmed_start.len();
+    let trimmed = trimmed_start.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(StyleSpan { start: start as u32 + lead as u32, len: trimmed.len() as u32 })
+    }
+}
+
+fn fields_from_raw_pairs(arena: &str, raw_pairs: &[(StyleKey, StyleRaw)]) -> [Option<StyleSpan>; FIELD_COUNT] {
+    let mut fields: [Option<StyleSpan>; FIELD_COUNT] = [None; FIELD_COUNT];
+    for (key, value) in raw_pairs {
+        let Some(index) = field_index(key.as_ref()) else { continue; };
+        fields[index] = field_span_from_value(arena, value);
+    }
+    fields
+}
+
 /// 编译后的节点样式：布局热读键为定长字段（trim 后原文），长度/边距/字号/ch 在编译期预解析；
-/// `raw_pairs` 只用于 SetStyle 的 changed_mask 权威对拍与未编译键兜底，热路径不触碰。
+/// raw_pairs 只用于 SetStyle 的 changed_mask 权威对拍与未编译键兜底，热路径不触碰。
+/// WasmBody9：所有字符串值/字段统一落在按样式分配的 arena 内（Span 索引），解码不再逐串分配。
 #[derive(Clone)]
 pub struct CompiledStyle {
-    fields: Vec<Option<Box<str>>>,
+    arena: String,
+    fields: [Option<StyleSpan>; FIELD_COUNT],
     lengths: StyleLengths,
     margin_px: [Option<f32>; 4],
     padding_px: [Option<f32>; 4],
     border_px: [Option<f32>; 4],
     ch_width: f32,
     font_size_pre: Option<f32>,
-    font_signature: FontSignature,
+    font_signature: Option<Rc<FontSignature>>,
     font_metrics_id: u32,
     layout_flags: u32,
     text_align_kind: u8,
-    raw_pairs: Vec<(Box<str>, StyleRaw)>,
+    has_extra_keys: bool,
+    raw_pairs: Vec<(StyleKey, StyleRaw)>,
     template_canonical_cache: RefCell<Option<Rc<Vec<u8>>>>,
 }
 
 impl PartialEq for CompiledStyle {
     fn eq(&self, other: &Self) -> bool {
-        self.raw_pairs == other.raw_pairs
+        if self.raw_pairs.len() != other.raw_pairs.len() { return false; }
+        self.raw_pairs.iter().zip(other.raw_pairs.iter()).all(|((left_key, left_value), (right_key, right_value))| {
+            left_key.as_ref() == right_key.as_ref()
+                && raw_value_eq(&self.arena, left_value, &other.arena, right_value)
+        })
     }
 }
 
 impl CompiledStyle {
+    #[inline]
+    fn arena_slice(&self, span: StyleSpan) -> &str {
+        let start = span.start as usize;
+        &self.arena[start..start + span.len as usize]
+    }
+
+    #[inline]
+    fn raw_text<'a>(&'a self, value: &'a StyleRaw) -> &'a str {
+        raw_text_in(&self.arena, value)
+    }
+
+    #[inline]
     fn get(&self, field: Field) -> &str {
-        self.fields[field as usize].as_deref().unwrap_or("")
+        match self.fields[field as usize] {
+            Some(span) => self.arena_slice(span),
+            None => "",
+        }
     }
 
     pub(super) fn from_value(value: &Value) -> Self {
-        let mut pairs: BTreeMap<Box<str>, StyleRaw> = BTreeMap::new();
+        let mut arena = String::new();
+        let mut pairs: BTreeMap<StyleKey, StyleRaw> = BTreeMap::new();
         if let Some(map) = value.as_object() {
             for (key, item) in map {
-                pairs.insert(key.as_str().into(), StyleRaw::from_value(item));
+                let raw = match item {
+                    Value::Null => StyleRaw::Null,
+                    Value::String(text) => {
+                        let start = arena.len() as u32;
+                        arena.push_str(text);
+                        StyleRaw::Span(start, text.len() as u32)
+                    }
+                    Value::Number(number) => StyleRaw::Num(number.as_f64().unwrap_or(0.0)),
+                    Value::Bool(flag) => StyleRaw::Bool(*flag),
+                    other => StyleRaw::Other(format!("{:?}", other).into_boxed_str()),
+                };
+                pairs.insert(Cow::Owned(key.clone()), raw);
             }
         }
-        Self::from_pairs(pairs)
+        Self::from_pairs(arena, pairs)
     }
 
-    pub(crate) fn from_entries(entries: Vec<(Box<str>, StyleRaw)>) -> Self {
+    pub(crate) fn from_entries(entries: Vec<(StyleKey, StyleRaw)>) -> Self {
+        Self::from_arena_entries(String::new(), entries)
+    }
+
+    /// WasmBody9 快路径：arena 由解码器按 wire 顺序预填，entries 值已是 Span；复用同一 arena 零拷贝。
+    pub(crate) fn from_arena_entries(mut arena: String, mut entries: Vec<(StyleKey, StyleRaw)>) -> Self {
+        let has_owned = entries.iter().any(|(_, value)| matches!(value, StyleRaw::Str(_)));
+        if has_owned {
+            for (_, value) in entries.iter_mut() {
+                if let StyleRaw::Str(text) = value {
+                    let start = arena.len() as u32;
+                    arena.push_str(text);
+                    *value = StyleRaw::Span(start, text.len() as u32);
+                }
+            }
+        }
         if crate::layout::WASM_BODY5_FAST {
             // W5：按 key 原地稳定排序并保留同键最后写入，等价于 BTreeMap 插入后的升序表；
             // 字段一次直填，省去 BTreeMap 分配与逐字段查表。raw_pairs 有序性（changed_mask/
@@ -983,43 +1296,71 @@ impl CompiledStyle {
                 write += 1;
             }
             raw_pairs.truncate(write);
-            let mut fields: Vec<Option<Box<str>>> = vec![None; FIELD_COUNT];
-            for (key, value) in &raw_pairs {
-                if let StyleRaw::Str(text) = value {
-                    if let Some(index) = field_index(key.as_ref()) {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            fields[index] = Some(trimmed.to_string().into_boxed_str());
-                        }
-                    }
-                }
-            }
-            return Self::from_fields_and_raw(fields, raw_pairs);
+            let has_extra_keys = raw_pairs.iter().any(|(key, _)| field_index(key.as_ref()).is_none());
+            let fields = fields_from_raw_pairs(&arena, &raw_pairs);
+            return Self::from_fields_and_raw(arena, fields, raw_pairs, has_extra_keys);
         }
         // 同键后写覆盖（与 serde_json Map 行为一致）。
-        let mut pairs: BTreeMap<Box<str>, StyleRaw> = BTreeMap::new();
+        let mut pairs: BTreeMap<StyleKey, StyleRaw> = BTreeMap::new();
         for (key, value) in entries {
             pairs.insert(key, value);
         }
-        Self::from_pairs(pairs)
+        Self::from_pairs(arena, pairs)
     }
 
-    fn from_pairs(pairs: BTreeMap<Box<str>, StyleRaw>) -> Self {
-        let mut fields: Vec<Option<Box<str>>> = vec![None; FIELD_COUNT];
-        for (field, key) in FIELD_SPECS {
-            if let Some(StyleRaw::Str(text)) = pairs.get(*key) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    fields[*field as usize] = Some(trimmed.to_string().into_boxed_str());
-                }
+    /// typed 快路径：解码头保证已知字段按 Field 下标严格递增且无重复、extra 唯一且非字段键。
+    /// 无 extra 时按静态 FIELD_SORT_ORDER 把字段值直接排入字典序位置，零比较、零排序；
+    /// 有 extra 时按 key 排序合并（协议保证键唯一，无需去重）。
+    pub(crate) fn from_typed_entries(mut arena: String, fields: Vec<(u16, StyleRaw)>, mut extras: Vec<(StyleKey, StyleRaw)>) -> Self {
+        debug_assert!(fields.iter().all(|(_, value)| !matches!(value, StyleRaw::Str(_))));
+        for (_, value) in extras.iter_mut() {
+            if let StyleRaw::Str(text) = value {
+                let start = arena.len() as u32;
+                arena.push_str(text);
+                *value = StyleRaw::Span(start, text.len() as u32);
             }
         }
-        let raw_pairs: Vec<(Box<str>, StyleRaw)> = pairs.into_iter().collect();
-        Self::from_fields_and_raw(fields, raw_pairs)
+        let has_extra_keys = !extras.is_empty();
+        let mut field_spans: [Option<StyleSpan>; FIELD_COUNT] = [None; FIELD_COUNT];
+        let raw_pairs: Vec<(StyleKey, StyleRaw)> = if extras.is_empty() {
+            let field_len = fields.len();
+            let mut slots: [Option<StyleRaw>; FIELD_COUNT] = std::array::from_fn(|_| None);
+            for (index, value) in fields {
+                let idx = index as usize;
+                field_spans[idx] = field_span_from_value(&arena, &value);
+                slots[idx] = Some(value);
+            }
+            let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(field_len);
+            for &index in FIELD_SORT_ORDER.iter() {
+                if let Some(value) = slots[index as usize].take() {
+                    raw_pairs.push((Cow::Borrowed(FIELD_SPECS[index as usize].1), value));
+                }
+            }
+            raw_pairs
+        } else {
+            let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(fields.len() + extras.len());
+            for (index, value) in fields {
+                let idx = index as usize;
+                field_spans[idx] = field_span_from_value(&arena, &value);
+                raw_pairs.push((Cow::Borrowed(FIELD_SPECS[idx].1), value));
+            }
+            raw_pairs.append(&mut extras);
+            raw_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            raw_pairs
+        };
+        Self::from_fields_and_raw(arena, field_spans, raw_pairs, has_extra_keys)
     }
 
-    fn from_fields_and_raw(fields: Vec<Option<Box<str>>>, raw_pairs: Vec<(Box<str>, StyleRaw)>) -> Self {
+    fn from_pairs(arena: String, pairs: BTreeMap<StyleKey, StyleRaw>) -> Self {
+        let raw_pairs: Vec<(StyleKey, StyleRaw)> = pairs.into_iter().collect();
+        let has_extra_keys = raw_pairs.iter().any(|(key, _)| field_index(key.as_ref()).is_none());
+        let fields = fields_from_raw_pairs(&arena, &raw_pairs);
+        Self::from_fields_and_raw(arena, fields, raw_pairs, has_extra_keys)
+    }
+
+    fn from_fields_and_raw(arena: String, fields: [Option<StyleSpan>; FIELD_COUNT], raw_pairs: Vec<(StyleKey, StyleRaw)>, has_extra_keys: bool) -> Self {
         let mut style = CompiledStyle {
+            arena,
             fields,
             lengths: StyleLengths {
                 line_height: CachedLength::Dynamic,
@@ -1048,10 +1389,11 @@ impl CompiledStyle {
             border_px: [None; 4],
             ch_width: 0.0,
             font_size_pre: None,
-            font_signature: FontSignature::default(),
+            font_signature: None,
             font_metrics_id: 0,
             layout_flags: 0,
             text_align_kind: 0,
+            has_extra_keys,
             raw_pairs,
             template_canonical_cache: RefCell::new(None),
         };
@@ -1062,11 +1404,21 @@ impl CompiledStyle {
     /// 未知键/兜底原文（与旧 style::text_of 同语义：仅字符串值，trim 后返回）。
     pub(super) fn raw(&self, key: &str) -> &str {
         if let Some(index) = field_index(key) {
-            return self.fields[index].as_deref().unwrap_or("");
+            return match self.fields[index] {
+                Some(span) => self.arena_slice(span),
+                None => "",
+            };
+        }
+        if !self.has_extra_keys { return ""; }
+        if crate::v2::WASM_BODY9_FAST {
+            if let Ok(index) = self.raw_pairs.binary_search_by(|(candidate, _)| candidate.as_ref().cmp(key)) {
+                return self.raw_text(&self.raw_pairs[index].1).trim();
+            }
+            return "";
         }
         for (candidate, value) in &self.raw_pairs {
             if candidate.as_ref() == key {
-                return value.as_text().trim();
+                return self.raw_text(value).trim();
             }
         }
         ""
@@ -1117,9 +1469,15 @@ impl CompiledStyle {
         } else {
             style::resolved(raw_font, 16.0, 16.0, ch_width).filter(|size| *size > 0.0)
         };
-        let signature = compile_font_signature(self);
-        self.font_metrics_id = fnv1a32(&signature.key);
-        self.font_signature = signature;
+        if crate::v2::WASM_BODY9_FAST {
+            let (signature, font_metrics_id) = cached_font_signature(self);
+            self.font_metrics_id = font_metrics_id;
+            self.font_signature = Some(signature);
+        } else {
+            let signature = compile_font_signature(self);
+            self.font_metrics_id = fnv1a32(&signature.key);
+            self.font_signature = Some(Rc::new(signature));
+        }
         self.layout_flags = self.compute_layout_flags();
         self.text_align_kind = self.compute_text_align_kind();
     }
@@ -1179,8 +1537,12 @@ impl CompiledStyle {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn font_signature(&self) -> &FontSignature { &self.font_signature }
-    pub(crate) fn font_signature_key(&self) -> &[u8] { &self.font_signature.key }
+    pub(crate) fn font_signature(&self) -> &FontSignature {
+        self.font_signature.as_deref().expect("font signature not compiled")
+    }
+    pub(crate) fn font_signature_key(&self) -> &[u8] {
+        &self.font_signature.as_deref().expect("font signature not compiled").key
+    }
     pub(crate) fn font_metrics_id(&self) -> u32 { self.font_metrics_id }
     pub(crate) fn is_empty(&self) -> bool { self.raw_pairs.is_empty() }
 
@@ -1199,7 +1561,7 @@ impl CompiledStyle {
             push_str(&mut out, key);
             match value {
                 StyleRaw::Null => out.push(0),
-                StyleRaw::Str(text) => { out.push(1); push_str(&mut out, text); }
+                StyleRaw::Str(_) | StyleRaw::Span(..) => { out.push(1); push_str(&mut out, self.raw_text(value)); }
                 StyleRaw::Num(number) => {
                     out.push(2);
                     let normalized = if *number == 0.0 { 0.0f64 } else { *number };
@@ -1450,7 +1812,7 @@ impl CompiledStyle {
                     std::cmp::Ordering::Equal => {
                         i += 1;
                         j += 1;
-                        (left_key.as_ref(), left_value != right_value)
+                        (left_key.as_ref(), !raw_value_eq(&self.arena, left_value, &next.arena, right_value))
                     }
                 }
             };
@@ -1665,5 +2027,206 @@ mod tests {
             assert_eq!(style.has_aspect_ratio(), has_aspect, "{value}");
             assert_eq!((flags & LF_HAS_ASPECT_RATIO) != 0, has_aspect, "{value}");
         }
+    }
+
+    const FONT_CACHE_TEST_INPUTS: [(&str, &str); 19] = [
+        ("fontFamily", "\"Inter\", sans-serif"),
+        ("fontSize", "14px"),
+        ("fontWeight", "700"),
+        ("fontStyle", "italic"),
+        ("fontStretch", "75%"),
+        ("letterSpacing", "0.5px"),
+        ("wordSpacing", "2px"),
+        ("textTransform", "uppercase"),
+        ("fontVariantNumeric", "tabular-nums"),
+        ("fontFeatureSettings", "\"kern\" 1"),
+        ("fontKerning", "normal"),
+        ("direction", "rtl"),
+        ("writingMode", "vertical-rl"),
+        ("textOrientation", "upright"),
+        ("unicodeBidi", "embed"),
+        ("lang", "zh-CN"),
+        ("opticalSizing", "none"),
+        ("variationSettings", "\"wght\" 600"),
+        ("synthesis", "none"),
+    ];
+
+    fn style_with_pairs(pairs: &[(&str, &str)]) -> CompiledStyle {
+        let mut map = serde_json::Map::new();
+        for (key, value) in pairs {
+            map.insert((*key).to_string(), serde_json::Value::String((*value).to_string()));
+        }
+        CompiledStyle::from_value(&serde_json::Value::Object(map))
+    }
+
+    #[test]
+    fn wasm_body9_font_signature_cache_matches_uncached_for_all_inputs() {
+        let base_pairs: Vec<(&str, &str)> = FONT_CACHE_TEST_INPUTS.to_vec();
+        let base = style_with_pairs(&base_pairs);
+        let reference = compile_font_signature(&base);
+        assert_eq!(base.font_signature(), &reference);
+        assert_eq!(base.font_metrics_id(), fnv1a32(&reference.key));
+        let base_inputs = font_signature_inputs(&base);
+        let expected_inputs: Vec<&str> = FONT_CACHE_TEST_INPUTS.iter().map(|(_, value)| *value).collect();
+        assert_eq!(base_inputs.iter().copied().collect::<Vec<&str>>(), expected_inputs);
+
+        let (cached_a, id_a) = cached_font_signature(&base);
+        let (cached_b, id_b) = cached_font_signature(&base);
+        assert_eq!(cached_a.as_ref(), &reference);
+        assert_eq!(id_a, fnv1a32(&reference.key));
+        assert_eq!(id_a, id_b);
+        assert!(Rc::ptr_eq(&cached_a, &cached_b), "同输入应命中缓存并复用 FontSignature");
+
+        // 仅非字体字段变化时缓存输入不变，仍应命中同一 Rc。
+        let mut paint_pairs = base_pairs.clone();
+        paint_pairs.push(("opacity", "0.5"));
+        paint_pairs.push(("display", "flex"));
+        let paint = style_with_pairs(&paint_pairs);
+        let (cached_paint, id_paint) = cached_font_signature(&paint);
+        assert_eq!(cached_paint.as_ref(), &compile_font_signature(&paint));
+        assert_eq!(id_paint, id_a);
+        assert!(Rc::ptr_eq(&cached_a, &cached_paint), "非字体字段变化不应使字体缓存失效");
+
+        // 逐个改动 19 个字体输入：缓存结果必须始终等于无缓存编译。
+        let variants: [(&str, &str); 19] = [
+            ("fontFamily", "\"Roboto\", monospace"),
+            ("fontSize", "18px"),
+            ("fontWeight", "400"),
+            ("fontStyle", "oblique 10deg"),
+            ("fontStretch", "125%"),
+            ("letterSpacing", "1px"),
+            ("wordSpacing", "3px"),
+            ("textTransform", "lowercase"),
+            ("fontVariantNumeric", "oldstyle-nums"),
+            ("fontFeatureSettings", "\"liga\" 0"),
+            ("fontKerning", "none"),
+            ("direction", "ltr"),
+            ("writingMode", "sideways-rl"),
+            ("textOrientation", "mixed"),
+            ("unicodeBidi", "bidi-override"),
+            ("lang", "ja"),
+            ("opticalSizing", "auto"),
+            ("variationSettings", "\"wght\" 300"),
+            ("synthesis", "weight"),
+        ];
+        for (key, value) in variants {
+            let mut pairs = base_pairs.clone();
+            pairs.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
+            let variant = style_with_pairs(&pairs);
+            let expected = compile_font_signature(&variant);
+            let (cached, id) = cached_font_signature(&variant);
+            assert_eq!(cached.as_ref(), &expected, "variant {key}");
+            assert_eq!(id, fnv1a32(&expected.key), "variant {key}");
+            assert_ne!(font_signature_inputs(&variant), base_inputs, "variant {key} 必须改变缓存输入");
+            assert_ne!(cached.key, reference.key, "variant {key} 必须改变字体签名");
+        }
+    }
+
+    #[test]
+    fn wasm_body9_entries_share_arena_and_raw_lookup_matches_baseline() {
+        let entries: Vec<(Cow<'static, str>, StyleRaw)> = vec![
+            (Cow::Borrowed("fontFamily"), StyleRaw::Str(Rc::from("Inter"))),
+            (Cow::Borrowed("fontSize"), StyleRaw::Str(Rc::from("  Roboto  "))),
+            (Cow::Borrowed("fontWeight"), StyleRaw::Str(Rc::from("700"))),
+            (Cow::Owned("aaaUnknown".to_string()), StyleRaw::Str(Rc::from("  x  "))),
+            (Cow::Owned("zzzUnknown".to_string()), StyleRaw::Str(Rc::from(" y "))),
+            (Cow::Owned("zzzUnknown".to_string()), StyleRaw::Str(Rc::from("z"))),
+        ];
+        let style = CompiledStyle::from_entries(entries);
+
+        // 字符串全部并入 arena Span；未裁剪字段与 raw_pairs 共用同一字节区间，裁剪字段仅偏移切片。
+        assert_eq!(style.get(Field::FontFamily), "Inter");
+        assert_eq!(style.get(Field::FontSize), "Roboto");
+        let (_, raw_family) = style.raw_pairs.iter().find(|(k, _)| k == "fontFamily").unwrap();
+        let StyleRaw::Span(start, len) = raw_family else { panic!("fontFamily should be span"); };
+        assert_eq!(&style.arena.as_str()[*start as usize..(*start + *len) as usize], "Inter");
+        let family_field = style.fields[Field::FontFamily as usize].unwrap();
+        assert_eq!((family_field.start, family_field.len), (*start, *len));
+        let (_, raw_size) = style.raw_pairs.iter().find(|(k, _)| k == "fontSize").unwrap();
+        let StyleRaw::Span(start, len) = raw_size else { panic!("fontSize should be span"); };
+        assert_eq!(&style.arena.as_str()[*start as usize..(*start + *len) as usize], "  Roboto  ");
+        let size_field = style.fields[Field::FontSize as usize].unwrap();
+        assert_eq!(style.arena_slice(size_field), "Roboto");
+        assert_eq!(size_field.start, *start + 2);
+        assert_eq!(size_field.len, 6);
+
+        // raw_pairs 必须按 key 升序且同键后写覆盖（二分查找前提）。
+        let keys_order: Vec<&str> = style.raw_pairs.iter().map(|(k, _)| k.as_ref()).collect();
+        let mut sorted = keys_order.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(keys_order, sorted);
+        assert_eq!(style.raw("zzzUnknown"), "z");
+
+        // 二分查找结果与基线线性扫描逐 key 一致（含未知键、缺失键、大小写不同）。
+        let baseline_raw = |key: &str| -> &str {
+            if let Some(index) = field_index(key) {
+                return match style.fields[index] {
+                    Some(span) => style.arena_slice(span),
+                    None => "",
+                };
+            }
+            for (candidate, value) in &style.raw_pairs {
+                if candidate.as_ref() == key { return style.raw_text(value).trim(); }
+            }
+            ""
+        };
+        let keys = [
+            "aaaUnknown", "fontFamily", "fontSize", "fontWeight", "zzzUnknown", "zzzUnknown ",
+            "AAAUNKNOWN", "missing", "",
+        ];
+        for key in keys {
+            assert_eq!(style.raw(key), baseline_raw(key), "raw({key:?})");
+        }
+        assert_eq!(style.raw("aaaUnknown"), "x");
+        assert_eq!(style.raw("missing"), "");
+    }
+
+    #[test]
+    fn wasm_body9_family_cache_reuses_parsed_tokens() {
+        let raw = "\"Inter\", system-ui, sans-serif";
+        let first = cached_parse_family(raw);
+        let second = cached_parse_family(raw);
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(first.as_slice(), fs_parse_family(raw).as_slice());
+        let other_raw = "\"Roboto\", monospace";
+        let other = cached_parse_family(other_raw);
+        assert!(!Rc::ptr_eq(&first, &other));
+        assert_eq!(other.as_slice(), fs_parse_family(other_raw).as_slice());
+    }
+
+    #[test]
+    fn field_sort_rank_matches_lexicographic_field_keys() {
+        let mut order: Vec<usize> = (0..FIELD_COUNT).collect();
+        order.sort_by(|a, b| FIELD_SPECS[*a].1.cmp(FIELD_SPECS[*b].1));
+        for (rank, index) in order.iter().enumerate() {
+            assert_eq!(FIELD_SORT_RANK[*index] as usize, rank);
+            assert_eq!(FIELD_SORT_ORDER[rank] as usize, *index);
+        }
+    }
+
+    #[test]
+    fn typed_fast_sort_matches_generic_sort_with_arena() {
+        let order = [0usize, 1, 2, 69, 79]; // display, position, boxSizing, fontSize, fontWeight
+        let values = [" block ", " relative ", " border-box ", " 14px ", "700"];
+        let generic_entries: Vec<(Cow<'static, str>, StyleRaw)> = order.iter().zip(values.iter())
+            .map(|(index, value)| (Cow::Borrowed(style_field_key(*index).unwrap()), StyleRaw::Str(Rc::from(*value))))
+            .collect();
+        let generic = CompiledStyle::from_entries(generic_entries);
+
+        let mut arena = String::new();
+        let mut typed_fields: Vec<(u16, StyleRaw)> = Vec::new();
+        for (index, value) in order.iter().zip(values.iter()) {
+            let start = arena.len() as u32;
+            arena.push_str(value);
+            typed_fields.push((*index as u16, StyleRaw::Span(start, value.len() as u32)));
+        }
+        let typed = CompiledStyle::from_typed_entries(arena, typed_fields, Vec::new());
+        assert!(typed == generic);
+        assert_eq!(typed.template_canonical_bytes(), generic.template_canonical_bytes());
+        assert_eq!(typed.font_metrics_id(), generic.font_metrics_id());
+        assert_eq!(typed.font_signature(), generic.font_signature());
+        assert_eq!(typed.raw("display"), "block");
+        assert_eq!(typed.raw("fontSize"), "14px");
     }
 }
