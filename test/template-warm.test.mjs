@@ -441,8 +441,9 @@ test('A0+A1-78+完整303 clash-royale manifest：323 个 HUD 文本变体（A0 2
   assert.equal(tv.version, 1);
   assert.deepEqual(tv.classes.map((c) => [c.id, c.variants.length]), [['elixir-row', 11], ['phase-label', 6], ['elixir-rate', 3], ['battle-clock', 303]]);
   const elixir = tv.classes[0];
-  assert.equal(elixir.rootIndex, 36);
-  assert.equal(elixir.base.styleRef, 's192');
+  // 变体根必须取无伪元素/无 out-of-flow 后代子树：elixir-row 改指 .elixir-orb（idx37，s193），槽位仍 1=count
+  assert.equal(elixir.rootIndex, 37);
+  assert.equal(elixir.base.styleRef, 's193');
   assert.equal(elixir.marks.length, 1);
   assert.deepEqual(elixir.variants.map((v) => v.overrides['1']), ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
   const phase = tv.classes[1];

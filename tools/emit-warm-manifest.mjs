@@ -136,7 +136,10 @@ if (BATTLE_CLOCK_FULL_COMBOS.length !== 303) {
 const HUD_VARIANT_SPECS = {
   battle: [
     {
-      id: 'elixir-row', className: 'elixir-row', dynamicId: 'elixir-count',
+      // 变体根必须取无伪元素/无 out-of-flow 后代的子树：.elixir-row 含 10 个 i::after
+      // 生成伪元素（live buildRequest 会作为真实节点发送，manifest 模板树跳过 _pseudo），
+      // 会让结构键失配且 live relative 资格被 out-of-flow 挡掉；改指 .elixir-orb（槽位不变）。
+      id: 'elixir-row', className: 'elixir-orb', dynamicId: 'elixir-count',
       values: ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10'],
     },
     {
@@ -427,6 +430,27 @@ const captureState = async (id, step, rootSelector) => {
         }
         return out;
       };
+      // 变体根护栏：manifest 模板树显式跳过 _pseudo 节点，而 live buildRequest 会把伪元素
+      // 作为真实子树节点发送；且 out-of-flow 后代会让 live cache_lookup 的 relative 资格失败。
+      // 为防止同类“warm 可捕获、live 不可命中”静默回归，变体根及其子树一律禁含 _pseudo 或 absolute/fixed 后代。
+      const variantRootViolation = (rootNode) => {
+        let violation = '';
+        const visit = (n) => {
+          if (!n || violation) return;
+          if (n._pseudo) { violation = 'pseudo:' + String(n._pseudo); return; }
+          if (n.nodeType !== 1) return;
+          const computed = n._computed || {};
+          const pos = String(computed.position || (n.style && n.style.position) || '').trim().toLowerCase();
+          if (pos === 'absolute' || pos === 'fixed') { violation = 'out-of-flow:' + pos; return; }
+          for (const kid of n._children || []) {
+            if (!kid) continue;
+            if (kid._pseudo) { violation = 'pseudo:' + String(kid._pseudo); return; }
+            if (kid.nodeType === 1) visit(kid);
+          }
+        };
+        visit(rootNode);
+        return violation;
+      };
       const walkSpecs = (node, parentFontPx) => {
         if (!node || node.nodeType !== 1) return;
         const computed = node._computed || {};
@@ -438,6 +462,10 @@ const captureState = async (id, step, rootSelector) => {
         for (const spec of variantSpecs) {
           const match = (spec.idMatch && nodeId === spec.idMatch) || (spec.className && clsList.includes(spec.className));
           if (!match) continue;
+          const rootViolation = variantRootViolation(node);
+          if (rootViolation) {
+            throw new Error('templateVariants root forbidden pseudo/out-of-flow descendant for ' + spec.id + ': ' + rootViolation + ' @' + (nodeId || cls || String(node.tagName || node.tag || '').toLowerCase()) + ' idx=' + idx);
+          }
           const base = buildTemplateNode(node, parentFontPx);
           if (!base) continue;
           const slots = nonWhitespaceSlots(base);

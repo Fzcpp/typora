@@ -31,7 +31,7 @@ const VIEWPORT = { width: 390, height: 844 };
 const SEED = 1592594996;
 const TEMPLATE_MAX_ENTRIES = 1536;
 const TEMPLATE_MAX_BYTES = 50 * 1024 * 1024; // 52428800 硬顶安全阀（非填充目标）
-// 分层字节口径：12MiB 是完整303运营预期（实测约5.35MB）；门禁按约<=6MiB 量级断言并如实单列余量，
+// 分层字节口径：12MiB 是完整303运营预期（elixir 根改指 .elixir-orb 后实测约4.99MB / 4,994,920 B）；门禁按约<=6MiB 量级断言并如实单列余量，
 // 同时断言 <=50MiB 硬顶，防止膨胀回归静默放行。
 const TEMPLATE_OPERATING_BYTES_LIMIT = 6 * 1024 * 1024;
 const TEMPLATE_OPERATING_EXPECTATION_BYTES = 12 * 1024 * 1024;
@@ -62,10 +62,11 @@ const HUD_VARIANT_COUNT = (WARM_MANIFEST.states || []).reduce((sum, st) => {
 const BASE_WARM_ENTRIES = 90;
 const BASE_WARM_BYTES = 349810;
 const A0_WARM_BYTES = 866250;
-// A0→A1-78 命中对账基线（固定 seed/fixture）：A1 的 battle-clock 根模板命中会短路其子相位/倍率探测，
-// 因此 battle hits 43→36、misses 21→10（probe 总数 64→46，-18）、postPrewarm 97/60→90/49；deck 25/39 不变。
+// A0→A1-78/完整303 命中对账基线（固定 seed/fixture）：
+// elixir-row 变体根改指 .elixir-orb（无伪元素/无 out-of-flow）后，battle 插入命中 32/0（原 36/10），
+// postPrewarm 86/39（原 90/49）；deck 仍 25/39。A0 历史基线保留作对照。
 const A0_TEMPLATE_HIT_BASELINE = { deckHits: 25, deckMisses: 39, battleHits: 43, battleMisses: 21, postHits: 97, postMisses: 60 };
-const A1_TEMPLATE_HIT_EXPECTED = { deckHits: 25, deckMisses: 39, battleHits: 36, battleMisses: 10, postHits: 90, postMisses: 49 };
+const A1_TEMPLATE_HIT_EXPECTED = { deckHits: 25, deckMisses: 39, battleHits: 32, battleMisses: 0, postHits: 86, postMisses: 39 };
 const A1_78_WARM_ENTRIES = 304;
 const A1_78_WARM_BYTES = 2021702;
 const FULL_TIER_BATTLE_CLOCK_VARIANTS = 303;
@@ -422,7 +423,62 @@ function makePageHelpers(page) {
     await step(steps, 'battle-sample', async () => {}, null, 200);
     return steps;
   };
-  return { setState, navigate, waitVisible, waitHidden };
+  // 稳态 idle 回归：在 battle 正常推进期采集 timer / elixir 文本变化对应的模板 trace 事件。
+  // 早停于同时捕到 timer 与 elixir 事件；最坏等待 maxMs。只读 trace/文本，不改页面状态。
+  const captureSteadyElixir = (maxMs = 8000) => page.evaluate(async ({ expr, maxMs }) => {
+    const d = eval(expr);
+    const textOf = (sel) => {
+      const el = d.querySelector(sel);
+      return el ? String(el.textContent == null ? '' : el.textContent).trim() : null;
+    };
+    const tr0 = Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace : [];
+    const startTrace = tr0.length;
+    let cursor = startTrace;
+    let lastTimer = textOf('#timer');
+    let lastCount = textOf('#elixir-count');
+    let pendingTimer = false;
+    let pendingElixir = false;
+    const events = [];
+    const startedAt = performance.now();
+    await new Promise((resolve) => {
+      const poll = setInterval(() => {
+        const tm = textOf('#timer');
+        const ct = textOf('#elixir-count');
+        if (tm !== lastTimer) { lastTimer = tm; pendingTimer = true; }
+        if (ct !== lastCount) { lastCount = ct; pendingElixir = true; }
+        const tr = Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace : [];
+        while (cursor < tr.length) {
+          const e = tr[cursor] || {};
+          cursor += 1;
+          const kind = pendingTimer && pendingElixir ? 'both' : pendingTimer ? 'timer' : pendingElixir ? 'elixir' : 'unknown';
+          events.push({
+            index: cursor - 1, kind,
+            opsSetText: Number(e.opsSetText) || 0, opsSetStyle: Number(e.opsSetStyle) || 0,
+            nodes: Number(e.nodes) || 0, upserts: Number(e.upserts) || 0,
+            templateHits: Number(e.templateHits) || 0, templateMisses: Number(e.templateMisses) || 0,
+            templateEntries: Number(e.templateEntries) || 0, templateBytes: Number(e.templateBytes) || 0,
+            reflow: Number(e.reflowNodes) || 0, cacheHits: Number(e.cacheHits) || 0, cacheMisses: Number(e.cacheMisses) || 0,
+            atMs: +(performance.now() - startedAt).toFixed(1),
+          });
+          pendingTimer = false;
+          pendingElixir = false;
+        }
+        const hasTimer = events.some((e) => e.kind === 'timer' || e.kind === 'both');
+        const hasElixir = events.some((e) => e.kind === 'elixir' || e.kind === 'both');
+        if ((hasTimer && hasElixir) || performance.now() - startedAt >= maxMs) {
+          clearInterval(poll);
+          resolve();
+        }
+      }, 25);
+    });
+    return {
+      startTrace,
+      endTrace: Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace.length : 0,
+      elapsedMs: +(performance.now() - startedAt).toFixed(1),
+      timer: textOf('#timer'), count: textOf('#elixir-count'), events,
+    };
+  }, { expr: docExpr, maxMs });
+  return { setState, navigate, waitVisible, waitHidden, captureSteadyElixir };
 }
 
 async function readTail(page) {
@@ -614,6 +670,7 @@ async function main() {
     const st = await preparePass({});
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
+    const steadyElixir = await st.helpers.captureSteadyElixir(8000);
     const audit = { events: tail.events, hits: tail.hits, probe: tail.probe };
     const adapterFinal = { ...(st.adapterAfterPrewarm || {}), ...(tail.adapter || {}), registry: tail.registry, templateStats: tail.templateStats };
     const analysis = analyzeNav(audit.events, steps, st.baseSnap.eventsLen);
@@ -640,6 +697,7 @@ async function main() {
         sumHits: trace.reduce((sum, e) => sum + (e.templateHits || 0), 0),
         sumMisses: trace.reduce((sum, e) => sum + (e.templateMisses || 0), 0),
       },
+      steadyElixir,
     };
     await st.page.close();
   }
@@ -912,6 +970,16 @@ async function main() {
   const nav = on.analysis.navTotals;
   const warmEntries = warmStats.templateEntries;
   const warmBytes = warmStats.templateBytes;
+  // 稳态 idle 回归：elixir 事件 hits>0 且 misses==0；timer 事件保持 2 hits/0 misses。
+  const steadyEvents = on.steadyElixir && Array.isArray(on.steadyElixir.events) ? on.steadyElixir.events : [];
+  const steadyTimerEvents = steadyEvents.filter((e) => e && (e.kind === 'timer' || e.kind === 'both')
+    && e.opsSetText > 0 && e.templateEntries === warmEntries);
+  const steadyElixirEvents = steadyEvents.filter((e) => e && (e.kind === 'elixir' || e.kind === 'both')
+    && e.opsSetText > 0 && e.templateEntries === warmEntries);
+  const steadyTimerOk = steadyTimerEvents.length > 0
+    && steadyTimerEvents.every((e) => e.templateHits === 2 && e.templateMisses === 0);
+  const steadyElixirOk = steadyElixirEvents.length > 0
+    && steadyElixirEvents.every((e) => e.templateHits > 0 && e.templateMisses === 0);
   const verInv = ver.afterInv;
   const verDeck = ver.deckStep ? ver.deckStep.templateStats : { hits: 0, misses: 0, entries: 0, bytes: 0 };
   const verBattle = ver.battleStep ? ver.battleStep.templateStats : { hits: 0, misses: 0, entries: 0, bytes: 0 };
@@ -1000,7 +1068,9 @@ async function main() {
       hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, computed: a1HitReconciled, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, postPrewarmDelta: postDelta, probePostDelta } });
   setGate('templateBytesLayeredBudget',
     warmBytes > A1_78_WARM_BYTES && warmBytes <= TEMPLATE_OPERATING_BYTES_LIMIT && warmBytes <= TEMPLATE_MAX_BYTES,
-    { ...bytesBudgetDetail(warmBytes), note: '50MiB=52428800 硬顶安全阀；12MiB 为完整303运营预期（实测约5.35MB）；运营量级门<=6MiB 且如实单列余量；非填充目标' });
+    { ...bytesBudgetDetail(warmBytes), note: '50MiB=52428800 硬顶安全阀；12MiB 为完整303运营预期（elixir 根改指 .elixir-orb 后实测约4.99MB/4,994,920 B）；运营量级门<=6MiB 且如实单列余量；非填充目标' });
+  setGate('steadyElixirTemplateHit', steadyTimerOk && steadyElixirOk,
+    { timerOk: steadyTimerOk, elixirOk: steadyElixirOk, timerEvents: steadyTimerEvents, elixirEvents: steadyElixirEvents, allEvents: steadyEvents, elapsedMs: on.steadyElixir && on.steadyElixir.elapsedMs, timer: on.steadyElixir && on.steadyElixir.timer, count: on.steadyElixir && on.steadyElixir.count, note: '稳态 idle 回归：elixir 事件 hits>0 且 misses==0；timer 事件保持 2 hits/0 misses' });
   setGate('p3BatchedYield',
     IS_FULL_TIER && Boolean(on.prewarm)
       && Number(on.prewarm.slices) >= 50
@@ -1061,7 +1131,7 @@ async function main() {
     summary: {
       prewarm: { status: on.prewarm && on.prewarm.status, elapsedMs: on.prewarm && on.prewarm.elapsedMs, budgetExceeded: on.prewarm && on.prewarm.budgetExceeded, skipped: on.prewarm && on.prewarm.skipped, skipReasons: on.prewarm && on.prewarm.skipReasons, p1: { textMeasured: on.prewarm && on.prewarm.textMeasured, textEntries: on.prewarm && on.prewarm.textEntries, dynamicSamples: on.prewarm && on.prewarm.dynamicSamples, runPreloaded: on.prewarm && on.prewarm.runPreloaded, runHitsOnPreload: on.prewarm && on.prewarm.runHitsOnPreload, glyphAdvancesPreloaded: on.prewarm && on.prewarm.glyphAdvancesPreloaded, advancesWarmed: on.prewarm && on.prewarm.advancesWarmed }, p3: warmStats },
       residual: { prewarmOn: { measure: onResidualMeasure, advances: onResidualAdvances, navUnique: on.analysis.baselineKeys }, prewarmOffBaseline: { navUnique: { measure: offBaselineMeasure, advances: offBaselineAdvances }, totalUnique: offTotalKeys }, offPrePrewarm: off.analysis.prePrewarm, navTotals: nav, v1: { prewarmOn: { measure: v1ResidualMeasure, advances: v1ResidualAdvances, navUnique: v1On.analysis.baselineKeys }, prewarmOffBaseline: v1Baseline, prewarm: { status: v1On.prewarm && v1On.prewarm.status, elapsedMs: v1On.prewarm && v1On.prewarm.elapsedMs, textMeasured: v1On.prewarm && v1On.prewarm.textMeasured } } },
-      template: { afterPrewarm: { entries: warmEntries, bytes: warmBytes }, deck: on.deckStep && on.deckStep.templateStats, battle: on.battleStep && on.battleStep.templateStats, postPrewarmDelta: postDelta },
+      template: { afterPrewarm: { entries: warmEntries, bytes: warmBytes }, deck: on.deckStep && on.deckStep.templateStats, battle: on.battleStep && on.battleStep.templateStats, postPrewarmDelta: postDelta, steadyElixir: { ok: steadyTimerOk && steadyElixirOk, timerOk: steadyTimerOk, elixirOk: steadyElixirOk, elapsedMs: on.steadyElixir && on.steadyElixir.elapsedMs, timer: on.steadyElixir && on.steadyElixir.timer, count: on.steadyElixir && on.steadyElixir.count, timerEvents: steadyTimerEvents, elixirEvents: steadyElixirEvents } },
       versionMismatch: { revBefore: ver.beforeInv.rev, revAfter: verInv.rev, deck: verDeck, battle: verBattle, fullRemeasure: verInv.fullRemeasureEntries, staleCheck: ver.staleCheck },
       disable: { startup: { stats: dis.adapterFinal && dis.adapterFinal.templateStats, prewarmV2: dis.prewarm && dis.prewarm.v2 }, afterWarm: { entriesBefore: ret.entriesBefore, delta: ret.templateStatsDelta } },
     },
