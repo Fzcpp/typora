@@ -23,6 +23,7 @@ import { buildRequest, resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
 import { createBackgroundImageRegistry } from "./background-images.js";
 import { inflateGzip } from "./inflate.js";
+import { decodeUtf8 } from "./wx-globals.js";
 import { createGameScriptRunner } from "./script-runner.js";
 import { createPrewarm } from "./prewarm.js";
 
@@ -848,7 +849,7 @@ export async function startTypora(options = {}) {
     const response = await fetch(compiledUrl);
     if (/\.gz($|\?)/.test(compiledUrl)) {
       const bytes = new Uint8Array(await response.arrayBuffer());
-      const text = new TextDecoder().decode(inflateGzip(bytes));
+      const text = decodeUtf8(inflateGzip(bytes));
       return decodeCompiled(JSON.parse(text));
     }
     return decodeCompiled(await response.json());

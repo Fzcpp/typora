@@ -8,13 +8,14 @@
  *  - 只存纯数值拷贝，不保留 TextMetrics/DOM 对象引用。
  */
 import { encodeTextBundleBytes } from "./wasm-kernel.js";
+import { createLazyTextEncoder } from "../page/wx-globals.js";
 
 const MAX_TEXT_ID = 0xFFFFFFFE;
 const DEFAULT_MAX_PRELOAD_ENTRIES = 2048;
 const DEFAULT_MAX_PRELOAD_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_BUNDLES = 4096;
 const DEFAULT_MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
-const textEncoder = new TextEncoder();
+const textEncoder = createLazyTextEncoder();
 const F32 = new Float32Array(1);
 const U32 = new Uint32Array(F32.buffer);
 
