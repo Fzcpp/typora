@@ -460,6 +460,7 @@ export function buildRequest(root, viewport, options = {}) {
   const stableKeys = options.stableKeys === true;
   const fullHiddenWalk = options.fullHiddenWalk === true;
   const shallowRequest = options.shallow === true;
+  const skipShallowDescend = options.skipShallowDescend === true;
   const nodeKeyFn = typeof options.nodeKey === 'function' ? options.nodeKey : null;
   const rootParentKey = options.rootParentKey != null ? options.rootParentKey : null;
   const rootOrderIndex = options.rootOrderIndex != null && Number.isFinite(Number(options.rootOrderIndex)) ? Number(options.rootOrderIndex) : 0;
@@ -562,7 +563,7 @@ export function buildRequest(root, viewport, options = {}) {
         && cachedSig.svgKey === svgSigKey) {
         cachedSig.rawStyle = rawStyle;
         cachedSig.firstStyle = firstLineRaw;
-        if (nodeTag !== 'svg') descendLight(node, path, cachedSig.ownFontPx, nodeKey);
+        if (nodeTag !== 'svg' && !(shallowRequest && skipShallowDescend)) descendLight(node, path, cachedSig.ownFontPx, nodeKey);
         return;
       }
       observerSig = {
@@ -1868,6 +1869,11 @@ export function createRustBackend(options = {}) {
             obs.sigCache = sigMap;
             return buildRequest(root, viewport, baseOptions(batch, { entrySigCache: sigMap, sigCheck: false })).nodes;
           };
+          // P99-Render A：observer 浅构建只负责目标节点自身 entry；签名命中缓存时若再
+          // descendLight 会空走整个子树（放置事件祖先链 0 entry 却数百次 walk）。
+          // 回退开关 __typoraDisableShallowAncestorWalk=true 恢复旧的下探校验路径。
+          const shallowAncestorShortCircuit = !(typeof globalThis !== 'undefined'
+            && globalThis.__typoraDisableShallowAncestorWalk === true);
           const buildShallow = (node, batch) => {
             const parent = node === root ? null : node.parentElement;
             const applyPath = observerApplyPath(node, root);
@@ -1876,6 +1882,7 @@ export function createRustBackend(options = {}) {
             const request = buildRequest(node, viewport, {
               ...baseOptions(batch),
               shallow: true,
+              ...(shallowAncestorShortCircuit ? { skipShallowDescend: true } : {}),
               parentFontPx,
               rootParentKey: parent ? keyOf(parent) : null,
               rootOrderIndex: node === root ? 0 : observerOrderIndex(node),
