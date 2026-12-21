@@ -69,8 +69,7 @@ const scenarios = [
       { name: 'show-again', run: async ({ page }) => { await setStyle(page, '#hidden-wrap', 'display', 'block'); } }
     ],
   },
-  // Stage X：v1 门控删除后恒走 v2 observer delta（原 localRoot 局部布局仅 v1 路径），
-  // HUD 定时器文本变更断言改为 v2 delta 命中；像素/盒对拍保持不变。
+  // 无门控恒 v2：HUD 定时器文本变更走 v2 observer delta；像素/盒对拍保持不变。
   {
     id: 'local-scope-hud',
     regions: ['#hud', '#hud-timer'],

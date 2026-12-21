@@ -13,22 +13,10 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
-function withoutGlobalProbe(fn) {
-  const had = Object.prototype.hasOwnProperty.call(globalThis, '__typoraKernelV2Probe');
-  const saved = had ? globalThis.__typoraKernelV2Probe : undefined;
-  delete globalThis.__typoraKernelV2Probe;
-  try { return fn(); } finally {
-    if (had) globalThis.__typoraKernelV2Probe = saved;
-    else delete globalThis.__typoraKernelV2Probe;
-  }
-}
-
 let oracleFullSeq = 0;
 function oracleLayoutFull(request) {
-  return withoutGlobalProbe(() => {
-    const kernel = createWasmKernel(api);
-    return kernel.layout({ ...request, tree: 'oracle_full_' + (++oracleFullSeq) });
-  });
+  const kernel = createWasmKernel(api);
+  return kernel.layout({ ...request, tree: 'oracle_full_' + (++oracleFullSeq) });
 }
 
 function trackedWasmApi(onStep = null) {
@@ -60,11 +48,11 @@ function trackedWasmApi(onStep = null) {
   return { api: wrapped, forbiddenExportsCalled, getStepCalls: () => stepCalls };
 }
 
-function createLegacyOracleKernel(options = {}) {
+function createFullOnlyOracleKernel(options = {}) {
   const kernel = createWasmKernel(api, { ...options });
   return {
-    layout: (request, detail) => withoutGlobalProbe(() => kernel.layout(request, detail)),
-    layoutDelta: (delta, detail) => withoutGlobalProbe(() => kernel.layoutDelta(delta, detail)),
+    layout: (request, detail) => kernel.layout(request, detail),
+    layoutDelta: (delta, detail) => kernel.layoutDelta(delta, detail),
     kernelV2Available: false,
   };
 }
@@ -138,7 +126,6 @@ function assertDeck6DeterministicCounters(actual, expected, label) {
 }
 
 function resetGlobals() {
-  delete globalThis.__typoraKernelV2Probe;
 }
 
 function measure(style, text) {
@@ -213,7 +200,7 @@ function collectBoxes(root) {
 
 const measureOptions = { measure, advances };
 
-test('Stage J：无门控恒 v2，默认与重复调用均经 kernel_step 传输，探针按约定计数', () => {
+test('Stage J：无门控恒 v2，默认与重复调用均经 kernel_step 传输', () => {
   resetGlobals();
   const tracked = trackedWasmApi();
   const tree = buildHudTree();
@@ -225,15 +212,12 @@ test('Stage J：无门控恒 v2，默认与重复调用均经 kernel_step 传输
   const actual = kernel.layout({ ...request, tree: 'js_flag_default' });
   assert.equal(tracked.getStepCalls(), 1, '默认应经 kernel_step Full');
   assert.deepEqual(tracked.forbiddenExportsCalled, [], '默认路径对旧 ABI 导出调用计数 0');
-  assert.equal(globalThis.__typoraKernelV2Probe, undefined, '探针默认关不得创建全局对象');
   assertResponsesEqual(actual, expected, 'default v2 transport');
 
-  globalThis.__typoraKernelV2Probe = {};
-  const second = kernel.layout({ ...request, tree: 'js_flag_probe' });
+  const second = kernel.layout({ ...request, tree: 'js_repeat' });
   assert.equal(tracked.getStepCalls(), 2, '重复调用仍经 kernel_step');
   assert.deepEqual(tracked.forbiddenExportsCalled, [], 'v2 路径对旧 ABI 导出调用计数 0');
-  assertResponsesEqual(second, expected, 'probe v2 transport');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  assertResponsesEqual(second, expected, 'repeat v2 transport');
   resetGlobals();
 });
 
@@ -246,16 +230,14 @@ test('默认实例：经 kernel_step 且不依赖全局状态；无门控恒 v2'
   // 默认实例（无选项、无全局开关）经 kernel_step Full，不触碰旧 ABI 导出。
   const tracked = trackedWasmApi();
   const kernel = createWasmKernel(tracked.api);
-  globalThis.__typoraKernelV2Probe = {};
   const response = kernel.layout({ ...request, tree: 'm1_default_v2' });
   assertResponsesEqual(response, expected, 'default full');
   assert.equal(tracked.getStepCalls(), 1, '默认实例必须经 kernel_step');
   assert.deepEqual(tracked.forbiddenExportsCalled, [], '默认实例对旧 ABI 导出调用计数 0');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   resetGlobals();
 });
 
-test('无门控恒 v2：默认实例走 v2 Full 与 oracle 逐盒一致，探针按约定计数', () => {
+test('无门控恒 v2：默认实例重复调用走 v2 Full 与 oracle 逐盒一致', () => {
   resetGlobals();
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
@@ -263,37 +245,26 @@ test('无门控恒 v2：默认实例走 v2 Full 与 oracle 逐盒一致，探针
   const kernel = createWasmKernel(api);
   const first = kernel.layout({ ...request, tree: 'js_full_match' });
   assertResponsesEqual(first, reference, 'v2 full');
-  assert.equal(globalThis.__typoraKernelV2Probe, undefined, '探针未开启时不创建');
-
-  globalThis.__typoraKernelV2Probe = {};
-  const probeKernel = createWasmKernel(api);
-  const second = probeKernel.layout({ ...request, tree: 'js_full_probe' });
-  assertResponsesEqual(second, reference, 'v2 full probe');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
-
-  delete globalThis.__typoraKernelV2Probe;
-  globalThis.__typoraKernelV2Probe = true;
-  const trueProbeKernel = createWasmKernel(api);
-  trueProbeKernel.layout({ ...request, tree: 'js_full_probe_true' });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  const second = kernel.layout({ ...request, tree: 'js_full_match' });
+  assertResponsesEqual(second, reference, 'v2 full repeat');
   resetGlobals();
 });
 
-test('v2 Full 路径（无 observer）：文本/样式/隐藏显示/结构增删改序/视口变化与 v1 一致', () => {
+test('v2 Full 路径（无 observer）：文本/样式/隐藏显示/结构增删改序/视口变化与 Full oracle 一致', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
-  const v2Kernel = createWasmKernel(api);
-  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const tracked = trackedWasmApi();
+  const v2Kernel = createWasmKernel(tracked.api);
+  const oracleBackend = createRustBackend({ kernel: createFullOnlyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
-  const v1Tree = buildHudTree();
+  const oracleTree = buildHudTree();
   const v2Tree = buildHudTree();
-  v1Backend.mount(v1Tree.body);
+  oracleBackend.mount(oracleTree.body);
   v2Backend.mount(v2Tree.body);
   const step = (label, viewport, mutate) => {
-    if (mutate) mutate(v1Tree, v2Tree);
-    v1Backend.compute(viewport);
+    if (mutate) mutate(oracleTree, v2Tree);
+    oracleBackend.compute(viewport);
     v2Backend.compute(viewport);
-    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(oracleTree.body), label);
   };
   step('initial', { width: 800, height: 600 });
   step('text+style', { width: 800, height: 600 }, (a, b) => {
@@ -314,17 +285,17 @@ test('v2 Full 路径（无 observer）：文本/样式/隐藏显示/结构增删
   });
   step('viewport resize', { width: 640, height: 480 });
 
-  const v1Struct = buildStructTree();
+  const oracleStruct = buildStructTree();
   const v2Struct = buildStructTree();
-  const v1StructBackend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const oracleStructBackend = createRustBackend({ kernel: createFullOnlyOracleKernel(), ...measureOptions });
   const v2StructBackend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
-  v1StructBackend.mount(v1Struct.body);
+  oracleStructBackend.mount(oracleStruct.body);
   v2StructBackend.mount(v2Struct.body);
   const structStep = (label, viewport, mutate) => {
-    if (mutate) mutate(v1Struct, v2Struct);
-    v1StructBackend.compute(viewport);
+    if (mutate) mutate(oracleStruct, v2Struct);
+    oracleStructBackend.compute(viewport);
     v2StructBackend.compute(viewport);
-    assertBoxesEqual(collectBoxes(v2Struct.body), collectBoxes(v1Struct.body), label);
+    assertBoxesEqual(collectBoxes(v2Struct.body), collectBoxes(oracleStruct.body), label);
   };
   structStep('struct initial', { width: 500, height: 400 });
   structStep('struct remove', { width: 500, height: 400 }, (a, b) => {
@@ -339,47 +310,33 @@ test('v2 Full 路径（无 observer）：文本/样式/隐藏显示/结构增删
   structStep('struct flex style', { width: 500, height: 400 }, (a, b) => {
     for (const tree of [a, b]) tree.box.style = { ...tree.box.style, display: 'flex', flexDirection: 'row', columnGap: '6px' };
   });
-  const probe = globalThis.__typoraKernelV2Probe;
-  assert.equal(probe.protocol_error, 0, '正常 Full 不应有 protocol_error');
-  assert.equal(probe.resync, 0, '正常 Full 不应触发 resync');
-  assert.equal(probe.delta, 0, '无 observer 路径已删除 legacy Delta，只发 v2 Full');
-  assert.equal(probe.full, 11, '每次 compute 发一帧 v2 Full');
-  assert.equal(probe.frames, probe.full, 'frames = full');
+  assert.equal(tracked.getStepCalls(), 11, '每次 compute 发一帧 v2 Full');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], '不得调用旧 ABI 导出');
   resetGlobals();
 });
 
 test('无 observer 附加字段变化走 v2 Full 重建并保持逐盒一致', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
   const v2Kernel = createWasmKernel(api);
-  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const oracleBackend = createRustBackend({ kernel: createFullOnlyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
-  const v1Tree = buildStructTree();
+  const oracleTree = buildStructTree();
   const v2Tree = buildStructTree();
-  v1Backend.mount(v1Tree.body);
+  oracleBackend.mount(oracleTree.body);
   v2Backend.mount(v2Tree.body);
-  v1Backend.compute({ width: 500, height: 400 });
+  oracleBackend.compute({ width: 500, height: 400 });
   v2Backend.compute({ width: 500, height: 400 });
-  const before = JSON.parse(JSON.stringify(globalThis.__typoraKernelV2Probe));
-  assert.equal(before.full, 1);
-  assert.equal(before.resync, 0);
   // 非样式字段变化（colSpan）在无 observer 时由 v2 Full 重建直接吸收。
-  v1Tree.box.colSpan = 2;
+  oracleTree.box.colSpan = 2;
   v2Tree.box.colSpan = 2;
-  v1Backend.compute({ width: 500, height: 400 });
+  oracleBackend.compute({ width: 500, height: 400 });
   v2Backend.compute({ width: 500, height: 400 });
-  assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), 'colSpan full');
-  const probe = globalThis.__typoraKernelV2Probe;
-  assert.equal(probe.full, 2, '第二帧走 v2 Full');
-  assert.equal(probe.delta, 0, '不产生 legacy Delta 帧');
-  assert.equal(probe.resync, 0, 'Full 重建不计 resync');
-  assert.equal(probe.protocol_error, 0);
+  assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(oracleTree.body), 'colSpan full');
   resetGlobals();
 });
 
 test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
   let corruptNextFrame = false;
   const tracked = trackedWasmApi((out) => {
     if (corruptNextFrame) {
@@ -389,21 +346,21 @@ test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
     }
   });
   const v2Kernel = createWasmKernel(tracked.api);
-  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const oracleBackend = createRustBackend({ kernel: createFullOnlyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
-  const v1Tree = buildHudTree();
+  const oracleTree = buildHudTree();
   const v2Tree = buildHudTree();
-  v1Backend.mount(v1Tree.body);
+  oracleBackend.mount(oracleTree.body);
   v2Backend.mount(v2Tree.body);
   const viewport = { width: 800, height: 600 };
   const step = (label, mutate) => {
-    if (mutate) mutate(v1Tree, v2Tree);
-    v1Backend.compute(viewport);
+    if (mutate) mutate(oracleTree, v2Tree);
+    oracleBackend.compute(viewport);
     v2Backend.compute(viewport);
-    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(oracleTree.body), label);
   };
   step('init', null);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  assert.equal(tracked.getStepCalls(), 1, '初始 Full 发一帧');
 
   corruptNextFrame = true;
   step('retry once', (a, b) => {
@@ -412,7 +369,6 @@ test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
       tree.labelText.textContent = 'HELLO';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 3, delta: 0, resync: 1, protocol_error: 1, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   assert.equal(tracked.getStepCalls(), 3, 'Full 初始帧 + 同帧 Full 重试');
   assert.deepEqual(tracked.forbiddenExportsCalled, [], '不得调用旧 ABI 导出');
   resetGlobals();
@@ -420,7 +376,6 @@ test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
 
 test('状态 2 连续失败抛结构化 V2_STATE_INVARIANT，不回退旧响应且恢复后可重建', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
   let corrupt = true;
   const tracked = trackedWasmApi((out) => {
     if (corrupt) {
@@ -443,21 +398,18 @@ test('状态 2 连续失败抛结构化 V2_STATE_INVARIANT，不回退旧响应�
   assert.equal(caught.kind, 'state_invariant');
   assert.equal(caught.code, 'V2_STATE_INVARIANT');
   assert.equal(caught.needsFullRebuild, true);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 2, full: 2, delta: 0, resync: 1, protocol_error: 2, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   assert.equal(tracked.getStepCalls(), 2, '仅初始 Full + 同帧 Full 重试');
   assert.deepEqual(tracked.forbiddenExportsCalled, [], '不得调用旧 ABI 导出');
 
   corrupt = false;
   const recovered = kernel.layout({ ...request, tree: 'state2_persistent' });
   assertResponsesEqual(recovered, oracleLayoutFull(request), 'recovered after persistent status2');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 3, delta: 0, resync: 1, protocol_error: 2, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
   assert.equal(tracked.getStepCalls(), 3);
   resetGlobals();
 });
 
 test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
   const kernel = createWasmKernel(api);
   const tree = buildHudTree();
   const viewport = { width: 800, height: 600 };
@@ -474,14 +426,13 @@ test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
   )) };
   const removed = kernel.layout({ ...requestRemoved, tree: 'js_lifecycle' });
   assert.equal(new Map(removed.nodes.map((node) => [node.path, node])).has('body/div[1]/div[1]'), false);
-  const v1Removed = oracleLayoutFull(requestRemoved);
-  assertResponsesEqual(removed, v1Removed, 'removed full');
+  const oracleRemoved = oracleLayoutFull(requestRemoved);
+  assertResponsesEqual(removed, oracleRemoved, 'removed full');
 
   const readdedRequest = { ...requestA, tree: 'js_lifecycle' };
   const readded = kernel.layout(readdedRequest);
-  const v1Readded = oracleLayoutFull(requestA);
-  assertResponsesEqual(readded, v1Readded, 'readded full');
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 4, full: 4, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  const oracleReadded = oracleLayoutFull(requestA);
+  assertResponsesEqual(readded, oracleReadded, 'readded full');
   resetGlobals();
 });
 test('v2 Delta 稀疏响应：只物化 changed/removed，不再回传整棵 nodes', () => {
@@ -559,7 +510,6 @@ test('decodedToResponse 不变量错误走 R5 结构化通道，不回退旧响�
 
 test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta 计 materializeMs，decode 错误计 decodeErrors', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
   const viewport = { width: 800, height: 600 };
   const kernel = createWasmKernel(api);
   const tree = buildHudTree();
@@ -578,7 +528,6 @@ test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta
   assert.equal(typeof okDetail.materializeMs, 'number', '成功稀疏帧必须经 decodedToResponseTimed 记录 materializeMs');
   assert.ok(okDetail.materializeMs >= 0);
   assert.equal(okDetail.decodeErrors, undefined, '成功帧不得增加 decodeErrors');
-  assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 0);
 
   let corruptNextDelta = true;
   const wrapped = {
@@ -633,13 +582,11 @@ test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta
   assert.equal(errorDetail.decodeErrors, 1, '计时包装须在 decode_invariant 时计 decodeErrors');
   assert.equal(typeof errorDetail.materializeMs, 'number', '错误帧 finally 也须记录 materializeMs');
   assert.deepEqual(Object.keys(wrapped).sort(), ['alloc', 'kernel_step', 'memory', 'result_ptr'], '仅暴露 kernel_step ABI，无旧导出');
-  assert.equal(globalThis.__typoraKernelV2Probe.decodeErrors, 1);
   resetGlobals();
 });
 
-test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle 路径 full/delta 逐字节一致', async () => {
+test('PR-A1：TextRegistry canonicalBytes 直写 wire 与 reference encodeTextBundle 路径 full/delta 逐字节一致', async () => {
   resetGlobals();
-  delete globalThis.__typoraKernelV2Probe;
 
   const VP = { width: 500, height: 400 };
   const buildRichTree = (next = false) => {
@@ -713,16 +660,13 @@ test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle �
   const run = async (registry, frames) => {
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const kernel = createWasmKernel(wrapCaptureApi(instance, frames), { textRegistry: registry });
-    globalThis.__typoraKernelV2Probe = {};
     const first = buildRequestForPhase(false, 'full');
     const fullResponse = kernel.layout({ ...first.request, tree: 'a1_wire_byte_equal' });
     const second = buildRequestForPhase(true, 'delta');
     const deltaResponse = kernel.layoutDelta({
       tree: 'a1_wire_byte_equal', viewport: VP, reset: false, remove: [], upsert: second.request.nodes,
     });
-    const probe = { ...globalThis.__typoraKernelV2Probe };
-    delete globalThis.__typoraKernelV2Probe;
-    return { fullResponse, deltaResponse, probe, first: first.entries, second: second.entries };
+    return { fullResponse, deltaResponse, first: first.entries, second: second.entries };
   };
   try {
     const framesNew = [];
@@ -747,10 +691,8 @@ test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle �
     assert.notEqual(newRun.second.label.metricsRev, newRun.first.label.metricsRev);
 
     assert.ok(newBytesReturned > 0, '新路径必须拿到 canonicalBytes');
-    assert.ok(newRun.probe.full >= 1 && newRun.probe.delta >= 1, '需实际覆盖 Full 与 Delta 帧');
-    assert.equal(newRun.probe.resync, 0, '夹具不应触发 resync/full 自愈');
-    assert.equal(newRun.probe.protocol_error, 0, '新路径不得产生协议错误');
-    assert.equal(oldRun.probe.resync, 0, '旧路径夹具不应触发 resync');
+    assert.ok(framesNew.some((frame) => frame[6] === 0), '需实际覆盖 Full 帧');
+    assert.ok(framesNew.some((frame) => frame[6] === 1), '需实际覆盖 Delta 帧');
     assert.equal(framesNew.length, framesOld.length, '新旧路径帧数必须一致');
     assert.ok(framesNew.length >= 2, '至少应有 Full + Delta 两帧');
     for (let index = 0; index < framesNew.length; index += 1) {
@@ -759,7 +701,6 @@ test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle �
     assert.deepEqual(JSON.parse(JSON.stringify(newRun.fullResponse)), JSON.parse(JSON.stringify(oldRun.fullResponse)), 'full 响应一致');
     assert.deepEqual(JSON.parse(JSON.stringify(newRun.deltaResponse)), JSON.parse(JSON.stringify(oldRun.deltaResponse)), 'delta 响应一致');
   } finally {
-    delete globalThis.__typoraKernelV2Probe;
     resetGlobals();
   }
 });
@@ -935,23 +876,23 @@ test('Gate B ops-bundle：文本引用缓存复用与全量构建一致，不同
   }
 });
 
-test('Gate B ops-bundle：缓存复用与 metricsRev 变化/同路径重建后 v1/v2 逐盒一致', () => {
+test('Gate B ops-bundle：缓存复用与 metricsRev 变化/同路径重建后与 Full oracle 逐盒一致', () => {
   resetGlobals();
   const viewport = { width: 800, height: 600 };
   let metricsRev = 7;
   const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev });
   const v2Kernel = createWasmKernel(api, { textRegistry: registry, getMetricsRev: () => metricsRev });
-  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const oracleBackend = createRustBackend({ kernel: createFullOnlyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
-  const v1Tree = buildHudTree();
+  const oracleTree = buildHudTree();
   const v2Tree = buildHudTree();
-  v1Backend.mount(v1Tree.body);
+  oracleBackend.mount(oracleTree.body);
   v2Backend.mount(v2Tree.body);
   const step = (label, mutate) => {
-    if (mutate) mutate(v1Tree, v2Tree);
-    v1Backend.compute(viewport);
+    if (mutate) mutate(oracleTree, v2Tree);
+    oracleBackend.compute(viewport);
     v2Backend.compute(viewport);
-    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(oracleTree.body), label);
   };
   try {
     step('initial', null);
@@ -1089,47 +1030,47 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
   const styleC = { ...styleA, width: '20px' };
   assert.notEqual(styleSignature(styleC, stats), sigA1, '不同样式签名不串扰');
 
-  const f32OfLegacy = (value) => {
+  const f32OfReference = (value) => {
     const number = Number(value);
     return Number.isFinite(number) ? Math.fround(number) : 0;
   };
-  const f32KeyLegacy = (value) => {
-    const n = f32OfLegacy(value);
+  const f32KeyReference = (value) => {
+    const n = f32OfReference(value);
     return n === 0 ? '0' : String(n);
   };
-  const intOfLegacy = (value) => {
+  const intOfReference = (value) => {
     const number = Number(value);
     return Number.isFinite(number) ? Math.trunc(number) : 0;
   };
-  const normalizeFmLegacy = (metrics) => {
+  const normalizeFmReference = (metrics) => {
     const source = metrics || {};
     return {
-      ascent: f32OfLegacy(source.ascent),
-      descent: f32OfLegacy(source.descent),
-      strutAscent: f32OfLegacy(source.strutAscent),
-      normalLineHeight: source.normalLineHeight == null ? null : f32OfLegacy(source.normalLineHeight),
-      lineAscent: f32OfLegacy(source.lineAscent),
-      lineBoxHeight: f32OfLegacy(source.lineBoxHeight),
-      primaryNormalLineHeight: source.primaryNormalLineHeight == null ? null : f32OfLegacy(source.primaryNormalLineHeight),
-      primaryLineAscent: source.primaryLineAscent == null ? null : f32OfLegacy(source.primaryLineAscent),
+      ascent: f32OfReference(source.ascent),
+      descent: f32OfReference(source.descent),
+      strutAscent: f32OfReference(source.strutAscent),
+      normalLineHeight: source.normalLineHeight == null ? null : f32OfReference(source.normalLineHeight),
+      lineAscent: f32OfReference(source.lineAscent),
+      lineBoxHeight: f32OfReference(source.lineBoxHeight),
+      primaryNormalLineHeight: source.primaryNormalLineHeight == null ? null : f32OfReference(source.primaryNormalLineHeight),
+      primaryLineAscent: source.primaryLineAscent == null ? null : f32OfReference(source.primaryLineAscent),
     };
   };
-  const legacyExtraKeyOf = (node) => {
+  const referenceExtraKeyOf = (node) => {
     const source = node || {};
     const tag = String(source.tag == null ? '' : source.tag);
-    const colSpan = intOfLegacy(source.colSpan == null ? 1 : source.colSpan);
-    const rowSpan = intOfLegacy(source.rowSpan == null ? 1 : source.rowSpan);
+    const colSpan = intOfReference(source.colSpan == null ? 1 : source.colSpan);
+    const rowSpan = intOfReference(source.rowSpan == null ? 1 : source.rowSpan);
     const tcb = source.transformContainingBlock === true ? 1 : 0;
     const intrinsic = Array.isArray(source.intrinsic) && source.intrinsic.length >= 2
-      ? f32KeyLegacy(source.intrinsic[0]) + 'x' + f32KeyLegacy(source.intrinsic[1])
+      ? f32KeyReference(source.intrinsic[0]) + 'x' + f32KeyReference(source.intrinsic[1])
       : '';
     let first = '';
     if (source.firstLine) {
-      const fm = source.firstLine.fontMetrics ? normalizeFmLegacy(source.firstLine.fontMetrics) : null;
+      const fm = source.firstLine.fontMetrics ? normalizeFmReference(source.firstLine.fontMetrics) : null;
       first = styleSignature(source.firstLine.style || {}) + '/' + (fm ? [
         fm.ascent, fm.descent, fm.strutAscent, fm.normalLineHeight, fm.lineAscent,
         fm.lineBoxHeight, fm.primaryNormalLineHeight, fm.primaryLineAscent,
-      ].map(f32KeyLegacy).join(',') : 'null');
+      ].map(f32KeyReference).join(',') : 'null');
     }
     return tag + '|' + colSpan + '|' + rowSpan + '|' + tcb + '|' + intrinsic + '|' + first;
   };
@@ -1151,7 +1092,7 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
   for (const fixture of fixtures) {
     const parts = extraKeyPartsOf(fixture);
     const composed = parts.tag + '|' + parts.colSpan + '|' + parts.rowSpan + '|' + parts.tcb + '|' + parts.intrinsic + '|' + parts.first;
-    const expected = legacyExtraKeyOf(fixture);
+    const expected = referenceExtraKeyOf(fixture);
     assert.equal(extraKeyOf(fixture), expected, 'extraKey 增量片拼串与旧串一致');
     assert.equal(composed, expected, 'extraKeyParts 与旧串逐片一致');
   }
@@ -1175,29 +1116,22 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
     },
   });
   const runSlice = (label, initialRequest, nextRequest) => {
-    const kernel = createWasmKernel(api);
-    globalThis.__typoraKernelV2Probe = {};
-    try {
-      kernel.layout({ ...initialRequest, tree: 'style_slice_' + label });
-      const detail = {};
-      const response = kernel.layoutDelta({
-        tree: 'style_slice_' + label,
-        viewport: VP,
-        reset: false,
-        remove: [],
-        upsert: nextRequest.nodes,
-      }, detail);
-      const expected = oracleLayoutFull(nextRequest);
-      assertResponsesEqual(response, expected, 'slice ' + label);
-      const probe = globalThis.__typoraKernelV2Probe;
-      assert.equal(probe.full, 2, label + ' 切片变化必须触发 Full 自愈');
-      assert.equal(probe.resync, 1, label + ' resync=1');
-      assert.equal(probe.protocol_error, 0);
-      assert.equal(detail.extraKeyChecks, initialRequest.nodes.length);
-      assert.equal(detail.extraKeyReuseHits, initialRequest.nodes.length - 1);
-    } finally {
-      delete globalThis.__typoraKernelV2Probe;
-    }
+    const tracked = trackedWasmApi();
+    const kernel = createWasmKernel(tracked.api);
+    kernel.layout({ ...initialRequest, tree: 'style_slice_' + label });
+    const detail = {};
+    const response = kernel.layoutDelta({
+      tree: 'style_slice_' + label,
+      viewport: VP,
+      reset: false,
+      remove: [],
+      upsert: nextRequest.nodes,
+    }, detail);
+    const expected = oracleLayoutFull(nextRequest);
+    assertResponsesEqual(response, expected, 'slice ' + label);
+    assert.equal(tracked.getStepCalls(), 2, label + ' 切片变化触发同 tree_key Full 重建');
+    assert.equal(detail.extraKeyChecks, initialRequest.nodes.length);
+    assert.equal(detail.extraKeyReuseHits, initialRequest.nodes.length - 1);
   };
   const tree = buildHudTree();
   const baseRequest = buildRequest(tree.body, VP, measureOptions);
@@ -1216,24 +1150,23 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
     node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: 13 } };
   }));
   // 未变 extraKey（新对象、同值）不应触发 Full，走 Delta 并复用片。
-  const sameKernel = createWasmKernel(api);
-  globalThis.__typoraKernelV2Probe = {};
-  try {
-    sameKernel.layout({ ...withFirst, tree: 'style_slice_same' });
-    const detail = {};
-    const response = sameKernel.layoutDelta({
-      tree: 'style_slice_same', viewport: VP, reset: false, remove: [],
-      upsert: withFirst.nodes.map((node) => ({ ...node })),
-    }, detail);
-    assert.equal(response.delta, true);
-    assert.equal(detail.extraKeyChecks, withFirst.nodes.length);
-    assert.equal(detail.extraKeyReuseHits, withFirst.nodes.length);
-    assert.equal(globalThis.__typoraKernelV2Probe.full, 1, '同值新对象不应触发 Full');
-    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
-    delete globalThis.__typoraKernelV2Probe;
-  } finally {
-    delete globalThis.__typoraKernelV2Probe;
-  }
+  const sameKinds = [];
+  const sameKernel = createWasmKernel({
+    memory: api.memory,
+    alloc: (...args) => api.alloc(...args),
+    result_ptr: () => api.result_ptr(),
+    kernel_step: (p, l) => { sameKinds.push(new Uint8Array(api.memory.buffer, p, l)[6]); return api.kernel_step(p, l); },
+  });
+  sameKernel.layout({ ...withFirst, tree: 'style_slice_same' });
+  const sameDetail = {};
+  const sameResponse = sameKernel.layoutDelta({
+    tree: 'style_slice_same', viewport: VP, reset: false, remove: [],
+    upsert: withFirst.nodes.map((node) => ({ ...node })),
+  }, sameDetail);
+  assert.equal(sameResponse.delta, true);
+  assert.equal(sameDetail.extraKeyChecks, withFirst.nodes.length);
+  assert.equal(sameDetail.extraKeyReuseHits, withFirst.nodes.length);
+  assert.equal(sameKinds.filter((kind) => kind === 0).length, 1, '同值新对象不应触发 Full');
   // extraKey 旧串用 f32Key 折叠 -0/0：增量片比较必须同样不把 -0→0 误判为变化。
   const negZero = withTarget(withFirst, (node) => {
     node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: -0 } };
@@ -1241,28 +1174,28 @@ test('Gate B ops-style：styleSignature 缓存不重建，extraKey 增量片与�
   const posZero = withTarget(withFirst, (node) => {
     node.firstLine = { ...node.firstLine, fontMetrics: { ...node.firstLine.fontMetrics, ascent: 0 } };
   });
-  const zeroKernel = createWasmKernel(api);
-  globalThis.__typoraKernelV2Probe = {};
-  try {
-    zeroKernel.layout({ ...negZero, tree: 'style_slice_zero' });
-    const detail = {};
-    const response = zeroKernel.layoutDelta({
-      tree: 'style_slice_zero', viewport: VP, reset: false, remove: [], upsert: posZero.nodes,
-    }, detail);
-    assert.equal(response.delta, true, '-0/0 在旧 extraKey 中同串，不应触发 Full');
-    assert.equal(detail.extraKeyReuseHits, posZero.nodes.length);
-    assert.equal(globalThis.__typoraKernelV2Probe.full, 1);
-    assert.equal(globalThis.__typoraKernelV2Probe.resync, 0);
-  } finally {
-    delete globalThis.__typoraKernelV2Probe;
-  }
+  const zeroKinds = [];
+  const zeroKernel = createWasmKernel({
+    memory: api.memory,
+    alloc: (...args) => api.alloc(...args),
+    result_ptr: () => api.result_ptr(),
+    kernel_step: (p, l) => { zeroKinds.push(new Uint8Array(api.memory.buffer, p, l)[6]); return api.kernel_step(p, l); },
+  });
+  zeroKernel.layout({ ...negZero, tree: 'style_slice_zero' });
+  const zeroDetail = {};
+  const zeroResponse = zeroKernel.layoutDelta({
+    tree: 'style_slice_zero', viewport: VP, reset: false, remove: [], upsert: posZero.nodes,
+  }, zeroDetail);
+  assert.equal(zeroResponse.delta, true, '-0/0 在 reference extraKey 中同串，不应触发 Full');
+  assert.equal(zeroDetail.extraKeyReuseHits, posZero.nodes.length);
+  assert.equal(zeroKinds.filter((kind) => kind === 0).length, 1, '同串 -0/0 不应触发 Full');
 });
 // Gate B ops-clone 对照：把现行 wasm-kernel.js 的 opsPrep 状态工厂替换为旧版全量克隆实现后以 data URL 加载，
 // 不向产品代码引入测试开关；用于同一请求序列下逐帧逐字节对拍，并记录旧路径克隆/排序次数。
-let legacyFullCloneKernelPromise = null;
-function loadLegacyFullCloneKernel() {
-  if (!legacyFullCloneKernelPromise) {
-    legacyFullCloneKernelPromise = (async () => {
+let referenceFullCloneKernelPromise = null;
+function loadReferenceFullCloneKernel() {
+  if (!referenceFullCloneKernelPromise) {
+    referenceFullCloneKernelPromise = (async () => {
       let source = readFileSync(path.join(rootDir, 'src/layout/wasm-kernel.js'), 'utf8');
       const fontImport = 'from "../text/font-signature.js"';
       assert.ok(source.includes(fontImport), '全量克隆对照：font-signature 导入标记必须存在');
@@ -1273,7 +1206,7 @@ function loadLegacyFullCloneKernel() {
       const start = source.indexOf(startMarker);
       const end = source.indexOf(endMarker, start);
       assert.ok(start >= 0 && end > start, '全量克隆对照：必须定位 opsPrep 增量状态工厂');
-      const legacyFactory = [
+      const referenceFactory = [
         '  function createDeltaOpsPrepState(tree, detail) {',
         '    const baseline = tree.meta.size + tree.sentStyles.size + tree.sentTexts.size;',
         '    const localSentStyles = new Set(tree.sentStyles);',
@@ -1310,16 +1243,16 @@ function loadLegacyFullCloneKernel() {
         '    };',
         '  }',
       ].join('\n');
-      source = source.slice(0, start) + legacyFactory + '\n\n' + source.slice(end);
+      source = source.slice(0, start) + referenceFactory + '\n\n' + source.slice(end);
       return import('data:text/javascript;base64,' + Buffer.from(source, 'utf8').toString('base64'));
     })();
   }
-  return legacyFullCloneKernelPromise;
+  return referenceFullCloneKernelPromise;
 }
 
 test('Gate B ops-clone：增量簿记克隆/排序计数下降，与全量克隆对照逐帧逐字节一致', async () => {
   resetGlobals();
-  const legacyModule = await loadLegacyFullCloneKernel();
+  const legacyModule = await loadReferenceFullCloneKernel();
   const VP = { width: 800, height: 600 };
   const VP2 = { width: 640, height: 480 };
   const buildScenarioTree = () => {
@@ -1575,18 +1508,18 @@ test('Gate B ops-clone：增量簿记克隆/排序计数下降，与全量克隆
 test('Gate B ops-clone：删除/移动/重加后的布局状态与 oracle 逐盒一致', () => {
   resetGlobals();
   const v2Kernel = createWasmKernel(api);
-  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const oracleBackend = createRustBackend({ kernel: createFullOnlyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
-  const v1Tree = buildHudTree();
+  const oracleTree = buildHudTree();
   const v2Tree = buildHudTree();
-  v1Backend.mount(v1Tree.body);
+  oracleBackend.mount(oracleTree.body);
   v2Backend.mount(v2Tree.body);
   const viewport = { width: 800, height: 600 };
   const step = (label, mutate) => {
-    if (mutate) mutate(v1Tree, v2Tree);
-    v1Backend.compute(viewport);
+    if (mutate) mutate(oracleTree, v2Tree);
+    oracleBackend.compute(viewport);
     v2Backend.compute(viewport);
-    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(oracleTree.body), label);
   };
   try {
     step('initial', null);
@@ -1629,10 +1562,10 @@ test('Gate B ops-clone：删除/移动/重加后的布局状态与 oracle 逐盒
 
 // Gate B ops-materialize 对照：把现行 wasm-kernel.js 的 decodedToResponse 替换为旧全量物化实现后以 data URL 加载，
 // 不向产品代码引入测试开关；用于逐帧响应字节/字段对拍，并记录旧路径 linesCopy 与显式分配次数。
-let legacyFullMaterializeKernelPromise = null;
-function loadLegacyFullMaterializeKernel() {
-  if (!legacyFullMaterializeKernelPromise) {
-    legacyFullMaterializeKernelPromise = (async () => {
+let referenceFullMaterializeKernelPromise = null;
+function loadReferenceFullMaterializeKernel() {
+  if (!referenceFullMaterializeKernelPromise) {
+    referenceFullMaterializeKernelPromise = (async () => {
       let source = readFileSync(path.join(rootDir, 'src/layout/wasm-kernel.js'), 'utf8');
       const fontImport = 'from "../text/font-signature.js"';
       assert.ok(source.includes(fontImport), '全量物化对照：font-signature 导入标记必须存在');
@@ -1643,8 +1576,8 @@ function loadLegacyFullMaterializeKernel() {
       const start = source.indexOf(startMarker);
       const end = source.indexOf(endMarker, start);
       assert.ok(start >= 0 && end > start, '全量物化对照：必须定位 decodedToResponse');
-      const legacyMaterialize = [
-        '  function legacyMaterializeLinesCopy(entry) {',
+      const referenceMaterialize = [
+        '  function referenceMaterializeLinesCopy(entry) {',
         '    if (!entry || !Array.isArray(entry.lines)) return [];',
         '    return entry.lines.map((line) => ({',
         '      start: line.start,',
@@ -1702,7 +1635,7 @@ function loadLegacyFullMaterializeKernel() {
         '          throw invariantError("decode_invariant", "line entry references unknown node id " + entry.id);',
         '        }',
         '        tree.lastLineRevs.set(path, entry.rev);',
-        '        const copied = legacyMaterializeLinesCopy(entry);',
+        '        const copied = referenceMaterializeLinesCopy(entry);',
         '        lineCopyCalls += 1;',
         '        lineArrays += 1;',
         '        lineCopies += copied.length;',
@@ -1779,7 +1712,7 @@ function loadLegacyFullMaterializeKernel() {
         '      const previousRev = tree.lastLineRevs.get(key);',
         '      if (previousRev === undefined || entry.rev > previousRev) {',
         '        tree.lastLineRevs.set(key, entry.rev);',
-        '        const copied = legacyMaterializeLinesCopy(entry);',
+        '        const copied = referenceMaterializeLinesCopy(entry);',
         '        lineCopyCalls += 1;',
         '        lineArrays += 1;',
         '        lineCopies += copied.length;',
@@ -1825,16 +1758,16 @@ function loadLegacyFullMaterializeKernel() {
         '    return response;',
         '  }',
       ].join('\n');
-      source = source.slice(0, start) + legacyMaterialize + '\n\n' + source.slice(end);
+      source = source.slice(0, start) + referenceMaterialize + '\n\n' + source.slice(end);
       return import('data:text/javascript;base64,' + Buffer.from(source, 'utf8').toString('base64'));
     })();
   }
-  return legacyFullMaterializeKernelPromise;
+  return referenceFullMaterializeKernelPromise;
 }
 
 test('Gate B ops-materialize：复用与全量物化逐帧响应一致，linesCopy/分配计数下降', async () => {
   resetGlobals();
-  const legacyModule = await loadLegacyFullMaterializeKernel();
+  const legacyModule = await loadReferenceFullMaterializeKernel();
   const VP = { width: 800, height: 600 };
   const VP2 = { width: 640, height: 480 };
   const buildScenarioTree = () => {
@@ -2020,18 +1953,18 @@ test('Gate B ops-materialize：复用与全量物化逐帧响应一致，linesCo
 test('Gate B ops-materialize：删后重加/子树删重加/needFull 后布局与 oracle 逐盒一致', () => {
   resetGlobals();
   const v2Kernel = createWasmKernel(api);
-  const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
+  const oracleBackend = createRustBackend({ kernel: createFullOnlyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
-  const v1Tree = buildHudTree();
+  const oracleTree = buildHudTree();
   const v2Tree = buildHudTree();
-  v1Backend.mount(v1Tree.body);
+  oracleBackend.mount(oracleTree.body);
   v2Backend.mount(v2Tree.body);
   const viewport = { width: 800, height: 600 };
   const step = (label, mutate) => {
-    if (mutate) mutate(v1Tree, v2Tree);
-    v1Backend.compute(viewport);
+    if (mutate) mutate(oracleTree, v2Tree);
+    oracleBackend.compute(viewport);
     v2Backend.compute(viewport);
-    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
+    assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(oracleTree.body), label);
   };
   try {
     step('initial', null);
@@ -2075,7 +2008,7 @@ test('Gate B ops-materialize：删后重加/子树删重加/needFull 后布局�
 
 test('J1 opsPrep Level0：粗分段/新老节点计数/intern/opcode 透出，深剖析默认关', () => {
   resetGlobals();
-  delete globalThis.__typoraKernelV2OpsPrepDeep;
+  delete globalThis.__typoraOpsPrepDeep;
   const viewport = { width: 800, height: 600 };
   const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev: 7 });
   const kernel = createWasmKernel(api, { textRegistry: registry, getMetricsRev: () => 7 });
@@ -2142,7 +2075,7 @@ test('J1 opsPrep Level0：粗分段/新老节点计数/intern/opcode 透出，�
       assert.equal(Number(detail[key]) || 0, 0, '深剖析关时 ' + key + ' 应为 0');
     }
   } finally {
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -2151,8 +2084,8 @@ test('J1 深剖析开/关：wire 逐字节一致、既有计数零扰动、深�
   const viewport = { width: 800, height: 600 };
   const runScenario = async (deep) => {
     resetGlobals();
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
-    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
+    else delete globalThis.__typoraOpsPrepDeep;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const wireFrames = [];
@@ -2263,7 +2196,7 @@ test('J1 深剖析开/关：wire 逐字节一致、既有计数零扰动、深�
     assert.ok(addDetail.opsPrepNewSortSetupMs >= 0);
     assert.ok(on.details[2].extraKeyFailColSpan >= 1, 'extraKey colSpan 失败分桶');
   } finally {
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -2274,8 +2207,8 @@ test('J2：bundle/bytes 复用与 __typoraDisableBundleEncodeReuse 回退 wire �
     resetGlobals();
     if (disabled) globalThis.__typoraDisableBundleEncodeReuse = true;
     else delete globalThis.__typoraDisableBundleEncodeReuse;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
-    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
+    else delete globalThis.__typoraOpsPrepDeep;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -2344,7 +2277,7 @@ test('J2：bundle/bytes 复用与 __typoraDisableBundleEncodeReuse 回退 wire �
     assert.equal(enabledDeep.detail.newTextBuildCalls, disabledDeep.detail.newTextBuildCalls, 'new 文本构建调用数不变');
   } finally {
     delete globalThis.__typoraDisableBundleEncodeReuse;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -2354,8 +2287,8 @@ test('J3：__typoraDisableNewNodeStyleSigCache 回退 wire 逐字节一致，new
     resetGlobals();
     if (disabled) globalThis.__typoraDisableNewNodeStyleSigCache = true;
     else delete globalThis.__typoraDisableNewNodeStyleSigCache;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
-    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
+    else delete globalThis.__typoraOpsPrepDeep;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -2414,7 +2347,7 @@ test('J3：__typoraDisableNewNodeStyleSigCache 回退 wire 逐字节一致，new
     assert.equal(enabledDeep.detail.opsTotal, disabledDeep.detail.opsTotal, 'op 总数不变');
   } finally {
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -2502,8 +2435,8 @@ test('A1：__typoraDisableStyleSigLastHit 回退线性扫描且 wire 逐字节�
     resetGlobals();
     if (disabled) globalThis.__typoraDisableStyleSigLastHit = true;
     else delete globalThis.__typoraDisableStyleSigLastHit;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
-    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
+    else delete globalThis.__typoraOpsPrepDeep;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -2562,7 +2495,7 @@ test('A1：__typoraDisableStyleSigLastHit 回退线性扫描且 wire 逐字节�
     assert.equal(enabledDeep.detail.opsTotal, disabledDeep.detail.opsTotal, 'op 总数不变');
   } finally {
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -2576,8 +2509,8 @@ test('A2：__typoraDisableNewTextBundleBuildCache 回退 wire 逐字节一致，
     delete globalThis.__typoraDisableStyleSigLastHit;
     if (disabled) globalThis.__typoraDisableNewTextBundleBuildCache = true;
     else delete globalThis.__typoraDisableNewTextBundleBuildCache;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
-    else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
+    else delete globalThis.__typoraOpsPrepDeep;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -2643,7 +2576,7 @@ test('A2：__typoraDisableNewTextBundleBuildCache 回退 wire 逐字节一致，
     assert.equal(enabledDeep.detail.opsTotal, disabledDeep.detail.opsTotal, 'op 总数不变');
   } finally {
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -2657,7 +2590,7 @@ test('A1/A2：J2/J3/A1/A2 回退开关全组合 wire 逐字节一致，新开关
     setSwitch('__typoraDisableNewNodeStyleSigCache', (mask & 2) !== 0);
     setSwitch('__typoraDisableStyleSigLastHit', (mask & 4) !== 0);
     setSwitch('__typoraDisableNewTextBundleBuildCache', (mask & 8) !== 0);
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -3012,7 +2945,7 @@ test('E1+E2+E3 开关组合 x deep on/off：随机 op 矩阵捕获帧 wire 逐�
     if (mask & 1) globalThis.__typoraDisableByteWriterPrealloc = true; else delete globalThis.__typoraDisableByteWriterPrealloc;
     if (mask & 2) globalThis.__typoraDisableByteWriterFastPath = true; else delete globalThis.__typoraDisableByteWriterFastPath;
     if (mask & 4) globalThis.__typoraDisableStyleEncodeCache = true; else delete globalThis.__typoraDisableStyleEncodeCache;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true; else delete globalThis.__typoraKernelV2OpsPrepDeep;
+    if (deep) globalThis.__typoraOpsPrepDeep = true; else delete globalThis.__typoraOpsPrepDeep;
     delete globalThis.__typoraDisableTypedCompiledStyle;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
@@ -3069,7 +3002,7 @@ test('E1+E2+E3 开关组合 x deep on/off：随机 op 矩阵捕获帧 wire 逐�
     delete globalThis.__typoraDisableByteWriterFastPath;
     delete globalThis.__typoraDisableStyleEncodeCache;
     delete globalThis.__typoraDisableTypedCompiledStyle;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -3135,7 +3068,6 @@ function stagevStatusCorruptor(apiRef) {
 
 test('Stage V R5 直断言：篡改稀疏 Delta 首个 changed box id 抛 V2_DECODE_INVARIANT，且 structured 错误不落 fallbackCount', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
   const viewport = { width: 800, height: 600 };
   const warnings = [];
   const originalWarn = console.warn;
@@ -3165,9 +3097,6 @@ test('Stage V R5 直断言：篡改稀疏 Delta 首个 changed box id 抛 V2_DEC
     assert.equal(caught.kind, 'decode_invariant');
     assert.equal(caught.code, 'V2_DECODE_INVARIANT');
     assert.equal(caught.needsFullRebuild, true);
-    const probe = globalThis.__typoraKernelV2Probe;
-    assert.equal(probe.decodeErrors, 1, 'decodeErrors 精确 +1');
-    assert.equal(probe.fallbackCount, 0, 'needsFullRebuild 不得被 catch 吞成 fallbackCount');
     assert.equal(detail.decodeErrors, 1);
     assert.equal(typeof detail.materializeMs, 'number', '错误帧也须记录 materializeMs');
     assert.equal(detail.fallbackCount, undefined, 'structured 错误不写 fallbackCount');
@@ -3178,7 +3107,7 @@ test('Stage V R5 直断言：篡改稀疏 Delta 首个 changed box id 抛 V2_DEC
   }
 });
 
-test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加 fallbackCount，普通错误才计数并 warn', () => {
+test('Stage V R5 结构化错误对照：Full/Delta 的 needsFullRebuild 不写 fallbackCount，普通错误才写 detail.fallbackCount 并 warn', () => {
   resetGlobals();
   const viewport = { width: 800, height: 600 };
   const warnings = [];
@@ -3186,7 +3115,6 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
   console.warn = (...args) => warnings.push(args.map(String).join(' '));
   try {
     // ① Full 路径 decode 不变量：layout() catch 必须原样上抛，不累加 fallbackCount、不报 step failure。
-    globalThis.__typoraKernelV2Probe = {};
     const fullCorruptor = stagevOutputCorruptor(api, 'full');
     const fullKernel = createWasmKernel(fullCorruptor.wrapped);
     const fullTree = buildHudTree();
@@ -3196,7 +3124,7 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
     let fullReturned = false;
     let fullCaught = null;
     try {
-      fullKernel.layout({ ...fullRequest, tree: 'stagev_legacy_full' }, fullDetail);
+      fullKernel.layout({ ...fullRequest, tree: 'stagev_structured_full' }, fullDetail);
       fullReturned = true;
     } catch (error) { fullCaught = error; }
     assert.equal(fullCorruptor.state.tampered, 1, 'Full 首个 box id 篡改生效');
@@ -3204,17 +3132,15 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
     assert.equal(fullCaught && fullCaught.kind, 'decode_invariant');
     assert.equal(fullCaught && fullCaught.code, 'V2_DECODE_INVARIANT');
     assert.equal(fullCaught && fullCaught.needsFullRebuild, true);
-    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0, 'Full needsFullRebuild 不得累加 fallbackCount');
     assert.equal(fullDetail.fallbackCount, undefined);
     assert.equal(warnings.length, 0, 'Full structured 错误不得 warn');
 
     // ② Delta 路径 decode 不变量：layoutDelta() catch 同样不得累加 fallbackCount。
-    globalThis.__typoraKernelV2Probe = {};
     const deltaCorruptor = stagevOutputCorruptor(api, 'delta');
     const deltaKernel = createWasmKernel(deltaCorruptor.wrapped);
     const deltaTree = buildHudTree();
     const deltaInitial = buildRequest(deltaTree.body, viewport, measureOptions);
-    deltaKernel.layout({ ...deltaInitial, tree: 'stagev_legacy_delta' });
+    deltaKernel.layout({ ...deltaInitial, tree: 'stagev_structured_delta' });
     deltaTree.num.style = { ...deltaTree.num.style, marginTop: '12px' };
     const deltaNext = buildRequest(deltaTree.body, viewport, measureOptions);
     deltaCorruptor.state.armed = true;
@@ -3223,7 +3149,7 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
     let deltaCaught = null;
     try {
       deltaKernel.layoutDelta({
-        tree: 'stagev_legacy_delta', viewport, reset: false, remove: [], upsert: deltaNext.nodes,
+        tree: 'stagev_structured_delta', viewport, reset: false, remove: [], upsert: deltaNext.nodes,
       }, deltaDetail);
       deltaReturned = true;
     } catch (error) { deltaCaught = error; }
@@ -3232,12 +3158,10 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
     assert.equal(deltaCaught && deltaCaught.kind, 'decode_invariant');
     assert.equal(deltaCaught && deltaCaught.code, 'V2_DECODE_INVARIANT');
     assert.equal(deltaCaught && deltaCaught.needsFullRebuild, true);
-    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 0, 'Delta needsFullRebuild 不得累加 fallbackCount');
     assert.equal(deltaDetail.fallbackCount, undefined);
     assert.equal(warnings.length, 0, 'Delta structured 错误不得 warn');
 
     // ③ 对照：非 needsFullRebuild 的普通 transport 错误才计入 fallbackCount 并 warn 一次。
-    globalThis.__typoraKernelV2Probe = {};
     const plainKernel = createWasmKernel({
       memory: api.memory,
       alloc: (...args) => api.alloc(...args),
@@ -3250,13 +3174,12 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
     let plainReturned = false;
     let plainCaught = null;
     try {
-      plainKernel.layout({ ...plainRequest, tree: 'stagev_legacy_plain' }, plainDetail);
+      plainKernel.layout({ ...plainRequest, tree: 'stagev_structured_plain' }, plainDetail);
       plainReturned = true;
     } catch (error) { plainCaught = error; }
     assert.equal(plainReturned, false);
     assert.equal(plainCaught && plainCaught.message, 'stagev transport down');
     assert.equal(plainCaught && plainCaught.needsFullRebuild, undefined);
-    assert.equal(globalThis.__typoraKernelV2Probe.fallbackCount, 1, '普通错误才累加 fallbackCount');
     assert.equal(plainDetail.fallbackCount, 1);
     assert.equal(warnings.length, 1, '普通错误 warn 一次');
     assert.ok(warnings[0].includes('kernel step failure'), 'warn 文案应为 step failure');
@@ -3268,7 +3191,6 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
 
 test('Stage V R5 状态错误码直断言：Delta 与同帧 Full 重试均 status=2 抛 V2_STATE_INVARIANT', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2Probe = {};
   const viewport = { width: 800, height: 600 };
   try {
     const corruptor = stagevStatusCorruptor(api);
@@ -3278,7 +3200,6 @@ test('Stage V R5 状态错误码直断言：Delta 与同帧 Full 重试均 statu
     kernel.layout({ ...initial, tree: 'stagev_state_delta' });
     tree.num.style = { ...tree.num.style, marginTop: '12px' };
     const next = buildRequest(tree.body, viewport, measureOptions);
-    globalThis.__typoraKernelV2Probe = {};
     corruptor.state.armed = true;
     let returned = false;
     let caught = null;
@@ -3293,14 +3214,6 @@ test('Stage V R5 状态错误码直断言：Delta 与同帧 Full 重试均 statu
     assert.equal(caught.kind, 'state_invariant');
     assert.equal(caught.code, 'V2_STATE_INVARIANT');
     assert.equal(caught.needsFullRebuild, true);
-    const probe = globalThis.__typoraKernelV2Probe;
-    assert.equal(probe.frames, 2, 'Delta 初始帧 + 同帧 Full 重试');
-    assert.equal(probe.delta, 1);
-    assert.equal(probe.full, 1);
-    assert.equal(probe.protocol_error, 2);
-    assert.equal(probe.resync, 1);
-    assert.equal(probe.decodeErrors, 0);
-    assert.equal(probe.fallbackCount, 0, 'state structured 错误不得累加 fallbackCount');
   } finally {
     resetGlobals();
   }
@@ -3372,7 +3285,7 @@ describe('StageV V3a 布局开关矩阵', () => {
   async function runV3aMask(mask) {
     resetGlobals();
     setSevenSwitches(mask);
-    globalThis.__typoraKernelV2OpsPrepDeep = true;
+    globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -3533,7 +3446,7 @@ describe('StageV V3a 布局开关矩阵', () => {
       }, null, 2) + '\n');
     } finally {
       clearSevenSwitches();
-      delete globalThis.__typoraKernelV2OpsPrepDeep;
+      delete globalThis.__typoraOpsPrepDeep;
       resetGlobals();
     }
   });
@@ -3541,7 +3454,6 @@ describe('StageV V3a 布局开关矩阵', () => {
   test('template DISABLE 路径复核：hits/misses 恒 0 且模板快照保留', async () => {
     resetGlobals();
     const prevDisable = globalThis.__typoraDisableTemplateCache;
-    const prevProbe = globalThis.__typoraKernelV2Probe;
     delete globalThis.__typoraDisableTemplateCache;
     try {
       const VP = { width: 480, height: 600 };
@@ -3575,8 +3487,7 @@ describe('StageV V3a 布局开关矩阵', () => {
       assert.ok(warm.templateBytes > 0, 'warm 写入模板字节');
       const snapshot = { entries: warm.templateEntries, bytes: warm.templateBytes };
       globalThis.__typoraDisableTemplateCache = true;
-      globalThis.__typoraKernelV2Probe = {};
-      const liveFull = kernel.layout({ tree: 'live:v3a:dis:full', viewport: VP, nodes: bodyOnlyEntries });
+        const liveFull = kernel.layout({ tree: 'live:v3a:dis:full', viewport: VP, nodes: bodyOnlyEntries });
       assert.ok(Array.isArray(liveFull.nodes), 'disable live Full 有响应');
       let stats = kernel.getTemplateStats();
       assert.equal(stats.last.hits, 0, 'disable live Full hits=0');
@@ -3593,9 +3504,6 @@ describe('StageV V3a 布局开关矩阵', () => {
       assert.equal(stats.last.misses, 0, 'disable live Delta misses=0');
       assert.equal(stats.last.entries, snapshot.entries, 'disable live Delta 保留模板快照');
       assert.equal(stats.last.bytes, snapshot.bytes, 'disable live Delta 保留字节快照');
-      const probe = globalThis.__typoraKernelV2Probe;
-      assert.equal(Number(probe.templateHits) || 0, 0, 'disable probe.templateHits 不增');
-      assert.equal(Number(probe.templateMisses) || 0, 0, 'disable probe.templateMisses 不增');
       const oracleKernel = await freshKernel();
       const oracle = oracleKernel.layout({ tree: 'oracle:v3a:dis', viewport: VP, nodes: fullEntries });
       assert.ok(Array.isArray(oracle.nodes) && oracle.nodes.length >= 3, 'disable oracle Full 完整');
@@ -3636,7 +3544,6 @@ describe('StageV V3a 布局开关矩阵', () => {
       }, null, 2) + '\n');
     } finally {
       if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
-      if (prevProbe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prevProbe;
       resetGlobals();
     }
   });
@@ -3657,9 +3564,9 @@ test('DeckOps2：__typoraDisableDeckOps2 回退 wire/响应逐字节一致，14 
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     if (disabled) globalThis.__typoraDisableDeckOps2 = true; else delete globalThis.__typoraDisableDeckOps2;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -3837,7 +3744,7 @@ test('DeckOps2：__typoraDisableDeckOps2 回退 wire/响应逐字节一致，14 
     assert.equal(onAllocTotal, 104, '显式分配计数基线逐帧对账');
   } finally {
     delete globalThis.__typoraDisableDeckOps2;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     delete globalThis.__typoraDisableBundleEncodeReuse;
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
@@ -3969,9 +3876,9 @@ test('DeckOps3：__typoraDisableDeckOps3 回退 wire/响应逐字节一致，14 
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     if (disabled) globalThis.__typoraDisableDeckOps3 = true; else delete globalThis.__typoraDisableDeckOps3;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -4141,7 +4048,7 @@ test('DeckOps3：__typoraDisableDeckOps3 回退 wire/响应逐字节一致，14 
   } finally {
     delete globalThis.__typoraDisableDeckOps3;
     delete globalThis.__typoraDisableDeckOps2;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     delete globalThis.__typoraDisableBundleEncodeReuse;
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
@@ -4266,9 +4173,9 @@ test('DeckOps4：__typoraDisableDeckOps4 回退 wire/响应逐字节一致，14 
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     if (disabled) globalThis.__typoraDisableDeckOps4 = true; else delete globalThis.__typoraDisableDeckOps4;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -4442,7 +4349,7 @@ test('DeckOps4：__typoraDisableDeckOps4 回退 wire/响应逐字节一致，14 
   } finally {
     delete globalThis.__typoraDisableDeckOps4;
     delete globalThis.__typoraDisableDeckOps2;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     delete globalThis.__typoraDisableBundleEncodeReuse;
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
@@ -4458,7 +4365,7 @@ test('DeckOps4：样式 schema 键序索引/逆向扫描与淘汰路径，签名
   delete globalThis.__typoraDisableDeckOps2;
   delete globalThis.__typoraDisableNewNodeStyleSigCache;
   delete globalThis.__typoraDisableStyleSigLastHit;
-  delete globalThis.__typoraKernelV2OpsPrepDeep;
+  delete globalThis.__typoraOpsPrepDeep;
   const baselineOf = (style) => styleSignature({ ...style }, {}, '');
   try {
     const a = { fontSize: '14px', color: 'red', lineHeight: '20px', fontWeight: '700', marginTop: '1px', paddingLeft: '2px', opacity: '0.9', zIndex: '3' };
@@ -4493,7 +4400,7 @@ test('DeckOps4：样式 schema 键序索引/逆向扫描与淘汰路径，签名
     delete globalThis.__typoraDisableDeckOps2;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -4509,9 +4416,9 @@ test('DeckOps4：writer 池与缓存 textId 快路径命中/epoch 失效回退�
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     if (disabled) globalThis.__typoraDisableDeckOps4 = true;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -4608,7 +4515,7 @@ test('DeckOps4：writer 池与缓存 textId 快路径命中/epoch 失效回退�
     delete globalThis.__typoraDisableDeckOps4;
     delete globalThis.__typoraDisableDeckOps2;
     delete globalThis.__typoraDisableDeckOps3;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     delete globalThis.__typoraDisableBundleEncodeReuse;
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
@@ -4709,9 +4616,9 @@ test('DeckOps5：__typoraDisableDeckOps5 回退 wire/响应逐字节一致，14 
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     if (disabled) globalThis.__typoraDisableDeckOps5 = true; else delete globalThis.__typoraDisableDeckOps5;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -4894,7 +4801,7 @@ test('DeckOps5：__typoraDisableDeckOps5 回退 wire/响应逐字节一致，14 
   } finally {
     delete globalThis.__typoraDisableDeckOps5;
     delete globalThis.__typoraDisableDeckOps2;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     delete globalThis.__typoraDisableBundleEncodeReuse;
     delete globalThis.__typoraDisableNewTextBundleBuildCache;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
@@ -4910,7 +4817,7 @@ test('DeckOps5：样式 schema 键序索引/逆向扫描与淘汰路径，签名
   delete globalThis.__typoraDisableDeckOps2;
   delete globalThis.__typoraDisableNewNodeStyleSigCache;
   delete globalThis.__typoraDisableStyleSigLastHit;
-  delete globalThis.__typoraKernelV2OpsPrepDeep;
+  delete globalThis.__typoraOpsPrepDeep;
   const baselineOf = (style) => styleSignature({ ...style }, {}, '');
   try {
     const a = { fontSize: '14px', color: 'red', lineHeight: '20px', fontWeight: '700', marginTop: '1px', paddingLeft: '2px', opacity: '0.9', zIndex: '3' };
@@ -4945,7 +4852,7 @@ test('DeckOps5：样式 schema 键序索引/逆向扫描与淘汰路径，签名
     delete globalThis.__typoraDisableDeckOps2;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -4958,7 +4865,7 @@ test('DeckOps5：existing 作用域样式签名快路径与基线签名/计数�
   delete globalThis.__typoraDisableDeckOps4;
   delete globalThis.__typoraDisableNewNodeStyleSigCache;
   delete globalThis.__typoraDisableStyleSigLastHit;
-  delete globalThis.__typoraKernelV2OpsPrepDeep;
+  delete globalThis.__typoraOpsPrepDeep;
   const baselineOf = (style) => styleSignature({ ...style }, null, '');
   const a = { fontSize: '14px', color: 'red', lineHeight: '20px', fontWeight: '700', marginTop: '1px', paddingLeft: '2px', opacity: '0.9', zIndex: '3' };
   const expectedBlue = baselineOf({ ...a, color: 'blue' });
@@ -5019,7 +4926,7 @@ test('DeckOps5：existing 作用域样式签名快路径与基线签名/计数�
     delete globalThis.__typoraDisableDeckOps4;
     delete globalThis.__typoraDisableNewNodeStyleSigCache;
     delete globalThis.__typoraDisableStyleSigLastHit;
-    delete globalThis.__typoraKernelV2OpsPrepDeep;
+    delete globalThis.__typoraOpsPrepDeep;
     resetGlobals();
   }
 });
@@ -5032,7 +4939,7 @@ test('DeckOps6：__typoraDisableDeckOps6 回退 wire/响应逐字节一致，14 
       '__typoraDisableDeckOps2', '__typoraDisableDeckOps3', '__typoraDisableDeckOps4', '__typoraDisableDeckOps5',
       '__typoraDisableDeckOps6', '__typoraDisableBundleEncodeReuse', '__typoraDisableNewTextBundleBuildCache',
       '__typoraDisableNewNodeStyleSigCache', '__typoraDisableStyleSigLastHit', '__typoraDisableByteWriterPrealloc',
-      '__typoraDisableByteWriterFastPath', '__typoraKernelV2OpsPrepDeep',
+      '__typoraDisableByteWriterFastPath', '__typoraOpsPrepDeep',
     ]) delete globalThis[flag];
   };
   const buildScenarioTree = () => {
@@ -5045,7 +4952,7 @@ test('DeckOps6：__typoraDisableDeckOps6 回退 wire/响应逐字节一致，14 
     resetGlobals();
     clearDeckFlags();
     if (disabled) globalThis.__typoraDisableDeckOps6 = true; else delete globalThis.__typoraDisableDeckOps6;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -5251,14 +5158,14 @@ test('DeckOps6：大帧混合新节点/既有文本复用/Unicode/元素/首行�
       '__typoraDisableDeckOps2', '__typoraDisableDeckOps3', '__typoraDisableDeckOps4', '__typoraDisableDeckOps5',
       '__typoraDisableDeckOps6', '__typoraDisableBundleEncodeReuse', '__typoraDisableNewTextBundleBuildCache',
       '__typoraDisableNewNodeStyleSigCache', '__typoraDisableStyleSigLastHit', '__typoraDisableByteWriterPrealloc',
-      '__typoraDisableByteWriterFastPath', '__typoraKernelV2OpsPrepDeep',
+      '__typoraDisableByteWriterFastPath', '__typoraOpsPrepDeep',
     ]) delete globalThis[flag];
   };
   const run = async (disabled, deep) => {
     resetGlobals();
     clearDeckFlags();
     if (disabled) globalThis.__typoraDisableDeckOps6 = true; else delete globalThis.__typoraDisableDeckOps6;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -5328,7 +5235,7 @@ test('DeckOps6：既有开关逐一叠加时 wire/响应/计数仍与关态回�
     '__typoraDisableDeckOps6', '__typoraDisableBundleEncodeReuse', '__typoraDisableNewTextBundleBuildCache',
     '__typoraDisableNewNodeStyleSigCache', '__typoraDisableStyleSigLastHit', '__typoraDisableByteWriterPrealloc',
     '__typoraDisableByteWriterFastPath', '__typoraDisableTypedCompiledStyle', '__typoraDisableTemplateCache',
-    '__typoraDisableStyleEncodeCache', '__typoraKernelV2OpsPrepDeep',
+    '__typoraDisableStyleEncodeCache', '__typoraOpsPrepDeep',
   ];
   const extraFlags = [
     null, '__typoraDisableDeckOps2', '__typoraDisableDeckOps3', '__typoraDisableDeckOps4', '__typoraDisableDeckOps5',
@@ -5416,7 +5323,7 @@ test('DeckOps7：__typoraDisableDeckOps7 回退 wire/响应逐字节一致，14 
       '__typoraDisableDeckOps2', '__typoraDisableDeckOps3', '__typoraDisableDeckOps4', '__typoraDisableDeckOps5',
       '__typoraDisableDeckOps6', '__typoraDisableDeckOps7', '__typoraDisableBundleEncodeReuse', '__typoraDisableNewTextBundleBuildCache',
       '__typoraDisableNewNodeStyleSigCache', '__typoraDisableStyleSigLastHit', '__typoraDisableByteWriterPrealloc',
-      '__typoraDisableByteWriterFastPath', '__typoraKernelV2OpsPrepDeep',
+      '__typoraDisableByteWriterFastPath', '__typoraOpsPrepDeep',
     ]) delete globalThis[flag];
   };
   const buildScenarioTree = () => {
@@ -5429,7 +5336,7 @@ test('DeckOps7：__typoraDisableDeckOps7 回退 wire/响应逐字节一致，14 
     resetGlobals();
     clearDeckFlags();
     if (disabled) globalThis.__typoraDisableDeckOps7 = true; else delete globalThis.__typoraDisableDeckOps7;
-    if (deep) globalThis.__typoraKernelV2OpsPrepDeep = true;
+    if (deep) globalThis.__typoraOpsPrepDeep = true;
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const wasm = instance.exports;
     const frames = [];
@@ -5582,7 +5489,7 @@ test('DeckOps7：大帧累加器阈值、既有文本直通 intern 与重复文�
       '__typoraDisableDeckOps2', '__typoraDisableDeckOps3', '__typoraDisableDeckOps4', '__typoraDisableDeckOps5',
       '__typoraDisableDeckOps6', '__typoraDisableDeckOps7', '__typoraDisableBundleEncodeReuse', '__typoraDisableNewTextBundleBuildCache',
       '__typoraDisableNewNodeStyleSigCache', '__typoraDisableStyleSigLastHit', '__typoraDisableByteWriterPrealloc',
-      '__typoraDisableByteWriterFastPath', '__typoraKernelV2OpsPrepDeep',
+      '__typoraDisableByteWriterFastPath', '__typoraOpsPrepDeep',
     ]) delete globalThis[flag];
   };
   const run = async (disabled) => {

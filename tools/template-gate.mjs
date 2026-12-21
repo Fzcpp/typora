@@ -317,18 +317,6 @@ function templateStatsDelta(after, before) {
     entries: al.entries || 0, bytes: al.bytes || 0,
   };
 }
-function probeDelta(after, before) {
-  const a = after || {}; const b = before || {};
-  const num = (v) => Number(v) || 0;
-  return {
-    frames: num(a.frames) - num(b.frames), full: num(a.full) - num(b.full),
-    delta: num(a.delta) - num(b.delta), resync: num(a.resync) - num(b.resync),
-    protocol_error: num(a.protocol_error) - num(b.protocol_error),
-    templateHits: num(a.templateHits) - num(b.templateHits),
-    templateMisses: num(a.templateMisses) - num(b.templateMisses),
-    templateEntries: num(a.templateEntries), templateBytes: num(a.templateBytes),
-  };
-}
 
 async function readAdapterSummary(page) {
   return page.evaluate(() => {
@@ -362,7 +350,6 @@ async function takeSnap(page) {
       canvasMeasureTextCalls: globalThis.__auditMeasureTextCalls || 0,
       profiler,
       templateStats: adapter && typeof adapter.getTemplateStats === 'function' ? adapter.getTemplateStats() : null,
-      probe: globalThis.__typoraKernelV2Probe ? JSON.parse(JSON.stringify(globalThis.__typoraKernelV2Probe)) : null,
       traceLen: Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace.length : 0,
       ts: +performance.now().toFixed(2),
     };
@@ -489,7 +476,6 @@ async function readTail(page) {
     return {
       events: audit.events || [],
       hits: audit.hits || {},
-      probe: globalThis.__typoraKernelV2Probe ? JSON.parse(JSON.stringify(globalThis.__typoraKernelV2Probe)) : null,
       templateStats: a && typeof a.getTemplateStats === 'function' ? a.getTemplateStats() : null,
       registry: a && a.registry && typeof a.registry.stats === 'function' ? a.registry.stats() : null,
       adapter: a ? {
@@ -515,7 +501,6 @@ async function readAuditEvents(page) {
   return page.evaluate(() => ({
     events: (globalThis.__typoraMeasureAudit && globalThis.__typoraMeasureAudit.events) || [],
     hits: (globalThis.__typoraMeasureAudit && globalThis.__typoraMeasureAudit.hits) || {},
-    probe: globalThis.__typoraKernelV2Probe ? JSON.parse(JSON.stringify(globalThis.__typoraKernelV2Probe)) : null,
     traceLen: Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace.length : 0,
   }));
 }
@@ -530,14 +515,12 @@ function analyzeNav(auditEvents, steps, baseEventsLen) {
     const stats = phaseStats(evs);
     const prof = profilerDelta(s.after.profiler, s.before.profiler);
     const tstat = templateStatsDelta(s.after.templateStats, s.before.templateStats);
-    const pdelta = probeDelta(s.after.probe, s.before.probe);
     const summary = {
       label: s.label,
       events: { measure: stats.measure, advances: stats.advances },
       profiler: prof,
       measureJsCtxCalls: (Number(s.after.measureJsCtxCalls) || 0) - (Number(s.before.measureJsCtxCalls) || 0),
       templateStats: tstat,
-      probe: pdelta,
     };
     stepSummaries.push(summary);
     if (NAV_LABELS.includes(s.label)) {
@@ -613,7 +596,6 @@ async function main() {
       if (disableTemplate) {
         try { Object.defineProperty(globalThis, '__typoraDisableTemplateCache', { value: true, configurable: true, writable: true }); } catch { globalThis.__typoraDisableTemplateCache = true; }
       }
-      Object.defineProperty(globalThis, '__typoraKernelV2Probe', { value: {}, configurable: true, writable: true });
       Object.defineProperty(globalThis, '__typoraLayoutTrace', { value: [], configurable: true, writable: true });
       globalThis.__typoraMeasureAudit = { events: [], hits: { measure: 0, advances: 0 }, measureTextCalls: 0 };
       globalThis.__typoraMeasureAuditState = 'boot';
@@ -670,7 +652,7 @@ async function main() {
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
     const steadyElixir = await st.helpers.captureSteadyElixir(8000);
-    const audit = { events: tail.events, hits: tail.hits, probe: tail.probe };
+    const audit = { events: tail.events, hits: tail.hits };
     const adapterFinal = { ...(st.adapterAfterPrewarm || {}), ...(tail.adapter || {}), registry: tail.registry, templateStats: tail.templateStats };
     const analysis = analyzeNav(audit.events, steps, st.baseSnap.eventsLen);
     const finalTemplateStats = adapterFinal ? adapterFinal.templateStats : null;
@@ -684,8 +666,7 @@ async function main() {
       prewarm: summarizePrewarmState(st.prewarmState),
       adapterAfterPrewarm: st.adapterAfterPrewarm,
       adapterFinal,
-      baseSnap: { eventsLen: st.baseSnap.eventsLen, templateStats: baseTemplateStats, probe: st.baseSnap.probe, profiler: pickProfiler(st.baseSnap.profiler) },
-      finalProbe: audit.probe,
+      baseSnap: { eventsLen: st.baseSnap.eventsLen, templateStats: baseTemplateStats, profiler: pickProfiler(st.baseSnap.profiler) },
       templateStatsPrewarmToFinal: templateStatsDelta(finalTemplateStats, baseTemplateStats),
       deckStep, battleStep,
       analysis,
@@ -707,14 +688,13 @@ async function main() {
     const st = await preparePass({ disablePrewarm: true });
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
-    const audit = { events: tail.events, hits: tail.hits, probe: tail.probe };
+    const audit = { events: tail.events, hits: tail.hits };
     const analysis = analyzeNav(audit.events, steps, st.baseSnap.eventsLen);
     const adapterFinal = { ...(st.adapterAfterPrewarm || {}), ...(tail.adapter || {}), registry: tail.registry, templateStats: tail.templateStats };
     passes.prewarmOff = {
       pageErrors: st.pageErrors,
       prewarm: summarizePrewarmState(st.prewarmState),
-      baseSnap: { eventsLen: st.baseSnap.eventsLen, probe: st.baseSnap.probe, profiler: pickProfiler(st.baseSnap.profiler) },
-      finalProbe: audit.probe,
+      baseSnap: { eventsLen: st.baseSnap.eventsLen, profiler: pickProfiler(st.baseSnap.profiler) },
       analysis,
       adapterAfterPrewarm: st.adapterAfterPrewarm,
       adapterFinal,
@@ -728,7 +708,7 @@ async function main() {
     const st = await preparePass({ disableTemplate: true, functionalPrewarm: true });
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
-    const audit = { events: tail.events, hits: tail.hits, probe: tail.probe };
+    const audit = { events: tail.events, hits: tail.hits };
     const adapterFinal = { ...(st.adapterAfterPrewarm || {}), ...(tail.adapter || {}), registry: tail.registry, templateStats: tail.templateStats };
     const analysis = analyzeNav(audit.events, steps, st.baseSnap.eventsLen);
     passes.disableTemplate = {
@@ -737,7 +717,6 @@ async function main() {
       adapterAfterPrewarm: st.adapterAfterPrewarm,
       adapterFinal,
       templateStatsPrewarmToFinal: templateStatsDelta(adapterFinal ? adapterFinal.templateStats : null, st.adapterAfterPrewarm ? st.adapterAfterPrewarm.templateStats : null),
-      finalProbe: audit.probe,
       analysis,
       pageErrorsCount: st.pageErrors.length,
     };
@@ -756,7 +735,7 @@ async function main() {
     });
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
-    const audit = { events: tail.events, hits: tail.hits, probe: tail.probe };
+    const audit = { events: tail.events, hits: tail.hits };
     const adapterFinal = { ...(st.adapterAfterPrewarm || {}), ...(tail.adapter || {}), registry: tail.registry, templateStats: tail.templateStats };
     const analysis = analyzeNav(audit.events, steps, st.baseSnap.eventsLen);
     passes.disableRetain = {
@@ -764,7 +743,6 @@ async function main() {
       entriesBefore,
       adapterFinal,
       templateStatsDelta: templateStatsDelta(adapterFinal ? adapterFinal.templateStats : null, statsBefore),
-      finalProbe: audit.probe,
       analysis,
     };
     await st.page.close();
@@ -791,8 +769,7 @@ async function main() {
         rev: a && a.measure ? a.measure.getMetricsRev() : null,
         registry: a && a.registry && typeof a.registry.stats === 'function' ? a.registry.stats() : null,
         templateStats: a && typeof a.getTemplateStats === 'function' ? a.getTemplateStats() : null,
-        probe: globalThis.__typoraKernelV2Probe ? JSON.parse(JSON.stringify(globalThis.__typoraKernelV2Probe)) : null,
-        traceLen: Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace.length : 0,
+          traceLen: Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace.length : 0,
         nodeIds: collectIds(root),
         controller: globalThis.__typoraV2MetricsRevision ? {
           changes: globalThis.__typoraV2MetricsRevision.changes,
@@ -831,8 +808,7 @@ async function main() {
         rev: a && a.measure ? a.measure.getMetricsRev() : null,
         registry: reg && typeof reg.stats === 'function' ? reg.stats() : null,
         templateStats: a && typeof a.getTemplateStats === 'function' ? a.getTemplateStats() : null,
-        probe: globalThis.__typoraKernelV2Probe ? JSON.parse(JSON.stringify(globalThis.__typoraKernelV2Probe)) : null,
-        traceLen: trace.length,
+          traceLen: trace.length,
         fullRemeasureEntries: fullEntries.map((e) => ({
           reset: e.reset === true, delta: e.delta !== false,
           templateHits: e.templateHits, templateMisses: e.templateMisses,
@@ -867,7 +843,7 @@ async function main() {
     }, { revBefore: beforeInv.rev, bundlesBefore: beforeInv.registry ? beforeInv.registry.bundles : 0 });
     const steps = await st.helpers.navigate();
     const tail = await readTail(st.page);
-    const audit = { events: tail.events, hits: tail.hits, probe: tail.probe };
+    const audit = { events: tail.events, hits: tail.hits };
     const adapterFinal = { ...(st.adapterAfterPrewarm || {}), ...(tail.adapter || {}), registry: tail.registry, templateStats: tail.templateStats };
     const analysis = analyzeNav(audit.events, steps, 0);
     const deckStep = analysis.steps.find((s) => s.label === 'deck');
@@ -876,10 +852,10 @@ async function main() {
     passes.versionMismatch = {
       pageErrors: st.pageErrors,
       prewarm: summarizePrewarmState(st.prewarmState),
-      beforeInv: { rev: beforeInv.rev, registry: beforeInv.registry, templateStats: beforeInv.templateStats, probe: beforeInv.probe, traceLen: beforeInv.traceLen, controller: beforeInv.controller, nodeIdCount: beforeInv.nodeIds.length },
+      beforeInv: { rev: beforeInv.rev, registry: beforeInv.registry, templateStats: beforeInv.templateStats, traceLen: beforeInv.traceLen, controller: beforeInv.controller, nodeIdCount: beforeInv.nodeIds.length },
       invMeta,
       afterInv: {
-        rev: afterInv.rev, registry: afterInv.registry, templateStats: afterInv.templateStats, probe: afterInv.probe,
+        rev: afterInv.rev, registry: afterInv.registry, templateStats: afterInv.templateStats,
         traceLen: afterInv.traceLen, fullRemeasureEntries: afterInv.fullRemeasureEntries,
         nodeIdCount: afterInv.nodeIds.length, sameNodeIds, controller: afterInv.controller,
         profiler: pickProfiler(afterInv.profiler),
@@ -887,15 +863,13 @@ async function main() {
       staleCheck,
       deckStep, battleStep,
       adapterFinal,
-      finalProbe: audit.probe,
       templateStatsAfterInvToFinal: templateStatsDelta(adapterFinal ? adapterFinal.templateStats : null, afterInv.templateStats),
       analysis,
-      probeDeltaInvToFinal: probeDelta(audit.probe, afterInv.probe),
     };
     await st.page.close();
   }
 
-  // Pass 6/7: 无门控恒 v2 量测审计路径——导航基线 107/107（旧 v1 187/169 已随 v1 删除）与首访残留 0 保持
+  // Pass 6/7: 无门控恒 v2 量测审计路径——导航基线 107/107 与首访残留 0 保持
   assertNoChromeLock('audit-prewarm-on');
   {
     const st = await preparePass({ functionalPrewarm: true });
@@ -905,9 +879,8 @@ async function main() {
     passes.auditPrewarmOn = {
       pageErrors: st.pageErrors,
       prewarm: summarizePrewarmState(st.prewarmState),
-      baseSnap: { eventsLen: st.baseSnap.eventsLen, probe: st.baseSnap.probe, profiler: pickProfiler(st.baseSnap.profiler) },
+      baseSnap: { eventsLen: st.baseSnap.eventsLen, profiler: pickProfiler(st.baseSnap.profiler) },
       analysis,
-      finalProbe: tail.probe,
     };
     await st.page.close();
   }
@@ -920,9 +893,8 @@ async function main() {
     passes.auditPrewarmOff = {
       pageErrors: st.pageErrors,
       prewarm: summarizePrewarmState(st.prewarmState),
-      baseSnap: { eventsLen: st.baseSnap.eventsLen, probe: st.baseSnap.probe, profiler: pickProfiler(st.baseSnap.profiler) },
+      baseSnap: { eventsLen: st.baseSnap.eventsLen, profiler: pickProfiler(st.baseSnap.profiler) },
       analysis,
-      finalProbe: tail.probe,
     };
     await st.page.close();
   }
@@ -948,10 +920,9 @@ async function main() {
     skipped: warmV2.templateVariantsSkipped || 0,
   };
   const postDelta = templateStatsDelta(on.adapterFinal ? on.adapterFinal.templateStats : null, on.baseSnap.templateStats);
-  const probePostDelta = probeDelta(on.finalProbe, on.baseSnap.probe);
   const traceWithFields = on.traceTemplate.withTemplateFields;
-  const statsConsistent = probePostDelta.templateHits === postDelta.hits
-    && probePostDelta.templateMisses === postDelta.misses
+  const statsConsistent = on.traceTemplate.sumHits === postDelta.hits
+    && on.traceTemplate.sumMisses === postDelta.misses
     && traceWithFields > 0;
   const auditOn = passes.auditPrewarmOn;
   const auditOff = passes.auditPrewarmOff;
@@ -964,8 +935,7 @@ async function main() {
   const offBaselineAdvances = off.analysis.baselineKeys.advancesUnique;
   const offTotalKeys = off.analysis.totalUniqueKeys;
   const onTotalKeys = on.analysis.totalUniqueKeys;
-  const onNavProbeDelta = probeDelta(on.finalProbe, on.baseSnap.probe);
-  const offNavProbeDelta = probeDelta(off.finalProbe, off.baseSnap.probe);
+
   const nav = on.analysis.navTotals;
   const warmEntries = warmStats.templateEntries;
   const warmBytes = warmStats.templateBytes;
@@ -1011,15 +981,14 @@ async function main() {
   setGate('resetRetainsEntries', warmEntries > 0 && on.analysis && Boolean(on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries > 0),
     { warmTemplateEntries: warmEntries, adapterAfterPrewarmEntries: on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries });
   setGate('firstDeckInsertTemplateHit', Boolean(on.deckStep && on.deckStep.templateStats.hits > 0 && on.deckStep.templateStats.entries > 0 && on.deckStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.deckStep.templateStats.bytes <= TEMPLATE_OPERATING_BYTES_LIMIT && on.deckStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
-    { deck: on.deckStep && on.deckStep.templateStats, probe: on.deckStep && on.deckStep.probe });
+    { deck: on.deckStep && on.deckStep.templateStats });
   setGate('firstBattleInsertTemplateHit', Boolean(on.battleStep && on.battleStep.templateStats.hits > 0 && on.battleStep.templateStats.entries > 0 && on.battleStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.battleStep.templateStats.bytes <= TEMPLATE_OPERATING_BYTES_LIMIT && on.battleStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
-    { battle: on.battleStep && on.battleStep.templateStats, probe: on.battleStep && on.battleStep.probe });
+    { battle: on.battleStep && on.battleStep.templateStats });
   setGate('templateStatsConsistent', statsConsistent,
-    { statsTotalDelta: postDelta, probeTotalDelta: probePostDelta, traceWithTemplateFields: traceWithFields, traceHitEntries: on.traceTemplate.hitEntries, traceSumHits: on.traceTemplate.sumHits, traceSumMisses: on.traceTemplate.sumMisses });
+    { statsTotalDelta: postDelta, traceWithTemplateFields: traceWithFields, traceHitEntries: on.traceTemplate.hitEntries, traceSumHits: on.traceTemplate.sumHits, traceSumMisses: on.traceTemplate.sumMisses });
   const a1Battle = on.battleStep && on.battleStep.templateStats ? on.battleStep.templateStats : { hits: 0, misses: 0, entries: 0, bytes: 0, frames: 0 };
   const a1Deck = on.deckStep && on.deckStep.templateStats ? on.deckStep.templateStats : { hits: 0, misses: 0, entries: 0, bytes: 0, frames: 0 };
-  const a1BattleProbe = on.battleStep && on.battleStep.probe ? on.battleStep.probe : {};
-  const a1DeckProbe = on.deckStep && on.deckStep.probe ? on.deckStep.probe : {};
+
   const a1HitReconciled = Boolean(
     a1Battle.hits > 0 && a1Deck.hits > 0
     && a1Deck.hits === A0_TEMPLATE_HIT_BASELINE.deckHits && a1Deck.misses === A0_TEMPLATE_HIT_BASELINE.deckMisses
@@ -1027,11 +996,7 @@ async function main() {
     && postDelta.hits === A1_TEMPLATE_HIT_EXPECTED.postHits && postDelta.misses === A1_TEMPLATE_HIT_EXPECTED.postMisses
     && a1Battle.misses < A0_TEMPLATE_HIT_BASELINE.battleMisses
     && (a1Battle.hits + a1Battle.misses) < (A0_TEMPLATE_HIT_BASELINE.battleHits + A0_TEMPLATE_HIT_BASELINE.battleMisses)
-    && a1Battle.hits === a1BattleProbe.templateHits && a1Battle.misses === a1BattleProbe.templateMisses
-    && a1Deck.hits === a1DeckProbe.templateHits && a1Deck.misses === a1DeckProbe.templateMisses
-    && postDelta.hits === probePostDelta.templateHits && postDelta.misses === probePostDelta.templateMisses
     && a1Battle.entries === warmEntries && a1Deck.entries === warmEntries && postDelta.entries === warmEntries
-    && a1BattleProbe.templateEntries === warmEntries && a1DeckProbe.templateEntries === warmEntries && probePostDelta.templateEntries === warmEntries
   );
   setGate('hudTemplateA1Warm',
     A1_CLOCK_VARIANT_COUNT > 0 && HUD_VARIANT_UNKNOWN_CLASSES.length === 0
@@ -1043,7 +1008,7 @@ async function main() {
     { a1Class: 'battle-clock', a1ClassVariants: A1_CLOCK_VARIANT_COUNT, expectedVariants: HUD_VARIANT_COUNT, variants: warmVariants, classDemand: HUD_VARIANT_CLASSES, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, expectedWarmEntries: EXPECTED_WARM_ENTRIES,
       warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses },
       entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a0Baseline: A0_WARM_BYTES, ...bytesBudgetDetail(warmBytes) },
-      hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, deltaVsA0: { battleHits: a1Battle.hits - A0_TEMPLATE_HIT_BASELINE.battleHits, battleMisses: a1Battle.misses - A0_TEMPLATE_HIT_BASELINE.battleMisses, battleProbes: (a1Battle.hits + a1Battle.misses) - (A0_TEMPLATE_HIT_BASELINE.battleHits + A0_TEMPLATE_HIT_BASELINE.battleMisses), postHits: postDelta.hits - A0_TEMPLATE_HIT_BASELINE.postHits, postMisses: postDelta.misses - A0_TEMPLATE_HIT_BASELINE.postMisses }, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, deckProbe: { templateHits: a1DeckProbe.templateHits, templateMisses: a1DeckProbe.templateMisses, templateEntries: a1DeckProbe.templateEntries }, postPrewarmDelta: postDelta, probePostDelta, reconciled: a1HitReconciled } });
+      hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, deltaVsA0: { battleHits: a1Battle.hits - A0_TEMPLATE_HIT_BASELINE.battleHits, battleMisses: a1Battle.misses - A0_TEMPLATE_HIT_BASELINE.battleMisses, battleProbes: (a1Battle.hits + a1Battle.misses) - (A0_TEMPLATE_HIT_BASELINE.battleHits + A0_TEMPLATE_HIT_BASELINE.battleMisses), postHits: postDelta.hits - A0_TEMPLATE_HIT_BASELINE.postHits, postMisses: postDelta.misses - A0_TEMPLATE_HIT_BASELINE.postMisses }, battle: a1Battle, deck: a1Deck, postPrewarmDelta: postDelta, reconciled: a1HitReconciled } });
   setGate('hudTemplateFull303Warm',
     IS_FULL_TIER
       && HUD_VARIANT_COUNT === FULL_TIER_VARIANT_COUNT
@@ -1064,7 +1029,7 @@ async function main() {
       entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a1_78Baseline: A1_78_WARM_BYTES, ...bytesBudgetDetail(warmBytes) },
       prewarm: { elapsedMs: on.prewarm && on.prewarm.elapsedMs, budgetMs: on.prewarm && on.prewarm.budgetMs, budgetTier: on.prewarm && on.prewarm.budgetTier, budgetExceeded: on.prewarm && on.prewarm.budgetExceeded, total: on.prewarm && on.prewarm.total, completed: on.prewarm && on.prewarm.completed },
       residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique, auditMeasure: auditResidualMeasure, auditAdvances: auditResidualAdvances, auditBaseline },
-      hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, computed: a1HitReconciled, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, postPrewarmDelta: postDelta, probePostDelta } });
+      hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, computed: a1HitReconciled, battle: a1Battle, deck: a1Deck, postPrewarmDelta: postDelta } });
   setGate('templateBytesLayeredBudget',
     warmBytes > A1_78_WARM_BYTES && warmBytes <= TEMPLATE_OPERATING_BYTES_LIMIT && warmBytes <= TEMPLATE_MAX_BYTES,
     { ...bytesBudgetDetail(warmBytes), note: '50MiB=52428800 硬顶安全阀；12MiB 为完整303运营预期（elixir 根改指 .elixir-orb 后实测约4.99MB/4,994,920 B）；运营量级门<=6MiB 且如实单列余量；非填充目标' });
@@ -1082,7 +1047,7 @@ async function main() {
     && auditResidualMeasure === 0 && auditResidualAdvances === 0 && auditOn.analysis.baselineKeys.measureUnique === 0 && auditOn.analysis.baselineKeys.advancesUnique === 0,
     { v2: { residualMeasure: onResidualMeasure, residualAdvances: onResidualAdvances, residualKeys: on.analysis.postPrewarm.residualKeys, onNavUnique: on.analysis.baselineKeys, baselineOff: { navUnique: { measure: offBaselineMeasure, advances: offBaselineAdvances }, totalUnique: offTotalKeys } }, audit: { residualMeasure: auditResidualMeasure, residualAdvances: auditResidualAdvances, residualKeys: auditOn.analysis.postPrewarm.residualKeys, onNavUnique: auditOn.analysis.baselineKeys, baselineOff: auditBaseline } });
   setGate('baselineResidualV2_107_107', auditBaseline.measureUnique === 107 && auditBaseline.advancesUnique === 107,
-    { auditBaseline, expected: { measure: 107, advances: 107 }, v2BaselineNav: { measure: offBaselineMeasure, advances: offBaselineAdvances }, note: '无门控恒 v2：导航基线 107/107（旧 v1 187/169 已随 v1 删除）；首访残留 0 保持' });
+    { auditBaseline, expected: { measure: 107, advances: 107 }, v2BaselineNav: { measure: offBaselineMeasure, advances: offBaselineAdvances }, note: '无门控恒 v2：导航基线 107/107；首访残留 0 保持' });
   setGate('firstVisitCtxProbeZero', nav.measureJsCtxCalls === 0 && nav.probeMisses === 0 && nav.coldShapingMisses === 0
     && nav.runMisses === 0 && nav.glyphMisses === 0 && nav.advancesMisses === 0 && nav.nodeMisses === nav.nodeAssemblyMisses,
     { navTotals: nav, nodeMissesAllowedAsAssembly: nav.nodeMisses === nav.nodeAssemblyMisses, profilerCtxIncludesRenderer: { ctxMeasureTextCalls: nav.ctxMeasureTextCalls, ctxMeasureTextMs: nav.ctxMeasureTextMs } });
@@ -1091,13 +1056,11 @@ async function main() {
   setGate('disableTemplateNoWriteNoQuery', Boolean(dis.templateStatsPrewarmToFinal.hits === 0 && dis.templateStatsPrewarmToFinal.misses === 0
     && dis.adapterFinal && dis.adapterFinal.templateStats && dis.adapterFinal.templateStats.entries === 0
     && dis.adapterFinal.templateStats.bytes === 0
-    && ((dis.finalProbe && dis.finalProbe.templateHits) || 0) === 0
-    && ((dis.finalProbe && dis.finalProbe.templateEntries) || 0) === 0
     && dis.prewarm && dis.prewarm.v2 && dis.prewarm.v2.templateWarmed === 0),
-    { prewarmV2: dis.prewarm && dis.prewarm.v2, templateStatsDelta: dis.templateStatsPrewarmToFinal, adapterFinalStats: dis.adapterFinal && dis.adapterFinal.templateStats, probe: dis.finalProbe, pageErrors: dis.pageErrors });
+    { prewarmV2: dis.prewarm && dis.prewarm.v2, templateStatsDelta: dis.templateStatsPrewarmToFinal, adapterFinalStats: dis.adapterFinal && dis.adapterFinal.templateStats, pageErrors: dis.pageErrors });
   setGate('disableRetainEntries', Boolean(ret.entriesBefore > 0 && ret.templateStatsDelta.hits === 0 && ret.templateStatsDelta.misses === 0
-    && ret.templateStatsDelta.entries === ret.entriesBefore && ((ret.finalProbe && ret.finalProbe.templateHits) || 0) === 0),
-    { entriesBefore: ret.entriesBefore, templateStatsDelta: ret.templateStatsDelta, probe: ret.finalProbe, pageErrors: ret.pageErrors });
+    && ret.templateStatsDelta.entries === ret.entriesBefore),
+    { entriesBefore: ret.entriesBefore, templateStatsDelta: ret.templateStatsDelta, pageErrors: ret.pageErrors });
   setGate('versionRevBumpAndFullRemeasure', Boolean(ver.beforeInv.rev === 0 && ver.invMeta.rev === 1 && verInv.rev === 1
     && verInv.registry && verInv.registry.metricsRev === 1 && verInv.registry.preloadEntries === 0
     && ver.staleCheck.accepted === 0 && ver.staleCheck.rejected === 1 && ver.staleCheck.staleRejectedDelta === 1
@@ -1107,13 +1070,6 @@ async function main() {
   setGate('versionOldTemplateMiss', Boolean(verDeck.hits === 0 && verBattle.hits === 0 && (verDeck.misses + verBattle.misses) > 0
     && (verDeck.entries >= 1 || verBattle.entries >= 1)),
     { deck: verDeck, battle: verBattle, totalHits: verTotalHits, totalMisses: verTotalMisses, entries: Math.max(verDeck.entries || 0, verBattle.entries || 0) });
-  setGate('protocolErrorZero', Boolean(((on.finalProbe && on.finalProbe.protocol_error) || 0) === 0
-    && onNavProbeDelta.resync === 0 && onNavProbeDelta.protocol_error === 0
-    && offNavProbeDelta.resync === 0 && offNavProbeDelta.protocol_error === 0
-    && ver.probeDeltaInvToFinal.protocol_error === 0 && ver.probeDeltaInvToFinal.resync === 0
-    && ((dis.finalProbe && dis.finalProbe.protocol_error) || 0) === 0
-    && ((off.finalProbe && off.finalProbe.protocol_error) || 0) === 0),
-    { onProbe: on.finalProbe, onNavDelta: onNavProbeDelta, offProbe: off.finalProbe, offNavDelta: offNavProbeDelta, disableProbe: dis.finalProbe, versionProbeDelta: ver.probeDeltaInvToFinal, note: 'browser fixture boot resync=2 既有值；导航增量 resync/protocol_error=0' });
   setGate('noPageErrors', [on, off, dis, ret, ver, auditOn, auditOff].every((p) => !p.pageErrors || p.pageErrors.length === 0),
     { prewarmOn: on.pageErrors, prewarmOff: off.pageErrors, disableTemplate: dis.pageErrors, disableRetain: ret.pageErrors, versionMismatch: ver.pageErrors, auditPrewarmOn: auditOn.pageErrors, auditPrewarmOff: auditOff.pageErrors });
 

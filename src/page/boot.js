@@ -6,7 +6,7 @@
  *   布局                              ← typora 的 Rust 内核（wasm）
  *   绘制                              ← typora 的 WebGL2 渲染器（src/gl/renderer.js）
  *
- * 与 v1 的 canvas2d 宿主不同：这里没有离屏 2D 画布，UI 直接由 GL2 画到屏幕画布上；
+ * 与 canvas2d 宿主不同：这里没有离屏 2D 画布，UI 直接由 GL2 画到屏幕画布上；
  * 游戏自己的 <canvas>（three 的 #stage）每帧当纹理叠进去。
  */
 import { createRustBackend } from "../layout/rust-backend.js";
@@ -989,7 +989,7 @@ export async function startTypora(options = {}) {
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
   const instance = await wasmInstancePromise;
   const api = instance.exports;
-  // B18 Step2a：唯一 wasm ABI 边界迁到 layout/wasm-kernel.js（v1 JSON 回退 / v2 LK2 开关、FrameId、自愈与探针都在此层）。
+  // B18 Step2a：唯一 wasm ABI 边界在 layout/wasm-kernel.js（v2 LK2 帧、FrameId 与自愈都在此层）。
   // B18 Step2c C1：构造顺序 measure → textRegistry → kernel，共享内容寻址 TextId 与 metricsRev。
   const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });
   const textRegistry = createTextRegistry({ viewportBits: viewportBitsOf(viewport) });
@@ -1310,8 +1310,7 @@ export async function startTypora(options = {}) {
       lastLayoutSources = '';
     } else if (observerActive()) {
       // L2a: one tree_key session; the observer batch drives the delta op stream.
-      // R1：先用与 v1 scoped 相同的 layoutPlan 求外围 scope；开关关闭或 plan 不可局部化时
-      // scopes=null，scene 仍走现状 fullCollect。
+      // R1：先用 layoutPlan 求外围 scope；plan 不可局部化时 scopes=null，scene 仍走现状 fullCollect。
       let deltaScopes = null;
       const pendingInv = compat.TreeMutationObserver && typeof compat.TreeMutationObserver.peekInvalidations === "function"
         ? compat.TreeMutationObserver.peekInvalidations(root) : null;
@@ -1501,7 +1500,7 @@ export async function startTypora(options = {}) {
 
   // B18 Step2b L2b S4：v2 开启时给 prewarm 注入 L2b v2Adapter（onTextMetric + 可替换的 Step2c 模板 warm 钩子）。
   // 主线 L2a 的 TextRegistry.preload / TextBatch 与 Step2c TemplateCache 仍为协议预留（实现按 Chief 挂起），
-  // 因此默认 adapter 只收拢 P1 的字体签名/度量记录并在 kernel 无 warmTemplateState 时保留 v1 P3 热身。
+  // 因此默认 adapter 只收拢 P1 的字体签名/度量记录并在 kernel 无 warmTemplateState 时保留 P3 热身。
   const createBootV2PrewarmAdapter = () => {
     const preloaded = new Map();
     let metricsSeen = 0;

@@ -5,7 +5,7 @@
  *
  *   node tools/runtime-layout.mjs --case text-wrap
  *   node tools/runtime-layout.mjs --all
- *   node tools/runtime-layout.mjs --all --kernel-v2   # 向后兼容别名：v2 Full 单跑校验（probe 断言 frames=1/full=1/delta=0/resync=0/protocol_error=0）
+ *   node tools/runtime-layout.mjs --all --kernel-v2   # v2 Full 单跑校验
  *
  * 与 layout-rust.mjs 的区别：那条路吃的是黄金给的 textMetrics/inline（harness 口径），
  * 这条路一个度量都不从黄金拿——文字宽度、逐字符步进、行盒上沿全由 src/text/measure.js
@@ -80,7 +80,7 @@ let passed = 0;
 let checked = 0;
 let equivChecked = 0;
 let equivFailed = 0;
-let equivProbe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0 };
+
 const rows = [];
 for (const id of cases) {
   const goldenFile = path.join(root, "golden", id + ".json");
@@ -368,16 +368,12 @@ for (const id of cases) {
       let response;
       let equiv = null;
       if (kernelV2) {
-        globalThis.__typoraKernelV2Probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0 };
         response = wasmKernel.layout({ ...request, tree: "runtime:full-check" });
-        const probe = { ...globalThis.__typoraKernelV2Probe };
         const problems = [];
-        if (probe.frames !== 1) problems.push("frames " + probe.frames);
-        if (probe.full !== 1) problems.push("full " + probe.full);
-        if (probe.delta !== 0) problems.push("delta " + probe.delta);
-        if (probe.resync !== 0) problems.push("resync " + probe.resync);
-        if (probe.protocol_error !== 0) problems.push("protocol_error " + probe.protocol_error);
-        equiv = { checked: (response.nodes || []).length, problems, probe };
+        if (!response || response.error) problems.push("error " + (response && response.error || "no response"));
+        if (response && response.delta === true) problems.push("unexpected delta response");
+        if (!response || !Array.isArray(response.nodes) || response.nodes.length === 0) problems.push("missing full nodes");
+        equiv = { checked: response && Array.isArray(response.nodes) ? response.nodes.length : 0, problems };
       } else {
         response = wasmKernel.layout({ ...request, tree: "runtime:full" });
       }
@@ -510,9 +506,6 @@ for (const id of cases) {
   const problems = [];
   if (report.equiv) {
     equivChecked += 1;
-    if (report.equiv.probe) {
-      for (const key of Object.keys(equivProbe)) equivProbe[key] += Number(report.equiv.probe[key]) || 0;
-    }
     if (report.equiv.problems.length) {
       equivFailed += 1;
       problems.push("v2 Full 校验失败: " + report.equiv.problems.slice(0, 3).join(" · "));
@@ -546,7 +539,7 @@ await browser.close();
 await new Promise((resolve) => typoraServer.close(resolve));
 await new Promise((resolve) => caseServer.close(resolve));
 if (args.kernelV2) {
-  console.log("[runtime-v2] Full 校验 " + (equivChecked - equivFailed) + "/" + equivChecked + " · 帧 " + equivProbe.frames + " (full " + equivProbe.full + ", delta " + equivProbe.delta + ", resync " + equivProbe.resync + ", protocol_error " + equivProbe.protocol_error + ")");
+  console.log("[runtime-v2] Full 校验 " + (equivChecked - equivFailed) + "/" + equivChecked + "（恒走 v2 Full）");
 }
 console.log("[runtime] " + passed + "/" + cases.length + " 通过 · 节点 " + checked);
 process.exit(passed === cases.length ? 0 : 1);

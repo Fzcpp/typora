@@ -226,7 +226,7 @@ test('prewarm P3 v2：传 snapshot.template/marks，统计模板 warmed/skipped 
     ],
   };
   const measure = makeFakeMeasure();
-  const kernel = { layout() { calls.layout += 1; throw new Error('v1 P3 fallback must not run'); } };
+  const kernel = { layout() { calls.layout += 1; throw new Error('layoutWarm P3 fallback must not run'); } };
   const pc = createPrewarm({
     manifestPromise: Promise.resolve(JSON.stringify(manifest)),
     viewport: { width: 390, height: 844 }, platformName: 'web',

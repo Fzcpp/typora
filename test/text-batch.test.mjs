@@ -25,7 +25,7 @@ function freshDom() {
   globalThis.__typoraMeasureProbe = {};
   for (const key of [
     '__typoraDisableShapingCache', '__typoraDisableFontSignatureV2', '__typoraDisableProbeClassCache',
-    '__typoraDisableMeasureProbeBatch', '__typoraDisableTextBatch', '__typoraKernelV2Probe',
+    '__typoraDisableMeasureProbeBatch', '__typoraDisableTextBatch',
   ]) { try { delete globalThis[key]; } catch { /* ignore */ } }
 }
 beforeEach(() => freshDom());

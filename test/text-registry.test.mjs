@@ -215,10 +215,7 @@ test('wasm-kernel 注入 TextRegistry：TextBundle 携带当前 metricsRev 并�
     captured.push(JSON.parse(JSON.stringify(bundle)));
     return original(bundle);
   };
-  const prev = {
-    probe: globalThis.__typoraKernelV2Probe,
-  };
-  try {
+  {
     const kernel = createWasmKernel(api, { textRegistry: registry, getMetricsRev: () => 7 });
     assert.equal(kernel.kernelV2Available, true);
     const text = { tagName: '#text', tag: '#text', nodeType: 3, text: 'AB', textContent: 'AB', children: [], childNodes: [], style: {} };
@@ -235,8 +232,6 @@ test('wasm-kernel 注入 TextRegistry：TextBundle 携带当前 metricsRev 并�
     assert.ok(response && Array.isArray(response.nodes) && response.nodes.length >= 1);
     assert.ok(captured.length >= 1);
     assert.ok(captured.every((bundle) => bundle.metricsRev === 7), '空/非空 TextBundle 均带当前 metricsRev');
-  } finally {
-    if (prev.probe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prev.probe;
   }
 });
 

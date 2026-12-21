@@ -16,7 +16,7 @@
 
 import { evaluateMath, isMathExpression } from '../../compat/src/css/values.js';
 import { svgIntrinsicOf, layoutSvgChildBoxes } from '../page/svg-markup.js';
-import { bumpKernelV2Probe } from './wasm-kernel.js';
+
 
 const TEXT_TAGS = new Set(['#text']);
 
@@ -449,7 +449,7 @@ export function buildRequest(root, viewport, options = {}) {
     else overlay.height = localRoot.height;
     return overlay;
   };
-  // 逐字符步进：断行只用它。宿主没给就退回「整段原子」的旧路径。
+  // 逐字符步进：断行只用它。宿主未提供时退化为整段原子量测。
   const advances = options.advances || null;
   // B18 Step2c C2：v2 observer 路径的两阶段文本批调度（仅显式传 textBatch+deferMeasures 时启用）。
   const deferBatch = options.deferMeasures === true && options.textBatch && typeof options.textBatch.request === "function" ? options.textBatch : null;
@@ -1455,7 +1455,7 @@ function applyFullBoxes(root, response) {
 }
 
 // R3：observer Delta 走稀疏回写（稳定 key→UINode 映射/逐段路径解析，不 reset 全树、
-// 不重建整树 path Map）；Full 与旧 JSON/v1 仍保留完整 reset+walk 作为自愈/兼容路径。
+// 不重建整树 path Map）；Full 保留完整 reset+walk 作为自愈路径。
 export function applyBoxes(root, response, options = null) {
   if (!response) return 0;
   if (response.delta === true) return applySparseBoxes(root, response, options);
@@ -2298,7 +2298,6 @@ export function createRustBackend(options = {}) {
             recoveryAttempts += 1;
             if (!recoveryCounted) {
               recoveryCounted = true;
-              bumpKernelV2Probe('fallbackCount');
             }
             warnObserverRecoveryOnce(error);
             if (globalThis.__typoraLayoutTrace) {
@@ -2317,7 +2316,6 @@ export function createRustBackend(options = {}) {
           if (recoverable) {
             if (!recoveryCounted) {
               recoveryCounted = true;
-              bumpKernelV2Probe('fallbackCount');
             }
             warnObserverRecoveryOnce(error);
             try { if (failing.observer) failing.observer.failed = true; } catch { /* ignore */ }
