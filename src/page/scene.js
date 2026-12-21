@@ -885,7 +885,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           // 不会连带把整屏的进度条/工具栏/卡槽一起重画。
           fixedGroup: group,
           _domParent: domParent,
-          _domIndex: domIndex
+          _domIndex: domIndex,
+          _guardComputed: node._computed || null,
+          _guardAnimated: node._animatedStyle || null
         };
         items.push(item);
         itemByNode.set(node, item);
@@ -1939,6 +1941,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       item._domIndex = domSiblings && typeof domSiblings.indexOf === "function" ? domSiblings.indexOf(node) : -1;
       const style = styleOfNode(node);
       item.style = style;
+      item._guardComputed = node._computed || null;
+      item._guardAnimated = node._animatedStyle || null;
       const ancestry = ancestryCache ? ancestryOfCached(node, ancestryCache) : ancestryOf(node);
       let matrix = worldOf(style, item.geometry, ancestry.world);
       const sticky = stickyTranslationOf(node);
@@ -2613,20 +2617,55 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (rootStyleSource) {
           deltaRootPaintOnly = !tracked.some((node) => node === root && node.dirty && node.dirty.layout);
         }
+        // P99-Render B：deltaGuard 安全网保留，但 style/display/visibility 校验由兼容层计算样式缓存身份驱动：
+        // compat 的 _computed 失效清空、值等价时复用旧对象（resolveComputedStyle stale reuse）；
+        // node._computed/_animatedStyle 与收集时一致即可证明该 item 的 display/position/visibility 未变，
+        // 无需每个 item 都走一次 styleOfNode。任何真正级联失效（含结构选择器清整棵子树）都会让
+        // _computed 变为 null/新对象，仍逐项按基线校验。scope 外全部 item 的 geometry/content 仍全量比对。
+        // 来源数量/root/缺少脏源契约时回退全量 style 扫描；回退开关 __typoraDisableDeltaGuardIncremental=true 恢复全 item style 扫描。
+        const guardIncremental = globalThis.__typoraDisableDeltaGuardIncremental !== true;
+        let guardTrusted = guardIncremental;
+        if (guardTrusted) {
+          let guardOverflow = tracked.length > 64;
+          if (!guardOverflow) {
+            for (const source of tracked) {
+              if (!source) continue;
+              // 仅当来源具备 compat 脏源契约（markDirtySource）时才信任 _computed 缓存身份语义。
+              if (source === root || typeof source.markDirtySource !== "function") { guardOverflow = true; break; }
+            }
+          }
+          if (!guardOverflow && Array.isArray(layoutSourceNodes)) {
+            for (const source of layoutSourceNodes) {
+              if (!source) continue;
+              if (source === root || typeof source.markDirtySource !== "function") { guardOverflow = true; break; }
+            }
+          }
+          if (guardOverflow) guardTrusted = false;
+        }
+        const guardNeedsStyleCheck = (item) => {
+          if (!guardTrusted) return true;
+          const node = item.node;
+          const computed = node && node._computed;
+          if (computed == null || item._guardComputed !== computed) return true;
+          if ((node._animatedStyle || null) !== item._guardAnimated) return true;
+          return false;
+        };
         for (const item of items) {
           if (!item || !item.node) continue;
           if (overlayRemoval && overlayRemoval.removed.has(item)) continue;
           if (handTx && handTx.removedItems.has(item)) continue;
-          const currentStyle = styleOfNode(item.node);
-          if (!sameDisplayPosition(item.style, currentStyle)
-            || !sameVisibility(item.style, currentStyle)) {
-            deltaScopeGuardNeedsFull = true;
-            return null;
-          }
-          if (rootStyleSource && !item._textPassOnly && currentStyle !== item.style
-            && renderStyleDiffers(item.style, currentStyle)) {
-            deltaStyleChangedItems.push(item);
-            if (!isUnderScope(item.node)) deltaRootExternalStyleChanged = true;
+          if (guardNeedsStyleCheck(item)) {
+            const currentStyle = styleOfNode(item.node);
+            if (!sameDisplayPosition(item.style, currentStyle)
+              || !sameVisibility(item.style, currentStyle)) {
+              deltaScopeGuardNeedsFull = true;
+              return null;
+            }
+            if (rootStyleSource && !item._textPassOnly && currentStyle !== item.style
+              && renderStyleDiffers(item.style, currentStyle)) {
+              deltaStyleChangedItems.push(item);
+              if (!isUnderScope(item.node)) deltaRootExternalStyleChanged = true;
+            }
           }
           if (isUnderScope(item.node)) continue;
           // scope 外 item 的几何/内容必须与上一帧完全一致；任何变化说明 delta 溢出 scope。

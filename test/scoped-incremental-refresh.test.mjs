@@ -48,7 +48,8 @@ function createFakeRenderer() {
 const BASE = { display: "block", position: "static", color: "#000", opacity: "1", overflow: "visible", backgroundColor: "rgba(0, 0, 0, 0)" };
 const FONT_STYLE = { fontSize: "16px", fontFamily: "Arial", fontWeight: "400", fontStyle: "normal" };
 
-function makeHarness() {
+function makeHarness(options = null) {
+  const styleCounter = options && options.styleCalls ? options.styleCalls : null;
   const styles = new Map();
   const make = (tag, style, parent) => {
     const node = { nodeType: 1, tagName: tag, className: "", layout: { x: 0, y: 0, w: 100, h: 40 }, childNodes: [], _children: [], _computed: style };
@@ -85,7 +86,7 @@ function makeHarness() {
   extra4.layout = { x: 10, y: 180, w: 60, h: 20 };
   extra5.layout = { x: 80, y: 180, w: 60, h: 20 };
   const renderer = createFakeRenderer();
-  const painter = createScenePainter({ renderer, viewport: { width: 300, height: 300 }, renderStyleOf: (node) => styles.get(node) || { ...BASE } });
+  const painter = createScenePainter({ renderer, viewport: { width: 300, height: 300 }, renderStyleOf: (node) => { if (styleCounter) styleCounter.count += 1; return styles.get(node) || { ...BASE }; } });
   const markPaintSource = (node, stylePatch) => {
     const next = { ...styles.get(node), ...stylePatch };
     styles.set(node, next);
@@ -571,6 +572,88 @@ test("R1 delta 守卫：缺失可见新节点在 scope 内走 recollectScopes（
     });
     assert.equal(frame.liveCount, 0, "fallback 且 scope 外存在真实样式变化必须 fullCollect");
     assert.ok(frame.runBuilds >= 2);
+  }
+});
+
+test("P99-Render B：deltaGuard 按计算样式缓存身份跳过未变 item，样式源与溢出回退全扫", () => {
+  delete globalThis.__typoraDisableScopedIncrementalRefresh;
+  delete globalThis.__typoraDisableV2DeltaScopedRefresh;
+  delete globalThis.__typoraDisableDeltaGuardIncremental;
+  const makeMarkedHarness = (counter) => {
+    const h = makeHarness({ styleCalls: counter });
+    for (const node of [h.root, h.scope, h.label, h.s1, h.s2, h.active, h.extra1, h.extra2, h.extra3, h.extra4, h.extra5]) {
+      node.markDirtySource = () => {};
+    }
+    return h;
+  };
+  const runTextGuard = (disabled, extraSources = 0) => {
+    if (disabled) globalThis.__typoraDisableDeltaGuardIncremental = true;
+    else delete globalThis.__typoraDisableDeltaGuardIncremental;
+    const counter = { count: 0 };
+    const h = makeMarkedHarness(counter);
+    warmSteady(h, [h.active]);
+    counter.count = 0;
+    h.label.layout = { x: 10, y: 10, w: 96, h: 24 };
+    h.label.lines = [{ start: 0, end: 4, text: "ABCD", x: 10, baseline: 26, width: 64 }];
+    h.textNode.textContent = "ABCD";
+    h.label._paintSource = true;
+    h.label._paintTextSource = true;
+    h.label._styleSource = false;
+    h.label._styleAffectedSource = false;
+    h.label.dirty = { paint: true };
+    h.active._paintSource = true;
+    h.active._paintTextSource = false;
+    h.active._styleSource = false;
+    h.active._styleAffectedSource = false;
+    h.active.dirty = { paint: true };
+    const paintSources = [h.label, h.active];
+    for (let index = 0; index < extraSources; index += 1) {
+      paintSources.push({ markDirtySource() {}, _paintSource: false, dirty: null });
+    }
+    const frame = h.painter.paint(h.root, {
+      layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+      layoutScopes: [h.scope], layoutSourceNodes: [h.label], paintSources,
+    });
+    return { frame, count: counter.count };
+  };
+  try {
+    const off = runTextGuard(true);
+    const on = runTextGuard(false);
+    assert.equal(on.frame.liveCount, off.frame.liveCount, "live 一致");
+    assert.equal(on.frame.segCount, off.frame.segCount, "segment 一致");
+    assert.equal(on.frame.items, off.frame.items, "items 一致");
+    assert.equal(on.frame.runBuilds, off.frame.runBuilds, "runBuilds 一致");
+    assert.equal(on.frame.runHits, off.frame.runHits, "runHits 一致");
+    assert.ok(on.count < off.count, "未失效计算样式的 item 应跳过 styleOf 调用：" + on.count + " vs " + off.count);
+    const overflow = runTextGuard(false, 64);
+    assert.equal(overflow.count, off.count, "来源溢出必须回退全量 style 扫描：" + overflow.count + " vs " + off.count);
+    // style 源变化（display:none）仍必须被守卫捕获并回退 fullCollect
+    delete globalThis.__typoraDisableDeltaGuardIncremental;
+    const counter2 = { count: 0 };
+    const h2 = makeMarkedHarness(counter2);
+    warmSteady(h2, [h2.active]);
+    const beforeItems = h2.painter.paint(h2.root, { treeDirty: false }).items;
+    const s1Next = { ...h2.styles.get(h2.s1), display: "none" };
+    h2.styles.set(h2.s1, s1Next);
+    h2.s1._computed = s1Next; // 模拟 compat 失效后重算得到新的 display
+    h2.s1._paintSource = true;
+    h2.s1._styleSource = true;
+    h2.s1.dirty = { paint: true };
+    h2.label.layout = { x: 10, y: 10, w: 112, h: 24 };
+    h2.label._paintSource = true;
+    h2.label.dirty = { paint: true, layout: true };
+    h2.active._paintSource = true;
+    h2.active.dirty = { paint: true };
+    const guarded = h2.painter.paint(h2.root, {
+      layoutDirty: true, treeDirty: true, layoutDeltaScoped: true,
+      layoutScopes: [h2.scope], layoutSourceNodes: [h2.label], paintSources: [h2.label, h2.active, h2.s1],
+    });
+    assert.equal(guarded.liveCount, 0, "style 源 display 变化仍须回退 fullCollect");
+    assert.equal(guarded.items, beforeItems - 1, "fullCollect 移除 display:none item");
+  } finally {
+    delete globalThis.__typoraDisableDeltaGuardIncremental;
+    delete globalThis.__typoraDisableScopedIncrementalRefresh;
+    delete globalThis.__typoraDisableV2DeltaScopedRefresh;
   }
 });
 
