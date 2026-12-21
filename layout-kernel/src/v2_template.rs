@@ -2,7 +2,7 @@
 //!
 //! 边界（冻结）：
 //!  - 只承接 boxesRel/linesRel/layoutMeta（相对模板根内容盒原点）；不缓存词/run/advance/探针/字形像素。
-//!  - 容量 1536 条 / 12 MiB LRU；TemplateKey = structureCanonicalBytes + constraintKey 逐字节比较（digest 仅索引）。
+//!  - 容量 1536 条 / 50 MiB 硬顶 LRU（防病态大模板安全阀；当前完整303运营预期约 5.36MB/12MiB 量级）；TemplateKey = structureCanonicalBytes + constraintKey 逐字节比较（digest 仅索引）。
 //!  - warm 帧（FLAG_WARM_TEMPLATE）只写不查；live 帧只查不写；disable（FLAG_DISABLE_TEMPLATE）不查不写。
 //!  - 词典/适配在 layout/cache.rs：本模块只做规范字节、约束键、LRU 与快照结构。
 
@@ -17,7 +17,7 @@ pub(crate) const TEMPLATE_ENGINE_REV: u32 = 2;
 pub(crate) const TEMPLATE_STYLE_SCHEMA_REV: u32 = 2;
 pub(crate) const TEMPLATE_CANONICAL_VERSION: u32 = 1;
 pub(crate) const TEMPLATE_MAX_ENTRIES: usize = 1536;
-pub(crate) const TEMPLATE_MAX_BYTES: usize = 12 * 1024 * 1024; // 12582912 = 6291456 * 2（完整303档抬预算）
+pub(crate) const TEMPLATE_MAX_BYTES: usize = 50 * 1024 * 1024; // 52428800 硬顶安全阀（完整303实测约 5.36MB，非填充目标）
 pub(crate) const TEMPLATE_MAX_NODES: usize = 4096;
 
 /// W2：模板 live probe 前的结构快指纹预筛。true=先用轻量结构指纹检查
@@ -902,6 +902,14 @@ mod tests {
     fn dummy_entry(id: u32, structure: Vec<u8>, constraint: Vec<u8>) -> TemplateEntry {
         let key = TemplateKey::new(structure.clone(), constraint.clone());
         TemplateEntry::new(id, key.digest, structure, constraint, Vec::new(), dummy_meta(), 0)
+    }
+
+    #[test]
+    fn template_budget_constants_match_frozen_limits() {
+        assert_eq!(TEMPLATE_MAX_ENTRIES, 1536);
+        assert_eq!(TEMPLATE_MAX_BYTES, 50 * 1024 * 1024);
+        assert_eq!(TEMPLATE_MAX_BYTES, 52_428_800);
+        assert_eq!(TEMPLATE_MAX_NODES, 4096);
     }
 
     #[test]

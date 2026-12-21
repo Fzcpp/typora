@@ -30,7 +30,20 @@ const slotFile = path.join(slotsDir, 'slot-layout-template-gate-' + process.pid 
 const VIEWPORT = { width: 390, height: 844 };
 const SEED = 1592594996;
 const TEMPLATE_MAX_ENTRIES = 1536;
-const TEMPLATE_MAX_BYTES = 12 * 1024 * 1024; // 12582912 = 6291456 * 2（完整303档抬预算）
+const TEMPLATE_MAX_BYTES = 50 * 1024 * 1024; // 52428800 硬顶安全阀（非填充目标）
+// 分层字节口径：12MiB 是完整303运营预期（实测约5.35MB）；门禁按约<=6MiB 量级断言并如实单列余量，
+// 同时断言 <=50MiB 硬顶，防止膨胀回归静默放行。
+const TEMPLATE_OPERATING_BYTES_LIMIT = 6 * 1024 * 1024;
+const TEMPLATE_OPERATING_EXPECTATION_BYTES = 12 * 1024 * 1024;
+const bytesBudgetDetail = (bytes) => ({
+  actual: bytes,
+  operatingLimit: TEMPLATE_OPERATING_BYTES_LIMIT,
+  operatingMargin: TEMPLATE_OPERATING_BYTES_LIMIT - bytes,
+  operatingExpectation: TEMPLATE_OPERATING_EXPECTATION_BYTES,
+  operatingExpectationMargin: TEMPLATE_OPERATING_EXPECTATION_BYTES - bytes,
+  hardLimit: TEMPLATE_MAX_BYTES,
+  hardMargin: TEMPLATE_MAX_BYTES - bytes,
+});
 const L2B_MAX_BYTES = 3 * 1024 * 1024;
 // 预热预算分界：基础路径 2500ms 不变；仅完整303档（battle-clock 303 变体）首访 pass 用 3500ms。
 const PREWARM_BUDGET_MS_BASE = 2500;
@@ -918,21 +931,21 @@ async function main() {
   setGate('p1PreloadAccepted', Boolean(on.adapterAfterPrewarm && on.adapterAfterPrewarm.preloadAccepted > 0 && on.adapterAfterPrewarm.preloadRejected === 0),
     { accepted: on.adapterAfterPrewarm && on.adapterAfterPrewarm.preloadAccepted, rejected: on.adapterAfterPrewarm && on.adapterAfterPrewarm.preloadRejected });
   setGate('warmFramesWriteOnly', warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
-    && warmEntries > 0 && warmEntries <= TEMPLATE_MAX_ENTRIES && warmBytes > 0 && warmBytes <= TEMPLATE_MAX_BYTES,
-    { templateWarmed: warmStats.templateWarmed, templateSkipped: warmStats.templateSkipped, templatePending: warmStats.templatePending, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses, skippedReasons: warmStats.skippedReasons, limits: { entries: TEMPLATE_MAX_ENTRIES, bytes: TEMPLATE_MAX_BYTES } });
+    && warmEntries > 0 && warmEntries <= TEMPLATE_MAX_ENTRIES && warmBytes > 0 && warmBytes <= TEMPLATE_OPERATING_BYTES_LIMIT && warmBytes <= TEMPLATE_MAX_BYTES,
+    { templateWarmed: warmStats.templateWarmed, templateSkipped: warmStats.templateSkipped, templatePending: warmStats.templatePending, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses, skippedReasons: warmStats.skippedReasons, limits: { entries: TEMPLATE_MAX_ENTRIES, bytesOperating: TEMPLATE_OPERATING_BYTES_LIMIT, bytesHard: TEMPLATE_MAX_BYTES }, bytesBudget: bytesBudgetDetail(warmBytes) });
   setGate('hudTemplateVariantsWarm', HUD_VARIANT_COUNT > 0 && HUD_VARIANT_UNKNOWN_CLASSES.length === 0
       && warmVariants.total === HUD_VARIANT_COUNT && warmVariants.warmed === HUD_VARIANT_COUNT && warmVariants.skipped === 0
       && warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
       && warmEntries >= EXPECTED_WARM_ENTRIES && warmEntries <= TEMPLATE_MAX_ENTRIES
-      && warmBytes > BASE_WARM_BYTES && warmBytes <= TEMPLATE_MAX_BYTES
+      && warmBytes > BASE_WARM_BYTES && warmBytes <= TEMPLATE_OPERATING_BYTES_LIMIT && warmBytes <= TEMPLATE_MAX_BYTES
       && onResidualMeasure === 0 && onResidualAdvances === 0
       && on.analysis.baselineKeys.measureUnique === 0 && on.analysis.baselineKeys.advancesUnique === 0,
-    { expectedVariants: HUD_VARIANT_COUNT, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, variants: warmVariants, warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses }, entriesBudget: { baseline: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { baseline: BASE_WARM_BYTES, limit: TEMPLATE_MAX_BYTES }, residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique } });
+    { expectedVariants: HUD_VARIANT_COUNT, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, variants: warmVariants, warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses }, entriesBudget: { baseline: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { baseline: BASE_WARM_BYTES, ...bytesBudgetDetail(warmBytes) }, residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique } });
   setGate('resetRetainsEntries', warmEntries > 0 && on.analysis && Boolean(on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries > 0),
     { warmTemplateEntries: warmEntries, adapterAfterPrewarmEntries: on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries });
-  setGate('firstDeckInsertTemplateHit', Boolean(on.deckStep && on.deckStep.templateStats.hits > 0 && on.deckStep.templateStats.entries > 0 && on.deckStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.deckStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
+  setGate('firstDeckInsertTemplateHit', Boolean(on.deckStep && on.deckStep.templateStats.hits > 0 && on.deckStep.templateStats.entries > 0 && on.deckStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.deckStep.templateStats.bytes <= TEMPLATE_OPERATING_BYTES_LIMIT && on.deckStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
     { deck: on.deckStep && on.deckStep.templateStats, probe: on.deckStep && on.deckStep.probe });
-  setGate('firstBattleInsertTemplateHit', Boolean(on.battleStep && on.battleStep.templateStats.hits > 0 && on.battleStep.templateStats.entries > 0 && on.battleStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.battleStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
+  setGate('firstBattleInsertTemplateHit', Boolean(on.battleStep && on.battleStep.templateStats.hits > 0 && on.battleStep.templateStats.entries > 0 && on.battleStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.battleStep.templateStats.bytes <= TEMPLATE_OPERATING_BYTES_LIMIT && on.battleStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
     { battle: on.battleStep && on.battleStep.templateStats, probe: on.battleStep && on.battleStep.probe });
   setGate('templateStatsConsistent', statsConsistent,
     { statsTotalDelta: postDelta, probeTotalDelta: probePostDelta, traceWithTemplateFields: traceWithFields, traceHitEntries: on.traceTemplate.hitEntries, traceSumHits: on.traceTemplate.sumHits, traceSumMisses: on.traceTemplate.sumMisses });
@@ -958,11 +971,11 @@ async function main() {
       && warmVariants.total === HUD_VARIANT_COUNT && warmVariants.warmed === HUD_VARIANT_COUNT && warmVariants.skipped === 0
       && warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
       && warmEntries >= EXPECTED_WARM_ENTRIES && warmEntries <= TEMPLATE_MAX_ENTRIES
-      && warmBytes > A0_WARM_BYTES && warmBytes <= TEMPLATE_MAX_BYTES
+      && warmBytes > A0_WARM_BYTES && warmBytes <= TEMPLATE_OPERATING_BYTES_LIMIT && warmBytes <= TEMPLATE_MAX_BYTES
       && a1HitReconciled,
     { a1Class: 'battle-clock', a1ClassVariants: A1_CLOCK_VARIANT_COUNT, expectedVariants: HUD_VARIANT_COUNT, variants: warmVariants, classDemand: HUD_VARIANT_CLASSES, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, expectedWarmEntries: EXPECTED_WARM_ENTRIES,
       warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses },
-      entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a0Baseline: A0_WARM_BYTES, limit: TEMPLATE_MAX_BYTES },
+      entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a0Baseline: A0_WARM_BYTES, ...bytesBudgetDetail(warmBytes) },
       hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, deltaVsA0: { battleHits: a1Battle.hits - A0_TEMPLATE_HIT_BASELINE.battleHits, battleMisses: a1Battle.misses - A0_TEMPLATE_HIT_BASELINE.battleMisses, battleProbes: (a1Battle.hits + a1Battle.misses) - (A0_TEMPLATE_HIT_BASELINE.battleHits + A0_TEMPLATE_HIT_BASELINE.battleMisses), postHits: postDelta.hits - A0_TEMPLATE_HIT_BASELINE.postHits, postMisses: postDelta.misses - A0_TEMPLATE_HIT_BASELINE.postMisses }, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, deckProbe: { templateHits: a1DeckProbe.templateHits, templateMisses: a1DeckProbe.templateMisses, templateEntries: a1DeckProbe.templateEntries }, postPrewarmDelta: postDelta, probePostDelta, reconciled: a1HitReconciled } });
   setGate('hudTemplateFull303Warm',
     IS_FULL_TIER
@@ -970,7 +983,7 @@ async function main() {
       && warmVariants.total === HUD_VARIANT_COUNT && warmVariants.warmed === HUD_VARIANT_COUNT && warmVariants.skipped === 0
       && warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
       && warmEntries >= EXPECTED_WARM_ENTRIES && warmEntries <= TEMPLATE_MAX_ENTRIES
-      && warmBytes > A1_78_WARM_BYTES && warmBytes <= TEMPLATE_MAX_BYTES
+      && warmBytes > A1_78_WARM_BYTES && warmBytes <= TEMPLATE_OPERATING_BYTES_LIMIT && warmBytes <= TEMPLATE_MAX_BYTES
       && on.prewarm && on.prewarm.status === 'done' && on.prewarm.budgetMs === PREWARM_BUDGET_MS_FULL
       && Number(on.prewarm.elapsedMs) <= PREWARM_BUDGET_MS_FULL && on.prewarm.budgetExceeded === false
       && on.prewarm.total === 763 && on.prewarm.completed === 763
@@ -981,10 +994,13 @@ async function main() {
       && a1HitReconciled,
     { fullTier: IS_FULL_TIER, expectedVariants: FULL_TIER_VARIANT_COUNT, a1ClassVariants: A1_CLOCK_VARIANT_COUNT, variants: warmVariants, classDemand: HUD_VARIANT_CLASSES, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, expectedWarmEntries: EXPECTED_WARM_ENTRIES,
       warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses },
-      entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a1_78Baseline: A1_78_WARM_BYTES, limit: TEMPLATE_MAX_BYTES },
+      entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a1_78Baseline: A1_78_WARM_BYTES, ...bytesBudgetDetail(warmBytes) },
       prewarm: { elapsedMs: on.prewarm && on.prewarm.elapsedMs, budgetMs: on.prewarm && on.prewarm.budgetMs, budgetTier: on.prewarm && on.prewarm.budgetTier, budgetExceeded: on.prewarm && on.prewarm.budgetExceeded, total: on.prewarm && on.prewarm.total, completed: on.prewarm && on.prewarm.completed },
       residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique, v1Measure: v1ResidualMeasure, v1Advances: v1ResidualAdvances, v1Baseline },
       hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, computed: a1HitReconciled, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, postPrewarmDelta: postDelta, probePostDelta } });
+  setGate('templateBytesLayeredBudget',
+    warmBytes > A1_78_WARM_BYTES && warmBytes <= TEMPLATE_OPERATING_BYTES_LIMIT && warmBytes <= TEMPLATE_MAX_BYTES,
+    { ...bytesBudgetDetail(warmBytes), note: '50MiB=52428800 硬顶安全阀；12MiB 为完整303运营预期（实测约5.35MB）；运营量级门<=6MiB 且如实单列余量；非填充目标' });
   setGate('p3BatchedYield',
     IS_FULL_TIER && Boolean(on.prewarm)
       && Number(on.prewarm.slices) >= 50
