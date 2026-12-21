@@ -90,20 +90,120 @@ let activeOpsPrepFlags = null;
 
 // DeckOps2：每帧首次进入 layout 时把热路径开关与深剖析标志读取一次，避免每个新节点
 // 反复访问 globalThis（Window 命名属性）造成数百次慢查找；离开帧恢复旧值。
+// DeckOps6：level0 帧内热路径计数先写入小型 Float64Array，帧尾一次性回写 detail，
+// 避免每节点对 100+ 字段 detail 对象做数千次读改写；深剖析/关态保持逐次直写。
+const ACC_PREPARE_CALLS = 0;
+const ACC_STYLE_NEW_CALLS = 1;
+const ACC_STYLE_CALLS = 2;
+const ACC_STYLE_NEW_BUILDS = 3;
+const ACC_STYLE_BUILDS = 4;
+const ACC_STYLE_LAST_CHECKS = 5;
+const ACC_STYLE_LAST_HITS = 6;
+const ACC_STYLE_CONTENT_HITS = 7;
+const ACC_STYLE_PAIRS_TOTAL = 8;
+const ACC_STYLE_PAIRS_REUSED = 9;
+const ACC_STYLE_PAIRS_ENCODED = 10;
+const ACC_STYLE_ID_LOOKUPS = 11;
+const ACC_STYLE_ID_MISSES = 12;
+const ACC_EXTRA_KEY_BUILDS = 13;
+const ACC_NEW_TEXT_CALLS = 14;
+const ACC_TEXT_INLINE_BUILT = 15;
+const ACC_NEW_TEXT_CACHE_HITS = 16;
+const ACC_INTERN_CALLS = 17;
+const ACC_INTERN_CREATED = 18;
+const ACC_INTERN_TOTAL_BYTES = 19;
+const ACC_INTERN_KEY_CHARS = 20;
+const ACC_META_OVERLAY_WRITES = 21;
+const ACC_STYLE_OP_CHECKS = 22;
+const ACC_STYLE_OP_ADDED = 23;
+const ACC_TEXT_OP_CHECKS = 24;
+const ACC_TEXT_OP_ADDED = 25;
+
+function flushDeckOps6Acc(acc, detail) {
+  if (!detail || acc === null) return;
+  let v = acc[ACC_PREPARE_CALLS];
+  if (v !== 0) detail.prepareNodePayloadCalls = (detail.prepareNodePayloadCalls || 0) + v;
+  v = acc[ACC_STYLE_NEW_CALLS];
+  if (v !== 0) detail.styleSigNewCalls = (detail.styleSigNewCalls || 0) + v;
+  v = acc[ACC_STYLE_CALLS];
+  if (v !== 0) detail.styleSigCalls = (detail.styleSigCalls || 0) + v;
+  v = acc[ACC_STYLE_NEW_BUILDS];
+  if (v !== 0) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + v;
+  v = acc[ACC_STYLE_BUILDS];
+  if (v !== 0) detail.styleSigBuilds = (detail.styleSigBuilds || 0) + v;
+  v = acc[ACC_STYLE_LAST_CHECKS];
+  if (v !== 0) detail.styleSigLastHitChecks = (detail.styleSigLastHitChecks || 0) + v;
+  v = acc[ACC_STYLE_LAST_HITS];
+  if (v !== 0) detail.styleSigLastHitHits = (detail.styleSigLastHitHits || 0) + v;
+  v = acc[ACC_STYLE_CONTENT_HITS];
+  if (v !== 0) detail.styleSigContentHits = (detail.styleSigContentHits || 0) + v;
+  v = acc[ACC_STYLE_PAIRS_TOTAL];
+  if (v !== 0) detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + v;
+  v = acc[ACC_STYLE_PAIRS_REUSED];
+  if (v !== 0) detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + v;
+  v = acc[ACC_STYLE_PAIRS_ENCODED];
+  if (v !== 0) detail.styleSigPairsEncoded = (detail.styleSigPairsEncoded || 0) + v;
+  v = acc[ACC_STYLE_ID_LOOKUPS];
+  if (v !== 0) detail.styleIdLookups = (detail.styleIdLookups || 0) + v;
+  v = acc[ACC_STYLE_ID_MISSES];
+  if (v !== 0) detail.styleIdMisses = (detail.styleIdMisses || 0) + v;
+  v = acc[ACC_EXTRA_KEY_BUILDS];
+  if (v !== 0) detail.extraKeyNewBuilds = (detail.extraKeyNewBuilds || 0) + v;
+  v = acc[ACC_NEW_TEXT_CALLS];
+  if (v !== 0) detail.newTextBuildCalls = (detail.newTextBuildCalls || 0) + v;
+  v = acc[ACC_TEXT_INLINE_BUILT];
+  if (v !== 0) detail.textInlineEntriesBuilt = (detail.textInlineEntriesBuilt || 0) + v;
+  v = acc[ACC_NEW_TEXT_CACHE_HITS];
+  if (v !== 0) detail.newTextBuildCacheHits = (detail.newTextBuildCacheHits || 0) + v;
+  v = acc[ACC_INTERN_CALLS];
+  if (v !== 0) detail.internCalls = (detail.internCalls || 0) + v;
+  v = acc[ACC_INTERN_CREATED];
+  if (v !== 0) detail.internCreated = (detail.internCreated || 0) + v;
+  v = acc[ACC_INTERN_TOTAL_BYTES];
+  if (v !== 0) detail.internTotalBytes = (detail.internTotalBytes || 0) + v;
+  v = acc[ACC_INTERN_KEY_CHARS];
+  if (v !== 0) detail.internKeyChars = (detail.internKeyChars || 0) + v;
+  v = acc[ACC_META_OVERLAY_WRITES];
+  if (v !== 0) detail.metaOverlayWrites = (detail.metaOverlayWrites || 0) + v;
+  v = acc[ACC_STYLE_OP_CHECKS];
+  if (v !== 0) detail.styleOpChecks = (detail.styleOpChecks || 0) + v;
+  v = acc[ACC_STYLE_OP_ADDED];
+  if (v !== 0) detail.styleOpAdded = (detail.styleOpAdded || 0) + v;
+  v = acc[ACC_TEXT_OP_CHECKS];
+  if (v !== 0) detail.textOpChecks = (detail.textOpChecks || 0) + v;
+  v = acc[ACC_TEXT_OP_ADDED];
+  if (v !== 0) detail.textOpAdded = (detail.textOpAdded || 0) + v;
+}
+
 function captureOpsPrepFrameFlags(detail) {
   const scope = typeof globalThis !== "undefined" ? globalThis : null;
   const disabled = (name) => scope !== null && scope[name] === true;
   const bundleEncodeReuse = !disabled("__typoraDisableBundleEncodeReuse");
+  const deckOps2 = !disabled("__typoraDisableDeckOps2");
+  const deckOps3 = !disabled("__typoraDisableDeckOps3");
+  const deckOps4 = !disabled("__typoraDisableDeckOps4");
+  const deckOps5 = !disabled("__typoraDisableDeckOps5");
+  const deckOps6 = !disabled("__typoraDisableDeckOps6");
+  const newNodeStyleSigCache = !disabled("__typoraDisableNewNodeStyleSigCache");
+  const styleSigLastHit = !disabled("__typoraDisableStyleSigLastHit");
+  const newTextBundleBuildCache = bundleEncodeReuse && !disabled("__typoraDisableNewTextBundleBuildCache");
   return {
-    deckOps2: !disabled("__typoraDisableDeckOps2"),
-    deckOps3: !disabled("__typoraDisableDeckOps3"),
-    deckOps4: !disabled("__typoraDisableDeckOps4"),
-    deckOps5: !disabled("__typoraDisableDeckOps5"),
-    newNodeStyleSigCache: !disabled("__typoraDisableNewNodeStyleSigCache"),
-    styleSigLastHit: !disabled("__typoraDisableStyleSigLastHit"),
+    deckOps2,
+    deckOps3,
+    deckOps4,
+    deckOps5,
+    deckOps6,
+    byteWriterFastPath: !disabled("__typoraDisableByteWriterFastPath"),
+    byteWriterPrealloc: !disabled("__typoraDisableByteWriterPrealloc"),
+    newNodeStyleSigCache,
+    styleSigLastHit,
+    styleSigFast: deckOps2 && deckOps4 && styleSigLastHit,
     bundleEncodeReuse,
-    newTextBundleBuildCache: bundleEncodeReuse && !disabled("__typoraDisableNewTextBundleBuildCache"),
+    newTextBundleBuildCache,
     opsPrepDeep: !!(detail && detail.opsPrepDeep === true) || disabled("__typoraKernelV2OpsPrepDeep"),
+    deckOps6Acc: null,
+    deckOps6AccEligible: deckOps6 && deckOps2 && deckOps3 && deckOps4 && deckOps5
+      && bundleEncodeReuse && newTextBundleBuildCache && newNodeStyleSigCache && styleSigLastHit,
   };
 }
 
@@ -231,10 +331,12 @@ function probeBump(name) {
 }
 
 function byteWriterPreallocEnabled() {
+  if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6) return activeOpsPrepFlags.byteWriterPrealloc;
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableByteWriterPrealloc === true);
 }
 
 function byteWriterFastPathEnabled() {
+  if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6) return activeOpsPrepFlags.byteWriterFastPath;
   return !(typeof globalThis !== "undefined" && globalThis.__typoraDisableByteWriterFastPath === true);
 }
 
@@ -387,6 +489,23 @@ class ByteWriter {
     const text = String(value);
     if (this.fast) {
       const textLength = text.length;
+      // DeckOps6：短 ASCII 字符串单遍历完成校验+拷贝，避免第二遍字符扫描与长度 varint 循环。
+      if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6 && textLength < 128) {
+        let fastLen = this.len;
+        if (fastLen + 1 + textLength > this.buf.length) { this.ensure(1 + textLength); fastLen = this.len; }
+        const fastBuf = this.buf;
+        fastBuf[fastLen++] = textLength;
+        let fastIndex = 0;
+        for (; fastIndex < textLength; fastIndex += 1) {
+          const code = text.charCodeAt(fastIndex);
+          if (code >= 0x80) break;
+          fastBuf[fastLen++] = code;
+        }
+        if (fastIndex === textLength) {
+          this.len = fastLen;
+          return;
+        }
+      }
       let ascii = true;
       for (let index = 0; index < textLength; index += 1) {
         if (text.charCodeAt(index) >= 0x80) { ascii = false; break; }
@@ -1044,6 +1163,160 @@ function styleSignatureNew(source, detail, deep, deepStarted) {
     return styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKeys, null, false, true);
   }
   return styleSignatureNewMiss(source, detail, deep, deepStarted, schema, rawKeys, read.values, read.primitive, false);
+}
+
+// DeckOps6：level0 常用组合（deckOps2/4 + lastHit 全开、非 deep、detail 恒在）的样式签名热路径。
+// 去掉每调用开关三元分支、deep/detail 判定与未用计数分支；语义与 styleSignatureNew 完全一致。
+function styleSignatureNewDeckOps6Level0(source, detail, acc) {
+  const rawKeys = Object.keys(source);
+  if (acc !== null) acc[ACC_STYLE_BUILDS] += 1;
+  else detail.styleSigBuilds = (detail.styleSigBuilds || 0) + 1;
+  const orderHash = deck4StyleOrderHash(rawKeys);
+  let schema = resolveDeck4StyleOrder(orderHash, rawKeys);
+  if (schema === null) {
+    schema = resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys);
+    rememberDeck4StyleOrder(orderHash, rawKeys, schema);
+  }
+  const keys = schema.sortedKeys;
+  const keyCount = keys.length;
+  const entries = schema.entries;
+  const lastHit = schema.lastHit;
+  if (lastHit != null) {
+    if (acc !== null) acc[ACC_STYLE_LAST_CHECKS] += 1;
+    else detail.styleSigLastHitChecks = (detail.styleSigLastHitChecks || 0) + 1;
+    const stored = lastHit.values;
+    let same = true;
+    for (let index = 0; index < keyCount; index += 1) {
+      if (source[keys[index]] !== stored[index]) { same = false; break; }
+    }
+    if (same) {
+      if (acc !== null) {
+        acc[ACC_STYLE_PAIRS_TOTAL] += keyCount;
+        acc[ACC_STYLE_CONTENT_HITS] += 1;
+        acc[ACC_STYLE_PAIRS_REUSED] += keyCount;
+        acc[ACC_STYLE_LAST_HITS] += 1;
+      } else {
+        detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keyCount;
+        detail.styleSigContentHits = (detail.styleSigContentHits || 0) + 1;
+        detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + keyCount;
+        detail.styleSigLastHitHits = (detail.styleSigLastHitHits || 0) + 1;
+      }
+      return lastHit.signature;
+    }
+  }
+  const entryCount = entries.length;
+  for (let scan = 0; scan < entryCount; scan += 1) {
+    const entry = entries[entryCount - 1 - scan];
+    if (entry === lastHit) continue;
+    const stored = entry.values;
+    let same = true;
+    for (let index = 0; index < keyCount; index += 1) {
+      if (source[keys[index]] !== stored[index]) { same = false; break; }
+    }
+    if (!same) continue;
+    schema.lastHit = entry;
+    if (acc !== null) {
+      acc[ACC_STYLE_PAIRS_TOTAL] += keyCount;
+      acc[ACC_STYLE_CONTENT_HITS] += 1;
+      acc[ACC_STYLE_PAIRS_REUSED] += keyCount;
+    } else {
+      detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keyCount;
+      detail.styleSigContentHits = (detail.styleSigContentHits || 0) + 1;
+      detail.styleSigPairsReused = (detail.styleSigPairsReused || 0) + keyCount;
+    }
+    return entry.signature;
+  }
+  const read = readNewStyleValues(source, schema);
+  if (read === null) {
+    if (newStyleLastSchema === schema) newStyleLastSchema = null;
+    schema = resolveNewStyleSchemaSlow(source, rawKeys);
+    const reread = readNewStyleValues(source, schema);
+    const rereadCount = schema.sortedKeys.length;
+    if (acc !== null) {
+      acc[ACC_STYLE_PAIRS_TOTAL] += rereadCount;
+      acc[ACC_STYLE_PAIRS_ENCODED] += rereadCount;
+    } else {
+      detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + rereadCount;
+      detail.styleSigPairsEncoded = (detail.styleSigPairsEncoded || 0) + rereadCount;
+    }
+    const rereadSignature = buildNewStyleSignature(reread.values, schema);
+    if (reread.primitive) pushNewStyleEntry(schema, reread.values, rereadSignature);
+    return rereadSignature;
+  }
+  if (acc !== null) {
+    acc[ACC_STYLE_PAIRS_TOTAL] += keyCount;
+    acc[ACC_STYLE_PAIRS_ENCODED] += keyCount;
+  } else {
+    detail.styleSigPairsTotal = (detail.styleSigPairsTotal || 0) + keyCount;
+    detail.styleSigPairsEncoded = (detail.styleSigPairsEncoded || 0) + keyCount;
+  }
+  const signature = buildNewStyleSignature(read.values, schema);
+  if (read.primitive) pushNewStyleEntry(schema, read.values, signature);
+  return signature;
+}
+
+// DeckOps6：level0 累加器专用快路径（detail 计数帧尾统一回写，热路径无 detail 分支）。
+function styleSignatureNewDeckOps6Acc(source, acc) {
+  const rawKeys = Object.keys(source);
+  acc[ACC_STYLE_BUILDS] += 1;
+  const orderHash = deck4StyleOrderHash(rawKeys);
+  let schema = resolveDeck4StyleOrder(orderHash, rawKeys);
+  if (schema === null) {
+    schema = resolveRecentStyleSchema(rawKeys) || newStyleSchemaFor(source, rawKeys);
+    rememberDeck4StyleOrder(orderHash, rawKeys, schema);
+  }
+  const keys = schema.sortedKeys;
+  const keyCount = keys.length;
+  const entries = schema.entries;
+  const lastHit = schema.lastHit;
+  if (lastHit != null) {
+    acc[ACC_STYLE_LAST_CHECKS] += 1;
+    const stored = lastHit.values;
+    let same = true;
+    for (let index = 0; index < keyCount; index += 1) {
+      if (source[keys[index]] !== stored[index]) { same = false; break; }
+    }
+    if (same) {
+      acc[ACC_STYLE_PAIRS_TOTAL] += keyCount;
+      acc[ACC_STYLE_CONTENT_HITS] += 1;
+      acc[ACC_STYLE_PAIRS_REUSED] += keyCount;
+      acc[ACC_STYLE_LAST_HITS] += 1;
+      return lastHit.signature;
+    }
+  }
+  const entryCount = entries.length;
+  for (let scan = 0; scan < entryCount; scan += 1) {
+    const entry = entries[entryCount - 1 - scan];
+    if (entry === lastHit) continue;
+    const stored = entry.values;
+    let same = true;
+    for (let index = 0; index < keyCount; index += 1) {
+      if (source[keys[index]] !== stored[index]) { same = false; break; }
+    }
+    if (!same) continue;
+    schema.lastHit = entry;
+    acc[ACC_STYLE_PAIRS_TOTAL] += keyCount;
+    acc[ACC_STYLE_CONTENT_HITS] += 1;
+    acc[ACC_STYLE_PAIRS_REUSED] += keyCount;
+    return entry.signature;
+  }
+  const read = readNewStyleValues(source, schema);
+  if (read === null) {
+    if (newStyleLastSchema === schema) newStyleLastSchema = null;
+    schema = resolveNewStyleSchemaSlow(source, rawKeys);
+    const reread = readNewStyleValues(source, schema);
+    const rereadCount = schema.sortedKeys.length;
+    acc[ACC_STYLE_PAIRS_TOTAL] += rereadCount;
+    acc[ACC_STYLE_PAIRS_ENCODED] += rereadCount;
+    const rereadSignature = buildNewStyleSignature(reread.values, schema);
+    if (reread.primitive) pushNewStyleEntry(schema, reread.values, rereadSignature);
+    return rereadSignature;
+  }
+  acc[ACC_STYLE_PAIRS_TOTAL] += keyCount;
+  acc[ACC_STYLE_PAIRS_ENCODED] += keyCount;
+  const signature = buildNewStyleSignature(read.values, schema);
+  if (read.primitive) pushNewStyleEntry(schema, read.values, signature);
+  return signature;
 }
 
 // DeckOps5：existing 作用域样式签名快路径。WeakMap 命中保持基线计数；未命中时用 schema/内容缓存
@@ -2095,25 +2368,38 @@ function newElementTextBuildHash(source, defaultMetricsRev) {
   return hash >>> 0;
 }
 
+function textBuildCacheOptionsOf(entry) {
+  if (entry.options !== undefined) return entry.options;
+  const precomputed = { canonicalBytes: entry.canonicalBytes, key: entry.bundleKey };
+  entry.options = entry.fastPath
+    ? { preNormalized: true, precomputed, fastPath: true }
+    : { preNormalized: true, precomputed };
+  return entry.options;
+}
+
 function insertNewTextBuildCache(cache, order, key, bundle, bytes, bundleKey, raw, fastPath = false, textId = 0, bundleEpoch = -1) {
   let bucket = cache.get(key);
   if (bucket === undefined) {
     bucket = [];
     cache.set(key, bucket);
   }
-  const entry = {
-    key,
-    bundle,
-    raw,
-    options: fastPath
-      ? { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey }, fastPath: true }
-      : { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey } },
-    textId,
-    bundleEpoch,
-    cachedResult: textId > 0 && bytes instanceof Uint8Array && typeof bundleKey === "string"
-      ? { textId, bundleKey, bytes }
-      : null,
-  };
+  const cachedResult = textId > 0 && bytes instanceof Uint8Array && typeof bundleKey === "string"
+    ? { textId, bundleKey, bytes }
+    : null;
+  const deckOps6 = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6;
+  const entry = deckOps6
+    ? { key, bundle, raw, canonicalBytes: bytes, bundleKey, fastPath, textId, bundleEpoch, cachedResult }
+    : {
+      key,
+      bundle,
+      raw,
+      options: fastPath
+        ? { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey }, fastPath: true }
+        : { preNormalized: true, precomputed: { canonicalBytes: bytes, key: bundleKey } },
+      textId,
+      bundleEpoch,
+      cachedResult,
+    };
   bucket.push(entry);
   order.push(entry);
   if (order.length > NEW_TEXT_BUILD_CACHE_MAX) {
@@ -2127,6 +2413,204 @@ function insertNewTextBuildCache(cache, order, key, bundle, bytes, bundleKey, ra
   }
 }
 
+let DECK6_TEXT_BUNDLE_BUF = new Uint8Array(4096);
+let DECK6_TEXT_BUNDLE_VIEW = new DataView(DECK6_TEXT_BUNDLE_BUF.buffer);
+
+function deck6TextBundleMaxBytes(bundle) {
+  let need = 128;
+  need += String(bundle.text).length * 3 + 5;
+  const inline = bundle.inline;
+  if (Array.isArray(inline)) {
+    need += 6;
+    for (let index = 0; index < inline.length; index += 1) {
+      const entry = inline[index];
+      need += 112;
+      if (entry && entry.kind !== "element") {
+        if (entry.text != null) need += String(entry.text).length * 3 + 5;
+        if (Array.isArray(entry.advances)) need += 5 + entry.advances.length * 4;
+        const fl = entry.firstLine;
+        if (fl != null) {
+          need += 64;
+          if (Array.isArray(fl.advances)) need += 5 + fl.advances.length * 4;
+        }
+      }
+    }
+  }
+  return need;
+}
+
+// DeckOps6：规范化 TextBundle 直接写入模块级 scratch buffer，省去 ByteWriter 每字段方法调用/边界检查/池 reset。
+function encodeTextBundleBytesDeckOps6(bundle) {
+  const normalized = bundle || {};
+  const need = deck6TextBundleMaxBytes(normalized);
+  if (need > DECK6_TEXT_BUNDLE_BUF.length) {
+    let cap = DECK6_TEXT_BUNDLE_BUF.length;
+    while (cap < need) cap *= 2;
+    DECK6_TEXT_BUNDLE_BUF = new Uint8Array(cap);
+    DECK6_TEXT_BUNDLE_VIEW = new DataView(DECK6_TEXT_BUNDLE_BUF.buffer);
+  }
+  const buf = DECK6_TEXT_BUNDLE_BUF;
+  const view = DECK6_TEXT_BUNDLE_VIEW;
+  let pos = 0;
+  {
+    const text = String(normalized.text);
+    const textLength = text.length;
+    let ascii = true;
+    for (let index = 0; index < textLength; index += 1) {
+      if (text.charCodeAt(index) >= 0x80) { ascii = false; break; }
+    }
+    if (ascii) {
+      let n = textLength;
+      while (n >= 128) { buf[pos++] = (n & 0x7F) | 0x80; n >>>= 7; }
+      buf[pos++] = n;
+      for (let index = 0; index < textLength; index += 1) buf[pos++] = text.charCodeAt(index);
+    } else {
+      const encoded = textEncoder.encode(text);
+      let n = encoded.length;
+      while (n >= 128) { buf[pos++] = (n & 0x7F) | 0x80; n >>>= 7; }
+      buf[pos++] = n;
+      buf.set(encoded, pos);
+      pos += encoded.length;
+    }
+  }
+  const inline = normalized.inline;
+  if (inline == null) {
+    buf[pos++] = 0;
+  } else {
+    buf[pos++] = 1;
+    let inlineCount = inline.length;
+    while (inlineCount >= 128) { buf[pos++] = (inlineCount & 0x7F) | 0x80; inlineCount >>>= 7; }
+    buf[pos++] = inlineCount;
+    for (let entryIndex = 0; entryIndex < inline.length; entryIndex += 1) {
+      const entry = inline[entryIndex];
+      if (entry.kind === "element") {
+        buf[pos++] = 1;
+        let nodeId = Number(entry.nodeId);
+        while (nodeId >= 128) { buf[pos++] = (nodeId & 0x7F) | 0x80; nodeId >>>= 7; }
+        buf[pos++] = nodeId;
+        continue;
+      }
+      buf[pos++] = 0;
+      view.setFloat32(pos, entry.width, true); pos += 4;
+      view.setFloat32(pos, entry.ascent, true); pos += 4;
+      view.setFloat32(pos, entry.descent, true); pos += 4;
+      if (entry.normalLineHeight == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, entry.normalLineHeight, true); pos += 4; }
+      if (entry.trimWidth == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, entry.trimWidth, true); pos += 4; }
+      view.setFloat32(pos, entry.strutAscent, true); pos += 4;
+      const rawText = entry.text;
+      if (rawText == null) {
+        buf[pos++] = 0;
+      } else {
+        buf[pos++] = 1;
+        const inlineText = String(rawText);
+        const inlineLength = inlineText.length;
+        let ascii = true;
+        for (let index = 0; index < inlineLength; index += 1) {
+          if (inlineText.charCodeAt(index) >= 0x80) { ascii = false; break; }
+        }
+        if (ascii) {
+          let n = inlineLength;
+          while (n >= 128) { buf[pos++] = (n & 0x7F) | 0x80; n >>>= 7; }
+          buf[pos++] = n;
+          for (let index = 0; index < inlineLength; index += 1) buf[pos++] = inlineText.charCodeAt(index);
+        } else {
+          const encoded = textEncoder.encode(inlineText);
+          let n = encoded.length;
+          while (n >= 128) { buf[pos++] = (n & 0x7F) | 0x80; n >>>= 7; }
+          buf[pos++] = n;
+          buf.set(encoded, pos);
+          pos += encoded.length;
+        }
+      }
+      if (entry.textOffset == null) {
+        buf[pos++] = 0;
+      } else {
+        buf[pos++] = 1;
+        let n = Number(entry.textOffset);
+        while (n >= 128) { buf[pos++] = (n & 0x7F) | 0x80; n >>>= 7; }
+        buf[pos++] = n;
+      }
+      const advances = entry.advances;
+      if (!Array.isArray(advances)) {
+        buf[pos++] = 0;
+      } else {
+        buf[pos++] = 1;
+        let count = advances.length;
+        while (count >= 128) { buf[pos++] = (count & 0x7F) | 0x80; count >>>= 7; }
+        buf[pos++] = count;
+        for (let advanceIndex = 0; advanceIndex < advances.length; advanceIndex += 1) {
+          view.setFloat32(pos, advances[advanceIndex], true);
+          pos += 4;
+        }
+      }
+      view.setFloat32(pos, entry.lineAscent, true); pos += 4;
+      view.setFloat32(pos, entry.lineBoxHeight, true); pos += 4;
+      buf[pos++] = entry.advanceOnly ? 1 : 0;
+      if (entry.naturalLineHeight == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, entry.naturalLineHeight, true); pos += 4; }
+      const firstLine = entry.firstLine;
+      if (firstLine == null) {
+        buf[pos++] = 0;
+      } else {
+        buf[pos++] = 1;
+        view.setFloat32(pos, firstLine.width, true); pos += 4;
+        view.setFloat32(pos, firstLine.ascent, true); pos += 4;
+        view.setFloat32(pos, firstLine.descent, true); pos += 4;
+        if (firstLine.normalLineHeight == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, firstLine.normalLineHeight, true); pos += 4; }
+        if (firstLine.trimWidth == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, firstLine.trimWidth, true); pos += 4; }
+        view.setFloat32(pos, firstLine.strutAscent, true); pos += 4;
+        if (firstLine.naturalLineHeight == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, firstLine.naturalLineHeight, true); pos += 4; }
+        view.setFloat32(pos, firstLine.lineAscent, true); pos += 4;
+        view.setFloat32(pos, firstLine.lineBoxHeight, true); pos += 4;
+        const firstAdvances = firstLine.advances;
+        if (!Array.isArray(firstAdvances)) {
+          buf[pos++] = 0;
+        } else {
+          buf[pos++] = 1;
+          let count = firstAdvances.length;
+          while (count >= 128) { buf[pos++] = (count & 0x7F) | 0x80; count >>>= 7; }
+          buf[pos++] = count;
+          for (let advanceIndex = 0; advanceIndex < firstAdvances.length; advanceIndex += 1) {
+            view.setFloat32(pos, firstAdvances[advanceIndex], true);
+            pos += 4;
+          }
+        }
+      }
+    }
+  }
+  const textMetrics = normalized.textMetrics;
+  if (textMetrics == null) {
+    buf[pos++] = 0;
+  } else {
+    buf[pos++] = 1;
+    view.setFloat32(pos, textMetrics.width, true); pos += 4;
+    view.setFloat32(pos, textMetrics.ascent, true); pos += 4;
+    view.setFloat32(pos, textMetrics.descent, true); pos += 4;
+    if (textMetrics.normalLineHeight == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, textMetrics.normalLineHeight, true); pos += 4; }
+    view.setFloat32(pos, textMetrics.xHeight, true); pos += 4;
+    view.setFloat32(pos, textMetrics.strutAscent, true); pos += 4;
+    view.setFloat32(pos, textMetrics.lineAscent, true); pos += 4;
+    view.setFloat32(pos, textMetrics.lineBoxHeight, true); pos += 4;
+  }
+  const fontMetrics = normalized.fontMetrics;
+  if (fontMetrics == null) {
+    buf[pos++] = 0;
+  } else {
+    buf[pos++] = 1;
+    view.setFloat32(pos, fontMetrics.ascent, true); pos += 4;
+    view.setFloat32(pos, fontMetrics.descent, true); pos += 4;
+    view.setFloat32(pos, fontMetrics.strutAscent, true); pos += 4;
+    if (fontMetrics.normalLineHeight == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, fontMetrics.normalLineHeight, true); pos += 4; }
+    view.setFloat32(pos, fontMetrics.lineAscent, true); pos += 4;
+    view.setFloat32(pos, fontMetrics.lineBoxHeight, true); pos += 4;
+    if (fontMetrics.primaryNormalLineHeight == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, fontMetrics.primaryNormalLineHeight, true); pos += 4; }
+    if (fontMetrics.primaryLineAscent == null) { buf[pos++] = 0; } else { buf[pos++] = 1; view.setFloat32(pos, fontMetrics.primaryLineAscent, true); pos += 4; }
+  }
+  view.setUint32(pos, uintOf(normalized.metricsRev != null ? normalized.metricsRev : 0) >>> 0, true);
+  pos += 4;
+  if (pos > buf.length) throw new Error("[typora-kernel-v2] text bundle scratch overflow");
+  return buf.slice(0, pos);
+}
+
 const TEXT_BUNDLE_WRITER_POOL = [];
 
 /**
@@ -2138,15 +2622,27 @@ export function encodeTextBundleBytes(bundle, preNormalized = false) {
   const deep = detail !== null && opsPrepDeepActive(detail);
   const started = deep ? now() : 0;
   const normalized = preNormalized === true ? bundle : normalizeTextBundleForWire(bundle);
-  const pooled = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps4 === true;
+  const frameFlags = activeOpsPrepFlags;
+  const ops6 = frameFlags !== null && frameFlags.deckOps6 === true;
+  if (ops6) {
+    const fastBytes = encodeTextBundleBytesDeckOps6(normalized);
+    if (deep) {
+      detail.opsPrepInternEncodeCalls = (detail.opsPrepInternEncodeCalls || 0) + 1;
+      detail.opsPrepInternEncodeBytes = (detail.opsPrepInternEncodeBytes || 0) + fastBytes.length;
+      detail.opsPrepInternEncodeMs = (detail.opsPrepInternEncodeMs || 0) + (now() - started);
+    }
+    return fastBytes;
+  }
+  const pooled = frameFlags !== null && frameFlags.deckOps4 === true;
   const w = pooled ? (TEXT_BUNDLE_WRITER_POOL.pop() || new ByteWriter(512)) : new ByteWriter();
+  if (ops6) { w.len = 0; w.fast = frameFlags.byteWriterFastPath; }
   let bytes;
   try {
     encodeTextBundle(w, normalized);
     bytes = w.finish();
   } finally {
     if (pooled) {
-      w.reset(512);
+      if (ops6) { w.len = 0; w.fast = frameFlags.byteWriterFastPath; } else w.reset(512);
       if (TEXT_BUNDLE_WRITER_POOL.length < 4) TEXT_BUNDLE_WRITER_POOL.push(w);
     }
   }
@@ -2411,6 +2907,7 @@ function styleEncodeCacheEnabled() {
 // 与 styleSignature 缓存同口径按 style 对象缓存，但编码前逐键逐值 Object.is 校验；
 // 原地 mutate（改值/增删键）会使缓存失效并重算，typed/legacy 开关仅在编码时读取。
 const STYLE_RECORD_META = new WeakMap();
+const STYLE_RECORD_META_TRUSTED = new WeakMap();
 const STYLE_RECORD_META_BY_SIG = new Map();
 const STYLE_RECORD_META_BY_SIG_MAX = 256;
 
@@ -2508,6 +3005,7 @@ function primeStyleRecordMeta(style, styleSig, detail, trusted = false) {
   }
   if (!trusted && !sameStyleRecordMeta(style, descriptor.meta)) return;
   STYLE_RECORD_META.set(style, descriptor.meta);
+  if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6) STYLE_RECORD_META_TRUSTED.set(style, activeOpsPrepFlags);
 }
 
 function writeStyleKeyCached(w, bytes) {
@@ -2517,7 +3015,8 @@ function writeStyleKeyCached(w, bytes) {
 
 function getStyleRecordMeta(source, detail) {
   const cached = STYLE_RECORD_META.get(source);
-  if (cached !== undefined && sameStyleRecordMeta(source, cached)) {
+  if (cached !== undefined && ((activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6
+    && STYLE_RECORD_META_TRUSTED.get(source) === activeOpsPrepFlags) || sameStyleRecordMeta(source, cached))) {
     if (detail) detail.styleEncodeMetaHits = (detail.styleEncodeMetaHits || 0) + 1;
     return cached;
   }
@@ -3162,8 +3661,124 @@ function decodeOutputLines(r) {
   return lines;
 }
 
+const DECK6_VARINT_MULT = [1, 128, 16384, 2097152, 268435456];
+
+// DeckOps6：输出帧解码热路径改为局部 data/view/pos 与内联 varint，减少 ByteReader 方法调用与边界重查。
+function decodeOutputBoxesDeckOps6(r, full) {
+  const data = r.data;
+  const len = data.length;
+  let pos = r.pos;
+  let boxCount = 0;
+  for (let index = 0; ; index += 1) {
+    if (index === 5) throw new Error("unterminated varint");
+    if (pos >= len) throw new Error("truncated");
+    const byte = data[pos++];
+    if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+    boxCount += (byte & 0x7F) * DECK6_VARINT_MULT[index];
+    if ((byte & 0x80) === 0) break;
+  }
+  if (boxCount > 1000000) throw new Error("box count too large");
+  const boxes = new Array(boxCount);
+  const view = r.view;
+  for (let boxIndex = 0; boxIndex < boxCount; boxIndex += 1) {
+    let id = 0;
+    for (let index = 0; ; index += 1) {
+      if (index === 5) throw new Error("unterminated varint");
+      if (pos >= len) throw new Error("truncated");
+      const byte = data[pos++];
+      if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+      id += (byte & 0x7F) * DECK6_VARINT_MULT[index];
+      if ((byte & 0x80) === 0) break;
+    }
+    if (pos >= len) throw new Error("truncated");
+    const boxFlags = data[pos++];
+    if (boxFlags & ~3) throw new Error("bad box flags");
+    if (full ? boxFlags !== 3 : boxFlags === 0) throw new Error("bad box flags");
+    if (pos + 32 > len) throw new Error("truncated");
+    const rect = [view.getFloat32(pos, true), view.getFloat32(pos + 4, true), view.getFloat32(pos + 8, true), view.getFloat32(pos + 12, true)];
+    const content = [view.getFloat32(pos + 16, true), view.getFloat32(pos + 20, true), view.getFloat32(pos + 24, true), view.getFloat32(pos + 28, true)];
+    pos += 32;
+    boxes[boxIndex] = { id, flags: boxFlags, rect, content };
+  }
+  r.pos = pos;
+  return boxes;
+}
+
+function decodeOutputLinesDeckOps6(r) {
+  const data = r.data;
+  const len = data.length;
+  let pos = r.pos;
+  const view = r.view;
+  let lineCount = 0;
+  for (let index = 0; ; index += 1) {
+    if (index === 5) throw new Error("unterminated varint");
+    if (pos >= len) throw new Error("truncated");
+    const byte = data[pos++];
+    if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+    lineCount += (byte & 0x7F) * DECK6_VARINT_MULT[index];
+    if ((byte & 0x80) === 0) break;
+  }
+  if (lineCount > 1000000) throw new Error("line entry count too large");
+  const lines = new Array(lineCount);
+  for (let lineIndex = 0; lineIndex < lineCount; lineIndex += 1) {
+    let id = 0;
+    for (let index = 0; ; index += 1) {
+      if (index === 5) throw new Error("unterminated varint");
+      if (pos >= len) throw new Error("truncated");
+      const byte = data[pos++];
+      if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+      id += (byte & 0x7F) * DECK6_VARINT_MULT[index];
+      if ((byte & 0x80) === 0) break;
+    }
+    if (pos + 4 > len) throw new Error("truncated");
+    const rev = (data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)) >>> 0;
+    pos += 4;
+    let count = 0;
+    for (let index = 0; ; index += 1) {
+      if (index === 5) throw new Error("unterminated varint");
+      if (pos >= len) throw new Error("truncated");
+      const byte = data[pos++];
+      if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+      count += (byte & 0x7F) * DECK6_VARINT_MULT[index];
+      if ((byte & 0x80) === 0) break;
+    }
+    if (count > 1000000) throw new Error("line count too large");
+    const items = new Array(count);
+    for (let item = 0; item < count; item += 1) {
+      let start = 0;
+      for (let index = 0; ; index += 1) {
+        if (index === 5) throw new Error("unterminated varint");
+        if (pos >= len) throw new Error("truncated");
+        const byte = data[pos++];
+        if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+        start += (byte & 0x7F) * DECK6_VARINT_MULT[index];
+        if ((byte & 0x80) === 0) break;
+      }
+      let end = 0;
+      for (let index = 0; ; index += 1) {
+        if (index === 5) throw new Error("unterminated varint");
+        if (pos >= len) throw new Error("truncated");
+        const byte = data[pos++];
+        if (index === 4 && byte > 0x0F) throw new Error("varint too large");
+        end += (byte & 0x7F) * DECK6_VARINT_MULT[index];
+        if ((byte & 0x80) === 0) break;
+      }
+      if (pos + 12 > len) throw new Error("truncated");
+      const x = view.getFloat32(pos, true);
+      const width = view.getFloat32(pos + 4, true);
+      const baseline = view.getFloat32(pos + 8, true);
+      pos += 12;
+      items[item] = { start, end, x, width, baseline };
+    }
+    lines[lineIndex] = { id, rev, lines: items };
+  }
+  r.pos = pos;
+  return lines;
+}
+
 function decodeOutputFrame(bytes) {
   const r = new ByteReader(bytes);
+  const ops6 = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6;
   const magic = r.take(4);
   if (magic[0] !== LKO2_MAGIC[0] || magic[1] !== LKO2_MAGIC[1] || magic[2] !== LKO2_MAGIC[2] || magic[3] !== LKO2_MAGIC[3]) {
     throw new Error("bad output magic");
@@ -3189,14 +3804,14 @@ function decodeOutputFrame(bytes) {
   let boxes = [];
   let lines = [];
   if (full) {
-    boxes = decodeOutputBoxes(r, true);
-    lines = decodeOutputLines(r);
+    boxes = ops6 ? decodeOutputBoxesDeckOps6(r, true) : decodeOutputBoxes(r, true);
+    lines = ops6 ? decodeOutputLinesDeckOps6(r) : decodeOutputLines(r);
   } else {
     const removedCount = r.varint();
     if (removedCount > 1000000) throw new Error("removed count too large");
     for (let index = 0; index < removedCount; index += 1) removedIds.push(r.varint());
-    boxes = decodeOutputBoxes(r, false);
-    lines = decodeOutputLines(r);
+    boxes = ops6 ? decodeOutputBoxesDeckOps6(r, false) : decodeOutputBoxes(r, false);
+    lines = ops6 ? decodeOutputLinesDeckOps6(r) : decodeOutputLines(r);
   }
   if (r.remaining() !== 0) throw new Error("trailing output bytes");
   return { status, frameId, flags, stats, boxes, lines, removedIds };
@@ -3584,11 +4199,19 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function getOrCreateStyleId(tree, style, styleSig, detail = null) {
-    if (detail) detail.styleIdLookups = (detail.styleIdLookups || 0) + 1;
+    const frameFlags = activeOpsPrepFlags;
+    const deckOps6Acc = frameFlags !== null ? frameFlags.deckOps6Acc : null;
+    if (detail) {
+      if (deckOps6Acc !== null) deckOps6Acc[ACC_STYLE_ID_LOOKUPS] += 1;
+      else detail.styleIdLookups = (detail.styleIdLookups || 0) + 1;
+    }
     const key = styleSig !== undefined ? styleSig : styleSignature(style, detail);
     let id = tree.styles.get(key);
     if (id === undefined) {
-      if (detail) detail.styleIdMisses = (detail.styleIdMisses || 0) + 1;
+      if (detail) {
+        if (deckOps6Acc !== null) deckOps6Acc[ACC_STYLE_ID_MISSES] += 1;
+        else detail.styleIdMisses = (detail.styleIdMisses || 0) + 1;
+      }
       id = tree.nextStyleId++;
       tree.styles.set(key, id);
       const storedStyle = style || {};
@@ -3600,6 +4223,7 @@ export function createWasmKernel(api, options = {}) {
 
   function getOrCreateTextId(tree, bundle, detail = null, scope = "", presetOptions = null, skipNormalizedCache = false, cachedEntry = null) {
     const frameFlags = activeOpsPrepFlags;
+    const deckOps6Acc = frameFlags !== null ? frameFlags.deckOps6Acc : null;
     const deep = detail ? (frameFlags !== null ? frameFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
     if (textRegistry && typeof textRegistry.internBundle === "function") {
       const started = deep ? now() : 0;
@@ -3622,9 +4246,15 @@ export function createWasmKernel(api, options = {}) {
             tree.textById.set(cachedId, bundle);
           }
           if (detail) {
-            detail.internCalls = (detail.internCalls || 0) + 1;
-            detail.internTotalBytes = (detail.internTotalBytes || 0) + cachedBytes.byteLength;
-            detail.internKeyChars = (detail.internKeyChars || 0) + cachedKey.length;
+            if (deckOps6Acc !== null) {
+              deckOps6Acc[ACC_INTERN_CALLS] += 1;
+              deckOps6Acc[ACC_INTERN_TOTAL_BYTES] += cachedBytes.byteLength;
+              deckOps6Acc[ACC_INTERN_KEY_CHARS] += cachedKey.length;
+            } else {
+              detail.internCalls = (detail.internCalls || 0) + 1;
+              detail.internTotalBytes = (detail.internTotalBytes || 0) + cachedBytes.byteLength;
+              detail.internKeyChars = (detail.internKeyChars || 0) + cachedKey.length;
+            }
           }
           if (deep) {
             const elapsed = now() - started;
@@ -3703,10 +4333,17 @@ export function createWasmKernel(api, options = {}) {
         tree.textById.set(id, bundle);
       }
       if (detail) {
-        detail.internCalls = (detail.internCalls || 0) + 1;
-        if (interned && interned.created === true) detail.internCreated = (detail.internCreated || 0) + 1;
-        if (bytes) detail.internTotalBytes = (detail.internTotalBytes || 0) + bytes.byteLength;
-        if (typeof key === "string") detail.internKeyChars = (detail.internKeyChars || 0) + key.length;
+        if (deckOps6Acc !== null) {
+          deckOps6Acc[ACC_INTERN_CALLS] += 1;
+          if (interned && interned.created === true) deckOps6Acc[ACC_INTERN_CREATED] += 1;
+          if (bytes) deckOps6Acc[ACC_INTERN_TOTAL_BYTES] += bytes.byteLength;
+          if (typeof key === "string") deckOps6Acc[ACC_INTERN_KEY_CHARS] += key.length;
+        } else {
+          detail.internCalls = (detail.internCalls || 0) + 1;
+          if (interned && interned.created === true) detail.internCreated = (detail.internCreated || 0) + 1;
+          if (bytes) detail.internTotalBytes = (detail.internTotalBytes || 0) + bytes.byteLength;
+          if (typeof key === "string") detail.internKeyChars = (detail.internKeyChars || 0) + key.length;
+        }
       }
       if (deep) {
         const encodeDelta = (detail.opsPrepInternEncodeMs || 0) - encodeBefore;
@@ -3733,37 +4370,250 @@ export function createWasmKernel(api, options = {}) {
     return id;
   }
 
+  const deckOps6PreparedScratch = { record: null, meta: null, bytes: null };
+
+  // DeckOps6：默认 level0 组合（deckOps2-6/缓存/累加器全开、非 deep）的新节点准备快路径；
+  // 去掉逐节点开关/深剖析/detail 分支，直接写帧累加器并复用结果对象。
+  function prepareNodePayloadDeckOps6Acc(tree, node, detail, knownParentId, frameMetricsRev, knownId, acc) {
+    acc[ACC_PREPARE_CALLS] += 1;
+    const id = knownId !== undefined ? knownId : tree.pathToId.get(node.path);
+    if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
+    const nodeStyle = node.style || {};
+    const styleRef = styleInputRefOf(node.style);
+    let styleSig;
+    if (!styleRef) {
+      styleSig = EMPTY_STYLE_SIGNATURE;
+    } else {
+      acc[ACC_STYLE_NEW_CALLS] += 1;
+      acc[ACC_STYLE_CALLS] += 1;
+      styleSig = styleSignatureNewDeckOps6Acc(styleRef, acc);
+      acc[ACC_STYLE_NEW_BUILDS] += 1;
+    }
+    acc[ACC_STYLE_ID_LOOKUPS] += 1;
+    let styleId = tree.styles.get(styleSig);
+    if (styleId === undefined) {
+      acc[ACC_STYLE_ID_MISSES] += 1;
+      styleId = tree.nextStyleId++;
+      tree.styles.set(styleSig, styleId);
+      const storedStyle = nodeStyle || {};
+      tree.styleById.set(styleId, storedStyle);
+      primeStyleRecordMeta(storedStyle, styleSig, detail, true);
+    }
+    const extraParts = extraKeyPartsForNewNodeDeckOps3(node, detail);
+    acc[ACC_EXTRA_KEY_BUILDS] += 1;
+    let firstLine = null;
+    if (node.firstLine) {
+      const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {}, extraParts.firstStyleSig, detail);
+      firstLine = {
+        styleId: firstStyleId,
+        fontMetrics: extraParts.firstFontMetrics,
+      };
+    }
+    const defaultMetricsRev = frameMetricsRev !== undefined ? frameMetricsRev : currentMetricsRev();
+    let bundle;
+    let interned;
+    let buildCacheEntry = null;
+    let elementBuildHash = null;
+    let elementCacheAllowed = false;
+    const buildCacheKey = newTextBuildCacheHash(node, defaultMetricsRev);
+    if (buildCacheKey !== null) {
+      buildCacheEntry = lookupNewTextBuildCache(newTextBuildCache, buildCacheKey, node, defaultMetricsRev, true);
+    } else {
+      const nodeInline = node.inline;
+      elementCacheAllowed = true;
+      for (let index = 0; index < nodeInline.length; index += 1) {
+        const entry = nodeInline[index];
+        if (entry && entry.type === "element") {
+          if (!tree.meta.has(entry.path)) { elementCacheAllowed = false; break; }
+        }
+      }
+      if (elementCacheAllowed) {
+        elementBuildHash = newElementTextBuildHash(node, defaultMetricsRev);
+        if (elementBuildHash !== null) {
+          buildCacheEntry = lookupElementTextBuildCache(elementTextBuildCache, elementBuildHash, node, defaultMetricsRev, tree.pathToId);
+        }
+      }
+    }
+    if (buildCacheEntry !== null) {
+      bundle = buildCacheEntry.bundle;
+      const inlineLen = Array.isArray(node && node.inline) ? node.inline.length : 0;
+      acc[ACC_NEW_TEXT_CALLS] += 1;
+      acc[ACC_TEXT_INLINE_BUILT] += inlineLen;
+      acc[ACC_NEW_TEXT_CACHE_HITS] += 1;
+      let reusedFast = false;
+      if (registryFastTouch && buildCacheEntry.cachedResult !== null && buildCacheEntry.textId > 0) {
+        if (textRegistry.touchBundleByIdAtEpoch(buildCacheEntry.textId, buildCacheEntry.bundleEpoch)) {
+          const cachedResult = buildCacheEntry.cachedResult;
+          const cachedBytes = cachedResult.bytes;
+          const cachedKey = cachedResult.bundleKey;
+          if (cachedBytes instanceof Uint8Array && typeof cachedKey === "string") {
+            const cachedId = buildCacheEntry.textId;
+            tree.textById.set(cachedId, bundle);
+            acc[ACC_INTERN_CALLS] += 1;
+            acc[ACC_INTERN_TOTAL_BYTES] += cachedBytes.byteLength;
+            acc[ACC_INTERN_KEY_CHARS] += cachedKey.length;
+            interned = cachedResult;
+            reusedFast = true;
+          }
+        }
+      }
+      if (!reusedFast) {
+        interned = getOrCreateTextId(tree, bundle, detail, "new", textBuildCacheOptionsOf(buildCacheEntry), false, buildCacheEntry);
+      }
+    } else {
+      let rawSnapshot = null;
+      if (buildCacheKey !== null) {
+        rawSnapshot = snapshotNewTextRawSourceDirect(node, defaultMetricsRev);
+      } else if (elementCacheAllowed && elementBuildHash !== null) {
+        rawSnapshot = snapshotElementRawSourceDirect(node, defaultMetricsRev, tree.pathToId);
+      }
+      let resolveNodeId = null;
+      if (buildCacheKey === null) resolveNodeId = (path) => resolveInlineId(tree, path);
+      bundle = buildTextBundle(node, resolveNodeId, defaultMetricsRev, detail, "new");
+      const skipNormalizedCache = buildCacheKey !== null ? rawSnapshot !== null : (!elementCacheAllowed || rawSnapshot !== null);
+      if (buildCacheKey !== null && rawSnapshot !== null) {
+        const registryInterned = textRegistry.internBundle(bundle, PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS_DECK3);
+        const fastId = registryInterned && Number.isInteger(registryInterned.textId) ? registryInterned.textId : 0;
+        if (fastId <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
+        const fastKey = registryInterned && registryInterned.key != null
+          ? registryInterned.key
+          : (registryInterned && registryInterned.canonicalBytes ? String(registryInterned.canonicalBytes.length) : JSON.stringify(bundle));
+        const fastBytes = registryInterned && registryInterned.canonicalBytes instanceof Uint8Array ? registryInterned.canonicalBytes : null;
+        tree.textById.set(fastId, bundle);
+        acc[ACC_INTERN_CALLS] += 1;
+        if (registryInterned && registryInterned.created === true) acc[ACC_INTERN_CREATED] += 1;
+        if (fastBytes) acc[ACC_INTERN_TOTAL_BYTES] += fastBytes.byteLength;
+        if (typeof fastKey === "string") acc[ACC_INTERN_KEY_CHARS] += fastKey.length;
+        interned = { textId: fastId, bundleKey: fastKey, bytes: fastBytes };
+      } else {
+        interned = getOrCreateTextId(tree, bundle, detail, "new", null, skipNormalizedCache);
+      }
+      if (rawSnapshot !== null && interned && interned.bytes instanceof Uint8Array && typeof interned.bundleKey === "string") {
+        const bundleEpoch = typeof textRegistry.getBundleEpoch === "function" ? textRegistry.getBundleEpoch() : -1;
+        if (buildCacheKey !== null) {
+          insertNewTextBuildCache(newTextBuildCache, newTextBuildCacheOrder, buildCacheKey, bundle, interned.bytes, interned.bundleKey, rawSnapshot, true, interned.textId, bundleEpoch);
+        } else if (elementBuildHash !== null) {
+          insertNewTextBuildCache(elementTextBuildCache, elementTextBuildCacheOrder, elementBuildHash, bundle, interned.bytes, interned.bundleKey, rawSnapshot, true, interned.textId, bundleEpoch);
+        }
+      }
+    }
+    const textId = interned.textId;
+    const bundleKey = interned.bundleKey;
+    const parentId = knownParentId !== undefined
+      ? knownParentId
+      : (node.parent == null ? ROOT_SENTINEL : tree.pathToId.get(node.parent));
+    if (node.parent != null && parentId === undefined) {
+      throw invariantError("state_invariant", "missing parent node id for " + String(node.parent));
+    }
+    const record = {
+      id,
+      parentId,
+      order: intOf(node.orderIndex == null ? 0 : node.orderIndex),
+      styleId,
+      textId,
+      tag: extraParts.tag,
+      colSpan: extraParts.colSpan,
+      rowSpan: extraParts.rowSpan,
+      intrinsic: extraParts.intrinsicRecord,
+      transformContainingBlock: extraParts.tcb === 1,
+      firstLine,
+    };
+    const meta = {
+      styleId,
+      styleSig,
+      styleRef,
+      bundleId: textId,
+      bundleKey,
+      extraTag: extraParts.tag,
+      extraColSpan: extraParts.colSpan,
+      extraRowSpan: extraParts.rowSpan,
+      extraTcb: extraParts.tcb,
+      extraIntrinsic0: extraParts.intrinsic0,
+      extraIntrinsic1: extraParts.intrinsic1,
+      extraFirstPresent: extraParts.firstPresent,
+      extraFirstStyleRef: extraParts.firstStyleRef,
+      extraFirstStyleSig: extraParts.firstStyleSig,
+      extraFirstFontMetrics: extraParts.firstFontMetrics,
+      order: record.order,
+      parentPath: node.parent == null ? null : node.parent,
+    };
+    const prepared = deckOps6PreparedScratch;
+    prepared.record = record;
+    prepared.meta = meta;
+    prepared.bytes = interned.bytes;
+    return prepared;
+  }
+
   function prepareNodePayload(tree, node, detail = null, knownParentId = undefined, frameMetricsRev = undefined, knownId = undefined) {
     const frameFlags = activeOpsPrepFlags;
+    const deckOps6Acc = frameFlags !== null ? frameFlags.deckOps6Acc : null;
+    if (deckOps6Acc !== null) {
+      return prepareNodePayloadDeckOps6Acc(tree, node, detail, knownParentId, frameMetricsRev, knownId, deckOps6Acc);
+    }
     const deep = detail ? (frameFlags !== null ? frameFlags.opsPrepDeep : opsPrepDeepActive(detail)) : false;
     const deckOps2 = frameFlags !== null ? frameFlags.deckOps2 : deckOps2Enabled();
     const deckOps3 = frameFlags !== null ? frameFlags.deckOps3 : deckOps3Enabled();
     const deckOps4 = frameFlags !== null ? frameFlags.deckOps4 : deckOps4Enabled();
-    if (detail) detail.prepareNodePayloadCalls = (detail.prepareNodePayloadCalls || 0) + 1;
+    if (detail) {
+      if (deckOps6Acc !== null) deckOps6Acc[ACC_PREPARE_CALLS] += 1;
+      else detail.prepareNodePayloadCalls = (detail.prepareNodePayloadCalls || 0) + 1;
+    }
     const id = knownId !== undefined ? knownId : tree.pathToId.get(node.path);
     if (id === undefined) throw invariantError("state_invariant", "missing node id for " + String(node.path));
     const nodeStyle = node.style || {};
     const styleRef = styleInputRefOf(node.style);
     const styleBuildsBefore = detail ? (detail.styleSigBuilds || 0) : 0;
-    if (detail && styleRef) detail.styleSigNewCalls = (detail.styleSigNewCalls || 0) + 1;
+    if (detail && styleRef) {
+      if (deckOps6Acc !== null) deckOps6Acc[ACC_STYLE_NEW_CALLS] += 1;
+      else detail.styleSigNewCalls = (detail.styleSigNewCalls || 0) + 1;
+    }
     let styleSig;
     if (!styleRef) {
       styleSig = EMPTY_STYLE_SIGNATURE;
     } else if (deckOps4 && frameFlags !== null && frameFlags.newNodeStyleSigCache) {
       const sigStarted = deep ? now() : 0;
-      if (detail) detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
-      styleSig = styleSignatureNew(styleRef, detail, deep, sigStarted);
-      if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + 1;
+      if (detail) {
+        if (deckOps6Acc !== null) deckOps6Acc[ACC_STYLE_CALLS] += 1;
+        else detail.styleSigCalls = (detail.styleSigCalls || 0) + 1;
+      }
+      if (!deep && detail !== null && frameFlags.deckOps6 && frameFlags.styleSigFast) {
+        styleSig = deckOps6Acc !== null
+          ? styleSignatureNewDeckOps6Acc(styleRef, deckOps6Acc)
+          : styleSignatureNewDeckOps6Level0(styleRef, detail, null);
+      } else {
+        styleSig = styleSignatureNew(styleRef, detail, deep, sigStarted);
+      }
+      if (detail) {
+        if (deckOps6Acc !== null) deckOps6Acc[ACC_STYLE_NEW_BUILDS] += 1;
+        else detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + 1;
+      }
     } else {
       styleSig = styleSignature(styleRef, detail, "new");
       if (detail) detail.styleSigNewBuilds = (detail.styleSigNewBuilds || 0) + ((detail.styleSigBuilds || 0) - styleBuildsBefore);
     }
-    const styleId = getOrCreateStyleId(tree, nodeStyle, styleSig, detail);
+    let styleId;
+    if (deckOps6Acc !== null) {
+      deckOps6Acc[ACC_STYLE_ID_LOOKUPS] += 1;
+      styleId = tree.styles.get(styleSig);
+      if (styleId === undefined) {
+        deckOps6Acc[ACC_STYLE_ID_MISSES] += 1;
+        styleId = tree.nextStyleId++;
+        tree.styles.set(styleSig, styleId);
+        const storedStyle = nodeStyle || {};
+        tree.styleById.set(styleId, storedStyle);
+        primeStyleRecordMeta(storedStyle, styleSig, detail, deckOps2Enabled());
+      }
+    } else {
+      styleId = getOrCreateStyleId(tree, nodeStyle, styleSig, detail);
+    }
     const deckOps3Extra = deckOps3 && deckOps2;
     const extraParts = deckOps3Extra
       ? extraKeyPartsForNewNodeDeckOps3(node, detail)
       : (deckOps2 ? extraKeyPartsForNewNode(node, detail) : extraKeyPartsOf(node, detail, "new"));
-    if (detail) detail.extraKeyNewBuilds = (detail.extraKeyNewBuilds || 0) + 1;
+    if (detail) {
+      if (deckOps6Acc !== null) deckOps6Acc[ACC_EXTRA_KEY_BUILDS] += 1;
+      else detail.extraKeyNewBuilds = (detail.extraKeyNewBuilds || 0) + 1;
+    }
     let firstLine = null;
     if (node.firstLine) {
       const firstStyleId = getOrCreateStyleId(tree, node.firstLine.style || {}, extraParts.firstStyleSig, detail);
@@ -3818,9 +4668,16 @@ export function createWasmKernel(api, options = {}) {
     if (buildCacheEntry !== null) {
       bundle = buildCacheEntry.bundle;
       if (detail) {
-        detail.newTextBuildCalls = (detail.newTextBuildCalls || 0) + 1;
-        detail.textInlineEntriesBuilt = (detail.textInlineEntriesBuilt || 0) + (Array.isArray(node && node.inline) ? node.inline.length : 0);
-        detail.newTextBuildCacheHits = (detail.newTextBuildCacheHits || 0) + 1;
+        const inlineLen = Array.isArray(node && node.inline) ? node.inline.length : 0;
+        if (deckOps6Acc !== null) {
+          deckOps6Acc[ACC_NEW_TEXT_CALLS] += 1;
+          deckOps6Acc[ACC_TEXT_INLINE_BUILT] += inlineLen;
+          deckOps6Acc[ACC_NEW_TEXT_CACHE_HITS] += 1;
+        } else {
+          detail.newTextBuildCalls = (detail.newTextBuildCalls || 0) + 1;
+          detail.textInlineEntriesBuilt = (detail.textInlineEntriesBuilt || 0) + inlineLen;
+          detail.newTextBuildCacheHits = (detail.newTextBuildCacheHits || 0) + 1;
+        }
       }
       if (deep) {
         detail.opsPrepTextBuildMs = (detail.opsPrepTextBuildMs || 0) + buildCacheElapsed;
@@ -3843,9 +4700,15 @@ export function createWasmKernel(api, options = {}) {
               tree.textById.set(cachedId, bundle);
             }
             if (detail) {
-              detail.internCalls = (detail.internCalls || 0) + 1;
-              detail.internTotalBytes = (detail.internTotalBytes || 0) + cachedBytes.byteLength;
-              detail.internKeyChars = (detail.internKeyChars || 0) + cachedKey.length;
+              if (deckOps6Acc !== null) {
+                deckOps6Acc[ACC_INTERN_CALLS] += 1;
+                deckOps6Acc[ACC_INTERN_TOTAL_BYTES] += cachedBytes.byteLength;
+                deckOps6Acc[ACC_INTERN_KEY_CHARS] += cachedKey.length;
+              } else {
+                detail.internCalls = (detail.internCalls || 0) + 1;
+                detail.internTotalBytes = (detail.internTotalBytes || 0) + cachedBytes.byteLength;
+                detail.internKeyChars = (detail.internKeyChars || 0) + cachedKey.length;
+              }
             }
             if (deep) {
               const resultElapsed = now() - fastStarted;
@@ -3858,7 +4721,7 @@ export function createWasmKernel(api, options = {}) {
           }
         }
       }
-      if (!reusedFast) interned = getOrCreateTextId(tree, bundle, detail, "new", buildCacheEntry.options, false, deckOps3 ? buildCacheEntry : null);
+      if (!reusedFast) interned = getOrCreateTextId(tree, bundle, detail, "new", textBuildCacheOptionsOf(buildCacheEntry), false, deckOps3 ? buildCacheEntry : null);
     } else {
       if (resolveNodeId === null) resolveNodeId = (path) => resolveInlineId(tree, path);
       if (deckOps3) {
@@ -3871,7 +4734,24 @@ export function createWasmKernel(api, options = {}) {
         bundle = buildTextBundle(node, resolveNodeId, defaultMetricsRev, detail, "new");
         const skipNormalizedCache = useBuildCache
           && (buildCacheKey !== null ? rawSnapshot !== null : (!elementCacheAllowed || rawSnapshot !== null));
-        interned = getOrCreateTextId(tree, bundle, detail, "new", null, skipNormalizedCache);
+        if (deckOps6Acc !== null && deckOps2 && deckOps3 && frameFlags !== null && frameFlags.bundleEncodeReuse
+          && useBuildCache && buildCacheKey !== null && rawSnapshot !== null && textRegistry !== null) {
+          const registryInterned = textRegistry.internBundle(bundle, PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS_DECK3);
+          const fastId = registryInterned && Number.isInteger(registryInterned.textId) ? registryInterned.textId : 0;
+          if (fastId <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
+          const fastKey = registryInterned && registryInterned.key != null
+            ? registryInterned.key
+            : (registryInterned && registryInterned.canonicalBytes ? String(registryInterned.canonicalBytes.length) : JSON.stringify(bundle));
+          const fastBytes = registryInterned && registryInterned.canonicalBytes instanceof Uint8Array ? registryInterned.canonicalBytes : null;
+          tree.textById.set(fastId, bundle);
+          deckOps6Acc[ACC_INTERN_CALLS] += 1;
+          if (registryInterned && registryInterned.created === true) deckOps6Acc[ACC_INTERN_CREATED] += 1;
+          if (fastBytes) deckOps6Acc[ACC_INTERN_TOTAL_BYTES] += fastBytes.byteLength;
+          if (typeof fastKey === "string") deckOps6Acc[ACC_INTERN_KEY_CHARS] += fastKey.length;
+          interned = { textId: fastId, bundleKey: fastKey, bytes: fastBytes };
+        } else {
+          interned = getOrCreateTextId(tree, bundle, detail, "new", null, skipNormalizedCache);
+        }
         if (useBuildCache && rawSnapshot !== null && interned && interned.bytes instanceof Uint8Array && typeof interned.bundleKey === "string") {
           const bundleEpoch = typeof textRegistry.getBundleEpoch === "function" ? textRegistry.getBundleEpoch() : -1;
           if (buildCacheKey !== null) {
@@ -4042,7 +4922,9 @@ export function createWasmKernel(api, options = {}) {
     new Uint8Array(api.memory.buffer, pointer, frameBytes.length).set(frameBytes);
     const length = api.kernel_step(pointer, frameBytes.length);
     const finished = detail ? now() : 0;
-    const output = new Uint8Array(api.memory.buffer, api.result_ptr(), length).slice();
+    const outputView = new Uint8Array(api.memory.buffer, api.result_ptr(), length);
+    // DeckOps6：输出帧在本次 runStep 内立即解码，无需保留副本；省掉每帧 17KB 级 slice 拷贝。
+    const output = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6 ? outputView : outputView.slice();
     if (detail) {
       detail.wasmCallMs = (detail.wasmCallMs || 0) + (finished - started);
       detail.responseBytes = (detail.responseBytes || 0) + length;
@@ -4152,6 +5034,117 @@ export function createWasmKernel(api, options = {}) {
     detail.materializeNodes = (detail.materializeNodes || 0) + nodes;
   }
 
+  // DeckOps6：内核输出 boxes/lines 已按 NodeId 严格升序时直接归并，跳过 dirtyIds 集合排序、
+  // 去重与两轮 Map 查找；计数器/响应结构与基线等价，顺序异常自动回退基线路径。
+  function decodedToResponseDeltaDeckOps6(tree, decoded, detail) {
+    const boxes = decoded.boxes;
+    const lines = decoded.lines;
+    for (let index = 1; index < boxes.length; index += 1) {
+      if (boxes[index].id <= boxes[index - 1].id) return null;
+    }
+    for (let index = 1; index < lines.length; index += 1) {
+      if (lines[index].id <= lines[index - 1].id) return null;
+    }
+    const removedKeyById = tree.removedKeyById || null;
+    const removed = [];
+    for (const id of decoded.removedIds || []) {
+      tree.boxStates.delete(id);
+      const key = removedKeyById ? removedKeyById.get(id) : undefined;
+      if (key !== undefined) removed.push(key);
+    }
+    const boxesCount = boxes.length;
+    const linesCount = lines.length;
+    let boxIndex = 0;
+    let lineIndex = 0;
+    let anyDirty = false;
+    let nodeCount = 0;
+    let emptyLineArrays = 0;
+    const nodes = [];
+    while (boxIndex < boxesCount || lineIndex < linesCount) {
+      const boxId = boxIndex < boxesCount ? boxes[boxIndex].id : -1;
+      const lineId = lineIndex < linesCount ? lines[lineIndex].id : -1;
+      if (boxId === lineId) {
+        const box = boxes[boxIndex++];
+        const entry = lines[lineIndex++];
+        const key = tree.idToPath.get(box.id);
+        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        if (live === undefined) {
+          throw invariantError("decode_invariant", "changed box references unknown node id " + box.id);
+        }
+        tree.boxStates.set(box.id, box);
+        const previousRev = tree.lastLineRevs.get(key);
+        let nodeLines;
+        if (previousRev === undefined || entry.rev > previousRev) {
+          tree.lastLineRevs.set(key, entry.rev);
+          if (Array.isArray(entry.lines)) {
+            nodeLines = entry.lines;
+          } else {
+            nodeLines = [];
+            emptyLineArrays += 1;
+          }
+          tree.lastLines.set(key, nodeLines);
+        } else {
+          nodeLines = tree.lastLines.get(key);
+          if (nodeLines === undefined) {
+            nodeLines = [];
+            emptyLineArrays += 1;
+          }
+        }
+        const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
+        nodes.push({ path, key, rect: box.rect, content: box.content, lines: nodeLines });
+        nodeCount += 1;
+        anyDirty = true;
+      } else if (lineId < 0 || (boxId >= 0 && boxId < lineId)) {
+        const box = boxes[boxIndex++];
+        const key = tree.idToPath.get(box.id);
+        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        if (live === undefined) {
+          throw invariantError("decode_invariant", "changed box references unknown node id " + box.id);
+        }
+        tree.boxStates.set(box.id, box);
+        const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
+        let nodeLines = tree.lastLines.get(key);
+        if (nodeLines === undefined) {
+          nodeLines = [];
+          emptyLineArrays += 1;
+        }
+        nodes.push({ path, key, rect: box.rect, content: box.content, lines: nodeLines });
+        nodeCount += 1;
+        anyDirty = true;
+      } else {
+        const entry = lines[lineIndex++];
+        const key = tree.idToPath.get(entry.id);
+        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        if (live === undefined) {
+          throw invariantError("decode_invariant", "changed line entry references unknown node id " + entry.id);
+        }
+        const previousRev = tree.lastLineRevs.get(key);
+        if (previousRev === undefined || entry.rev > previousRev) {
+          tree.lastLineRevs.set(key, entry.rev);
+          let nodeLines;
+          if (Array.isArray(entry.lines)) {
+            nodeLines = entry.lines;
+          } else {
+            nodeLines = [];
+            emptyLineArrays += 1;
+          }
+          tree.lastLines.set(key, nodeLines);
+          const box = tree.boxStates.get(entry.id);
+          if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + entry.id);
+          const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
+          nodes.push({ path, key, rect: box.rect, content: box.content, lines: nodeLines });
+          nodeCount += 1;
+          anyDirty = true;
+        }
+      }
+    }
+    if (tree.removedKeyById === removedKeyById) tree.removedKeyById = null;
+    const response = { version: 0, engine: "typora-layout-rust", delta: true, nodes, removed };
+    const allocations = 1 + (anyDirty ? 1 : 0) + 1 + nodeCount + emptyLineArrays + 1;
+    addMaterializeMetrics(detail, 0, 0, 0, 0, allocations, nodeCount);
+    return response;
+  }
+
   function decodedToResponse(tree, decoded, detail = null) {
     const removedKeyById = tree.removedKeyById || null;
     if (decoded.status !== 0) throw invariantError("decode_invariant", "unexpected non-ok status in response conversion");
@@ -4236,6 +5229,10 @@ export function createWasmKernel(api, options = {}) {
 
     // R3：Delta 只物化本帧 dirty（changed boxes/lines）与 removed 键，不再遍历全部 liveNodes；
     // 校验范围也收敛到 dirty 集，未变节点缺盒不再拖垮整帧（完整校验只在 Full 做）。
+    if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6) {
+      const fastDelta = decodedToResponseDeltaDeckOps6(tree, decoded, detail);
+      if (fastDelta !== null) return fastDelta;
+    }
     const removed = [];
     allocations += 1;
     for (const id of decoded.removedIds || []) {
@@ -4357,6 +5354,7 @@ export function createWasmKernel(api, options = {}) {
     if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
     if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
     if (detail && activeOpsPrepFlags.deckOps5) detail.opsPrepDeckOps5 = true;
+    if (detail && activeOpsPrepFlags.deckOps6) detail.opsPrepDeckOps6 = true;
     try {
       return layoutV2Core(request, detail);
     } finally {
@@ -4374,6 +5372,7 @@ export function createWasmKernel(api, options = {}) {
     let newMetaPaths = null;
     let newMetaValues = null;
     const deckOps5State = activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5;
+    const deckOps6Acc = activeOpsPrepFlags !== null ? activeOpsPrepFlags.deckOps6Acc : null;
     let removedKeyById = null;
     tree.removedKeyById = null;
     if (detail) {
@@ -4422,7 +5421,10 @@ export function createWasmKernel(api, options = {}) {
           if (metaOverlay === null) metaOverlay = new Map();
           metaOverlay.set(path, meta);
         }
-        if (detail) detail.metaOverlayWrites += 1;
+        if (detail) {
+          if (deckOps6Acc !== null) deckOps6Acc[ACC_META_OVERLAY_WRITES] += 1;
+          else detail.metaOverlayWrites += 1;
+        }
       },
       writeExistingMeta(path, meta) {
         if (deckOps5State) {
@@ -4432,7 +5434,10 @@ export function createWasmKernel(api, options = {}) {
           if (metaOverlay === null) metaOverlay = new Map();
           metaOverlay.set(path, meta);
         }
-        if (detail) detail.metaOverlayWrites += 1;
+        if (detail) {
+          if (deckOps6Acc !== null) deckOps6Acc[ACC_META_OVERLAY_WRITES] += 1;
+          else detail.metaOverlayWrites += 1;
+        }
       },
       removedMap() {
         if (removedKeyById === null) {
@@ -4491,6 +5496,7 @@ export function createWasmKernel(api, options = {}) {
     if (detail && activeOpsPrepFlags.deckOps3) detail.opsPrepDeckOps3 = true;
     if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
     if (detail && activeOpsPrepFlags.deckOps5) detail.opsPrepDeckOps5 = true;
+    if (detail && activeOpsPrepFlags.deckOps6) detail.opsPrepDeckOps6 = true;
     try {
     markOpsPrepDeep(detail);
     const deep = opsPrepDeepActive(detail);
@@ -4520,6 +5526,11 @@ export function createWasmKernel(api, options = {}) {
     }
 
     const opsPrepStarted = detail ? now() : 0;
+    if (activeOpsPrepFlags.deckOps6AccEligible && detail !== null && !activeOpsPrepFlags.opsPrepDeep
+      && textRegistry !== null && typeof textRegistry.internBundle === "function") {
+      activeOpsPrepFlags.deckOps6Acc = new Float64Array(32);
+    }
+    const deckOps6Acc = activeOpsPrepFlags.deckOps6Acc;
     const createStateStarted = deep ? now() : 0;
     const prep = createDeltaOpsPrepState(tree, detail);
     if (deep) detail.opsPrepCreateStateMs = (detail.opsPrepCreateStateMs || 0) + (now() - createStateStarted);
@@ -4646,7 +5657,21 @@ export function createWasmKernel(api, options = {}) {
         let hasPreviousNewId = false;
         for (let index = 0; index < newNodes.length; index += 1) {
           const node = newNodes[index];
-          const id = allocateNodeId(tree, node.path, node);
+          let id;
+          if (deckOps6Acc !== null) {
+            id = tree.pathToId.get(node.path);
+            if (id === undefined) {
+              const next = tree.highWater + 1;
+              if (next > MAX_NODE_ID) throw new Error("[typora-kernel-v2] NodeId exhausted");
+              tree.highWater = next;
+              tree.pathToId.set(node.path, next);
+              tree.idToPath.set(next, node.path);
+              id = next;
+            }
+            if (node.node && Number.isInteger(id)) node.node._nodeId = id;
+          } else {
+            id = allocateNodeId(tree, node.path, node);
+          }
           newIds[index] = id;
           if (hasPreviousNewId && previousNewId > id) newNodesMonotonic = false;
           previousNewId = id;
@@ -4702,24 +5727,44 @@ export function createWasmKernel(api, options = {}) {
     const frameMetricsRev = useDeckOps3 ? currentMetricsRev() : undefined;
     const newLoopPhase = prepPhase;
     const newSortSetupStarted = deep ? now() : 0;
-    const ensureStyleOp = (styleId) => {
-      if (detail) detail.styleOpChecks = (detail.styleOpChecks || 0) + 1;
-      if (prep.hasSentStyle(styleId)) return;
-      const style = tree.styleById.get(styleId);
-      if (style === undefined) throw new Error("[typora-kernel-v2] missing style id " + styleId);
-      pushOp({ op: OP_UPSERT_STYLE, styleId, style });
-      prep.addSentStyle(styleId);
-      if (detail) detail.styleOpAdded = (detail.styleOpAdded || 0) + 1;
-    };
-    const ensureTextOp = (textId, bytes = null) => {
-      if (detail) detail.textOpChecks = (detail.textOpChecks || 0) + 1;
-      if (prep.hasSentText(textId)) return;
-      const bundle = tree.textById.get(textId);
-      if (bundle === undefined) throw new Error("[typora-kernel-v2] missing text id " + textId);
-      pushOp({ op: OP_UPSERT_TEXT, textId, bundle, bytes: bytes instanceof Uint8Array ? bytes : null });
-      prep.addSentText(textId);
-      if (detail) detail.textOpAdded = (detail.textOpAdded || 0) + 1;
-    };
+    const ensureStyleOp = deckOps6Acc !== null
+      ? (styleId) => {
+        deckOps6Acc[ACC_STYLE_OP_CHECKS] += 1;
+        if (prep.hasSentStyle(styleId)) return;
+        const style = tree.styleById.get(styleId);
+        if (style === undefined) throw new Error("[typora-kernel-v2] missing style id " + styleId);
+        pushOp({ op: OP_UPSERT_STYLE, styleId, style });
+        prep.addSentStyle(styleId);
+        deckOps6Acc[ACC_STYLE_OP_ADDED] += 1;
+      }
+      : (styleId) => {
+        if (detail) detail.styleOpChecks = (detail.styleOpChecks || 0) + 1;
+        if (prep.hasSentStyle(styleId)) return;
+        const style = tree.styleById.get(styleId);
+        if (style === undefined) throw new Error("[typora-kernel-v2] missing style id " + styleId);
+        pushOp({ op: OP_UPSERT_STYLE, styleId, style });
+        prep.addSentStyle(styleId);
+        if (detail) detail.styleOpAdded = (detail.styleOpAdded || 0) + 1;
+      };
+    const ensureTextOp = deckOps6Acc !== null
+      ? (textId, bytes = null) => {
+        deckOps6Acc[ACC_TEXT_OP_CHECKS] += 1;
+        if (prep.hasSentText(textId)) return;
+        const bundle = tree.textById.get(textId);
+        if (bundle === undefined) throw new Error("[typora-kernel-v2] missing text id " + textId);
+        pushOp({ op: OP_UPSERT_TEXT, textId, bundle, bytes: bytes instanceof Uint8Array ? bytes : null });
+        prep.addSentText(textId);
+        deckOps6Acc[ACC_TEXT_OP_ADDED] += 1;
+      }
+      : (textId, bytes = null) => {
+        if (detail) detail.textOpChecks = (detail.textOpChecks || 0) + 1;
+        if (prep.hasSentText(textId)) return;
+        const bundle = tree.textById.get(textId);
+        if (bundle === undefined) throw new Error("[typora-kernel-v2] missing text id " + textId);
+        pushOp({ op: OP_UPSERT_TEXT, textId, bundle, bytes: bytes instanceof Uint8Array ? bytes : null });
+        prep.addSentText(textId);
+        if (detail) detail.textOpAdded = (detail.textOpAdded || 0) + 1;
+      };
 
     // 新节点：按已分配 NodeId 升序 InsertNode（父先于子；内核要求 id 单调 > high_water）。
     // allocateNodeId 按请求顺序分配，NodeId 通常已单调；仅检测到非单调才回退排序。
@@ -4768,10 +5813,11 @@ export function createWasmKernel(api, options = {}) {
       const prepareStarted = deep ? now() : 0;
       const prepared = prepareNodePayload(tree, node, detail, parentId, frameMetricsRev, knownId);
       if (deep) detail.opsPrepNewPrepareMs = (detail.opsPrepNewPrepareMs || 0) + (now() - prepareStarted);
-      ensureStyleOp(prepared.record.styleId);
-      if (prepared.record.firstLine) ensureStyleOp(prepared.record.firstLine.styleId);
-      ensureTextOp(prepared.record.textId, prepared.bytes);
-      pushOp({ op: OP_INSERT_NODE, record: prepared.record });
+      const preparedRecord = prepared.record;
+      ensureStyleOp(preparedRecord.styleId);
+      if (preparedRecord.firstLine) ensureStyleOp(preparedRecord.firstLine.styleId);
+      ensureTextOp(preparedRecord.textId, prepared.bytes);
+      pushOp({ op: OP_INSERT_NODE, record: preparedRecord });
       const metaWriteStarted = deep ? now() : 0;
       prep.writeMeta(node.path, prepared.meta);
       if (deep) {
@@ -4790,6 +5836,8 @@ export function createWasmKernel(api, options = {}) {
     const existingLoopPhase = prepPhase;
     const resolveInlinePath = (path) => resolveInlineId(tree, path);
     const existingUpserts = oldUpserts !== null ? oldUpserts : upserts;
+    const deckOps6ExistingTextCache = detail !== null && !deep && activeOpsPrepFlags.deckOps6
+      && activeOpsPrepFlags.deckOps2 && activeOpsPrepFlags.deckOps3 && activeOpsPrepFlags.newTextBundleBuildCache;
     for (const node of existingUpserts) {
       if (!node || typeof node.path !== "string") continue;
       if (!oldEntries.has(node.path)) continue;
@@ -4852,8 +5900,23 @@ export function createWasmKernel(api, options = {}) {
         }
         if (detail) detail.textCompareSkipped = (detail.textCompareSkipped || 0) + 1;
       }
+      let existingTextCacheEntry = null;
       if (!bundleUnchanged) {
-        bundle = buildTextBundle(node, resolveInlinePath, defaultMetricsRev, detail, "existing");
+        if (deckOps6ExistingTextCache) {
+          const existingTextCacheKey = newTextBuildCacheHash(node, defaultMetricsRev);
+          if (existingTextCacheKey !== null) {
+            existingTextCacheEntry = lookupNewTextBuildCache(newTextBuildCache, existingTextCacheKey, node, defaultMetricsRev, true);
+          }
+        }
+        if (existingTextCacheEntry !== null) {
+          bundle = existingTextCacheEntry.bundle;
+          if (detail) {
+            detail.existingTextBuildCalls = (detail.existingTextBuildCalls || 0) + 1;
+            detail.textInlineEntriesBuilt = (detail.textInlineEntriesBuilt || 0) + (Array.isArray(node && node.inline) ? node.inline.length : 0);
+          }
+        } else {
+          bundle = buildTextBundle(node, resolveInlinePath, defaultMetricsRev, detail, "existing");
+        }
         if (detail) {
           detail.textChanged = (detail.textChanged || 0) + 1;
           detail.textBuilds = (detail.textBuilds || 0) + 1;
@@ -4868,7 +5931,30 @@ export function createWasmKernel(api, options = {}) {
         // when the bundle is structurally identical. With a registry we never build the
         // legacy JSON string key (it used to be an unconditional JSON.stringify per upsert).
         if (!bundleUnchanged) {
-          const interned = getOrCreateTextId(tree, bundle, detail, "existing");
+          let interned = null;
+          if (existingTextCacheEntry !== null && registryFastTouch && existingTextCacheEntry.cachedResult !== null
+            && existingTextCacheEntry.textId > 0 && activeOpsPrepFlags.bundleEncodeReuse) {
+            const cachedResult = existingTextCacheEntry.cachedResult;
+            const cachedBytes = cachedResult.bytes;
+            const cachedKey = cachedResult.bundleKey;
+            if (cachedBytes instanceof Uint8Array && typeof cachedKey === "string"
+              && textRegistry.touchBundleByIdAtEpoch(existingTextCacheEntry.textId, existingTextCacheEntry.bundleEpoch)) {
+              const cachedId = existingTextCacheEntry.textId;
+              if (useDeckOps2) {
+                tree.textById.set(cachedId, bundle);
+              } else {
+                tree.texts.set(cachedKey, cachedId);
+                tree.textById.set(cachedId, bundle);
+              }
+              if (detail) {
+                detail.internCalls = (detail.internCalls || 0) + 1;
+                detail.internTotalBytes = (detail.internTotalBytes || 0) + cachedBytes.byteLength;
+                detail.internKeyChars = (detail.internKeyChars || 0) + cachedKey.length;
+              }
+              interned = cachedResult;
+            }
+          }
+          if (interned === null) interned = getOrCreateTextId(tree, bundle, detail, "existing");
           bundleKey = interned.bundleKey;
           if (interned.textId !== oldMeta.bundleId) {
             textId = interned.textId;
@@ -5038,6 +6124,8 @@ export function createWasmKernel(api, options = {}) {
     return response;
     } finally {
       if (opsForFlush !== null && activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps5) flushDeltaOpsCounters(opsForFlush, detail);
+      const deckOps6AccForFlush = activeOpsPrepFlags !== null ? activeOpsPrepFlags.deckOps6Acc : null;
+      if (deckOps6AccForFlush !== null) flushDeckOps6Acc(deckOps6AccForFlush, detail);
       activeOpsPrepFlags = previousOpsPrepFlags;
     }
   }
