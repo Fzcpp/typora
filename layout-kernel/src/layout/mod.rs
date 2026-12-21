@@ -47,6 +47,10 @@ pub const WASM_BODY6_FAST: bool = true;
 /// 置 false 重建恢复 9bf6538 基线路径；固定帧 payload/stats 须逐字节一致。
 pub const WASM_BODY7_FAST: bool = true;
 
+/// WasmBody8：模板命中恢复/缓存写入融合，稳态缓存分配与容器固定成本裁剪（独立编译期回退开关）。
+/// 置 false 重建恢复 63fb28d 基线路径；固定帧 payload/stats 须逐字节一致。
+pub const WASM_BODY8_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
@@ -321,6 +325,39 @@ impl LinesOf {
     }
 }
 
+const WIDTH_CACHE_SLOTS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct WidthCacheEntry {
+    index: usize,
+    cw: u32,
+    font: u32,
+    value: u32,
+}
+
+/// WasmBody8：帧内 max/min-content 宽度直映备忘（固定 32 槽、零堆分配、O(1) 查找）。
+struct WidthCache {
+    entries: [WidthCacheEntry; WIDTH_CACHE_SLOTS],
+}
+
+impl WidthCache {
+    fn new() -> Self {
+        Self { entries: [WidthCacheEntry { index: usize::MAX, cw: 0, font: 0, value: 0 }; WIDTH_CACHE_SLOTS] }
+    }
+}
+
+#[inline]
+fn width_cache_slot(index: usize, cw: u32, font: u32) -> usize {
+    let mut hash = (index as u32).wrapping_mul(0x9E37_79B1);
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85EB_CA6B);
+    hash ^= cw;
+    hash = hash.rotate_left(13);
+    hash ^= font;
+    hash = hash.wrapping_mul(0xC2B2_AE35);
+    ((hash ^ (hash >> 15)) as usize) & (WIDTH_CACHE_SLOTS - 1)
+}
+
 struct Engine<'a, S: LayoutSource<'a>> {
     nodes: S,
     styles: &'a [CompiledStyle],
@@ -341,6 +378,11 @@ struct Engine<'a, S: LayoutSource<'a>> {
     out_of_flow_cache_fast: Vec<u8>,
     /// WasmBody3：cache_store 遍历子树复用的显式栈，避免每次写入分配临时 Vec。
     cache_store_stack: Vec<usize>,
+    /// WasmBody8：模板命中时复用的前序下标缓冲（避免每次命中分配 indices Vec）。
+    template_preorder_scratch: Vec<usize>,
+    /// WasmBody8：帧内 intrinsic_width / min_content_width 纯查算备忘（index + 宽度/字号 bits）。
+    min_content_width_cache: std::cell::RefCell<WidthCache>,
+    intrinsic_width_cache: std::cell::RefCell<WidthCache>,
     /// 测量/探测态深度：>0 时跳过 out-of-flow 子树布局（mode=2 时改存局部测量变体，最终 pass 补排 abs）。
     measure_depth: u32,
     /// W1：本帧是否启用测量态 out-of-flow 跳过（由 LayoutCache 按帧条件决定）。
@@ -500,6 +542,9 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         out_of_flow_cache: HashMap::new(),
         out_of_flow_cache_fast: if crate::layout::WASM_BODY2_FAST { vec![0u8; slot_count] } else { Vec::new() },
         cache_store_stack: Vec::new(),
+        template_preorder_scratch: Vec::new(),
+        min_content_width_cache: std::cell::RefCell::new(WidthCache::new()),
+        intrinsic_width_cache: std::cell::RefCell::new(WidthCache::new()),
         measure_depth: 0,
         measure_abs_skip,
         cache,

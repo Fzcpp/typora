@@ -163,10 +163,32 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         clamped + chrome
     }
 
+    /// WasmBody8：帧内 min-content 宽纯函数备忘（同 index + 宽度/字号 bits 复用）。
+    pub(super) fn min_content_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+        if !crate::layout::WASM_BODY8_FAST {
+            return self.min_content_width_uncached(index, containing_width, font);
+        }
+        let cw_bits = containing_width.to_bits();
+        let font_bits = font.to_bits();
+        let slot = width_cache_slot(index, cw_bits, font_bits);
+        {
+            let cache = self.min_content_width_cache.borrow();
+            let entry = cache.entries[slot];
+            if entry.index == index && entry.cw == cw_bits && entry.font == font_bits {
+                return f32::from_bits(entry.value);
+            }
+        }
+        let value = self.min_content_width_uncached(index, containing_width, font);
+        self.min_content_width_cache.borrow_mut().entries[slot] = WidthCacheEntry {
+            index, cw: cw_bits, font: font_bits, value: value.to_bits(),
+        };
+        value
+    }
+
     /// 内容盒 min-content 宽（CSS Sizing/Flexbox §4.5 content size suggestion）。
     /// 文本取最长不可断片段；row flex 各项 outer min-content contribution（wrap 取最大、
     /// 单行求和+gap）；column flex/块容器取最大；replaced 取固有宽。
-    pub(super) fn min_content_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+    fn min_content_width_uncached(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let container_type = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "containerType", "normal") };
@@ -320,8 +342,30 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         laid.content[3].max(0.0)
     }
 
-    /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。
+    /// WasmBody8：帧内 max-content 宽纯函数备忘（同 index + 宽度/字号 bits 复用）。
     pub(super) fn intrinsic_width(&self, index: usize, containing_width: f32, font: f32) -> f32 {
+        if !crate::layout::WASM_BODY8_FAST {
+            return self.intrinsic_width_uncached(index, containing_width, font);
+        }
+        let cw_bits = containing_width.to_bits();
+        let font_bits = font.to_bits();
+        let slot = width_cache_slot(index, cw_bits, font_bits);
+        {
+            let cache = self.intrinsic_width_cache.borrow();
+            let entry = cache.entries[slot];
+            if entry.index == index && entry.cw == cw_bits && entry.font == font_bits {
+                return f32::from_bits(entry.value);
+            }
+        }
+        let value = self.intrinsic_width_uncached(index, containing_width, font);
+        self.intrinsic_width_cache.borrow_mut().entries[slot] = WidthCacheEntry {
+            index, cw: cw_bits, font: font_bits, value: value.to_bits(),
+        };
+        value
+    }
+
+    /// 内容宽度：显式宽度优先，否则取「文本宽度 / 子盒最大宽度」当最大内容宽。
+    fn intrinsic_width_uncached(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
