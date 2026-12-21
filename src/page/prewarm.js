@@ -36,10 +36,10 @@ const nowMs = () => (typeof performance !== 'undefined' && performance && typeof
 const round3 = (v) => Math.round(v * 1000) / 1000;
 const toArray = (v) => (Array.isArray(v) ? v : []);
 
-// 预热预算分界：基础路径 web 2500ms / wx 1200ms 不变；只有完整303档（battle-clock 303 变体）web 路径用 3500ms。
+// 预热预算分界：基础路径 web 2500ms / wx 1200ms 不变；只有完整303档（battle-clock 303 变体）web 路径用 5000ms。
 // 显式 __typoraPrewarmBudgetMs 覆盖优先（测试/功能 pass），不得全局抬高预算掩盖基础路径回归。
 const PREWARM_BUDGET_BASE_WEB_MS = 2500;
-const PREWARM_BUDGET_FULL_WEB_MS = 3500;
+const PREWARM_BUDGET_FULL_WEB_MS = 5000;
 const PREWARM_BUDGET_WX_MS = 1200;
 const FULL_TIER_BATTLE_CLOCK_VARIANTS = 303;
 // P3 变体 warm 单游标步进上限：分批/让出，避免 303+ 变体同步阻塞主线程；plan 条目数/763 口径不变。
