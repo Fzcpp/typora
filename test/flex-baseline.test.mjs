@@ -74,31 +74,21 @@ test('COMPACT_STYLE_CACHE 键包含 baseline 回退开关，切换开关不返�
   assert.equal(again.alignSelf, 'baseline');
 });
 
-test('full/delta 与普通/批量探针 walk 都遵守 __typoraDisableFlexBaselineAlign', () => {
-  for (const mode of ['full', 'delta', 'full-batched', 'delta-batched']) {
+test('full 与普通/批量探针 walk 都遵守 __typoraDisableFlexBaselineAlign', () => {
+  for (const mode of ['full', 'full-batched']) {
     const { body } = tree();
-    const delta = mode.startsWith('delta') ? emptyDelta() : null;
     const options = { measure };
-    if (mode.startsWith('delta')) options.delta = delta;
     if (mode.endsWith('batched')) options.prefetchMeasures = () => {};
-    const fallbackEntries = withFallback(true, () => {
-      const request = buildRequest(body, VIEWPORT, options);
-      return delta ? delta.upserts : request.nodes;
-    });
+    const fallbackEntries = withFallback(true, () => buildRequest(body, VIEWPORT, options).nodes);
     const fallback = pickEntries(fallbackEntries);
     assert.ok(fallback.flex && fallback.child, mode + ': 两个节点都应产出');
     assert.equal(fallback.flex.style.alignItems, 'flex-start', mode + ': flex alignItems');
     assert.equal(fallback.child.style.alignSelf, 'flex-start', mode + ': child alignSelf');
 
     const baselineTree = tree();
-    const baselineDelta = mode.startsWith('delta') ? emptyDelta() : null;
     const baselineOptions = { measure };
-    if (mode.startsWith('delta')) baselineOptions.delta = baselineDelta;
     if (mode.endsWith('batched')) baselineOptions.prefetchMeasures = () => {};
-    const baselineEntries = withFallback(undefined, () => {
-      const request = buildRequest(baselineTree.body, VIEWPORT, baselineOptions);
-      return baselineDelta ? baselineDelta.upserts : request.nodes;
-    });
+    const baselineEntries = withFallback(undefined, () => buildRequest(baselineTree.body, VIEWPORT, baselineOptions).nodes);
     const baseline = pickEntries(baselineEntries);
     assert.ok(baseline.flex && baseline.child, mode + ': 基线模式节点完整');
     assert.equal(baseline.flex.style.alignItems, 'baseline', mode + ': 默认保留 alignItems');

@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { createWasmKernel, isKernelV2Enabled, styleSignature, extraKeyOf, extraKeyPartsOf, STYLE_SCHEMA_REV } from '../src/layout/wasm-kernel.js';
+import { createWasmKernel, styleSignature, extraKeyOf, extraKeyPartsOf, STYLE_SCHEMA_REV } from '../src/layout/wasm-kernel.js';
 import { buildRequest, applyBoxes, createRustBackend } from '../src/layout/rust-backend.js';
 import { createTextRegistry, viewportBitsOf } from '../src/layout/text-registry.js';
 
@@ -138,8 +138,6 @@ function assertDeck6DeterministicCounters(actual, expected, label) {
 }
 
 function resetGlobals() {
-  delete globalThis.__typoraKernelV2;
-  delete globalThis.__typoraDisableKernelV2;
   delete globalThis.__typoraKernelV2Probe;
 }
 
@@ -215,7 +213,7 @@ function collectBoxes(root) {
 
 const measureOptions = { measure, advances };
 
-test('Stage J：默认与 Disable 均经 kernel_step v2 传输，Disable 优先级不变', () => {
+test('Stage J：无门控恒 v2，默认与重复调用均经 kernel_step 传输，探针按约定计数', () => {
   resetGlobals();
   const tracked = trackedWasmApi();
   const tree = buildHudTree();
@@ -229,63 +227,39 @@ test('Stage J：默认与 Disable 均经 kernel_step v2 传输，Disable 优先�
   assert.deepEqual(tracked.forbiddenExportsCalled, [], '默认路径对旧 ABI 导出调用计数 0');
   assert.equal(globalThis.__typoraKernelV2Probe, undefined, '探针默认关不得创建全局对象');
   assertResponsesEqual(actual, expected, 'default v2 transport');
-  assert.equal(globalThis.__typoraKernelV2, undefined, '默认调用不得写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '默认调用不得写 __typoraDisableKernelV2');
 
-  globalThis.__typoraKernelV2 = true;
-  globalThis.__typoraDisableKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
-  assert.equal(isKernelV2Enabled(), false, 'DisableKernelV2 优先级高于 KernelV2');
-  const disabled = kernel.layout({ ...request, tree: 'js_flag_disabled' });
-  assert.equal(tracked.getStepCalls(), 2, 'Disable 下仍经 kernel_step（不再回退 JSON）');
-  assert.deepEqual(tracked.forbiddenExportsCalled, [], 'Disable 路径对旧 ABI 导出调用计数 0');
-  assertResponsesEqual(disabled, expected, 'disable override v2 transport');
+  const second = kernel.layout({ ...request, tree: 'js_flag_probe' });
+  assert.equal(tracked.getStepCalls(), 2, '重复调用仍经 kernel_step');
+  assert.deepEqual(tracked.forbiddenExportsCalled, [], 'v2 路径对旧 ABI 导出调用计数 0');
+  assertResponsesEqual(second, expected, 'probe v2 transport');
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
-  assert.equal(globalThis.__typoraKernelV2, true, '不得改写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, true, '不得改写 __typoraDisableKernelV2');
   resetGlobals();
 });
 
-test('默认实例：经 kernel_step 且不读写全局；Disable 优先级不变', () => {
+test('默认实例：经 kernel_step 且不依赖全局状态；无门控恒 v2', () => {
   resetGlobals();
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
   const expected = oracleLayoutFull(request);
 
-  // 默认实例（无选项、无全局开关）经 kernel_step Full，不触碰旧 ABI 导出、不写全局。
+  // 默认实例（无选项、无全局开关）经 kernel_step Full，不触碰旧 ABI 导出。
   const tracked = trackedWasmApi();
   const kernel = createWasmKernel(tracked.api);
   globalThis.__typoraKernelV2Probe = {};
-  assert.equal(globalThis.__typoraKernelV2, undefined, '构造不得写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '构造不得写 __typoraDisableKernelV2');
   const response = kernel.layout({ ...request, tree: 'm1_default_v2' });
   assertResponsesEqual(response, expected, 'default full');
   assert.equal(tracked.getStepCalls(), 1, '默认实例必须经 kernel_step');
   assert.deepEqual(tracked.forbiddenExportsCalled, [], '默认实例对旧 ABI 导出调用计数 0');
   assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
-  assert.equal(globalThis.__typoraKernelV2, undefined, '默认实例 layout 调用不得写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, undefined, '默认实例 layout 调用不得写 __typoraDisableKernelV2');
-
-  // Disable 优先级不变（高于 __typoraKernelV2）；默认实例在 Disable 下仍经 kernel_step 且不改写全局。
-  globalThis.__typoraKernelV2 = true;
-  globalThis.__typoraDisableKernelV2 = true;
-  assert.equal(isKernelV2Enabled(), false, 'Disable 优先级高于 KernelV2');
-  const beforeCalls = tracked.getStepCalls();
-  const disabled = kernel.layout({ ...request, tree: 'm1_default_v2_disabled' });
-  assert.equal(tracked.getStepCalls(), beforeCalls + 1, 'Disable 下默认实例仍经 kernel_step');
-  assert.deepEqual(tracked.forbiddenExportsCalled, [], 'Disable 下默认实例对旧 ABI 导出调用计数仍为 0');
-  assert.equal(globalThis.__typoraKernelV2, true, '不得改写 __typoraKernelV2');
-  assert.equal(globalThis.__typoraDisableKernelV2, true, '不得改写 __typoraDisableKernelV2');
-  assertResponsesEqual(disabled, expected, 'default under disable');
   resetGlobals();
 });
 
-test('__typoraKernelV2=true 走 v2 Full 与 oracle 逐盒一致，探针按约定计数', () => {
+test('无门控恒 v2：默认实例走 v2 Full 与 oracle 逐盒一致，探针按约定计数', () => {
   resetGlobals();
   const tree = buildHudTree();
   const request = buildRequest(tree.body, { width: 800, height: 600 }, measureOptions);
   const reference = oracleLayoutFull(request);
-  globalThis.__typoraKernelV2 = true;
   const kernel = createWasmKernel(api);
   const first = kernel.layout({ ...request, tree: 'js_full_match' });
   assertResponsesEqual(first, reference, 'v2 full');
@@ -305,9 +279,8 @@ test('__typoraKernelV2=true 走 v2 Full 与 oracle 逐盒一致，探针按约�
   resetGlobals();
 });
 
-test('v2 Delta 路径：文本/样式/隐藏显示/结构增删改序/视口变化与 v1 一致', () => {
+test('v2 Full 路径（无 observer）：文本/样式/隐藏显示/结构增删改序/视口变化与 v1 一致', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const v2Kernel = createWasmKernel(api);
   const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
@@ -367,16 +340,16 @@ test('v2 Delta 路径：文本/样式/隐藏显示/结构增删改序/视口变�
     for (const tree of [a, b]) tree.box.style = { ...tree.box.style, display: 'flex', flexDirection: 'row', columnGap: '6px' };
   });
   const probe = globalThis.__typoraKernelV2Probe;
-  assert.equal(probe.protocol_error, 0, '正常 Delta 不应有 protocol_error');
-  assert.equal(probe.resync, 0, '正常 Delta 不应触发 resync');
-  assert.ok(probe.delta > 0, '应发出 Delta 帧');
-  assert.equal(probe.frames, probe.full + probe.delta, 'frames = full + delta');
+  assert.equal(probe.protocol_error, 0, '正常 Full 不应有 protocol_error');
+  assert.equal(probe.resync, 0, '正常 Full 不应触发 resync');
+  assert.equal(probe.delta, 0, '无 observer 路径已删除 legacy Delta，只发 v2 Full');
+  assert.equal(probe.full, 11, '每次 compute 发一帧 v2 Full');
+  assert.equal(probe.frames, probe.full, 'frames = full');
   resetGlobals();
 });
 
-test('附加字段变化触发 Full 自愈并保持逐盒一致', () => {
+test('无 observer 附加字段变化走 v2 Full 重建并保持逐盒一致', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const v2Kernel = createWasmKernel(api);
   const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
@@ -390,22 +363,22 @@ test('附加字段变化触发 Full 自愈并保持逐盒一致', () => {
   const before = JSON.parse(JSON.stringify(globalThis.__typoraKernelV2Probe));
   assert.equal(before.full, 1);
   assert.equal(before.resync, 0);
-  // 非样式增量字段变化（colSpan）走 Full 自愈而不是协议错。
+  // 非样式字段变化（colSpan）在无 observer 时由 v2 Full 重建直接吸收。
   v1Tree.box.colSpan = 2;
   v2Tree.box.colSpan = 2;
   v1Backend.compute({ width: 500, height: 400 });
   v2Backend.compute({ width: 500, height: 400 });
-  assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), 'colSpan resync');
+  assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), 'colSpan full');
   const probe = globalThis.__typoraKernelV2Probe;
-  assert.equal(probe.full, 2, '应发一次自愈 Full');
-  assert.equal(probe.resync, 1, 'unsupported delta 记为 resync');
+  assert.equal(probe.full, 2, '第二帧走 v2 Full');
+  assert.equal(probe.delta, 0, '不产生 legacy Delta 帧');
+  assert.equal(probe.resync, 0, 'Full 重建不计 resync');
   assert.equal(probe.protocol_error, 0);
   resetGlobals();
 });
 
 test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   let corruptNextFrame = false;
   const tracked = trackedWasmApi((out) => {
@@ -430,7 +403,7 @@ test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
     assertBoxesEqual(collectBoxes(v2Tree.body), collectBoxes(v1Tree.body), label);
   };
   step('init', null);
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 8, fallbackCount: 0, decodeErrors: 0 });
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 1, full: 1, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
 
   corruptNextFrame = true;
   step('retry once', (a, b) => {
@@ -439,15 +412,14 @@ test('状态 2 单帧自动 Full 重试一次并成功恢复', () => {
       tree.labelText.textContent = 'HELLO';
     }
   });
-  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 2, delta: 1, resync: 1, protocol_error: 1, sigVisits: 16, fallbackCount: 0, decodeErrors: 0 });
-  assert.equal(tracked.getStepCalls(), 3, '仅 Delta 初始帧 + 同帧 Full 重试');
+  assert.deepEqual(globalThis.__typoraKernelV2Probe, { frames: 3, full: 3, delta: 0, resync: 1, protocol_error: 1, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 });
+  assert.equal(tracked.getStepCalls(), 3, 'Full 初始帧 + 同帧 Full 重试');
   assert.deepEqual(tracked.forbiddenExportsCalled, [], '不得调用旧 ABI 导出');
   resetGlobals();
 });
 
 test('状态 2 连续失败抛结构化 V2_STATE_INVARIANT，不回退旧响应且恢复后可重建', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   let corrupt = true;
   const tracked = trackedWasmApi((out) => {
@@ -485,7 +457,6 @@ test('状态 2 连续失败抛结构化 V2_STATE_INVARIANT，不回退旧响应�
 
 test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const kernel = createWasmKernel(api);
   const tree = buildHudTree();
@@ -515,7 +486,6 @@ test('v2 重复 Full 与删除后再加节点不复用墓碑 NodeId', () => {
 });
 test('v2 Delta 稀疏响应：只物化 changed/removed，不再回传整棵 nodes', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   const kernel = createWasmKernel(api);
   const viewport = { width: 800, height: 600 };
   const hud = buildHudTree();
@@ -555,7 +525,6 @@ test('v2 Delta 稀疏响应：只物化 changed/removed，不再回传整棵 nod
 
 test('decodedToResponse 不变量错误走 R5 结构化通道，不回退旧响应', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   let corruptOnce = true;
   const wrapped = {
     memory: api.memory,
@@ -590,7 +559,6 @@ test('decodedToResponse 不变量错误走 R5 结构化通道，不回退旧响�
 
 test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta 计 materializeMs，decode 错误计 decodeErrors', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const viewport = { width: 800, height: 600 };
   const kernel = createWasmKernel(api);
@@ -671,10 +639,6 @@ test('R5 计时包装适配 canonical R3 两参 decodedToResponse：稀疏 Delta
 
 test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle 路径 full/delta 逐字节一致', async () => {
   resetGlobals();
-  const prevV2 = globalThis.__typoraKernelV2;
-  const prevDisable = globalThis.__typoraDisableKernelV2;
-  globalThis.__typoraKernelV2 = true;
-  delete globalThis.__typoraDisableKernelV2;
   delete globalThis.__typoraKernelV2Probe;
 
   const VP = { width: 500, height: 400 };
@@ -797,14 +761,11 @@ test('PR-A1：TextRegistry canonicalBytes 直写 wire 与旧 encodeTextBundle �
   } finally {
     delete globalThis.__typoraKernelV2Probe;
     resetGlobals();
-    if (prevV2 !== undefined) globalThis.__typoraKernelV2 = prevV2;
-    if (prevDisable !== undefined) globalThis.__typoraDisableKernelV2 = prevDisable;
   }
 });
 
 test('Gate B ops-bundle：文本引用缓存复用与全量构建一致，不同文本不串扰，metricsRev 失效重算可计数', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   const viewport = { width: 800, height: 600 };
   const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev: 7 });
   const internLog = [];
@@ -976,7 +937,6 @@ test('Gate B ops-bundle：文本引用缓存复用与全量构建一致，不同
 
 test('Gate B ops-bundle：缓存复用与 metricsRev 变化/同路径重建后 v1/v2 逐盒一致', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   const viewport = { width: 800, height: 600 };
   let metricsRev = 7;
   const registry = createTextRegistry({ viewportBits: viewportBitsOf(viewport), metricsRev });
@@ -1614,7 +1574,6 @@ test('Gate B ops-clone：增量簿记克隆/排序计数下降，与全量克隆
 
 test('Gate B ops-clone：删除/移动/重加后的布局状态与 oracle 逐盒一致', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   const v2Kernel = createWasmKernel(api);
   const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
@@ -2060,7 +2019,6 @@ test('Gate B ops-materialize：复用与全量物化逐帧响应一致，linesCo
 
 test('Gate B ops-materialize：删后重加/子树删重加/needFull 后布局与 oracle 逐盒一致', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   const v2Kernel = createWasmKernel(api);
   const v1Backend = createRustBackend({ kernel: createLegacyOracleKernel(), ...measureOptions });
   const v2Backend = createRustBackend({ kernel: v2Kernel, ...measureOptions });
@@ -3177,7 +3135,6 @@ function stagevStatusCorruptor(apiRef) {
 
 test('Stage V R5 直断言：篡改稀疏 Delta 首个 changed box id 抛 V2_DECODE_INVARIANT，且 structured 错误不落 fallbackCount', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const viewport = { width: 800, height: 600 };
   const warnings = [];
@@ -3223,7 +3180,6 @@ test('Stage V R5 直断言：篡改稀疏 Delta 首个 changed box id 抛 V2_DEC
 
 test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加 fallbackCount，普通错误才计数并 warn', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   const viewport = { width: 800, height: 600 };
   const warnings = [];
   const originalWarn = console.warn;
@@ -3312,7 +3268,6 @@ test('Stage V R5 legacy catch 对照：Full/Delta 的 needsFullRebuild 不累加
 
 test('Stage V R5 状态错误码直断言：Delta 与同帧 Full 重试均 status=2 抛 V2_STATE_INVARIANT', () => {
   resetGlobals();
-  globalThis.__typoraKernelV2 = true;
   globalThis.__typoraKernelV2Probe = {};
   const viewport = { width: 800, height: 600 };
   try {
@@ -3585,10 +3540,8 @@ describe('StageV V3a 布局开关矩阵', () => {
 
   test('template DISABLE 路径复核：hits/misses 恒 0 且模板快照保留', async () => {
     resetGlobals();
-    const prevV2 = globalThis.__typoraKernelV2;
     const prevDisable = globalThis.__typoraDisableTemplateCache;
     const prevProbe = globalThis.__typoraKernelV2Probe;
-    globalThis.__typoraKernelV2 = true;
     delete globalThis.__typoraDisableTemplateCache;
     try {
       const VP = { width: 480, height: 600 };
@@ -3682,7 +3635,6 @@ describe('StageV V3a 布局开关矩阵', () => {
         reenabledHits: stats.last.hits,
       }, null, 2) + '\n');
     } finally {
-      if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
       if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
       if (prevProbe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prevProbe;
       resetGlobals();

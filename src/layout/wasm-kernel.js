@@ -1,10 +1,8 @@
 /**
  * B18 Step2a：wasm 布局内核的唯一 ABI 边界（LK2/LKO2 二进制帧）。
  *
- * 传输与开关（Gate A Stage J）：
- *   - layout()/layoutDelta() 统一经 api.kernel_step 二进制帧（Full/Delta）；旧 JSON 包装与回退已删除。
- *   - 全局门控：globalThis.__typoraDisableKernelV2 === true 仍优先于 __typoraKernelV2，控制 observer/prewarm/delta 特性；
- *     不再选择 JSON 传输，legacy 非 observer 路径同样经 kernel_step 传输。
+ * 传输（Gate A Stage J + Stage X）：
+ *   - layout()/layoutDelta() 统一经 api.kernel_step 二进制帧（Full/Delta）；旧 JSON 包装与 v1 门控已彻底删除，恒走 v2。
  *   - 状态 1(resync_needed)/2(protocol_error) 或输出不合法：同 tree_key/NodeId 自动发一次 Full 帧自愈；
  *     再次失败抛结构化 V2_DECODE_INVARIANT / V2_STATE_INVARIANT（needsFullRebuild=true）。
  *
@@ -292,11 +290,6 @@ function makeOpsPusher(ops, detail, deep) {
     const field = OP_TRACE_FIELD[op.op];
     if (field) detail[field] = (detail[field] || 0) + 1;
   };
-}
-
-export function isKernelV2Enabled(scope = globalThis) {
-  if (scope.__typoraDisableKernelV2 === true) return false;
-  return scope.__typoraKernelV2 === true;
 }
 
 function probeForBump() {

@@ -65,10 +65,8 @@ function assertResponseMatches(actualNodes, oracleNodes, label) {
 }
 
 test('warmTemplateFrame 写入、live 增量命中与 Full oracle 逐 bit 一致，Reset 保留全局缓存', async () => {
-  const prevV2 = globalThis.__typoraKernelV2;
   const prevDisable = globalThis.__typoraDisableTemplateCache;
   const prevProbe = globalThis.__typoraKernelV2Probe;
-  globalThis.__typoraKernelV2 = true;
   delete globalThis.__typoraDisableTemplateCache;
   try {
     const kernel = await freshKernel();
@@ -142,16 +140,13 @@ test('warmTemplateFrame 写入、live 增量命中与 Full oracle 逐 bit 一致
     assert.ok(kernel.getTemplateStats().last.hits >= 1, 'Reset 后 template cache 仍命中');
     assertResponseMatches(live2Delta.nodes, oracle.nodes, 'post-reset hit vs oracle');
   } finally {
-    if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
     if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
     if (prevProbe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prevProbe;
   }
 });
 
 test('warmTemplateFrame 校验/禁用开关与 warm-live 同 key 混合', async () => {
-  const prevV2 = globalThis.__typoraKernelV2;
   const prevDisable = globalThis.__typoraDisableTemplateCache;
-  globalThis.__typoraKernelV2 = true;
   try {
     const kernel = await freshKernel();
     const bodyOnlyEntry = requestFor(makeBodyOnlyTree()).nodes[0];
@@ -225,16 +220,13 @@ test('warmTemplateFrame 校验/禁用开关与 warm-live 同 key 混合', async 
     assert.ok(stats.last.hits >= 1);
     assert.equal(stats.last.misses, 0);
   } finally {
-    if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
     if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
   }
 });
 
 test('metricsRev 失配：旧模板条目保留但永不命中，重算结果与 oracle 逐 bit 一致', async () => {
-  const prevV2 = globalThis.__typoraKernelV2;
   const prevDisable = globalThis.__typoraDisableTemplateCache;
   const prevProbe = globalThis.__typoraKernelV2Probe;
-  globalThis.__typoraKernelV2 = true;
   delete globalThis.__typoraDisableTemplateCache;
   delete globalThis.__typoraKernelV2Probe;
   try {
@@ -287,7 +279,6 @@ test('metricsRev 失配：旧模板条目保留但永不命中，重算结果与
       assert.deepEqual(node.lines || [], want.lines || [], 'lines ' + node.path);
     }
   } finally {
-    if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
     if (prevDisable === undefined) delete globalThis.__typoraDisableTemplateCache; else globalThis.__typoraDisableTemplateCache = prevDisable;
     if (prevProbe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prevProbe;
   }

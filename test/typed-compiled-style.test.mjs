@@ -125,9 +125,7 @@ async function freshCaptureKernel(options = {}) {
 }
 
 test('typed CompiledStyle：flags 0x04、字段/未知键/font_metrics_id 编码与 Rust 解码校验一致', async () => {
-  const prevV2 = globalThis.__typoraKernelV2;
   const prevDisable = globalThis.__typoraDisableTypedCompiledStyle;
-  globalThis.__typoraKernelV2 = true;
   delete globalThis.__typoraDisableTypedCompiledStyle;
   try {
     assert.equal(STYLE_SCHEMA_REV, 2);
@@ -197,15 +195,12 @@ test('typed CompiledStyle：flags 0x04、字段/未知键/font_metrics_id 编码
     }
     assert.equal(sawTypedUpsert, true, 'delta 必须包含 typed UpsertStyle');
   } finally {
-    if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
     if (prevDisable === undefined) delete globalThis.__typoraDisableTypedCompiledStyle; else globalThis.__typoraDisableTypedCompiledStyle = prevDisable;
   }
 });
 
 test('__typoraDisableTypedCompiledStyle=true 回退 legacy StyleRecord，typed/legacy 布局输出逐 bit 一致', async () => {
-  const prevV2 = globalThis.__typoraKernelV2;
   const prevDisable = globalThis.__typoraDisableTypedCompiledStyle;
-  globalThis.__typoraKernelV2 = true;
   const runSequence = async (disableTyped) => {
     if (disableTyped) globalThis.__typoraDisableTypedCompiledStyle = true;
     else delete globalThis.__typoraDisableTypedCompiledStyle;
@@ -239,7 +234,6 @@ test('__typoraDisableTypedCompiledStyle=true 回退 legacy StyleRecord，typed/l
     const legacyDeltaHeader = parseHeader(legacy.frames[1].input);
     assert.equal(legacyDeltaHeader.flags & 0x04, 0);
   } finally {
-    if (prevV2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prevV2;
     if (prevDisable === undefined) delete globalThis.__typoraDisableTypedCompiledStyle; else globalThis.__typoraDisableTypedCompiledStyle = prevDisable;
   }
 });

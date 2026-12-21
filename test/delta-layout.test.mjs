@@ -11,12 +11,11 @@ const bytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_k
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const api = instance.exports;
 const transport = createWasmKernel(api);
-const sentPayloads = [];
+const fullRequests = [];
 const kernel = {
-  layout: (req) => transport.layout(req),
-  layoutDelta: (delta) => {
-    sentPayloads.push(delta);
-    return transport.layoutDelta(delta);
+  layout: (req) => {
+    fullRequests.push(req);
+    return transport.layout(req);
   }
 };
 const measure = (style, text) => {
@@ -61,21 +60,24 @@ function freshLayout(root) {
   applyBoxes(root, response);
 }
 
-test('持久 session：无变化时增量负载为空', () => {
+test('v2 Full：无 observer 每帧经 kernel.layout 全量请求', () => {
   const t = buildTree();
+  fullRequests.length = 0;
   const backend = createRustBackend({ kernel, measure, advances });
   backend.mount(t.body);
   backend.compute({ width: 800, height: 600 });
-  const firstCount = sentPayloads[sentPayloads.length - 1].upsert.length;
-  assert.ok(firstCount > 0, '首帧应全量发送');
+  assert.equal(fullRequests.length, 1, '首帧应发 v2 Full 请求');
+  assert.ok(Array.isArray(fullRequests[0].nodes) && fullRequests[0].nodes.length > 0, 'Full 请求含节点');
+  const firstBoxes = collectBoxes(t.body);
   backend.compute({ width: 800, height: 600 });
-  const second = sentPayloads[sentPayloads.length - 1];
-  assert.equal(second.upsert.length, 0, '无变化不应重发任何节点');
-  assert.equal(second.remove.length, 0);
+  assert.equal(fullRequests.length, 2, '无 observer 第二帧仍走 v2 Full');
+  assert.equal(fullRequests[1].tree, fullRequests[0].tree, '同根共享稳定 tree_key');
+  assert.deepEqual(collectBoxes(t.body), firstBoxes, '无变化帧几何稳定');
 });
 
-test('持久 session：文本变宽与样式变化后增量结果与全量一致', () => {
+test('v2 Full：文本变宽与样式变化后结果与全量一致', () => {
   const t = buildTree();
+  fullRequests.length = 0;
   const backend = createRustBackend({ kernel, measure, advances });
   backend.mount(t.body);
   backend.compute({ width: 800, height: 600 });
@@ -98,12 +100,13 @@ test('持久 session：文本变宽与样式变化后增量结果与全量一致
   assert.deepEqual(collectBoxes(t.body), collectBoxes(fresh.body));
 });
 
-test('持久 session：隐藏子树增量剪枝，显示后恢复并与全量一致', () => {
+test('v2 Full：隐藏子树不参与排版，显示后恢复并与全量一致', () => {
   const hiddenText = textOf('VAL');
   const hidden = node('div', { fontSize: '14px', lineHeight: '20px', display: 'block' }, [], hiddenText);
   const label = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('LBL'));
   const panel = node('div', { display: 'block', padding: '8px' }, [label, hidden]);
   const body = node('body', { width: '800px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [panel]);
+  fullRequests.length = 0;
   const backend = createRustBackend({ kernel, measure, advances });
   backend.mount(body);
   backend.compute({ width: 800, height: 600 });
@@ -111,13 +114,10 @@ test('持久 session：隐藏子树增量剪枝，显示后恢复并与全量一
   panel.dirty = { layout: true };
   panel._paintSource = true;
   backend.compute({ width: 800, height: 600 });
-  const hiddenUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
-  assert.ok(hiddenUpserts.includes('body/div[1]'), '隐藏根本身要更新');
-  assert.ok(!hiddenUpserts.some((p) => p.startsWith('body/div[1]/div[')), '隐藏时不发送其后代: ' + hiddenUpserts.join(','));
+  assert.equal(fullRequests.length, 2, '隐藏帧经 v2 Full');
   panel.style = { ...panel.style, display: 'block' };
   backend.compute({ width: 800, height: 600 });
-  const shownUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
-  assert.ok(shownUpserts.includes('body/div[1]/div[2]'), '显示后要重发隐藏子树后代: ' + shownUpserts.join(','));
+  assert.equal(fullRequests.length, 3, '显示帧经 v2 Full');
   const freshHiddenText = textOf('VAL');
   const freshHidden = node('div', { fontSize: '14px', lineHeight: '20px', display: 'block' }, [], freshHiddenText);
   const freshLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('LBL'));
@@ -128,7 +128,7 @@ test('持久 session：隐藏子树增量剪枝，显示后恢复并与全量一
 });
 
 
-test('持久 session：嵌套隐藏与隐藏期间增删后代，显示后重建', () => {
+test('v2 Full：嵌套隐藏与隐藏期间增删后代，显示后结果与全量一致', () => {
   const outerLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('OUTER'));
   const innerLabelText = textOf('INNER');
   const innerLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], innerLabelText);
@@ -136,14 +136,14 @@ test('持久 session：嵌套隐藏与隐藏期间增删后代，显示后重建
   const inner = node('div', { display: 'block', padding: '4px' }, [innerLabel, leaf]);
   const outer = node('div', { display: 'block' }, [outerLabel, inner]);
   const body = node('body', { width: '800px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [outer]);
+  fullRequests.length = 0;
   const backend = createRustBackend({ kernel, measure, advances });
   backend.mount(body);
   backend.compute({ width: 800, height: 600 });
 
   inner.style = { ...inner.style, display: 'none' };
   backend.compute({ width: 800, height: 600 });
-  const hideUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
-  assert.ok(!hideUpserts.some((p) => p.startsWith('body/div[1]/div[2]/')), '隐藏时不应发送 inner 后代: ' + hideUpserts.join(','));
+  assert.equal(fullRequests.length, 2, '隐藏帧经 v2 Full');
 
   // 隐藏期间改文本、删旧子节点、加新子节点；这些都不应进入请求，直到 inner 恢复显示。
   innerLabelText.text = 'CHANGED';
@@ -152,14 +152,11 @@ test('持久 session：嵌套隐藏与隐藏期间增删后代，显示后重建
   inner.children.push(extra);
   inner.children.splice(inner.children.indexOf(leaf), 1);
   backend.compute({ width: 800, height: 600 });
-  const stillHidden = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
-  assert.ok(!stillHidden.some((p) => p.startsWith('body/div[1]/div[2]/')), '隐藏期间也不应发送后代: ' + stillHidden.join(','));
+  assert.equal(fullRequests.length, 3, '隐藏期间仍走 v2 Full');
 
   inner.style = { ...inner.style, display: 'block' };
   backend.compute({ width: 800, height: 600 });
-  const shownUpserts = sentPayloads[sentPayloads.length - 1].upsert.map((entry) => entry.path);
-  assert.ok(shownUpserts.includes('body/div[1]/div[2]/div[1]'), '显示后要发送修改过的旧后代');
-  assert.ok(shownUpserts.includes('body/div[1]/div[2]/div[2]'), '显示后要发送隐藏期间新增的后代');
+  assert.equal(fullRequests.length, 4, '显示帧经 v2 Full');
 
   const freshOuterLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('OUTER'));
   const freshInnerLabel = node('div', { fontSize: '14px', lineHeight: '20px' }, [], textOf('CHANGED'));
@@ -171,8 +168,9 @@ test('持久 session：嵌套隐藏与隐藏期间增删后代，显示后重建
   assert.deepEqual(collectBoxes(body), collectBoxes(freshBody));
 });
 
-test('持久 session：删节点与加节点后增量结果与全量一致', () => {
+test('v2 Full：删节点与加节点后结果与全量一致', () => {
   const t = buildTree();
+  fullRequests.length = 0;
   const backend = createRustBackend({ kernel, measure, advances });
   backend.mount(t.body);
   backend.compute({ width: 800, height: 600 });

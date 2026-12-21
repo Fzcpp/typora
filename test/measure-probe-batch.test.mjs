@@ -441,7 +441,7 @@ function makeTree() {
   return { body, hud, label, value, mixed, hidden, svgWrap, pseudoHost, empty, white, cjk };
 }
 
-function runVariant({ withPrefetch, disable, deltaMode }) {
+function runVariant({ withPrefetch, disable }) {
   freshDom();
   globalThis.__typoraMeasureProbe = {};
   if (disable) globalThis.__typoraDisableMeasureProbeBatch = true;
@@ -462,16 +462,11 @@ function runVariant({ withPrefetch, disable, deltaMode }) {
       m.prefetchProbes(requests);
     };
   }
-  let delta = null;
-  if (deltaMode) {
-    delta = { upserts: [], visited: new Set(), cache: new Map(), oldKeys: new Set() };
-    options.delta = delta;
-  }
   const request = buildRequest(tree.body, { width: 800, height: 600 }, options);
-  return { request, delta, prefetchCalls, prefetchRequests, diag: { ...(globalThis.__typoraMeasureProbe || {}) } };
+  return { request, prefetchCalls, prefetchRequests, diag: { ...(globalThis.__typoraMeasureProbe || {}) } };
 }
 
-test('buildRequest 请求 JSON old vs new 字节级等价（全量 + delta；disable 开关回退等价）', () => {
+test('buildRequest 请求 JSON old vs new 字节级等价（全量；disable 开关回退等价）', () => {
   const oldFull = runVariant({ withPrefetch: false });
   const newFull = runVariant({ withPrefetch: true });
   const disFull = runVariant({ withPrefetch: true, disable: true });
@@ -489,20 +484,9 @@ test('buildRequest 请求 JSON old vs new 字节级等价（全量 + delta；dis
   assert.equal(disFull.prefetchCalls, 0, 'disable 开关下不得调用 prefetchMeasures');
   assert.equal(disFull.diag.batchCalls, undefined);
 
-  const oldDelta = runVariant({ withPrefetch: false, deltaMode: true });
-  const newDelta = runVariant({ withPrefetch: true, deltaMode: true });
-  const disDelta = runVariant({ withPrefetch: true, disable: true, deltaMode: true });
-  assert.ok(oldDelta.delta.upserts.length > 0);
-  assert.equal(JSON.stringify(newDelta.delta.upserts), JSON.stringify(oldDelta.delta.upserts), 'delta upserts JSON 必须逐字节相等');
-  assert.equal(JSON.stringify(disDelta.delta.upserts), JSON.stringify(oldDelta.delta.upserts));
-  assert.deepEqual([...newDelta.delta.visited].sort(), [...oldDelta.delta.visited].sort(), 'visited 集合必须一致');
-  assert.deepEqual([...disDelta.delta.visited].sort(), [...oldDelta.delta.visited].sort());
-  assert.equal(newDelta.delta.cache.size, oldDelta.delta.cache.size);
-  assert.ok((newDelta.diag.batchItems || 0) > 0, 'delta 模式同样走批量预填');
-  assert.equal(disDelta.prefetchCalls, 0);
 });
 
-test('buildRequest 增量二次调用（缓存命中 + 单节点变更）old vs new 字节级等价', () => {
+test('buildRequest 全量二次调用（单节点变更）old vs new 字节级等价', () => {
   const runTwoPass = (withPrefetch) => {
     freshDom();
     globalThis.__typoraMeasureProbe = {};
@@ -513,18 +497,10 @@ test('buildRequest 增量二次调用（缓存命中 + 单节点变更）old vs 
       measure: (style, text, node, opts) => m.measure(style, text, node, opts),
       advances: (style, text, node, opts) => m.advances(style, text, node, opts),
       firstLineStyleOf: (node) => node._firstLine || null,
-      delta: { upserts: [], visited: new Set(), cache: new Map(), oldKeys: new Set() }
     };
     if (withPrefetch) options.prefetchMeasures = (requests) => m.prefetchProbes(requests);
     const req1 = buildRequest(tree.body, { width: 800, height: 600 }, options);
-    const first = {
-      nodesJson: JSON.stringify(req1),
-      upsertsJson: JSON.stringify(options.delta.upserts),
-      visited: [...options.delta.visited].sort()
-    };
-    // 第二次：清空本轮 upserts/visited，只改一个文本节点 → 其余走 delta 缓存命中（descendLightBatched 路径）
-    options.delta.upserts.length = 0;
-    options.delta.visited.clear();
+    const first = { nodesJson: JSON.stringify(req1) };
     const changed = tree.cjk.childNodes[0];
     changed.text = '中Hg 变';
     changed.textContent = '中Hg 变';
@@ -532,18 +508,14 @@ test('buildRequest 增量二次调用（缓存命中 + 单节点变更）old vs 
     const req2 = buildRequest(tree.body, { width: 800, height: 600 }, options);
     return {
       first,
-      second: { nodesJson: JSON.stringify(req2), upsertsJson: JSON.stringify(options.delta.upserts), visited: [...options.delta.visited].sort() },
+      second: { nodesJson: JSON.stringify(req2) },
       diag: { ...(globalThis.__typoraMeasureProbe || {}) }
     };
   };
   const oldRun = runTwoPass(false);
   const newRun = runTwoPass(true);
   assert.equal(newRun.first.nodesJson, oldRun.first.nodesJson);
-  assert.equal(newRun.first.upsertsJson, oldRun.first.upsertsJson);
-  assert.deepEqual(newRun.first.visited, oldRun.first.visited);
   assert.equal(newRun.second.nodesJson, oldRun.second.nodesJson);
-  assert.equal(newRun.second.upsertsJson, oldRun.second.upsertsJson, '二次增量请求 upserts 必须逐字节一致');
-  assert.deepEqual(newRun.second.visited, oldRun.second.visited, '二次增量 visited 集合必须一致');
-  assert.ok(newRun.second.upsertsJson.length > 2, '单节点变更应产生 upsert');
+  assert.ok(newRun.second.nodesJson.includes('中Hg 变'), '单节点变更进入全量请求');
   assert.ok((newRun.diag.batchCalls || 0) >= 1);
 });

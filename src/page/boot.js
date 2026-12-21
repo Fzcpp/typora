@@ -10,7 +10,7 @@
  * 游戏自己的 <canvas>（three 的 #stage）每帧当纹理叠进去。
  */
 import { createRustBackend } from "../layout/rust-backend.js";
-import { createWasmKernel, isKernelV2Enabled } from "../layout/wasm-kernel.js";
+import { createWasmKernel } from "../layout/wasm-kernel.js";
 import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from "../layout/text-registry.js";
 import { createTextBatchScheduler } from "../layout/text-batch.js";
 import { createTextMeasure } from "../text/measure.js";
@@ -268,7 +268,6 @@ export function createV2TemplateWarmController(options = {}) {
   const viewport = options.viewport || { width: 0, height: 0 };
   const getRootFontSize = typeof options.getRootFontSize === "function" ? options.getRootFontSize : () => 16;
   const platformName = String(options.platformName || "web");
-  const checkKernelV2 = typeof options.isKernelV2Enabled === "function" ? options.isKernelV2Enabled : () => isKernelV2Enabled();
   const getFontsReady = typeof options.getFontsReady === "function" ? options.getFontsReady : () => {
     try {
       const fonts = typeof document !== "undefined" && document.fonts ? document.fonts : null;
@@ -382,7 +381,7 @@ export function createV2TemplateWarmController(options = {}) {
     if (platformName === "wx") return makeDoneCursor({ ok: false, skipped: "wx" });
     if (getPrewarmDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-prewarm" });
     if (getTemplateDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-template-cache" });
-    if (!kernel || !checkKernelV2() || kernel.kernelV2Available !== true || typeof kernel.warmTemplateFrame !== "function") {
+    if (!kernel || kernel.kernelV2Available !== true || typeof kernel.warmTemplateFrame !== "function") {
       return makeDoneCursor({ ok: false, skipped: "no-v2-kernel" });
     }
     const template = state.template;
@@ -1239,16 +1238,15 @@ export async function startTypora(options = {}) {
     return near(box.x, expected.x) && near(box.y, expected.y)
       && near(box.w, expected.w) && near(box.h, expected.h);
   };
-  const observerV2Active = () => isKernelV2Enabled()
-    && kernel.kernelV2Available === true
-    && !!compat.TreeMutationObserver
-    && typeof compat.TreeMutationObserver.takeInvalidations === 'function';
+  const observerActive = () => !!(kernel && kernel.kernelV2Available === true
+    && compat.TreeMutationObserver
+    && typeof compat.TreeMutationObserver.takeInvalidations === 'function');
   const pendingObserverInvalidations = () => {
-    if (!observerV2Active()) return 0;
+    if (!observerActive()) return 0;
     const observer = compat.TreeMutationObserver;
     return typeof observer.pendingCount === 'function' ? observer.pendingCount(root) : 0;
   };
-  const pendingV2MetricsRemeasure = () => observerV2Active() && v2MetricsRevision.pendingFullRemeasure === true;
+  const pendingV2MetricsRemeasure = () => observerActive() && v2MetricsRevision.pendingFullRemeasure === true;
   // Active-C：从本帧 structure 失效记录定位显式结构父集与其唯一 absolute/fixed 容器 scope；
   // 仅作为新事务分支候选，scene 侧全部条件不满足时仍回退既有 detached 守卫。
   const deriveHandCompositeCandidate = (records) => {
@@ -1310,7 +1308,7 @@ export async function startTypora(options = {}) {
       lastLayoutKind = 'full-forced';
       lastLayoutWho = layoutLabel(root);
       lastLayoutSources = '';
-    } else if (observerV2Active()) {
+    } else if (observerActive()) {
       // L2a: one tree_key session; the observer batch drives the delta op stream.
       // R1：先用与 v1 scoped 相同的 layoutPlan 求外围 scope；开关关闭或 plan 不可局部化时
       // scopes=null，scene 仍走现状 fullCollect。
@@ -1516,11 +1514,10 @@ export async function startTypora(options = {}) {
       viewport,
       getRootFontSize: () => rootFontSizePx(),
       platformName: platform.name,
-      isKernelV2Enabled: () => isKernelV2Enabled(),
     });
 
     return {
-      enabled: isKernelV2Enabled() && kernel.kernelV2Available === true,
+      enabled: !!(kernel && kernel.kernelV2Available === true),
       measure,
       registry: textRegistry,
       textBatch,
@@ -1564,11 +1561,9 @@ export async function startTypora(options = {}) {
       get preloadRejected() { return preloadRejected; },
     };
   };
-  const v2PrewarmAdapter = isKernelV2Enabled()
-    ? (globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
-      ? globalThis.__typoraV2Adapter
-      : createBootV2PrewarmAdapter())
-    : undefined;
+  const v2PrewarmAdapter = globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
+    ? globalThis.__typoraV2Adapter
+    : createBootV2PrewarmAdapter();
   let prewarmController = null;
   if (globalThis.__typoraDisablePrewarm === true) {
     globalThis.__typoraPrewarmState = {

@@ -16,7 +16,7 @@
 
 import { evaluateMath, isMathExpression } from '../../compat/src/css/values.js';
 import { svgIntrinsicOf, layoutSvgChildBoxes } from '../page/svg-markup.js';
-import { isKernelV2Enabled, bumpKernelV2Probe } from './wasm-kernel.js';
+import { bumpKernelV2Probe } from './wasm-kernel.js';
 
 const TEXT_TAGS = new Set(['#text']);
 
@@ -315,33 +315,16 @@ const COMPACT_STYLE_CACHE = new WeakMap();
  */
 const SESSION_STATES = new WeakMap();
 let sessionTreeCounter = 0;
-const SKELETON_SIG = { skeleton: true };
 
 function sessionStateFor(root) {
   let state = SESSION_STATES.get(root);
   if (!state) {
-    state = { tree: "t" + (++sessionTreeCounter), cache: new Map(), sent: false };
+    state = { tree: "t" + (++sessionTreeCounter) };
     SESSION_STATES.set(root, state);
   }
   return state;
 }
 
-function shallowSigOf(node) {
-  const parts = [];
-  for (const child of childrenOf(node)) {
-    if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
-    if (child.nodeType === 3 || child.tag === '#text' || child.tagName === '#text') {
-      parts.push("T" + String(child.text ?? child.nodeValue ?? child.textContent ?? ""));
-      continue;
-    }
-    if (child.pseudo) {
-      parts.push("P" + child.pseudo);
-      continue;
-    }
-    parts.push("E" + String(child.tagName || child.tag || "").toLowerCase());
-  }
-  return parts.join("\x01");
-}
 
 // Observer 侧 entry 签名：除直系文本/标签外还纳入稳定子键，父键/orderIndex，
 // 避免新节点替换、移动或排序变化被误判为未变而跳过重发。
@@ -451,7 +434,7 @@ export function buildRequest(root, viewport, options = {}) {
   // 在布局样式里。注入 styleOf 让内核吃计算值；没注入时退回 node.style。
   const styleOf = options.styleOf || ((node) => node.style || {});
   const localRoot = options.localRoot || null;
-  // 局部根只在传给内核的样式上合成定位/尺寸；节点真实计算样式与 delta 签名不受影响。
+  // 局部根只在传给内核的样式上合成定位/尺寸；节点真实计算样式与 observer 签名不受影响。
   const localRootStyle = (style) => {
     const overlay = { ...style };
     overlay.position = 'absolute';
@@ -472,8 +455,8 @@ export function buildRequest(root, viewport, options = {}) {
   const deferBatch = options.deferMeasures === true && options.textBatch && typeof options.textBatch.request === "function" ? options.textBatch : null;
   // ::first-line 的计算样式：没有首行规则时返回 null，走无首行的原路径。
   const firstLineStyleOf = options.firstLineStyleOf || null;
-  // L2a observer path: stable NodeId keys + scoped/shallow rebuilds. Defaults keep
-  // the v1/legacy request shape byte-for-byte unchanged.
+  // v2 observer/Full 请求构造：默认（无 stableKeys）按路径键生成 v2 Full 请求；
+  // observer 路径显式传 stableKeys + nodeKey 走稳定 NodeId。
   const stableKeys = options.stableKeys === true;
   const fullHiddenWalk = options.fullHiddenWalk === true;
   const shallowRequest = options.shallow === true;
@@ -497,7 +480,6 @@ export function buildRequest(root, viewport, options = {}) {
     return Number.isFinite(n) && n > 1 ? n : 1;
   };
 
-  const delta = options.delta || null;
   // 真实根字号（html 的 font-size，按实时视口求值）：rem 与继承 base 字号都以它为准。
   const resolveRootFontOption = () => {
     const raw = options.rootFontSize;
@@ -507,36 +489,8 @@ export function buildRequest(root, viewport, options = {}) {
     return Number.isFinite(n) && n > 0 ? n : 16;
   };
   const rootFontPx = resolveRootFontOption();
-  // 增量 session 里隐藏子树的骨架条目仍会占内核节点表/序列化体积：默认只保留
-  // 隐藏根（父节点的 inline 引理），后代不再发送，盒子由 applyBoxes 的统一归零负责。
-  // 非增量（判定/runtime/回退路径）保持原骨架，开关可一键回退。
-  const pruneHiddenDelta = Boolean(delta) && globalThis.__typoraDisableHiddenSubtreePrune !== true;
-  const emit = (entryToSend, sig) => {
-    if (delta) {
-      delta.visited.add(entryToSend.path);
-      delta.upserts.push(entryToSend);
-      delta.cache.set(entryToSend.path, sig);
-    } else {
-      nodes.push(entryToSend);
-    }
-  };
-  // 干净子树轻量枚举：只拼路径（同 walk 的计数规则），不碰样式/量宽。
-  const enumerateTouched = (node, path) => {
-    const counters = new Map();
-    for (const child of childrenOf(node)) {
-      if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
-      const childTag = String(child.tagName || child.tag || '').toLowerCase();
-      if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
-      if (child.pseudo) {
-        delta.visited.add(path + '::' + child.pseudo);
-        continue;
-      }
-      const index = (counters.get(childTag) || 0) + 1;
-      counters.set(childTag, index);
-      const childPath = path + '/' + childTag + '[' + index + ']';
-      delta.visited.add(childPath);
-      enumerateTouched(child, childPath);
-    }
+  const emit = (entryToSend) => {
+    nodes.push(entryToSend);
   };
   // entry 干净时仍要下探子节点（子孙可能单独变了）：按同序续走 walk 即可，无需建本节点 entry。
   const descendLight = (node, path, parentFontPx, parentKey = null) => {
@@ -584,7 +538,7 @@ export function buildRequest(root, viewport, options = {}) {
     // Observer 增量缓存：签名一致则整条 entry 与上次发送逐字段相同，跳过样式压缩、
     // 内联/度量与序列化，只继续下探子节点（子节点可能单独变化）。
     let observerSig = null;
-    if (entrySigCache && stableKeys && !delta) {
+    if (entrySigCache && stableKeys) {
       const firstLineRaw = rawFirst || null;
       const intrinsicKey = hasIntrinsic ? Number(intrinsic.width) + "x" + Number(intrinsic.height) : "";
       const spanKey = colSpan + "," + rowSpan;
@@ -664,63 +618,14 @@ export function buildRequest(root, viewport, options = {}) {
       entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
     }
     if (observerSig) entrySigCache.set(nodeKey, observerSig);
-    // 增量剪枝：签名全等 = 全量请求里这条 entry 一字不差，跳过构建与发送，
-    // 只下探子孙（它们可能单独变了）。display:none 子树走骨架枚举。
-    let sig = null;
-    if (delta) {
-      delta.visited.add(path);
-      bumpKernelV2Probe('sigVisits');
-      sig = {
-        rawStyle,
-        firstStyle: rawFirst || null,
-        parentFontPx,
-        rootFontPx,
-        vw: viewport.width,
-        vh: viewport.height,
-        shallow: shallowSigOf(node),
-        intrinsicKey: entry.intrinsic ? entry.intrinsic[0] + "x" + entry.intrinsic[1] : "",
-        spanKey: entry.colSpan + "," + entry.rowSpan,
-        transformKey: transformContainingBlock ? "1" : "",
-        svgKey: entry.tag === 'svg'
-          ? JSON.stringify([
-            svgAttrValue(node.attrs, 'width') || "",
-            svgAttrValue(node.attrs, 'height') || "",
-            svgAttrValue(node.attrs, 'viewBox') || ""
-          ])
-          : ""
-      };
-      const cached = delta.cache.get(path);
-      if (cached
-        && cached.rawStyle === sig.rawStyle
-        && (cached.firstStyle ?? null) === sig.firstStyle
-        && cached.parentFontPx === sig.parentFontPx
-        && cached.rootFontPx === sig.rootFontPx
-        && cached.vw === sig.vw
-        && cached.vh === sig.vh
-        && cached.shallow === sig.shallow
-        && cached.intrinsicKey === sig.intrinsicKey
-        && cached.spanKey === sig.spanKey
-        && cached.transformKey === sig.transformKey
-        && cached.svgKey === sig.svgKey) {
-        if (hidden) {
-          // 增量剪枝：后代不标记 visited（首次隐藏时从 session 移除），
-          // 不再走 enumerateTouched 把旧骨架条目保留在节点表里。
-          if (!pruneHiddenDelta) enumerateTouched(node, path);
-        } else if (entry.tag !== 'svg') {
-          descendLight(node, path, ownFontPx);
-        }
-        return;
-      }
-    }
     // display:none 的整棵子树不参与排版：Chrome 里它们的盒子全是 0，
     // 渲染与命中测试也会跳过。整棵子树的文本度量/样式序列化是纯浪费——
     // 羊了个羊在玩局时有 130 个隐藏节点，占请求量近一半。
     // 非增量/回退路径仍给后代发骨架条目（只有路径/tag/display:none）：内核对没排到的
     // 节点补零盒，避免判定侧把「没排到」误报成「缺节点」（dom-api 的零尺寸 span）。
-    // 增量路径 pruneHiddenDelta=true 时后代完全不发，applyBoxes 统一归零。
+    // 隐藏子树后代发骨架条目，applyBoxes 按骨架/零盒统一归零。
     if (hidden && !fullHiddenWalk) {
-      emit(entry, sig || SKELETON_SIG);
-      if (pruneHiddenDelta) return;
+      emit(entry);
       const skeleton = (parentNode, parentPath) => {
         const counters = new Map();
         let order = 0;
@@ -731,13 +636,13 @@ export function buildRequest(root, viewport, options = {}) {
           const childOrder = order++;
           if (child.pseudo) {
             const pseudoPath = parentPath + '::' + child.pseudo;
-            emit({ path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, SKELETON_SIG);
+            emit({ path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder });
             continue;
           }
           const index = (counters.get(childTag) || 0) + 1;
           counters.set(childTag, index);
           const childPath = parentPath + '/' + childTag + '[' + index + ']';
-          emit({ path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, SKELETON_SIG);
+          emit({ path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder });
           skeleton(child, childPath);
         }
       };
@@ -770,7 +675,7 @@ export function buildRequest(root, viewport, options = {}) {
         && cssAuto(style.width) && cssAuto(style.height)) {
         entry.style = { ...style, width: '100%' };
       }
-      emit(entry, sig || SKELETON_SIG);
+      emit(entry);
       return;
     }
     let childPaths = null;
@@ -1051,7 +956,7 @@ export function buildRequest(root, viewport, options = {}) {
       }
     }
     }
-    emit(entry, sig || SKELETON_SIG);
+    emit(entry);
     if (!shallowRequest) {
       for (const [child, [childPath, childOrder, childKey]] of childPaths) walk(child, childPath, ownFontPx, childOrder, nodeKey, childKey);
     }
@@ -1059,7 +964,7 @@ export function buildRequest(root, viewport, options = {}) {
 
   // ---- B15 Gate 2 Stage 1：两阶段 buildRequest（DOM 探针批量预填） ----
   // 仅当 boot 注入 options.prefetchMeasures 且未设回退开关 __typoraDisableMeasureProbeBatch=true
-  // 时启用：阶段1 收集 record 与度量请求（保持原 walk 的样式取值、delta 签名、visited、剪枝与遍历顺序），
+  // 时启用：阶段1 收集 record 与度量请求（保持原 walk 的样式取值与遍历顺序），
   // 阶段2 批量预填探针缓存，阶段3 按原顺序 finalize 度量/entry 并 emit（emit 顺序 = 原 DFS 先序）。
   // 关闭开关时走上面完全未改动的旧单阶段 walk，逐字节等价。
   const useProbeBatch = typeof options.prefetchMeasures === "function"
@@ -1070,23 +975,6 @@ export function buildRequest(root, viewport, options = {}) {
     const measureRequests = [];
     const pushMeasureRequest = (styleArg, textArg, nodeArg, optsArg) => {
       measureRequests.push({ style: styleArg, text: textArg, node: nodeArg, options: optsArg || null });
-    };
-    const descendLightBatched = (node, path, parentFontPx) => {
-      const counters = new Map();
-      let order = 0;
-      for (const child of childrenOf(node)) {
-        if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
-        const childTag = String(child.tagName || child.tag || '').toLowerCase();
-        if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
-        const childOrder = order++;
-        if (child.pseudo) {
-          walkBatched(child, path + '::' + child.pseudo, parentFontPx, childOrder);
-          continue;
-        }
-        const index = (counters.get(childTag) || 0) + 1;
-        counters.set(childTag, index);
-        walkBatched(child, path + '/' + childTag + '[' + index + ']', parentFontPx, childOrder);
-      }
     };
     const walkBatched = (node, path, parentFontPx = 16, orderIndex = 0) => {
       // 样式取值/压缩/first-line 与旧 walk 完全一致（含 localRoot 覆盖与继承字号折算）。
@@ -1119,53 +1007,8 @@ export function buildRequest(root, viewport, options = {}) {
       if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
         entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
       }
-      let sig = null;
-      if (delta) {
-        delta.visited.add(path);
-        bumpKernelV2Probe('sigVisits');
-        sig = {
-          rawStyle,
-          firstStyle: rawFirst || null,
-          parentFontPx,
-          rootFontPx,
-          vw: viewport.width,
-          vh: viewport.height,
-          shallow: shallowSigOf(node),
-          intrinsicKey: entry.intrinsic ? entry.intrinsic[0] + "x" + entry.intrinsic[1] : "",
-          spanKey: entry.colSpan + "," + entry.rowSpan,
-          transformKey: transformContainingBlock ? "1" : "",
-          svgKey: entry.tag === 'svg'
-            ? JSON.stringify([
-              svgAttrValue(node.attrs, 'width') || "",
-              svgAttrValue(node.attrs, 'height') || "",
-              svgAttrValue(node.attrs, 'viewBox') || ""
-            ])
-            : ""
-        };
-        const cached = delta.cache.get(path);
-        if (cached
-          && cached.rawStyle === sig.rawStyle
-          && (cached.firstStyle ?? null) === sig.firstStyle
-          && cached.parentFontPx === sig.parentFontPx
-          && cached.rootFontPx === sig.rootFontPx
-          && cached.vw === sig.vw
-          && cached.vh === sig.vh
-          && cached.shallow === sig.shallow
-          && cached.intrinsicKey === sig.intrinsicKey
-          && cached.spanKey === sig.spanKey
-          && cached.transformKey === sig.transformKey
-          && cached.svgKey === sig.svgKey) {
-          if (hidden) {
-            if (!pruneHiddenDelta) enumerateTouched(node, path);
-          } else if (entry.tag !== 'svg') {
-            descendLightBatched(node, path, ownFontPx);
-          }
-          return;
-        }
-      }
       if (hidden) {
-        records.push({ kind: 'emit', entry, sig: sig || SKELETON_SIG });
-        if (pruneHiddenDelta) return;
+        records.push({ kind: 'emit', entry });
         const skeleton = (parentNode, parentPath) => {
           const counters = new Map();
           let order = 0;
@@ -1176,13 +1019,13 @@ export function buildRequest(root, viewport, options = {}) {
             const childOrder = order++;
             if (child.pseudo) {
               const pseudoPath = parentPath + '::' + child.pseudo;
-              records.push({ kind: 'emit', entry: { path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, sig: SKELETON_SIG });
+              records.push({ kind: 'emit', entry: { path: pseudoPath, parent: parentPathOf(pseudoPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder } });
               continue;
             }
             const index = (counters.get(childTag) || 0) + 1;
             counters.set(childTag, index);
             const childPath = parentPath + '/' + childTag + '[' + index + ']';
-            records.push({ kind: 'emit', entry: { path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder }, sig: SKELETON_SIG });
+            records.push({ kind: 'emit', entry: { path: childPath, parent: parentPathOf(childPath), tag: childTag, text: '', style: { display: 'none' }, orderIndex: childOrder } });
             skeleton(child, childPath);
           }
         };
@@ -1209,7 +1052,7 @@ export function buildRequest(root, viewport, options = {}) {
           && cssAuto(style.width) && cssAuto(style.height)) {
           entry.style = { ...style, width: '100%' };
         }
-        records.push({ kind: 'emit', entry, sig: sig || SKELETON_SIG });
+        records.push({ kind: 'emit', entry });
         return;
       }
       const inline = [];
@@ -1263,7 +1106,7 @@ export function buildRequest(root, viewport, options = {}) {
           || String(rawFirstLineHeight).trim().toLowerCase() === 'normal';
         if (firstNormalLineHeight) pushMeasureRequest(firstStyle, null, node, { sample: 'Hg', styleProbe: true });
       }
-      records.push({ kind: 'node', node, entry, sig, style, firstStyle, inline, textItems, textJoined });
+      records.push({ kind: 'node', node, entry, style, firstStyle, inline, textItems, textJoined });
       for (const [child, [childPath, childOrder]] of childPaths) walkBatched(child, childPath, ownFontPx, childOrder);
     };
 
@@ -1273,8 +1116,8 @@ export function buildRequest(root, viewport, options = {}) {
     }
     // 阶段3：按 record 先序结算（与原 walk 的 entry 字段赋值顺序/数值/emit 顺序逐项一致）。
     for (const rec of records) {
-      if (rec.kind === 'emit') { emit(rec.entry, rec.sig); continue; }
-      const { node, entry, sig, style, firstStyle, inline, textItems, textJoined } = rec;
+      if (rec.kind === 'emit') { emit(rec.entry); continue; }
+      const { node, entry, style, firstStyle, inline, textItems, textJoined } = rec;
       for (const item of textItems) {
         const text = item.text;
         const metrics = measure(style, text, node);
@@ -1373,7 +1216,7 @@ export function buildRequest(root, viewport, options = {}) {
           entry.firstLine = { style: firstStyle };
         }
       }
-      emit(entry, sig || SKELETON_SIG);
+      emit(entry);
     }
   } else {
     const rootTag = String(root.tagName || root.tag || 'body').toLowerCase();
@@ -1386,8 +1229,8 @@ export function buildRequest(root, viewport, options = {}) {
 
 /** 把内核结果写回树：node.layout 是绘制端与几何 getter 认的形状。 */
 // ---- B18 Step2b L2a: observer-mode (stable NodeId keys) helpers ----
-// These helpers only serve the v2 observer path; the v1/legacy buildRequest path
-// never calls them, so its request bytes and behavior stay unchanged.
+// These helpers only serve the v2 observer path; the v2 Full path never calls
+// them, so its request bytes and behavior stay unchanged.
 function observerChildrenList(node) {
   const out = [];
   for (const child of childrenOf(node)) {
@@ -1914,11 +1757,6 @@ export function createRustBackend(options = {}) {
         state.observer.live.clear();
         if (state.observer.sigCache) state.observer.sigCache.clear();
       }
-      if (state) {
-        state.sent = false;
-        state.cache.clear();
-        state.localKey = null;
-      }
     } catch { /* ignore */ }
   };
   return {
@@ -1943,16 +1781,17 @@ export function createRustBackend(options = {}) {
       // records the four source classes; this path rebuilds only affected entries
       // with stable NodeId keys and lets wasm-kernel encode the frozen LK2 ops.
       const observer = options.treeObserver || null;
-      const baseObserverEligible = isKernelV2Enabled()
-        && !!observer
+      const observerSupported = !!observer
         && typeof observer.takeInvalidations === 'function'
         && kernel.kernelV2Available === true
         && typeof kernel.layoutDelta === 'function'
         && !localRoot;
-      const observerPreviewState = baseObserverEligible ? sessionStateFor(root) : null;
-      const observerEligible = baseObserverEligible
-        && !(observerPreviewState && observerPreviewState.observer && observerPreviewState.observer.failed === true);
-      if (observerEligible) {
+      let observerActive = observerSupported;
+      if (observerActive) {
+        const existingObserver = sessionStateFor(root).observer;
+        if (existingObserver && existingObserver.failed === true) observerActive = false;
+      }
+      if (observerActive) {
         const maxObserverRecovery = 2;
         let recoveryAttempts = 0;
         let recoveryCounted = false;
@@ -2159,7 +1998,6 @@ export function createRustBackend(options = {}) {
               replaceLiveEntries(fullEntries);
               obs.ready = true;
               obs.lastViewport = { width: viewport.width, height: viewport.height };
-              state.sent = true;
               const container = runAfterLayout(checkContainers);
               pushTrace({
                 prepMs: entriesBuilt - passStarted,
@@ -2492,124 +2330,10 @@ export function createRustBackend(options = {}) {
         }
       }
 
-      if (typeof kernel.layoutDelta === 'function') {
-        const state = sessionStateFor(root);
-        if (!observerEligible && state.observer && state.observer.ready) {
-          // Switching back to legacy/localRoot must not splice normal-path entries
-          // on top of the stable-key v2 session; restart with a Full reset.
-          state.observer.ready = false;
-          state.observer.live.clear();
-          state.sent = false;
-          state.cache.clear();
-          state.localKey = null;
-        }
-        // 局部根的合成几何/尺寸变了必须让内核 session 重新收到根节点；否则旧合成样式会被沿用。
-        if (localRoot) {
-          const localKey = [localRoot.x, localRoot.y, localRoot.width, localRoot.height == null ? 'auto' : localRoot.height].join('|');
-          if (state.localKey !== localKey) {
-            state.localKey = localKey;
-            state.sent = false;
-            state.cache.clear();
-          }
-        } else if (state.localKey != null) {
-          state.localKey = null;
-          state.sent = false;
-          state.cache.clear();
-        }
-        const trace = globalThis.__typoraLayoutTrace;
-        let buildMs = 0, kernelMs = 0, applyMs = 0, containerMs = 0, upserts = 0;
-        let removedTotal = 0;
-        const firstReset = !state.sent;
-        const kernelDetail = trace ? makeKernelDetail() : null;
-        try {
-          const runPass = (checkContainers) => {
-            const started = trace ? performance.now() : 0;
-            const delta = {
-              cache: state.cache,
-              upserts: [],
-              visited: new Set(),
-              oldKeys: new Set(state.cache.keys())
-            };
-            const req = buildRequest(root, viewport, { ...requestOptions, delta });
-            const removals = state.sent ? [...delta.oldKeys].filter((p) => !delta.visited.has(p)) : [];
-            removedTotal += removals.length;
-            const built = trace ? performance.now() : 0;
-            const response = kernel.layoutDelta({
-              tree: state.tree,
-              viewport: req.viewport,
-              reset: !state.sent,
-              remove: removals,
-              upsert: delta.upserts
-            }, kernelDetail);
-            const laid = trace ? performance.now() : 0;
-            if (!response || response.error) throw new Error((response && response.error) || 'delta 无响应');
-            if (kernelDetail) {
-              kernelDetail.responseNodes += Array.isArray(response.nodes) ? response.nodes.length : (Array.isArray(response.changed) ? response.changed.length : 0);
-            }
-            applyBoxes(root, response);
-            const applied = trace ? performance.now() : 0;
-            for (const p of removals) state.cache.delete(p);
-            state.sent = true;
-            const containerStart = trace && checkContainers ? performance.now() : 0;
-            const changed = checkContainers && typeof options.afterLayout === 'function' && options.afterLayout(root);
-            if (trace) {
-              buildMs += built - started;
-              kernelMs += laid - built;
-              applyMs += applied - laid;
-              containerMs += containerStart ? performance.now() - containerStart : 0;
-              upserts += delta.upserts.length;
-            }
-            return { changed, visitedCount: delta.visited.size };
-          };
-          let pass = runPass(true);
-          if (pass.changed) pass = runPass(true);
-          if (pass.changed) pass = runPass(false);
-          if (trace) {
-            trace.push({
-              buildMs: +buildMs.toFixed(2),
-              kernelMs: +kernelMs.toFixed(2),
-              applyMs: +applyMs.toFixed(2),
-              containerMs: +containerMs.toFixed(2),
-              upserts,
-              nodes: pass.visitedCount,
-              visitedNodes: pass.visitedCount,
-              scopeNodes: state.cache.size,
-              removed: removedTotal,
-              reset: firstReset,
-              delta: true,
-              ...(localRoot ? { local: true } : {}),
-              ...(kernelDetail ? {
-                jsonEncodeMs: +kernelDetail.jsonEncodeMs.toFixed(2),
-                wasmCallMs: +kernelDetail.wasmCallMs.toFixed(2),
-                jsonParseMs: +kernelDetail.jsonParseMs.toFixed(2),
-                responseBytes: kernelDetail.responseBytes,
-                responseNodes: kernelDetail.responseNodes,
-                kernelCalls: kernelDetail.kernelCalls,
-                ...(kernelDetail.templateEntries != null ? {
-                  templateHits: kernelDetail.templateHits,
-                  templateMisses: kernelDetail.templateMisses,
-                  templateEntries: kernelDetail.templateEntries,
-                  templateBytes: kernelDetail.templateBytes,
-                } : {})
-              } : {})
-            });
-          }
-          return true;
-        } catch (error) {
-          state.sent = false;
-          state.cache.clear();
-          try {
-            kernel.layoutDelta({ tree: state.tree, viewport: { width: viewport.width, height: viewport.height }, reset: true, remove: [], upsert: [] });
-          } catch { /* 全量路会重新排一遍 */ }
-          if (globalThis.__typoraLayoutTrace) {
-            globalThis.__typoraLayoutTrace.push({ buildMs: 0, kernelMs: 0, applyMs: 0, nodes: 0, deltaError: String(error && error.message || error) });
-          }
-          // 落到下方无状态全量路自愈。
-        }
-      }
       const started = performance.now();
       const kernelDetail = globalThis.__typoraLayoutTrace ? makeKernelDetail() : null;
-      let request = buildRequest(root, viewport, requestOptions);
+      const stateTree = sessionStateFor(root).tree;
+      let request = { ...buildRequest(root, viewport, requestOptions), tree: stateTree };
       const built = performance.now();
       let response = kernel.layout(request, kernelDetail);
       let laid = performance.now();
@@ -2621,7 +2345,7 @@ export function createRustBackend(options = {}) {
       if (typeof options.afterLayout === 'function') {
         for (let pass = 0; pass < 2; pass++) {
           if (!options.afterLayout(root)) break;
-          request = buildRequest(root, viewport, requestOptions);
+          request = { ...buildRequest(root, viewport, requestOptions), tree: stateTree };
           response = kernel.layout(request, kernelDetail);
           laid = performance.now();
           if (response && response.error) throw new Error('[typora] 内核报错: ' + response.error);
