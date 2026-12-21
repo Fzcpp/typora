@@ -288,6 +288,9 @@ export function createPrewarm(options = {}) {
       templateBytes: 0,
       templateHits: 0,
       templateMisses: 0,
+      templateVariantsWarmed: 0,
+      templateVariantsTotal: 0,
+      templateVariantsSkipped: 0,
       skippedReasons: {},
     },
   };
@@ -850,6 +853,8 @@ export function createPrewarm(options = {}) {
           template,
           hasTemplate: !!template,
           markCount: template && Array.isArray(template.marks) ? template.marks.length : 0,
+          templateVariants: st && st.snapshot ? st.snapshot.templateVariants || null : null,
+          budgetRemainingMs: Math.max(0, state.budgetMs - (nowMs() - startedAt)),
         };
         const res = options.v2Adapter.warmTemplateState(stateArg, entries, stylesFor);
         if (res && res.ok === true) {
@@ -861,6 +866,17 @@ export function createPrewarm(options = {}) {
           if (bytes > state.v2.templateBytes) state.v2.templateBytes = bytes;
           if (Number.isFinite(Number(res.templateHits))) state.v2.templateHits += Number(res.templateHits) || 0;
           if (Number.isFinite(Number(res.templateMisses))) state.v2.templateMisses += Number(res.templateMisses) || 0;
+          const variantTotal = Number(res.variantsTotal) || 0;
+          if (variantTotal > 0) {
+            state.v2.templateVariantsTotal += variantTotal;
+            state.v2.templateVariantsWarmed += Number(res.variantsWarmed) || 0;
+            const variantSkipped = Number(res.variantsSkipped) || 0;
+            if (variantSkipped > 0) {
+              state.v2.templateVariantsSkipped += variantSkipped;
+              const reason = res.variantsSkippedReason || 'budget';
+              state.v2.skippedReasons[reason] = (state.v2.skippedReasons[reason] || 0) + variantSkipped;
+            }
+          }
         } else if (res && res.skipped) {
           state.v2.templateSkipped += 1;
           state.v2.skippedReasons[res.skipped] = (state.v2.skippedReasons[res.skipped] || 0) + 1;

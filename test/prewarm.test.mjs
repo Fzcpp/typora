@@ -641,3 +641,39 @@ test('S4 v2Adapter 缺少 warmTemplateState（Step2c 未实现）：P3 保留 la
   assert.equal(controller.state.layoutStatesWarmed, 2);
   cleanupGlobals();
 });
+
+test('A0 v2 P3：透传 templateVariants/budgetRemainingMs，聚合变体计数且 plan.total 不变', async () => {
+  cleanupGlobals();
+  const h = makeHooks({ v2: true });
+  const seen = [];
+  h.v2Adapter.warmTemplateState = (stateArg) => {
+    seen.push(stateArg);
+    const hasVariants = !!(stateArg.templateVariants && stateArg.templateVariants.classes);
+    return {
+      ok: true, templateHits: 0, templateMisses: 0, templateEntries: 10, templateBytes: 1000,
+      variantsTotal: hasVariants ? 2 : 0, variantsWarmed: hasVariants ? 1 : 0,
+      variantsSkipped: hasVariants ? 1 : 0, variantsSkippedReason: hasVariants ? 'budget' : '',
+    };
+  };
+  const manifest = makeManifest();
+  manifest.states[1].snapshot = {
+    templateVariants: { version: 1, classes: [{ id: 'x', variants: [{ overrides: {} }, { overrides: {} }] }] },
+  };
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(manifest)),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, v2Adapter: h.v2Adapter, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done');
+  assert.equal(controller.state.total, controller.state.textEntries + controller.state.dynamicSamples + controller.state.emptySamples + controller.state.glyphEntries + 2 + 1, 'P3 仍每 state 1 个 item，total 口径不变');
+  assert.equal(seen.length, 2);
+  const deckArg = seen.find((s) => s.id === 'deck');
+  assert.ok(deckArg.templateVariants && deckArg.templateVariants.classes.length === 1);
+  assert.ok(Number.isFinite(deckArg.budgetRemainingMs) && deckArg.budgetRemainingMs >= 0);
+  assert.equal(controller.state.v2.templateVariantsTotal, 2);
+  assert.equal(controller.state.v2.templateVariantsWarmed, 1);
+  assert.equal(controller.state.v2.templateVariantsSkipped, 1);
+  assert.equal(controller.state.v2.skippedReasons.budget, 1);
+  cleanupGlobals();
+});

@@ -105,8 +105,25 @@ const manifest = {
 const allDynamic = new Set(); const allSymbols = new Set([':', '×', '/', '%', '+', '·', '♛', '←', '!']); const allCjk = new Set(); const allLatin = new Set(); const allAssets = new Set();
 const globalStyleByJson = new Map(); let globalStyleSeq = 0;
 
+const HUD_VARIANT_SPECS = {
+  battle: [
+    {
+      id: 'elixir-row', className: 'elixir-row', dynamicId: 'elixir-count',
+      values: ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10'],
+    },
+    {
+      id: 'phase-label', idMatch: 'phase-label', dynamicId: 'phase-label',
+      values: ['准备', '常规时间', '双倍圣水', '加时赛', '三倍圣水', '对战结束'],
+    },
+    {
+      id: 'elixir-rate', idMatch: 'elixir-rate', dynamicId: 'elixir-rate',
+      values: ['×1', '×2', '×3'],
+    },
+  ],
+};
+
 const captureState = async (id, step, rootSelector) => {
-  const data = await page.evaluate(({ id, step, rootSelector, viewport, styleKeys }) => {
+  const data = await page.evaluate(({ id, step, rootSelector, viewport, styleKeys, variantSpecs }) => {
     const rootNode = globalThis.__typora && globalThis.__typora.root;
     if (!rootNode) return { error: 'no __typora.root' };
     const styles = {}; const refByKey = new Map(); let seq = 0;
@@ -332,8 +349,89 @@ const captureState = async (id, step, rootSelector) => {
       const marks = chosen.map((info) => info.idx).sort((a, b) => a - b);
       template = { version: 1, root: templateTree, marks };
     }
-    return { id, step, viewport, snapshot: { rootSelector, dom: snap, template }, texts, containers: [], dynamicTexts: dynamicStyles.size ? [{ family: 'digits', format: '0-10' }, { family: 'timer', format: 'm:ss' }] : [], styles, dynamicStyles: Array.from(dynamicStyles), symbols: Array.from(symbols), cjk: Array.from(cjk), latin: Array.from(latin), assets: Array.from(assets) };
-  }, { id, step, rootSelector, viewport: [width, height], styleKeys: STYLE_KEYS });
+    // A0：可选 HUD 变体（base 复用 template 的 styleRef，overrides 用非空白文本槽位序号）。
+    let templateVariants = null;
+    if (Array.isArray(variantSpecs) && variantSpecs.length) {
+      const classes = [];
+      let tplIndex = 0;
+      const nonWhitespaceSlots = (tn) => {
+        const out = [];
+        const scan = (node) => {
+          if (!node) return;
+          if (node.kind === 'text') {
+            const text = String(node.text == null ? '' : node.text);
+            if (text.trim() !== '') out.push(text);
+            return;
+          }
+          if (node.kind === 'element' && node.node) { scan(node.node); return; }
+          for (const part of node.content || []) scan(part);
+        };
+        scan(tn);
+        return out;
+      };
+      const findById = (node, targetId) => {
+        if (!node || node.nodeType !== 1) return null;
+        if (String(node.id || '') === targetId) return node;
+        if (String(node.tagName || node.tag || '').toLowerCase() === 'svg') return null;
+        for (const kid of node._children || []) {
+          if (!kid || kid._pseudo || kid.nodeType !== 1) continue;
+          const found = findById(kid, targetId);
+          if (found) return found;
+        }
+        return null;
+      };
+      const directText = (node) => {
+        let out = '';
+        for (const kid of (node && node._children) || []) {
+          if (!kid || kid._pseudo) continue;
+          if (kid.nodeType === 3 || kid.tagName === '#TEXT' || kid.tag === '#text') {
+            out += String(kid._text != null ? kid._text : (kid.nodeValue != null ? kid.nodeValue : (kid.textContent != null ? kid.textContent : '')));
+          }
+        }
+        return out;
+      };
+      const walkSpecs = (node, parentFontPx) => {
+        if (!node || node.nodeType !== 1) return;
+        const computed = node._computed || {};
+        const ownFont = fontSizePxOf(computed.fontSize, parentFontPx);
+        const idx = tplIndex++;
+        const cls = Array.from(node._classes || []).join(' ');
+        const clsList = cls ? cls.split(/\s+/) : [];
+        const nodeId = String(node.id || '');
+        for (const spec of variantSpecs) {
+          const match = (spec.idMatch && nodeId === spec.idMatch) || (spec.className && clsList.includes(spec.className));
+          if (!match) continue;
+          const base = buildTemplateNode(node, parentFontPx);
+          if (!base) continue;
+          const slots = nonWhitespaceSlots(base);
+          const targetNode = findById(node, spec.dynamicId || spec.idMatch || nodeId) || node;
+          const dynamicText = directText(targetNode);
+          const hits = slots.map((text, slot) => ({ text, slot }))
+            .filter((item) => item.text === dynamicText || item.text.trim() === dynamicText.trim());
+          if (hits.length !== 1) throw new Error('templateVariants slot match failed for ' + spec.id + ': ' + JSON.stringify({ dynamicText, slots }));
+          const slotKey = String(hits[0].slot);
+          const variants = spec.values.map((value) => ({ overrides: { [slotKey]: String(value) } }));
+          classes.push({ id: spec.id, rootIndex: idx, marks: [0], base, variants });
+        }
+        const tag = String(node.tagName || node.tag || 'div').toLowerCase();
+        if (tag !== 'svg') {
+          for (const kid of node._children || []) {
+            if (!kid || kid._pseudo || kid.nodeType !== 1) continue;
+            walkSpecs(kid, ownFont);
+          }
+        }
+      };
+      if (templateRootNode) walkSpecs(templateRootNode, 16);
+      if (classes.length) {
+        const specOrder = new Map(variantSpecs.map((spec, index) => [spec.id, index]));
+        classes.sort((a, b) => (specOrder.get(a.id) ?? 0) - (specOrder.get(b.id) ?? 0));
+        templateVariants = { version: 1, classes };
+      }
+    }
+    const snapshot = { rootSelector, dom: snap, template };
+    if (templateVariants) snapshot.templateVariants = templateVariants;
+    return { id, step, viewport, snapshot, texts, containers: [], dynamicTexts: dynamicStyles.size ? [{ family: 'digits', format: '0-10' }, { family: 'timer', format: 'm:ss' }] : [], styles, dynamicStyles: Array.from(dynamicStyles), symbols: Array.from(symbols), cjk: Array.from(cjk), latin: Array.from(latin), assets: Array.from(assets) };
+  }, { id, step, rootSelector, viewport: [width, height], styleKeys: STYLE_KEYS, variantSpecs: HUD_VARIANT_SPECS[id] || [] });
   if (data.error) throw new Error(data.error);
   const refMap = new Map();
   for (const [localRef, styleObj] of Object.entries(data.styles || {})) {
@@ -359,7 +457,17 @@ const captureState = async (id, step, rootSelector) => {
   const remappedTemplate = data.snapshot && data.snapshot.template && data.snapshot.template.root
     ? { version: 1, root: remapTemplateNode(data.snapshot.template.root), marks: Array.isArray(data.snapshot.template.marks) ? data.snapshot.template.marks.slice(0, 64) : [] }
     : null;
-  const remappedSnapshot = { rootSelector: data.snapshot ? data.snapshot.rootSelector : null, dom: data.snapshot ? data.snapshot.dom : [], ...(remappedTemplate ? { template: remappedTemplate } : {}) };
+  const remappedVariants = data.snapshot && data.snapshot.templateVariants
+    ? {
+        version: 1,
+        classes: data.snapshot.templateVariants.classes.map((cls) => ({
+          ...cls,
+          base: remapTemplateNode(cls.base),
+          variants: (cls.variants || []).map((variant) => ({ ...variant, overrides: { ...(variant.overrides || {}) } })),
+        })),
+      }
+    : null;
+  const remappedSnapshot = { rootSelector: data.snapshot ? data.snapshot.rootSelector : null, dom: data.snapshot ? data.snapshot.dom : [], ...(remappedTemplate ? { template: remappedTemplate } : {}), ...(remappedVariants ? { templateVariants: remappedVariants } : {}) };
   manifest.states.push({ id, step, viewport: [width, height], snapshot: remappedSnapshot, texts: remappedTexts, containers: data.containers, dynamicTexts: data.dynamicTexts });
   for (const rr of remappedDynamic) allDynamic.add(rr);
   for (const s of data.symbols || []) allSymbols.add(s);

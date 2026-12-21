@@ -38,6 +38,14 @@ const PREWARM_BUDGET_MS = 2500;
 // 不改产品默认 2500ms、不改 PREWARM_BUDGET_MS 门与断言）。
 const FUNCTIONAL_PREWARM_BUDGET_MS = 30000;
 const NAV_LABELS = ['help', 'settings', 'deck', 'battle', 'battle-pause', 'battle-resume', 'battle-sample'];
+const WARM_MANIFEST = JSON.parse(readFileSync(manifestPath, 'utf8'));
+const HUD_VARIANT_COUNT = (WARM_MANIFEST.states || []).reduce((sum, st) => {
+  const classes = st && st.snapshot && st.snapshot.templateVariants && Array.isArray(st.snapshot.templateVariants.classes)
+    ? st.snapshot.templateVariants.classes : [];
+  return sum + classes.reduce((n, cls) => n + (cls && Array.isArray(cls.variants) ? cls.variants.length : 0), 0);
+}, 0);
+const BASE_WARM_ENTRIES = 90;
+const BASE_WARM_BYTES = 349810;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.css': 'text/css; charset=utf-8',
@@ -839,6 +847,11 @@ async function main() {
     templateBytes: warmV2.templateBytes || 0, templateHits: warmV2.templateHits || 0, templateMisses: warmV2.templateMisses || 0,
     skippedReasons: warmV2.skippedReasons || {},
   };
+  const warmVariants = {
+    total: warmV2.templateVariantsTotal || 0,
+    warmed: warmV2.templateVariantsWarmed || 0,
+    skipped: warmV2.templateVariantsSkipped || 0,
+  };
   const postDelta = templateStatsDelta(on.adapterFinal ? on.adapterFinal.templateStats : null, on.baseSnap.templateStats);
   const probePostDelta = probeDelta(on.finalProbe, on.baseSnap.probe);
   const traceWithFields = on.traceTemplate.withTemplateFields;
@@ -881,6 +894,14 @@ async function main() {
   setGate('warmFramesWriteOnly', warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
     && warmEntries > 0 && warmEntries <= TEMPLATE_MAX_ENTRIES && warmBytes > 0 && warmBytes <= TEMPLATE_MAX_BYTES,
     { templateWarmed: warmStats.templateWarmed, templateSkipped: warmStats.templateSkipped, templatePending: warmStats.templatePending, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses, skippedReasons: warmStats.skippedReasons, limits: { entries: TEMPLATE_MAX_ENTRIES, bytes: TEMPLATE_MAX_BYTES } });
+  setGate('hudTemplateVariantsWarm', HUD_VARIANT_COUNT > 0
+      && warmVariants.total === HUD_VARIANT_COUNT && warmVariants.warmed === HUD_VARIANT_COUNT && warmVariants.skipped === 0
+      && warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
+      && warmEntries >= BASE_WARM_ENTRIES + HUD_VARIANT_COUNT && warmEntries <= TEMPLATE_MAX_ENTRIES
+      && warmBytes > BASE_WARM_BYTES && warmBytes <= TEMPLATE_MAX_BYTES
+      && onResidualMeasure === 0 && onResidualAdvances === 0
+      && on.analysis.baselineKeys.measureUnique === 0 && on.analysis.baselineKeys.advancesUnique === 0,
+    { expectedVariants: HUD_VARIANT_COUNT, variants: warmVariants, warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses }, entriesBudget: { baseline: BASE_WARM_ENTRIES, expectedMin: BASE_WARM_ENTRIES + HUD_VARIANT_COUNT, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { baseline: BASE_WARM_BYTES, limit: TEMPLATE_MAX_BYTES }, residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique } });
   setGate('resetRetainsEntries', warmEntries > 0 && on.analysis && Boolean(on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries > 0),
     { warmTemplateEntries: warmEntries, adapterAfterPrewarmEntries: on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries });
   setGate('firstDeckInsertTemplateHit', Boolean(on.deckStep && on.deckStep.templateStats.hits > 0 && on.deckStep.templateStats.entries > 0 && on.deckStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.deckStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
