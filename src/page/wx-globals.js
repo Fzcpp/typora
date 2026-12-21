@@ -14,6 +14,126 @@
 import { inflateGzip } from "./inflate.js";
 import { bytesToBase64, utf8ToBase64 } from "./base64.js";
 
+// 真机 JSVM 没有 TextEncoder/TextDecoder 全局（实测启动即 ReferenceError，
+// 模拟器/浏览器都有所以测不出来）。纯 JS UTF-8 编解码 shim 放模块顶层并导出：
+// 各模块模块求值期只建立懒包装器，首次使用时才从 globalThis 取构造器；
+// 缺失时回退这里，不依赖 installWxGlobals 先执行；浏览器已有原生时仍优先原生。
+const encodeCodePoint = (cp) => {
+  if (cp < 0x80) return [cp];
+  if (cp < 0x800) return [0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)];
+  if (cp < 0x10000) return [0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
+  return [0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
+};
+export class TextEncoderShim {
+  encode(input = "") {
+    const str = String(input);
+    const bytes = [];
+    for (let i = 0; i < str.length; i++) {
+      let cp = str.codePointAt(i);
+      if (cp > 0xffff) i += 1;
+      if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+      for (const byte of encodeCodePoint(cp)) bytes.push(byte);
+    }
+    return new Uint8Array(bytes);
+  }
+  encodeInto(source, destination) {
+    const str = String(source);
+    let read = 0;
+    let written = 0;
+    while (read < str.length) {
+      let cp = str.codePointAt(read);
+      const units = cp > 0xffff ? 2 : 1;
+      if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+      const bytes = encodeCodePoint(cp);
+      if (written + bytes.length > destination.length) break;
+      destination.set(bytes, written);
+      written += bytes.length;
+      read += units;
+    }
+    return { read, written };
+  }
+}
+export class TextDecoderShim {
+  constructor(label = "utf-8", options = {}) {
+    this.encoding = String(label || "utf-8").toLowerCase();
+    this.fatal = !!(options && options.fatal);
+    this.ignoreBOM = !!(options && options.ignoreBOM);
+  }
+  decode(input) {
+    if (!input) return "";
+    const bytes = input instanceof ArrayBuffer
+      ? new Uint8Array(input)
+      : ArrayBuffer.isView(input)
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : new Uint8Array(input);
+    let out = "";
+    let i = 0;
+    if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
+    while (i < bytes.length) {
+      const b0 = bytes[i];
+      if (b0 < 0x80) { out += String.fromCharCode(b0); i += 1; continue; }
+      let cp = 0;
+      let extra = 0;
+      let min = 0;
+      if (b0 >= 0xc2 && b0 <= 0xdf) { cp = b0 & 0x1f; extra = 1; min = 0x80; }
+      else if (b0 >= 0xe0 && b0 <= 0xef) { cp = b0 & 0x0f; extra = 2; min = 0x800; }
+      else if (b0 >= 0xf0 && b0 <= 0xf4) { cp = b0 & 0x07; extra = 3; min = 0x10000; }
+      else { out += "�"; i += 1; continue; }
+      let valid = i + extra < bytes.length;
+      if (valid) {
+        for (let j = 1; j <= extra; j += 1) {
+          const bx = bytes[i + j];
+          if ((bx & 0xc0) !== 0x80) { valid = false; break; }
+          cp = (cp << 6) | (bx & 0x3f);
+        }
+      }
+      if (!valid || cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        out += "�";
+        i += 1;
+        continue;
+      }
+      out += String.fromCodePoint(cp);
+      i += extra + 1;
+    }
+    return out;
+  }
+}
+const resolveTextEncoderCtor = () => (typeof globalThis.TextEncoder === "function" ? globalThis.TextEncoder : TextEncoderShim);
+const resolveTextDecoderCtor = () => (typeof globalThis.TextDecoder === "function" ? globalThis.TextDecoder : TextDecoderShim);
+export function createLazyTextEncoder() {
+  let impl = null;
+  const get = () => impl || (impl = new (resolveTextEncoderCtor())());
+  return {
+    encode(input) { return get().encode(input); },
+    encodeInto(source, destination) { return get().encodeInto(source, destination); }
+  };
+}
+export function createLazyTextDecoder(label = "utf-8", options = undefined) {
+  let impl = null;
+  const get = () => impl || (impl = new (resolveTextDecoderCtor())(label, options));
+  return {
+    decode(input, decodeOptions) {
+      return decodeOptions === undefined ? get().decode(input) : get().decode(input, decodeOptions);
+    }
+  };
+}
+const sharedTextEncoder = createLazyTextEncoder();
+const sharedTextDecoder = createLazyTextDecoder("utf-8");
+export function encodeUtf8(text) { return sharedTextEncoder.encode(String(text)); }
+export function decodeUtf8(input) { return sharedTextDecoder.decode(input); }
+// wasm-kernel 不能新增静态 import（Gate B 测试以 data URL 动态加载它并只重写 font-signature 导入）。
+// 仅原生构造器缺失时（wx JSVM / 无全局测试）登记 pure-JS shim 供其顶层懒包装器回退；
+// 浏览器原生存在时不写 globalThis，避免模块求值期新增全局属性导致全局 IC 退化。
+if (typeof globalThis.TextEncoder !== "function" || typeof globalThis.TextDecoder !== "function") {
+  try {
+    Object.defineProperty(globalThis, "__typoraWxTextCodec", {
+      value: { TextEncoderShim, TextDecoderShim, createLazyTextEncoder, createLazyTextDecoder, encodeUtf8, decodeUtf8 },
+      configurable: true,
+      writable: true
+    });
+  } catch { /* 只读全局时本模块内仍可用 */ }
+}
+
 // 原生定时器在首次安装时捕获一次：同进程多代 boot 时每代包装都直接套原生函数，
 // 不形成 A→B→C 的叠链（否则旧代 stopped 会连带杀死新代的定时器）。
 let capturedNativeTimers = null;
@@ -524,90 +644,7 @@ export function installWxGlobals(wx, options = {}) {
     async arrayBuffer() {
       if (this._body instanceof ArrayBuffer) return this._body;
       if (ArrayBuffer.isView(this._body)) return this._body.buffer.slice(this._body.byteOffset, this._body.byteOffset + this._body.byteLength);
-      return new TextEncoder().encode(String(this._body ?? '')).buffer;
-    }
-  }
-
-  // 真机 JSVM 没有 TextEncoder/TextDecoder 全局（实测启动即 ReferenceError，
-  // 模拟器/浏览器都有所以测不出来）。补纯 JS UTF-8 编解码；浏览器已有原生时不覆盖。
-  const encodeCodePoint = (cp) => {
-    if (cp < 0x80) return [cp];
-    if (cp < 0x800) return [0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)];
-    if (cp < 0x10000) return [0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
-    return [0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)];
-  };
-  class TextEncoderShim {
-    encode(input = "") {
-      const str = String(input);
-      const bytes = [];
-      for (let i = 0; i < str.length; i++) {
-        let cp = str.codePointAt(i);
-        if (cp > 0xffff) i += 1;
-        if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
-        for (const byte of encodeCodePoint(cp)) bytes.push(byte);
-      }
-      return new Uint8Array(bytes);
-    }
-    encodeInto(source, destination) {
-      const str = String(source);
-      let read = 0;
-      let written = 0;
-      while (read < str.length) {
-        let cp = str.codePointAt(read);
-        const units = cp > 0xffff ? 2 : 1;
-        if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
-        const bytes = encodeCodePoint(cp);
-        if (written + bytes.length > destination.length) break;
-        destination.set(bytes, written);
-        written += bytes.length;
-        read += units;
-      }
-      return { read, written };
-    }
-  }
-  class TextDecoderShim {
-    constructor(label = "utf-8", options = {}) {
-      this.encoding = String(label || "utf-8").toLowerCase();
-      this.fatal = !!(options && options.fatal);
-      this.ignoreBOM = !!(options && options.ignoreBOM);
-    }
-    decode(input) {
-      if (!input) return "";
-      const bytes = input instanceof ArrayBuffer
-        ? new Uint8Array(input)
-        : ArrayBuffer.isView(input)
-          ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
-          : new Uint8Array(input);
-      let out = "";
-      let i = 0;
-      if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
-      while (i < bytes.length) {
-        const b0 = bytes[i];
-        if (b0 < 0x80) { out += String.fromCharCode(b0); i += 1; continue; }
-        let cp = 0;
-        let extra = 0;
-        let min = 0;
-        if (b0 >= 0xc2 && b0 <= 0xdf) { cp = b0 & 0x1f; extra = 1; min = 0x80; }
-        else if (b0 >= 0xe0 && b0 <= 0xef) { cp = b0 & 0x0f; extra = 2; min = 0x800; }
-        else if (b0 >= 0xf0 && b0 <= 0xf4) { cp = b0 & 0x07; extra = 3; min = 0x10000; }
-        else { out += "�"; i += 1; continue; }
-        let valid = i + extra < bytes.length;
-        if (valid) {
-          for (let j = 1; j <= extra; j += 1) {
-            const bx = bytes[i + j];
-            if ((bx & 0xc0) !== 0x80) { valid = false; break; }
-            cp = (cp << 6) | (bx & 0x3f);
-          }
-        }
-        if (!valid || cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-          out += "�";
-          i += 1;
-          continue;
-        }
-        out += String.fromCodePoint(cp);
-        i += extra + 1;
-      }
-      return out;
+      return encodeUtf8(this._body ?? '').buffer;
     }
   }
 
@@ -867,7 +904,7 @@ function makeResponse(status, data, binary) {
     async arrayBuffer() {
       if (data instanceof ArrayBuffer) return data;
       if (ArrayBuffer.isView(data)) return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-      return new TextEncoder().encode(String(data ?? '')).buffer;
+      return encodeUtf8(data ?? '').buffer;
     },
     binary
   };
@@ -898,9 +935,7 @@ function readPackaged(wx, url, binary, packageRoot = "") {
         const bytes = packed instanceof ArrayBuffer ? new Uint8Array(packed) : new Uint8Array(packed);
         const inflated = inflateGzip(bytes);
         if (binary) return inflated.buffer;
-        const Decoder = typeof globalThis.TextDecoder === 'function' ? globalThis.TextDecoder : null;
-        if (!Decoder) throw new Error('no TextDecoder');
-        return new Decoder('utf-8').decode(inflated);
+        return decodeUtf8(inflated);
       } catch { /* 换下一个候选 */ }
     }
   }

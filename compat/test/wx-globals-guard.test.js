@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { encodeTextBundleBytes } from '../../src/layout/wasm-kernel.js';
+import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from '../../src/layout/text-registry.js';
 import { installWxGlobals } from '../../src/page/wx-globals.js';
 import { startWxCollection } from '../../src/page/wx-entry.js';
 import { createWxPlatform } from '../src/platform/wx.js';
@@ -191,5 +196,43 @@ test('PAT-29-WX：wx 合集同进程切换 大厅→游戏→游戏内 window.pa
   } finally {
     globalThis.setTimeout = savedTimeout;
   }
+});
+
+test('无 TextEncoder/TextDecoder：模块顶层求值不抛错，懒回退与装 shim 后编解码均与原生逐字节一致', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const urlOf = (rel) => pathToFileURL(path.join(repoRoot, rel)).href;
+  const bundle = { text: '中文😀' + String.fromCharCode(0xD800) + '🚀', inline: null, textMetrics: null, fontMetrics: null, metricsRev: 0 };
+  const expectedBundleHex = Buffer.from(encodeTextBundleBytes(bundle)).toString('hex');
+  const vpBits = viewportBitsOf({ width: 320, height: 240 });
+  const expectedPreload = createTextRegistry({ viewportBits: vpBits }).preload([{
+    fontKey: 'font-key-a',
+    styleCompactKey: styleCompactKeyOf({ fontSize: '14px', lineHeight: '20px', fontFamily: 'Arial' }),
+    text: 'AB',
+    variant: { numeric: '', features: '', kerning: '', key: '' },
+    viewportBits: vpBits, metricsRev: 0,
+    metrics: { width: 20, ascent: 14, descent: 4, strutAscent: 14, normalLineHeight: 20, xHeight: 7, trimWidth: 20, chWidth: 8, spaceWidth: 5, lineAscent: 14, lineBoxHeight: 20 },
+    advances: [10, 10]
+  }]);
+  const child = spawnSync(process.execPath, [
+    path.join(repoRoot, 'compat/test/fixtures/wx-no-globals-child.mjs')
+  ], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      A1_WX_GLOBALS_URL: urlOf('src/page/wx-globals.js'),
+      A1_WX_WASM_URL: urlOf('src/layout/wasm-kernel.js'),
+      A1_WX_REGISTRY_URL: urlOf('src/layout/text-registry.js'),
+      A1_WX_BOOT_URL: urlOf('src/page/boot.js')
+    }
+  });
+  assert.equal(child.status, 0, '无全局子进程失败：' + (child.stderr || child.stdout));
+  const result = JSON.parse(String(child.stdout || '').trim());
+  assert.equal(result.ok, true);
+  assert.equal(result.preInstallBundleHex, expectedBundleHex, 'wasm-kernel 无全局回退编码器与原生逐字节不一致');
+  assert.equal(result.bundleHex, expectedBundleHex, 'wasm-kernel 懒编码器与原生逐字节不一致');
+  assert.equal(result.preload.accepted, expectedPreload.accepted);
+  assert.equal(result.preload.rejected, expectedPreload.rejected);
+  assert.equal(result.preload.bytes, expectedPreload.bytes, 'text-registry 懒编码器字节口径与原生不一致');
 });
 

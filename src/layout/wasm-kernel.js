@@ -51,8 +51,8 @@ export function isTypedCompiledStyleEnabled() {
   return globalThis.__typoraDisableTypedCompiledStyle !== true;
 }
 
-const textEncoder = new TextEncoder();
-const textDecoderFatal = new TextDecoder("utf-8", { fatal: true });
+const textEncoder = (() => { let e = null; return { encode(input) { return (e || (e = typeof globalThis.TextEncoder === "function" ? new globalThis.TextEncoder() : new globalThis.__typoraWxTextCodec.TextEncoderShim())).encode(input); } }; })();
+const textDecoderFatal = (() => { let d = null; return { decode(input) { return (d || (d = typeof globalThis.TextDecoder === "function" ? new globalThis.TextDecoder("utf-8", { fatal: true }) : new globalThis.__typoraWxTextCodec.TextDecoderShim("utf-8", { fatal: true }))).decode(input); } }; })();
 const f32Scratch = new Float32Array(1);
 const u32Scratch = new Uint32Array(f32Scratch.buffer);
 const f64Scratch = new Float64Array(1);
