@@ -105,6 +105,22 @@ const manifest = {
 const allDynamic = new Set(); const allSymbols = new Set([':', '×', '/', '%', '+', '·', '♛', '←', '!']); const allCjk = new Set(); const allLatin = new Set(); const allAssets = new Set();
 const globalStyleByJson = new Map(); let globalStyleSeq = 0;
 
+const timerRange = (fromSec, toSec) => {
+  const out = [];
+  for (let s = fromSec; s >= toSec; s -= 1) {
+    out.push(String(Math.floor(s / 60)) + ':' + String(s % 60).padStart(2, '0'));
+  }
+  return out;
+};
+// A1-78 开局档（由 A1-80 按干跑字节 2,051,330B 超约 2.025MB 余量门自动降级）：
+// 准备 1 + 对战结束 1 + 常规时间 3:00..1:45 76 = 78 变体；A0 20 变体保留。
+const BATTLE_CLOCK_OPENING_REGULAR_END_SEC = 105; // 1:45；76 个常规时间值
+const BATTLE_CLOCK_OPENING_COMBOS = [
+  { phase: '准备', timer: '3:00', rate: '×1' },
+  { phase: '对战结束', timer: '0:00', rate: '×2' },
+  ...timerRange(180, BATTLE_CLOCK_OPENING_REGULAR_END_SEC).map((timer) => ({ phase: '常规时间', timer, rate: '×1' })),
+];
+
 const HUD_VARIANT_SPECS = {
   battle: [
     {
@@ -118,6 +134,15 @@ const HUD_VARIANT_SPECS = {
     {
       id: 'elixir-rate', idMatch: 'elixir-rate', dynamicId: 'elixir-rate',
       values: ['×1', '×2', '×3'],
+    },
+    {
+      id: 'battle-clock', className: 'battle-clock',
+      slots: [
+        { key: 'phase', dynamicId: 'phase-label' },
+        { key: 'timer', dynamicId: 'timer' },
+        { key: 'rate', dynamicId: 'elixir-rate' },
+      ],
+      combos: BATTLE_CLOCK_OPENING_COMBOS,
     },
   ],
 };
@@ -404,13 +429,43 @@ const captureState = async (id, step, rootSelector) => {
           const base = buildTemplateNode(node, parentFontPx);
           if (!base) continue;
           const slots = nonWhitespaceSlots(base);
-          const targetNode = findById(node, spec.dynamicId || spec.idMatch || nodeId) || node;
-          const dynamicText = directText(targetNode);
-          const hits = slots.map((text, slot) => ({ text, slot }))
-            .filter((item) => item.text === dynamicText || item.text.trim() === dynamicText.trim());
-          if (hits.length !== 1) throw new Error('templateVariants slot match failed for ' + spec.id + ': ' + JSON.stringify({ dynamicText, slots }));
-          const slotKey = String(hits[0].slot);
-          const variants = spec.values.map((value) => ({ overrides: { [slotKey]: String(value) } }));
+          let variants;
+          if (Array.isArray(spec.combos) && spec.combos.length) {
+            const slotSpecs = Array.isArray(spec.slots) ? spec.slots : [];
+            if (!slotSpecs.length) throw new Error('templateVariants combos missing slots for ' + spec.id);
+            const slotIndexByKey = {};
+            const usedSlots = new Set();
+            for (const slotSpec of slotSpecs) {
+              const targetNode = findById(node, slotSpec.dynamicId || slotSpec.idMatch);
+              if (!targetNode) throw new Error('templateVariants slot node missing for ' + spec.id + '/' + slotSpec.key);
+              const dynamicText = directText(targetNode);
+              const hits = slots.map((text, slot) => ({ text, slot }))
+                .filter((item) => item.text === dynamicText || item.text.trim() === dynamicText.trim());
+              if (hits.length !== 1) throw new Error('templateVariants slot match failed for ' + spec.id + '/' + slotSpec.key + ': ' + JSON.stringify({ dynamicText, slots }));
+              const slotKey = String(hits[0].slot);
+              if (usedSlots.has(slotKey)) throw new Error('templateVariants duplicate slot ' + slotKey + ' for ' + spec.id);
+              usedSlots.add(slotKey);
+              slotIndexByKey[slotSpec.key] = slotKey;
+            }
+            variants = spec.combos.map((combo, comboIndex) => {
+              const overrides = {};
+              for (const slotSpec of slotSpecs) {
+                if (!Object.prototype.hasOwnProperty.call(combo, slotSpec.key)) {
+                  throw new Error('templateVariants combo missing ' + slotSpec.key + ' for ' + spec.id + '#' + comboIndex);
+                }
+                overrides[slotIndexByKey[slotSpec.key]] = String(combo[slotSpec.key]);
+              }
+              return { overrides };
+            });
+          } else {
+            const targetNode = findById(node, spec.dynamicId || spec.idMatch || nodeId) || node;
+            const dynamicText = directText(targetNode);
+            const hits = slots.map((text, slot) => ({ text, slot }))
+              .filter((item) => item.text === dynamicText || item.text.trim() === dynamicText.trim());
+            if (hits.length !== 1) throw new Error('templateVariants slot match failed for ' + spec.id + ': ' + JSON.stringify({ dynamicText, slots }));
+            const slotKey = String(hits[0].slot);
+            variants = spec.values.map((value) => ({ overrides: { [slotKey]: String(value) } }));
+          }
           classes.push({ id: spec.id, rootIndex: idx, marks: [0], base, variants });
         }
         const tag = String(node.tagName || node.tag || 'div').toLowerCase();

@@ -430,7 +430,7 @@ test('A0 变体开关：默认读取全局 __typoraDisableHudTemplateVariants，
   }
 });
 
-test('A0 clash-royale manifest：20 个 HUD 文本变体，旧字段保留且仅 battle 新增', () => {
+test('A0+A1 clash-royale manifest：98 个 HUD 文本变体（A0 20 + A1 battle-clock 78 降级档），旧字段保留且仅 battle 新增', () => {
   const raw = readFileSync(new URL('../tools/warm-manifests/clash-royale.json', import.meta.url), 'utf8');
   const manifest = JSON.parse(raw);
   assert.equal(manifest.schema, 'b17-warm-manifest-v1');
@@ -439,7 +439,7 @@ test('A0 clash-royale manifest：20 个 HUD 文本变体，旧字段保留且仅
   assert.equal(battle.snapshot.template.marks.length, 25);
   const tv = battle.snapshot.templateVariants;
   assert.equal(tv.version, 1);
-  assert.deepEqual(tv.classes.map((c) => [c.id, c.variants.length]), [['elixir-row', 11], ['phase-label', 6], ['elixir-rate', 3]]);
+  assert.deepEqual(tv.classes.map((c) => [c.id, c.variants.length]), [['elixir-row', 11], ['phase-label', 6], ['elixir-rate', 3], ['battle-clock', 78]]);
   const elixir = tv.classes[0];
   assert.equal(elixir.rootIndex, 36);
   assert.equal(elixir.base.styleRef, 's192');
@@ -453,6 +453,133 @@ test('A0 clash-royale manifest：20 个 HUD 文本变体，旧字段保留且仅
   assert.equal(rate.rootIndex, 17);
   assert.equal(rate.base.styleRef, 's181');
   assert.deepEqual(rate.variants.map((v) => v.overrides['0']), ['×1', '×2', '×3']);
-  assert.equal(tv.classes.reduce((n, c) => n + c.variants.length, 0), 20);
+  const clock = tv.classes[3];
+  assert.equal(clock.id, 'battle-clock');
+  assert.equal(clock.rootIndex, 13);
+  assert.equal(clock.base.styleRef, 's177');
+  assert.deepEqual(clock.marks, [0]);
+  assert.equal(clock.variants.length, 78);
+  assert.deepEqual(clock.variants[0].overrides, { 0: '准备', 1: '3:00', 2: '×1' });
+  assert.deepEqual(clock.variants[1].overrides, { 0: '对战结束', 1: '0:00', 2: '×2' });
+  const regular = clock.variants.slice(2);
+  assert.equal(regular.length, 76);
+  assert.ok(regular.every((v) => v.overrides['0'] === '常规时间' && v.overrides['2'] === '×1'));
+  const expectedTimers = [];
+  for (let s = 180; s >= 105; s -= 1) expectedTimers.push(String(Math.floor(s / 60)) + ':' + String(s % 60).padStart(2, '0'));
+  assert.deepEqual(regular.map((v) => v.overrides['1']), expectedTimers, 'A1-78 降级档：常规时间 3:00..1:45 共 76 条');
+  assert.equal(new Set(regular.map((v) => v.overrides['1'])).size, 76);
+  assert.equal(tv.classes.reduce((n, c) => n + c.variants.length, 0), 98);
   for (const st of manifest.states) if (st.id !== 'battle') assert.equal(st.snapshot.templateVariants, undefined);
+});
+
+test('A1 battle-clock：applyTemplateVariantOverrides 同变体替换 phase/timer/rate 三文本槽且不改原树', () => {
+  const raw = readFileSync(new URL('../tools/warm-manifests/clash-royale.json', import.meta.url), 'utf8');
+  const manifest = JSON.parse(raw);
+  const battle = manifest.states.find((s) => s.id === 'battle');
+  const root = battle.snapshot.template.root;
+  const elementByPreorder = (node, target) => {
+    let idx = 0;
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return null;
+      if (n.kind === 'text') return null;
+      if (n.kind === 'element' && n.node && Array.isArray(n.content) === false) return walk(n.node);
+      const cur = idx;
+      idx += 1;
+      if (cur === target) return n;
+      for (const part of n.content || []) {
+        const found = walk(part);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(node);
+  };
+  const nonWsTexts = (node) => {
+    const out = [];
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (n.kind === 'text') {
+        const text = String(n.text == null ? '' : n.text);
+        if (text.trim() !== '') out.push(text);
+        return;
+      }
+      if (n.kind === 'element' && n.node && Array.isArray(n.content) === false) { walk(n.node); return; }
+      for (const part of n.content || []) walk(part);
+    };
+    walk(node);
+    return out;
+  };
+  const baseClock = elementByPreorder(root, 13);
+  assert.equal(baseClock.tag, 'div');
+  assert.equal(baseClock.styleRef, 's177');
+  assert.deepEqual(nonWsTexts(baseClock), ['准备', '3:00', '×1']);
+  const changed = applyTemplateVariantOverrides(root, 13, { 0: '常规时间', 1: '1:45', 2: '×1' });
+  assert.deepEqual(nonWsTexts(elementByPreorder(changed, 13)), ['常规时间', '1:45', '×1']);
+  assert.deepEqual(nonWsTexts(baseClock), ['准备', '3:00', '×1'], '原模板不得被修改');
+  const untargeted = elementByPreorder(changed, 36);
+  assert.deepEqual(nonWsTexts(untargeted), nonWsTexts(elementByPreorder(root, 36)), '目标子树外不变');
+});
+
+test('A1 变体开关：真实 manifest 98 变体展开，关闭时结果与 warm 请求逐字节回基线，模板缓存禁用时不写不查', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../tools/warm-manifests/clash-royale.json', import.meta.url), 'utf8'));
+  const battle = manifest.states.find((s) => s.id === 'battle');
+  const measure = makeFakeMeasure();
+  const stylesFor = (ref) => ({ raw: manifest.styles[ref] || {}, compact: {}, css: {}, glyph: {} });
+  const state = {
+    id: 'battle', viewport: battle.viewport, templateId: 5, stateIndex: 4,
+    template: battle.snapshot.template, hasTemplate: true, markCount: 25,
+    templateVariants: battle.snapshot.templateVariants,
+  };
+  const runCase = (options, stateArg, captureReq = false) => {
+    const calls = { warmKeys: [], markIds: [], resets: 0, full: [] };
+    const kernel = {
+      kernelV2Available: true,
+      warmTemplateFrame(req) {
+        calls.warmKeys.push(req.treeKey);
+        calls.markIds.push(req.templateMarks.map((m) => m.templateId));
+        if (captureReq) calls.full.push(JSON.parse(JSON.stringify(req)));
+        return { ok: true, status: 0, templateHits: 0, templateMisses: 0, templateEntries: 304, templateBytes: 2021702 };
+      },
+      resetWarmTree() { calls.resets += 1; return { ok: true, templateEntries: 304, templateBytes: 2021702 }; },
+    };
+    const controller = createV2TemplateWarmController({
+      measure, kernel, viewport: { width: 390, height: 844 }, getRootFontSize: () => 16, platformName: 'web',
+      isKernelV2Enabled: () => true, getFontsReady: () => true, getPrewarmDisabled: () => false,
+      getTemplateDisabled: () => false, getTextBatchDisabled: () => true, ...options,
+    });
+    return { res: controller.warmTemplateState(stateArg, [], stylesFor), calls };
+  };
+  const on = runCase({ getHudTemplateVariantsDisabled: () => false }, state);
+  assert.equal(on.res.ok, true);
+  assert.equal(on.res.variantsTotal, 98);
+  assert.equal(on.res.variantsWarmed, 98);
+  assert.equal(on.res.variantsSkipped, 0);
+  assert.equal(on.calls.warmKeys.length, 99, '1 基础 warm + 98 变体 warm');
+  assert.equal(on.calls.resets, 99);
+  assert.equal(on.calls.warmKeys[0], 'warm:1:battle:5');
+  assert.equal(on.calls.warmKeys[98], 'warm:1:battle:5:variant:3:77');
+  assert.deepEqual(on.calls.markIds[0].slice(0, 3), [257, 258, 259], '基础静态模板 ID 不变');
+  assert.deepEqual(on.calls.markIds[98], [28481], 'battle-clock 末变体 ID 在 classIndex=3 命名空间');
+
+  const prev = globalThis.__typoraDisableHudTemplateVariants;
+  let off, legacy;
+  try {
+    globalThis.__typoraDisableHudTemplateVariants = true;
+    off = runCase({}, state, true);
+    const legacyState = { ...state };
+    delete legacyState.templateVariants;
+    legacy = runCase({}, legacyState, true);
+  } finally {
+    if (prev === undefined) delete globalThis.__typoraDisableHudTemplateVariants;
+    else globalThis.__typoraDisableHudTemplateVariants = prev;
+  }
+  assert.deepEqual(off.res, legacy.res, '关闭变体开关时结果回基线');
+  assert.equal(JSON.stringify(off.calls.full), JSON.stringify(legacy.calls.full), '关闭变体开关时 warm 请求逐字节回基线');
+  assert.equal(off.calls.warmKeys.length, 1, '关闭变体开关只剩基础 warm');
+
+  const dis = runCase({ getTemplateDisabled: () => true, getHudTemplateVariantsDisabled: () => false }, state);
+  assert.equal(dis.res.ok, false);
+  assert.equal(dis.res.skipped, 'disabled-template-cache');
+  assert.equal(dis.calls.warmKeys.length, 0, '禁用模板缓存时不写');
+  assert.equal(dis.calls.resets, 0, '禁用模板缓存时不 Reset');
 });

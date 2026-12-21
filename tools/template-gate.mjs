@@ -46,6 +46,23 @@ const HUD_VARIANT_COUNT = (WARM_MANIFEST.states || []).reduce((sum, st) => {
 }, 0);
 const BASE_WARM_ENTRIES = 90;
 const BASE_WARM_BYTES = 349810;
+const A0_WARM_BYTES = 866250;
+// A0→A1-78 命中对账基线（固定 seed/fixture）：A1 的 battle-clock 根模板命中会短路其子相位/倍率探测，
+// 因此 battle hits 43→36、misses 21→10（probe 总数 64→46，-18）、postPrewarm 97/60→90/49；deck 25/39 不变。
+const A0_TEMPLATE_HIT_BASELINE = { deckHits: 25, deckMisses: 39, battleHits: 43, battleMisses: 21, postHits: 97, postMisses: 60 };
+const A1_TEMPLATE_HIT_EXPECTED = { deckHits: 25, deckMisses: 39, battleHits: 36, battleMisses: 10, postHits: 90, postMisses: 49 };
+// 每变体 captures 的 constraint entry 数（A0/A1 实测：elixir-row 2、phase-label 4、elixir-rate 4、battle-clock 2）；
+// 用于 demand 下界，防止 LRU 静默淘汰时 warm 仍返回 ok=true 而仅上界门误放行。
+const HUD_VARIANT_ENTRY_COST = { 'elixir-row': 2, 'phase-label': 4, 'elixir-rate': 4, 'battle-clock': 2 };
+const HUD_VARIANT_CLASSES = (WARM_MANIFEST.states || []).flatMap((st) => {
+  const classes = st && st.snapshot && st.snapshot.templateVariants && Array.isArray(st.snapshot.templateVariants.classes)
+    ? st.snapshot.templateVariants.classes : [];
+  return classes.map((cls) => ({ stateId: st.id, id: cls && cls.id, variants: cls && Array.isArray(cls.variants) ? cls.variants.length : 0 }));
+});
+const HUD_VARIANT_UNKNOWN_CLASSES = HUD_VARIANT_CLASSES.filter((cls) => !Object.prototype.hasOwnProperty.call(HUD_VARIANT_ENTRY_COST, cls.id)).map((cls) => cls.id);
+const HUD_VARIANT_EXPECTED_ENTRIES = HUD_VARIANT_CLASSES.reduce((sum, cls) => sum + cls.variants * (HUD_VARIANT_ENTRY_COST[cls.id] || 0), 0);
+const EXPECTED_WARM_ENTRIES = BASE_WARM_ENTRIES + HUD_VARIANT_EXPECTED_ENTRIES;
+const A1_CLOCK_VARIANT_COUNT = HUD_VARIANT_CLASSES.filter((cls) => cls.id === 'battle-clock').reduce((sum, cls) => sum + cls.variants, 0);
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.css': 'text/css; charset=utf-8',
@@ -894,14 +911,14 @@ async function main() {
   setGate('warmFramesWriteOnly', warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
     && warmEntries > 0 && warmEntries <= TEMPLATE_MAX_ENTRIES && warmBytes > 0 && warmBytes <= TEMPLATE_MAX_BYTES,
     { templateWarmed: warmStats.templateWarmed, templateSkipped: warmStats.templateSkipped, templatePending: warmStats.templatePending, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses, skippedReasons: warmStats.skippedReasons, limits: { entries: TEMPLATE_MAX_ENTRIES, bytes: TEMPLATE_MAX_BYTES } });
-  setGate('hudTemplateVariantsWarm', HUD_VARIANT_COUNT > 0
+  setGate('hudTemplateVariantsWarm', HUD_VARIANT_COUNT > 0 && HUD_VARIANT_UNKNOWN_CLASSES.length === 0
       && warmVariants.total === HUD_VARIANT_COUNT && warmVariants.warmed === HUD_VARIANT_COUNT && warmVariants.skipped === 0
       && warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
-      && warmEntries >= BASE_WARM_ENTRIES + HUD_VARIANT_COUNT && warmEntries <= TEMPLATE_MAX_ENTRIES
+      && warmEntries >= EXPECTED_WARM_ENTRIES && warmEntries <= TEMPLATE_MAX_ENTRIES
       && warmBytes > BASE_WARM_BYTES && warmBytes <= TEMPLATE_MAX_BYTES
       && onResidualMeasure === 0 && onResidualAdvances === 0
       && on.analysis.baselineKeys.measureUnique === 0 && on.analysis.baselineKeys.advancesUnique === 0,
-    { expectedVariants: HUD_VARIANT_COUNT, variants: warmVariants, warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses }, entriesBudget: { baseline: BASE_WARM_ENTRIES, expectedMin: BASE_WARM_ENTRIES + HUD_VARIANT_COUNT, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { baseline: BASE_WARM_BYTES, limit: TEMPLATE_MAX_BYTES }, residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique } });
+    { expectedVariants: HUD_VARIANT_COUNT, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, variants: warmVariants, warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses }, entriesBudget: { baseline: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { baseline: BASE_WARM_BYTES, limit: TEMPLATE_MAX_BYTES }, residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique } });
   setGate('resetRetainsEntries', warmEntries > 0 && on.analysis && Boolean(on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries > 0),
     { warmTemplateEntries: warmEntries, adapterAfterPrewarmEntries: on.adapterAfterPrewarm && on.adapterAfterPrewarm.templateStats && on.adapterAfterPrewarm.templateStats.entries });
   setGate('firstDeckInsertTemplateHit', Boolean(on.deckStep && on.deckStep.templateStats.hits > 0 && on.deckStep.templateStats.entries > 0 && on.deckStep.templateStats.entries <= TEMPLATE_MAX_ENTRIES && on.deckStep.templateStats.bytes <= TEMPLATE_MAX_BYTES),
@@ -910,6 +927,34 @@ async function main() {
     { battle: on.battleStep && on.battleStep.templateStats, probe: on.battleStep && on.battleStep.probe });
   setGate('templateStatsConsistent', statsConsistent,
     { statsTotalDelta: postDelta, probeTotalDelta: probePostDelta, traceWithTemplateFields: traceWithFields, traceHitEntries: on.traceTemplate.hitEntries, traceSumHits: on.traceTemplate.sumHits, traceSumMisses: on.traceTemplate.sumMisses });
+  const a1Battle = on.battleStep && on.battleStep.templateStats ? on.battleStep.templateStats : { hits: 0, misses: 0, entries: 0, bytes: 0, frames: 0 };
+  const a1Deck = on.deckStep && on.deckStep.templateStats ? on.deckStep.templateStats : { hits: 0, misses: 0, entries: 0, bytes: 0, frames: 0 };
+  const a1BattleProbe = on.battleStep && on.battleStep.probe ? on.battleStep.probe : {};
+  const a1DeckProbe = on.deckStep && on.deckStep.probe ? on.deckStep.probe : {};
+  const a1HitReconciled = Boolean(
+    a1Battle.hits > 0 && a1Deck.hits > 0
+    && a1Deck.hits === A0_TEMPLATE_HIT_BASELINE.deckHits && a1Deck.misses === A0_TEMPLATE_HIT_BASELINE.deckMisses
+    && a1Battle.hits === A1_TEMPLATE_HIT_EXPECTED.battleHits && a1Battle.misses === A1_TEMPLATE_HIT_EXPECTED.battleMisses
+    && postDelta.hits === A1_TEMPLATE_HIT_EXPECTED.postHits && postDelta.misses === A1_TEMPLATE_HIT_EXPECTED.postMisses
+    && a1Battle.misses < A0_TEMPLATE_HIT_BASELINE.battleMisses
+    && (a1Battle.hits + a1Battle.misses) < (A0_TEMPLATE_HIT_BASELINE.battleHits + A0_TEMPLATE_HIT_BASELINE.battleMisses)
+    && a1Battle.hits === a1BattleProbe.templateHits && a1Battle.misses === a1BattleProbe.templateMisses
+    && a1Deck.hits === a1DeckProbe.templateHits && a1Deck.misses === a1DeckProbe.templateMisses
+    && postDelta.hits === probePostDelta.templateHits && postDelta.misses === probePostDelta.templateMisses
+    && a1Battle.entries === warmEntries && a1Deck.entries === warmEntries && postDelta.entries === warmEntries
+    && a1BattleProbe.templateEntries === warmEntries && a1DeckProbe.templateEntries === warmEntries && probePostDelta.templateEntries === warmEntries
+  );
+  setGate('hudTemplateA1Warm',
+    A1_CLOCK_VARIANT_COUNT > 0 && HUD_VARIANT_UNKNOWN_CLASSES.length === 0
+      && warmVariants.total === HUD_VARIANT_COUNT && warmVariants.warmed === HUD_VARIANT_COUNT && warmVariants.skipped === 0
+      && warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
+      && warmEntries >= EXPECTED_WARM_ENTRIES && warmEntries <= TEMPLATE_MAX_ENTRIES
+      && warmBytes > A0_WARM_BYTES && warmBytes <= TEMPLATE_MAX_BYTES
+      && a1HitReconciled,
+    { a1Class: 'battle-clock', a1ClassVariants: A1_CLOCK_VARIANT_COUNT, expectedVariants: HUD_VARIANT_COUNT, variants: warmVariants, classDemand: HUD_VARIANT_CLASSES, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, expectedWarmEntries: EXPECTED_WARM_ENTRIES,
+      warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses },
+      entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a0Baseline: A0_WARM_BYTES, limit: TEMPLATE_MAX_BYTES },
+      hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, deltaVsA0: { battleHits: a1Battle.hits - A0_TEMPLATE_HIT_BASELINE.battleHits, battleMisses: a1Battle.misses - A0_TEMPLATE_HIT_BASELINE.battleMisses, battleProbes: (a1Battle.hits + a1Battle.misses) - (A0_TEMPLATE_HIT_BASELINE.battleHits + A0_TEMPLATE_HIT_BASELINE.battleMisses), postHits: postDelta.hits - A0_TEMPLATE_HIT_BASELINE.postHits, postMisses: postDelta.misses - A0_TEMPLATE_HIT_BASELINE.postMisses }, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, deckProbe: { templateHits: a1DeckProbe.templateHits, templateMisses: a1DeckProbe.templateMisses, templateEntries: a1DeckProbe.templateEntries }, postPrewarmDelta: postDelta, probePostDelta, reconciled: a1HitReconciled } });
   setGate('firstVisitResidualZero', onResidualMeasure === 0 && onResidualAdvances === 0 && on.analysis.baselineKeys.measureUnique === 0 && on.analysis.baselineKeys.advancesUnique === 0
     && v1ResidualMeasure === 0 && v1ResidualAdvances === 0 && v1On.analysis.baselineKeys.measureUnique === 0 && v1On.analysis.baselineKeys.advancesUnique === 0,
     { v2: { residualMeasure: onResidualMeasure, residualAdvances: onResidualAdvances, residualKeys: on.analysis.postPrewarm.residualKeys, onNavUnique: on.analysis.baselineKeys, baselineOff: { navUnique: { measure: offBaselineMeasure, advances: offBaselineAdvances }, totalUnique: offTotalKeys } }, v1: { residualMeasure: v1ResidualMeasure, residualAdvances: v1ResidualAdvances, residualKeys: v1On.analysis.postPrewarm.residualKeys, onNavUnique: v1On.analysis.baselineKeys, baselineOff: v1Baseline } });
