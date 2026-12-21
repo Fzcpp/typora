@@ -1093,9 +1093,14 @@ export function createPrewarm(options = {}) {
     try {
       const hasPromise = options.manifestPromise && typeof options.manifestPromise.then === 'function';
       if (hasPromise) {
-        text = await options.manifestPromise;
+        const manifestValue = await options.manifestPromise;
         state.p0FetchMs = round3(nowMs() - p0Start);
         if (finished) return;
+        if (manifestValue instanceof Error) throw manifestValue;
+        if (manifestValue && typeof manifestValue === 'object' && typeof manifestValue.manifestError === 'string') {
+          throw new Error(manifestValue.manifestError);
+        }
+        text = manifestValue;
         if (!text) {
           recordSkip('P0', 'manifest-unavailable');
           finish('skipped', 'manifest-unavailable');
@@ -1108,11 +1113,15 @@ export function createPrewarm(options = {}) {
         let resolved = url;
         try { resolved = new URL(url, document.baseURI).href; } catch { /* 保留原值 */ }
         const response = await fetcher(resolved, { cache: 'default' });
-        if (!response || !response.ok) {
+        if (!response || response.status === 404) {
           state.p0FetchMs = round3(nowMs() - p0Start);
           recordSkip('P0', 'manifest-unavailable');
           finish('skipped', 'manifest-unavailable');
           return;
+        }
+        if (!response.ok) {
+          state.p0FetchMs = round3(nowMs() - p0Start);
+          throw new Error('warm-manifest HTTP ' + (response.status != null ? response.status : 'error'));
         }
         text = await response.text();
         state.p0FetchMs = round3(nowMs() - p0Start);

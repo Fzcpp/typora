@@ -103,6 +103,28 @@ function resolveAgainstBase(url) {
   }
 }
 
+/**
+ * 预热清单预取（B15）：与游戏资源并行、异步不阻塞启动；返回值永不 reject。
+ * - warmManifestUrl 为 null/falsy（构建期无清单）：不发请求，由预热器按 manifest-unavailable 静默跳过；
+ * - HTTP 404：可选清单缺失，返回 null（manifest-unavailable）；
+ * - 网络错误 / 非 404 状态 / 同步异常：返回 { manifestError } 供预热器记录为 manifest-error（不 console、不阻断启动）。
+ */
+export function prefetchWarmManifest(warmManifestUrl, fetchImpl = (typeof fetch === "function" ? fetch : null)) {
+  const failure = (error) => ({ manifestError: String(error && error.message ? error.message : error || "manifest-error") });
+  if (!warmManifestUrl) return Promise.resolve(null);
+  if (typeof fetchImpl !== "function") return null;
+  try {
+    return fetchImpl(resolveAgainstBase(warmManifestUrl), { cache: "default" })
+      .then((response) => {
+        if (response && response.ok) return response.text();
+        if (response && response.status === 404) return null;
+        return failure("warm-manifest HTTP " + (response && response.status != null ? response.status : "unknown"));
+      })
+      .catch(failure);
+  } catch (error) {
+    return Promise.resolve(failure(error));
+  }
+}
 
 /**
  * 微信包内的 compiled.json 是词典编码格式（build-wx 生成）：对象键换成
@@ -977,13 +999,10 @@ export async function startTypora(options = {}) {
 
   // B15 预热 manifest 预取：与游戏资源并行、异步不阻塞启动；预热器消费同一 promise（避免首帧后
   // manifest 排在模型/纹理请求之后把网络等待算进预热预算）。
+  // warmManifestUrl 为 null/falsy（构建期无清单）时不发请求，预热器按 manifest-unavailable 静默跳过。
   let prewarmManifestPromise = null;
-  if (globalThis.__typoraDisablePrewarm !== true && typeof fetch === "function") {
-    try {
-      prewarmManifestPromise = fetch(resolveAgainstBase(warmManifestUrl), { cache: "default" })
-        .then((response) => (response && response.ok ? response.text() : null))
-        .catch(() => null);
-    } catch { prewarmManifestPromise = null; }
+  if (globalThis.__typoraDisablePrewarm !== true) {
+    prewarmManifestPromise = prefetchWarmManifest(warmManifestUrl);
   }
 
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
@@ -1572,7 +1591,7 @@ export async function startTypora(options = {}) {
     };
   } else {
     prewarmController = createPrewarm({
-      manifestUrl: resolveAgainstBase(warmManifestUrl),
+      manifestUrl: warmManifestUrl ? resolveAgainstBase(warmManifestUrl) : null,
       manifestPromise: prewarmManifestPromise,
       viewport, platformName: platform.name,
       rootFontSize: () => rootFontSizePx(),
