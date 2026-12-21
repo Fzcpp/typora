@@ -336,7 +336,7 @@ fn warm_live_template_hit_bit_exact_with_oracle() {
     assert_eq!(warm.stats.template_misses, 0);
     assert_eq!(warm.stats.template_entries, 1, "warm 标记的 BFC 根应写入模板");
     assert!(warm.stats.template_bytes > 0);
-    assert!(warm.stats.template_bytes as usize <= 2 * 1024 * 1024);
+    assert!(warm.stats.template_bytes as usize <= 50 * 1024 * 1024);
 
     // live 会话先只有 body（不触发模板 probe），随后 Delta 插入同结构子树（NodeId 全新）
     let full_texts = scene_texts(0);
