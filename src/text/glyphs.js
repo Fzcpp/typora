@@ -614,6 +614,12 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
   if (!isSdf) resetContext();
 
   const cells = new Map();
+  // P99-Render B：SDF 默认 RAS=2 / BUCKETS=4 时，bucket 2/3 与 0/1 只差 1 个设备像素水平平移；
+  // 复用源 cell 的 SDF 字节可在保持图集布局/字节逐位不变的前提下省掉一半光栅+EDT 编码。
+  // 回退开关 __typoraDisableSdfBucketReuse=true 恢复逐 bucket 直接光栅+编码。
+  const sdfShiftReuseSafe = isSdf && RAS === 2 && BUCKETS === 4
+    && (SDF_PAD * RAS - 1) > (SDF_RANGE * RAS + 0.5);
+  const sdfGeometryCache = isSdf ? new Map() : null;
   const metricCache = new Map();
   const lineQuadCache = new Map();
   const widthCache = new Map();
@@ -700,23 +706,72 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
     if (overflow) return null;
     const probe = globalThis.__typoraGlyphAtlasProbe;
     const cellStart = probe ? nowMs() : 0;
-    useFont(font, letterSpacing, v);
-    const { ascent, descent } = metrics(font, letterSpacing, v);
-    applySurfaceFont(font, letterSpacing, v);
-    const m = surface.measureMetrics(ch);
-    const advance = m.width;
-    const ink = (m.actualBoundingBoxRight || 0) + (m.actualBoundingBoxLeft || 0);
-    // 单个字形也可能比 "Hg中" 的样本墨迹更高/更深（出挑的拉丁重音、CJK 顶横）。
-    // 取两者最大值，基线随之上移，保证贴字 UV 永远不会切掉墨迹。
-    const charAscent = Math.max(ascent, m.actualBoundingBoxAscent || 0);
-    const charDescent = Math.max(descent, m.actualBoundingBoxDescent || 0);
-    const pad = useSdf ? SDF_PAD : PAD + grow;
-    const width = useSdf
-      ? Math.ceil(Math.max(advance, ink)) + pad * 2
-      : Math.ceil(Math.max(advance, ink) + grow * 2) + PAD * 2;
-    const height = useSdf
-      ? Math.ceil(charAscent + charDescent) + pad * 2
-      : Math.ceil(charAscent + charDescent + grow * 2) + PAD * 2;
+    const sdfReuseOn = sdfShiftReuseSafe
+      && !(typeof globalThis !== "undefined" && globalThis.__typoraDisableSdfBucketReuse === true);
+    let sourceCell = null;
+    if (sdfReuseOn && bucket >= 2) {
+      const sourceKey = "sdf|" + font + "|" + (letterSpacing || "") + "|" + v.key + "|" + ch + "|" + (bucket - 2);
+      const candidate = cells.get(sourceKey);
+      if (candidate && candidate.sdf === true && candidate.w > 0 && candidate.h > 0) sourceCell = candidate;
+    }
+    let advance;
+    let charAscent;
+    let pad;
+    let width;
+    let height;
+    if (useSdf && sourceCell) {
+      advance = sourceCell.advance;
+      charAscent = sourceCell.ascent;
+      pad = SDF_PAD;
+      width = sourceCell.w;
+      height = sourceCell.h;
+    } else if (useSdf && sdfReuseOn) {
+      pad = SDF_PAD;
+      const geomKey = font + "|" + (letterSpacing || "") + "|" + v.key + "|" + ch;
+      let geom = sdfGeometryCache.get(geomKey);
+      if (!geom) {
+        useFont(font, letterSpacing, v);
+        const { ascent, descent } = metrics(font, letterSpacing, v);
+        applySurfaceFont(font, letterSpacing, v);
+        const m = surface.measureMetrics(ch);
+        const gAdvance = m.width;
+        const ink = (m.actualBoundingBoxRight || 0) + (m.actualBoundingBoxLeft || 0);
+        // 单个字形也可能比 "Hg中" 的样本墨迹更高/更深（出挑的拉丁重音、CJK 顶横）。
+        // 取两者最大值，基线随之上移，保证贴字 UV 永远不会切掉墨迹。
+        const gAscent = Math.max(ascent, m.actualBoundingBoxAscent || 0);
+        const gDescent = Math.max(descent, m.actualBoundingBoxDescent || 0);
+        geom = {
+          advance: gAdvance,
+          ascent: gAscent,
+          width: Math.ceil(Math.max(gAdvance, ink)) + pad * 2,
+          height: Math.ceil(gAscent + gDescent) + pad * 2,
+        };
+        if (sdfGeometryCache.size >= 4096) sdfGeometryCache.clear();
+        sdfGeometryCache.set(geomKey, geom);
+      }
+      advance = geom.advance;
+      charAscent = geom.ascent;
+      width = geom.width;
+      height = geom.height;
+    } else {
+      useFont(font, letterSpacing, v);
+      const { ascent, descent } = metrics(font, letterSpacing, v);
+      applySurfaceFont(font, letterSpacing, v);
+      const m = surface.measureMetrics(ch);
+      advance = m.width;
+      const ink = (m.actualBoundingBoxRight || 0) + (m.actualBoundingBoxLeft || 0);
+      // 单个字形也可能比 "Hg中" 的样本墨迹更高/更深（出挑的拉丁重音、CJK 顶横）。
+      // 取两者最大值，基线随之上移，保证贴字 UV 永远不会切掉墨迹。
+      charAscent = Math.max(ascent, m.actualBoundingBoxAscent || 0);
+      const charDescent = Math.max(descent, m.actualBoundingBoxDescent || 0);
+      pad = useSdf ? SDF_PAD : PAD + grow;
+      width = useSdf
+        ? Math.ceil(Math.max(advance, ink)) + pad * 2
+        : Math.ceil(Math.max(advance, ink) + grow * 2) + PAD * 2;
+      height = useSdf
+        ? Math.ceil(charAscent + charDescent) + pad * 2
+        : Math.ceil(charAscent + charDescent + grow * 2) + PAD * 2;
+    }
     if (penX + width > page) {
       penX = 0;
       penY += rowHeight;
@@ -737,21 +792,41 @@ function createGlyphAtlasCore(options = {}, kind = "bitmap") {
       const sy = Math.round(penY * scaleY);
       const sw = Math.round(width * scaleX);
       const sh = Math.round(height * scaleY);
-      if (canvas.width < sw || canvas.height < sh) {
-        canvas.width = Math.max(sw, 256);
-        canvas.height = Math.max(sh, 256);
-        lastVariantKey = null;
-        resetContext();
-      }
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, sw, sh);
-      ctx.setTransform(RAS, 0, 0, RAS, 0, 0);
-      ctx.fillStyle = "#ffffff";
-      useFont(font, letterSpacing, v);
-      ctx.fillText(ch, pad + offset, pad + charAscent);
-      const image = ctx.getImageData(0, 0, sw, sh);
       const sdfStart = probe ? nowMs() : 0;
-      encodeSdfInto(image, sw, sh, RAS, SDF_RANGE, sdfAlphaCutFor(font), bytes, byteWidth, sx, sy, work);
+      let reusedSource = false;
+      if (sourceCell) {
+        const srcSx = Math.round(sourceCell.x * scaleX);
+        const srcSy = Math.round(sourceCell.y * scaleY);
+        const srcSw = Math.round(sourceCell.w * scaleX);
+        const srcSh = Math.round(sourceCell.h * scaleY);
+        if (srcSw === sw && srcSh === sh) {
+          // 源 bucket 与本 bucket 只差 1 个设备像素水平平移：整块 SDF 字节右移 1 列
+          // 即与直接光栅 + EDT 逐字节一致（图集位置/布局/上传脏矩形保持原样）。
+          for (let y = 0; y < sh; y += 1) {
+            const srcRow = (srcSy + y) * byteWidth + srcSx;
+            const dstRow = (sy + y) * byteWidth + sx;
+            bytes[dstRow] = 0;
+            for (let x = 1; x < sw; x += 1) bytes[dstRow + x] = bytes[srcRow + x - 1];
+          }
+          reusedSource = true;
+        }
+      }
+      if (!reusedSource) {
+        if (canvas.width < sw || canvas.height < sh) {
+          canvas.width = Math.max(sw, 256);
+          canvas.height = Math.max(sh, 256);
+          lastVariantKey = null;
+          resetContext();
+        }
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, sw, sh);
+        ctx.setTransform(RAS, 0, 0, RAS, 0, 0);
+        ctx.fillStyle = "#ffffff";
+        useFont(font, letterSpacing, v);
+        ctx.fillText(ch, pad + offset, pad + charAscent);
+        const image = ctx.getImageData(0, 0, sw, sh);
+        encodeSdfInto(image, sw, sh, RAS, SDF_RANGE, sdfAlphaCutFor(font), bytes, byteWidth, sx, sy, work);
+      }
       if (probe) probe.sdfMs = (probe.sdfMs || 0) + (nowMs() - sdfStart);
     } else {
       // 顺序：先填充、后描边。Chrome 的 -webkit-text-stroke 把描边画在填充**之上**

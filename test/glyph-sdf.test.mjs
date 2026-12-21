@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { glyphSdfConfig, glyphSdfEligible, glyphSdfTextEligible, glyphSdfScaleOf } from '../src/text/glyphs.js';
+import { createGlyphAtlas, glyphSdfConfig, glyphSdfEligible, glyphSdfTextEligible, glyphSdfScaleOf } from '../src/text/glyphs.js';
 
 const withSdf = (value, fn) => {
   const had = Object.prototype.hasOwnProperty.call(globalThis, '__typoraGlyphSDF');
@@ -109,4 +109,76 @@ test('glyphSdfTextEligible：含 emoji 的整行回退位图', () => {
   assert.equal(glyphSdfTextEligible('a\uFE0F'), false);
   assert.equal(glyphSdfTextEligible('a\u200Db'), false);
   assert.equal(glyphSdfTextEligible('1\u20E3'), false);
+});
+
+test('P99-Render B：SDF bucket 2/3 复用 bucket 0/1 时跳过一半光栅，图集元数据/贴块一致且开关可回退', () => {
+  const previousDocument = globalThis.document;
+  let fillCalls = 0;
+  const makeCanvas = () => {
+    const ctx = {
+      textAlign: 'left', textBaseline: 'alphabetic', fillStyle: '#ffffff', font: '10px sans-serif',
+      letterSpacing: '0px', lineWidth: 1, strokeStyle: '#000000', lineJoin: 'miter',
+      fontKerning: 'auto', fontVariantNumeric: 'normal', fontFeatureSettings: 'normal',
+      setTransform() {}, clearRect() {}, strokeText() {},
+      fillText() { fillCalls += 1; },
+      measureText(text) {
+        const width = Array.from(String(text)).reduce((sum, ch) => sum + (ch.codePointAt(0) > 0x2e80 ? 16 : 8), 0);
+        return {
+          width,
+          fontBoundingBoxAscent: 12, fontBoundingBoxDescent: 4,
+          actualBoundingBoxAscent: 12, actualBoundingBoxDescent: 4,
+          actualBoundingBoxLeft: 0, actualBoundingBoxRight: width,
+        };
+      },
+      getImageData(x, y, w, h) {
+        return { data: new Uint8ClampedArray(Math.max(1, w) * Math.max(1, h) * 4), width: w, height: h };
+      },
+    };
+    return { width: 0, height: 0, style: {}, getContext: (kind) => (kind === '2d' ? ctx : null) };
+  };
+  globalThis.document = {
+    documentElement: { appendChild() {} },
+    createElement(tag) {
+      if (String(tag).toLowerCase() === 'canvas') return makeCanvas();
+      throw new Error('unexpected createElement: ' + tag);
+    },
+  };
+  const run = (disabled) => {
+    fillCalls = 0;
+    if (disabled) globalThis.__typoraDisableSdfBucketReuse = true;
+    else delete globalThis.__typoraDisableSdfBucketReuse;
+    let result = null;
+    withSdf(true, () => {
+      const atlas = createGlyphAtlas({ rasterScale: 2 });
+      const font = '400 30px Arial';
+      atlas.prepare(font, '0px', 'A', '#ffffff', null, undefined, { sdf: true });
+      const line = { start: 0, end: 1, text: 'A', x: 10, baseline: 28, width: 24 };
+      const runInfo = atlas.lineQuads(font, '0px', line, '#ff8800', null, undefined, { sdf: true });
+      result = {
+        fillCalls,
+        size: atlas.sdf.size,
+        usage: JSON.stringify(atlas.sdf.usage),
+        version: atlas.version,
+        sdfVersion: atlas.sdf.version,
+        quads: JSON.stringify(runInfo.quads),
+      };
+    });
+    if (disabled) delete globalThis.__typoraDisableSdfBucketReuse;
+    return result;
+  };
+  try {
+    const off = run(true);
+    const on = run(false);
+    assert.ok(off.fillCalls >= 4, '关闭复用：4 个 bucket 各自光栅');
+    assert.equal(on.fillCalls * 2, off.fillCalls, '开启复用：bucket 2/3 跳过光栅，fillText 调用减半');
+    assert.equal(on.size, off.size, 'SDF cell 数/元数据一致');
+    assert.equal(on.usage, off.usage, 'SDF 图集 usage 逐字段一致');
+    assert.equal(on.version, off.version, '图集版本一致');
+    assert.equal(on.sdfVersion, off.sdfVersion, 'SDF 图集版本一致');
+    assert.equal(on.quads, off.quads, 'lineQuads 贴块逐字段一致');
+  } finally {
+    delete globalThis.__typoraDisableSdfBucketReuse;
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
 });
