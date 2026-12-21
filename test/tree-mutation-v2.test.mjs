@@ -1408,3 +1408,118 @@ test('R5 恢复重试上限：前 2 帧损坏走满 2 次 retry 后仍自愈，w
     TreeMutationObserver.reset();
   }
 });
+
+test('P99-Render A：shallow 祖先签名命中短路，开关 on/off 帧逐字节一致且跳过空走', async () => {
+  resetGlobals();
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  const buildDeepTree = () => {
+    const body = new UINode('body');
+    body.style.width = '800px';
+    body.style.fontSize = '14px';
+    body.style.lineHeight = '20px';
+    const chain = [];
+    let parent = body;
+    for (let depth = 0; depth < 4; depth += 1) {
+      const wrap = new UINode('div');
+      wrap.style.display = 'block';
+      wrap.style.padding = '2px';
+      parent.appendChild(wrap);
+      chain.push(wrap);
+      parent = wrap;
+    }
+    const target = new UINode('div');
+    target.style.display = 'block';
+    target.style.fontSize = '14px';
+    target.style.lineHeight = '20px';
+    target.appendChild(textNode('BASE'));
+    parent.appendChild(target);
+    const leaves = [];
+    for (let index = 0; index < 24; index += 1) {
+      const branch = new UINode('div');
+      branch.style.display = 'block';
+      branch.style.fontSize = '14px';
+      branch.style.lineHeight = '20px';
+      const label = new UINode('span');
+      label.style.display = 'inline-block';
+      label.style.width = '12px';
+      label.style.height = '12px';
+      branch.appendChild(label);
+      branch.appendChild(textNode('L' + index));
+      body.appendChild(branch);
+      leaves.push(branch);
+    }
+    return { body, chain, target, leaves };
+  };
+  let armSeq = 0;
+  const runArm = async (disabled) => {
+    armSeq += 1;
+    delete globalThis.__typoraDisableShallowAncestorWalk;
+    if (disabled) globalThis.__typoraDisableShallowAncestorWalk = true;
+    TreeMutationObserver.reset();
+    const rbModule = await import('../src/layout/rust-backend.js?p99_render_a=' + armSeq);
+    const { instance: armInstance } = await WebAssembly.instantiate(wasmBytes, {});
+    const armApi = armInstance.exports;
+    let styleCalls = 0;
+    const styleOf = (node) => { styleCalls += 1; return layoutStyleOf(node); };
+    const frames = [];
+    const wrapped = {
+      memory: armApi.memory,
+      alloc: (n) => armApi.alloc(n),
+      result_ptr: () => armApi.result_ptr(),
+    };
+    wrapped.kernel_step = (pointer, length) => {
+      const input = new Uint8Array(armApi.memory.buffer, pointer, length).slice();
+      const out = armApi.kernel_step(pointer, length);
+      const output = new Uint8Array(armApi.memory.buffer, armApi.result_ptr(), out).slice();
+      frames.push({ input, output });
+      return out;
+    };
+    const kernel = createWasmKernel(wrapped);
+    const backend = rbModule.createRustBackend({ kernel, measure, advances, styleOf, treeObserver: TreeMutationObserver });
+    const tree = buildDeepTree();
+    backend.mount(tree.body);
+    const viewport = { width: 800, height: 600 };
+    backend.compute(viewport);
+    assert.equal(frames.length, 1, '首帧 Full');
+    styleCalls = 0;
+    const step = (label, mutate) => {
+      const before = frames.length;
+      mutate(tree);
+      backend.compute(viewport);
+      const added = frames.slice(before);
+      assert.equal(added.length, 1, label + ' 应发一帧');
+      assert.equal(parseLk2Frame(added[0].input).kind, 'delta', label + ' delta');
+      assert.equal(parseLko2Frame(added[0].output).status, 0, label + ' status');
+    };
+    step('deep-inherited-style', (t) => { t.target.style.fontSize = '18px'; });
+    step('deep-structure-insert', (t) => {
+      const extra = new UINode('span');
+      extra.style.display = 'inline-block';
+      extra.style.width = '8px';
+      extra.style.height = '8px';
+      t.chain[3].appendChild(extra);
+      t.extra = extra;
+    });
+    step('deep-text', (t) => { t.target.textContent = 'CHANGED'; });
+    step('deep-structure-remove', (t) => { t.chain[3].removeChild(t.extra); });
+    return { frames, styleCalls, state: collectState(tree.body) };
+  };
+  try {
+    const off = await runArm(true);
+    const on = await runArm(false);
+    assert.equal(on.frames.length, off.frames.length, '帧数一致');
+    for (let index = 0; index < off.frames.length; index += 1) {
+      assert.ok(Buffer.from(on.frames[index].input).equals(Buffer.from(off.frames[index].input)), 'input frame ' + index + ' 逐字节一致');
+      assert.ok(Buffer.from(on.frames[index].output).equals(Buffer.from(off.frames[index].output)), 'output frame ' + index + ' 逐字节一致');
+    }
+    assertSameState(on.state, off.state, 'P99-Render A');
+    assert.ok(on.styleCalls * 2 < off.styleCalls, '短路应显著降低 styleOf 次数：' + on.styleCalls + ' vs ' + off.styleCalls);
+  } finally {
+    delete globalThis.__typoraDisableShallowAncestorWalk;
+    TreeMutationObserver.reset();
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+  }
+});
