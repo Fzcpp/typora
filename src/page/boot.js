@@ -367,30 +367,40 @@ export function createV2TemplateWarmController(options = {}) {
     return { warm, reset };
   };
 
-  const warmTemplateState = (state, entries, stylesFor) => {
-    if (!state || !state.template || !state.template.root) return { ok: false, skipped: "no-template" };
-    if (platformName === "wx") return { ok: false, skipped: "wx" };
-    if (getPrewarmDisabled()) return { ok: false, skipped: "disabled-prewarm" };
-    if (getTemplateDisabled()) return { ok: false, skipped: "disabled-template-cache" };
+  const makeDoneCursor = (result) => ({
+    done: true,
+    get result() { return result; },
+    progress: { total: 0, warmed: 0, skipped: 0 },
+    step() { return { done: true, result, processed: 0 }; },
+  });
+
+  // B18 P3：可恢复的模板 warm 游标（单 P3 item 内分批/让出；warmTemplateState 为同步排空包装）。
+  // 预条件/基础静态 warm 在创建游标时同步完成；变体逐个经 step({maxVariants,maxMs}) 处理，
+  // 支持跨 prewarm 分片恢复，不改 plan 条目数/763 口径。
+  const createWarmTemplateCursor = (state, entries, stylesFor) => {
+    if (!state || !state.template || !state.template.root) return makeDoneCursor({ ok: false, skipped: "no-template" });
+    if (platformName === "wx") return makeDoneCursor({ ok: false, skipped: "wx" });
+    if (getPrewarmDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-prewarm" });
+    if (getTemplateDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-template-cache" });
     if (!kernel || !checkKernelV2() || kernel.kernelV2Available !== true || typeof kernel.warmTemplateFrame !== "function") {
-      return { ok: false, skipped: "no-v2-kernel" };
+      return makeDoneCursor({ ok: false, skipped: "no-v2-kernel" });
     }
     const template = state.template;
     const marks = Array.isArray(template.marks) ? template.marks.slice(0, 64) : [];
-    if (!marks.length) return { ok: false, skipped: "no-template-marks" };
+    if (!marks.length) return makeDoneCursor({ ok: false, skipped: "no-template-marks" });
     const stateViewport = Array.isArray(state.viewport)
       ? { width: Number(state.viewport[0]), height: Number(state.viewport[1]) }
       : (state.viewport && typeof state.viewport === "object" ? state.viewport : null);
     if (stateViewport && (viewportBitsOf(stateViewport) !== viewportBitsOf(viewport))) {
-      return { ok: false, skipped: "viewport-mismatch" };
+      return makeDoneCursor({ ok: false, skipped: "viewport-mismatch" });
     }
     if (!fontsReady()) {
       try { pendingTemplateWarm.push({ state, entries, stylesFor }); } catch { /* ignore */ }
-      return { ok: false, skipped: "fonts-not-ready", pending: true };
+      return makeDoneCursor({ ok: false, skipped: "fonts-not-ready", pending: true });
     }
     try {
       const rootTree = buildWarmTreeFromTemplate(template.root, stylesFor);
-      if (!rootTree) return { ok: false, skipped: "bad-template-tree" };
+      if (!rootTree) return makeDoneCursor({ ok: false, skipped: "bad-template-tree" });
       const revBefore = measure.getMetricsRev();
       const base = buildWarmEntries(rootTree, stylesFor, revBefore);
       const templateEntries = base.entries;
@@ -407,14 +417,14 @@ export function createV2TemplateWarmController(options = {}) {
         if (templateId <= 0) continue;
         templateMarks.push({ path: templateEntries[markIndex].path, templateId });
       }
-      if (!templateMarks.length) return { ok: false, skipped: "no-template-marks" };
+      if (!templateMarks.length) return makeDoneCursor({ ok: false, skipped: "no-template-marks" });
       warmSeq += 1;
       const warmKey = "warm:" + warmSeq + ":" + String(state.id || "state") + ":" + String(state.templateId || 1);
       const baseRun = runWarmFrame(templateEntries, templateMarks, warmKey, revBefore);
-      if (baseRun.skipped) return { ok: false, skipped: baseRun.skipped };
+      if (baseRun.skipped) return makeDoneCursor({ ok: false, skipped: baseRun.skipped });
       const { warm, reset } = baseRun;
       if (!warm || warm.ok !== true) {
-        return { ok: false, error: (warm && warm.error) || (warm ? ("kernel status " + warm.status) : "warmTemplateFrame failed") };
+        return makeDoneCursor({ ok: false, error: (warm && warm.error) || (warm ? ("kernel status " + warm.status) : "warmTemplateFrame failed") });
       }
       let warmNodes = templateEntries.length;
       let marksCount = templateMarks.length;
@@ -430,19 +440,11 @@ export function createV2TemplateWarmController(options = {}) {
         && state.templateVariants && typeof state.templateVariants === "object"
         && Array.isArray(state.templateVariants.classes) && state.templateVariants.classes.length > 0;
       if (!wantVariants) {
-        return {
-          ok: true,
-          warmKey,
-          warmNodes,
-          marks: marksCount,
-          templateHits,
-          templateMisses,
-          templateEntries: templateEntriesMax,
-          templateBytes: templateBytesMax,
-          resetOk,
-          resetEntries,
-          resetBytes,
-        };
+        return makeDoneCursor({
+          ok: true, warmKey, warmNodes, marks: marksCount,
+          templateHits, templateMisses, templateEntries: templateEntriesMax, templateBytes: templateBytesMax,
+          resetOk, resetEntries, resetBytes,
+        });
       }
 
       const classes = state.templateVariants.classes;
@@ -454,29 +456,174 @@ export function createV2TemplateWarmController(options = {}) {
       }
       const budgetRaw = Number(state.budgetRemainingMs);
       const deadline = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? nowMs() + budgetRaw : Infinity;
+      let ji = 0;
       let variantsWarmed = 0;
       let variantsSkipped = 0;
       let variantsSkippedReason = "";
-      for (let ji = 0; ji < jobs.length; ji += 1) {
-        if (nowMs() >= deadline) {
-          variantsSkipped = jobs.length - ji;
-          variantsSkippedReason = "budget";
-          break;
+      const buildResult = () => ({
+        ok: true, warmKey, warmNodes, marks: marksCount,
+        templateHits, templateMisses, templateEntries: templateEntriesMax, templateBytes: templateBytesMax,
+        resetOk, resetEntries, resetBytes,
+        variantsTotal: jobs.length, variantsWarmed, variantsSkipped,
+        ...(variantsSkippedReason ? { variantsSkippedReason } : {}),
+      });
+      if (!jobs.length) return makeDoneCursor(buildResult());
+
+      // B18 完整303 P3 优化：复用同一份模板 DOM 树/样式对象引用（compactStyle WeakMap 可命中），
+      // 每个变体只改目标类非空白文本槽并重建 entries；非标准槽回退到完整克隆路径。
+      const domElementAt = (target) => {
+        let idx = 0;
+        let found = null;
+        const walk = (node) => {
+          if (!node || found || node.nodeType !== 1) return;
+          const cur = idx;
+          idx += 1;
+          if (cur === target) { found = node; return; }
+          for (const kid of (node._children || node.children || node.childNodes || [])) walk(kid);
+        };
+        walk(rootTree);
+        return found;
+      };
+      let domElementCount = 0;
+      const countDomElements = (node) => {
+        if (!node || node.nodeType !== 1) return;
+        domElementCount += 1;
+        for (const kid of (node._children || node.children || node.childNodes || [])) countDomElements(kid);
+      };
+      countDomElements(rootTree);
+      const domEntriesAligned = domElementCount === templateEntries.length;
+      const collectSlotEntries = (rootEl, rootIndex) => {
+        const out = [];
+        let elemIdx = rootIndex - 1;
+        const walk = (node) => {
+          elemIdx += 1;
+          const currentIndex = elemIdx;
+          for (const kid of (node._children || node.children || node.childNodes || [])) {
+            if (!kid) continue;
+            if (kid.nodeType === 3 || kid.tagName === "#text" || kid.tag === "#text") {
+              const text = String(kid.text != null ? kid.text : (kid.nodeValue != null ? kid.nodeValue : (kid.textContent != null ? kid.textContent : "")));
+              if (text.trim() === "") continue;
+              const baseEntry = templateEntries[currentIndex];
+              const inline = baseEntry && baseEntry.inline;
+              const supported = !!(baseEntry && baseEntry.tag === String(node.tag || "").toLowerCase()
+                && baseEntry.text === text && Array.isArray(inline) && inline.length === 1 && inline[0] && inline[0].type === "text"
+                && !baseEntry.firstLine && !node.firstLineStyle
+                && !(node.style && Object.prototype.hasOwnProperty.call(node.style, "chWidth")));
+              out.push({ textNode: kid, element: node, elementIndex: currentIndex, baseText: text, supported });
+            } else if (kid.nodeType === 1) {
+              walk(kid);
+            }
+          }
+        };
+        if (rootEl) walk(rootEl);
+        return out;
+      };
+      const classSlotNodes = new Map();
+      for (const cls of classes) {
+        if (!cls || !Array.isArray(cls.variants) || !cls.variants.length) continue;
+        if (classSlotNodes.has(cls)) continue;
+        const rootIndexCheck = Number(cls.rootIndex);
+        let nodes = [];
+        if (Number.isInteger(rootIndexCheck) && rootIndexCheck >= 0) {
+          const el = domElementAt(rootIndexCheck);
+          if (el) nodes = collectSlotEntries(el, rootIndexCheck);
         }
-        const job = jobs[ji];
+        classSlotNodes.set(cls, nodes);
+      }
+
+      const measureWrapped = (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts);
+      const advancesWrapped = (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts);
+      const buildPatchedTextEntry = (slotItem, newText) => {
+        const baseEntry = templateEntries[slotItem.elementIndex];
+        const element = slotItem.element;
+        const style = { ...baseEntry.style };
+        delete style.chWidth;
+        const text = String(newText);
+        const inlineMetrics = measureWrapped(style, text, element, undefined);
+        let inlineItem;
+        if (text.trim() && inlineMetrics) {
+          inlineItem = {
+            type: "text",
+            width: inlineMetrics.width,
+            ascent: inlineMetrics.ascent,
+            descent: inlineMetrics.descent,
+            strutAscent: inlineMetrics.strutAscent || 0,
+            ...(inlineMetrics.normalLineHeight ? { normalLineHeight: inlineMetrics.normalLineHeight } : {}),
+            ...(inlineMetrics.normalLineHeight ? { naturalLineHeight: inlineMetrics.normalLineHeight } : {}),
+            trimWidth: inlineMetrics.trimWidth == null ? inlineMetrics.width : inlineMetrics.trimWidth,
+            ...(inlineMetrics.lineBoxHeight ? { lineAscent: inlineMetrics.lineAscent, lineBoxHeight: inlineMetrics.lineBoxHeight } : {}),
+            text,
+            textOffset: 0,
+            advances: advancesWrapped(style, text, element, undefined),
+          };
+        } else {
+          inlineItem = { type: "text", width: inlineMetrics ? inlineMetrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: 0 };
+        }
+        const entry = { ...baseEntry, text, inline: [inlineItem] };
+        const own = measureWrapped(style, text, element, undefined);
+        if (own && text.trim()) entry.textMetrics = own; else delete entry.textMetrics;
+        const font = measureWrapped(style, text.trim() ? text : null, element, undefined);
+        if (font) {
+          if (globalThis.__typoraDisableChLength !== true && Number.isFinite(font.chWidth) && font.chWidth > 0) {
+            entry.style = { ...style, chWidth: font.chWidth + "px" };
+          } else {
+            entry.style = { ...style };
+          }
+          const rawLineHeight = style && style.lineHeight;
+          const normalLineHeight = rawLineHeight == null || rawLineHeight === "" || String(rawLineHeight).trim().toLowerCase() === "normal";
+          const primary = normalLineHeight ? measureWrapped(style, null, element, { sample: "Hg" }) : null;
+          entry.fontMetrics = {
+            ascent: font.ascent,
+            descent: font.descent,
+            strutAscent: font.strutAscent || 0,
+            ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}),
+            ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {}),
+            ...(primary && primary.normalLineHeight ? { primaryNormalLineHeight: primary.normalLineHeight, primaryLineAscent: primary.lineAscent } : {}),
+          };
+        } else {
+          delete entry.fontMetrics;
+        }
+        return entry;
+      };
+
+      const runJob = (job) => {
         const cls = job.cls;
         const rootIndex = Number(cls.rootIndex);
         const relMarks = Array.isArray(cls.marks) ? cls.marks : [];
         const variant = job.variant;
         if (!Number.isInteger(rootIndex) || rootIndex < 0 || !relMarks.length || !variant) {
           variantsSkipped += 1;
-          continue;
+          return null;
         }
-        const variantTemplate = applyTemplateVariantOverrides(template.root, rootIndex, variant.overrides || {});
-        const variantRootTree = buildWarmTreeFromTemplate(variantTemplate, stylesFor);
-        if (!variantRootTree) { variantsSkipped += 1; continue; }
-        const variantReq = buildWarmEntries(variantRootTree, stylesFor, revBefore);
-        const variantEntries = variantReq.entries;
+        const overrides = variant.overrides || {};
+        const slotNodes = classSlotNodes.get(cls) || [];
+        const overrideEntries = Object.entries(overrides);
+        const slotKeysValid = overrideEntries.every(([slotKey]) => {
+          const slotIdx = Number(slotKey);
+          return Number.isInteger(slotIdx) && slotIdx >= 0 && slotIdx < slotNodes.length;
+        });
+        const canFastPath = domEntriesAligned && slotNodes.length > 0 && slotKeysValid && slotNodes.every((item) => item.supported);
+        let variantEntries;
+        if (canFastPath) {
+          const patched = [];
+          for (const [slotKey, value] of overrideEntries) {
+            const item = slotNodes[Number(slotKey)];
+            const newText = String(value);
+            if (newText === item.baseText) continue;
+            patched.push({ index: item.elementIndex, entry: buildPatchedTextEntry(item, newText) });
+          }
+          if (!patched.length) {
+            variantEntries = templateEntries;
+          } else {
+            variantEntries = templateEntries.slice();
+            for (const patch of patched) variantEntries[patch.index] = patch.entry;
+          }
+        } else {
+          const variantTemplate = applyTemplateVariantOverrides(template.root, rootIndex, overrides);
+          const variantRootTree = buildWarmTreeFromTemplate(variantTemplate, stylesFor);
+          if (!variantRootTree) { variantsSkipped += 1; return null; }
+          variantEntries = buildWarmEntries(variantRootTree, stylesFor, revBefore).entries;
+        }
         const variantMarks = [];
         let markOrdinal = 0;
         for (const relMarkRaw of relMarks) {
@@ -488,7 +635,7 @@ export function createV2TemplateWarmController(options = {}) {
           if (templateId <= 0) continue;
           variantMarks.push({ path: variantEntries[fullMark].path, templateId });
         }
-        if (!variantMarks.length) { variantsSkipped += 1; continue; }
+        if (!variantMarks.length) { variantsSkipped += 1; return null; }
         const variantKey = warmKey + ":variant:" + job.ci + ":" + job.vi;
         const variantRun = runWarmFrame(variantEntries, variantMarks, variantKey, revBefore);
         if (variantRun.skipped) return { ok: false, skipped: variantRun.skipped };
@@ -506,27 +653,60 @@ export function createV2TemplateWarmController(options = {}) {
         if (!(variantRun.reset && variantRun.reset.ok === true)) resetOk = false;
         resetEntries = Math.max(resetEntries, variantRun.reset ? Number(variantRun.reset.templateEntries) || 0 : 0);
         resetBytes = Math.max(resetBytes, variantRun.reset ? Number(variantRun.reset.templateBytes) || 0 : 0);
-      }
-      return {
-        ok: true,
-        warmKey,
-        warmNodes,
-        marks: marksCount,
-        templateHits,
-        templateMisses,
-        templateEntries: templateEntriesMax,
-        templateBytes: templateBytesMax,
-        resetOk,
-        resetEntries,
-        resetBytes,
-        variantsTotal: jobs.length,
-        variantsWarmed,
-        variantsSkipped,
-        ...(variantsSkippedReason ? { variantsSkippedReason } : {}),
+        return null;
       };
+
+      let done = false;
+      let finalResult = null;
+      const cursor = {
+        get done() { return done; },
+        get result() { return done ? finalResult : null; },
+        get progress() { return { total: jobs.length, warmed: variantsWarmed, skipped: variantsSkipped }; },
+        step(stepOptions = {}) {
+          if (done) return { done: true, result: finalResult, processed: 0 };
+          try {
+            const maxVariantsRaw = Number(stepOptions.maxVariants);
+            const maxVariants = Number.isFinite(maxVariantsRaw) && maxVariantsRaw > 0 ? Math.floor(maxVariantsRaw) : Infinity;
+            const maxMsRaw = Number(stepOptions.maxMs);
+            const maxMs = Number.isFinite(maxMsRaw) && maxMsRaw > 0 ? maxMsRaw : 0;
+            const stepStart = nowMs();
+            let processed = 0;
+            while (ji < jobs.length) {
+              if (nowMs() >= deadline) {
+                variantsSkipped = jobs.length - ji;
+                variantsSkippedReason = "budget";
+                ji = jobs.length;
+                break;
+              }
+              const failure = runJob(jobs[ji]);
+              ji += 1;
+              processed += 1;
+              if (failure) { finalResult = failure; done = true; break; }
+              if (processed >= maxVariants) break;
+              if (maxMs > 0 && nowMs() - stepStart >= maxMs) break;
+            }
+            if (!done && ji >= jobs.length) done = true;
+            if (done && !finalResult) finalResult = buildResult();
+            return { done, result: done ? finalResult : null, processed };
+          } catch (error) {
+            finalResult = { ok: false, error: String(error && error.message ? error.message : error) };
+            done = true;
+            return { done: true, result: finalResult, processed: 0 };
+          }
+        },
+      };
+      return cursor;
     } catch (error) {
-      return { ok: false, error: String(error && error.message ? error.message : error) };
+      return makeDoneCursor({ ok: false, error: String(error && error.message ? error.message : error) });
     }
+  };
+
+  const warmTemplateState = (state, entries, stylesFor) => {
+    const cursor = createWarmTemplateCursor(state, entries, stylesFor);
+    if (cursor.done) return cursor.result;
+    let step = cursor.step({});
+    while (step && step.done !== true) step = cursor.step({});
+    return step && step.result ? step.result : cursor.result;
   };
 
   const replayPendingTemplateWarm = () => {
@@ -542,6 +722,7 @@ export function createV2TemplateWarmController(options = {}) {
 
   return {
     warmTemplateState,
+    createWarmTemplateCursor,
     fontsReady,
     replayPendingTemplateWarm,
     get pendingTemplateWarm() { return pendingTemplateWarm.length; },
@@ -1345,6 +1526,7 @@ export async function startTypora(options = {}) {
       textBatch,
       preloaded,
       warmTemplateState: templateWarmController.warmTemplateState,
+      createWarmTemplateCursor: templateWarmController.createWarmTemplateCursor,
       fontsReady: templateWarmController.fontsReady,
       replayPendingTemplateWarm: templateWarmController.replayPendingTemplateWarm,
       get pendingTemplateWarm() { return templateWarmController.pendingTemplateWarm; },

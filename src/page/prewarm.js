@@ -36,6 +36,25 @@ const nowMs = () => (typeof performance !== 'undefined' && performance && typeof
 const round3 = (v) => Math.round(v * 1000) / 1000;
 const toArray = (v) => (Array.isArray(v) ? v : []);
 
+// 预热预算分界：基础路径 web 2500ms / wx 1200ms 不变；只有完整303档（battle-clock 303 变体）web 路径用 3500ms。
+// 显式 __typoraPrewarmBudgetMs 覆盖优先（测试/功能 pass），不得全局抬高预算掩盖基础路径回归。
+const PREWARM_BUDGET_BASE_WEB_MS = 2500;
+const PREWARM_BUDGET_FULL_WEB_MS = 3500;
+const PREWARM_BUDGET_WX_MS = 1200;
+const FULL_TIER_BATTLE_CLOCK_VARIANTS = 303;
+// P3 变体 warm 单游标步进上限：分批/让出，避免 303+ 变体同步阻塞主线程；plan 条目数/763 口径不变。
+const V2_P3_CURSOR_MAX_VARIANTS = 32;
+const V2_P3_CURSOR_MAX_MS = 100;
+
+const isFullTemplateTierManifest = (m) => {
+  const states = m && Array.isArray(m.states) ? m.states : [];
+  const battle = states.find((st) => st && st.id === 'battle');
+  const classes = battle && battle.snapshot && battle.snapshot.templateVariants && Array.isArray(battle.snapshot.templateVariants.classes)
+    ? battle.snapshot.templateVariants.classes : [];
+  const clock = classes.find((cls) => cls && cls.id === 'battle-clock');
+  return !!(clock && Array.isArray(clock.variants) && clock.variants.length === FULL_TIER_BATTLE_CLOCK_VARIANTS);
+};
+
 // 动态文本按 manifest role 取代表性样本（全量数字/计时组合在运行期仍有增量兜底）。
 // 只对这些 (style,text) 做 measure 预热；字形则按下表字符集去重准备，避免每样式 30+ 条目的膨胀。
 const DYNAMIC_ROLE_SAMPLES = {
@@ -224,6 +243,7 @@ export function createPrewarm(options = {}) {
     elapsedMs: 0,
     prewarmMs: 0,
     budgetMs: 0,
+    budgetTier: '',
     chunkMs: 0,
     skipped: [],
     skipReasons: {},
@@ -291,6 +311,8 @@ export function createPrewarm(options = {}) {
       templateVariantsWarmed: 0,
       templateVariantsTotal: 0,
       templateVariantsSkipped: 0,
+      templateCursorSteps: 0,
+      templateCursorYields: 0,
       skippedReasons: {},
     },
   };
@@ -299,6 +321,7 @@ export function createPrewarm(options = {}) {
   let manifest = null;
   let plan = [];
   let cursor = 0;
+  let activeV2Cursor = null;
   let startedAt = 0;
   let started = false;
   let stageStartedAt = 0;
@@ -780,6 +803,73 @@ export function createPrewarm(options = {}) {
     state.prefetchMs = round3(state.prefetchMs + (nowMs() - pfStart));
   };
 
+  const collectV2WarmEntries = (st) => {
+    const entries = toArray(st && st.texts).map((e) => ({ styleRef: styleRefOfEntry(e), text: String(e && e.sample != null ? e.sample : '') }));
+    const seenEntries = new Set(entries.map((e) => e.styleRef + '\\u0000' + e.text));
+    for (const extra of collectDynamicEntriesForState(st)) {
+      const key = extra.styleRef + '\\u0000' + extra.sample;
+      if (seenEntries.has(key)) continue;
+      seenEntries.add(key);
+      entries.push({ styleRef: extra.styleRef, text: extra.sample });
+    }
+    return entries;
+  };
+
+  const buildV2WarmStateArg = (item, st) => {
+    const template = st && st.snapshot && st.snapshot.template && st.snapshot.template.root ? st.snapshot.template : null;
+    return {
+      id: st && st.id,
+      viewport: st && st.viewport,
+      templateId: item.stateIndex + 1,
+      stateIndex: item.stateIndex,
+      rootSelector: st && st.snapshot ? st.snapshot.rootSelector || null : null,
+      template,
+      hasTemplate: !!template,
+      markCount: template && Array.isArray(template.marks) ? template.marks.length : 0,
+      templateVariants: st && st.snapshot ? st.snapshot.templateVariants || null : null,
+      budgetRemainingMs: Math.max(0, state.budgetMs - (nowMs() - startedAt)),
+    };
+  };
+
+  const applyV2WarmResult = (res) => {
+    if (res && res.ok === true) {
+      state.layoutStatesWarmed += 1;
+      state.v2.templateWarmed += 1;
+      const entriesCount = Number(res.templateEntries) || 0;
+      const bytes = Number(res.templateBytes) || 0;
+      if (entriesCount > state.v2.templateEntries) state.v2.templateEntries = entriesCount;
+      if (bytes > state.v2.templateBytes) state.v2.templateBytes = bytes;
+      if (Number.isFinite(Number(res.templateHits))) state.v2.templateHits += Number(res.templateHits) || 0;
+      if (Number.isFinite(Number(res.templateMisses))) state.v2.templateMisses += Number(res.templateMisses) || 0;
+      const variantTotal = Number(res.variantsTotal) || 0;
+      if (variantTotal > 0) {
+        state.v2.templateVariantsTotal += variantTotal;
+        state.v2.templateVariantsWarmed += Number(res.variantsWarmed) || 0;
+        const variantSkipped = Number(res.variantsSkipped) || 0;
+        if (variantSkipped > 0) {
+          state.v2.templateVariantsSkipped += variantSkipped;
+          const reason = res.variantsSkippedReason || 'budget';
+          state.v2.skippedReasons[reason] = (state.v2.skippedReasons[reason] || 0) + variantSkipped;
+        }
+      }
+    } else if (res && res.skipped) {
+      state.v2.templateSkipped += 1;
+      state.v2.skippedReasons[res.skipped] = (state.v2.skippedReasons[res.skipped] || 0) + 1;
+      if (res.pending === true) state.v2.templatePending += 1;
+    } else if (res && res.ok === false) {
+      state.v2.templateSkipped += 1;
+      const reason = res.error ? 'error' : 'skipped';
+      state.v2.skippedReasons[reason] = (state.v2.skippedReasons[reason] || 0) + 1;
+      if (res.error && state.errors.length < 30) state.errors.push(String(res.error));
+    } else {
+      // 兼容旧测试替身：未返回结果按成功计数。
+      state.layoutStatesWarmed += 1;
+      state.v2.templateWarmed += 1;
+    }
+  };
+
+  const supportsV2Cursor = () => !!(options.v2Adapter && typeof options.v2Adapter.createWarmTemplateCursor === 'function');
+
   const runItem = (item) => {
     if (item.type === 'textWarm') {
       measureOne(item);
@@ -834,63 +924,11 @@ export function createPrewarm(options = {}) {
     }
     if (item.type === 'v2TemplateWarm') {
       const st = manifest.states[item.stateIndex];
-      const entries = toArray(st && st.texts).map((e) => ({ styleRef: styleRefOfEntry(e), text: String(e && e.sample != null ? e.sample : '') }));
-      const seenEntries = new Set(entries.map((e) => e.styleRef + '\u0000' + e.text));
-      for (const extra of collectDynamicEntriesForState(st)) {
-        const key = extra.styleRef + '\u0000' + extra.sample;
-        if (seenEntries.has(key)) continue;
-        seenEntries.add(key);
-        entries.push({ styleRef: extra.styleRef, text: extra.sample });
-      }
+      const entries = collectV2WarmEntries(st);
       if (options.v2Adapter && typeof options.v2Adapter.warmTemplateState === 'function') {
-        const template = st && st.snapshot && st.snapshot.template && st.snapshot.template.root ? st.snapshot.template : null;
-        const stateArg = {
-          id: st && st.id,
-          viewport: st && st.viewport,
-          templateId: item.stateIndex + 1,
-          stateIndex: item.stateIndex,
-          rootSelector: st && st.snapshot ? st.snapshot.rootSelector || null : null,
-          template,
-          hasTemplate: !!template,
-          markCount: template && Array.isArray(template.marks) ? template.marks.length : 0,
-          templateVariants: st && st.snapshot ? st.snapshot.templateVariants || null : null,
-          budgetRemainingMs: Math.max(0, state.budgetMs - (nowMs() - startedAt)),
-        };
+        const stateArg = buildV2WarmStateArg(item, st);
         const res = options.v2Adapter.warmTemplateState(stateArg, entries, stylesFor);
-        if (res && res.ok === true) {
-          state.layoutStatesWarmed += 1;
-          state.v2.templateWarmed += 1;
-          const entriesCount = Number(res.templateEntries) || 0;
-          const bytes = Number(res.templateBytes) || 0;
-          if (entriesCount > state.v2.templateEntries) state.v2.templateEntries = entriesCount;
-          if (bytes > state.v2.templateBytes) state.v2.templateBytes = bytes;
-          if (Number.isFinite(Number(res.templateHits))) state.v2.templateHits += Number(res.templateHits) || 0;
-          if (Number.isFinite(Number(res.templateMisses))) state.v2.templateMisses += Number(res.templateMisses) || 0;
-          const variantTotal = Number(res.variantsTotal) || 0;
-          if (variantTotal > 0) {
-            state.v2.templateVariantsTotal += variantTotal;
-            state.v2.templateVariantsWarmed += Number(res.variantsWarmed) || 0;
-            const variantSkipped = Number(res.variantsSkipped) || 0;
-            if (variantSkipped > 0) {
-              state.v2.templateVariantsSkipped += variantSkipped;
-              const reason = res.variantsSkippedReason || 'budget';
-              state.v2.skippedReasons[reason] = (state.v2.skippedReasons[reason] || 0) + variantSkipped;
-            }
-          }
-        } else if (res && res.skipped) {
-          state.v2.templateSkipped += 1;
-          state.v2.skippedReasons[res.skipped] = (state.v2.skippedReasons[res.skipped] || 0) + 1;
-          if (res.pending === true) state.v2.templatePending += 1;
-        } else if (res && res.ok === false) {
-          state.v2.templateSkipped += 1;
-          const reason = res.error ? 'error' : 'skipped';
-          state.v2.skippedReasons[reason] = (state.v2.skippedReasons[reason] || 0) + 1;
-          if (res.error && state.errors.length < 30) state.errors.push(String(res.error));
-        } else {
-          // 兼容旧测试替身：未返回结果按成功计数。
-          state.layoutStatesWarmed += 1;
-          state.v2.templateWarmed += 1;
-        }
+        applyV2WarmResult(res);
       }
       return;
     }
@@ -963,6 +1001,39 @@ export function createPrewarm(options = {}) {
           cursor += 1;
           try { measureOne(item); } catch (e) { recordError(e); }
           state.completed += 1;
+        } else if (item.type === 'v2TemplateWarm' && supportsV2Cursor()) {
+          // P3 模板变体游标：单 item 跨分片推进；未完成不推进 cursor/completed，plan.total=763 口径不变。
+          if (!activeV2Cursor || activeV2Cursor.item !== item) {
+            const st = manifest.states[item.stateIndex];
+            const entries = collectV2WarmEntries(st);
+            const stateArg = buildV2WarmStateArg(item, st);
+            const cursorObj = options.v2Adapter.createWarmTemplateCursor(stateArg, entries, stylesFor);
+            activeV2Cursor = { item, cursor: cursorObj };
+          }
+          let step = null;
+          try {
+            const cur = activeV2Cursor.cursor;
+            if (cur && !cur.done) {
+              state.v2.templateCursorSteps += 1;
+              step = cur.step({ maxVariants: V2_P3_CURSOR_MAX_VARIANTS, maxMs: V2_P3_CURSOR_MAX_MS });
+            } else {
+              step = { done: true, result: cur && cur.result, processed: 0 };
+            }
+            if (!step || typeof step !== 'object') step = { done: true, result: cur && cur.result };
+          } catch (e) {
+            recordError(e);
+            step = { done: true, result: { ok: false, error: String(e && e.message ? e.message : e) } };
+          }
+          if (!step.done) state.v2.templateCursorYields += 1;
+          if (step.done) {
+            applyV2WarmResult(step.result);
+            activeV2Cursor = null;
+            cursor += 1;
+            state.completed += 1;
+          } else {
+            // 游标未完成：让出本片，下一片从同一 P3 item 继续。
+            break;
+          }
         } else {
           cursor += 1;
           try { runItem(item); } catch (e) { recordError(e); }
@@ -1011,7 +1082,10 @@ export function createPrewarm(options = {}) {
     state.stage = 'P0';
     currentStage = 'P0';
     stageStartedAt = startedAt;
-    state.budgetMs = Math.max(100, Number(globalThis.__typoraPrewarmBudgetMs) || (isWx ? 1200 : 2500));
+    const configuredBudgetRaw = Number(globalThis.__typoraPrewarmBudgetMs);
+    const explicitBudgetMs = Number.isFinite(configuredBudgetRaw) && configuredBudgetRaw > 0 ? configuredBudgetRaw : 0;
+    state.budgetMs = Math.max(100, explicitBudgetMs || (isWx ? PREWARM_BUDGET_WX_MS : PREWARM_BUDGET_BASE_WEB_MS));
+    state.budgetTier = explicitBudgetMs ? 'override' : (isWx ? 'wx' : 'base');
     state.chunkMs = Math.min(8, Math.max(1, Number(globalThis.__typoraPrewarmChunkMs) || 6));
     const p0Start = nowMs();
     attachInput();
@@ -1049,6 +1123,10 @@ export function createPrewarm(options = {}) {
       state.manifestBytes = byteLength;
       const parseStart = nowMs();
       manifest = normalizeManifest(JSON.parse(text));
+      if (!explicitBudgetMs && !isWx && isFullTemplateTierManifest(manifest)) {
+        state.budgetMs = PREWARM_BUDGET_FULL_WEB_MS;
+        state.budgetTier = 'full';
+      }
       state.p0ParseMs = round3(nowMs() - parseStart);
       state.manifestSchema = manifest.schema;
       state.manifestGame = manifest.game;

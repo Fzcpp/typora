@@ -2,7 +2,7 @@
 //!
 //! 边界（冻结）：
 //!  - 只承接 boxesRel/linesRel/layoutMeta（相对模板根内容盒原点）；不缓存词/run/advance/探针/字形像素。
-//!  - 容量 512 条 / 2 MiB LRU；TemplateKey = structureCanonicalBytes + constraintKey 逐字节比较（digest 仅索引）。
+//!  - 容量 1536 条 / 12 MiB LRU；TemplateKey = structureCanonicalBytes + constraintKey 逐字节比较（digest 仅索引）。
 //!  - warm 帧（FLAG_WARM_TEMPLATE）只写不查；live 帧只查不写；disable（FLAG_DISABLE_TEMPLATE）不查不写。
 //!  - 词典/适配在 layout/cache.rs：本模块只做规范字节、约束键、LRU 与快照结构。
 
@@ -16,8 +16,8 @@ use crate::layout::{CompiledStyle, LayoutSource};
 pub(crate) const TEMPLATE_ENGINE_REV: u32 = 2;
 pub(crate) const TEMPLATE_STYLE_SCHEMA_REV: u32 = 2;
 pub(crate) const TEMPLATE_CANONICAL_VERSION: u32 = 1;
-pub(crate) const TEMPLATE_MAX_ENTRIES: usize = 512;
-pub(crate) const TEMPLATE_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const TEMPLATE_MAX_ENTRIES: usize = 1536;
+pub(crate) const TEMPLATE_MAX_BYTES: usize = 12 * 1024 * 1024; // 12582912 = 6291456 * 2（完整303档抬预算）
 pub(crate) const TEMPLATE_MAX_NODES: usize = 4096;
 
 /// W2：模板 live probe 前的结构快指纹预筛。true=先用轻量结构指纹检查
@@ -905,21 +905,26 @@ mod tests {
     }
 
     #[test]
-    fn lru_evicts_over_512_entries_and_tracks_bytes() {
+    fn lru_evicts_over_max_entries_and_tracks_bytes() {
         let mut cache = TemplateCache::new();
         assert_eq!(cache.stats().entries, 0);
-        for index in 0..520u32 {
-            let structure = vec![(index & 0xFF) as u8, (index >> 8) as u8];
+        let count = TEMPLATE_MAX_ENTRIES as u32 + 8;
+        for index in 0..count {
+            let structure = vec![(index & 0xFF) as u8, ((index >> 8) & 0xFF) as u8];
             let constraint = vec![index as u8];
             assert!(cache.insert(dummy_entry(index + 1, structure, constraint)));
         }
         let stats = cache.stats();
-        assert_eq!(stats.entries, TEMPLATE_MAX_ENTRIES, "entries<=512");
-        assert!(stats.bytes <= TEMPLATE_MAX_BYTES, "bytes<=2MiB");
+        assert_eq!(stats.entries, TEMPLATE_MAX_ENTRIES, "entries<=TEMPLATE_MAX_ENTRIES");
+        assert!(stats.bytes <= TEMPLATE_MAX_BYTES, "bytes<=TEMPLATE_MAX_BYTES");
         // 最老的条目（structure 用 index=0）应已被淘汰
         let oldest = TemplateKey::new(vec![0, 0], vec![0]);
         assert!(cache.lookup(&oldest).is_none());
-        let newest = TemplateKey::new(vec![0x07, 0x02], vec![0x07]);
+        let newest_index = count - 1;
+        let newest = TemplateKey::new(
+            vec![(newest_index & 0xFF) as u8, ((newest_index >> 8) & 0xFF) as u8],
+            vec![newest_index as u8],
+        );
         assert!(cache.lookup(&newest).is_some(), "最新条目保留");
     }
 
@@ -928,8 +933,8 @@ mod tests {
         let mut cache = TemplateCache::new();
         let key_a = TemplateKey::new(vec![1], vec![1]);
         assert!(cache.insert(dummy_entry(1, vec![1], vec![1])));
-        // 填满 512 条：A 是最早写入（最老）
-        for index in 0..511u32 {
+        // 填满到 TEMPLATE_MAX_ENTRIES：A 是最早写入（最老）
+        for index in 0..(TEMPLATE_MAX_ENTRIES as u32 - 1) {
             let mut structure = vec![0u8; 16];
             structure[0] = (index & 0xFF) as u8;
             structure[1] = ((index >> 8) & 0xFF) as u8;
@@ -938,7 +943,7 @@ mod tests {
             constraint[1] = ((index >> 8) & 0xFF) as u8;
             assert!(cache.insert(dummy_entry(100 + index, structure, constraint)));
         }
-        assert_eq!(cache.stats().entries, 512);
+        assert_eq!(cache.stats().entries, TEMPLATE_MAX_ENTRIES);
         // 命中 A 刷新 last_used → 插入 C 时淘汰的是 filler 0 而不是 A
         assert!(cache.lookup(&key_a).is_some());
         assert!(cache.insert(dummy_entry(999, vec![9], vec![9])));
@@ -954,33 +959,34 @@ mod tests {
         assert_eq!(stats.misses, 0);
         // 同 key 重写替换而不是重复条目
         assert!(cache.insert(dummy_entry(4, vec![1], vec![1])));
-        assert_eq!(cache.stats().entries, 512);
+        assert_eq!(cache.stats().entries, TEMPLATE_MAX_ENTRIES);
         assert_eq!(cache.lookup(&key_a).unwrap().template_id, 4);
     }
 
     #[test]
     fn lru_byte_budget_and_oversized_entry_rejected() {
         let mut cache = TemplateCache::new();
-        // 单条超过 2MiB 拒绝，不淘汰旧条目
+        // 单条超过 TEMPLATE_MAX_BYTES 拒绝，不淘汰旧条目
         assert!(cache.insert(dummy_entry(1, vec![1], vec![1])));
         let huge = vec![0u8; TEMPLATE_MAX_BYTES];
         assert!(!cache.insert(dummy_entry(2, huge, vec![1])));
         assert_eq!(cache.stats().entries, 1);
         assert!(cache.lookup(&TemplateKey::new(vec![1], vec![1])).is_some());
 
-        // 多条约 32KiB 结构 → 触发字节预算淘汰
+        // 多条大结构 → 触发字节预算淘汰
         let mut cache = TemplateCache::new();
-        let big = 32 * 1024;
-        for index in 0..80u32 {
+        let big = 64 * 1024;
+        let count = (TEMPLATE_MAX_BYTES / big) as u32 + 8;
+        for index in 0..count {
             let mut structure = vec![0u8; big];
             structure[0] = index as u8;
             structure[1] = (index >> 8) as u8;
             assert!(cache.insert(dummy_entry(index + 1, structure, vec![index as u8])));
             let stats = cache.stats();
-            assert!(stats.bytes <= TEMPLATE_MAX_BYTES, "bytes 不超 2MiB at {index}");
+            assert!(stats.bytes <= TEMPLATE_MAX_BYTES, "bytes 不超 TEMPLATE_MAX_BYTES at {index}");
             assert!(stats.entries <= TEMPLATE_MAX_ENTRIES);
         }
-        assert!(cache.stats().entries < 80, "字节预算应触发淘汰");
+        assert!(cache.stats().entries < count as usize, "字节预算应触发淘汰");
     }
 
     #[test]

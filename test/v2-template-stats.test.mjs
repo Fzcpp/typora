@@ -87,7 +87,7 @@ test('warmTemplateFrame 写入、live 增量命中与 Full oracle 逐 bit 一致
     assert.equal(warm.templateHits, 0);
     assert.equal(warm.templateMisses, 0);
     assert.ok(warm.templateEntries >= 1, 'warm 应写入模板条目');
-    assert.ok(warm.templateBytes > 0 && warm.templateBytes <= 2 * 1024 * 1024);
+    assert.ok(warm.templateBytes > 0 && warm.templateBytes <= 12 * 1024 * 1024);
 
     const liveFull = kernel.layout({
       tree: 'live:js:t1', viewport: VP, nodes: [bodyOnlyEntry],
@@ -104,7 +104,7 @@ test('warmTemplateFrame 写入、live 增量命中与 Full oracle 逐 bit 一致
     assert.ok(stats.last.hits >= 1, 'live 增量插入应命中模板');
     assert.equal(stats.last.misses, 0, '同结构/样式/文本/revision 不应 miss');
     assert.ok(stats.last.entries >= 1);
-    assert.ok(stats.last.bytes <= 2 * 1024 * 1024);
+    assert.ok(stats.last.bytes <= 12 * 1024 * 1024);
     assert.equal(globalThis.__typoraKernelV2Probe.templateHits >= 1, true, 'probe 增 templateHits');
     assert.ok(globalThis.__typoraKernelV2Probe.templateEntries >= 1);
 

@@ -112,7 +112,7 @@ const timerRange = (fromSec, toSec) => {
   }
   return out;
 };
-// A1-78 开局档（由 A1-80 按干跑字节 2,051,330B 超约 2.025MB 余量门自动降级）：
+// A1-78 开局档（A1 gate 冻结保留前 78 条，顺序与清单不变）：
 // 准备 1 + 对战结束 1 + 常规时间 3:00..1:45 76 = 78 变体；A0 20 变体保留。
 const BATTLE_CLOCK_OPENING_REGULAR_END_SEC = 105; // 1:45；76 个常规时间值
 const BATTLE_CLOCK_OPENING_COMBOS = [
@@ -120,6 +120,18 @@ const BATTLE_CLOCK_OPENING_COMBOS = [
   { phase: '对战结束', timer: '0:00', rate: '×2' },
   ...timerRange(180, BATTLE_CLOCK_OPENING_REGULAR_END_SEC).map((timer) => ({ phase: '常规时间', timer, rate: '×1' })),
 ];
+// 完整303档：在 A1-78 78 条之后追加剩余 225 条（常规 1:44..1:01 44 + 双倍 1:00..0:00 61 + 加时 2:00..1:01 60 + 三倍 1:00..0:01 60）。
+// 槽位口径：0=phase（#phase-label）、1=timer（#timer）、2=rate（#elixir-rate）。
+const BATTLE_CLOCK_REMAINING_COMBOS = [
+  ...timerRange(104, 61).map((timer) => ({ phase: '常规时间', timer, rate: '×1' })),
+  ...timerRange(60, 0).map((timer) => ({ phase: '双倍圣水', timer, rate: '×2' })),
+  ...timerRange(120, 61).map((timer) => ({ phase: '加时赛', timer, rate: '×2' })),
+  ...timerRange(60, 1).map((timer) => ({ phase: '三倍圣水', timer, rate: '×3' })),
+];
+const BATTLE_CLOCK_FULL_COMBOS = [...BATTLE_CLOCK_OPENING_COMBOS, ...BATTLE_CLOCK_REMAINING_COMBOS];
+if (BATTLE_CLOCK_FULL_COMBOS.length !== 303) {
+  throw new Error('battle-clock full combos must be 303, got ' + BATTLE_CLOCK_FULL_COMBOS.length);
+}
 
 const HUD_VARIANT_SPECS = {
   battle: [
@@ -142,7 +154,7 @@ const HUD_VARIANT_SPECS = {
         { key: 'timer', dynamicId: 'timer' },
         { key: 'rate', dynamicId: 'elixir-rate' },
       ],
-      combos: BATTLE_CLOCK_OPENING_COMBOS,
+      combos: BATTLE_CLOCK_FULL_COMBOS,
     },
   ],
 };

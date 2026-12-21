@@ -29,13 +29,15 @@ const slotFile = path.join(slotsDir, 'slot-layout-template-gate-' + process.pid 
 
 const VIEWPORT = { width: 390, height: 844 };
 const SEED = 1592594996;
-const TEMPLATE_MAX_ENTRIES = 512;
-const TEMPLATE_MAX_BYTES = 2 * 1024 * 1024;
+const TEMPLATE_MAX_ENTRIES = 1536;
+const TEMPLATE_MAX_BYTES = 12 * 1024 * 1024; // 12582912 = 6291456 * 2（完整303档抬预算）
 const L2B_MAX_BYTES = 3 * 1024 * 1024;
-const PREWARM_BUDGET_MS = 2500;
-// 首访 pass 受上面的 2500ms 预算门约束；其余 pass 只做功能断言，依赖 P3 模板预热完整执行，
+// 预热预算分界：基础路径 2500ms 不变；仅完整303档（battle-clock 303 变体）首访 pass 用 3500ms。
+const PREWARM_BUDGET_MS_BASE = 2500;
+const PREWARM_BUDGET_MS_FULL = 3500;
+// 首访 pass 受 PREWARM_BUDGET_MS（按 manifest 分界）约束；其余 pass 只做功能断言，依赖 P3 模板预热完整执行，
 // 不能因宿主抖动撞上产品内预热预算而被截断（通过现有测试钩子放宽该 pass 的内部预算，
-// 不改产品默认 2500ms、不改 PREWARM_BUDGET_MS 门与断言）。
+// 不改产品基础/完整预算分界、不改 PREWARM_BUDGET_MS 门与断言）。
 const FUNCTIONAL_PREWARM_BUDGET_MS = 30000;
 const NAV_LABELS = ['help', 'settings', 'deck', 'battle', 'battle-pause', 'battle-resume', 'battle-sample'];
 const WARM_MANIFEST = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -51,6 +53,10 @@ const A0_WARM_BYTES = 866250;
 // 因此 battle hits 43→36、misses 21→10（probe 总数 64→46，-18）、postPrewarm 97/60→90/49；deck 25/39 不变。
 const A0_TEMPLATE_HIT_BASELINE = { deckHits: 25, deckMisses: 39, battleHits: 43, battleMisses: 21, postHits: 97, postMisses: 60 };
 const A1_TEMPLATE_HIT_EXPECTED = { deckHits: 25, deckMisses: 39, battleHits: 36, battleMisses: 10, postHits: 90, postMisses: 49 };
+const A1_78_WARM_ENTRIES = 304;
+const A1_78_WARM_BYTES = 2021702;
+const FULL_TIER_BATTLE_CLOCK_VARIANTS = 303;
+const FULL_TIER_VARIANT_COUNT = 323; // A0 20 + battle-clock 303
 // 每变体 captures 的 constraint entry 数（A0/A1 实测：elixir-row 2、phase-label 4、elixir-rate 4、battle-clock 2）；
 // 用于 demand 下界，防止 LRU 静默淘汰时 warm 仍返回 ok=true 而仅上界门误放行。
 const HUD_VARIANT_ENTRY_COST = { 'elixir-row': 2, 'phase-label': 4, 'elixir-rate': 4, 'battle-clock': 2 };
@@ -63,6 +69,8 @@ const HUD_VARIANT_UNKNOWN_CLASSES = HUD_VARIANT_CLASSES.filter((cls) => !Object.
 const HUD_VARIANT_EXPECTED_ENTRIES = HUD_VARIANT_CLASSES.reduce((sum, cls) => sum + cls.variants * (HUD_VARIANT_ENTRY_COST[cls.id] || 0), 0);
 const EXPECTED_WARM_ENTRIES = BASE_WARM_ENTRIES + HUD_VARIANT_EXPECTED_ENTRIES;
 const A1_CLOCK_VARIANT_COUNT = HUD_VARIANT_CLASSES.filter((cls) => cls.id === 'battle-clock').reduce((sum, cls) => sum + cls.variants, 0);
+const IS_FULL_TIER = A1_CLOCK_VARIANT_COUNT === FULL_TIER_BATTLE_CLOCK_VARIANTS && HUD_VARIANT_COUNT === FULL_TIER_VARIANT_COUNT;
+const PREWARM_BUDGET_MS = IS_FULL_TIER ? PREWARM_BUDGET_MS_FULL : PREWARM_BUDGET_MS_BASE;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.css': 'text/css; charset=utf-8',
@@ -220,7 +228,7 @@ function prepareAuditSite() {
 function summarizePrewarmState(s) {
   if (!s) return null;
   return {
-    status: s.status, elapsedMs: s.elapsedMs, prewarmMs: s.prewarmMs, budgetMs: s.budgetMs,
+    status: s.status, elapsedMs: s.elapsedMs, prewarmMs: s.prewarmMs, budgetMs: s.budgetMs, budgetTier: s.budgetTier,
     budgetExceeded: s.budgetExceeded, total: s.total, completed: s.completed,
     textMeasured: s.textMeasured, textEntries: s.textEntries, dynamicSamples: s.dynamicSamples,
     emptySamples: s.emptySamples, runPreloaded: s.runPreloaded, runHitsOnPreload: s.runHitsOnPreload,
@@ -904,8 +912,9 @@ async function main() {
 
   setGate('prewarmBudget', on.prewarm && on.prewarm.status === 'done'
     && Number(on.prewarm.elapsedMs) <= PREWARM_BUDGET_MS && on.prewarm.budgetExceeded === false
+    && on.prewarm.budgetMs === PREWARM_BUDGET_MS
     && (on.prewarm.errors || []).length === 0 && (on.pageErrors || []).length === 0,
-    { status: on.prewarm && on.prewarm.status, elapsedMs: on.prewarm && on.prewarm.elapsedMs, budgetMs: PREWARM_BUDGET_MS, budgetExceeded: on.prewarm && on.prewarm.budgetExceeded, errors: on.prewarm && on.prewarm.errors, pageErrors: on.pageErrors });
+    { status: on.prewarm && on.prewarm.status, elapsedMs: on.prewarm && on.prewarm.elapsedMs, budgetMs: PREWARM_BUDGET_MS, budgetTier: IS_FULL_TIER ? 'full303' : 'base', budgetExceeded: on.prewarm && on.prewarm.budgetExceeded, errors: on.prewarm && on.prewarm.errors, pageErrors: on.pageErrors });
   setGate('p1PreloadAccepted', Boolean(on.adapterAfterPrewarm && on.adapterAfterPrewarm.preloadAccepted > 0 && on.adapterAfterPrewarm.preloadRejected === 0),
     { accepted: on.adapterAfterPrewarm && on.adapterAfterPrewarm.preloadAccepted, rejected: on.adapterAfterPrewarm && on.adapterAfterPrewarm.preloadRejected });
   setGate('warmFramesWriteOnly', warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
@@ -955,6 +964,35 @@ async function main() {
       warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses },
       entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a0Baseline: A0_WARM_BYTES, limit: TEMPLATE_MAX_BYTES },
       hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, deltaVsA0: { battleHits: a1Battle.hits - A0_TEMPLATE_HIT_BASELINE.battleHits, battleMisses: a1Battle.misses - A0_TEMPLATE_HIT_BASELINE.battleMisses, battleProbes: (a1Battle.hits + a1Battle.misses) - (A0_TEMPLATE_HIT_BASELINE.battleHits + A0_TEMPLATE_HIT_BASELINE.battleMisses), postHits: postDelta.hits - A0_TEMPLATE_HIT_BASELINE.postHits, postMisses: postDelta.misses - A0_TEMPLATE_HIT_BASELINE.postMisses }, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, deckProbe: { templateHits: a1DeckProbe.templateHits, templateMisses: a1DeckProbe.templateMisses, templateEntries: a1DeckProbe.templateEntries }, postPrewarmDelta: postDelta, probePostDelta, reconciled: a1HitReconciled } });
+  setGate('hudTemplateFull303Warm',
+    IS_FULL_TIER
+      && HUD_VARIANT_COUNT === FULL_TIER_VARIANT_COUNT
+      && warmVariants.total === HUD_VARIANT_COUNT && warmVariants.warmed === HUD_VARIANT_COUNT && warmVariants.skipped === 0
+      && warmStats.templateWarmed > 0 && warmStats.templateHits === 0 && warmStats.templateMisses === 0
+      && warmEntries >= EXPECTED_WARM_ENTRIES && warmEntries <= TEMPLATE_MAX_ENTRIES
+      && warmBytes > A1_78_WARM_BYTES && warmBytes <= TEMPLATE_MAX_BYTES
+      && on.prewarm && on.prewarm.status === 'done' && on.prewarm.budgetMs === PREWARM_BUDGET_MS_FULL
+      && Number(on.prewarm.elapsedMs) <= PREWARM_BUDGET_MS_FULL && on.prewarm.budgetExceeded === false
+      && on.prewarm.total === 763 && on.prewarm.completed === 763
+      && onResidualMeasure === 0 && onResidualAdvances === 0
+      && on.analysis.baselineKeys.measureUnique === 0 && on.analysis.baselineKeys.advancesUnique === 0
+      && v1ResidualMeasure === 0 && v1ResidualAdvances === 0
+      && v1Baseline.measureUnique === 187 && v1Baseline.advancesUnique === 169
+      && a1HitReconciled,
+    { fullTier: IS_FULL_TIER, expectedVariants: FULL_TIER_VARIANT_COUNT, a1ClassVariants: A1_CLOCK_VARIANT_COUNT, variants: warmVariants, classDemand: HUD_VARIANT_CLASSES, expectedVariantEntries: HUD_VARIANT_EXPECTED_ENTRIES, expectedWarmEntries: EXPECTED_WARM_ENTRIES,
+      warmFramesWriteOnly: { templateWarmed: warmStats.templateWarmed, templateEntries: warmEntries, templateBytes: warmBytes, templateHits: warmStats.templateHits, templateMisses: warmStats.templateMisses },
+      entriesBudget: { base: BASE_WARM_ENTRIES, expectedMin: EXPECTED_WARM_ENTRIES, limit: TEMPLATE_MAX_ENTRIES }, bytesBudget: { a1_78Baseline: A1_78_WARM_BYTES, limit: TEMPLATE_MAX_BYTES },
+      prewarm: { elapsedMs: on.prewarm && on.prewarm.elapsedMs, budgetMs: on.prewarm && on.prewarm.budgetMs, budgetTier: on.prewarm && on.prewarm.budgetTier, budgetExceeded: on.prewarm && on.prewarm.budgetExceeded, total: on.prewarm && on.prewarm.total, completed: on.prewarm && on.prewarm.completed },
+      residual: { v2Measure: onResidualMeasure, v2Advances: onResidualAdvances, navMeasureUnique: on.analysis.baselineKeys.measureUnique, navAdvancesUnique: on.analysis.baselineKeys.advancesUnique, v1Measure: v1ResidualMeasure, v1Advances: v1ResidualAdvances, v1Baseline },
+      hitReconcile: { baselineA0: A0_TEMPLATE_HIT_BASELINE, expectedA1: A1_TEMPLATE_HIT_EXPECTED, computed: a1HitReconciled, battle: a1Battle, battleProbe: { templateHits: a1BattleProbe.templateHits, templateMisses: a1BattleProbe.templateMisses, templateEntries: a1BattleProbe.templateEntries }, deck: a1Deck, postPrewarmDelta: postDelta, probePostDelta } });
+  setGate('p3BatchedYield',
+    IS_FULL_TIER && Boolean(on.prewarm)
+      && Number(on.prewarm.slices) >= 50
+      && Number(on.prewarm.maxSliceMs) > 0 && Number(on.prewarm.maxSliceMs) <= 200
+      && Number(on.prewarm.v2 && on.prewarm.v2.templateCursorYields) >= 8
+      && Number(on.prewarm.v2 && on.prewarm.v2.templateCursorSteps) >= 10
+      && Boolean(on.prewarm.stageMs && Number(on.prewarm.stageMs.P3) > 0),
+    { fullTier: IS_FULL_TIER, slices: on.prewarm && on.prewarm.slices, maxSliceMs: on.prewarm && on.prewarm.maxSliceMs, p3Ms: on.prewarm && on.prewarm.stageMs && on.prewarm.stageMs.P3, cursorSteps: on.prewarm && on.prewarm.v2 && on.prewarm.v2.templateCursorSteps, cursorYields: on.prewarm && on.prewarm.v2 && on.prewarm.v2.templateCursorYields, sliceLogTail: on.prewarm && Array.isArray(on.prewarm.sliceLog) ? on.prewarm.sliceLog.slice(-6) : [], note: 'P3 变体游标分批/让出；单 P3 item 跨分片推进，763 口径不变' });
   setGate('firstVisitResidualZero', onResidualMeasure === 0 && onResidualAdvances === 0 && on.analysis.baselineKeys.measureUnique === 0 && on.analysis.baselineKeys.advancesUnique === 0
     && v1ResidualMeasure === 0 && v1ResidualAdvances === 0 && v1On.analysis.baselineKeys.measureUnique === 0 && v1On.analysis.baselineKeys.advancesUnique === 0,
     { v2: { residualMeasure: onResidualMeasure, residualAdvances: onResidualAdvances, residualKeys: on.analysis.postPrewarm.residualKeys, onNavUnique: on.analysis.baselineKeys, baselineOff: { navUnique: { measure: offBaselineMeasure, advances: offBaselineAdvances }, totalUnique: offTotalKeys } }, v1: { residualMeasure: v1ResidualMeasure, residualAdvances: v1ResidualAdvances, residualKeys: v1On.analysis.postPrewarm.residualKeys, onNavUnique: v1On.analysis.baselineKeys, baselineOff: v1Baseline } });

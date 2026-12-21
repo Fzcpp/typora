@@ -677,3 +677,101 @@ test('A0 v2 P3：透传 templateVariants/budgetRemainingMs，聚合变体计数�
   assert.equal(controller.state.v2.skippedReasons.budget, 1);
   cleanupGlobals();
 });
+
+test('预热预算分界：完整303档 web 默认 3500ms，基础档仍 2500ms，显式覆盖优先', async () => {
+  const tierManifest = (clockVariants) => makeManifest({
+    states: [{
+      id: 'battle', viewport: [390, 844], texts: [],
+      snapshot: {
+        rootSelector: '#b', dom: [],
+        templateVariants: { version: 1, classes: [{ id: 'battle-clock', rootIndex: 13, marks: [0], variants: clockVariants }] },
+      },
+    }],
+  });
+  const runTier = async (clockCount) => {
+    cleanupGlobals();
+    const h = makeHooks({ v2: true });
+    const controller = createPrewarm({
+      manifestPromise: Promise.resolve(JSON.stringify(tierManifest(Array.from({ length: clockCount }, () => ({ overrides: {} }))))),
+      viewport: { width: 390, height: 844 }, platformName: 'web',
+      measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+      scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, v2Adapter: h.v2Adapter, win: makeWin(),
+    });
+    await controller.start();
+    await waitFor(() => controller.state.status === 'done');
+    return controller.state;
+  };
+  const full = await runTier(303);
+  assert.equal(full.budgetTier, 'full');
+  assert.equal(full.budgetMs, 3500);
+  const base302 = await runTier(302);
+  assert.equal(base302.budgetTier, 'base');
+  assert.equal(base302.budgetMs, 2500);
+  const base78 = await runTier(78);
+  assert.equal(base78.budgetTier, 'base');
+  assert.equal(base78.budgetMs, 2500);
+  cleanupGlobals();
+  globalThis.__typoraPrewarmBudgetMs = 4321;
+  const h2 = makeHooks({ v2: true });
+  const override = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(tierManifest(Array.from({ length: 303 }, () => ({ overrides: {} }))))),
+    viewport: { width: 390, height: 844 }, platformName: 'web',
+    measure: h2.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h2.scene, kernel: h2.kernel, kickPrograms: h2.kickPrograms, v2Adapter: h2.v2Adapter, win: makeWin(),
+  });
+  await override.start();
+  await waitFor(() => override.state.status === 'done');
+  assert.equal(override.state.budgetTier, 'override');
+  assert.equal(override.state.budgetMs, 4321);
+  cleanupGlobals();
+});
+
+test('P3 游标分批让出：单 item 跨片推进，warmTemplateState 不走同步路径且 completed/total 口径不变', async () => {
+  cleanupGlobals();
+  globalThis.__typoraPrewarmChunkMs = 1;
+  const h = makeHooks({ v2: true });
+  const calls = { create: 0, steps: 0, sync: 0 };
+  h.v2Adapter.warmTemplateState = () => { calls.sync += 1; return { ok: true }; };
+  h.v2Adapter.createWarmTemplateCursor = () => {
+    calls.create += 1;
+    let processed = 0;
+    let done = false;
+    const total = 6;
+    const result = {
+      ok: true, templateHits: 0, templateMisses: 0, templateEntries: 754, templateBytes: 5364923,
+      variantsTotal: total, variantsWarmed: total, variantsSkipped: 0,
+    };
+    return {
+      get done() { return done; },
+      get result() { return done ? result : null; },
+      step() {
+        calls.steps += 1;
+        const n = Math.min(2, total - processed);
+        processed += n;
+        if (processed >= total) done = true;
+        return { done, result: done ? result : null, processed: n };
+      },
+    };
+  };
+  const controller = createPrewarm({
+    manifestPromise: Promise.resolve(JSON.stringify(makeManifest())),
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, v2Adapter: h.v2Adapter, win: makeWin(),
+  });
+  await controller.start();
+  await waitFor(() => controller.state.status === 'done', 8000);
+  const st = controller.state;
+  assert.equal(st.status, 'done');
+  assert.equal(st.completed, st.total, '763 类 plan.total 口径不变');
+  assert.equal(st.total, st.textEntries + st.dynamicSamples + st.emptySamples + st.glyphEntries + 2 + 1);
+  assert.equal(calls.create, 2, '每 state 仍 1 个 P3 item/游标');
+  assert.equal(calls.steps, 6, '每 state 6 变体 / 每步 2 个 = 3 步，2 state 共 6 步');
+  assert.equal(calls.sync, 0, '有游标接口时不同步调用 warmTemplateState');
+  assert.equal(st.layoutStatesWarmed, 2);
+  assert.equal(st.v2.templateWarmed, 2);
+  assert.equal(st.v2.templateVariantsTotal, 12);
+  assert.equal(st.v2.templateVariantsWarmed, 12);
+  assert.equal(st.v2.templateVariantsSkipped, 0);
+  assert.ok(st.slices >= 3, '游标分批产生多片让出');
+  cleanupGlobals();
+});
