@@ -261,12 +261,14 @@ function recordStyleMutation(node, property, scope = null) {
   return record;
 }
 function recordTextMutation(node) {
+  notePseudoTextMutation(node);
   if (!node || treeMutationDisabled()) return null;
   const record = pushTreeMutation('text', node, { scope: 'self' });
   if (record) node._pendingAutoStyleSkip = true;
   return record;
 }
 function recordStructureMutation(parent, child, op, orderIndex = null) {
+  notePseudoStructureMutation(parent, child, op);
   if (!parent || treeMutationDisabled()) return null;
   const record = pushTreeMutation('structure', parent, { parent, child, op, orderIndex });
   if (record && child && op !== 'remove') child._pendingAutoStyleSkip = true;
@@ -285,6 +287,7 @@ export function getMetricsRev() {
   return TREE_MUTATION_METRICS_REV;
 }
 export function recordViewportInvalidation(width, height, dpr = 1) {
+  invalidatePseudoSyncAll();
   if (treeMutationDisabled()) return null;
   const w = Number(width) || 0;
   const h = Number(height) || 0;
@@ -828,6 +831,7 @@ export class ClassList {
     if (!next.length) return;
     const layout = next.some((name) => LAYOUT_CLASSES.has(name));
     for (const name of next) this.node._classes.add(name);
+    notePseudoClassChange(this.node, next);
     clearRuleCandidateCache(this.node);
     recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.node.markDirty('style', { classChange: next });
@@ -839,6 +843,7 @@ export class ClassList {
     if (!next.length) return;
     const layout = next.some((name) => LAYOUT_CLASSES.has(name));
     for (const name of next) this.node._classes.delete(name);
+    notePseudoClassChange(this.node, next);
     clearRuleCandidateCache(this.node);
     recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.node.markDirty('style', { classChange: next });
@@ -873,6 +878,7 @@ export class ClassList {
     for (const name of next) if (!previous.has(name)) changed.push(name);
     const layout = [...previous, ...next].some((name) => LAYOUT_CLASSES.has(String(name)));
     this.node._classes = next;
+    notePseudoClassChange(this.node, changed);
     clearRuleCandidateCache(this.node);
     recordStyleMutation(this.node, 'class', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.node.markDirty('style', changed.length ? { classChange: changed } : null);
@@ -1407,6 +1413,7 @@ function hasFocusWithin(node) {
 
 function invalidateFocusStyles(node) {
   if (!node) return;
+  notePseudoFocusChange(node);
   recordStyleMutation(node, 'focus', FOCUS_AFFECTS_ANCESTORS ? 'root' : 'subtree');
   node.markDirty('style');
   // 只有焦点伪类规则确实改了布局属性（如 width/z-index）才需要重排；只改 outline、
@@ -1644,6 +1651,7 @@ export function setMediaEnvironment(viewport = {}, env = {}) {
   MEDIA_VIEWPORT = { width, height };
   MEDIA_ENV = { reducedMotion, colorScheme, pointerCoarse, devicePixelRatio };
   MEDIA_QUERY_CACHE = new Map();
+  invalidatePseudoSyncAll();
   return true;
 }
 
@@ -1927,6 +1935,7 @@ export function setActiveVariables(vars) {
   ACTIVE_VAR_DEFAULTS_COUNT = Object.keys(ACTIVE_VAR_DEFAULTS).length;
   ACTIVE_VAR_DEFAULTS_VERSION += 1;
   refreshLayoutVarDependencies();
+  invalidatePseudoSyncAll();
 }
 
 /**
@@ -2307,6 +2316,8 @@ export function setActiveRules(rules) {
   refreshStructuralInvalidation();
   refreshActiveRuleIndex();
   rebuildClassDependencies();
+  refreshPseudoSyncPlan();
+  invalidatePseudoSyncAll();
 }
 
 /** `::before` / `::after` / `::first-line` rules, produced by the same compile pass as the cascade. */
@@ -2314,12 +2325,197 @@ let ACTIVE_PSEUDO_RULES = [];
 let ACTIVE_FIRST_LINE_RULES = [];
 let FIRST_LINE_RULES_VERSION = 0;
 
+// P99 syncPseudo 增量状态：伪规则变更用版本号整体失效；DOM 变更只登记受影响元素/子树。
+// 规则未变且无脏集合时 O(1) 跳过；结构/上下文选择器按命中范围失效；容器查询等无法局部判定的路径保持全量。
+let PSEUDO_RULES_REV = 0;
+let PSEUDO_SYNC_ACTIVE = 0;
+let PSEUDO_SYNC_STATE_COUNT = 0;
+const PSEUDO_SYNC_STATES = new WeakMap();
+let PSEUDO_SYNC_PLAN = {
+  active: false,
+  unsafe: false,
+  attr: false,
+  text: false,
+  focus: false,
+  structural: false,
+  sibling: false,
+  has: false,
+  ancestorClasses: new Set(),
+  subjectClasses: new Set(),
+  subjectClassWildcard: false,
+  ancestorWildcard: false,
+  ancestorAttr: false
+};
+
+function invalidatePseudoSyncAll() {
+  PSEUDO_RULES_REV += 1;
+}
+
+function refreshPseudoSyncPlan() {
+  const plan = {
+    active: false,
+    unsafe: false,
+    attr: false,
+    text: false,
+    focus: false,
+    structural: false,
+    sibling: false,
+    has: false,
+    ancestorClasses: new Set(),
+    subjectClasses: new Set(),
+    subjectClassWildcard: false,
+    ancestorWildcard: false,
+    ancestorAttr: false
+  };
+  const rules = (ACTIVE_PSEUDO_RULES || []).filter((rule) => rule && (rule.pseudo === '::before' || rule.pseudo === '::after'));
+  plan.active = rules.length > 0;
+  for (const rule of rules) {
+    if (rule.container) plan.unsafe = true;
+    if (rule.content && rule.content.type === 'attr') plan.attr = true;
+    const selector = String(rule.selector || '');
+    if (!selector) continue;
+    if (/[#\[]|:(?:disabled|enabled|checked)(?![A-Za-z-])/.test(selector)) plan.attr = true;
+    if (/:has\(/.test(selector)) {
+      plan.has = true;
+      plan.text = true;
+    }
+    if (/:empty(?![A-Za-z-])/.test(selector)) plan.text = true;
+    if (/:focus(?:-visible|-within)?(?![A-Za-z-])/.test(selector)) plan.focus = true;
+    if (/[+~]/.test(selector)) plan.sibling = true;
+    if (/:empty(?![A-Za-z-])|:first-child(?![A-Za-z-])|:last-child(?![A-Za-z-])|:only-child(?![A-Za-z-])|:nth-(?:last-)?child\(|:first-of-type(?![A-Za-z-])|:last-of-type(?![A-Za-z-])|:only-of-type(?![A-Za-z-])|:nth-(?:last-)?of-type\(/.test(selector)) {
+      plan.structural = true;
+    }
+    if (/:(?:is|where|not|has)\([^)]*[\s>+~][^)]*\)/.test(selector)) {
+      plan.ancestorWildcard = true;
+      plan.ancestorAttr = true;
+    }
+    for (const part of splitSelectorList(selector)) {
+      const complex = tokenizeComplex(part);
+      if (!complex || !complex.length) continue;
+      const subject = complex[complex.length - 1].text;
+      if (/\[class\b/i.test(subject)) plan.subjectClassWildcard = true;
+      for (const token of subject.match(/\.([A-Za-z0-9_-]+)/g) || []) {
+        plan.subjectClasses.add(token.slice(1));
+      }
+      if (/:hover(?![A-Za-z-])/.test(subject)) plan.subjectClasses.add('hover');
+      if (/:active(?![A-Za-z-])/.test(subject)) plan.subjectClasses.add('pressed');
+      for (let index = 0; index < complex.length - 1; index += 1) {
+        const compound = complex[index].text;
+        if (/\[class\b/i.test(compound)) plan.ancestorWildcard = true;
+        for (const token of compound.match(/\.([A-Za-z0-9_-]+)/g) || []) {
+          plan.ancestorClasses.add(token.slice(1));
+        }
+        if (/:hover(?![A-Za-z-])/.test(compound)) plan.ancestorClasses.add('hover');
+        if (/:active(?![A-Za-z-])/.test(compound)) plan.ancestorClasses.add('pressed');
+        if (/[#\[]|:(?:disabled|enabled|checked|focus|focus-visible|focus-within)(?![A-Za-z-])/.test(compound)) {
+          plan.ancestorAttr = true;
+        }
+      }
+    }
+  }
+  PSEUDO_SYNC_PLAN = plan;
+}
+
+function pseudoStatesAlong(node, visitor) {
+  let cursor = node;
+  let guard = 0;
+  while (cursor && guard++ < 100000) {
+    const state = PSEUDO_SYNC_STATES.get(cursor);
+    if (state) visitor(state);
+    cursor = cursor.parentElement || null;
+  }
+}
+
+function markPseudoFull(node) {
+  if (!node || node.nodeType !== 1 || node._pseudo) return;
+  pseudoStatesAlong(node, (state) => { state.full = true; });
+}
+
+function notePseudoTextMutation(node) {
+  if (PSEUDO_SYNC_ACTIVE || !PSEUDO_SYNC_PLAN.active || !PSEUDO_SYNC_PLAN.text || !PSEUDO_SYNC_STATE_COUNT) return;
+  if (!node || node.nodeType !== 1 || node._pseudo) return;
+  const plan = PSEUDO_SYNC_PLAN;
+  pseudoStatesAlong(node, (state) => {
+    if (plan.has || plan.ancestorWildcard) { state.full = true; return; }
+    if (plan.sibling) { state.subtrees.add(node.parentElement || node); return; }
+    if (plan.structural) { state.subtrees.add(node); return; }
+    state.nodes.add(node);
+  });
+}
+
+function notePseudoStructureMutation(parent, child, op) {
+  if (PSEUDO_SYNC_ACTIVE || !PSEUDO_SYNC_PLAN.active || !PSEUDO_SYNC_STATE_COUNT) return;
+  const plan = PSEUDO_SYNC_PLAN;
+  const full = plan.has || plan.ancestorWildcard;
+  const parentNode = parent && parent.nodeType === 1 && !parent._pseudo ? parent : null;
+  const childNode = child && child.nodeType === 1 && !child._pseudo ? child : null;
+  const childPseudo = !!(child && child._pseudo);
+  if (!full && !childPseudo && op !== 'insert' && !plan.structural && !plan.sibling) return;
+  const mark = (state) => {
+    if (full) { state.full = true; return; }
+    if (childPseudo) { if (parentNode) state.nodes.add(parentNode); return; }
+    if (plan.structural || plan.sibling) {
+      if (parentNode) state.subtrees.add(parentNode.parentElement || parentNode);
+      else if (childNode) state.subtrees.add(childNode);
+      return;
+    }
+    if (op === 'insert' && childNode) state.subtrees.add(childNode);
+  };
+  if (op === 'insert' && childNode) pseudoStatesAlong(childNode, mark);
+  else if (parentNode) pseudoStatesAlong(parentNode, mark);
+}
+
+function notePseudoClassChange(node, changedClasses) {
+  if (PSEUDO_SYNC_ACTIVE || !PSEUDO_SYNC_PLAN.active || !PSEUDO_SYNC_STATE_COUNT) return;
+  if (!node || node.nodeType !== 1 || node._pseudo) return;
+  const classes = Array.isArray(changedClasses) ? changedClasses : [];
+  if (!classes.length) return;
+  const plan = PSEUDO_SYNC_PLAN;
+  const wildcard = plan.has || plan.ancestorWildcard;
+  let touchedSubject = plan.subjectClassWildcard;
+  if (!touchedSubject) {
+    for (const cls of classes) {
+      if (plan.subjectClasses.has(String(cls))) { touchedSubject = true; break; }
+    }
+  }
+  let touchedAncestor = false;
+  for (const cls of classes) {
+    if (plan.ancestorClasses.has(String(cls))) { touchedAncestor = true; break; }
+  }
+  if (!wildcard && !touchedSubject && !touchedAncestor) return;
+  pseudoStatesAlong(node, (state) => {
+    if (wildcard) { state.full = true; return; }
+    if (plan.sibling && touchedAncestor) { state.subtrees.add(node.parentElement || node); return; }
+    if (touchedAncestor) state.subtrees.add(node);
+    else state.nodes.add(node);
+  });
+}
+
+function notePseudoAttrChange(node) {
+  if (PSEUDO_SYNC_ACTIVE || !PSEUDO_SYNC_PLAN.active || !PSEUDO_SYNC_PLAN.attr || !PSEUDO_SYNC_STATE_COUNT) return;
+  if (!node || node.nodeType !== 1 || node._pseudo) return;
+  const plan = PSEUDO_SYNC_PLAN;
+  pseudoStatesAlong(node, (state) => {
+    if (plan.has || plan.ancestorWildcard) { state.full = true; return; }
+    state.nodes.add(node);
+    if (plan.sibling) state.subtrees.add(node.parentElement || node);
+    else if (plan.ancestorAttr) state.subtrees.add(node);
+  });
+}
+
+function notePseudoFocusChange(node) {
+  if (PSEUDO_SYNC_ACTIVE || !PSEUDO_SYNC_PLAN.active || !PSEUDO_SYNC_PLAN.focus || !PSEUDO_SYNC_STATE_COUNT) return;
+  markPseudoFull(node);
+}
+
 export function setActivePseudoRules(rules) {
   ACTIVE_PSEUDO_RULES = Array.isArray(rules) ? rules : [];
   ACTIVE_FIRST_LINE_RULES = ACTIVE_PSEUDO_RULES.filter((rule) => rule && rule.pseudo === '::first-line');
   FIRST_LINE_RULES_VERSION += 1;
   refreshStructuralInvalidation();
   rebuildClassDependencies();
+  refreshPseudoSyncPlan();
+  invalidatePseudoSyncAll();
 }
 
 /**
@@ -2367,8 +2563,7 @@ export function firstLineStyleOf(node) {
  * Runs at the start of every layout pass: adding or dropping a class changes
  * which rules match, so the decision is re-made and only the tree diff is applied.
  */
-export function syncPseudoElements(root) {
-  if (!ACTIVE_PSEUDO_RULES.length || !root) return root;
+function visitPseudoElements(root) {
   const visit = (node) => {
     if (!node || node.nodeType !== 1) return;
     if (!node._pseudo) {
@@ -2378,6 +2573,58 @@ export function syncPseudoElements(root) {
     for (const child of node._children.slice()) visit(child);
   };
   visit(root);
+}
+
+export function syncPseudoElements(root) {
+  if (!ACTIVE_PSEUDO_RULES.length || !root) return root;
+  if (globalThis.__typoraDisableSyncPseudoIncremental === true) {
+    PSEUDO_SYNC_ACTIVE += 1;
+    try { visitPseudoElements(root); } finally { PSEUDO_SYNC_ACTIVE -= 1; }
+    invalidatePseudoSyncAll();
+    if (PSEUDO_SYNC_STATES.delete(root)) PSEUDO_SYNC_STATE_COUNT = Math.max(0, PSEUDO_SYNC_STATE_COUNT - 1);
+    return root;
+  }
+  if (PSEUDO_SYNC_PLAN.unsafe) {
+    PSEUDO_SYNC_ACTIVE += 1;
+    try { visitPseudoElements(root); } finally { PSEUDO_SYNC_ACTIVE -= 1; }
+    return root;
+  }
+  let state = PSEUDO_SYNC_STATES.get(root);
+  if (!state) {
+    state = { rev: -1, synced: false, full: false, nodes: new Set(), subtrees: new Set() };
+    PSEUDO_SYNC_STATES.set(root, state);
+    PSEUDO_SYNC_STATE_COUNT += 1;
+  }
+  if (!state.synced || state.full || state.rev !== PSEUDO_RULES_REV) {
+    PSEUDO_SYNC_ACTIVE += 1;
+    try { visitPseudoElements(root); } finally { PSEUDO_SYNC_ACTIVE -= 1; }
+    state.synced = true;
+    state.full = false;
+    state.rev = PSEUDO_RULES_REV;
+    state.nodes.clear();
+    state.subtrees.clear();
+    return root;
+  }
+  if (!state.nodes.size && !state.subtrees.size) return root;
+  const nodes = state.nodes;
+  const subtrees = state.subtrees;
+  PSEUDO_SYNC_ACTIVE += 1;
+  try {
+    const walk = (node, inheritedDirty) => {
+      if (!node || node.nodeType !== 1) return;
+      const inSubtree = inheritedDirty || subtrees.has(node);
+      if (!node._pseudo && (inSubtree || nodes.has(node))) {
+        syncPseudo(node, '::before');
+        syncPseudo(node, '::after');
+      }
+      for (const child of node._children.slice()) walk(child, inSubtree);
+    };
+    walk(root, false);
+  } finally {
+    PSEUDO_SYNC_ACTIVE -= 1;
+    state.nodes.clear();
+    state.subtrees.clear();
+  }
   return root;
 }
 
@@ -3383,6 +3630,7 @@ export class UINode {
   get src() { return this.attrs.src || ''; }
   set src(value) {
     this.attrs.src = String(value == null ? '' : value);
+    notePseudoAttrChange(this);
     // A new source changes the intrinsic size, so the box has to be re-laid out.
     recordStyleMutation(this, 'src', 'self');
     this.markDirty('layout');
@@ -3431,6 +3679,7 @@ export class UINode {
     const next = value == null ? '' : String(value);
     if (this._id === next) return;
     this._id = next;
+    notePseudoAttrChange(this);
     clearRuleCandidateCache(this);
     invalidateSelectorCache();
     // `id` 是属性反射：运行时直接改 id 与 setAttribute('id') 一样，可能改变
@@ -3444,7 +3693,7 @@ export class UINode {
   }
 
   get title() { return this.attrs.title ?? ''; }
-  set title(value) { this.attrs.title = String(value ?? ''); }
+  set title(value) { this.attrs.title = String(value ?? ''); notePseudoAttrChange(this); }
   /** `input/button.type` reflects the attribute (ASCII lowercase), like the DOM IDL. */
   get type() {
     const stored = this.attrs ? this.attrs.type : undefined;
@@ -3460,6 +3709,7 @@ export class UINode {
     const next = String(value ?? '').toLowerCase();
     if (this.attrs.type === next) return;
     this.attrs.type = next;
+    notePseudoAttrChange(this);
     // input[type=range] 等属性选择器规则按 attrs 命中；改动可能改变几何。
     if (this.dirty) {
       recordStyleMutation(this, 'type', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
@@ -3472,10 +3722,11 @@ export class UINode {
   set checked(value) {
     if (value) this.attrs.checked = 'true';
     else delete this.attrs.checked;
+    notePseudoAttrChange(this);
     this.markDirty('paint');
   }
   get disabled() { return !!this.attrs.disabled; }
-  set disabled(value) { this.attrs.disabled = !!value; this.markDirty('paint'); }
+  set disabled(value) { this.attrs.disabled = !!value; notePseudoAttrChange(this); this.markDirty('paint'); }
   get tabIndex() {
     const attrs = this.attrs || {};
     const explicit = attrs.tabindex ?? attrs.tabIndex;
@@ -3496,6 +3747,7 @@ export class UINode {
     const next = Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : 0;
     this.attrs.tabindex = next;
     delete this.attrs.tabIndex;
+    notePseudoAttrChange(this);
   }
 
   // Reading geometry forces a synchronous layout, like a browser does.
@@ -3753,6 +4005,7 @@ export class UINode {
       // 只改内存标志并把 display 留在缓存里，盒子就再也回不来。
       if (next) this.attrs.hidden = '';
       else delete this.attrs.hidden;
+      notePseudoAttrChange(this);
       recordStyleMutation(this, 'hidden', STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
       this.markDirty('layout');
       this.invalidateComputed();
@@ -3989,6 +4242,7 @@ export class UINode {
       // value is an empty string, and games toggle it through setAttribute too.
       if (key === 'hidden') this.hidden = true;
     }
+    notePseudoAttrChange(this);
     // 游戏常用 data-* 存 JS 状态（羊了个羊的槽位 state/tile），CSS 完全没引用它；
     // 这类属性变化不影响样式/几何，不能每帧把 .play-ui 标成 layout。
     if (key.startsWith('data-') && !ATTRIBUTE_NAMES.has(key)) return;
@@ -4012,6 +4266,7 @@ export class UINode {
       if (name === 'tabindex' || name === 'tabIndex') { delete this.attrs.tabindex; delete this.attrs.tabIndex; }
       if (name === 'hidden') this.hidden = false;
     }
+    notePseudoAttrChange(this);
     if (String(name).startsWith('data-') && !ATTRIBUTE_NAMES.has(String(name))) return;
     recordStyleMutation(this, String(name), STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     if (LEGACY_LAYOUT_CLASSIFICATION) {
