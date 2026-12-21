@@ -97,6 +97,11 @@ const W4_OUTPUT_PREALLOC: bool = true;
 /// （编译期回退开关）。置 false 重建恢复 2f06aa3 基线路径；wire/输出帧/统计须逐字节一致。
 pub(crate) const WASM_BODY9_FAST: bool = true;
 
+/// WasmBody9-2：InsertNode apply 容量预分配与批量脏标记（独立编译期回退开关，与
+/// WASM_BODY9_FAST 互不替代：任一侧置 false 只关闭对应优化；默认 true）。
+/// 置 false 重建恢复基线 8875e5b 的逐节点扩容/逐节点脏标记路径；wire/输出帧/统计须逐字节一致。
+pub(crate) const WASM_BODY9_INSERT_FAST: bool = true;
+
 #[derive(Clone, PartialEq)]
 struct FirstLineRef {
     style_id: u32,
@@ -246,6 +251,14 @@ struct PendingSorts {
     roots: bool,
     /// W3：ops_count 提示，仅在首次 note_insert 时按需 reserve（无 Insert 帧零分配）。
     reserve_hint: usize,
+    /// WasmBody9-2：本帧 ops_count 预分配提示（首次 InsertNode apply 时一次性预留容器容量）。
+    insert_hint: usize,
+    insert_preallocated: bool,
+    /// 本帧首个新槽位下标：>= 该值的新父节点在本帧已标脏，可跳过 dirty 哈希查重。
+    insert_new_slot_start: usize,
+    last_dirty_parent: Option<usize>,
+    /// WasmBody9-2：根插入触发的全量标脏延迟到帧末 flush 一次性执行，避免逐根全量扫描。
+    deferred_all_dirty: bool,
 }
 
 impl PendingSorts {
@@ -253,6 +266,11 @@ impl PendingSorts {
         self.parents.clear();
         self.roots = false;
         self.reserve_hint = 0;
+        self.insert_hint = 0;
+        self.insert_preallocated = false;
+        self.insert_new_slot_start = 0;
+        self.last_dirty_parent = None;
+        self.deferred_all_dirty = false;
     }
 
     fn note_insert(&mut self, parent: Option<usize>) {
@@ -266,6 +284,10 @@ impl PendingSorts {
     }
 
     fn flush(&mut self, session: &mut V2Session) {
+        if self.deferred_all_dirty {
+            session.mark_all_dirty();
+            self.deferred_all_dirty = false;
+        }
         let mut parents = std::mem::take(&mut self.parents);
         parents.sort_unstable();
         parents.dedup();
@@ -398,6 +420,32 @@ impl V2Session {
     fn mark_roots_dirty(&mut self) {
         let roots = self.roots.clone();
         for root in roots { self.mark_dirty_with_ancestors(root); }
+    }
+
+    /// WasmBody9-2：首次 InsertNode apply 一次性预分配本帧批量插入所需的容器容量，
+    /// 避免逐节点 Vec/HashMap/HashSet 扩容搬移；只影响容量，不改变容器内容或顺序。
+    fn reserve_insert_capacity(&mut self, hint: usize) {
+        if hint == 0 { return; }
+        self.slots.reserve(hint);
+        self.id_to_slot.reserve(hint);
+        self.live_slots.reserve(hint);
+        self.dirty.reserve(hint);
+    }
+}
+
+impl PendingSorts {
+    /// WasmBody9-2：新插入节点批量脏标记——本帧新父节点已标脏无需查重；
+    /// 既有父节点按 last_dirty_parent 缓存与 dirty 查重跳过重复祖先扫描。
+    fn mark_inserted_dirty(&mut self, session: &mut V2Session, slot: usize, parent: Option<usize>) {
+        if let Some(parent) = parent {
+            if parent < self.insert_new_slot_start && self.last_dirty_parent != Some(parent) {
+                if !session.dirty.contains(&parent) {
+                    session.mark_dirty_with_ancestors(parent);
+                }
+                self.last_dirty_parent = Some(parent);
+            }
+        }
+        session.dirty.insert(slot);
     }
 }
 
@@ -1653,6 +1701,9 @@ fn apply_delta(
         validation.slots.reserve(ops_count_usize);
         pending_sorts.parents.reserve(ops_count_usize);
     }
+    if WASM_BODY9_INSERT_FAST {
+        pending_sorts.insert_hint = ops_count_usize;
+    }
     let mut viewport = header_viewport;
     // W3：模板标记去重集合按需分配（小集合零哈希表分配；关闭开关时退回 HashSet）。
     let mut frame_mark_nodes: MarkSet<usize> = MarkSet::default();
@@ -1689,6 +1740,12 @@ fn apply_delta_op(
         }
         0x02 => {
             let node = decode_node_record(r)?;
+            if WASM_BODY9_INSERT_FAST && !pending_sorts.insert_preallocated {
+                pending_sorts.insert_preallocated = true;
+                pending_sorts.insert_new_slot_start = session.slots.len();
+                let hint = pending_sorts.insert_hint;
+                if hint > 0 { session.reserve_insert_capacity(hint); }
+            }
             if node.id <= session.high_water { return Err(()); }
             let style_idx = *session.style_ids.get(&node.style_id).ok_or(())?;
             if !session.texts.contains_key(&node.text_ref) { return Err(()); }
@@ -1738,15 +1795,21 @@ fn apply_delta_op(
                         parent_node.children.push(slot_index);
                     }
                     pending_sorts.note_insert(Some(parent));
-                    session.mark_dirty_with_ancestors(parent);
-                    session.mark_dirty_with_ancestors(slot_index);
                 }
                 None => {
                     session.roots.push(slot_index);
                     pending_sorts.note_insert(None);
-                    session.mark_dirty_with_ancestors(slot_index);
-                    session.mark_all_dirty();
                 }
+            }
+            if WASM_BODY9_INSERT_FAST {
+                pending_sorts.mark_inserted_dirty(session, slot_index, parent_slot);
+                if parent_slot.is_none() { pending_sorts.deferred_all_dirty = true; }
+            } else if let Some(parent) = parent_slot {
+                session.mark_dirty_with_ancestors(parent);
+                session.mark_dirty_with_ancestors(slot_index);
+            } else {
+                session.mark_dirty_with_ancestors(slot_index);
+                session.mark_all_dirty();
             }
         }
         0x03 => {
@@ -2360,5 +2423,153 @@ mod tests {
         test_push_style_value(&mut nonempty_zero, &StyleRaw::Str(Rc::from("vertical-rl")));
         let nonempty_zero_bytes = nonempty_zero.finish();
         assert!(decode_style_typed(&mut Reader::new(&nonempty_zero_bytes)).is_err());
+    }
+
+    fn insert_test_slot(session: &mut V2Session, node_id: u32, parent: Option<usize>) -> usize {
+        let slot = session.slots.len();
+        session.slots.push(Some(NodeSlot {
+            node_id,
+            parent,
+            children: Vec::new(),
+            order: 0,
+            style_idx: 0,
+            text_ref: 0,
+            tag: String::new(),
+            col_span: 0,
+            row_span: 0,
+            transform_containing_block: false,
+            intrinsic: None,
+            first_line: None,
+        }));
+        session.id_to_slot.insert(node_id, slot);
+        session.live_slots.push(slot);
+        session.high_water = node_id;
+        slot
+    }
+
+    fn test_session_chain() -> V2Session {
+        let mut session = V2Session::default();
+        insert_test_slot(&mut session, 1, None);
+        insert_test_slot(&mut session, 2, Some(0));
+        insert_test_slot(&mut session, 3, Some(1));
+        session
+    }
+
+    fn baseline_insert_dirty(session: &mut V2Session, slot: usize, parent: Option<usize>) {
+        if let Some(parent) = parent {
+            session.mark_dirty_with_ancestors(parent);
+        }
+        session.mark_dirty_with_ancestors(slot);
+    }
+
+    #[test]
+    fn wasm_body9_insert_fast_reserve_capacity_hint() {
+        let mut session = V2Session::default();
+        session.reserve_insert_capacity(96);
+        assert!(session.slots.capacity() >= 96);
+        assert!(session.id_to_slot.capacity() >= 96);
+        assert!(session.live_slots.capacity() >= 96);
+        assert!(session.dirty.capacity() >= 96);
+        session.reserve_insert_capacity(0);
+    }
+
+    #[test]
+    fn wasm_body9_insert_fast_dirty_marking_matches_baseline() {
+        let base = test_session_chain();
+
+        // 既有父节点未脏：快路径只需标脏父祖先链与新槽位。
+        let mut fast = base.clone();
+        let mut slow = base.clone();
+        let slot = insert_test_slot(&mut fast, 100, Some(2));
+        assert_eq!(slot, insert_test_slot(&mut slow, 100, Some(2)));
+        let mut pending = PendingSorts::default();
+        pending.insert_new_slot_start = slot;
+        pending.mark_inserted_dirty(&mut fast, slot, Some(2));
+        baseline_insert_dirty(&mut slow, slot, Some(2));
+        assert_eq!(fast.dirty, slow.dirty);
+
+        // 既有父节点已脏：不应重复遍历祖先，结果集一致。
+        let mut dirty_base = base.clone();
+        dirty_base.mark_dirty_with_ancestors(2);
+        let mut fast = dirty_base.clone();
+        let mut slow = dirty_base.clone();
+        let slot = insert_test_slot(&mut fast, 101, Some(2));
+        insert_test_slot(&mut slow, 101, Some(2));
+        let mut pending = PendingSorts::default();
+        pending.insert_new_slot_start = slot;
+        pending.mark_inserted_dirty(&mut fast, slot, Some(2));
+        baseline_insert_dirty(&mut slow, slot, Some(2));
+        assert_eq!(fast.dirty, slow.dirty);
+
+        // 本帧新插入父节点（>= insert_new_slot_start）已标脏：跳过 dirty 查重。
+        let mut fast = base.clone();
+        let mut slow = base.clone();
+        let new_parent = insert_test_slot(&mut fast, 102, Some(1));
+        insert_test_slot(&mut slow, 102, Some(1));
+        for s in [&mut fast, &mut slow] {
+            s.mark_dirty_with_ancestors(1);
+            s.dirty.insert(new_parent);
+        }
+        let child = insert_test_slot(&mut fast, 103, Some(new_parent));
+        insert_test_slot(&mut slow, 103, Some(new_parent));
+        let mut pending = PendingSorts::default();
+        pending.insert_new_slot_start = new_parent;
+        pending.mark_inserted_dirty(&mut fast, child, Some(new_parent));
+        baseline_insert_dirty(&mut slow, child, Some(new_parent));
+        assert_eq!(fast.dirty, slow.dirty);
+        assert!(fast.dirty.contains(&new_parent) && fast.dirty.contains(&child));
+
+        // last_dirty_parent 缓存只跳过重复查重，不改变脏集合。
+        let mut fast = base.clone();
+        let mut slow = base.clone();
+        let mut pending = PendingSorts::default();
+        pending.insert_new_slot_start = 3;
+        let sequence = [Some(2usize), Some(2), Some(1), Some(2), Some(0)];
+        for (offset, parent) in sequence.into_iter().enumerate() {
+            let node_id = 200 + offset as u32;
+            let slot = insert_test_slot(&mut fast, node_id, parent);
+            insert_test_slot(&mut slow, node_id, parent);
+            pending.mark_inserted_dirty(&mut fast, slot, parent);
+            baseline_insert_dirty(&mut slow, slot, parent);
+        }
+        assert_eq!(fast.dirty, slow.dirty);
+    }
+
+    #[test]
+    fn wasm_body9_insert_fast_deferred_roots_match_baseline() {
+        let base = test_session_chain();
+        let mut fast = base.clone();
+        let mut slow = base.clone();
+        let root_a = insert_test_slot(&mut fast, 300, None);
+        insert_test_slot(&mut slow, 300, None);
+        let root_b = insert_test_slot(&mut fast, 301, None);
+        insert_test_slot(&mut slow, 301, None);
+        let mut pending = PendingSorts::default();
+        pending.insert_new_slot_start = root_a;
+        pending.mark_inserted_dirty(&mut fast, root_a, None);
+        pending.mark_inserted_dirty(&mut fast, root_b, None);
+        pending.deferred_all_dirty = true;
+        pending.flush(&mut fast);
+        baseline_insert_dirty(&mut slow, root_a, None);
+        slow.mark_all_dirty();
+        baseline_insert_dirty(&mut slow, root_b, None);
+        slow.mark_all_dirty();
+        assert_eq!(fast.dirty, slow.dirty);
+        for slot in 0..slow.slots.len() {
+            assert!(fast.dirty.contains(&slot), "deferred mark_all_dirty must cover live slot {slot}");
+        }
+        assert!(!pending.deferred_all_dirty);
+
+        pending.insert_hint = 42;
+        pending.insert_preallocated = true;
+        pending.insert_new_slot_start = 7;
+        pending.last_dirty_parent = Some(1);
+        pending.deferred_all_dirty = true;
+        pending.clear();
+        assert_eq!(pending.insert_hint, 0);
+        assert!(!pending.insert_preallocated);
+        assert_eq!(pending.insert_new_slot_start, 0);
+        assert_eq!(pending.last_dirty_parent, None);
+        assert!(!pending.deferred_all_dirty);
     }
 }
