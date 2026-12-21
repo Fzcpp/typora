@@ -1,5 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { prefetchWarmManifest } from '../src/page/boot.js';
 import { createPrewarm, PREWARM_V2, PREWARM_MANIFEST_SCHEMA } from '../src/page/prewarm.js';
 
 const waitFor = (fn, timeoutMs = 5000) => new Promise((resolve, reject) => {
@@ -353,6 +359,150 @@ test('失败隔离：单项 measure/glyph/layout 抛错不阻断后续阶段；�
   assert.equal(c3.state.status, 'skipped');
   assert.equal(c3.state.skipReasons.P0, 'manifest-unavailable');
   cleanupGlobals();
+});
+
+test('prefetchWarmManifest：falsy 不发请求、404 静默 null、200 返回文本、5xx/网络/同步异常返回 manifestError', async () => {
+  let calls = 0;
+  const fetchOk = () => {
+    calls += 1;
+    return Promise.resolve({ ok: true, status: 200, text: async () => '{"schema":"b17-warm-manifest-v1"}' });
+  };
+  assert.equal(await prefetchWarmManifest(null, fetchOk), null);
+  assert.equal(await prefetchWarmManifest('', fetchOk), null);
+  assert.equal(await prefetchWarmManifest(undefined, fetchOk), null);
+  assert.equal(calls, 0, 'falsy warmManifestUrl 不得触发 fetch');
+  assert.equal(await prefetchWarmManifest('http://x/warm-manifest.json', fetchOk), '{"schema":"b17-warm-manifest-v1"}');
+  assert.equal(calls, 1);
+  assert.equal(await prefetchWarmManifest('http://x/warm-manifest.json', () => Promise.resolve({ ok: false, status: 404, text: async () => '' })), null);
+  assert.deepEqual(await prefetchWarmManifest('http://x/warm-manifest.json', () => Promise.resolve({ ok: false, status: 500, text: async () => '' })), { manifestError: 'warm-manifest HTTP 500' });
+  assert.deepEqual(await prefetchWarmManifest('http://x/warm-manifest.json', () => Promise.reject(new Error('network down'))), { manifestError: 'network down' });
+  assert.deepEqual(await prefetchWarmManifest('http://x/warm-manifest.json', () => { throw new Error('sync boom'); }), { manifestError: 'sync boom' });
+  assert.equal(await prefetchWarmManifest('http://x/warm-manifest.json', null), null, '无 fetch 时返回 null 供预热器走 no-fetch');
+});
+
+test('manifestPromise 分流：null 静默 unavailable、错误标记/Error 记 manifest-error 且不阻断', async () => {
+  cleanupGlobals();
+  const h = makeHooks();
+  const makeController = (manifestPromise) => createPrewarm({
+    manifestPromise,
+    viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+    scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+  });
+  const c404 = makeController(Promise.resolve(null));
+  await c404.start();
+  assert.equal(c404.state.status, 'skipped');
+  assert.equal(c404.state.skipReasons.P0, 'manifest-unavailable');
+  assert.equal(c404.state.errors.length, 0);
+  assert.equal(h.calls.measure.length, 0);
+
+  const c500 = makeController(Promise.resolve({ manifestError: 'warm-manifest HTTP 500' }));
+  await c500.start();
+  assert.equal(c500.state.status, 'skipped');
+  assert.equal(c500.state.skipReasons.P0, 'manifest-error');
+  assert.ok(c500.state.errors.some((e) => e.includes('warm-manifest HTTP 500')));
+  assert.equal(h.calls.measure.length, 0);
+
+  const cNet = makeController(Promise.resolve().then(() => { throw new Error('network down'); }));
+  await cNet.start();
+  assert.equal(cNet.state.status, 'skipped');
+  assert.equal(cNet.state.skipReasons.P0, 'manifest-error');
+  assert.ok(cNet.state.errors.some((e) => e.includes('network down')));
+
+  const cErr = makeController(Promise.resolve(new Error('promise error')));
+  await cErr.start();
+  assert.equal(cErr.state.status, 'skipped');
+  assert.equal(cErr.state.skipReasons.P0, 'manifest-error');
+  assert.ok(cErr.state.errors.some((e) => e.includes('promise error')));
+  cleanupGlobals();
+});
+
+test('自 fetch 分支：404 静默 unavailable、5xx/网络错误记 manifest-error，200 正常 done', async () => {
+  const originalFetch = globalThis.fetch;
+  const run = async (fetchImpl, manifestUrl = 'http://x/warm-manifest.json') => {
+    cleanupGlobals();
+    globalThis.fetch = fetchImpl;
+    const h = makeHooks();
+    const controller = createPrewarm({
+      manifestUrl,
+      viewport: { width: 390, height: 844 }, measure: h.measure, measureFn: () => ({}), advancesFn: () => [1],
+      scene: h.scene, kernel: h.kernel, kickPrograms: h.kickPrograms, win: makeWin(),
+    });
+    await controller.start();
+    return { controller, h };
+  };
+  try {
+    const calls = [];
+    const c404 = await run(async (url) => { calls.push(url); return { ok: false, status: 404, text: async () => '' }; });
+    assert.deepEqual(calls, ['http://x/warm-manifest.json']);
+    assert.equal(c404.controller.state.status, 'skipped');
+    assert.equal(c404.controller.state.skipReasons.P0, 'manifest-unavailable');
+    assert.equal(c404.controller.state.errors.length, 0);
+    assert.equal(c404.h.calls.measure.length, 0);
+
+    const c500 = await run(async () => ({ ok: false, status: 500, text: async () => '' }));
+    assert.equal(c500.controller.state.status, 'skipped');
+    assert.equal(c500.controller.state.skipReasons.P0, 'manifest-error');
+    assert.ok(c500.controller.state.errors.some((e) => e.includes('warm-manifest HTTP 500')));
+
+    const cNet = await run(async () => { throw new Error('fetch failed'); });
+    assert.equal(cNet.controller.state.status, 'skipped');
+    assert.equal(cNet.controller.state.skipReasons.P0, 'manifest-error');
+    assert.ok(cNet.controller.state.errors.some((e) => e.includes('fetch failed')));
+
+    const cOk = await run(async () => ({ ok: true, status: 200, text: async () => JSON.stringify(makeManifest()) }));
+    await waitFor(() => cOk.controller.state.status === 'done');
+    assert.equal(cOk.controller.state.skipReasons.P0, undefined);
+    assert.equal(cOk.controller.state.manifestSchema, PREWARM_MANIFEST_SCHEMA);
+  } finally {
+    globalThis.fetch = originalFetch;
+    cleanupGlobals();
+  }
+});
+
+test('build-game 产物：清单存在则复制并显式传 URL；无清单无文件且显式传 null', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const buildScript = path.join(repoRoot, 'tools', 'build-game.mjs');
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'typora-warm-manifest-build-'));
+  try {
+    const srcDir = path.join(tmp, 'src');
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(path.join(srcDir, 'index.html'), [
+      '<!doctype html>',
+      '<html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="styles.css"></head>',
+      '<body><div id="app">warm manifest fixture</div><script src="game.js"></script></body></html>',
+      ''
+    ].join('\n'));
+    writeFileSync(path.join(srcDir, 'styles.css'), 'body { margin: 0; color: #fff; }\n');
+    writeFileSync(path.join(srcDir, 'game.js'), 'console.log("warm manifest fixture");\n');
+    const build = (game) => {
+      const outDir = path.join(tmp, 'out-' + game);
+      const result = spawnSync(process.execPath, [
+        buildScript, game,
+        '--src', srcDir,
+        '--out', outDir,
+        '--runtime-prefix', '../src',
+        '--compat-prefix', '../compat/src',
+        '--wasm', '../layout_kernel.wasm'
+      ], { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, NO_COLOR: '1' } });
+      assert.equal(result.status, 0, 'build-game 失败：' + (result.stderr || result.stdout));
+      return { outDir, boot: readFileSync(path.join(outDir, 'typora-boot.js'), 'utf8') };
+    };
+    const manifestSrc = path.join(repoRoot, 'tools', 'warm-manifests', 'clash-royale.json');
+    assert.ok(existsSync(manifestSrc), '测试夹具清单必须存在');
+    const withManifest = build('clash-royale');
+    assert.equal(readFileSync(path.join(withManifest.outDir, 'warm-manifest.json'), 'utf8'), readFileSync(manifestSrc, 'utf8'));
+    assert.match(withManifest.boot, /warmManifestUrl: "\.\/warm-manifest\.json"/);
+
+    const withoutManifest = build('warm-manifest-absent-fixture');
+    assert.equal(existsSync(path.join(withoutManifest.outDir, 'warm-manifest.json')), false);
+    assert.match(withoutManifest.boot, /warmManifestUrl: null/);
+
+    const buildSource = readFileSync(buildScript, 'utf8');
+    assert.equal((buildSource.match(/warmManifestUrl: " \+ JSON\.stringify\(warmManifestUrl\)/g) || []).length, 2, 'bundled/unbundled 两条 boot 路径均须显式传 warmManifestUrl');
+    assert.ok(!/clash-royale/.test(buildSource), 'build-game 不得硬编码游戏白名单');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('图集水位线：达到 usedHeight≥page*ratio 停止剩余 P2（atlas-fill）；overflow 记 atlas-overflow', async () => {
