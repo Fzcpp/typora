@@ -5568,3 +5568,593 @@ test('DeckOps7：大帧累加器阈值、既有文本直通 intern 与重复文�
     resetGlobals();
   }
 });
+
+// DeckOps8 event fast path test helpers
+const EVENT_FAST_FLAGS = [
+  '__typoraDisableEventFastPath', '__typoraDisableTemplateCache', '__typoraDisablePrewarm',
+  '__typoraPrewarmDisabledStages', '__typoraPrewarmWarmAdvances', '__typoraOpsPrepDeep',
+];
+function clearEventFastFlags() {
+  for (const flag of EVENT_FAST_FLAGS) delete globalThis[flag];
+}
+function buildEventWarmCard() {
+  const labelText = textOf('AB');
+  const label = el('div', { display: 'block', fontSize: '15px', lineHeight: '20px' }, [], labelText);
+  const card = el('div', {
+    display: 'block', overflow: 'hidden', boxSizing: 'border-box', width: '240px',
+    margin: '4px', padding: '4px', borderWidth: '1px', borderStyle: 'solid', fontSize: '15px', lineHeight: '20px',
+  }, [label]);
+  const body = el('body', { display: 'block', width: '480px', fontSize: '15px', lineHeight: '20px' }, [card]);
+  return { body, card, label, labelText };
+}
+function makeEventPreinitDetail() {
+  return {
+    opsPrepMs: 0, opsPrepStateMs: 0, opsPrepSplitMs: 0, opsPrepNewLoopMs: 0, opsPrepExistingLoopMs: 0, opsPrepCommitMs: 0,
+    opsPrepDeep: 0, opsPrepNewTextBuildMs: 0, opsPrepInternEncodeCalls: 0, decodeErrors: 0,
+    jsonEncodeMs: 0, jsonParseMs: 0, wasmCallMs: 0, materializeMs: 0,
+    cloneEntries: 0, cloneEntriesBaseline: 0, metaOverlayWrites: 0, sentStylesAdded: 0, sentTextsAdded: 0,
+    removeSetAllocations: 0, removedMapAllocations: 0, removalSorts: 0, removalSortsBaseline: 0,
+    newNodeSorts: 0, newNodeSortsBaseline: 0, removeCount: 0, topRemovalsCount: 0, upserts: 0,
+    oldEntriesCount: 0, newNodesCount: 0, textChanged: 0, textBuilds: 0, textReuseHits: 0, textRefHits: 0,
+    textCompareHits: 0, textCompareSkipped: 0, styleSigCalls: 0, styleSigBuilds: 0, styleSigCacheHits: 0,
+    styleSigReuseHits: 0, extraKeyChecks: 0, extraKeyReuseHits: 0, textOpChecks: 0, textOpAdded: 0,
+    textRefChecks: 0, textDeepChecks: 0, textDeepFailText: 0, textDeepFailMetricsRev: 0, textDeepFailInline: 0,
+    textDeepFailTextMetrics: 0, textDeepFailFontMetrics: 0, textInlineEntriesCompared: 0, textMetricFieldsCompared: 0,
+    existingTextBuildCalls: 0, textInlineEntriesBuilt: 0, internCalls: 0, internCreated: 0, internTotalBytes: 0, internKeyChars: 0,
+    opsTotal: 0, opsPushCalls: 0, opsSetText: 0, opsUpsertText: 0, opsInsertNode: 0, opsUpsertStyle: 0, opsSetStyle: 0,
+    prepCommitCalls: 0, prepCommitMetaEntries: 0, prepCommitStyleEntries: 0, prepCommitTextEntries: 0,
+    byteWriterNewCalls: 0, byteWriterReuseCalls: 0, byteWriterFastPathFinishes: 0, byteWriterViewFinishes: 0,
+    inputBytes: 0, outputBytes: 0, responseBytes: 0, kernelCalls: 0, responseNodes: 0, changedBoxes: 0, changedLines: 0, kernelRemoved: 0,
+    templateHits: 0, templateMisses: 0, templateEntries: 0, templateBytes: 0,
+    cacheHits: 0, cacheMisses: 0, invalidatedNodes: 0, reflowNodes: 0,
+    materializeLinesCopyCalls: 0, materializeLineCopies: 0, materializeLineArrays: 0, materializeBoxCopies: 0,
+    materializeAllocations: 0, materializeNodes: 0, fallbackCount: 0,
+  };
+}
+function assertEventDetailParity(actual, expected, label) {
+  const keys = new Set([...Object.keys(actual || {}), ...Object.keys(expected || {})]);
+  for (const key of keys) {
+    if (key.endsWith('Ms') || key === 'opsPrepEventFastPath') continue;
+    const a = actual ? actual[key] : undefined;
+    const b = expected ? expected[key] : undefined;
+    if (typeof a === 'number' || typeof b === 'number') {
+      assert.equal(Number(a) || 0, Number(b) || 0, label + '.' + key + ' 计数/状态对账');
+    } else {
+      assert.equal(a, b, label + '.' + key + ' 标记对账');
+    }
+  }
+}
+let deck8KernelModuleSeq = 0;
+async function importFreshEventKernel() {
+  deck8KernelModuleSeq += 1;
+  const url = new URL('../src/layout/wasm-kernel.js', import.meta.url);
+  url.searchParams.set('deck8_arm', String(deck8KernelModuleSeq));
+  return (await import(url.href)).createWasmKernel;
+}
+function eventFastFrames(wrapped) {
+  return {
+    memory: wrapped.memory,
+    alloc: (...args) => wrapped.alloc(...args),
+    result_ptr: () => wrapped.result_ptr(),
+    kernel_step: (pointer, length) => wrapped.kernel_step(pointer, length),
+  };
+}
+
+test('DeckOps8：warm 模板 1-upsert 文本事件快路径 on/off wire/响应/计数逐字节一致', async () => {
+  const VP = { width: 480, height: 600 };
+  const run = async (disabled) => {
+    clearEventFastFlags();
+    if (disabled) globalThis.__typoraDisableEventFastPath = true;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length));
+        const outLen = exp.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(exp.memory.buffer, exp.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const createIsolatedKernel = await importFreshEventKernel();
+    const kernel = createIsolatedKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const warmTree = buildEventWarmCard();
+    const warmReq = buildRequest(warmTree.body, VP, measureOptions);
+    const cardEntry = warmReq.nodes.find((n) => n && n.tag === 'div' && n.path.split('/').length === 2);
+    const warm = kernel.warmTemplateFrame({
+      treeKey: 'deck8_warm', viewport: VP, entries: warmReq.nodes,
+      templateMarks: [{ path: cardEntry.path, templateId: 1 }],
+    });
+    assert.equal(warm.ok, true, 'DeckOps8 warm 成功');
+    assert.ok(warm.templateEntries >= 1, 'DeckOps8 warm 模板条目存在');
+    const tree = buildHudTree();
+    const initReq = buildRequest(tree.body, VP, measureOptions);
+    const numPath = initReq.nodes.find((n) => n && n.text === '0').path;
+    const labelPath = initReq.nodes.find((n) => n && n.text === 'SCORE').path;
+    const details = {};
+    const responses = {};
+    const stepFrames = {};
+    const templateStats = {};
+    const step = (name, fn) => {
+      const detail = {};
+      const before = frames.length;
+      const response = fn(detail);
+      details[name] = detail;
+      responses[name] = response;
+      stepFrames[name] = frames.length - before;
+      templateStats[name] = kernel.getTemplateStats();
+    };
+    const nodeAt = (path, buildViewport = VP) => {
+      const req = buildRequest(tree.body, buildViewport, measureOptions);
+      return req.nodes.find((n) => n.path === path);
+    };
+    step('full', (detail) => kernel.layout({ ...initReq, tree: 'deck8_live' }, detail));
+    step('text-timer', (detail) => {
+      tree.numText.text = '100'; tree.numText.textContent = '100';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [nodeAt(numPath)] }, detail);
+    });
+    step('text-repeat', (detail) => {
+      tree.numText.text = '0'; tree.numText.textContent = '0';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [nodeAt(numPath)] }, detail);
+    });
+    step('text-unicode', (detail) => {
+      tree.numText.text = '中文😀'; tree.numText.textContent = '中文😀';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [nodeAt(numPath)] }, detail);
+    });
+    step('label-text', (detail) => {
+      tree.labelText.text = 'S1'; tree.labelText.textContent = 'S1';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [nodeAt(labelPath)] }, detail);
+    });
+    step('event-noop', (detail) => kernel.layoutDelta({
+      tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [nodeAt(numPath)],
+    }, detail));
+    step('text-metrics', (detail) => {
+      const node = nodeAt(numPath);
+      const metrics = { ...node.textMetrics, width: (Number(node.textMetrics.width) || 0) + 5 };
+      return kernel.layoutDelta({
+        tree: 'deck8_live', viewport: VP, reset: false, remove: [],
+        upsert: [{ ...node, textMetrics: metrics }],
+      }, detail);
+    });
+    step('style-text', (detail) => {
+      tree.num.style = { ...tree.num.style, marginTop: '12px' };
+      tree.numText.text = '222'; tree.numText.textContent = '222';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [nodeAt(numPath)] }, detail);
+    });
+    step('move-text', (detail) => {
+      tree.numText.text = '333'; tree.numText.textContent = '333';
+      const node = nodeAt(numPath);
+      const moved = { ...node, orderIndex: (Number(node.orderIndex) || 0) + 7 };
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [moved] }, detail);
+    });
+    step('multi-upsert', (detail) => {
+      tree.numText.text = '444'; tree.numText.textContent = '444';
+      tree.labelText.text = 'T2'; tree.labelText.textContent = 'T2';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: [], upsert: [nodeAt(labelPath), nodeAt(numPath)] }, detail);
+    });
+    step('remove-plus-text', (detail) => {
+      tree.numText.text = '555'; tree.numText.textContent = '555';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP, reset: false, remove: ['body/missing-remove-guard'], upsert: [nodeAt(numPath)] }, detail);
+    });
+    const VP2 = { width: 640, height: 480 };
+    step('viewport', (detail) => {
+      tree.numText.text = '666'; tree.numText.textContent = '666';
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP2, reset: false, remove: [], upsert: [nodeAt(numPath, VP2)] }, detail);
+    });
+    step('reset', (detail) => {
+      tree.numText.text = '777'; tree.numText.textContent = '777';
+      const req = buildRequest(tree.body, VP2, measureOptions);
+      return kernel.layoutDelta({ tree: 'deck8_live', viewport: VP2, reset: true, remove: [], upsert: req.nodes }, detail);
+    });
+    return { frames, details, responses, stepFrames, templateStats };
+  };
+  try {
+    const off = await run(true);
+    const on = await run(false);
+    assert.equal(on.frames.length, off.frames.length, 'DeckOps8 帧数一致');
+    for (let index = 0; index < off.frames.length; index += 1) {
+      assert.ok(on.frames[index].input.equals(off.frames[index].input), 'DeckOps8 input frame ' + index + ' 逐字节一致');
+      assert.ok(on.frames[index].output.equals(off.frames[index].output), 'DeckOps8 output frame ' + index + ' 逐字节一致');
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(on.responses)), JSON.parse(JSON.stringify(off.responses)), 'DeckOps8 响应一致');
+    for (const name of Object.keys(off.responses)) {
+      assertResponsesEqual(on.responses[name], off.responses[name], 'DeckOps8 ' + name);
+    }
+    for (const name of Object.keys(off.details)) {
+      assertEventDetailParity(on.details[name], off.details[name], 'DeckOps8.' + name);
+      assert.deepEqual(JSON.parse(JSON.stringify(on.templateStats[name])), JSON.parse(JSON.stringify(off.templateStats[name])), 'DeckOps8 template stats ' + name);
+    }
+    for (const name of ['text-timer', 'text-repeat', 'text-unicode', 'label-text', 'text-metrics']) {
+      assert.equal(on.details[name].opsPrepEventFastPath, true, name + ' 快路径触发');
+      assert.equal(off.details[name].opsPrepEventFastPath, undefined, name + ' 关态不标记');
+    }
+    for (const name of ['event-noop', 'style-text', 'move-text', 'multi-upsert', 'remove-plus-text', 'viewport', 'reset']) {
+      assert.equal(on.details[name].opsPrepEventFastPath, undefined, name + ' 非快路径场景不触发');
+    }
+    assert.equal(on.stepFrames['event-noop'], 0, '无变化帧 0 内核调用');
+    assert.equal(on.details['text-repeat'].opsTotal, 1, '重复文本仅 SetText op');
+    assert.equal(on.details['text-repeat'].opsUpsertText || 0, 0, '重复文本无需 UpsertText');
+  } finally {
+    clearEventFastFlags();
+    resetGlobals();
+  }
+});
+
+test('DeckOps8：模板/预热/深剖析/Reset/Full/metricsRev/viewport 等回退矩阵 on/off 一致', async () => {
+  const VP = { width: 480, height: 600 };
+  const VP2 = { width: 640, height: 480 };
+  const cases = [
+    { name: 'default-warm', expectFast: true },
+    { name: 'preinit-detail', expectFast: true, preinitDetail: true },
+    { name: 'template-disabled-after-warm', expectFast: false, afterWarm: { __typoraDisableTemplateCache: true } },
+    { name: 'prewarm-disabled-after-warm', expectFast: false, afterWarm: { __typoraDisablePrewarm: true } },
+    { name: 'prewarm-stages-p3', expectFast: false, afterWarm: { __typoraPrewarmDisabledStages: ['P3'] } },
+    { name: 'prewarm-advances-false', expectFast: false, afterWarm: { __typoraPrewarmWarmAdvances: false } },
+    { name: 'no-warm-missing-template', expectFast: false, noWarm: true },
+    { name: 'deep-fallback', expectFast: false, atEvent: { __typoraOpsPrepDeep: true } },
+    { name: 'viewport-change', expectFast: false, event: 'viewport', viewport: VP2 },
+    { name: 'reset-full', expectFast: false, event: 'reset' },
+    { name: 'metrics-rev-change', expectFast: false, changeMetricsRev: true },
+    { name: 'remove-nonempty', expectFast: false, event: 'remove' },
+    { name: 'multi-upsert', expectFast: false, event: 'multi' },
+    { name: 'new-node', expectFast: false, event: 'new-node' },
+    { name: 'style-changed', expectFast: false, event: 'style' },
+    { name: 'order-changed', expectFast: false, event: 'move' },
+    { name: 'text-noop', expectFast: false, event: 'noop' },
+  ];
+  const runArm = async (disabled, cfg) => {
+    clearEventFastFlags();
+    if (disabled) globalThis.__typoraDisableEventFastPath = true;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length));
+        const outLen = exp.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(exp.memory.buffer, exp.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    let currentRev = 7;
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const createIsolatedKernel = await importFreshEventKernel();
+    const kernel = createIsolatedKernel(wrapped, { textRegistry: registry, getMetricsRev: () => currentRev });
+    let warmEntries = 0;
+    if (!cfg.noWarm) {
+      const warmTree = buildEventWarmCard();
+      const warmReq = buildRequest(warmTree.body, VP, measureOptions);
+      const cardEntry = warmReq.nodes.find((n) => n && n.tag === 'div' && n.path.split('/').length === 2);
+      const warm = kernel.warmTemplateFrame({
+        treeKey: 'deck8_guard_warm', viewport: VP, entries: warmReq.nodes,
+        templateMarks: [{ path: cardEntry.path, templateId: 1 }],
+      });
+      assert.equal(warm.ok, true, cfg.name + ' warm 成功');
+      warmEntries = warm.templateEntries;
+    }
+    if (cfg.afterWarm) {
+      for (const key of Object.keys(cfg.afterWarm)) globalThis[key] = cfg.afterWarm[key];
+    }
+    const tree = buildHudTree();
+    const initReq = buildRequest(tree.body, VP, measureOptions);
+    const numPath = initReq.nodes.find((n) => n && n.text === '0').path;
+    const labelPath = initReq.nodes.find((n) => n && n.text === 'SCORE').path;
+    kernel.layout({ ...initReq, tree: 'deck8_guard_live' }, {});
+    if (cfg.atEvent) {
+      for (const key of Object.keys(cfg.atEvent)) globalThis[key] = cfg.atEvent[key];
+    }
+    if (cfg.changeMetricsRev) currentRev = 8;
+    let eventViewport = cfg.viewport || VP;
+    let remove = [];
+    let reset = false;
+    let upsert = [];
+    const nodeIn = (req, path) => req.nodes.find((n) => n.path === path);
+    if (cfg.event === 'new-node') {
+      const extra = el('div', { display: 'block', fontSize: '15px', lineHeight: '20px' }, [], textOf('NEW'));
+      tree.hud.children.push(extra);
+      const req = buildRequest(tree.body, VP, measureOptions);
+      const extraNode = req.nodes.find((n) => n && n.text === 'NEW');
+      upsert = [extraNode];
+    } else if (cfg.event === 'reset') {
+      tree.numText.text = '100'; tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, eventViewport, measureOptions);
+      reset = true;
+      upsert = req.nodes;
+    } else if (cfg.event === 'multi') {
+      tree.numText.text = '100'; tree.numText.textContent = '100';
+      tree.labelText.text = 'T2'; tree.labelText.textContent = 'T2';
+      const req = buildRequest(tree.body, eventViewport, measureOptions);
+      upsert = [nodeIn(req, labelPath), nodeIn(req, numPath)];
+    } else if (cfg.event === 'style') {
+      tree.num.style = { ...tree.num.style, marginTop: '12px' };
+      tree.numText.text = '100'; tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, eventViewport, measureOptions);
+      upsert = [nodeIn(req, numPath)];
+    } else if (cfg.event === 'move') {
+      tree.numText.text = '100'; tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, eventViewport, measureOptions);
+      const node = nodeIn(req, numPath);
+      upsert = [{ ...node, orderIndex: (Number(node.orderIndex) || 0) + 7 }];
+    } else if (cfg.event === 'remove') {
+      tree.numText.text = '100'; tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, eventViewport, measureOptions);
+      remove = ['body/missing-remove-guard'];
+      upsert = [nodeIn(req, numPath)];
+    } else if (cfg.event === 'noop') {
+      const req = buildRequest(tree.body, eventViewport, measureOptions);
+      upsert = [nodeIn(req, numPath)];
+    } else {
+      tree.numText.text = '100'; tree.numText.textContent = '100';
+      const req = buildRequest(tree.body, eventViewport, measureOptions);
+      upsert = [nodeIn(req, numPath)];
+    }
+    const detail = cfg.preinitDetail ? makeEventPreinitDetail() : {};
+    const response = kernel.layoutDelta({
+      tree: 'deck8_guard_live', viewport: eventViewport, reset, remove, upsert,
+    }, detail);
+    if (cfg.preinitDetail) {
+      for (const key of Object.keys(detail)) {
+        if (typeof detail[key] === 'number') assert.ok(Number.isFinite(detail[key]), cfg.name + ' preinit detail 非 NaN: ' + key);
+      }
+    }
+    return { frames, detail, response, warmEntries };
+  };
+  try {
+    for (const cfg of cases) {
+      clearEventFastFlags();
+      const off = await runArm(true, cfg);
+      clearEventFastFlags();
+      const on = await runArm(false, cfg);
+      clearEventFastFlags();
+      assert.equal(on.frames.length, off.frames.length, cfg.name + ' 帧数一致');
+      for (let index = 0; index < off.frames.length; index += 1) {
+        assert.ok(on.frames[index].input.equals(off.frames[index].input), cfg.name + ' input frame ' + index + ' 逐字节一致');
+        assert.ok(on.frames[index].output.equals(off.frames[index].output), cfg.name + ' output frame ' + index + ' 逐字节一致');
+      }
+      assert.deepEqual(JSON.parse(JSON.stringify(on.response)), JSON.parse(JSON.stringify(off.response)), cfg.name + ' 响应一致');
+      assertResponsesEqual(on.response, off.response, cfg.name);
+      assertEventDetailParity(on.detail, off.detail, cfg.name);
+      if (cfg.expectFast) {
+        assert.equal(on.detail.opsPrepEventFastPath, true, cfg.name + ' 应触发快路径');
+      } else {
+        assert.equal(on.detail.opsPrepEventFastPath, undefined, cfg.name + ' 不应触发快路径');
+      }
+      assert.equal(off.detail.opsPrepEventFastPath, undefined, cfg.name + ' 关态不标记快路径');
+      if (cfg.noWarm) assert.equal(on.warmEntries, 0, cfg.name + ' 模板条目缺失');
+      if (!cfg.noWarm) assert.ok(on.warmEntries >= 1, cfg.name + ' 模板已预热');
+    }
+  } finally {
+    clearEventFastFlags();
+    resetGlobals();
+  }
+});
+
+test('DeckOps8：inline 含元素的 1-upsert 文本事件快路径 on/off 逐字节一致', async () => {
+  const VP = { width: 500, height: 400 };
+  const runArm = async (disabled) => {
+    clearEventFastFlags();
+    if (disabled) globalThis.__typoraDisableEventFastPath = true;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length));
+        const outLen = exp.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(exp.memory.buffer, exp.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const createIsolatedKernel = await importFreshEventKernel();
+    const kernel = createIsolatedKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const warmTree = buildEventWarmCard();
+    const warmReq = buildRequest(warmTree.body, VP, measureOptions);
+    const cardEntry = warmReq.nodes.find((n) => n && n.tag === 'div' && n.path.split('/').length === 2);
+    const warm = kernel.warmTemplateFrame({
+      treeKey: 'deck8_inline_warm', viewport: VP, entries: warmReq.nodes,
+      templateMarks: [{ path: cardEntry.path, templateId: 1 }],
+    });
+    assert.equal(warm.ok, true, 'DeckOps8 inline warm 成功');
+    assert.ok(warm.templateEntries >= 1, 'DeckOps8 inline 模板条目存在');
+    const label = el('div', { fontSize: '14px', lineHeight: '18px', display: 'inline-block' }, [], textOf('SCORE'));
+    const num = el('div', { fontSize: '14px', lineHeight: '18px', display: 'inline-block' }, [], textOf('12'));
+    const empty = el('div', { width: '20px', height: '10px' }, [], null);
+    const hudText = textOf('HUD');
+    const hud = el('div', { display: 'block', padding: '8px', fontSize: '14px', lineHeight: '20px' }, [label, num, empty], hudText);
+    const body = el('body', { width: '500px', height: '400px', margin: '0px', fontSize: '14px', lineHeight: '20px' }, [hud]);
+    const initReq = buildRequest(body, VP, measureOptions);
+    const hudPath = initReq.nodes.find((n) => n && n.text === 'HUD').path;
+    const initHud = initReq.nodes.find((n) => n.path === hudPath);
+    assert.ok(initHud.inline.some((entry) => entry && entry.type === 'element'), '夹具 inline 含 element');
+    assert.ok(initHud.inline.some((entry) => entry && entry.type === 'text'), '夹具 inline 含 text');
+    kernel.layout({ ...initReq, tree: 'deck8_inline_live' }, {});
+    hudText.text = 'HUD2'; hudText.textContent = 'HUD2';
+    const nextReq = buildRequest(body, VP, measureOptions);
+    const nextHud = nextReq.nodes.find((n) => n.path === hudPath);
+    assert.ok(nextHud.inline.some((entry) => entry && entry.type === 'element'), '变更后 inline 仍含 element');
+    const detail = {};
+    const before = frames.length;
+    const response = kernel.layoutDelta({
+      tree: 'deck8_inline_live', viewport: VP, reset: false, remove: [], upsert: [nextHud],
+    }, detail);
+    return { frames, detail, response, deltaFrames: frames.length - before };
+  };
+  try {
+    const off = await runArm(true);
+    const on = await runArm(false);
+    assert.equal(on.deltaFrames, 1, 'inline 事件快路径 1 内核帧');
+    assert.equal(on.frames.length, off.frames.length, 'inline 帧数一致');
+    for (let index = 0; index < off.frames.length; index += 1) {
+      assert.ok(on.frames[index].input.equals(off.frames[index].input), 'inline input frame ' + index + ' 逐字节一致');
+      assert.ok(on.frames[index].output.equals(off.frames[index].output), 'inline output frame ' + index + ' 逐字节一致');
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(on.response)), JSON.parse(JSON.stringify(off.response)), 'inline 响应一致');
+    assertResponsesEqual(on.response, off.response, 'DeckOps8 inline');
+    assertEventDetailParity(on.detail, off.detail, 'DeckOps8.inline');
+    assert.equal(on.detail.opsPrepEventFastPath, true, 'inline 快路径触发');
+    assert.equal(off.detail.opsPrepEventFastPath, undefined, 'inline 关态不标记');
+    assert.equal(on.detail.textDeepFailText, 1, 'inline 文本变化计数');
+  } finally {
+    clearEventFastFlags();
+    resetGlobals();
+  }
+});
+
+test('DeckOps8：生产式 chWidth 新样式对象（同内容不同引用）1-upsert 文本快路径 on/off 一致', async () => {
+  const VP = { width: 480, height: 600 };
+  const measureOptionsCh = {
+    measure: (style, text) => Object.assign({}, measure(style, text), { chWidth: 8 }),
+    advances,
+  };
+  const runArm = async (disabled) => {
+    clearEventFastFlags();
+    if (disabled) globalThis.__typoraDisableEventFastPath = true;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    const frames = [];
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length));
+        const outLen = exp.kernel_step(pointer, length);
+        const output = Buffer.from(new Uint8Array(exp.memory.buffer, exp.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const createIsolatedKernel = await importFreshEventKernel();
+    const kernel = createIsolatedKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const warmTree = buildEventWarmCard();
+    const warmReq = buildRequest(warmTree.body, VP, measureOptionsCh);
+    const cardEntry = warmReq.nodes.find((n) => n && n.tag === 'div' && n.path.split('/').length === 2);
+    const warm = kernel.warmTemplateFrame({
+      treeKey: 'deck8_ch_warm', viewport: VP, entries: warmReq.nodes,
+      templateMarks: [{ path: cardEntry.path, templateId: 1 }],
+    });
+    assert.equal(warm.ok, true, 'DeckOps8 ch warm 成功');
+    const tree = buildHudTree();
+    const initReq = buildRequest(tree.body, VP, measureOptionsCh);
+    const numPath = initReq.nodes.find((n) => n && n.text === '0').path;
+    const initNum = initReq.nodes.find((n) => n.path === numPath);
+    assert.ok(initNum.style && initNum.style.chWidth === '8px', '夹具请求样式含注入 chWidth');
+    kernel.layout({ ...initReq, tree: 'deck8_ch_live' }, {});
+    tree.numText.text = '100'; tree.numText.textContent = '100';
+    const nextReq = buildRequest(tree.body, VP, measureOptionsCh);
+    const nextNum = nextReq.nodes.find((n) => n.path === numPath);
+    assert.notEqual(nextNum.style, initNum.style, '请求样式为新对象引用');
+    assert.deepEqual(nextNum.style, initNum.style, '请求样式内容相同');
+    const detail = {};
+    const before = frames.length;
+    const response = kernel.layoutDelta({
+      tree: 'deck8_ch_live', viewport: VP, reset: false, remove: [], upsert: [nextNum],
+    }, detail);
+    return { frames, detail, response, deltaFrames: frames.length - before };
+  };
+  try {
+    const off = await runArm(true);
+    const on = await runArm(false);
+    assert.equal(on.deltaFrames, 1, 'chWidth 事件快路径 1 内核帧');
+    assert.equal(on.frames.length, off.frames.length, 'chWidth 帧数一致');
+    for (let index = 0; index < off.frames.length; index += 1) {
+      assert.ok(on.frames[index].input.equals(off.frames[index].input), 'chWidth input frame ' + index + ' 逐字节一致');
+      assert.ok(on.frames[index].output.equals(off.frames[index].output), 'chWidth output frame ' + index + ' 逐字节一致');
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(on.response)), JSON.parse(JSON.stringify(off.response)), 'chWidth 响应一致');
+    assertResponsesEqual(on.response, off.response, 'DeckOps8 chWidth');
+    assertEventDetailParity(on.detail, off.detail, 'DeckOps8.chWidth');
+    assert.equal(on.detail.opsPrepEventFastPath, true, 'chWidth 快路径触发');
+    assert.equal(off.detail.opsPrepEventFastPath, undefined, 'chWidth 关态不标记');
+    assert.equal(on.detail.styleSigCalls, 1, '同内容新样式对象计一次样式签名');
+    assert.equal(on.detail.styleSigReuseHits || 0, 0, '新样式对象不计引用复用');
+  } finally {
+    clearEventFastFlags();
+    resetGlobals();
+  }
+});
+
+test('DeckOps8：快路径状态 2 走既有 Full 重试并保持与关态逐字节/响应/计数一致', async () => {
+  const VP = { width: 480, height: 600 };
+  const runArm = async (disabled) => {
+    clearEventFastFlags();
+    if (disabled) globalThis.__typoraDisableEventFastPath = true;
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const exp = instance.exports;
+    const frames = [];
+    let corruptNext = false;
+    const wrapped = {
+      memory: exp.memory,
+      alloc: (...args) => exp.alloc(...args),
+      result_ptr: () => exp.result_ptr(),
+      kernel_step: (pointer, length) => {
+        const input = Buffer.from(new Uint8Array(exp.memory.buffer, pointer, length));
+        const outLen = exp.kernel_step(pointer, length);
+        if (corruptNext) {
+          corruptNext = false;
+          const view = new Uint8Array(exp.memory.buffer, exp.result_ptr(), outLen);
+          if (view[6] === 0) view[6] = 2;
+        }
+        const output = Buffer.from(new Uint8Array(exp.memory.buffer, exp.result_ptr(), outLen));
+        frames.push({ input, output });
+        return outLen;
+      },
+    };
+    const registry = createTextRegistry({ viewportBits: viewportBitsOf(VP), metricsRev: 7 });
+    const createIsolatedKernel = await importFreshEventKernel();
+    const kernel = createIsolatedKernel(wrapped, { textRegistry: registry, getMetricsRev: () => 7 });
+    const warmTree = buildEventWarmCard();
+    const warmReq = buildRequest(warmTree.body, VP, measureOptions);
+    const cardEntry = warmReq.nodes.find((n) => n && n.tag === 'div' && n.path.split('/').length === 2);
+    kernel.warmTemplateFrame({
+      treeKey: 'deck8_retry_warm', viewport: VP, entries: warmReq.nodes,
+      templateMarks: [{ path: cardEntry.path, templateId: 1 }],
+    });
+    const tree = buildHudTree();
+    const initReq = buildRequest(tree.body, VP, measureOptions);
+    const numPath = initReq.nodes.find((n) => n && n.text === '0').path;
+    kernel.layout({ ...initReq, tree: 'deck8_retry_live' }, {});
+    tree.numText.text = '100'; tree.numText.textContent = '100';
+    const req = buildRequest(tree.body, VP, measureOptions);
+    const numNode = req.nodes.find((n) => n.path === numPath);
+    const detail = {};
+    corruptNext = true;
+    const response = kernel.layoutDelta({
+      tree: 'deck8_retry_live', viewport: VP, reset: false, remove: [], upsert: [numNode],
+    }, detail);
+    assert.equal(corruptNext, false, '状态 2 注入已消费');
+    return { frames, detail, response };
+  };
+  try {
+    const off = await runArm(true);
+    const on = await runArm(false);
+    assert.equal(on.frames.length, off.frames.length, '重试帧数一致');
+    for (let index = 0; index < off.frames.length; index += 1) {
+      assert.ok(on.frames[index].input.equals(off.frames[index].input), '重试 input frame ' + index + ' 逐字节一致');
+      assert.ok(on.frames[index].output.equals(off.frames[index].output), '重试 output frame ' + index + ' 逐字节一致');
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(on.response)), JSON.parse(JSON.stringify(off.response)), '重试响应一致');
+    assertEventDetailParity(on.detail, off.detail, 'retry');
+    assert.equal(on.detail.opsPrepEventFastPath, true, '重试场景快路径触发');
+    assert.equal(off.detail.opsPrepEventFastPath, undefined, '重试场景关态不标记');
+    assert.equal(on.detail.fallbackCount || 0, 0, '状态 2 自愈不累加 fallbackCount');
+  } finally {
+    clearEventFastFlags();
+    resetGlobals();
+  }
+});

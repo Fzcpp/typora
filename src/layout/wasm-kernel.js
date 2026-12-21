@@ -180,6 +180,7 @@ function captureOpsPrepFrameFlags(detail) {
   const deckOps5 = !(scope !== null && scope.__typoraDisableDeckOps5 === true);
   const deckOps6 = !(scope !== null && scope.__typoraDisableDeckOps6 === true);
   const deckOps7 = !(scope !== null && scope.__typoraDisableDeckOps7 === true);
+  const eventFastPath = !(scope !== null && scope.__typoraDisableEventFastPath === true);
   const newNodeStyleSigCache = !(scope !== null && scope.__typoraDisableNewNodeStyleSigCache === true);
   const styleSigLastHit = !(scope !== null && scope.__typoraDisableStyleSigLastHit === true);
   const newTextBundleBuildCache = bundleEncodeReuse
@@ -191,6 +192,7 @@ function captureOpsPrepFrameFlags(detail) {
     deckOps5,
     deckOps6,
     deckOps7,
+    eventFastPath,
     byteWriterFastPath: !(scope !== null && scope.__typoraDisableByteWriterFastPath === true),
     byteWriterPrealloc: !(scope !== null && scope.__typoraDisableByteWriterPrealloc === true),
     newNodeStyleSigCache,
@@ -3894,6 +3896,7 @@ export function createWasmKernel(api, options = {}) {
       lastViewport: null,
       encodeWriter: null,
       lastInputBytes: 0,
+      lastMetricsRev: null,
     };
   }
 
@@ -4979,7 +4982,9 @@ export function createWasmKernel(api, options = {}) {
 
   // DeckOps7：build 结果直接传入，省掉每帧 runInitial/重试的闭包链与 options 对象解构。
   function sendV2(kind, buildInitial, buildFull, detail) {
-    const initialBuilt = buildInitial();
+    return sendV2Prepared(buildInitial(), kind, buildFull, detail);
+  }
+  function sendV2Prepared(initialBuilt, kind, buildFull, detail) {
     const first = runStepBuilt(initialBuilt, kind, detail);
     if (!first.malformed && first.decoded.status === 0) {
       return { ok: true, frame: "initial", built: initialBuilt, decoded: first.decoded };
@@ -5002,6 +5007,7 @@ export function createWasmKernel(api, options = {}) {
     tree.sentTexts = built.sentTexts;
     tree.lastViewport = { width: viewport.width, height: viewport.height };
     tree.initialized = true;
+    if (activeOpsPrepFlags !== null && activeOpsPrepFlags.eventFastPath) tree.lastMetricsRev = currentMetricsRev();
   }
 
   // Gate B deck 切口4：物化计数口径为函数内显式对象/数组分配（含响应、状态拷贝、跟踪结构；
@@ -5355,6 +5361,311 @@ export function createWasmKernel(api, options = {}) {
     }
   }
 
+  // DeckOps8：layoutDeltaV2 内 1-upsert 纯文本事件 JS 内核路径快路径。
+  // 仅当模板/预热可用且已有模板条目时启用；wire/op/stats/状态与通用 Delta 完全一致。
+  function eventFastPathTemplateReady() {
+    const scope = typeof globalThis !== "undefined" ? globalThis : null;
+    if (scope !== null) {
+      if (scope.__typoraDisableTemplateCache === true) return false;
+      if (scope.__typoraDisablePrewarm === true) return false;
+      if (scope.__typoraPrewarmWarmAdvances === false) return false;
+      const stages = scope.__typoraPrewarmDisabledStages;
+      if (stages != null) {
+        if (Array.isArray(stages)) {
+          for (let index = 0; index < stages.length; index += 1) {
+            if (String(stages[index]).toUpperCase() === "P3") return false;
+          }
+        } else if (String(stages).toUpperCase().split(/[,\s]+/).includes("P3")) {
+          return false;
+        }
+      }
+    }
+    return lastTemplateStats.entries > 0;
+  }
+
+  function buildEventDeltaFrame(tree, viewport, nodeId, textId, bytes, bundle, needUpsert, detail) {
+    const started = detail ? now() : 0;
+    const frameId = nextFrameId();
+    const opCount = needUpsert ? 2 : 1;
+    const w = acquireFrameWriter(tree, estimateFrameCapacity(tree, opCount), detail);
+    const typedStyle = isTypedCompiledStyleEnabled();
+    const deltaFlags = (globalThis.__typoraDisableTemplateCache === true ? FRAME_DISABLE_TEMPLATE : 0)
+      | (typedStyle ? FRAME_TYPED_STYLE : 0);
+    writeHeader(w, 1, deltaFlags, frameId, viewport, tree.key);
+    w.varint(opCount);
+    if (needUpsert) {
+      w.u8(OP_UPSERT_TEXT);
+      w.varint(textId);
+      if (bytes instanceof Uint8Array) w.appendBytes(bytes);
+      else encodeTextBundle(w, bundle);
+    }
+    if (w.fast && varintNumberValid(nodeId) && varintNumberValid(textId)) {
+      w.reserve(11);
+      const buf = w.buf;
+      let pos = w.len;
+      buf[pos++] = OP_SET_TEXT;
+      pos = writeVarintRaw(buf, pos, nodeId);
+      pos = writeVarintRaw(buf, pos, textId);
+      w.len = pos;
+    } else {
+      w.u8(OP_SET_TEXT);
+      w.varint(nodeId);
+      w.varint(textId);
+    }
+    const bytesOut = finishFrameBytes(w, detail);
+    tree.lastInputBytes = bytesOut.length;
+    if (detail) detail.jsonEncodeMs = (detail.jsonEncodeMs || 0) + (now() - started);
+    return { bytes: bytesOut, frameId };
+  }
+
+  // 生产请求的 chWidth 注入会为同内容样式生成新对象；引用不同但内容等价时仍可视为样式未变。
+  function eventStyleObjectsEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    let aCount = 0;
+    let bCount = 0;
+    for (let index = 0; index < bKeys.length; index += 1) {
+      if (b[bKeys[index]] !== undefined) bCount += 1;
+    }
+    for (let index = 0; index < aKeys.length; index += 1) {
+      const key = aKeys[index];
+      const value = a[key];
+      if (value === undefined) continue;
+      aCount += 1;
+      if (!Object.prototype.hasOwnProperty.call(b, key) || b[key] !== value) return false;
+    }
+    return aCount === bCount;
+  }
+
+  function tryLayoutDeltaEventFastPath(tree, delta, viewport, detail) {
+    const frameFlags = activeOpsPrepFlags;
+    if (frameFlags === null || !frameFlags.eventFastPath || frameFlags.opsPrepDeep) return null;
+    if (!frameFlags.deckOps2 || !frameFlags.deckOps3 || !frameFlags.deckOps5 || !frameFlags.deckOps6
+      || !frameFlags.deckOps7 || !frameFlags.bundleEncodeReuse || !frameFlags.newTextBundleBuildCache) return null;
+    if (delta.reset === true || tree.initialized !== true) return null;
+    if (Array.isArray(delta.remove) && delta.remove.length > 0) return null;
+    const upserts = delta.upsert;
+    if (!Array.isArray(upserts) || upserts.length !== 1) return null;
+    if (!sameViewport(tree.lastViewport, viewport)) return null;
+    const node = upserts[0];
+    if (!node || typeof node.path !== "string") return null;
+    if (textRegistry === null || typeof textRegistry.internBundle !== "function") return null;
+    const path = node.path;
+    const oldNode = tree.liveNodes.get(path);
+    if (oldNode === undefined) return null;
+    const oldMeta = tree.meta.get(path);
+    if (oldMeta === undefined || oldMeta === null) return null;
+    const nodeId = tree.pathToId.get(path);
+    if (nodeId === undefined) return null;
+    const oldParentPath = oldNode.parent == null ? null : oldNode.parent;
+    const newParentPath = node.parent == null ? null : node.parent;
+    if (oldParentPath !== newParentPath) return null;
+    const oldOrder = intOf(oldNode.orderIndex == null ? 0 : oldNode.orderIndex);
+    const newOrder = intOf(node.orderIndex == null ? 0 : node.orderIndex);
+    if (oldOrder !== newOrder) return null;
+    if (oldMeta.styleSig === undefined) return null;
+    const styleRef = styleInputRefOf(node.style);
+    const styleRefReused = styleRef === oldMeta.styleRef;
+    if (!styleRefReused && !eventStyleObjectsEqual(styleRef, oldMeta.styleRef)) return null;
+    if (node.firstLine != null || oldMeta.extraFirstPresent) return null;
+    if (String(node.tag == null ? "" : node.tag) !== oldMeta.extraTag) return null;
+    if (intOf(node.colSpan == null ? 1 : node.colSpan) !== oldMeta.extraColSpan) return null;
+    if (intOf(node.rowSpan == null ? 1 : node.rowSpan) !== oldMeta.extraRowSpan) return null;
+    if ((node.transformContainingBlock === true ? 1 : 0) !== oldMeta.extraTcb) return null;
+    const intrinsicRaw = node.intrinsic;
+    if (Array.isArray(intrinsicRaw) && intrinsicRaw.length >= 2) {
+      if (oldMeta.extraIntrinsic0 === null || oldMeta.extraIntrinsic1 === null) return null;
+      if (!Object.is(f32KeyNumber(intrinsicRaw[0]), oldMeta.extraIntrinsic0)) return null;
+      if (!Object.is(f32KeyNumber(intrinsicRaw[1]), oldMeta.extraIntrinsic1)) return null;
+    } else if (oldMeta.extraIntrinsic0 !== null) {
+      return null;
+    }
+    if (!eventFastPathTemplateReady()) return null;
+    const oldBundle = oldMeta.bundleId != null ? tree.textById.get(oldMeta.bundleId) : undefined;
+    if (oldBundle === undefined) return null;
+    const defaultMetricsRev = currentMetricsRev();
+    const metricsRev = textMetricsRevOf(node, defaultMetricsRev);
+    const priorMetricsRev = oldMeta.textCacheRev !== undefined ? oldMeta.textCacheRev : tree.lastMetricsRev;
+    if (priorMetricsRev === undefined || priorMetricsRev === null || metricsRev !== priorMetricsRev) return null;
+    const inlineRaw = node.inline;
+    let resolveInlinePath = null;
+    if (Array.isArray(inlineRaw)) {
+      for (let index = 0; index < inlineRaw.length; index += 1) {
+        const entry = inlineRaw[index];
+        if (entry && entry.type === "element") {
+          resolveInlinePath = (inlinePath) => resolveInlineId(tree, inlinePath);
+          break;
+        }
+      }
+    }
+    if (oldMeta.textCacheRev === metricsRev && oldMeta.textCacheEpoch === tree.nodeIdEpoch
+      && (node.text === oldMeta.textCacheText || (node.text == null && oldMeta.textCacheText == null))
+      && node.inline === oldMeta.textCacheInline
+      && node.textMetrics === oldMeta.textCacheTextMetrics
+      && node.fontMetrics === oldMeta.textCacheFontMetrics) return null;
+    const newText = node.text == null ? "" : String(node.text);
+    const oldText = oldBundle.text == null ? "" : String(oldBundle.text);
+    let textFailText = false;
+    let textProbe = null;
+    if (newText !== oldText) {
+      textFailText = true;
+    } else {
+      textProbe = detail ? {} : null;
+      if (textSourceMatchesBundle(node, oldBundle, resolveInlinePath, defaultMetricsRev, textProbe)) return null;
+    }
+    if (!styleRefReused) {
+      const resolvedStyleSig = styleSignature(styleRef, detail, "existing");
+      if (resolvedStyleSig !== oldMeta.styleSig) return null;
+    }
+    const started = detail ? now() : 0;
+    if (detail) {
+      // 与 createDeltaOpsPrepState 同形初始化；缺省/预初始化 detail 均按键补零，保留已有累计值。
+      detail.cloneEntries = detail.cloneEntries || 0;
+      detail.metaOverlayWrites = detail.metaOverlayWrites || 0;
+      detail.sentStylesAdded = detail.sentStylesAdded || 0;
+      detail.sentTextsAdded = detail.sentTextsAdded || 0;
+      detail.removeSetAllocations = detail.removeSetAllocations || 0;
+      detail.removedMapAllocations = detail.removedMapAllocations || 0;
+      detail.removalSorts = detail.removalSorts || 0;
+      detail.newNodeSorts = detail.newNodeSorts || 0;
+      detail.removeCount = (detail.removeCount || 0);
+      detail.opsPrepStateMs = detail.opsPrepStateMs || 0;
+      detail.topRemovalsCount = (detail.topRemovalsCount || 0);
+      detail.textChanged = detail.textChanged || 0;
+      detail.textBuilds = detail.textBuilds || 0;
+      detail.textReuseHits = detail.textReuseHits || 0;
+      detail.textRefHits = detail.textRefHits || 0;
+      detail.textCompareHits = detail.textCompareHits || 0;
+      detail.textCompareSkipped = detail.textCompareSkipped || 0;
+      detail.styleSigCalls = detail.styleSigCalls || 0;
+      detail.styleSigBuilds = detail.styleSigBuilds || 0;
+      detail.styleSigCacheHits = detail.styleSigCacheHits || 0;
+      detail.styleSigReuseHits = detail.styleSigReuseHits || 0;
+      detail.extraKeyChecks = detail.extraKeyChecks || 0;
+      detail.extraKeyReuseHits = detail.extraKeyReuseHits || 0;
+      detail.opsPrepSplitMs = detail.opsPrepSplitMs || 0;
+      detail.newNodesCount = (detail.newNodesCount || 0);
+      detail.opsPrepNewLoopMs = detail.opsPrepNewLoopMs || 0;
+      detail.textOpChecks = detail.textOpChecks || 0;
+      detail.textOpAdded = detail.textOpAdded || 0;
+      detail.opsPrepExistingLoopMs = detail.opsPrepExistingLoopMs || 0;
+      detail.opsPrepCommitMs = detail.opsPrepCommitMs || 0;
+      const baseline = tree.meta.size + tree.sentStyles.size + tree.sentTexts.size;
+      detail.cloneEntriesBaseline = (detail.cloneEntriesBaseline || 0) + baseline;
+      detail.removalSortsBaseline = (detail.removalSortsBaseline || 0) + 1;
+      detail.newNodeSortsBaseline = (detail.newNodeSortsBaseline || 0) + 1;
+      detail.upserts = (detail.upserts || 0) + 1;
+      detail.oldEntriesCount = (detail.oldEntriesCount || 0) + 1;
+      detail.opsPrepEventFastPath = true;
+      detail.extraKeyChecks += 1;
+      detail.extraKeyReuseHits += 1;
+      if (styleRefReused) detail.styleSigReuseHits += 1;
+      detail.textRefChecks = (detail.textRefChecks || 0) + 1;
+      if (textFailText) {
+        detail.textDeepChecks = (detail.textDeepChecks || 0) + 1;
+        detail.textDeepFailText = (detail.textDeepFailText || 0) + 1;
+      } else if (textProbe !== null) {
+        for (const key of Object.keys(textProbe)) {
+          detail[key] = (detail[key] || 0) + textProbe[key];
+        }
+      }
+      detail.textCompareSkipped += 1;
+    }
+    tree.removedKeyById = null;
+    syncEntryNodeId(node, nodeId);
+    tree.liveNodes.set(path, node);
+    const bundle = buildTextBundle(node, resolveInlinePath, defaultMetricsRev, detail, "existing");
+    if (detail) {
+      detail.textChanged += 1;
+      detail.textBuilds += 1;
+    }
+    const interned = internExistingTextDeckOps7(tree, bundle, detail, null);
+    const textId = interned.textId;
+    const bundleKey = interned.bundleKey;
+    const noopText = textId === oldMeta.bundleId;
+    const needUpsert = !noopText && !tree.sentTexts.has(textId);
+    if (detail) {
+      detail.metaOverlayWrites = (detail.metaOverlayWrites || 0) + 1;
+      if (!noopText) {
+        detail.textOpChecks += 1;
+        if (needUpsert) {
+          detail.textOpAdded += 1;
+          detail.sentTextsAdded += 1;
+        }
+        const opCount = needUpsert ? 2 : 1;
+        detail.opsTotal = (detail.opsTotal || 0) + opCount;
+        detail.opsPushCalls = (detail.opsPushCalls || 0) + opCount;
+        detail.opsSetText = (detail.opsSetText || 0) + 1;
+        if (needUpsert) detail.opsUpsertText = (detail.opsUpsertText || 0) + 1;
+      }
+    }
+    const prepElapsed = detail ? (now() - started) : 0;
+    if (detail) {
+      detail.opsPrepMs = (detail.opsPrepMs || 0) + prepElapsed;
+      detail.opsPrepExistingLoopMs += prepElapsed;
+    }
+    if (noopText) {
+      const commitStarted = detail ? now() : 0;
+      if (!Object.prototype.hasOwnProperty.call(oldMeta, "extraKey")) oldMeta.extraKey = undefined;
+      if (!Object.prototype.hasOwnProperty.call(oldMeta, "extraIntrinsic")) oldMeta.extraIntrinsic = undefined;
+      if (!Object.prototype.hasOwnProperty.call(oldMeta, "extraFirst")) oldMeta.extraFirst = undefined;
+      oldMeta.styleRef = styleRef;
+      oldMeta.bundleId = textId;
+      oldMeta.bundleKey = bundleKey;
+      oldMeta.textCacheEpoch = tree.nodeIdEpoch;
+      oldMeta.textCacheRev = metricsRev;
+      oldMeta.textCacheText = node.text;
+      oldMeta.textCacheInline = node.inline;
+      oldMeta.textCacheTextMetrics = node.textMetrics;
+      oldMeta.textCacheFontMetrics = node.fontMetrics;
+      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.initialized = true;
+      tree.lastMetricsRev = defaultMetricsRev;
+      if (detail) {
+        detail.opsPrepCommitMs = (detail.opsPrepCommitMs || 0) + (now() - commitStarted);
+        detail.prepCommitCalls = (detail.prepCommitCalls || 0) + 1;
+        detail.prepCommitMetaEntries = (detail.prepCommitMetaEntries || 0) + 1;
+        detail.prepCommitStyleEntries = (detail.prepCommitStyleEntries || 0);
+        detail.prepCommitTextEntries = (detail.prepCommitTextEntries || 0);
+      }
+      return decodedToResponseTimed(tree, { status: 0, flags: 0, boxes: [], lines: [], removedIds: [] }, detail);
+    }
+    const built = buildEventDeltaFrame(tree, viewport, nodeId, textId, interned.bytes, bundle, needUpsert, detail);
+    const result = sendV2Prepared(built, "delta", () => buildFullFrame(tree, viewport, detail), detail);
+    const response = decodedToResponseTimed(tree, result.decoded, detail);
+    if (result.frame === "retry") {
+      commitFull(tree, result.built, viewport);
+    } else {
+      const commitStarted = detail ? now() : 0;
+      if (!Object.prototype.hasOwnProperty.call(oldMeta, "extraKey")) oldMeta.extraKey = undefined;
+      if (!Object.prototype.hasOwnProperty.call(oldMeta, "extraIntrinsic")) oldMeta.extraIntrinsic = undefined;
+      if (!Object.prototype.hasOwnProperty.call(oldMeta, "extraFirst")) oldMeta.extraFirst = undefined;
+      oldMeta.styleRef = styleRef;
+      oldMeta.bundleId = textId;
+      oldMeta.bundleKey = bundleKey;
+      oldMeta.textCacheEpoch = tree.nodeIdEpoch;
+      oldMeta.textCacheRev = metricsRev;
+      oldMeta.textCacheText = node.text;
+      oldMeta.textCacheInline = node.inline;
+      oldMeta.textCacheTextMetrics = node.textMetrics;
+      oldMeta.textCacheFontMetrics = node.fontMetrics;
+      if (needUpsert) tree.sentTexts.add(textId);
+      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.initialized = true;
+      tree.lastMetricsRev = defaultMetricsRev;
+      if (detail) {
+        detail.opsPrepCommitMs = (detail.opsPrepCommitMs || 0) + (now() - commitStarted);
+        detail.prepCommitCalls = (detail.prepCommitCalls || 0) + 1;
+        detail.prepCommitMetaEntries = (detail.prepCommitMetaEntries || 0) + 1;
+        detail.prepCommitStyleEntries = (detail.prepCommitStyleEntries || 0);
+        detail.prepCommitTextEntries = (detail.prepCommitTextEntries || 0) + (needUpsert ? 1 : 0);
+      }
+    }
+    return response;
+  }
+
   // Gate B deck 切口3：opsPrep 簿记改为增量/按需分配，不再整表克隆 meta 与 sent 集合。
   // 成功提交时只把本帧新增/更新的键写回 tree；失败/Full 自愈不提交 overlay。
   function createDeltaOpsPrepState(tree, detail) {
@@ -5513,6 +5824,11 @@ export function createWasmKernel(api, options = {}) {
       const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
       return response;
+    }
+
+    if (!deep && activeOpsPrepFlags.eventFastPath) {
+      const eventResponse = tryLayoutDeltaEventFastPath(tree, delta, viewport, detail);
+      if (eventResponse !== null) return eventResponse;
     }
 
     const opsPrepStarted = detail ? now() : 0;
@@ -6038,6 +6354,7 @@ export function createWasmKernel(api, options = {}) {
       prep.commit();
       tree.lastViewport = { width: viewport.width, height: viewport.height };
       tree.initialized = true;
+      if (frameMetricsRev !== undefined && activeOpsPrepFlags !== null && activeOpsPrepFlags.eventFastPath) tree.lastMetricsRev = frameMetricsRev;
       return decodedToResponseTimed(tree, { status: 0, flags: 0, boxes: [], lines: [], removedIds: [] }, detail);
     }
 
@@ -6111,6 +6428,7 @@ export function createWasmKernel(api, options = {}) {
       prep.commit();
       tree.lastViewport = { width: viewport.width, height: viewport.height };
       tree.initialized = true;
+      if (frameMetricsRev !== undefined && activeOpsPrepFlags !== null && activeOpsPrepFlags.eventFastPath) tree.lastMetricsRev = frameMetricsRev;
     }
     return response;
     } finally {
