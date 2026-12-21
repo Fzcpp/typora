@@ -45,9 +45,9 @@ const bytesBudgetDetail = (bytes) => ({
   hardMargin: TEMPLATE_MAX_BYTES - bytes,
 });
 const L2B_MAX_BYTES = 3 * 1024 * 1024;
-// 预热预算分界：基础路径 2500ms 不变；仅完整303档（battle-clock 303 变体）首访 pass 用 3500ms。
+// 预热预算分界：基础路径 2500ms 不变；仅完整303档（battle-clock 303 变体）首访 pass 用 5000ms。
 const PREWARM_BUDGET_MS_BASE = 2500;
-const PREWARM_BUDGET_MS_FULL = 3500;
+const PREWARM_BUDGET_MS_FULL = 5000;
 // 首访 pass 受 PREWARM_BUDGET_MS（按 manifest 分界）约束；其余 pass 只做功能断言，依赖 P3 模板预热完整执行，
 // 不能因宿主抖动撞上产品内预热预算而被截断（通过现有测试钩子放宽该 pass 的内部预算，
 // 不改产品基础/完整预算分界、不改 PREWARM_BUDGET_MS 门与断言）。

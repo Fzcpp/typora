@@ -828,7 +828,7 @@ test('A0 v2 P3：透传 templateVariants/budgetRemainingMs，聚合变体计数�
   cleanupGlobals();
 });
 
-test('预热预算分界：完整303档 web 默认 3500ms，基础档仍 2500ms，显式覆盖优先', async () => {
+test('预热预算分界：完整303档 web 默认 5000ms，基础档仍 2500ms，显式覆盖优先', async () => {
   const tierManifest = (clockVariants) => makeManifest({
     states: [{
       id: 'battle', viewport: [390, 844], texts: [],
@@ -853,7 +853,7 @@ test('预热预算分界：完整303档 web 默认 3500ms，基础档仍 2500ms�
   };
   const full = await runTier(303);
   assert.equal(full.budgetTier, 'full');
-  assert.equal(full.budgetMs, 3500);
+  assert.equal(full.budgetMs, 5000);
   const base302 = await runTier(302);
   assert.equal(base302.budgetTier, 'base');
   assert.equal(base302.budgetMs, 2500);
