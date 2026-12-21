@@ -23,14 +23,6 @@ function normalizeOptions(options) {
   return options && typeof options === "object" ? { ...options } : EMPTY_OPTIONS;
 }
 
-function bumpProbeFields(fields) {
-  if (typeof globalThis === "undefined" || !globalThis) return;
-  const probe = globalThis.__typoraKernelV2Probe;
-  if (!probe || typeof probe !== "object") return;
-  for (const key of Object.keys(fields)) {
-    probe[key] = (Number(probe[key]) || 0) + (Number(fields[key]) || 0);
-  }
-}
 
 export function createTextBatchScheduler(options = {}) {
   const measure = options.measure || null;
@@ -271,13 +263,7 @@ export function createTextBatchScheduler(options = {}) {
         totals.misses += result.misses;
         totals.prefetchCalls += result.prefetchCalls;
         totals.finalizeCalls += result.finalizeCalls;
-        bumpProbeFields({
-          textBatchBatches: 1,
-          textBatchRequests: requests.length,
-          textBatchPreloadHits: result.preloadHits,
-          textBatchBeginHits: result.beginHits,
-          textBatchMisses: result.misses,
-        });
+
       }
       return result;
     }

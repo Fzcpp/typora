@@ -1,17 +1,10 @@
 /**
  * B18 Step2a：wasm 布局内核的唯一 ABI 边界（LK2/LKO2 二进制帧）。
  *
- * 传输与开关（Gate A Stage J）：
- *   - layout()/layoutDelta() 统一经 api.kernel_step 二进制帧（Full/Delta）；旧 JSON 包装与回退已删除。
- *   - 全局门控：globalThis.__typoraDisableKernelV2 === true 仍优先于 __typoraKernelV2，控制 observer/prewarm/delta 特性；
- *     不再选择 JSON 传输，legacy 非 observer 路径同样经 kernel_step 传输。
+ * 传输：
+ *   - layout()/layoutDelta() 统一经 api.kernel_step 二进制帧（Full/Delta）。
  *   - 状态 1(resync_needed)/2(protocol_error) 或输出不合法：同 tree_key/NodeId 自动发一次 Full 帧自愈；
  *     再次失败抛结构化 V2_DECODE_INVARIANT / V2_STATE_INVARIANT（needsFullRebuild=true）。
- *
- * 探针（默认关，开启时每帧 O(1) 自增，目标开销 <2%）：
- *   globalThis.__typoraKernelV2Probe = true 或 {frames,full,delta,resync,protocol_error}
- *   frames=发出的 LK2 帧数（含重试 Full）；full/delta=按输入帧 kind 计数；
- *   resync=因错误/自愈/不支持增量触发的 Full 自愈次数；protocol_error=收到 status=2 或输出畸形次数。
  *
  * LK2 wire（小端，varint=无符号 LEB128，f32=IEEE-754 bits，str=varint 长+UTF-8，opt=u8 0/1+值）：
  *   Header: "LK2\0"(4) | version u16=2 | kind u8(0 Full,1 Delta) | flags u8 | frame_id u32 |
@@ -71,7 +64,7 @@ function now() {
 }
 
 // J1 opsPrep 探针：Level0 仅 detail 存在时累积粗分段/计数；Level1 深剖析由
-// globalThis.__typoraKernelV2OpsPrepDeep === true 或 detail.opsPrepDeep === true 开启。
+// globalThis.__typoraOpsPrepDeep === true 或 detail.opsPrepDeep === true 开启。
 const OP_TRACE_FIELD = {
   [OP_SET_VIEWPORT]: "opsSetViewport",
   [OP_INSERT_NODE]: "opsInsertNode",
@@ -206,7 +199,7 @@ function captureOpsPrepFrameFlags(detail) {
     bundleEncodeReuse,
     newTextBundleBuildCache,
     opsPrepDeep: !!(detail && detail.opsPrepDeep === true)
-      || !!(scope !== null && scope.__typoraKernelV2OpsPrepDeep === true),
+      || !!(scope !== null && scope.__typoraOpsPrepDeep === true),
     deckOps6Acc: null,
     deckOps6AccEligible: deckOps6 && deckOps2 && deckOps3 && deckOps4 && deckOps5
       && bundleEncodeReuse && newTextBundleBuildCache && newNodeStyleSigCache && styleSigLastHit,
@@ -217,11 +210,11 @@ function opsPrepDeepActive(detail) {
   if (!detail) return false;
   if (activeOpsPrepFlags !== null) return activeOpsPrepFlags.opsPrepDeep;
   if (detail.opsPrepDeep === true) return true;
-  return typeof globalThis !== "undefined" && globalThis.__typoraKernelV2OpsPrepDeep === true;
+  return typeof globalThis !== "undefined" && globalThis.__typoraOpsPrepDeep === true;
 }
 
 function markOpsPrepDeep(detail) {
-  if (detail && typeof globalThis !== "undefined" && globalThis.__typoraKernelV2OpsPrepDeep === true) {
+  if (detail && typeof globalThis !== "undefined" && globalThis.__typoraOpsPrepDeep === true) {
     detail.opsPrepDeep = true;
   }
 }
@@ -294,47 +287,6 @@ function makeOpsPusher(ops, detail, deep) {
   };
 }
 
-export function isKernelV2Enabled(scope = globalThis) {
-  if (scope.__typoraDisableKernelV2 === true) return false;
-  return scope.__typoraKernelV2 === true;
-}
-
-function probeForBump() {
-  if (typeof globalThis === "undefined") return null;
-  let probe = globalThis.__typoraKernelV2Probe;
-  if (!probe) return null;
-  if (probe === true) {
-    probe = { frames: 0, full: 0, delta: 0, resync: 0, protocol_error: 0, sigVisits: 0, fallbackCount: 0, decodeErrors: 0 };
-    globalThis.__typoraKernelV2Probe = probe;
-    return probe;
-  }
-  if (typeof probe === "object") {
-    if (!("frames" in probe) && !("full" in probe) && !("delta" in probe) && !("resync" in probe) && !("protocol_error" in probe)) {
-      probe.frames = 0;
-      probe.full = 0;
-      probe.delta = 0;
-      probe.resync = 0;
-      probe.protocol_error = 0;
-    }
-    if (!("sigVisits" in probe)) probe.sigVisits = 0;
-    if (!("fallbackCount" in probe)) probe.fallbackCount = 0;
-    if (!("decodeErrors" in probe)) probe.decodeErrors = 0;
-    return probe;
-  }
-  return null;
-}
-
-export function bumpKernelV2Probe(name, amount = 1) {
-  const probe = probeForBump();
-  if (!probe) return 0;
-  const next = (Number(probe[name]) || 0) + amount;
-  probe[name] = next;
-  return next;
-}
-
-function probeBump(name) {
-  bumpKernelV2Probe(name);
-}
 
 function byteWriterPreallocEnabled() {
   if (activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps6) return activeOpsPrepFlags.byteWriterPrealloc;
@@ -2913,7 +2865,7 @@ function styleEncodeCacheEnabled() {
 
 // E3：StyleRecord 编码元数据缓存（排序键/known/extras/fontMetricsId）。
 // 与 styleSignature 缓存同口径按 style 对象缓存，但编码前逐键逐值 Object.is 校验；
-// 原地 mutate（改值/增删键）会使缓存失效并重算，typed/legacy 开关仅在编码时读取。
+// 原地 mutate（改值/增删键）会使缓存失效并重算，typed 编码开关仅在编码时读取。
 const STYLE_RECORD_META = new WeakMap();
 const STYLE_RECORD_META_TRUSTED = new WeakMap();
 const STYLE_RECORD_META_BY_SIG = new Map();
@@ -3873,13 +3825,6 @@ export function createWasmKernel(api, options = {}) {
     totalTemplateStats.hits += hits;
     totalTemplateStats.misses += misses;
     totalTemplateStats.frames += 1;
-    const probe = typeof globalThis !== "undefined" ? globalThis.__typoraKernelV2Probe : null;
-    if (probe && typeof probe === "object" && (hits || misses || entries || bytes)) {
-      probe.templateHits = (Number(probe.templateHits) || 0) + hits;
-      probe.templateMisses = (Number(probe.templateMisses) || 0) + misses;
-      probe.templateEntries = entries;
-      probe.templateBytes = bytes;
-    }
   }
   const currentMetricsRev = () => {
     try {
@@ -4005,7 +3950,7 @@ export function createWasmKernel(api, options = {}) {
   function collectSubtreePaths(tree, rootPath) {
     const doomed = new Set([rootPath]);
     if (rootPath == null) return doomed;
-    // Legacy hierarchical paths can match by path prefix without parent links.
+    // 层级 path 可按前缀匹配，不依赖父链。
     for (const path of tree.pathToId.keys()) {
       if (isInSubtree(path, rootPath)) doomed.add(path);
     }
@@ -4050,7 +3995,7 @@ export function createWasmKernel(api, options = {}) {
   }
 
   // DeckOps2：同一帧多个顶层删除共享一次前缀归类与父子索引，按 topRemovals 原顺序
-  // 逐个出 op 并删除；若前一根通过父链已带走后续根（pathToId 已无该 id）则同旧路径跳过。
+  // 逐个出 op 并删除；若前一根通过父链已带走后续根（pathToId 已无该 id）则同样跳过。
   function deleteTopRemovalsBatch(tree, roots, pushOp, getRemovedMap) {
     const rootCount = roots.length;
     const prefixBuckets = new Array(rootCount);
@@ -4965,8 +4910,6 @@ export function createWasmKernel(api, options = {}) {
   }
 
   function rawStep(frameBytes, kind, detail) {
-    probeBump("frames");
-    probeBump(kind === "full" ? "full" : "delta");
     const started = detail ? now() : 0;
     const pointer = api.alloc(frameBytes.length);
     new Uint8Array(api.memory.buffer, pointer, frameBytes.length).set(frameBytes);
@@ -5025,7 +4968,7 @@ export function createWasmKernel(api, options = {}) {
   }
 
   // R5 结构化错误契约：decode/state 不变量失败经 error.kind/code/needsFullRebuild 上抛，
-  // 由调用方走 Full 重建恢复，不落入旧 JSON fallback。
+  // 由调用方走 Full 重建恢复。
   function invariantError(kind, message) {
     const error = new Error("[typora-kernel-v2] " + message);
     error.code = kind === "decode_invariant" ? "V2_DECODE_INVARIANT" : "V2_STATE_INVARIANT";
@@ -5035,21 +4978,17 @@ export function createWasmKernel(api, options = {}) {
   }
 
   // DeckOps7：build 结果直接传入，省掉每帧 runInitial/重试的闭包链与 options 对象解构。
-  function sendV2(kind, buildInitial, buildFull, detail, initialResync) {
-    if (initialResync) probeBump("resync");
+  function sendV2(kind, buildInitial, buildFull, detail) {
     const initialBuilt = buildInitial();
     const first = runStepBuilt(initialBuilt, kind, detail);
     if (!first.malformed && first.decoded.status === 0) {
       return { ok: true, frame: "initial", built: initialBuilt, decoded: first.decoded };
     }
-    if (first.malformed || (first.decoded && first.decoded.status === 2)) probeBump("protocol_error");
-    probeBump("resync");
     const retryBuilt = buildFull();
     const retry = runStepBuilt(retryBuilt, "full", detail);
     if (!retry.malformed && retry.decoded.status === 0) {
       return { ok: true, frame: "retry", built: retryBuilt, decoded: retry.decoded };
     }
-    if (retry.malformed || (retry.decoded && retry.decoded.status === 2)) probeBump("protocol_error");
     const malformed = !!(retry.malformed || first.malformed);
     const reason = retry.error || first.error;
     const status = (retry.decoded && retry.decoded.status) || (first.decoded && first.decoded.status);
@@ -5377,7 +5316,6 @@ export function createWasmKernel(api, options = {}) {
       return decodedToResponse(tree, decoded, detail);
     } catch (error) {
       if (error && error.kind === "decode_invariant") {
-        probeBump("decodeErrors");
         if (detail) detail.decodeErrors = (detail.decodeErrors || 0) + 1;
       }
       throw error;
@@ -5392,11 +5330,10 @@ export function createWasmKernel(api, options = {}) {
     const tree = treeFor(treeKey);
     const viewport = normalizeViewport(request && request.viewport);
     reconcileFullLiveNodes(tree, Array.isArray(request && request.nodes) ? request.nodes : []);
-    const initialResync = false;
     const result = sendV2("full",
       () => buildFullFrame(tree, viewport, detail),
       () => buildFullFrame(tree, viewport, detail),
-      detail, initialResync);
+      detail);
     const response = decodedToResponseTimed(tree, result.decoded, detail);
     commitFull(tree, result.built, viewport);
     return response;
@@ -5569,11 +5506,10 @@ export function createWasmKernel(api, options = {}) {
         applyDeltaToLiveNodes(tree, delta);
         reconcileFullLiveNodes(tree, [...tree.liveNodes.values()]);
       }
-      const initialResync = tree.initialized;
       const result = sendV2("full",
         () => buildFullFrame(tree, viewport, detail),
         () => buildFullFrame(tree, viewport, detail),
-        detail, initialResync);
+        detail);
       const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
       return response;
@@ -5746,7 +5682,7 @@ export function createWasmKernel(api, options = {}) {
           tree.liveNodes.set(node.path, node);
         }
       } else {
-        // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
+        // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 一致）。
         for (const node of newNodes) allocateNodeId(tree, node.path, node);
         // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
         for (const node of upserts) {
@@ -5759,7 +5695,7 @@ export function createWasmKernel(api, options = {}) {
       }
       // 增量 overlay 在 newLoop 首次 writeMeta 前恒为 null，旧 deleteMeta 清理循环为空操作，置 true 时跳过。
     } else {
-      // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 与 v1 遍历一致）。
+      // 为新节点分配 NodeId（按请求顺序，保持兄弟 tie-break 一致）。
       for (const node of newNodes) allocateNodeId(tree, node.path, node);
       // 更新 liveNodes 到当前逻辑状态；父节点可能在同一批 upsert 中。
       for (const node of upserts) {
@@ -5986,7 +5922,7 @@ export function createWasmKernel(api, options = {}) {
       if (textRegistry) {
         // Wire meta cache: reuse the previous TextId without re-encoding canonical bytes
         // when the bundle is structurally identical. With a registry we never build the
-        // legacy JSON string key (it used to be an unconditional JSON.stringify per upsert).
+        // JSON string key (avoiding an unconditional JSON.stringify per upsert).
         if (!bundleUnchanged) {
           let interned = null;
           if (existingTextCacheEntry !== null && registryFastTouch && existingTextCacheEntry.cachedResult !== null
@@ -6025,9 +5961,9 @@ export function createWasmKernel(api, options = {}) {
           }
         }
       } else if (!bundleUnchanged) {
-        const legacyBundleKey = JSON.stringify(bundle);
-        bundleKey = legacyBundleKey;
-        if (legacyBundleKey !== oldMeta.bundleKey) {
+        const bundleStringKey = JSON.stringify(bundle);
+        bundleKey = bundleStringKey;
+        if (bundleStringKey !== oldMeta.bundleKey) {
           const interned = getOrCreateTextId(tree, bundle, detail, "existing");
           bundleKey = interned.bundleKey;
           if (interned.textId !== oldMeta.bundleId) {
@@ -6090,7 +6026,7 @@ export function createWasmKernel(api, options = {}) {
       const result = sendV2("full",
         () => buildFullFrame(tree, viewport, detail),
         () => buildFullFrame(tree, viewport, detail),
-        detail, true);
+        detail);
       const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
       return response;
@@ -6167,7 +6103,7 @@ export function createWasmKernel(api, options = {}) {
 
     const result = sendV2("delta", buildDelta,
       () => buildFullFrame(tree, viewport, detail),
-      detail, false);
+      detail);
     const response = decodedToResponseTimed(tree, result.decoded, detail);
     if (result.frame === "retry") {
       commitFull(tree, result.built, viewport);
@@ -6193,7 +6129,6 @@ export function createWasmKernel(api, options = {}) {
       return layoutV2(request, detail);
     } catch (error) {
       if (error && error.needsFullRebuild === true) throw error;
-      probeBump("fallbackCount");
       if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
       logStepFailure(error);
       throw error;
@@ -6208,7 +6143,6 @@ export function createWasmKernel(api, options = {}) {
       return layoutDeltaV2(delta, detail);
     } catch (error) {
       if (error && error.needsFullRebuild === true) throw error;
-      probeBump("fallbackCount");
       if (detail) detail.fallbackCount = (detail.fallbackCount || 0) + 1;
       logStepFailure(error);
       throw error;

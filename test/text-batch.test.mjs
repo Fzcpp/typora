@@ -25,8 +25,7 @@ function freshDom() {
   globalThis.__typoraMeasureProbe = {};
   for (const key of [
     '__typoraDisableShapingCache', '__typoraDisableFontSignatureV2', '__typoraDisableProbeClassCache',
-    '__typoraDisableMeasureProbeBatch', '__typoraDisableTextBatch', '__typoraKernelV2',
-    '__typoraDisableKernelV2', '__typoraKernelV2Probe',
+    '__typoraDisableMeasureProbeBatch', '__typoraDisableTextBatch',
   ]) { try { delete globalThis[key]; } catch { /* ignore */ } }
 }
 beforeEach(() => freshDom());
@@ -238,7 +237,6 @@ test('TextBatch：无请求/全空批零调用；finalize 异常不静默填 0�
       measure: mw, textRegistry: reg, prepareStyle: cssStyleOf,
       getMetricsRev: () => m.getMetricsRev(), getViewportBits: () => viewportBitsOf(VP),
     });
-    globalThis.__typoraKernelV2 = true;
     globalThis.__typoraDisableTextBatch = disabled;
     const backend = createRustBackend({
       kernel,
@@ -265,7 +263,6 @@ test('TextBatch：无请求/全空批零调用；finalize 异常不静默填 0�
   delete globalThis.__typoraDisableTextBatch;
   const disabled = runBackend(treeB, true);
   delete globalThis.__typoraDisableTextBatch;
-  delete globalThis.__typoraKernelV2;
   assert.ok(enabled.stats.batches >= 1, '默认 observer 走 TextBatch');
   assert.ok(enabled.calls.begin >= 1);
   assert.equal(disabled.stats.batches, 0, '回退开关下不建 batch');

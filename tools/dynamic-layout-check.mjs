@@ -69,6 +69,7 @@ const scenarios = [
       { name: 'show-again', run: async ({ page }) => { await setStyle(page, '#hidden-wrap', 'display', 'block'); } }
     ],
   },
+  // 无门控恒 v2：HUD 定时器文本变更走 v2 observer delta；像素/盒对拍保持不变。
   {
     id: 'local-scope-hud',
     regions: ['#hud', '#hud-timer'],
@@ -87,7 +88,7 @@ const scenarios = [
     ],
     async verify({ page }) {
       const trace = await page.evaluate(() => Array.isArray(globalThis.__typoraLayoutTrace) ? globalThis.__typoraLayoutTrace : []);
-      return trace.some((entry) => entry && entry.local === true) ? [] : ['本地 HUD 局部布局没有命中: ' + JSON.stringify(trace)];
+      return trace.some((entry) => entry && entry.delta === true) ? [] : ['无门控恒 v2：HUD 定时器文本变更未走 v2 observer delta: ' + JSON.stringify(trace)];
     },
   },
   {

@@ -99,7 +99,6 @@ function baseControllerOptions(overrides = {}) {
     viewport: { width: 390, height: 844 },
     getRootFontSize: () => 16,
     platformName: 'web',
-    isKernelV2Enabled: () => true,
     getFontsReady: () => true,
     getPrewarmDisabled: () => false,
     getTemplateDisabled: () => false,
@@ -145,7 +144,7 @@ test('warmTemplateState 五条件/模板树构造/marks 映射/独立 warm tree_
   assert.deepEqual(calls.warm[1].templateMarks.map((m) => m.templateId), [129, 130, 131]);
 });
 
-test('warmTemplateState 跳过条件：缺模板/无 marks/禁用/非 v2/wx/视口失配', () => {
+test('warmTemplateState 跳过条件：缺模板/无 marks/禁用/wx/视口失配', () => {
   const template = makeTemplate();
   const state = { id: 'deck', viewport: [390, 844], templateId: 1, stateIndex: 0, template };
   const cases = [
@@ -154,7 +153,6 @@ test('warmTemplateState 跳过条件：缺模板/无 marks/禁用/非 v2/wx/视�
     [state, { platformName: 'wx' }, 'wx'],
     [state, { getPrewarmDisabled: () => true }, 'disabled-prewarm'],
     [state, { getTemplateDisabled: () => true }, 'disabled-template-cache'],
-    [state, { isKernelV2Enabled: () => false }, 'no-v2-kernel'],
     [{ ...state, viewport: [400, 844] }, {}, 'viewport-mismatch'],
   ];
   for (const [st, opts, reason] of cases) {
@@ -228,7 +226,7 @@ test('prewarm P3 v2：传 snapshot.template/marks，统计模板 warmed/skipped 
     ],
   };
   const measure = makeFakeMeasure();
-  const kernel = { layout() { calls.layout += 1; throw new Error('v1 P3 fallback must not run'); } };
+  const kernel = { layout() { calls.layout += 1; throw new Error('layoutWarm P3 fallback must not run'); } };
   const pc = createPrewarm({
     manifestPromise: Promise.resolve(JSON.stringify(manifest)),
     viewport: { width: 390, height: 844 }, platformName: 'web',
@@ -571,7 +569,7 @@ test('A1 变体开关：真实 manifest 323 变体展开，关闭时结果与 wa
     };
     const controller = createV2TemplateWarmController({
       measure, kernel, viewport: { width: 390, height: 844 }, getRootFontSize: () => 16, platformName: 'web',
-      isKernelV2Enabled: () => true, getFontsReady: () => true, getPrewarmDisabled: () => false,
+      getFontsReady: () => true, getPrewarmDisabled: () => false,
       getTemplateDisabled: () => false, getTextBatchDisabled: () => true, ...options,
     });
     return { res: controller.warmTemplateState(stateArg, [], stylesFor), calls };
@@ -660,7 +658,7 @@ test('完整303 快路径：变体 entries 仅改目标文本槽、跨类不串�
   };
   const controller = createV2TemplateWarmController({
     measure: makeFakeMeasure(), kernel, viewport: { width: 390, height: 844 }, getRootFontSize: () => 16, platformName: 'web',
-    isKernelV2Enabled: () => true, getFontsReady: () => true, getPrewarmDisabled: () => false,
+    getFontsReady: () => true, getPrewarmDisabled: () => false,
     getTemplateDisabled: () => false, getHudTemplateVariantsDisabled: () => false, getTextBatchDisabled: () => true,
   });
   const state = {

@@ -215,14 +215,7 @@ test('wasm-kernel 注入 TextRegistry：TextBundle 携带当前 metricsRev 并�
     captured.push(JSON.parse(JSON.stringify(bundle)));
     return original(bundle);
   };
-  const prev = {
-    v2: globalThis.__typoraKernelV2,
-    disable: globalThis.__typoraDisableKernelV2,
-    probe: globalThis.__typoraKernelV2Probe,
-  };
-  globalThis.__typoraKernelV2 = true;
-  delete globalThis.__typoraDisableKernelV2;
-  try {
+  {
     const kernel = createWasmKernel(api, { textRegistry: registry, getMetricsRev: () => 7 });
     assert.equal(kernel.kernelV2Available, true);
     const text = { tagName: '#text', tag: '#text', nodeType: 3, text: 'AB', textContent: 'AB', children: [], childNodes: [], style: {} };
@@ -239,10 +232,6 @@ test('wasm-kernel 注入 TextRegistry：TextBundle 携带当前 metricsRev 并�
     assert.ok(response && Array.isArray(response.nodes) && response.nodes.length >= 1);
     assert.ok(captured.length >= 1);
     assert.ok(captured.every((bundle) => bundle.metricsRev === 7), '空/非空 TextBundle 均带当前 metricsRev');
-  } finally {
-    if (prev.v2 === undefined) delete globalThis.__typoraKernelV2; else globalThis.__typoraKernelV2 = prev.v2;
-    if (prev.disable === undefined) delete globalThis.__typoraDisableKernelV2; else globalThis.__typoraDisableKernelV2 = prev.disable;
-    if (prev.probe === undefined) delete globalThis.__typoraKernelV2Probe; else globalThis.__typoraKernelV2Probe = prev.probe;
   }
 });
 

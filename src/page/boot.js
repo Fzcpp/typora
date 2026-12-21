@@ -6,11 +6,11 @@
  *   布局                              ← typora 的 Rust 内核（wasm）
  *   绘制                              ← typora 的 WebGL2 渲染器（src/gl/renderer.js）
  *
- * 与 v1 的 canvas2d 宿主不同：这里没有离屏 2D 画布，UI 直接由 GL2 画到屏幕画布上；
+ * 与 canvas2d 宿主不同：这里没有离屏 2D 画布，UI 直接由 GL2 画到屏幕画布上；
  * 游戏自己的 <canvas>（three 的 #stage）每帧当纹理叠进去。
  */
 import { createRustBackend } from "../layout/rust-backend.js";
-import { createWasmKernel, isKernelV2Enabled } from "../layout/wasm-kernel.js";
+import { createWasmKernel } from "../layout/wasm-kernel.js";
 import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from "../layout/text-registry.js";
 import { createTextBatchScheduler } from "../layout/text-batch.js";
 import { createTextMeasure } from "../text/measure.js";
@@ -268,7 +268,6 @@ export function createV2TemplateWarmController(options = {}) {
   const viewport = options.viewport || { width: 0, height: 0 };
   const getRootFontSize = typeof options.getRootFontSize === "function" ? options.getRootFontSize : () => 16;
   const platformName = String(options.platformName || "web");
-  const checkKernelV2 = typeof options.isKernelV2Enabled === "function" ? options.isKernelV2Enabled : () => isKernelV2Enabled();
   const getFontsReady = typeof options.getFontsReady === "function" ? options.getFontsReady : () => {
     try {
       const fonts = typeof document !== "undefined" && document.fonts ? document.fonts : null;
@@ -382,7 +381,7 @@ export function createV2TemplateWarmController(options = {}) {
     if (platformName === "wx") return makeDoneCursor({ ok: false, skipped: "wx" });
     if (getPrewarmDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-prewarm" });
     if (getTemplateDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-template-cache" });
-    if (!kernel || !checkKernelV2() || kernel.kernelV2Available !== true || typeof kernel.warmTemplateFrame !== "function") {
+    if (!kernel || kernel.kernelV2Available !== true || typeof kernel.warmTemplateFrame !== "function") {
       return makeDoneCursor({ ok: false, skipped: "no-v2-kernel" });
     }
     const template = state.template;
@@ -990,7 +989,7 @@ export async function startTypora(options = {}) {
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
   const instance = await wasmInstancePromise;
   const api = instance.exports;
-  // B18 Step2a：唯一 wasm ABI 边界迁到 layout/wasm-kernel.js（v1 JSON 回退 / v2 LK2 开关、FrameId、自愈与探针都在此层）。
+  // B18 Step2a：唯一 wasm ABI 边界在 layout/wasm-kernel.js（v2 LK2 帧、FrameId 与自愈都在此层）。
   // B18 Step2c C1：构造顺序 measure → textRegistry → kernel，共享内容寻址 TextId 与 metricsRev。
   const measure = createTextMeasure({ domProbes: platform.name !== 'wx' });
   const textRegistry = createTextRegistry({ viewportBits: viewportBitsOf(viewport) });
@@ -1239,16 +1238,15 @@ export async function startTypora(options = {}) {
     return near(box.x, expected.x) && near(box.y, expected.y)
       && near(box.w, expected.w) && near(box.h, expected.h);
   };
-  const observerV2Active = () => isKernelV2Enabled()
-    && kernel.kernelV2Available === true
-    && !!compat.TreeMutationObserver
-    && typeof compat.TreeMutationObserver.takeInvalidations === 'function';
+  const observerActive = () => !!(kernel && kernel.kernelV2Available === true
+    && compat.TreeMutationObserver
+    && typeof compat.TreeMutationObserver.takeInvalidations === 'function');
   const pendingObserverInvalidations = () => {
-    if (!observerV2Active()) return 0;
+    if (!observerActive()) return 0;
     const observer = compat.TreeMutationObserver;
     return typeof observer.pendingCount === 'function' ? observer.pendingCount(root) : 0;
   };
-  const pendingV2MetricsRemeasure = () => observerV2Active() && v2MetricsRevision.pendingFullRemeasure === true;
+  const pendingV2MetricsRemeasure = () => observerActive() && v2MetricsRevision.pendingFullRemeasure === true;
   // Active-C：从本帧 structure 失效记录定位显式结构父集与其唯一 absolute/fixed 容器 scope；
   // 仅作为新事务分支候选，scene 侧全部条件不满足时仍回退既有 detached 守卫。
   const deriveHandCompositeCandidate = (records) => {
@@ -1310,10 +1308,9 @@ export async function startTypora(options = {}) {
       lastLayoutKind = 'full-forced';
       lastLayoutWho = layoutLabel(root);
       lastLayoutSources = '';
-    } else if (observerV2Active()) {
+    } else if (observerActive()) {
       // L2a: one tree_key session; the observer batch drives the delta op stream.
-      // R1：先用与 v1 scoped 相同的 layoutPlan 求外围 scope；开关关闭或 plan 不可局部化时
-      // scopes=null，scene 仍走现状 fullCollect。
+      // R1：先用 layoutPlan 求外围 scope；plan 不可局部化时 scopes=null，scene 仍走现状 fullCollect。
       let deltaScopes = null;
       const pendingInv = compat.TreeMutationObserver && typeof compat.TreeMutationObserver.peekInvalidations === "function"
         ? compat.TreeMutationObserver.peekInvalidations(root) : null;
@@ -1503,7 +1500,7 @@ export async function startTypora(options = {}) {
 
   // B18 Step2b L2b S4：v2 开启时给 prewarm 注入 L2b v2Adapter（onTextMetric + 可替换的 Step2c 模板 warm 钩子）。
   // 主线 L2a 的 TextRegistry.preload / TextBatch 与 Step2c TemplateCache 仍为协议预留（实现按 Chief 挂起），
-  // 因此默认 adapter 只收拢 P1 的字体签名/度量记录并在 kernel 无 warmTemplateState 时保留 v1 P3 热身。
+  // 因此默认 adapter 只收拢 P1 的字体签名/度量记录并在 kernel 无 warmTemplateState 时保留 P3 热身。
   const createBootV2PrewarmAdapter = () => {
     const preloaded = new Map();
     let metricsSeen = 0;
@@ -1516,11 +1513,10 @@ export async function startTypora(options = {}) {
       viewport,
       getRootFontSize: () => rootFontSizePx(),
       platformName: platform.name,
-      isKernelV2Enabled: () => isKernelV2Enabled(),
     });
 
     return {
-      enabled: isKernelV2Enabled() && kernel.kernelV2Available === true,
+      enabled: !!(kernel && kernel.kernelV2Available === true),
       measure,
       registry: textRegistry,
       textBatch,
@@ -1564,11 +1560,9 @@ export async function startTypora(options = {}) {
       get preloadRejected() { return preloadRejected; },
     };
   };
-  const v2PrewarmAdapter = isKernelV2Enabled()
-    ? (globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
-      ? globalThis.__typoraV2Adapter
-      : createBootV2PrewarmAdapter())
-    : undefined;
+  const v2PrewarmAdapter = globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
+    ? globalThis.__typoraV2Adapter
+    : createBootV2PrewarmAdapter();
   let prewarmController = null;
   if (globalThis.__typoraDisablePrewarm === true) {
     globalThis.__typoraPrewarmState = {
