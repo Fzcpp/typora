@@ -1,0 +1,11 @@
+/* #181 SDF bucket 复用守卫（回填空号）：默认 RAS=2/BUCKETS=4 才允许 bucket 2/3 复用 0/1（差 1 设备像素平移）；
+   本例用大/中/小字号与亚像素偏移行覆盖四桶墨迹，任何一桶错位/漏栅都会在 paint/ink-mass 上显形。
+   非默认参数（RAS!=2 或 range 偏大使 pad 不足）必须走直接光栅——此路在 glyphs.js 的 sdfShiftReuseSafe 守卫，
+   代码面由 test/glyph-sdf.test.mjs 的 P99-Render B 用例锁（fillCalls 减半 + 开关回退），本夹具只考默认档像素等价。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/24px Arial, sans-serif; }
+.stage { width: 640px; }
+.row { box-sizing: border-box; width: 640px; margin: 0 0 12px; padding: 8px 12px; background: #111827; white-space: nowrap; }
+.big { font: 700 44px/56px Arial, sans-serif; }
+.mid { font: 700 30px/42px Arial, sans-serif; }
+.small { font: 400 16px/24px Arial, sans-serif; }
+.sub { font: 700 28px/40px Arial, sans-serif; }

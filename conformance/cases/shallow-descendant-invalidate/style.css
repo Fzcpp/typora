@@ -1,0 +1,13 @@
+/* #184 shallow 祖先短路后代失效：祖先签名命中时浅构建只回自身 entry、不下探后代；
+   若实际后代已变而浅层误判命中，后代几何会冻结在旧值——本例让后代自身变化（加 class 改宽高/文本），断言后果代盒与文本都跟新。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/26px Arial, sans-serif; }
+.wrap { width: 520px; background: #111827; padding: 12px; }
+.mid { background: #16202b; padding: 10px; }
+.leaf { background: #1d2f45; margin: 0 0 10px; padding: 8px 10px; }
+.leaf.wide { width: 360px; background: #2d6cdf; }
+.leaf.tall { min-height: 72px; background: #2fbf71; color: #0b0f14; }
+.sib { background: #232323; padding: 8px 10px; }
+.cells { display: flex; gap: 4px; margin-top: 12px; }
+.cell { width: 100px; height: 120px; display: flex; align-items: flex-start; justify-content: center; padding-top: 10px; box-sizing: border-box; color: #0b0f14; font: 700 26px/1 monospace; }
+.cell.ok { background: #2fbf71; }
+.cell.bad { background: #e04343; }
