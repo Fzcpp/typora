@@ -43,6 +43,10 @@ pub const WASM_BODY5_FAST: bool = true;
 /// 置 false 重建恢复 54ef689 基线路径；固定帧 payload/stats 须逐字节一致。
 pub const WASM_BODY6_FAST: bool = true;
 
+/// WasmBody7：deck/battle 布局容器（touched/lines_of）快路径与网格临时分配裁剪（独立编译期回退开关）。
+/// 置 false 重建恢复 9bf6538 基线路径；固定帧 payload/stats 须逐字节一致。
+pub const WASM_BODY7_FAST: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
@@ -240,6 +244,83 @@ pub(crate) trait LayoutSource<'a>: Copy {
     fn fixed_slots(&self) -> Option<&'a [usize]> { None }
 }
 
+/// WasmBody7：行盒暂存容器。B7 用 slot 直存避免每节点 HashMap 哈希；回退档保持基线 HashMap。
+struct LinesOf {
+    map: HashMap<usize, Vec<LineBox>>,
+    slots: Vec<Option<Vec<LineBox>>>,
+    count: usize,
+}
+
+impl LinesOf {
+    #[inline]
+    fn new(slot_count: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            slots: if crate::layout::WASM_BODY7_FAST { vec![None; slot_count] } else { Vec::new() },
+            count: 0,
+        }
+    }
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Vec<LineBox>> {
+        if crate::layout::WASM_BODY7_FAST {
+            self.slots.get(index).and_then(|slot| slot.as_ref())
+        } else {
+            self.map.get(&index)
+        }
+    }
+    #[inline]
+    fn get_mut(&mut self, index: usize) -> Option<&mut Vec<LineBox>> {
+        if crate::layout::WASM_BODY7_FAST {
+            self.slots.get_mut(index).and_then(|slot| slot.as_mut())
+        } else {
+            self.map.get_mut(&index)
+        }
+    }
+    #[inline]
+    fn insert(&mut self, index: usize, lines: Vec<LineBox>) {
+        if crate::layout::WASM_BODY7_FAST {
+            if let Some(slot) = self.slots.get_mut(index) {
+                if slot.is_none() { self.count += 1; }
+                *slot = Some(lines);
+            }
+        } else {
+            self.map.insert(index, lines);
+        }
+    }
+    #[inline]
+    fn append(&mut self, index: usize, lines: Vec<LineBox>) {
+        if crate::layout::WASM_BODY7_FAST {
+            if let Some(slot) = self.slots.get_mut(index) {
+                if slot.is_none() {
+                    self.count += 1;
+                    *slot = Some(Vec::new());
+                }
+                if let Some(entry) = slot.as_mut() { entry.extend(lines); }
+            }
+        } else {
+            self.map.entry(index).or_default().extend(lines);
+        }
+    }
+    #[inline]
+    fn remove(&mut self, index: usize) -> Option<Vec<LineBox>> {
+        if crate::layout::WASM_BODY7_FAST {
+            if let Some(slot) = self.slots.get_mut(index) {
+                let old = slot.take();
+                if old.is_some() { self.count -= 1; }
+                old
+            } else {
+                None
+            }
+        } else {
+            self.map.remove(&index)
+        }
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        if crate::layout::WASM_BODY7_FAST { self.count == 0 } else { self.map.is_empty() }
+    }
+}
+
 struct Engine<'a, S: LayoutSource<'a>> {
     nodes: S,
     styles: &'a [CompiledStyle],
@@ -249,7 +330,7 @@ struct Engine<'a, S: LayoutSource<'a>> {
     effective_fonts: Vec<Option<f32>>,
     out: Vec<Option<BoxRecord>>,
     /// 行内流排出来的文字行：`record` 的时候并进 BoxRecord。
-    lines_of: HashMap<usize, Vec<LineBox>>,
+    lines_of: LinesOf,
     /// 祖先网格的已定尺寸轨道与命名线（栈）：subgrid 子容器从这里切片。
     grid_parents: Vec<GridInfo>,
     /// subgrid 子项的格子起源：节点下标 → (列线, 行线, 列跨, 行跨)，在父格定型时写入。
@@ -413,7 +494,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
         padding_boxes: vec![None; slot_count],
         effective_fonts: vec![None; slot_count],
         out: vec![None; slot_count],
-        lines_of: HashMap::new(),
+        lines_of: LinesOf::new(slot_count),
         grid_parents: Vec::new(),
         subgrid_origins: HashMap::new(),
         out_of_flow_cache: HashMap::new(),

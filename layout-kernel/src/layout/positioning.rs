@@ -26,7 +26,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     line.baseline += dy;
                 }
             }
-            if let Some(lines) = self.lines_of.get_mut(&node) {
+            if let Some(lines) = self.lines_of.get_mut(node) {
                 for line in lines.iter_mut() {
                     line.x += dx;
                     line.baseline += dy;

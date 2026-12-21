@@ -84,7 +84,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let mut units: Vec<Unit> = Vec::new();
         if inline_content {
-            if let Some(lines) = self.lines_of.get(&index).cloned() {
+            if let Some(lines) = self.lines_of.get(index).cloned() {
                 // 行顶按基线间距累计（首行高 = 行距，而非到首个中点的距离——首行基线偏移
                 // 不等于半行距时中点法会高估首行、污染平衡目标）。
                 let base0 = lines.first().map(|l| l.baseline).unwrap_or(cy);
@@ -186,7 +186,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         line.baseline += dy;
                     }
                 }
-                if let Some(lines) = engine.lines_of.get_mut(&node) {
+                if let Some(lines) = engine.lines_of.get_mut(node) {
                     for line in lines.iter_mut() {
                         line.x += dx;
                         line.baseline += dy;
@@ -195,7 +195,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         };
         if inline_content {
-            if let Some(lines) = self.lines_of.get_mut(&index) {
+            if let Some(lines) = self.lines_of.get_mut(index) {
                 for (i, line) in lines.iter_mut().enumerate() {
                     if let Some(&(dx, dy)) = shifts.get(i) {
                         line.x += dx;

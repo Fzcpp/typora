@@ -194,6 +194,7 @@ enum LiveProbePrep {
 pub struct LayoutCache {
     pub(super) dirty: HashSet<usize>,
     touched: HashSet<usize>,
+    touched_vec: Vec<usize>,
     entries: HashMap<usize, Vec<CachedSubtree>>,
     /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位只规范一次。
     canon_cache: HashMap<usize, CanonCacheEntry>,
@@ -234,7 +235,8 @@ impl LayoutCache {
         );
         Self {
             dirty,
-            touched: if crate::layout::WASM_BODY2_FAST { HashSet::with_capacity(touched_capacity) } else { HashSet::new() },
+            touched: if crate::layout::WASM_BODY2_FAST && !crate::layout::WASM_BODY7_FAST { HashSet::with_capacity(touched_capacity) } else { HashSet::new() },
+            touched_vec: if crate::layout::WASM_BODY7_FAST { Vec::with_capacity(touched_capacity.max(64)) } else { Vec::new() },
             entries, canon_cache: HashMap::new(), fresh_slots: Vec::new(), hits: 0, misses: 0,
             reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
             measure_abs_skip,
@@ -249,10 +251,14 @@ impl LayoutCache {
     }
 
     pub(super) fn mark_touched(&mut self, index: usize) {
-        self.touched.insert(index);
+        if crate::layout::WASM_BODY7_FAST {
+            self.touched_vec.push(index);
+        } else {
+            self.touched.insert(index);
+        }
     }
 
-    pub fn into_parts(mut self) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, HashSet<usize>, HashSet<usize>) {
+    pub fn into_parts(mut self) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, Vec<usize>, HashSet<usize>) {
         if crate::layout::WASM_BODY4_FAST {
             let fresh_slots = std::mem::take(&mut self.fresh_slots);
             if crate::layout::WASM_BODY5_FAST && fresh_slots.len() * 2 >= self.entries.len() {
@@ -284,7 +290,8 @@ impl LayoutCache {
             }
         }
         // W3：把本帧 dirty 集合一并交还调用方（用于构建输出候选后 clear 回填复用容量）。
-        (self.entries, self.hits, self.misses, self.reflow_nodes, self.touched, self.dirty)
+        let touched = if crate::layout::WASM_BODY7_FAST { self.touched_vec } else { self.touched.into_iter().collect() };
+        (self.entries, self.hits, self.misses, self.reflow_nodes, touched, self.dirty)
     }
 
     pub fn entry_count(&self) -> usize { self.entries.len() }
@@ -714,7 +721,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 };
                 self.lines_of.insert(index, lines);
             } else if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
-                self.lines_of.remove(&index);
+                self.lines_of.remove(index);
             }
             self.padding_boxes[index] = if node.has_padding {
                 Some(if add {
@@ -777,12 +784,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 };
                 self.out[index] = Some(BoxRecord { rect, content, lines });
                 if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
-                    self.lines_of.remove(&index);
+                    self.lines_of.remove(index);
                 }
             } else {
                 self.out[index] = None;
                 if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
-                    self.lines_of.remove(&index);
+                    self.lines_of.remove(index);
                 }
             }
             self.padding_boxes[index] = if node.has_padding {
@@ -999,7 +1006,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
             if !self.lines_of.is_empty() {
-                if let Some(lines) = self.lines_of.get(&current) {
+                if let Some(lines) = self.lines_of.get(current) {
                     node.has_lines_map = true;
                     if !crate::layout::WASM_BODY5_FAST || !lines.is_empty() {
                         node.lines_map = lines.iter().map(|line| CachedLine {

@@ -285,7 +285,10 @@ pub(super) fn parse_named_tracks_b6(text: &str, available: f32, font: f32, gap: 
     let mut tracks: Vec<TrackSpec> = Vec::new();
     let mut lines: Vec<Vec<String>> = vec![Vec::new()];
     let trimmed = text.trim();
-    if trimmed.is_empty() { return (tracks, lines); }
+    if trimmed.is_empty() {
+        if crate::layout::WASM_BODY7_FAST { return (tracks, Vec::new()); }
+        return (tracks, lines);
+    }
     for token in split_track_tokens_b6(trimmed) {
         if token.starts_with('[') && token.ends_with(']') {
             let names = token[1..token.len() - 1].split_whitespace().map(|s| s.to_string());
@@ -692,7 +695,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let areas = parse_areas(areas_raw);
         add_area_names(&mut col_lines, &areas, false);
         add_area_names(&mut row_lines, &areas, true);
-        let mut cells: Vec<Cell> = Vec::new();
+        let mut cells: Vec<Cell> = if crate::layout::WASM_BODY7_FAST { Vec::with_capacity(self.nodes.children(index).len() + 1) } else { Vec::new() };
         for kid in self.kids_of(index).iter().copied() {
             let kid_style = self.style_of(kid);
             if if crate::layout::WASM_BODY6_FAST { kid_style.is_display_none() || kid_style.is_out_of_flow() } else { self.is_display_none(kid) || self.is_out_of_flow(kid) } {
@@ -1029,11 +1032,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 把本层网格信息压栈，供 subgrid 子容器切片（列尺寸此刻已定；行尺寸先给固定值，
         // 定尺寸结束后在 place_grid 前刷新为最终值）。
         let grid_depth = self.grid_parents.len();
+        let grid_col_lines = if crate::layout::WASM_BODY7_FAST { std::mem::take(&mut col_lines) } else { col_lines.clone() };
+        let grid_row_lines = if crate::layout::WASM_BODY7_FAST { std::mem::take(&mut row_lines) } else { row_lines.clone() };
         self.grid_parents.push(GridInfo {
             col_sizes: column_sizes[..columns.len().min(column_sizes.len())].to_vec(),
             row_sizes: rows.iter().map(|spec| match spec { TrackSpec::Fixed(v) => *v, _ => 0.0 }).collect(),
-            col_lines: col_lines.clone(),
-            row_lines: row_lines.clone(),
+            col_lines: grid_col_lines,
+            row_lines: grid_row_lines,
         });
 
         // 行高：模板固定值 + 其余按内容（显式高度或量一次）。

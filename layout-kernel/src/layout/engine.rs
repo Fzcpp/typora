@@ -189,7 +189,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     pub(super) fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
-        let lines = self.lines_of.remove(&index).unwrap_or_default();
+        let lines = self.lines_of.remove(index).unwrap_or_default();
         self.out[index] = Some(BoxRecord { rect, content, lines });
         self.mark_touched(index);
     }
