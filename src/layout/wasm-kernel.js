@@ -118,6 +118,8 @@ const ACC_STYLE_OP_CHECKS = 22;
 const ACC_STYLE_OP_ADDED = 23;
 const ACC_TEXT_OP_CHECKS = 24;
 const ACC_TEXT_OP_ADDED = 25;
+// DeckOps7：小于该 upsert 数的帧跳过帧级累加器与帧尾回写，直接走 detail 计数路径。
+const DECK_OPS7_ACC_MIN_UPSERTS = 8;
 
 function flushDeckOps6Acc(acc, detail) {
   if (!detail || acc === null) return;
@@ -177,30 +179,34 @@ function flushDeckOps6Acc(acc, detail) {
 
 function captureOpsPrepFrameFlags(detail) {
   const scope = typeof globalThis !== "undefined" ? globalThis : null;
-  const disabled = (name) => scope !== null && scope[name] === true;
-  const bundleEncodeReuse = !disabled("__typoraDisableBundleEncodeReuse");
-  const deckOps2 = !disabled("__typoraDisableDeckOps2");
-  const deckOps3 = !disabled("__typoraDisableDeckOps3");
-  const deckOps4 = !disabled("__typoraDisableDeckOps4");
-  const deckOps5 = !disabled("__typoraDisableDeckOps5");
-  const deckOps6 = !disabled("__typoraDisableDeckOps6");
-  const newNodeStyleSigCache = !disabled("__typoraDisableNewNodeStyleSigCache");
-  const styleSigLastHit = !disabled("__typoraDisableStyleSigLastHit");
-  const newTextBundleBuildCache = bundleEncodeReuse && !disabled("__typoraDisableNewTextBundleBuildCache");
+  // DeckOps7：静态属性读取替代动态键查找闭包，避免 Chrome Window named-property 慢路径与每帧闭包分配。
+  const bundleEncodeReuse = !(scope !== null && scope.__typoraDisableBundleEncodeReuse === true);
+  const deckOps2 = !(scope !== null && scope.__typoraDisableDeckOps2 === true);
+  const deckOps3 = !(scope !== null && scope.__typoraDisableDeckOps3 === true);
+  const deckOps4 = !(scope !== null && scope.__typoraDisableDeckOps4 === true);
+  const deckOps5 = !(scope !== null && scope.__typoraDisableDeckOps5 === true);
+  const deckOps6 = !(scope !== null && scope.__typoraDisableDeckOps6 === true);
+  const deckOps7 = !(scope !== null && scope.__typoraDisableDeckOps7 === true);
+  const newNodeStyleSigCache = !(scope !== null && scope.__typoraDisableNewNodeStyleSigCache === true);
+  const styleSigLastHit = !(scope !== null && scope.__typoraDisableStyleSigLastHit === true);
+  const newTextBundleBuildCache = bundleEncodeReuse
+    && !(scope !== null && scope.__typoraDisableNewTextBundleBuildCache === true);
   return {
     deckOps2,
     deckOps3,
     deckOps4,
     deckOps5,
     deckOps6,
-    byteWriterFastPath: !disabled("__typoraDisableByteWriterFastPath"),
-    byteWriterPrealloc: !disabled("__typoraDisableByteWriterPrealloc"),
+    deckOps7,
+    byteWriterFastPath: !(scope !== null && scope.__typoraDisableByteWriterFastPath === true),
+    byteWriterPrealloc: !(scope !== null && scope.__typoraDisableByteWriterPrealloc === true),
     newNodeStyleSigCache,
     styleSigLastHit,
     styleSigFast: deckOps2 && deckOps4 && styleSigLastHit,
     bundleEncodeReuse,
     newTextBundleBuildCache,
-    opsPrepDeep: !!(detail && detail.opsPrepDeep === true) || disabled("__typoraKernelV2OpsPrepDeep"),
+    opsPrepDeep: !!(detail && detail.opsPrepDeep === true)
+      || !!(scope !== null && scope.__typoraKernelV2OpsPrepDeep === true),
     deckOps6Acc: null,
     deckOps6AccEligible: deckOps6 && deckOps2 && deckOps3 && deckOps4 && deckOps5
       && bundleEncodeReuse && newTextBundleBuildCache && newNodeStyleSigCache && styleSigLastHit,
@@ -666,6 +672,8 @@ class ByteReader {
     this.data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     this.pos = 0;
     this.view = new DataView(this.data.buffer, this.data.byteOffset, this.data.byteLength);
+    this.deck7BoxesSorted = true;
+    this.deck7LinesSorted = true;
   }
   remaining() {
     return this.data.length - this.pos;
@@ -3678,7 +3686,10 @@ function decodeOutputBoxesDeckOps6(r, full) {
     if ((byte & 0x80) === 0) break;
   }
   if (boxCount > 1000000) throw new Error("box count too large");
-  const boxes = new Array(boxCount);
+  // DeckOps7：push 保持 PACKED 数组，顺带记录 NodeId 严格升序供物化阶段免预扫描。
+  const boxes = [];
+  let boxesSorted = true;
+  let previousBoxId = -1;
   const view = r.view;
   for (let boxIndex = 0; boxIndex < boxCount; boxIndex += 1) {
     let id = 0;
@@ -3690,6 +3701,8 @@ function decodeOutputBoxesDeckOps6(r, full) {
       id += (byte & 0x7F) * DECK6_VARINT_MULT[index];
       if ((byte & 0x80) === 0) break;
     }
+    if (id <= previousBoxId) boxesSorted = false;
+    previousBoxId = id;
     if (pos >= len) throw new Error("truncated");
     const boxFlags = data[pos++];
     if (boxFlags & ~3) throw new Error("bad box flags");
@@ -3698,9 +3711,10 @@ function decodeOutputBoxesDeckOps6(r, full) {
     const rect = [view.getFloat32(pos, true), view.getFloat32(pos + 4, true), view.getFloat32(pos + 8, true), view.getFloat32(pos + 12, true)];
     const content = [view.getFloat32(pos + 16, true), view.getFloat32(pos + 20, true), view.getFloat32(pos + 24, true), view.getFloat32(pos + 28, true)];
     pos += 32;
-    boxes[boxIndex] = { id, flags: boxFlags, rect, content };
+    boxes.push({ id, flags: boxFlags, rect, content });
   }
   r.pos = pos;
+  r.deck7BoxesSorted = boxesSorted;
   return boxes;
 }
 
@@ -3719,7 +3733,9 @@ function decodeOutputLinesDeckOps6(r) {
     if ((byte & 0x80) === 0) break;
   }
   if (lineCount > 1000000) throw new Error("line entry count too large");
-  const lines = new Array(lineCount);
+  const lines = [];
+  let linesSorted = true;
+  let previousLineId = -1;
   for (let lineIndex = 0; lineIndex < lineCount; lineIndex += 1) {
     let id = 0;
     for (let index = 0; ; index += 1) {
@@ -3730,6 +3746,8 @@ function decodeOutputLinesDeckOps6(r) {
       id += (byte & 0x7F) * DECK6_VARINT_MULT[index];
       if ((byte & 0x80) === 0) break;
     }
+    if (id <= previousLineId) linesSorted = false;
+    previousLineId = id;
     if (pos + 4 > len) throw new Error("truncated");
     const rev = (data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)) >>> 0;
     pos += 4;
@@ -3743,7 +3761,7 @@ function decodeOutputLinesDeckOps6(r) {
       if ((byte & 0x80) === 0) break;
     }
     if (count > 1000000) throw new Error("line count too large");
-    const items = new Array(count);
+    const items = [];
     for (let item = 0; item < count; item += 1) {
       let start = 0;
       for (let index = 0; ; index += 1) {
@@ -3768,11 +3786,12 @@ function decodeOutputLinesDeckOps6(r) {
       const width = view.getFloat32(pos + 4, true);
       const baseline = view.getFloat32(pos + 8, true);
       pos += 12;
-      items[item] = { start, end, x, width, baseline };
+      items.push({ start, end, x, width, baseline });
     }
-    lines[lineIndex] = { id, rev, lines: items };
+    lines.push({ id, rev, lines: items });
   }
   r.pos = pos;
+  r.deck7LinesSorted = linesSorted;
   return lines;
 }
 
@@ -3814,7 +3833,11 @@ function decodeOutputFrame(bytes) {
     lines = ops6 ? decodeOutputLinesDeckOps6(r) : decodeOutputLines(r);
   }
   if (r.remaining() !== 0) throw new Error("trailing output bytes");
-  return { status, frameId, flags, stats, boxes, lines, removedIds };
+  return {
+    status, frameId, flags, stats, boxes, lines, removedIds,
+    boxesSorted: ops6 && r.deck7BoxesSorted === true,
+    linesSorted: ops6 && r.deck7LinesSorted === true,
+  };
 }
 
 export function createWasmKernel(api, options = {}) {
@@ -4362,6 +4385,33 @@ export function createWasmKernel(api, options = {}) {
       tree.textById.set(id, bundle);
     }
     return { textId: id, bundleKey: key, bytes: null };
+  }
+
+  // DeckOps7：existing 变更文本 level0 直通 intern（跳过 simple/normalized 缓存查找与插入）；
+  // 独立函数避免 layoutDeltaV2 内联体积膨胀影响 NewLoop 等热路径的 V8 优化决策。
+  function internExistingTextDeckOps7(tree, bundle, detail, acc) {
+    const registryInterned = textRegistry.internBundle(bundle, PRE_NORMALIZED_BUNDLE_TRUST_OPTIONS_DECK3);
+    const fastId = registryInterned && Number.isInteger(registryInterned.textId) ? registryInterned.textId : 0;
+    if (fastId <= 0) throw new Error("[typora-kernel-v2] text registry returned invalid text id");
+    const fastKey = registryInterned && registryInterned.key != null
+      ? registryInterned.key
+      : (registryInterned && registryInterned.canonicalBytes ? String(registryInterned.canonicalBytes.length) : JSON.stringify(bundle));
+    const fastBytes = registryInterned && registryInterned.canonicalBytes instanceof Uint8Array ? registryInterned.canonicalBytes : null;
+    tree.textById.set(fastId, bundle);
+    if (detail) {
+      if (acc !== null) {
+        acc[ACC_INTERN_CALLS] += 1;
+        if (registryInterned && registryInterned.created === true) acc[ACC_INTERN_CREATED] += 1;
+        if (fastBytes) acc[ACC_INTERN_TOTAL_BYTES] += fastBytes.byteLength;
+        if (typeof fastKey === "string") acc[ACC_INTERN_KEY_CHARS] += fastKey.length;
+      } else {
+        detail.internCalls = (detail.internCalls || 0) + 1;
+        if (registryInterned && registryInterned.created === true) detail.internCreated = (detail.internCreated || 0) + 1;
+        if (fastBytes) detail.internTotalBytes = (detail.internTotalBytes || 0) + fastBytes.byteLength;
+        if (typeof fastKey === "string") detail.internKeyChars = (detail.internKeyChars || 0) + fastKey.length;
+      }
+    }
+    return { textId: fastId, bundleKey: fastKey, bytes: fastBytes };
   }
 
   function resolveInlineId(tree, path) {
@@ -4935,8 +4985,7 @@ export function createWasmKernel(api, options = {}) {
     return output;
   }
 
-  function runStep(build, kind, detail) {
-    const built = build();
+  function runStepBuilt(built, kind, detail) {
     const output = rawStep(built.bytes, kind, detail);
     const started = detail ? now() : 0;
     try {
@@ -4985,26 +5034,20 @@ export function createWasmKernel(api, options = {}) {
     return error;
   }
 
-  function sendV2(tree, options) {
-    const { kind, buildInitial, buildFull, detail, initialResync } = options;
+  // DeckOps7：build 结果直接传入，省掉每帧 runInitial/重试的闭包链与 options 对象解构。
+  function sendV2(kind, buildInitial, buildFull, detail, initialResync) {
     if (initialResync) probeBump("resync");
-    let built = null;
-    const runInitial = () => runStep(() => {
-      built = buildInitial();
-      return built;
-    }, kind, detail);
-    let first = runInitial();
+    const initialBuilt = buildInitial();
+    const first = runStepBuilt(initialBuilt, kind, detail);
     if (!first.malformed && first.decoded.status === 0) {
-      return { ok: true, frame: "initial", built, decoded: first.decoded };
+      return { ok: true, frame: "initial", built: initialBuilt, decoded: first.decoded };
     }
     if (first.malformed || (first.decoded && first.decoded.status === 2)) probeBump("protocol_error");
     probeBump("resync");
-    const retry = runStep(() => {
-      built = buildFull();
-      return built;
-    }, "full", detail);
+    const retryBuilt = buildFull();
+    const retry = runStepBuilt(retryBuilt, "full", detail);
     if (!retry.malformed && retry.decoded.status === 0) {
-      return { ok: true, frame: "retry", built, decoded: retry.decoded };
+      return { ok: true, frame: "retry", built: retryBuilt, decoded: retry.decoded };
     }
     if (retry.malformed || (retry.decoded && retry.decoded.status === 2)) probeBump("protocol_error");
     const malformed = !!(retry.malformed || first.malformed);
@@ -5039,18 +5082,33 @@ export function createWasmKernel(api, options = {}) {
   function decodedToResponseDeltaDeckOps6(tree, decoded, detail) {
     const boxes = decoded.boxes;
     const lines = decoded.lines;
-    for (let index = 1; index < boxes.length; index += 1) {
-      if (boxes[index].id <= boxes[index - 1].id) return null;
+    const frameFlags = activeOpsPrepFlags;
+    if (frameFlags !== null && frameFlags.deckOps7) {
+      // DeckOps7：解码时已记录严格升序标志，免二次预扫描；异常顺序回退基线路径。
+      if (decoded.boxesSorted !== true || decoded.linesSorted !== true) return null;
+    } else {
+      for (let index = 1; index < boxes.length; index += 1) {
+        if (boxes[index].id <= boxes[index - 1].id) return null;
+      }
+      for (let index = 1; index < lines.length; index += 1) {
+        if (lines[index].id <= lines[index - 1].id) return null;
+      }
     }
-    for (let index = 1; index < lines.length; index += 1) {
-      if (lines[index].id <= lines[index - 1].id) return null;
-    }
+    const idToPath = tree.idToPath;
+    const liveNodes = tree.liveNodes;
+    const boxStates = tree.boxStates;
+    const lastLineRevs = tree.lastLineRevs;
+    const lastLines = tree.lastLines;
     const removedKeyById = tree.removedKeyById || null;
     const removed = [];
-    for (const id of decoded.removedIds || []) {
-      tree.boxStates.delete(id);
-      const key = removedKeyById ? removedKeyById.get(id) : undefined;
-      if (key !== undefined) removed.push(key);
+    const removedIds = decoded.removedIds;
+    if (removedIds) {
+      for (let index = 0; index < removedIds.length; index += 1) {
+        const id = removedIds[index];
+        boxStates.delete(id);
+        const key = removedKeyById ? removedKeyById.get(id) : undefined;
+        if (key !== undefined) removed.push(key);
+      }
     }
     const boxesCount = boxes.length;
     const linesCount = lines.length;
@@ -5066,25 +5124,25 @@ export function createWasmKernel(api, options = {}) {
       if (boxId === lineId) {
         const box = boxes[boxIndex++];
         const entry = lines[lineIndex++];
-        const key = tree.idToPath.get(box.id);
-        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        const key = idToPath.get(box.id);
+        const live = key === undefined ? undefined : liveNodes.get(key);
         if (live === undefined) {
           throw invariantError("decode_invariant", "changed box references unknown node id " + box.id);
         }
-        tree.boxStates.set(box.id, box);
-        const previousRev = tree.lastLineRevs.get(key);
+        boxStates.set(box.id, box);
+        const previousRev = lastLineRevs.get(key);
         let nodeLines;
         if (previousRev === undefined || entry.rev > previousRev) {
-          tree.lastLineRevs.set(key, entry.rev);
+          lastLineRevs.set(key, entry.rev);
           if (Array.isArray(entry.lines)) {
             nodeLines = entry.lines;
           } else {
             nodeLines = [];
             emptyLineArrays += 1;
           }
-          tree.lastLines.set(key, nodeLines);
+          lastLines.set(key, nodeLines);
         } else {
-          nodeLines = tree.lastLines.get(key);
+          nodeLines = lastLines.get(key);
           if (nodeLines === undefined) {
             nodeLines = [];
             emptyLineArrays += 1;
@@ -5096,14 +5154,14 @@ export function createWasmKernel(api, options = {}) {
         anyDirty = true;
       } else if (lineId < 0 || (boxId >= 0 && boxId < lineId)) {
         const box = boxes[boxIndex++];
-        const key = tree.idToPath.get(box.id);
-        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        const key = idToPath.get(box.id);
+        const live = key === undefined ? undefined : liveNodes.get(key);
         if (live === undefined) {
           throw invariantError("decode_invariant", "changed box references unknown node id " + box.id);
         }
-        tree.boxStates.set(box.id, box);
+        boxStates.set(box.id, box);
         const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
-        let nodeLines = tree.lastLines.get(key);
+        let nodeLines = lastLines.get(key);
         if (nodeLines === undefined) {
           nodeLines = [];
           emptyLineArrays += 1;
@@ -5113,14 +5171,14 @@ export function createWasmKernel(api, options = {}) {
         anyDirty = true;
       } else {
         const entry = lines[lineIndex++];
-        const key = tree.idToPath.get(entry.id);
-        const live = key === undefined ? undefined : tree.liveNodes.get(key);
+        const key = idToPath.get(entry.id);
+        const live = key === undefined ? undefined : liveNodes.get(key);
         if (live === undefined) {
           throw invariantError("decode_invariant", "changed line entry references unknown node id " + entry.id);
         }
-        const previousRev = tree.lastLineRevs.get(key);
+        const previousRev = lastLineRevs.get(key);
         if (previousRev === undefined || entry.rev > previousRev) {
-          tree.lastLineRevs.set(key, entry.rev);
+          lastLineRevs.set(key, entry.rev);
           let nodeLines;
           if (Array.isArray(entry.lines)) {
             nodeLines = entry.lines;
@@ -5128,8 +5186,8 @@ export function createWasmKernel(api, options = {}) {
             nodeLines = [];
             emptyLineArrays += 1;
           }
-          tree.lastLines.set(key, nodeLines);
-          const box = tree.boxStates.get(entry.id);
+          lastLines.set(key, nodeLines);
+          const box = boxStates.get(entry.id);
           if (!box) throw invariantError("decode_invariant", "missing box state for live node id " + entry.id);
           const path = live && typeof live.applyPath === "string" ? live.applyPath : key;
           nodes.push({ path, key, rect: box.rect, content: box.content, lines: nodeLines });
@@ -5335,13 +5393,10 @@ export function createWasmKernel(api, options = {}) {
     const viewport = normalizeViewport(request && request.viewport);
     reconcileFullLiveNodes(tree, Array.isArray(request && request.nodes) ? request.nodes : []);
     const initialResync = false;
-    const result = sendV2(tree, {
-      kind: "full",
-      initialResync,
-      buildInitial: () => buildFullFrame(tree, viewport, detail),
-      buildFull: () => buildFullFrame(tree, viewport, detail),
-      detail,
-    });
+    const result = sendV2("full",
+      () => buildFullFrame(tree, viewport, detail),
+      () => buildFullFrame(tree, viewport, detail),
+      detail, initialResync);
     const response = decodedToResponseTimed(tree, result.decoded, detail);
     commitFull(tree, result.built, viewport);
     return response;
@@ -5355,6 +5410,7 @@ export function createWasmKernel(api, options = {}) {
     if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
     if (detail && activeOpsPrepFlags.deckOps5) detail.opsPrepDeckOps5 = true;
     if (detail && activeOpsPrepFlags.deckOps6) detail.opsPrepDeckOps6 = true;
+    if (detail && activeOpsPrepFlags.deckOps7) detail.opsPrepDeckOps7 = true;
     try {
       return layoutV2Core(request, detail);
     } finally {
@@ -5497,6 +5553,7 @@ export function createWasmKernel(api, options = {}) {
     if (detail && activeOpsPrepFlags.deckOps4) detail.opsPrepDeckOps4 = true;
     if (detail && activeOpsPrepFlags.deckOps5) detail.opsPrepDeckOps5 = true;
     if (detail && activeOpsPrepFlags.deckOps6) detail.opsPrepDeckOps6 = true;
+    if (detail && activeOpsPrepFlags.deckOps7) detail.opsPrepDeckOps7 = true;
     try {
     markOpsPrepDeep(detail);
     const deep = opsPrepDeepActive(detail);
@@ -5513,20 +5570,20 @@ export function createWasmKernel(api, options = {}) {
         reconcileFullLiveNodes(tree, [...tree.liveNodes.values()]);
       }
       const initialResync = tree.initialized;
-      const result = sendV2(tree, {
-        kind: "full",
-        initialResync,
-        buildInitial: () => buildFullFrame(tree, viewport, detail),
-        buildFull: () => buildFullFrame(tree, viewport, detail),
-        detail,
-      });
+      const result = sendV2("full",
+        () => buildFullFrame(tree, viewport, detail),
+        () => buildFullFrame(tree, viewport, detail),
+        detail, initialResync);
       const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
       return response;
     }
 
     const opsPrepStarted = detail ? now() : 0;
+    const deckOps7SkipAcc = activeOpsPrepFlags.deckOps7
+      && (!Array.isArray(delta.upsert) || delta.upsert.length < DECK_OPS7_ACC_MIN_UPSERTS);
     if (activeOpsPrepFlags.deckOps6AccEligible && detail !== null && !activeOpsPrepFlags.opsPrepDeep
+      && !deckOps7SkipAcc
       && textRegistry !== null && typeof textRegistry.internBundle === "function") {
       activeOpsPrepFlags.deckOps6Acc = new Float64Array(32);
     }
@@ -5840,8 +5897,8 @@ export function createWasmKernel(api, options = {}) {
       && activeOpsPrepFlags.deckOps2 && activeOpsPrepFlags.deckOps3 && activeOpsPrepFlags.newTextBundleBuildCache;
     for (const node of existingUpserts) {
       if (!node || typeof node.path !== "string") continue;
-      if (!oldEntries.has(node.path)) continue;
       const oldNode = oldEntries.get(node.path);
+      if (oldNode === undefined) continue;
       const oldMeta = prep.readMeta(node.path);
       if (!oldNode || !oldMeta) {
         // 没有 v2 元数据的旧 live 节点：用 Full 自愈补齐。
@@ -5954,6 +6011,11 @@ export function createWasmKernel(api, options = {}) {
               interned = cachedResult;
             }
           }
+          if (interned === null && !deep && activeOpsPrepFlags !== null && activeOpsPrepFlags.deckOps7
+            && activeOpsPrepFlags.deckOps2 && activeOpsPrepFlags.deckOps3
+            && activeOpsPrepFlags.bundleEncodeReuse && typeof textRegistry.internBundle === "function") {
+            interned = internExistingTextDeckOps7(tree, bundle, detail, deckOps6Acc);
+          }
           if (interned === null) interned = getOrCreateTextId(tree, bundle, detail, "existing");
           bundleKey = interned.bundleKey;
           if (interned.textId !== oldMeta.bundleId) {
@@ -6025,13 +6087,10 @@ export function createWasmKernel(api, options = {}) {
       prepPhase = existingEnd;
     }
     if (needFull) {
-      const result = sendV2(tree, {
-        kind: "full",
-        initialResync: true,
-        buildInitial: () => buildFullFrame(tree, viewport, detail),
-        buildFull: () => buildFullFrame(tree, viewport, detail),
-        detail,
-      });
+      const result = sendV2("full",
+        () => buildFullFrame(tree, viewport, detail),
+        () => buildFullFrame(tree, viewport, detail),
+        detail, true);
       const response = decodedToResponseTimed(tree, result.decoded, detail);
       commitFull(tree, result.built, viewport);
       return response;
@@ -6106,13 +6165,9 @@ export function createWasmKernel(api, options = {}) {
       return { bytes, frameId };
     };
 
-    const result = sendV2(tree, {
-      kind: "delta",
-      initialResync: false,
-      buildInitial: buildDelta,
-      buildFull: () => buildFullFrame(tree, viewport, detail),
-      detail,
-    });
+    const result = sendV2("delta", buildDelta,
+      () => buildFullFrame(tree, viewport, detail),
+      detail, false);
     const response = decodedToResponseTimed(tree, result.decoded, detail);
     if (result.frame === "retry") {
       commitFull(tree, result.built, viewport);
