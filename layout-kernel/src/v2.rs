@@ -36,8 +36,10 @@
 //!   BoxDelta: node_id varint, flags u8(RECT=1,CONTENT=2; bits2..7=0), rect[4] f32, content[4] f32（永远必发）。
 //!   LineDelta: node_id varint, lines_rev u32, line_count varint, [start varint, end varint, x,width,baseline f32]...
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -90,6 +92,10 @@ const W3_FRAME_ALLOC_SLIM: bool = true;
 /// 缓存本帧 template entries/bytes（不回读 thread_local）；false=恢复 W4 之前的
 /// 零预留 Writer 与 encode_output 内 v2_template::stats() 读取。wire 字节不变。
 const W4_OUTPUT_PREALLOC: bool = true;
+
+/// WasmBody9：样式解码静态键借用、字段字符串共享、font_metrics_id 缓存与未知键二分查找
+/// （编译期回退开关）。置 false 重建恢复 2f06aa3 基线路径；wire/输出帧/统计须逐字节一致。
+pub(crate) const WASM_BODY9_FAST: bool = true;
 
 #[derive(Clone, PartialEq)]
 struct FirstLineRef {
@@ -504,7 +510,31 @@ fn decode_style_value(r: &mut Reader) -> Result<StyleRaw, ()> {
     let tag = r.u8()?;
     match tag {
         0 => Ok(StyleRaw::Null),
-        1 => Ok(StyleRaw::Str(r.string()?.into_boxed_str())),
+        1 => {
+            let text = r.string_ref()?;
+            Ok(StyleRaw::Str(Rc::from(text)))
+        }
+        2 => {
+            let bits = r.u64le()?;
+            let number = f64::from_bits(bits);
+            if !number.is_finite() { return Err(()); }
+            Ok(StyleRaw::Num(number))
+        }
+        3 => Ok(StyleRaw::Bool(r.bool_()?)),
+        _ => Err(()),
+    }
+}
+
+fn decode_style_value_arena(r: &mut Reader, arena: &mut String) -> Result<StyleRaw, ()> {
+    let tag = r.u8()?;
+    match tag {
+        0 => Ok(StyleRaw::Null),
+        1 => {
+            let text = r.string_ref()?;
+            let start = arena.len() as u32;
+            arena.push_str(text);
+            Ok(StyleRaw::Span(start, text.len() as u32))
+        }
         2 => {
             let bits = r.u64le()?;
             let number = f64::from_bits(bits);
@@ -517,16 +547,29 @@ fn decode_style_value(r: &mut Reader) -> Result<StyleRaw, ()> {
 }
 
 fn decode_style_legacy(r: &mut Reader) -> Result<CompiledStyle, ()> {
+    if !WASM_BODY9_FAST {
+        let count = r.count()?;
+        let mut seen: HashSet<String> = HashSet::with_capacity(count);
+        let mut entries: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = r.string()?;
+            if !seen.insert(key.clone()) { return Err(()); }
+            let value = decode_style_value(r)?;
+            entries.push((Cow::Owned(key), value));
+        }
+        return Ok(CompiledStyle::from_entries(entries));
+    }
     let count = r.count()?;
     let mut seen: HashSet<String> = HashSet::with_capacity(count);
-    let mut entries: Vec<(Box<str>, StyleRaw)> = Vec::with_capacity(count);
+    let mut arena = String::with_capacity(count.saturating_mul(8));
+    let mut entries: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(count);
     for _ in 0..count {
         let key = r.string()?;
         if !seen.insert(key.clone()) { return Err(()); }
-        let value = decode_style_value(r)?;
-        entries.push((key.into_boxed_str(), value));
+        let value = decode_style_value_arena(r, &mut arena)?;
+        entries.push((Cow::Owned(key), value));
     }
-    Ok(CompiledStyle::from_entries(entries))
+    Ok(CompiledStyle::from_arena_entries(arena, entries))
 }
 
 fn decode_style_typed(r: &mut Reader) -> Result<CompiledStyle, ()> {
@@ -535,7 +578,39 @@ fn decode_style_typed(r: &mut Reader) -> Result<CompiledStyle, ()> {
     let wire_font_metrics_id = r.u32le()?;
     let field_count = r.count()?;
     if field_count > STYLE_FIELD_COUNT { return Err(()); }
-    let mut entries: Vec<(Box<str>, StyleRaw)> = Vec::with_capacity(field_count);
+    if !WASM_BODY9_FAST {
+        let mut entries: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(field_count);
+        let mut last_index: Option<usize> = None;
+        for _ in 0..field_count {
+            let index = r.varint()? as usize;
+            if index >= STYLE_FIELD_COUNT { return Err(()); }
+            if let Some(last) = last_index {
+                if index <= last { return Err(()); }
+            }
+            last_index = Some(index);
+            let key = style_field_key(index).ok_or(())?;
+            let value = decode_style_value(r)?;
+            entries.push((Cow::Owned(key.to_string()), value));
+        }
+        let extra_count = r.count()?;
+        let mut seen_extra: HashSet<String> = HashSet::with_capacity(extra_count);
+        for _ in 0..extra_count {
+            let key = r.string()?;
+            if style_field_index(&key).is_some() { return Err(()); }
+            if !seen_extra.insert(key.clone()) { return Err(()); }
+            let value = decode_style_value(r)?;
+            entries.push((Cow::Owned(key), value));
+        }
+        let style = CompiledStyle::from_entries(entries);
+        let computed = style.font_metrics_id();
+        if wire_font_metrics_id != computed {
+            // 缺省 0 仅允许真正空样式（其余非默认样式 0 或任意不匹配都必须 protocol_error）。
+            if !(wire_font_metrics_id == 0 && style.is_empty()) { return Err(()); }
+        }
+        return Ok(style);
+    }
+    let mut arena = String::with_capacity(field_count.saturating_mul(10).max(16));
+    let mut fields: Vec<(u16, StyleRaw)> = Vec::with_capacity(field_count);
     let mut last_index: Option<usize> = None;
     for _ in 0..field_count {
         let index = r.varint()? as usize;
@@ -544,20 +619,20 @@ fn decode_style_typed(r: &mut Reader) -> Result<CompiledStyle, ()> {
             if index <= last { return Err(()); }
         }
         last_index = Some(index);
-        let key = style_field_key(index).ok_or(())?;
-        let value = decode_style_value(r)?;
-        entries.push((key.into(), value));
+        let value = decode_style_value_arena(r, &mut arena)?;
+        fields.push((index as u16, value));
     }
     let extra_count = r.count()?;
+    let mut extras: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(extra_count);
     let mut seen_extra: HashSet<String> = HashSet::with_capacity(extra_count);
     for _ in 0..extra_count {
         let key = r.string()?;
         if style_field_index(&key).is_some() { return Err(()); }
         if !seen_extra.insert(key.clone()) { return Err(()); }
-        let value = decode_style_value(r)?;
-        entries.push((key.into_boxed_str(), value));
+        let value = decode_style_value_arena(r, &mut arena)?;
+        extras.push((Cow::Owned(key), value));
     }
-    let style = CompiledStyle::from_entries(entries);
+    let style = CompiledStyle::from_typed_entries(arena, fields, extras);
     let computed = style.font_metrics_id();
     if wire_font_metrics_id != computed {
         // 缺省 0 仅允许真正空样式（其余非默认样式 0 或任意不匹配都必须 protocol_error）。
@@ -2180,5 +2255,110 @@ mod tests {
         let old = serde_json::json!({"display":"block","weirdKey":"a"});
         let new = serde_json::json!({"display":"block","weirdKey":"b"});
         assert_eq!(style_changed_mask(&old, &new), STYLE_ALL);
+    }
+
+    fn test_push_str(w: &mut Writer, text: &str) {
+        w.varint(text.len() as u32);
+        w.buf.extend_from_slice(text.as_bytes());
+    }
+
+    fn test_push_style_value(w: &mut Writer, value: &StyleRaw) {
+        match value {
+            StyleRaw::Null => w.u8(0),
+            StyleRaw::Str(text) => { w.u8(1); test_push_str(w, text); }
+            StyleRaw::Num(number) => {
+                w.u8(2);
+                let bits = number.to_bits();
+                w.u32le(bits as u32);
+                w.u32le((bits >> 32) as u32);
+            }
+            StyleRaw::Bool(flag) => { w.u8(3); w.u8(if *flag { 1 } else { 0 }); }
+            StyleRaw::Span(..) => panic!("StyleRaw::Span is not a valid wire value"),
+            StyleRaw::Other(_) => panic!("StyleRaw::Other is not a valid wire value"),
+        }
+    }
+
+    #[test]
+    fn wasm_body9_typed_and_legacy_decode_are_equivalent() {
+        let pairs: Vec<(&str, StyleRaw)> = vec![
+            ("display", StyleRaw::Str(Rc::from(" flex "))),
+            ("fontFamily", StyleRaw::Str(Rc::from("Inter"))),
+            ("fontSize", StyleRaw::Str(Rc::from("14px"))),
+            ("fontWeight", StyleRaw::Str(Rc::from("700"))),
+            ("opacity", StyleRaw::Str(Rc::from("0.5"))),
+            ("writingMode", StyleRaw::Str(Rc::from("vertical-rl"))),
+            ("lang", StyleRaw::Str(Rc::from("zh-CN"))),
+            ("unknownNum", StyleRaw::Num(1.5)),
+            ("unknownBool", StyleRaw::Bool(true)),
+            ("unknownNull", StyleRaw::Null),
+        ];
+        let mut lw = Writer::with_capacity(128);
+        lw.varint(pairs.len() as u32);
+        for (key, value) in &pairs {
+            test_push_str(&mut lw, key);
+            test_push_style_value(&mut lw, value);
+        }
+        let legacy_bytes = lw.finish();
+        let legacy = decode_style_legacy(&mut Reader::new(&legacy_bytes)).expect("legacy decode");
+        let font_id = legacy.font_metrics_id();
+        assert_ne!(font_id, 0);
+
+        let mut known: Vec<(usize, &str, &StyleRaw)> = Vec::new();
+        let mut extras: Vec<(&str, &StyleRaw)> = Vec::new();
+        for (key, value) in &pairs {
+            match style_field_index(key) {
+                Some(index) => known.push((index, *key, value)),
+                None => extras.push((*key, value)),
+            }
+        }
+        known.sort_by_key(|item| item.0);
+        extras.sort_by_key(|item| item.0);
+        let build_typed = |wire_font_id: u32| -> Vec<u8> {
+            let mut tw = Writer::with_capacity(128);
+            tw.u8(0xFF);
+            tw.u8(STYLE_SCHEMA_REV);
+            tw.u32le(wire_font_id);
+            tw.varint(known.len() as u32);
+            for (index, _, value) in &known {
+                tw.varint(*index as u32);
+                test_push_style_value(&mut tw, value);
+            }
+            tw.varint(extras.len() as u32);
+            for (key, value) in &extras {
+                test_push_str(&mut tw, key);
+                test_push_style_value(&mut tw, value);
+            }
+            tw.finish()
+        };
+        let typed_bytes = build_typed(font_id);
+        let typed = decode_style_typed(&mut Reader::new(&typed_bytes)).expect("typed decode");
+        assert!(typed == legacy, "typed/legacy decoded styles must compare equal");
+        assert_eq!(typed.font_metrics_id(), font_id);
+        assert_eq!(typed.font_signature(), legacy.font_signature());
+        assert_eq!(typed.template_canonical_bytes(), legacy.template_canonical_bytes());
+        assert!(!typed.is_empty());
+
+        // font_metrics_id 失配仍必须拒绝。
+        let bad = build_typed(font_id.wrapping_add(1));
+        assert!(decode_style_typed(&mut Reader::new(&bad)).is_err());
+        // 空样式 wire 0 允许；非空样式 wire 0 拒绝。
+        let mut empty = Writer::with_capacity(8);
+        empty.u8(0xFF);
+        empty.u8(STYLE_SCHEMA_REV);
+        empty.u32le(0);
+        empty.varint(0);
+        empty.varint(0);
+        let empty_bytes = empty.finish();
+        assert!(decode_style_typed(&mut Reader::new(&empty_bytes)).is_ok());
+        let mut nonempty_zero = Writer::with_capacity(64);
+        nonempty_zero.u8(0xFF);
+        nonempty_zero.u8(STYLE_SCHEMA_REV);
+        nonempty_zero.u32le(0);
+        nonempty_zero.varint(0);
+        nonempty_zero.varint(1);
+        test_push_str(&mut nonempty_zero, "writingMode");
+        test_push_style_value(&mut nonempty_zero, &StyleRaw::Str(Rc::from("vertical-rl")));
+        let nonempty_zero_bytes = nonempty_zero.finish();
+        assert!(decode_style_typed(&mut Reader::new(&nonempty_zero_bytes)).is_err());
     }
 }
