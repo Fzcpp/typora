@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createV2TemplateWarmController, createV2MetricsRevisionController } from '../src/page/boot.js';
+import { readFileSync } from 'node:fs';
+import { createV2TemplateWarmController, createV2MetricsRevisionController, applyTemplateVariantOverrides } from '../src/page/boot.js';
 import { createPrewarm } from '../src/page/prewarm.js';
 import { createTextRegistry, viewportBitsOf } from '../src/layout/text-registry.js';
 
@@ -317,4 +318,141 @@ test('createV2MetricsRevisionController：rev 0→1 同步 registry/observer/ful
   measure.invalidateFontMetrics('after-dispose');
   assert.equal(controller.changes, 2, 'dispose 后不再收到失效');
   assert.equal(registry.stats().metricsRev, 2);
+});
+
+function makeVariantState() {
+  const template = makeTemplate();
+  const inner = template.root.content[1].node;
+  return {
+    id: 'deck', viewport: [390, 844], templateId: 2, stateIndex: 1, template, hasTemplate: true, markCount: 3,
+    templateVariants: {
+      version: 1,
+      classes: [
+        {
+          id: 'inner', rootIndex: 1, marks: [0], base: inner,
+          variants: [{ overrides: { 0: 'ZZ' } }, { overrides: { 0: 'AB' } }],
+        },
+      ],
+    },
+  };
+}
+
+test('A0 变体：applyTemplateVariantOverrides 仅替换非空白文本槽且不修改原树', () => {
+  const tpl = makeTemplate().root;
+  const out = applyTemplateVariantOverrides(tpl, 1, { 0: 'ZZ' });
+  assert.notEqual(out, tpl);
+  assert.equal(out.content[1].node.content[0].text, 'ZZ');
+  assert.equal(out.content[1].node.content[1].node.content[0].text, 'hide');
+  assert.equal(out.content[2].node.content[0].text, 'CD');
+  assert.equal(tpl.content[1].node.content[0].text, 'AB', '原模板不得被修改');
+  const withWs = JSON.parse(JSON.stringify(tpl));
+  withWs.content.unshift({ kind: 'text', text: '   ' });
+  const out2 = applyTemplateVariantOverrides(withWs, 1, { 0: 'YX' });
+  assert.equal(out2.content[2].node.content[0].text, 'YX');
+  assert.equal(out2.content[0].text, '   ', '空白文本不占槽位且保留');
+});
+
+test('A0 变体展开：全根上下文、新 templateId 命名空间、预算截止与关闭回基线', () => {
+  const state = makeVariantState();
+  const { controller, calls } = baseControllerOptions();
+  const res = controller.warmTemplateState(state, [], stylesFor);
+  assert.equal(res.ok, true);
+  assert.equal(res.variantsTotal, 2);
+  assert.equal(res.variantsWarmed, 2);
+  assert.equal(res.variantsSkipped, 0);
+  assert.equal(calls.warm.length, 3);
+  assert.equal(calls.reset.length, 3);
+  assert.equal(calls.layout, 0);
+  assert.equal(calls.layoutDelta, 0);
+  const baseReq = calls.warm[0];
+  const v0 = calls.warm[1];
+  const v1 = calls.warm[2];
+  assert.equal(baseReq.treeKey, 'warm:1:deck:2');
+  assert.equal(v0.treeKey, 'warm:1:deck:2:variant:0:0');
+  assert.equal(v1.treeKey, 'warm:1:deck:2:variant:0:1');
+  assert.deepEqual(baseReq.templateMarks.map((m) => m.templateId), [65, 66, 67], '基础静态模板 ID 不变');
+  assert.deepEqual(v0.templateMarks.map((m) => m.templateId), [8193]);
+  assert.deepEqual(v1.templateMarks.map((m) => m.templateId), [8257]);
+  assert.equal(v0.templateMarks[0].path, v0.entries[1].path);
+  assert.equal(v0.entries.length, baseReq.entries.length, '变体沿用完整模板根上下文');
+  assert.notEqual(v0.entries[1].path, undefined);
+
+  const b = baseControllerOptions();
+  const rBudget = b.controller.warmTemplateState({ ...state, budgetRemainingMs: 0 }, [], stylesFor);
+  assert.equal(rBudget.ok, true);
+  assert.equal(rBudget.variantsWarmed, 0);
+  assert.equal(rBudget.variantsSkipped, 2);
+  assert.equal(rBudget.variantsSkippedReason, 'budget');
+  assert.equal(b.calls.warm.length, 1, '预算耗尽只剩基础 warm');
+
+  const legacy = baseControllerOptions();
+  const legacyState = { ...state };
+  delete legacyState.templateVariants;
+  const legacyRes = legacy.controller.warmTemplateState(legacyState, [], stylesFor);
+  const off = baseControllerOptions({ options: { getHudTemplateVariantsDisabled: () => true } });
+  const offRes = off.controller.warmTemplateState(state, [], stylesFor);
+  assert.deepEqual(offRes, legacyRes, '关闭变体开关时结果回基线');
+  assert.deepEqual(off.calls.warm, legacy.calls.warm, '关闭变体开关时 warm 请求逐字节回基线');
+
+  const dis = baseControllerOptions({ options: { getTemplateDisabled: () => true } });
+  const disRes = dis.controller.warmTemplateState(state, [], stylesFor);
+  assert.equal(disRes.ok, false);
+  assert.equal(disRes.skipped, 'disabled-template-cache');
+  assert.equal(dis.calls.warm.length, 0, '禁用模板缓存时不写');
+  assert.equal(dis.calls.reset.length, 0);
+  assert.equal(dis.calls.layout, 0);
+  assert.equal(dis.calls.layoutDelta, 0);
+});
+
+test('A0 变体开关：默认读取全局 __typoraDisableHudTemplateVariants，关闭时回基线', () => {
+  const state = makeVariantState();
+  const legacy = baseControllerOptions();
+  const legacyState = { ...state };
+  delete legacyState.templateVariants;
+  const legacyRes = legacy.controller.warmTemplateState(legacyState, [], stylesFor);
+  const prev = globalThis.__typoraDisableHudTemplateVariants;
+  try {
+    globalThis.__typoraDisableHudTemplateVariants = true;
+    const off = baseControllerOptions();
+    const offRes = off.controller.warmTemplateState(state, [], stylesFor);
+    assert.deepEqual(offRes, legacyRes, '全局开关打开时结果回基线');
+    assert.deepEqual(off.calls.warm, legacy.calls.warm, '全局开关打开时 warm 请求逐字节回基线');
+    assert.equal(offRes.variantsWarmed, undefined);
+    globalThis.__typoraDisableHudTemplateVariants = false;
+    const on = baseControllerOptions();
+    const onRes = on.controller.warmTemplateState(state, [], stylesFor);
+    assert.equal(onRes.variantsTotal, 2);
+    assert.equal(onRes.variantsWarmed, 2);
+    assert.equal(on.calls.warm.length, 3);
+  } finally {
+    if (prev === undefined) delete globalThis.__typoraDisableHudTemplateVariants;
+    else globalThis.__typoraDisableHudTemplateVariants = prev;
+  }
+});
+
+test('A0 clash-royale manifest：20 个 HUD 文本变体，旧字段保留且仅 battle 新增', () => {
+  const raw = readFileSync(new URL('../tools/warm-manifests/clash-royale.json', import.meta.url), 'utf8');
+  const manifest = JSON.parse(raw);
+  assert.equal(manifest.schema, 'b17-warm-manifest-v1');
+  assert.equal(manifest.states.length, 7);
+  const battle = manifest.states.find((s) => s.id === 'battle');
+  assert.equal(battle.snapshot.template.marks.length, 25);
+  const tv = battle.snapshot.templateVariants;
+  assert.equal(tv.version, 1);
+  assert.deepEqual(tv.classes.map((c) => [c.id, c.variants.length]), [['elixir-row', 11], ['phase-label', 6], ['elixir-rate', 3]]);
+  const elixir = tv.classes[0];
+  assert.equal(elixir.rootIndex, 36);
+  assert.equal(elixir.base.styleRef, 's192');
+  assert.equal(elixir.marks.length, 1);
+  assert.deepEqual(elixir.variants.map((v) => v.overrides['1']), ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
+  const phase = tv.classes[1];
+  assert.equal(phase.rootIndex, 14);
+  assert.equal(phase.base.styleRef, 's178');
+  assert.deepEqual(phase.variants.map((v) => v.overrides['0']), ['准备', '常规时间', '双倍圣水', '加时赛', '三倍圣水', '对战结束']);
+  const rate = tv.classes[2];
+  assert.equal(rate.rootIndex, 17);
+  assert.equal(rate.base.styleRef, 's181');
+  assert.deepEqual(rate.variants.map((v) => v.overrides['0']), ['×1', '×2', '×3']);
+  assert.equal(tv.classes.reduce((n, c) => n + c.variants.length, 0), 20);
+  for (const st of manifest.states) if (st.id !== 'battle') assert.equal(st.snapshot.templateVariants, undefined);
 });

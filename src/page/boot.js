@@ -221,6 +221,42 @@ async function loadCompat(base, bundle) {
 }
 
 /**
+ * B18 A0：把 templateVariants 的文本槽 overrides 应用到完整模板根的克隆。
+ * 文本槽按非空白 text 节点前序计数（生成器与控制器同语义）；targetRootIndex 为元素前序下标。
+ */
+export function applyTemplateVariantOverrides(root, targetRootIndex, overrides) {
+  let elemIndex = 0;
+  let inside = false;
+  let textSlot = 0;
+  const cloneNode = (node) => {
+    if (!node || typeof node !== "object") return node;
+    if (node.kind === "text") {
+      const original = String(node.text == null ? "" : node.text);
+      if (inside && original.trim() !== "") {
+        const key = String(textSlot);
+        textSlot += 1;
+        if (overrides && Object.prototype.hasOwnProperty.call(overrides, key)) {
+          return { ...node, text: String(overrides[key]) };
+        }
+      }
+      return { ...node };
+    }
+    if (node.kind === "element" && node.node) {
+      return { ...node, node: cloneNode(node.node) };
+    }
+    const myIndex = elemIndex;
+    elemIndex += 1;
+    const isTarget = myIndex === targetRootIndex;
+    if (isTarget) { inside = true; textSlot = 0; }
+    const out = { ...node };
+    if (Array.isArray(node.content)) out.content = node.content.map((part) => cloneNode(part));
+    if (isTarget) { inside = false; }
+    return out;
+  };
+  return cloneNode(root);
+}
+
+/**
  * B18 Step2c C4：v2 prewarm P3 的模板 warm 真控制器（从 boot 闭包抽出以便单测）。
  * 只消费 manifest snapshot.template + stylesFor，构造纯数据树 → buildRequest/TextBatch →
  * kernel.warmTemplateFrame(独立 warm tree_key) → Reset；不读写 live DOM/UINode、不调用 applyBoxes。
@@ -241,6 +277,8 @@ export function createV2TemplateWarmController(options = {}) {
   };
   const getPrewarmDisabled = typeof options.getPrewarmDisabled === "function" ? options.getPrewarmDisabled : () => globalThis.__typoraDisablePrewarm === true;
   const getTemplateDisabled = typeof options.getTemplateDisabled === "function" ? options.getTemplateDisabled : () => globalThis.__typoraDisableTemplateCache === true;
+  const getHudTemplateVariantsDisabled = typeof options.getHudTemplateVariantsDisabled === "function"
+    ? options.getHudTemplateVariantsDisabled : () => globalThis.__typoraDisableHudTemplateVariants === true;
   const getTextBatchDisabled = typeof options.getTextBatchDisabled === "function" ? options.getTextBatchDisabled : () => globalThis.__typoraDisableTextBatch === true;
 
   let warmSeq = 0;
@@ -298,6 +336,37 @@ export function createV2TemplateWarmController(options = {}) {
     };
   };
 
+  const nowMs = () => (typeof performance !== "undefined" && performance && typeof performance.now === "function" ? performance.now() : Date.now());
+
+  const buildWarmEntries = (rootTree, stylesFor, revBefore) => {
+    const useBatch = !getTextBatchDisabled() && textBatch && typeof textBatch.createBatch === "function";
+    const batch = useBatch ? textBatch.createBatch() : null;
+    const request = buildRequest(rootTree, viewport, {
+      rootFontSize: getRootFontSize(),
+      measure: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
+      advances: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
+      styleOf: (node) => (node && node.style) || {},
+      firstLineStyleOf: (node) => (node && node.firstLineStyle) || null,
+      fullHiddenWalk: true,
+      ...(batch ? { textBatch: batch, deferMeasures: true } : {}),
+    });
+    if (batch) batch.finalize();
+    return { entries: Array.isArray(request.nodes) ? request.nodes : [], revBefore };
+  };
+
+  const runWarmFrame = (entries, templateMarks, warmKey, revBefore) => {
+    const warm = kernel.warmTemplateFrame({
+      treeKey: warmKey,
+      viewport: { width: viewport.width, height: viewport.height },
+      entries,
+      templateMarks,
+      disableTemplate: getTemplateDisabled(),
+    });
+    const reset = kernel.resetWarmTree ? kernel.resetWarmTree(warmKey, { width: viewport.width, height: viewport.height }) : null;
+    if (measure.getMetricsRev() !== revBefore) return { skipped: "metrics-rev-changed" };
+    return { warm, reset };
+  };
+
   const warmTemplateState = (state, entries, stylesFor) => {
     if (!state || !state.template || !state.template.root) return { ok: false, skipped: "no-template" };
     if (platformName === "wx") return { ok: false, skipped: "wx" };
@@ -323,19 +392,8 @@ export function createV2TemplateWarmController(options = {}) {
       const rootTree = buildWarmTreeFromTemplate(template.root, stylesFor);
       if (!rootTree) return { ok: false, skipped: "bad-template-tree" };
       const revBefore = measure.getMetricsRev();
-      const useBatch = !getTextBatchDisabled() && textBatch && typeof textBatch.createBatch === "function";
-      const batch = useBatch ? textBatch.createBatch() : null;
-      const request = buildRequest(rootTree, viewport, {
-        rootFontSize: getRootFontSize(),
-        measure: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
-        advances: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
-        styleOf: (node) => (node && node.style) || {},
-        firstLineStyleOf: (node) => (node && node.firstLineStyle) || null,
-        fullHiddenWalk: true,
-        ...(batch ? { textBatch: batch, deferMeasures: true } : {}),
-      });
-      if (batch) batch.finalize();
-      const templateEntries = Array.isArray(request.nodes) ? request.nodes : [];
+      const base = buildWarmEntries(rootTree, stylesFor, revBefore);
+      const templateEntries = base.entries;
       const stateIndexRaw = Number(state.stateIndex);
       const stateIndex = Number.isFinite(stateIndexRaw) && stateIndexRaw >= 0
         ? Math.trunc(stateIndexRaw) : Math.max(0, (Number(state.templateId) || 1) - 1);
@@ -352,32 +410,119 @@ export function createV2TemplateWarmController(options = {}) {
       if (!templateMarks.length) return { ok: false, skipped: "no-template-marks" };
       warmSeq += 1;
       const warmKey = "warm:" + warmSeq + ":" + String(state.id || "state") + ":" + String(state.templateId || 1);
-      const warm = kernel.warmTemplateFrame({
-        treeKey: warmKey,
-        viewport: { width: viewport.width, height: viewport.height },
-        entries: templateEntries,
-        templateMarks,
-        disableTemplate: getTemplateDisabled(),
-      });
-      const reset = kernel.resetWarmTree ? kernel.resetWarmTree(warmKey, { width: viewport.width, height: viewport.height }) : null;
-      if (measure.getMetricsRev() !== revBefore) {
-        return { ok: false, skipped: "metrics-rev-changed" };
-      }
+      const baseRun = runWarmFrame(templateEntries, templateMarks, warmKey, revBefore);
+      if (baseRun.skipped) return { ok: false, skipped: baseRun.skipped };
+      const { warm, reset } = baseRun;
       if (!warm || warm.ok !== true) {
         return { ok: false, error: (warm && warm.error) || (warm ? ("kernel status " + warm.status) : "warmTemplateFrame failed") };
+      }
+      let warmNodes = templateEntries.length;
+      let marksCount = templateMarks.length;
+      let templateHits = Number(warm.templateHits) || 0;
+      let templateMisses = Number(warm.templateMisses) || 0;
+      let templateEntriesMax = Number(warm.templateEntries) || 0;
+      let templateBytesMax = Number(warm.templateBytes) || 0;
+      let resetOk = !!(reset && reset.ok === true);
+      let resetEntries = reset ? Number(reset.templateEntries) || 0 : 0;
+      let resetBytes = reset ? Number(reset.templateBytes) || 0 : 0;
+
+      const wantVariants = !getHudTemplateVariantsDisabled()
+        && state.templateVariants && typeof state.templateVariants === "object"
+        && Array.isArray(state.templateVariants.classes) && state.templateVariants.classes.length > 0;
+      if (!wantVariants) {
+        return {
+          ok: true,
+          warmKey,
+          warmNodes,
+          marks: marksCount,
+          templateHits,
+          templateMisses,
+          templateEntries: templateEntriesMax,
+          templateBytes: templateBytesMax,
+          resetOk,
+          resetEntries,
+          resetBytes,
+        };
+      }
+
+      const classes = state.templateVariants.classes;
+      const jobs = [];
+      for (let ci = 0; ci < classes.length; ci += 1) {
+        const cls = classes[ci];
+        if (!cls || !Array.isArray(cls.variants)) continue;
+        for (let vi = 0; vi < cls.variants.length; vi += 1) jobs.push({ ci, vi, cls, variant: cls.variants[vi] });
+      }
+      const budgetRaw = Number(state.budgetRemainingMs);
+      const deadline = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? nowMs() + budgetRaw : Infinity;
+      let variantsWarmed = 0;
+      let variantsSkipped = 0;
+      let variantsSkippedReason = "";
+      for (let ji = 0; ji < jobs.length; ji += 1) {
+        if (nowMs() >= deadline) {
+          variantsSkipped = jobs.length - ji;
+          variantsSkippedReason = "budget";
+          break;
+        }
+        const job = jobs[ji];
+        const cls = job.cls;
+        const rootIndex = Number(cls.rootIndex);
+        const relMarks = Array.isArray(cls.marks) ? cls.marks : [];
+        const variant = job.variant;
+        if (!Number.isInteger(rootIndex) || rootIndex < 0 || !relMarks.length || !variant) {
+          variantsSkipped += 1;
+          continue;
+        }
+        const variantTemplate = applyTemplateVariantOverrides(template.root, rootIndex, variant.overrides || {});
+        const variantRootTree = buildWarmTreeFromTemplate(variantTemplate, stylesFor);
+        if (!variantRootTree) { variantsSkipped += 1; continue; }
+        const variantReq = buildWarmEntries(variantRootTree, stylesFor, revBefore);
+        const variantEntries = variantReq.entries;
+        const variantMarks = [];
+        let markOrdinal = 0;
+        for (const relMarkRaw of relMarks) {
+          const relMark = Number(relMarkRaw);
+          const fullMark = rootIndex + relMark;
+          if (!Number.isInteger(relMark) || relMark < 0 || fullMark < 0 || fullMark >= variantEntries.length) continue;
+          markOrdinal += 1;
+          const templateId = (stateIndex + 1) * 4096 + job.ci * 1024 + job.vi * 64 + markOrdinal;
+          if (templateId <= 0) continue;
+          variantMarks.push({ path: variantEntries[fullMark].path, templateId });
+        }
+        if (!variantMarks.length) { variantsSkipped += 1; continue; }
+        const variantKey = warmKey + ":variant:" + job.ci + ":" + job.vi;
+        const variantRun = runWarmFrame(variantEntries, variantMarks, variantKey, revBefore);
+        if (variantRun.skipped) return { ok: false, skipped: variantRun.skipped };
+        if (!variantRun.warm || variantRun.warm.ok !== true) {
+          const vw = variantRun.warm;
+          return { ok: false, error: (vw && vw.error) || (vw ? ("kernel status " + vw.status) : "warmTemplateFrame failed") };
+        }
+        variantsWarmed += 1;
+        templateHits += Number(variantRun.warm.templateHits) || 0;
+        templateMisses += Number(variantRun.warm.templateMisses) || 0;
+        templateEntriesMax = Math.max(templateEntriesMax, Number(variantRun.warm.templateEntries) || 0);
+        templateBytesMax = Math.max(templateBytesMax, Number(variantRun.warm.templateBytes) || 0);
+        warmNodes += variantEntries.length;
+        marksCount += variantMarks.length;
+        if (!(variantRun.reset && variantRun.reset.ok === true)) resetOk = false;
+        resetEntries = Math.max(resetEntries, variantRun.reset ? Number(variantRun.reset.templateEntries) || 0 : 0);
+        resetBytes = Math.max(resetBytes, variantRun.reset ? Number(variantRun.reset.templateBytes) || 0 : 0);
       }
       return {
         ok: true,
         warmKey,
-        warmNodes: templateEntries.length,
-        marks: templateMarks.length,
-        templateHits: Number(warm.templateHits) || 0,
-        templateMisses: Number(warm.templateMisses) || 0,
-        templateEntries: Number(warm.templateEntries) || 0,
-        templateBytes: Number(warm.templateBytes) || 0,
-        resetOk: !!(reset && reset.ok === true),
-        resetEntries: reset ? Number(reset.templateEntries) || 0 : 0,
-        resetBytes: reset ? Number(reset.templateBytes) || 0 : 0,
+        warmNodes,
+        marks: marksCount,
+        templateHits,
+        templateMisses,
+        templateEntries: templateEntriesMax,
+        templateBytes: templateBytesMax,
+        resetOk,
+        resetEntries,
+        resetBytes,
+        variantsTotal: jobs.length,
+        variantsWarmed,
+        variantsSkipped,
+        ...(variantsSkippedReason ? { variantsSkippedReason } : {}),
       };
     } catch (error) {
       return { ok: false, error: String(error && error.message ? error.message : error) };
