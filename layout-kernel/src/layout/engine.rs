@@ -179,18 +179,57 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
     }
 
+    /// WasmBody11 C6：取本帧该节点生效的宽度缓存 dirty epoch（回退档为空表恒 0）。
+    #[inline]
+    pub(super) fn width_epoch_for(&self, index: usize) -> u32 {
+        self.width_dirty_epochs.get(index).copied().unwrap_or(0)
+    }
+
+    /// WasmBody11 C5：写 out 槽位并登记 touched（B11 关闭时退化为直接赋值）。
+    #[inline]
+    pub(super) fn set_out(&mut self, index: usize, value: Option<BoxRecord>) {
+        if crate::layout::WASM_BODY11_FAST {
+            self.out_touched.push(index);
+        }
+        self.out[index] = value;
+    }
+
+    /// WasmBody11 C5：同步写 padding/effective_font 槽位并登记 touched。
+    #[inline]
+    pub(super) fn write_padding_font(&mut self, index: usize, padding: Option<[f32; 4]>, font: Option<f32>) {
+        if crate::layout::WASM_BODY11_FAST {
+            self.padding_touched.push(index);
+        }
+        self.padding_boxes[index] = padding;
+        self.effective_fonts[index] = font;
+    }
+
+    /// WasmBody11 C5：写 out-of-flow 判定缓存并登记 touched（仅 0→非 0 首次记一次）。
+    #[inline]
+    pub(super) fn set_out_of_flow_cache(&mut self, index: usize, value: u8) {
+        if crate::layout::WASM_BODY11_FAST
+            && value != 0
+            && self.out_of_flow_cache_fast.get(index).copied() == Some(0)
+        {
+            self.oof_touched.push(index);
+        }
+        if let Some(slot) = self.out_of_flow_cache_fast.get_mut(index) {
+            *slot = value;
+        }
+    }
+
     pub(super) fn record_keep_lines(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
         let lines = self.out[index]
             .as_ref()
             .map(|entry| entry.lines.clone())
             .unwrap_or_default();
-        self.out[index] = Some(BoxRecord { rect, content, lines });
+        self.set_out(index, Some(BoxRecord { rect, content, lines }));
         self.mark_touched(index);
     }
 
     pub(super) fn record(&mut self, index: usize, rect: [f32; 4], content: [f32; 4]) {
         let lines = self.lines_of.remove(index).unwrap_or_default();
-        self.out[index] = Some(BoxRecord { rect, content, lines });
+        self.set_out(index, Some(BoxRecord { rect, content, lines }));
         self.mark_touched(index);
     }
 
