@@ -491,52 +491,92 @@ test('FSM1-3 createFontSignatureRegistry 在 memo on/off 下 id/fontSigId 序列
   });
 });
 
-test('FSM1-4 开关矩阵（默认未设/Enable/Disable 优先/两者同设/on 中途切 off）与 __typoraDisableUsedFontFamily 动态分桶', () => {
-  const st = { fontFamily: 'SwitchFont, sans-serif', fontSize: '15px', fontWeight: 500 };
-  // 默认未设 off
-  withMemoFlags(undefined, undefined, () => {
-    const a = fontSignatureOf(st); const b = fontSignatureOf({ ...st });
-    assert.equal(Object.is(a, b), false);
-    assert.deepStrictEqual(a, baselineSig(st));
-  });
-  // Disable 优先于 Enable
-  withMemoFlags(true, true, () => {
-    for (let i = 0; i < 6; i += 1) fontSignatureOf(st);
-    assert.equal(Object.is(fontSignatureOf(st), fontSignatureOf(st)), false, 'Disable=true 优先强制关闭');
-    assert.equal(baselineSigDisable(st).key, fontSignatureOf(st).key);
-  });
-  withMemoFlags(true, undefined, () => {
-    const freshA = { fontFamily: 'Sw2', fontSize: '13px' };
-    for (let i = 0; i < 4; i += 1) fontSignatureOf({ ...freshA });
-    assert.equal(Object.is(fontSignatureOf({ ...freshA }), fontSignatureOf({ ...freshA })), true, 'on 下连续新对象命中同引用');
-  });
-  // on 中途切 off → 立即不读写缓存且结果一致；再开回 on 结果仍一致
-  withMemoFlags(true, undefined, () => {
-    for (let i = 0; i < 5; i += 1) fontSignatureOf({ ...st });
-    globalThis.__typoraEnableFontSigMemo = false;
-    const offA = fontSignatureOf({ ...st });
-    const offB = fontSignatureOf({ ...st });
-    assert.equal(Object.is(offA, offB), false, '运行中切 off 立即停用缓存');
-    assert.deepStrictEqual(offA, baselineSig(st));
-    globalThis.__typoraEnableFontSigMemo = true;
-    assert.equal(fontSignatureOf({ ...st }).key, baselineSig(st).key);
-  });
-
-  // usedFontFamily 全局开关分桶隔离
-  const both = { fontFamily: 'ComputedFam', usedFontFamily: 'ActualUsedFam', fontSize: '14px' };
+test('FSM1-4 默认开真值表（默认未设=开 / Enable=false 强关 / Disable=true 强关优先）与 __typoraDisableUsedFontFamily 分桶', () => {
   const prevU = globalThis.__typoraDisableUsedFontFamily;
   try {
-    withMemoFlags(true, undefined, () => {
-      for (let r = 0; r < 5; r += 1) {
-        globalThis.__typoraDisableUsedFontFamily = false;
-        assert.equal(fontSignatureOf({ ...both }).key, baselineSig(both).key);
-        globalThis.__typoraDisableUsedFontFamily = true;
-        assert.equal(fontSignatureOf({ ...both }).key, withMemoFlags(false, undefined, () => fontSignatureOf(both)).key);
-      }
-      globalThis.__typoraDisableUsedFontFamily = false;
-      assert.equal(Object.is(fontSignatureOf({ ...both }), fontSignatureOf({ ...both })), true);
+    delete globalThis.__typoraDisableUsedFontFamily;
+    withMemoFlags(undefined, undefined, () => {
+      const warm = { fontFamily: 'DefaultOnWarmFont', fontSize: '14px', fontWeight: 600 };
+      for (let i = 0; i < 6; i += 1) fontSignatureOf({ ...warm });
+      const a = fontSignatureOf({ ...warm });
+      const b = fontSignatureOf({ ...warm });
+      assert.equal(Object.is(a, b), true, '默认未设开关时 memo 默认开启并复用引用');
+      assert.deepStrictEqual(a, baselineSig(warm));
+      assert.equal(Object.prototype.hasOwnProperty.call(a, 'id'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(a, 'fontSigId'), false);
+      assert.equal(fontSignatureKey({ ...warm }), a.key);
+      assert.equal(fontOf({ ...warm }), a.fontString);
+      const reg = createFontSignatureRegistry();
+      const r1 = reg.intern(a);
+      assert.equal(r1.id, 1);
+      assert.equal(reg.idOf({ fontFamily: 'DefaultOnOtherFont', fontSize: '16px' }), 2, '默认开下 registry id 分配顺序仍按 intern 调用次序');
+      assert.equal(Object.prototype.hasOwnProperty.call(a, 'id'), false, '纯缓存对象未被写入会话 id');
     });
+
+    withMemoFlags(false, undefined, () => {
+      const warm = { fontFamily: 'ForceOffEnableFalseFont', fontSize: '15px' };
+      for (let i = 0; i < 6; i += 1) fontSignatureOf({ ...warm });
+      assert.equal(Object.is(fontSignatureOf({ ...warm }), fontSignatureOf({ ...warm })), false, 'Enable=false 强制走原函数不共享引用');
+      assert.deepStrictEqual(fontSignatureOf({ ...warm }), baselineSig(warm));
+    });
+
+    for (const en of [undefined, true]) {
+      withMemoFlags(en, true, () => {
+        const warm = { fontFamily: 'ForceOffDisableFont', fontSize: '16px' };
+        for (let i = 0; i < 6; i += 1) fontSignatureOf({ ...warm });
+        assert.equal(Object.is(fontSignatureOf({ ...warm }), fontSignatureOf({ ...warm })), false, 'Disable=true 在 Enable=' + en + ' 时均强制关闭');
+        assert.deepStrictEqual(fontSignatureOf({ ...warm }), baselineSig(warm));
+      });
+    }
+    withMemoFlags(false, true, () => {
+      const w = { fontFamily: 'BothOff', fontSize: '12px' };
+      for (let i = 0; i < 5; i += 1) fontSignatureOf({ ...w });
+      assert.equal(Object.is(fontSignatureOf({ ...w }), fontSignatureOf({ ...w })), false);
+    });
+
+    withMemoFlags(undefined, undefined, () => {
+      const w = { fontFamily: 'ToggleDefFont', fontSize: '13px' };
+      for (let i = 0; i < 5; i += 1) fontSignatureOf({ ...w });
+      globalThis.__typoraEnableFontSigMemo = false;
+      assert.equal(Object.is(fontSignatureOf({ ...w }), fontSignatureOf({ ...w })), false, '默认开下中途设 Enable=false 立即停缓存');
+      globalThis.__typoraEnableFontSigMemo = undefined;
+      delete globalThis.__typoraEnableFontSigMemo;
+      globalThis.__typoraDisableFontSigMemo = true;
+      assert.equal(Object.is(fontSignatureOf({ ...w }), fontSignatureOf({ ...w })), false, '中途设 Disable=true 立即停缓存');
+      delete globalThis.__typoraDisableFontSigMemo;
+      assert.equal(fontSignatureOf({ ...w }).key, baselineSig(w).key);
+    });
+
+    // 非枚举 getter 字段在默认开 hit 与 miss 下每次调用仍只读 1 次（与基线计数完全一致）
+    let stretchReads = 0;
+    const getterStyle = { fontSize: '14px' };
+    Object.defineProperty(getterStyle, 'fontStretch', { enumerable: false, get() { stretchReads += 1; return '100%'; } });
+    withMemoFlags(undefined, undefined, () => {
+      stretchReads = 0;
+      const g1 = fontSignatureOf(getterStyle);
+      assert.equal(stretchReads, 1, 'getter 字段首次计算只读 1 次');
+      stretchReads = 0;
+      const g2 = fontSignatureOf(getterStyle);
+      assert.equal(stretchReads, 1, '默认开下同对象再次调用仍只读 1 次（WeakMap/键读取一致）');
+      assert.equal(g1.key, baselineSig({ fontSize: '14px', fontStretch: '100%' }).key);
+    });
+
+    const both = { fontFamily: 'ComputedFam', usedFontFamily: 'ActualUsedFam', fontSize: '14px' };
+    for (const explicitEn of [undefined, true]) {
+      withMemoFlags(explicitEn, undefined, () => {
+        for (let r = 0; r < 5; r += 1) {
+          globalThis.__typoraDisableUsedFontFamily = false;
+          assert.equal(fontSignatureOf({ ...both }).key, baselineSig(both).key);
+          globalThis.__typoraDisableUsedFontFamily = true;
+          assert.equal(fontSignatureOf({ ...both }).key, withMemoFlags(false, undefined, () => fontSignatureOf(both)).key);
+        }
+        globalThis.__typoraDisableUsedFontFamily = false;
+        assert.equal(Object.is(fontSignatureOf({ ...both }), fontSignatureOf({ ...both })), true);
+      });
+    }
   } finally {
+    delete globalThis.__typoraEnableFontSigMemo;
+    delete globalThis.__typoraDisableFontSigMemo;
     if (prevU === undefined) delete globalThis.__typoraDisableUsedFontFamily;
     else globalThis.__typoraDisableUsedFontFamily = prevU;
   }

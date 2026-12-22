@@ -698,8 +698,7 @@ function computeFontSignatureOf(style = {}) {
 }
 
 
-// ---------------- FSM-1 纯函数 fontSignatureOf 零长键记忆化（默认 off） ----------------
-// 开关：__typoraEnableFontSigMemo === true 且 __typoraDisableFontSigMemo !== true 时启用。
+// ---------------- FSM-1 纯函数 fontSignatureOf 零长键记忆化（默认开） ----------------
 // 只缓存纯函数 computeFontSignatureOf 的输出对象；不缓存 registry record（intern 仍自行展开 { ...signature, id, fontSigId: id }）。
 // 结构：外层 Map 以原始 fontFamily（string 或 null）为原生类型化键；内层 Map 延迟到字体族第二次出现才建立，
 // 内层键为其余 19 个原始字段（仅 string/number/null/undefined 原语且 number 有限时）经原生 JSON.stringify 生成的数组元组短串，
@@ -718,12 +717,52 @@ const fontSigMemoBuckets = [
   { root: new Map(), totalStored: 0 },
 ];
 
+// 将已读取一次的原始值组装成普通数据样式对象后交给原计算函数：
+// miss 路径不再回读原 style（getter/访问器字段的读取次数与基线一致，恒为每次调用 1 次）。
+function computeFromMemoValues(fk, arr) {
+  return computeFontSignatureOf({
+    fontFamily: fk,
+    usedFontFamily: arr[0],
+    fontSize: arr[1],
+    fontWeight: arr[2],
+    fontStyle: arr[3],
+    fontStretch: arr[4],
+    letterSpacing: arr[5],
+    wordSpacing: arr[6],
+    textTransform: arr[7],
+    fontVariantNumeric: arr[8],
+    fontFeatureSettings: arr[9],
+    fontKerning: arr[10],
+    direction: arr[11],
+    writingMode: arr[12],
+    textOrientation: arr[13],
+    unicodeBidi: arr[14],
+    lang: arr[15],
+    opticalSizing: arr[16],
+    variationSettings: arr[17],
+    synthesis: arr[18],
+  });
+}
+
 function fontSignatureOfMemo(style) {
   const s = style && typeof style === "object" ? style : {};
   const bucket = fontSigMemoBuckets[globalThis.__typoraDisableUsedFontFamily === true ? 1 : 0];
   const root = bucket.root;
-  const fk = s.fontFamily === undefined ? null : s.fontFamily;
+  const rawFam = s.fontFamily;
+  const fk = rawFam === undefined ? null : rawFam;
   if (fk !== null && typeof fk !== "string") return computeFontSignatureOf(s);
+  const arr = [
+    s.usedFontFamily, s.fontSize, s.fontWeight, s.fontStyle, s.fontStretch, s.letterSpacing,
+    s.wordSpacing, s.textTransform, s.fontVariantNumeric, s.fontFeatureSettings, s.fontKerning,
+    s.direction, s.writingMode, s.textOrientation, s.unicodeBidi, s.lang, s.opticalSizing,
+    s.variationSettings, s.synthesis,
+  ];
+  // 非原始值（对象/数组/布尔等）或非有限数一律旁路：本次已读字段不再重读，直接交给原函数（旁路非常规样式不承诺 getter 次数）
+  for (let i = 0; i < 19; i += 1) {
+    const v = arr[i];
+    if (v !== null && v !== undefined && typeof v !== "string" && typeof v !== "number") return computeFontSignatureOf(s);
+    if (typeof v === "number" && !Number.isFinite(v)) return computeFontSignatureOf(s);
+  }
   let inner = root.get(fk);
   if (inner === undefined) {
     if (root.size >= FONT_SIG_MEMO_ROOT_CAP || bucket.totalStored >= FONT_SIG_MEMO_TOTAL_CAP) {
@@ -731,19 +770,7 @@ function fontSignatureOfMemo(style) {
       bucket.totalStored = 0;
     }
     root.set(fk, 0);
-    return computeFontSignatureOf(s);
-  }
-  const arr = [
-    s.usedFontFamily, s.fontSize, s.fontWeight, s.fontStyle, s.fontStretch, s.letterSpacing,
-    s.wordSpacing, s.textTransform, s.fontVariantNumeric, s.fontFeatureSettings, s.fontKerning,
-    s.direction, s.writingMode, s.textOrientation, s.unicodeBidi, s.lang, s.opticalSizing,
-    s.variationSettings, s.synthesis,
-  ];
-  // 非原始值（对象/数组/布尔等）或非有限数一律旁路原函数：JSON.stringify 只对原始字符串/有限数值/null/undefined 保证一一对应无碰撞
-  for (let i = 0; i < 19; i += 1) {
-    const v = arr[i];
-    if (v !== null && v !== undefined && typeof v !== "string" && typeof v !== "number") return computeFontSignatureOf(s);
-    if (typeof v === "number" && !Number.isFinite(v)) return computeFontSignatureOf(s);
+    return computeFromMemoValues(fk, arr);
   }
   if (inner === 0) {
     inner = new Map();
@@ -752,7 +779,7 @@ function fontSignatureOfMemo(style) {
   const k = JSON.stringify(arr);
   const v = inner.get(k);
   if (v !== undefined && v !== 1) return v;
-  const val = computeFontSignatureOf(s);
+  const val = computeFromMemoValues(fk, arr);
   if (v === 1) {
     if (inner.size >= FONT_SIG_MEMO_INNER_CAP) inner.clear();
     inner.set(k, val);
@@ -763,8 +790,10 @@ function fontSignatureOfMemo(style) {
   return val;
 }
 
+// 默认开启纯函数记忆化：未设开关（非 false）且未设强制关闭时走缓存复用结果引用。
+// 两种强制关闭方式（任一成立即走原函数）：globalThis.__typoraEnableFontSigMemo = false，或 globalThis.__typoraDisableFontSigMemo = true。
 export function fontSignatureOf(style = {}) {
-  if (globalThis.__typoraEnableFontSigMemo === true && globalThis.__typoraDisableFontSigMemo !== true) {
+  if (globalThis.__typoraEnableFontSigMemo !== false && globalThis.__typoraDisableFontSigMemo !== true) {
     return fontSignatureOfMemo(style);
   }
   return computeFontSignatureOf(style);
