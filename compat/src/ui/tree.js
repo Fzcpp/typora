@@ -16,6 +16,7 @@ import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coer
 import { DEFAULT_FONT_FAMILY, parseFontShorthand } from './text.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
+import { pipelineReuseEnabled, pipelineNodeSelfDigest, pipelineSubtreeDigest } from '../../../src/page/pipeline-cache.js';
 import {
   createAnimation, activeAnimationsOf, cancelAnimationsFor,
   compiledKeyframesToFrames, getActiveKeyframes, splitCssList,
@@ -4019,7 +4020,17 @@ export class UINode {
     // 由 v2 后端按结构父节点深建新子树（几何口径不变）。
     const previous = [];
     for (const child of this._children) {
-      if (child.nodeType !== 3) previous.push(child);
+      if (child.nodeType !== 3 && !child._pseudo && !child.pseudo) previous.push(child);
+    }
+    if (pipelineReuseEnabled() && treeMutationRefConnectedToDocument(this) && !this._pipelineRebuildSnapshot) {
+      const oldDigests = [];
+      for (const child of previous) oldDigests.push(pipelineSubtreeDigest(child, layoutStyleOf, firstLineStyleOf));
+      Object.defineProperty(this, '_pipelineRebuildSnapshot', {
+        value: { oldChildren: previous.slice(), oldDigests, parentSelfDigest: pipelineNodeSelfDigest(this, layoutStyleOf, firstLineStyleOf) },
+        enumerable: false, configurable: true, writable: true,
+      });
+    } else if (!pipelineReuseEnabled() && this._pipelineRebuildSnapshot) {
+      try { delete this._pipelineRebuildSnapshot; } catch { this._pipelineRebuildSnapshot = undefined; }
     }
     TREE_MUTATION_SUSPEND += 1;
     try {

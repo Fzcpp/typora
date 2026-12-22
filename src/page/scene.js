@@ -13,6 +13,13 @@ import { svgMarkupOf } from "./svg-markup.js";
 import { utf8ToBase64 } from "./base64.js";
 import { maskLayersOf, maskCompositeOf, maskModeOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient, compositeMaskCanvases } from "./mask.js";
 import { isRangeInput, rangeStateKey, rangeVisualFor } from "./range.js";
+import {
+  pipelineReuseEnabled, pipelineFontsReady, pipelineDpr, pipelineFloatBits,
+  pipelineCanonical, pipelineContextKey, pipelineLayerKey, pipelineSubtreeDigest,
+  pipelineCacheLookup, pipelineCacheSet, pipelineRecordMetric, pipelineRecordReject
+} from "./pipeline-cache.js";
+
+let scenePainterSeq = 0;
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const EMPTY_CHAIN = [];
@@ -135,7 +142,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   } else if (typeof styleOf === "function") {
     styleResolver = (node) => cssStyleOf(styleOf(node) || {});
   }
-  const atlas = createGlyphAtlas({ rasterScale: Math.min(2, Math.max(1, Number(rasterScale) || 1)) });
+  const sceneCacheId = "scene" + (++scenePainterSeq);
+  const sceneAtlasRasterScale = Math.min(2, Math.max(1, Number(rasterScale) || 1));
+  const atlas = createGlyphAtlas({ rasterScale: sceneAtlasRasterScale });
   // R3：跨帧文本计划/字形计划缓存（按 style/node 身份 + 完整键校验；开关关闭时不使用）。
   const glyphStyleCache = new WeakMap();
   const glyphLinesCache = new WeakMap();
@@ -761,7 +770,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       glyphPlanEpoch
     ].join("\u0001");
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN) => {
+    const collectInner = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN) => {
       if (!isElement(node)) return;
       let style = styleOfNode(node);
       // display:none 的整棵子树都不画：子元素的 display 也救不回来。
@@ -971,6 +980,407 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (textPass) items.push(textPass);
       for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, scrollParent, group, chain);
       for (const kid of normalZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
+    };
+
+    const sceneClonePlain = (value, depth = 0) => {
+      if (value == null || typeof value !== "object") return value;
+      if (depth > 4) return value;
+      if (Array.isArray(value)) return value.map((entry) => sceneClonePlain(entry, depth + 1));
+      const out = {};
+      for (const key of Object.keys(value)) out[key] = sceneClonePlain(value[key], depth + 1);
+      return out;
+    };
+    const sceneNodeIndexMap = (rootNode) => {
+      const map = new Map();
+      const nodes = [];
+      const visit = (node) => {
+        if (!isElement(node)) return;
+        map.set(node, nodes.length);
+        nodes.push(node);
+        for (const kid of node._children || node.children || []) visit(kid);
+      };
+      visit(rootNode);
+      return { map, nodes };
+    };
+    const sceneCollectContextOf = (node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain) => {
+      const geom = node && node.layout ? [
+        pipelineFloatBits(node.layout.x), pipelineFloatBits(node.layout.y),
+        pipelineFloatBits(node.layout.w), pipelineFloatBits(node.layout.h)
+      ] : null;
+      const contentBox = node && node.contentLayout ? [
+        pipelineFloatBits(node.contentLayout.x), pipelineFloatBits(node.contentLayout.y),
+        pipelineFloatBits(node.contentLayout.w), pipelineFloatBits(node.contentLayout.h)
+      ] : null;
+      const lineBits = (lines) => (Array.isArray(lines) ? lines.map((line) => (line ? [
+        line.start, line.end, pipelineFloatBits(line.x), pipelineFloatBits(line.baseline),
+        pipelineFloatBits(line.width), String(line.text == null ? "" : line.text)
+      ] : null)) : []);
+      const clipKey = [];
+      if (Array.isArray(clips)) {
+        for (const clip of clips) {
+          if (!clip) { clipKey.push(null); continue; }
+          clipKey.push({
+            rect: Array.isArray(clip.rect) ? clip.rect.map(pipelineFloatBits) : null,
+            world: Array.isArray(clip.world) ? clip.world.map(pipelineFloatBits) : null,
+            clipPathOnly: clip.clipPathOnly === true,
+            style: clip.style ? pipelineCanonical(clip.style) : ""
+          });
+        }
+      }
+      const chainKey = [];
+      if (Array.isArray(groupChain)) {
+        for (const level of groupChain) {
+          if (!level) continue;
+          if (level.kind === "mask") {
+            const mask = level.mask || {};
+            chainKey.push({ kind: "mask", key: String(mask.key || mask.cacheKey || pipelineCanonical(mask.composite || mask.layers || null)) });
+          } else {
+            chainKey.push({ kind: String(level.kind || ""), value: pipelineFloatBits(level.value) });
+          }
+        }
+      }
+      return pipelineContextKey({
+        scene: sceneCacheId,
+        vw: pipelineFloatBits(viewport.width),
+        vh: pipelineFloatBits(viewport.height),
+        rootFont: pipelineFloatBits(rootFontSize),
+        raster: pipelineFloatBits(sceneAtlasRasterScale),
+        dpr: pipelineFloatBits(pipelineDpr(viewport)),
+        metricsRev: glyphPlanMetricsRev(),
+        fontsReady: pipelineFontsReady(),
+        flags: (globalThis.__typoraDisableGlyphPlanCache === true ? "1" : "0")
+          + (globalThis.__typoraDisableDrawStyleCache === true ? "1" : "0")
+          + (globalThis.__typoraDisableBackdropGroupOrder === true ? "1" : "0")
+          + (globalThis.__typoraDisableClipPathChain === true ? "1" : "0")
+          + (globalThis.__typoraDisableCssEffects === true ? "1" : "0"),
+        geom,
+        contentBox,
+        rootLines: lineBits(node && node.lines),
+        insideInline: insideInline === true,
+        insidePositioned: insidePositioned === true,
+        color: String(inheritedColor),
+        opacity: pipelineFloatBits(inheritedOpacity),
+        world: Array.isArray(parentWorld) ? parentWorld.map(pipelineFloatBits) : null,
+        fixedGroup: fixedGroup == null ? "none" : "ext",
+        chain: chainKey,
+        clipPrefix: Array.isArray(clips) ? clips.length : 0,
+        clips: clipKey,
+        chainPrefix: Array.isArray(groupChain) ? groupChain.length : 0
+      });
+    };
+    const sceneCollectReplay = (node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain, plan) => {
+      if (!plan || !Array.isArray(plan.items) || !Array.isArray(plan.textPlan)) return false;
+      const indexInfo = sceneNodeIndexMap(node);
+      const nodes = indexInfo.nodes;
+      if (plan.nodeCount !== nodes.length) return false;
+      const clipPrefixLen = Array.isArray(clips) ? clips.length : 0;
+      const chainPrefixLen = Array.isArray(groupChain) ? groupChain.length : 0;
+      if (plan.clipPrefixLen !== clipPrefixLen || plan.chainPrefixLen !== chainPrefixLen) return false;
+      const templates = plan.items;
+      for (let i = 0; i < templates.length; i += 1) {
+        const t = templates[i];
+        if (!t || typeof t.nodeIndex !== "number" || t.nodeIndex < 0 || t.nodeIndex >= nodes.length) return false;
+        if (t.fixedGroup !== "none" && t.fixedGroup !== "ext" && !(Number.isInteger(t.fixedGroup) && t.fixedGroup >= 0 && t.fixedGroup < nodes.length)) return false;
+        if (Number.isInteger(t.domParentIndex) && t.domParentIndex !== -1 && (t.domParentIndex < 0 || t.domParentIndex >= nodes.length)) return false;
+        if (t.textPassIndex != null && !(Number.isInteger(t.textPassIndex) && t.textPassIndex >= 0 && t.textPassIndex < templates.length)) return false;
+        if (Array.isArray(t.chainExtra)) {
+          for (const level of t.chainExtra) {
+            if (!level || level.kind === "mask" || !(Number.isInteger(level.nodeIndex) && level.nodeIndex >= 0 && level.nodeIndex < nodes.length)) return false;
+          }
+        }
+      }
+      for (let i = 0; i < plan.textPlan.length; i += 1) {
+        const t = plan.textPlan[i];
+        if (!t || !(Number.isInteger(t.itemIndex) && t.itemIndex >= 0 && t.itemIndex < templates.length)) return false;
+      }
+      const newItems = new Array(templates.length);
+      for (let i = 0; i < templates.length; i += 1) {
+        const t = templates[i];
+        const rawNode = nodes[t.nodeIndex];
+        if (!rawNode) return false;
+        const style = { ...t.style };
+        const geometry = t.geometry ? t.geometry.slice() : null;
+        const content = t.content ? t.content.slice() : geometry;
+        const matrix = t.matrix ? t.matrix.slice() : IDENTITY;
+        let chain = Array.isArray(groupChain) ? groupChain : EMPTY_CHAIN;
+        if (Array.isArray(t.chainExtra) && t.chainExtra.length) {
+          const extra = [];
+          for (const level of t.chainExtra) {
+            const keyNode = nodes[level.nodeIndex];
+            if (!keyNode) return false;
+            extra.push({ kind: level.kind, key: keyNode, value: level.value });
+          }
+          chain = Array.isArray(chain) && chain.length ? chain.concat(extra) : extra;
+        }
+        let groupValue = null;
+        if (t.fixedGroup === "ext") groupValue = fixedGroup;
+        else if (typeof t.fixedGroup === "number") groupValue = nodes[t.fixedGroup] || null;
+        let clipChain = Array.isArray(clips) ? clips : EMPTY_CHAIN;
+        if (t.clipOwned) {
+          const ownClip = { rect: geometry, style, world: matrix };
+          if (t.clipPathOnly === true) ownClip.clipPathOnly = true;
+          clipChain = Array.isArray(clipChain) && clipChain.length ? clipChain.concat([ownClip]) : [ownClip];
+        }
+        const domParent = t.domParentIndex >= 0 ? (nodes[t.domParentIndex] || null) : (node.parentElement || null);
+        const domSiblings = domParent ? (domParent._children || domParent.children || null) : null;
+        const domIndex = domSiblings && typeof domSiblings.indexOf === "function" ? domSiblings.indexOf(rawNode) : -1;
+        const item = {
+          node: rawNode,
+          geometry,
+          content,
+          style,
+          clipChain,
+          transform: { matrix, origin: [0, 0] },
+          ancestorOpacity: t.ancestorOpacity,
+          groupChain: chain,
+          inlineLevel: t.inlineLevel === true,
+          positioned: t.positioned === true,
+          fixedGroup: groupValue,
+          _domParent: domParent,
+          _domIndex: domIndex,
+          _guardComputed: rawNode._computed || null,
+          _guardAnimated: rawNode._animatedStyle || null,
+          range: null,
+          _rangeKey: null
+        };
+        if (t.textPassOnly === true) item._textPassOnly = true;
+        newItems[i] = item;
+      }
+      for (let i = 0; i < templates.length; i += 1) {
+        const t = templates[i];
+        if (t && t.textPassIndex != null) newItems[i]._textPass = newItems[t.textPassIndex];
+      }
+      const newTextEntries = [];
+      for (let i = 0; i < plan.textPlan.length; i += 1) {
+        const t = plan.textPlan[i];
+        const item = newItems[t.itemIndex];
+        if (!item) return false;
+        const lines = Array.isArray(t.lines) ? t.lines.map((line) => (line && typeof line === "object" ? {
+          ...line,
+          ...(Array.isArray(line.starts) ? { starts: line.starts.slice() } : {})
+        } : line)) : [];
+        newTextEntries.push({
+          item,
+          font: t.font,
+          spacing: t.spacing,
+          variant: t.variant,
+          fill: t.fill,
+          stroke: t.stroke,
+          shadow: t.shadow,
+          shadowStroke: t.shadowStroke,
+          rasterScale: t.rasterScale,
+          lines,
+          key: t.key
+        });
+      }
+      for (let i = 0; i < newItems.length; i += 1) prepareItemDrawExtra(newItems[i]);
+      for (let i = 0; i < newItems.length; i += 1) {
+        const item = newItems[i];
+        if (item._textPassOnly !== true) itemByNode.set(item.node, item);
+        items.push(item);
+      }
+      for (let i = 0; i < newTextEntries.length; i += 1) {
+        const t = plan.textPlan[i];
+        const entry = newTextEntries[i];
+        textPlan.push(entry);
+        textByItem.set(entry.item, entry);
+        const nodeObj = entry.item.node;
+        if (!nodeObj) continue;
+        const gs = t.glyphState;
+        let state = glyphNodeCache.get(nodeObj);
+        const usableExisting = state && state.planKey === entry.key && state.planScale === entry.rasterScale
+          && state.planEpoch === glyphPlanEpoch && Array.isArray(state.lines);
+        if (!usableExisting) {
+          state = {
+            planKey: entry.key,
+            planScale: entry.rasterScale,
+            planEpoch: glyphPlanEpoch,
+            lines: entry.lines,
+            glyphKey: null,
+            glyphEpoch: -1
+          };
+          if (gs && gs.planEpoch === glyphPlanEpoch && gs.glyphEpoch === glyphPlanEpoch) {
+            state.glyphKey = gs.glyphKey;
+            state.glyphEpoch = gs.glyphEpoch;
+            state.quads = gs.quads;
+            state.shadows = gs.shadows;
+            state.decorations = gs.decorations;
+          }
+          if (!gs || gs.planEpoch !== glyphPlanEpoch) {
+            prepareGlyphLines({ font: entry.font, spacing: entry.spacing, variant: entry.variant, fill: entry.fill, stroke: entry.stroke, shadow: entry.shadow, shadowStroke: entry.shadowStroke }, entry.lines, entry.rasterScale);
+          }
+          glyphNodeCache.set(nodeObj, state);
+        }
+      }
+      pipelineRecordMetric("collectItemsReused", newItems.length);
+      return true;
+    };
+    const sceneCollectPlanBytes = (plan) => {
+      try {
+        const text = JSON.stringify(plan);
+        return typeof text === "string" ? text.length * 2 : 0;
+      } catch { return Infinity; }
+    };
+    const sceneCollectStore = (node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain, meta, itemsStart, textStart) => {
+      if (!meta) return;
+      const slice = items.slice(itemsStart);
+      const textSlice = textPlan.slice(textStart);
+      if (!slice.length) return;
+      const clipPrefixLen = Array.isArray(clips) ? clips.length : 0;
+      const chainPrefixLen = Array.isArray(groupChain) ? groupChain.length : 0;
+      const indexInfo = sceneNodeIndexMap(node);
+      const nodeIndex = indexInfo.map;
+      const nodes = indexInfo.nodes;
+      const itemIndexByObj = new Map();
+      for (let i = 0; i < slice.length; i += 1) itemIndexByObj.set(slice[i], i);
+      const rootParent = node.parentElement || null;
+      const planItems = new Array(slice.length);
+      for (let i = 0; i < slice.length; i += 1) {
+        const item = slice[i];
+        if (!item || !item.node) return;
+        if (item.range) return;
+        if (item._guardAnimated) return;
+        if (item.node._animatedStyle) return;
+        const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
+        if (tag === "canvas" || tag === "video") return;
+        if (isRangeInput(item.node)) return;
+        const styleObj = item.style || {};
+        const backdrop = styleObj.backdropFilter || styleObj.WebkitBackdropFilter;
+        if (backdrop && String(backdrop).trim() !== "" && String(backdrop).trim().toLowerCase() !== "none") return;
+        const nodeIdx = nodeIndex.get(item.node);
+        if (nodeIdx === undefined) return;
+        const domParent = item._domParent || null;
+        let domParentIndex = -1;
+        if (domParent && domParent !== rootParent) {
+          const pidx = nodeIndex.get(domParent);
+          if (pidx === undefined) return;
+          domParentIndex = pidx;
+        }
+        let fixedMarker = "none";
+        if (item.fixedGroup == null) fixedMarker = "none";
+        else if (fixedGroup != null && item.fixedGroup === fixedGroup) fixedMarker = "ext";
+        else {
+          const fidx = nodeIndex.get(item.fixedGroup);
+          if (fidx === undefined) return;
+          fixedMarker = fidx;
+        }
+        let clipOwned = false;
+        let clipPathOnly = false;
+        if (Array.isArray(item.clipChain) && item.clipChain.length > clipPrefixLen) {
+          if (item.clipChain.length !== clipPrefixLen + 1) return;
+          clipOwned = true;
+          clipPathOnly = item.clipChain[item.clipChain.length - 1].clipPathOnly === true;
+        }
+        const chainExtra = [];
+        const itemChain = Array.isArray(item.groupChain) ? item.groupChain : EMPTY_CHAIN;
+        if (itemChain.length < chainPrefixLen) return;
+        for (let li = chainPrefixLen; li < itemChain.length; li += 1) {
+          const level = itemChain[li];
+          if (!level || level.kind !== "opacity") return;
+          const keyIdx = nodeIndex.get(level.key);
+          if (keyIdx === undefined) return;
+          chainExtra.push({ kind: "opacity", nodeIndex: keyIdx, value: level.value });
+        }
+        const t = {
+          nodeIndex: nodeIdx,
+          geometry: item.geometry ? item.geometry.slice() : null,
+          content: item.content && item.content !== item.geometry ? item.content.slice() : null,
+          style: { ...styleObj },
+          matrix: item.transform && Array.isArray(item.transform.matrix) ? item.transform.matrix.slice() : IDENTITY,
+          ancestorOpacity: item.ancestorOpacity,
+          inlineLevel: item.inlineLevel === true,
+          positioned: item.positioned === true,
+          fixedGroup: fixedMarker,
+          clipOwned,
+          clipPathOnly,
+          chainExtra,
+          domParentIndex,
+          textPassOnly: item._textPassOnly === true
+        };
+        if (item._textPass) {
+          const tpi = itemIndexByObj.get(item._textPass);
+          if (tpi === undefined) return;
+          t.textPassIndex = tpi;
+        }
+        planItems[i] = t;
+      }
+      const planText = new Array(textSlice.length);
+      for (let i = 0; i < textSlice.length; i += 1) {
+        const entry = textSlice[i];
+        if (!entry || !entry.item) return;
+        const itemIdx = itemIndexByObj.get(entry.item);
+        if (itemIdx === undefined) return;
+        const gstate = glyphNodeCache.get(entry.item.node);
+        const glyphState = gstate ? {
+          planEpoch: gstate.planEpoch,
+          glyphEpoch: gstate.glyphEpoch,
+          glyphKey: gstate.glyphKey,
+          quads: gstate.quads,
+          shadows: gstate.shadows,
+          decorations: gstate.decorations
+        } : null;
+        planText[i] = {
+          itemIndex: itemIdx,
+          font: entry.font,
+          spacing: entry.spacing,
+          variant: sceneClonePlain(entry.variant),
+          fill: sceneClonePlain(entry.fill),
+          stroke: sceneClonePlain(entry.stroke),
+          shadow: sceneClonePlain(entry.shadow),
+          shadowStroke: sceneClonePlain(entry.shadowStroke),
+          rasterScale: entry.rasterScale,
+          lines: Array.isArray(entry.lines) ? entry.lines.map((line) => (line && typeof line === "object" ? {
+            ...line,
+            ...(Array.isArray(line.starts) ? { starts: line.starts.slice() } : {})
+          } : line)) : [],
+          key: entry.key,
+          glyphState
+        };
+      }
+      const plan = {
+        digest: meta.digest,
+        contextKey: meta.contextKey,
+        nodeCount: nodes.length,
+        clipPrefixLen,
+        chainPrefixLen,
+        items: planItems,
+        textPlan: planText
+      };
+      // 提交前复核：写入瞬间重新读取实时环境 contextKey，与收集开始时捕获的 contextKey 比对。
+      const currentCtx = sceneCollectContextOf(node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain);
+      if (currentCtx !== meta.contextKey || !pipelineReuseEnabled() || !pipelineFontsReady()) {
+        pipelineRecordReject("collect", "commit-revalidate-failed", "commitRejects");
+        return;
+      }
+      pipelineCacheSet("collect", meta.key, plan, sceneCollectPlanBytes(plan), { digest: meta.digest, contextKey: meta.contextKey });
+    };
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN) => {
+      let meta = null;
+      if (pipelineReuseEnabled() && pipelineFontsReady() && node && node._pipelineCacheRoot && node._pipelineDigest) {
+        const digest = pipelineSubtreeDigest(node, styleOfNode);
+        const contextKey = sceneCollectContextOf(node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain);
+        const key = pipelineLayerKey("collect", digest, contextKey, "", "", 0);
+        // 命中前复核：完整 digest/contextKey 串 + canonical 字节自复核（在 pipelineCacheLookup 内完成）
+        const cached = pipelineCacheLookup("collect", key, (entryValue) => {
+          if (!entryValue || entryValue.digest !== digest || entryValue.contextKey !== contextKey) return "context-mismatch";
+          return null;
+        });
+        if (cached) {
+          if (sceneCollectReplay(node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain, cached)) {
+            return;
+          }
+          pipelineRecordReject("collect", "skeleton-diff", null);
+        }
+        meta = { digest, contextKey, key };
+      }
+      const itemsStart = items.length;
+      const textStart = textPlan.length;
+      collectInner(node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain);
+      if (meta) {
+        try {
+          sceneCollectStore(node, clips, insideInline, insidePositioned, inheritedColor, inheritedOpacity, parentWorld, fixedGroup, groupChain, meta, itemsStart, textStart);
+        } catch { /* 缓存写入失败不影响本帧收集 */ }
+      }
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，

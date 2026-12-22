@@ -16,13 +16,336 @@
 
 import { evaluateMath, isMathExpression } from '../../compat/src/css/values.js';
 import { svgIntrinsicOf, layoutSvgChildBoxes } from '../page/svg-markup.js';
+import {
+  pipelineReuseEnabled, pipelineCacheLookup, pipelineCacheSet, pipelineRecordMetric, pipelineRecordReject,
+  pipelineContextKey, pipelineLayerKey, pipelineHash, pipelineNodeSelfDigest, pipelineSubtreeDigest, pipelineFloatBits,
+  pipelineFontsReady, pipelineFontsGeneration, pipelineCacheStats
+} from '../page/pipeline-cache.js';
 
 
 const TEXT_TAGS = new Set(['#text']);
 
-// 布局遍历必须包含运行时生成的 ::before/::after 盒；DOM 的 children / childNodes
-// 视图会过滤它们，但伪元素是真实排版/绘制子盒。测试替身有时把文本放在 childNodes
-// 而不是 _children，这里按 DOM 顺序补齐缺项，避免丢掉文本节点。
+function pipelineSetField(node, name, value) {
+  if (!node) return;
+  try {
+    Object.defineProperty(node, name, { value, writable: true, configurable: true, enumerable: false });
+  } catch {
+    try { node[name] = value; } catch { /* ignore */ }
+  }
+}
+
+function pipelineIsPseudo(node) {
+  return !!(node && (node._pseudo || node.pseudo));
+}
+
+// 诊断/分层定位掩码（仅在 pipelineReuseEnabled() 总开关打开后才有意义）：
+// bit0=prep 读写，bit1=NodeId 对账/layout 盒，bit2=scene collect 计划。
+function pipelineMaskHas(bit) {
+  const raw = globalThis.__typoraPipelineCacheMask;
+  if (raw == null || raw === undefined) return true;
+  const mask = Number(raw);
+  if (!Number.isFinite(mask)) return true;
+  return ((mask >>> 0) & bit) !== 0;
+}
+
+// 与 buildRequest.walk（fullHiddenWalk=true、shallow=false）的 entry 发射顺序一致：
+// 根节点优先，跳过文本节点，<svg> 不再下探，包含伪元素盒。
+function pipelineEntryNodeList(node, out = []) {
+  if (!node) return out;
+  if (node.nodeType && node.nodeType !== 1) return out;
+  const tag = String(node.tagName || node.tag || '').toLowerCase();
+  if (TEXT_TAGS.has(tag) || node.tag === '#text') return out;
+  out.push(node);
+  if (tag === 'svg') return out;
+  for (const child of childrenOf(node)) {
+    if (!child) continue;
+    if (child.nodeType && child.nodeType !== 1 && child.nodeType !== 3) continue;
+    const childTag = String(child.tagName || child.tag || '').toLowerCase();
+    if (child.nodeType === 3 || TEXT_TAGS.has(childTag) || child.tag === '#text') continue;
+    pipelineEntryNodeList(child, out);
+  }
+  return out;
+}
+
+// env 上下文键：DPR 直接取已归一 viewport.dpr（与 writeHeader 同源同值），覆盖宽高/DPR/rootFont/
+// parentFont/metricsRev/fontsReady/字体代次/baselineOff 等维度。任一维变化都会得到不同 key。
+function pipelineEnvContextKey(env, viewport, rootFontPx, parentFontPx) {
+  return pipelineContextKey({
+    vw: pipelineFloatBits(viewport.width),
+    vh: pipelineFloatBits(viewport.height),
+    dpr: pipelineFloatBits(viewport.dpr != null ? viewport.dpr : 1),
+    rootFont: pipelineFloatBits(rootFontPx),
+    parentFont: pipelineFloatBits(parentFontPx),
+    metricsRev: Number(env && env.metricsRev) >>> 0,
+    fontsReady: !!(env && env.fontsReady),
+    fontsGen: pipelineFontsGeneration(),
+    baselineOff: globalThis.__typoraDisableFlexBaselineAlign === true,
+    chLength: globalThis.__typoraDisableChLength !== true,
+    fullHidden: true,
+  });
+}
+
+// 父上下文签名（同一帧内按父节点记忆化）：含父 applyPath、父内容盒尺寸与祖先链关键样式摘要，
+// 隔离不同包含块约束下同结构子树的假命中。
+function pipelineParentContextSignature(parentNode, parentApplyPath, viewport, rootFontPx, styleOfRaw, cache) {
+  const pPath = parentApplyPath != null ? String(parentApplyPath) : '';
+  const pw = parentNode && parentNode.contentLayout && Number.isFinite(parentNode.contentLayout.w) ? parentNode.contentLayout.w : -1;
+  const ph = parentNode && parentNode.contentLayout && Number.isFinite(parentNode.contentLayout.h) ? parentNode.contentLayout.h : -1;
+  let ancStr = '';
+  let cursor = parentNode || null;
+  let depth = 0;
+  while (cursor && depth < 8) {
+    depth += 1;
+    if (cache && cache.has(cursor)) {
+      ancStr += cache.get(cursor);
+      break;
+    }
+    let st = {};
+    try { st = styleOfRaw(cursor) || {}; } catch { st = {}; }
+    ancStr += String(cursor.tagName || cursor.tag || '') + ':' + String(st.display || '') + ':' + String(st.position || '')
+      + ':' + String(st.fontSize || '') + ':' + String(st.transform || '') + ':' + String(st.writingMode || '')
+      + ':' + String(st.direction || '') + ':' + String(st.overflowX || st.overflow || '') + ':' + (cursor.hidden === true ? '1' : '0') + '>';
+    cursor = cursor.parentElement || null;
+  }
+  return pipelineHash(pPath + '|' + pipelineFloatBits(pw) + ',' + pipelineFloatBits(ph) + '|' + ancStr);
+}
+
+function pipelineLayerCacheKeyInfo(layer, env, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex) {
+  const envContextKey = pipelineEnvContextKey(env, viewport, rootFontPx, parentFontPx);
+  const contextKey = envContextKey + '|p:' + String(parentSig);
+  return {
+    envContextKey,
+    contextKey,
+    key: pipelineLayerKey(layer, digest, contextKey, '', '', orderIndex),
+  };
+}
+
+// 纯数据克隆：剥离所有身份/DOM 绑定字段，保证模板对象可安全 JSON/canonical 序列化。
+function pipelineCloneEntryTemplate(entry) {
+  const copy = { ...entry };
+  delete copy.node;
+  delete copy.nodeId;
+  delete copy.path;
+  delete copy.parent;
+  delete copy.applyPath;
+  delete copy.relPath;
+  delete copy.relParent;
+  if (copy.style && typeof copy.style === 'object') copy.style = { ...copy.style };
+  if (Array.isArray(copy.intrinsic)) copy.intrinsic = copy.intrinsic.slice();
+  if (copy.textMetrics && typeof copy.textMetrics === 'object') copy.textMetrics = { ...copy.textMetrics };
+  if (copy.fontMetrics && typeof copy.fontMetrics === 'object') copy.fontMetrics = { ...copy.fontMetrics };
+  if (copy.firstLine && typeof copy.firstLine === 'object') {
+    const fl = { ...copy.firstLine };
+    if (fl.style && typeof fl.style === 'object') fl.style = { ...fl.style };
+    if (fl.fontMetrics && typeof fl.fontMetrics === 'object') fl.fontMetrics = { ...fl.fontMetrics };
+    copy.firstLine = fl;
+  }
+  if (Array.isArray(copy.inline)) {
+    copy.inline = copy.inline.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const next = { ...item };
+      if (Array.isArray(next.advances)) next.advances = next.advances.slice();
+      if (next.firstLine && typeof next.firstLine === 'object') {
+        const fl = { ...next.firstLine };
+        if (Array.isArray(fl.advances)) fl.advances = fl.advances.slice();
+        next.firstLine = fl;
+      }
+      return next;
+    });
+  }
+  return copy;
+}
+
+// 把闭合子树 entry 切片转为与节点身份/稳定 key 无关的相对模板（relPath/relParent/childIdx）。
+// 非完整闭合子树或任何交叉引用超出本切片时返回 null，绝不入库。
+function pipelineBuildSubtreeTemplate(rootNode, slice, rootPath) {
+  if (!rootNode || !Array.isArray(slice) || !slice.length || !rootPath) return null;
+  const domNodes = pipelineEntryNodeList(rootNode, []);
+  if (domNodes.length !== slice.length) return null;
+  const keyToIndex = new Map();
+  for (let i = 0; i < slice.length; i += 1) {
+    const item = slice[i];
+    if (!item || item.path == null || keyToIndex.has(String(item.path))) return null;
+    keyToIndex.set(String(item.path), i);
+  }
+  const entries = new Array(slice.length);
+  for (let i = 0; i < slice.length; i += 1) {
+    const item = slice[i];
+    if (item.node !== domNodes[i]) return null;
+    const applyP = item.applyPath != null ? String(item.applyPath) : '';
+    if (i === 0) {
+      if (applyP !== rootPath) return null;
+    } else if (!applyP.startsWith(rootPath + '/') && !applyP.startsWith(rootPath + '::')) {
+      return null;
+    }
+    const parentIdx = item.parent != null && keyToIndex.has(String(item.parent)) ? keyToIndex.get(String(item.parent)) : -1;
+    if (i === 0 ? parentIdx !== -1 : (parentIdx < 0 || domNodes[parentIdx] !== domNodes[i].parentElement)) return null;
+    const tmpl = pipelineCloneEntryTemplate(item);
+    tmpl.relPath = applyP.slice(rootPath.length);
+    tmpl.relParent = parentIdx;
+    if (Array.isArray(tmpl.inline)) {
+      const nextInline = new Array(tmpl.inline.length);
+      for (let k = 0; k < tmpl.inline.length; k += 1) {
+        const inl = tmpl.inline[k];
+        if (!inl || inl.type !== 'element') { nextInline[k] = inl; continue; }
+        const childIdx = keyToIndex.get(String(inl.path));
+        if (childIdx === undefined || childIdx <= i || childIdx >= slice.length) return null;
+        const nextItem = { ...inl, childIdx };
+        delete nextItem.path;
+        nextInline[k] = nextItem;
+      }
+      tmpl.inline = nextInline;
+    }
+    entries[i] = tmpl;
+  }
+  return { entries, nodeCount: entries.length };
+}
+
+// 校验相对模板对新 DOM 子树完全适配（在 pipelineCacheLookup 的 verifyFn 中同步执行，全部通过才算 hit）。
+function pipelineValidateTemplatesForNodes(cached, templates, newNodes, digest, contextKey, parentSig, orderIndex) {
+  if (!cached || !Array.isArray(templates) || !templates.length) return 'skeleton-diff';
+  if (cached.digest !== digest || cached.contextKey !== contextKey) return 'context-mismatch';
+  if (cached.parentSig !== parentSig || cached.orderIndex !== orderIndex) return 'parent-or-order-mismatch';
+  if (templates.length !== newNodes.length || newNodes[0] == null) return 'skeleton-diff';
+  for (let index = 0; index < templates.length; index += 1) {
+    const tmpl = templates[index];
+    const target = newNodes[index];
+    if (!tmpl || !target) return 'skeleton-diff';
+    if (String(target.tagName || target.tag || '').toLowerCase() !== String(tmpl.tag || '').toLowerCase()) return 'skeleton-diff';
+    if (index === 0) {
+      if (tmpl.relParent !== -1 || tmpl.relPath !== '') return 'skeleton-diff';
+    } else {
+      if (!(Number.isInteger(tmpl.relParent) && tmpl.relParent >= 0 && tmpl.relParent < index)) return 'skeleton-diff';
+      if (newNodes[tmpl.relParent] !== target.parentElement) return 'parent-or-order-mismatch';
+      if (typeof tmpl.relPath !== 'string' || !(tmpl.relPath.startsWith('/') || tmpl.relPath.startsWith('::'))) return 'skeleton-diff';
+    }
+    if (Array.isArray(tmpl.inline)) {
+      for (const inl of tmpl.inline) {
+        if (!inl || typeof inl !== 'object' || inl.type !== 'element') continue;
+        if (!Number.isInteger(inl.childIdx) || inl.childIdx < 0 || inl.childIdx >= templates.length) return 'skeleton-diff';
+      }
+    }
+  }
+  return null;
+}
+
+function pipelineReadCachedSubtree(pipelineReuse, node, path, nodeKey, parentKey, orderIndex, viewport, rootFontPx, parentFontPx, keyForNode, styleOf) {
+  if (!pipelineReuseEnabled() || !pipelineReuse || !node || !node._pipelineDigest) return null;
+  if (!pipelineMaskHas(1)) return null;
+  // 只对本轮显式标记的子树根做 prep 查询，避免在后代重复查键导致 miss/hit 计数失真。
+  if (pipelineReuse.candidates && !pipelineReuse.candidates.has(node)) return null;
+  const env = pipelineReuse.env;
+  const digest = String(node._pipelineDigest);
+  const parent = node.parentElement || null;
+  const parentPath = parentPathOf(path);
+  const parentSig = pipelineParentContextSignature(parent, parentPath, viewport, rootFontPx, styleOf, pipelineReuse.parentSigCache || null);
+  const info = pipelineLayerCacheKeyInfo('prep', env, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex);
+  const newNodes = pipelineEntryNodeList(node, []);
+  // 命中应用前环境复核：当前实时 env（metricsRev/rootFont/fontsReady/baselineOff 等）必须与本轮开始时一致。
+  const liveEnvKey = pipelineReuse.liveEnvContextKeyOf ? pipelineReuse.liveEnvContextKeyOf(parentFontPx) : info.envContextKey;
+  const passEnvKey = pipelineReuse.envContextKeyOf ? pipelineReuse.envContextKeyOf(parentFontPx) : info.envContextKey;
+  if (liveEnvKey !== passEnvKey) pipelineRecordMetric('epochAborts', 1);
+  const cached = pipelineCacheLookup('prep', info.key, (value, record) => {
+    if (liveEnvKey !== passEnvKey) return 'context-mismatch';
+    if (!record || record.contextKey !== info.contextKey) return 'context-mismatch';
+    return pipelineValidateTemplatesForNodes(value, value && value.entries, newNodes, digest, info.contextKey, parentSig, orderIndex);
+  });
+  if (!cached || !Array.isArray(cached.entries)) return null;
+  const templates = cached.entries;
+  const keys = new Array(templates.length);
+  for (let index = 0; index < templates.length; index += 1) {
+    keys[index] = index === 0 ? String(nodeKey) : String(keyForNode(newNodes[index], path + templates[index].relPath));
+  }
+  const entries = new Array(templates.length);
+  for (let index = 0; index < templates.length; index += 1) {
+    const tmpl = templates[index];
+    const target = newNodes[index];
+    const entry = pipelineCloneEntryTemplate(tmpl);
+    delete entry.relPath;
+    delete entry.relParent;
+    entry.path = keys[index];
+    entry.parent = index === 0 ? parentKey : keys[tmpl.relParent];
+    entry.applyPath = path + tmpl.relPath;
+    entry.orderIndex = index === 0 ? orderIndex : tmpl.orderIndex;
+    if (Array.isArray(entry.inline)) {
+      entry.inline = entry.inline.map((item) => {
+        if (!item || typeof item !== 'object' || item.type !== 'element') return item;
+        const next = { ...item, path: keys[item.childIdx] };
+        delete next.childIdx;
+        return next;
+      });
+    }
+    // prep 命中只复用纯数据模板，按新 key 绑定；不拷贝旧数字 nodeId，由内核按新 key 正常分配/映射。
+    delete entry.nodeId;
+    entry.node = target;
+    entries[index] = entry;
+  }
+  pipelineRecordMetric('styleSigReused', entries.length);
+  return entries;
+}
+
+function pipelineCopyNodeBox(oldNode, newNode) {
+  if (!oldNode || !newNode || oldNode.nodeType === 3 || newNode.nodeType === 3) return;
+  if (oldNode.layout) newNode.layout = { x: oldNode.layout.x, y: oldNode.layout.y, w: oldNode.layout.w, h: oldNode.layout.h };
+  if (oldNode.contentLayout) newNode.contentLayout = { x: oldNode.contentLayout.x, y: oldNode.contentLayout.y, w: oldNode.contentLayout.w, h: oldNode.contentLayout.h };
+  if (Array.isArray(oldNode.lines)) newNode.lines = oldNode.lines.map((line) => (line && typeof line === 'object' ? { ...line } : line));
+}
+
+function pipelineBoxesOfNodes(nodes) {
+  const boxes = [];
+  for (const node of nodes) {
+    if (!node || node.nodeType === 3) { boxes.push(null); continue; }
+    const layout = node.layout ? [node.layout.x, node.layout.y, node.layout.w, node.layout.h] : null;
+    const content = node.contentLayout ? [node.contentLayout.x, node.contentLayout.y, node.contentLayout.w, node.contentLayout.h] : null;
+    const lines = Array.isArray(node.lines) ? node.lines.map((line) => (line && typeof line === 'object' ? { ...line } : line)) : [];
+    boxes.push({ layout, content, lines });
+  }
+  return boxes;
+}
+
+function pipelineApplyBoxSnapshots(nodes, boxes) {
+  if (!Array.isArray(nodes) || !Array.isArray(boxes) || nodes.length !== boxes.length) return 0;
+  let applied = 0;
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    const box = boxes[i];
+    if (!node || node.nodeType === 3 || !box) continue;
+    if (Array.isArray(box.layout)) node.layout = { x: box.layout[0], y: box.layout[1], w: box.layout[2], h: box.layout[3] };
+    if (Array.isArray(box.content)) node.contentLayout = { x: box.content[0], y: box.content[1], w: box.content[2], h: box.content[3] };
+    node.lines = Array.isArray(box.lines) ? box.lines.map((line) => (line && typeof line === 'object' ? { ...line } : line)) : [];
+    applied += 1;
+  }
+  return applied;
+}
+
+// layout 快照读取：命中前做 canonical/context/几何结构复核，命中后写回盒子（只读命中，不重复写库）。
+function pipelineLookupLayoutSnapshot(pipelineReuse, newNodes, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex) {
+  if (!pipelineReuseEnabled() || !pipelineReuse || !pipelineMaskHas(1) || !pipelineMaskHas(2)) return null;
+  const info = pipelineLayerCacheKeyInfo('layout', pipelineReuse.env, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex);
+  const liveEnvKey = pipelineReuse.liveEnvContextKeyOf ? pipelineReuse.liveEnvContextKeyOf(parentFontPx) : info.envContextKey;
+  const passEnvKey = pipelineReuse.envContextKeyOf ? pipelineReuse.envContextKeyOf(parentFontPx) : info.envContextKey;
+  const cached = pipelineCacheLookup('layout', info.key, (value, record) => {
+    if (liveEnvKey !== passEnvKey) return 'context-mismatch';
+    if (!value || !Array.isArray(value.boxes) || value.boxes.length !== newNodes.length) return 'skeleton-diff';
+    if (value.digest !== digest || value.contextKey !== info.contextKey) return 'context-mismatch';
+    if (value.parentSig !== parentSig || value.orderIndex !== orderIndex) return 'parent-or-order-mismatch';
+    if (record && record.contextKey !== info.contextKey) return 'context-mismatch';
+    return null;
+  });
+  if (!cached) return null;
+  const applied = pipelineApplyBoxSnapshots(newNodes, cached.boxes);
+  return applied === newNodes.length ? cached : null;
+}
+
+function pipelineStoreLayoutSnapshot(pipelineReuse, newNodes, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex) {
+  if (!pipelineReuseEnabled() || !pipelineReuse || !pipelineMaskHas(1)) return false;
+  const info = pipelineLayerCacheKeyInfo('layout', pipelineReuse.env, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex);
+  const boxes = pipelineBoxesOfNodes(newNodes);
+  return pipelineCacheSet('layout', info.key, {
+    digest, contextKey: info.contextKey, parentSig, orderIndex, boxes,
+  }, undefined, { digest, contextKey: info.contextKey });
+}
+
 const childrenOf = (node) => {
   const own = node._children;
   if (Array.isArray(own) && typeof node.invalidateComputed === 'function') {
@@ -486,6 +809,7 @@ export function buildRequest(root, viewport, options = {}) {
   const rootOrderIndex = options.rootOrderIndex != null && Number.isFinite(Number(options.rootOrderIndex)) ? Number(options.rootOrderIndex) : 0;
   const rootApplyPath = options.rootApplyPath != null ? String(options.rootApplyPath) : null;
   const rootParentFontPx = options.parentFontPx != null && Number.isFinite(Number(options.parentFontPx)) ? Number(options.parentFontPx) : null;
+  const pipelineReuse = options.pipelineReuse && stableKeys && !localRoot && !shallowRequest && options.fullHiddenWalk === true ? options.pipelineReuse : null;
   const keyForNode = (node, fallbackPath) => {
     if (!stableKeys) return fallbackPath;
     let key = null;
@@ -534,6 +858,18 @@ export function buildRequest(root, viewport, options = {}) {
 
   const walk = (node, path, parentFontPx = 16, orderIndex = 0, parentKey = null, keyOverride = null) => {
     const nodeKey = stableKeys ? (keyOverride != null ? String(keyOverride) : keyForNode(node, path)) : path;
+    if (pipelineReuse) {
+      const cachedEntries = pipelineReadCachedSubtree(pipelineReuse, node, path, nodeKey, parentKey, orderIndex, viewport, rootFontPx, parentFontPx, keyForNode, styleOf);
+      if (cachedEntries) {
+        for (const entry of cachedEntries) emit(entry);
+        return;
+      }
+      // 本轮 prep 候选子树根且未命中：登记实际走原路径深建的本候选根（即使由祖先深建内嵌触发也能捕获）。
+      if (pipelineReuse.candidates && pipelineReuse.candidates.has(node)
+        && pipelineReuse.builtCandidateRoots && node && node._pipelineDigest) {
+        pipelineReuse.builtCandidateRoots.add(node);
+      }
+    }
     // 继承来的字号必须**显式写下来**：样式里没有 fontSize 时，measure.js 的 fontOf 会退回
     // 16px，而内核按继承到的父级字号排版——同一个元素两套字号。
     // 打砖块的标题就是例子：h1 是 clamp(74px,12vw,136px)（解析成 96px），里面的 span
@@ -1859,7 +2195,43 @@ export function createRustBackend(options = {}) {
           };
           const rootFontPx = resolveRootFontPx();
           const styleOfRaw = options.styleOf || ((node) => node.style || {});
+          const firstLineOf = typeof options.firstLineStyleOf === 'function'
+            ? options.firstLineStyleOf
+            : ((node) => (node && node.firstLineStyle) || null);
+          const liveRootFontPxOf = () => {
+            let value = options.rootFontSize;
+            try { if (typeof value === 'function') value = value(viewport); } catch { value = null; }
+            const n = Number(value);
+            return Number.isFinite(n) && n > 0 ? n : 16;
+          };
+          const liveMetricsRevOf = () => Number(observer && typeof observer.getMetricsRev === 'function' ? observer.getMetricsRev() : 0) >>> 0;
+          const initialFontsReady = pipelineFontsReady();
+          // fontsReady 用真实 pipelineFontsReady() 判定（不再硬编码 true）；未就绪或总开关 off 时不启用复用。
+          const pipelineRuntime = (!pipelineReuseEnabled() || !initialFontsReady) ? null : {
+            metricsRev: liveMetricsRevOf(),
+            fontsReady: initialFontsReady,
+            dpr: viewport.dpr, // 与 P0① normalizeRequestViewport / writeHeader 完全同源同值
+          };
           const fontPxCache = new WeakMap();
+          const pipelineParentSigCache = new WeakMap();
+          const envContextCache = new Map();
+          const passEnvContextKeyOfFont = (fontPx) => {
+            const key = pipelineFloatBits(fontPx);
+            let value = envContextCache.get(key);
+            if (value === undefined) {
+              value = pipelineRuntime ? pipelineEnvContextKey(pipelineRuntime, viewport, rootFontPx, fontPx) : '';
+              envContextCache.set(key, value);
+            }
+            return value;
+          };
+          // 实时读取当前环境构造 contextKey（不经过 pass 缓存），供提交前/命中前 epoch 复核。
+          const liveEnvContextKeyOfFont = (fontPx) => {
+            if (!pipelineRuntime) return '';
+            return pipelineEnvContextKey(
+              { metricsRev: liveMetricsRevOf(), fontsReady: pipelineFontsReady() },
+              viewport, liveRootFontPxOf(), fontPx,
+            );
+          };
           const ownFontPxOf = (node) => {
             if (!node) return rootFontPx;
             const cached = fontPxCache.get(node);
@@ -1880,6 +2252,16 @@ export function createRustBackend(options = {}) {
             fontPxCache.set(node, px);
             return px;
           };
+          const pipelinePassCandidates = new Set();
+          const pipelineDeepBuiltRoots = new Set();
+          const pipelineReuseObj = pipelineRuntime ? {
+            env: pipelineRuntime,
+            parentSigCache: pipelineParentSigCache,
+            candidates: pipelinePassCandidates,
+            envContextKeyOf: passEnvContextKeyOfFont,
+            liveEnvContextKeyOf: liveEnvContextKeyOfFont,
+            builtCandidateRoots: pipelineDeepBuiltRoots,
+          } : null;
           const baseOptions = (batch, extra = null) => ({
             ...options,
             stableKeys: true,
@@ -1887,6 +2269,7 @@ export function createRustBackend(options = {}) {
             fullHiddenWalk: true,
             prefetchMeasures: undefined,
             entrySigCache: obs.sigCache,
+            ...(pipelineRuntime ? { pipelineReuse: pipelineReuseObj } : {}),
             ...(batch ? { textBatch: batch, deferMeasures: true } : {}),
             ...(extra || {}),
           });
@@ -1948,11 +2331,101 @@ export function createRustBackend(options = {}) {
               }
             }
           };
+          const annotatePipelineNodes = (entries) => {
+            if (!pipelineRuntime || !pipelineReuseEnabled() || !Array.isArray(entries) || !entries.length) return;
+            for (const entry of entries) {
+              const node = entry && entry.node;
+              if (!node || node.nodeType === 3) continue;
+              const parent = node.parentElement;
+              const parentFontPx = parent ? ownFontPxOf(parent) : rootFontPx;
+              const parentKey = parent ? keyOf(parent) : null;
+              const orderIndex = observerOrderIndex(node);
+              pipelineSetField(node, '_pipelineCacheContextKey', passEnvContextKeyOfFont(parentFontPx));
+              pipelineSetField(node, '_pipelineCacheKey', entry.path);
+              if (entry.applyPath != null) pipelineSetField(node, '_pipelineApplyPath', entry.applyPath);
+              pipelineSetField(node, '_pipelineOrderIndex', orderIndex);
+              pipelineSetField(node, '_pipelineParentKey', parentKey);
+              if (node._pipelineRebuildSnapshot) {
+                try { delete node._pipelineRebuildSnapshot; } catch { node._pipelineRebuildSnapshot = undefined; }
+              }
+            }
+          };
+          const capturePipelineCaches = (entries) => {
+            if (!pipelineRuntime || !pipelineReuseEnabled()) return;
+            // 提交前复核（epoch revalidate）统一上提到批次写入前：实时 metricsRev/rootFont/fontsReady/baselineOff
+            // 与本轮开始不一致时，整批不写入（也不钉新上下文标注），记录 commitRejects 与 rejectReasons。
+            const envStableAtCapture = pipelineFontsReady()
+              && liveEnvContextKeyOfFont(rootFontPx) === passEnvContextKeyOfFont(rootFontPx);
+            if (!envStableAtCapture) {
+              pipelineRecordReject('prep', 'commit-revalidate-failed', 'commitRejects');
+              pipelineRecordMetric('epochAborts', 1);
+              return;
+            }
+            if (!Array.isArray(entries) || !entries.length) return;
+            annotatePipelineNodes(entries);
+            if (!pipelineDeepBuiltRoots.size || !pipelineMaskHas(1)) return;
+            const entryByNode = new Map();
+            for (const entry of entries) if (entry && entry.node) entryByNode.set(entry.node, entry);
+            const capturedFontPxOf = (node) => {
+              const parent = node.parentElement;
+              return parent ? ownFontPxOf(parent) : rootFontPx;
+            };
+            for (const node of pipelineDeepBuiltRoots) {
+              if (!node || node === root || !node._pipelineCacheRoot || !node._pipelineDigest) continue;
+              if (!observerIsAttached(node, root)) continue;
+              const parent = node.parentElement;
+              const parentFontPx = capturedFontPxOf(node);
+              const passEnvKey = passEnvContextKeyOfFont(parentFontPx);
+              const liveEnvKey = liveEnvContextKeyOfFont(parentFontPx);
+              // 提交前复核（epoch revalidate）：实时 metricsRev/rootFont/fontsReady/baselineOff/DPR 任一变化即丢弃候选不写入。
+              if (!pipelineReuseEnabled() || !pipelineFontsReady() || liveEnvKey !== passEnvKey) {
+                pipelineRecordReject('prep', 'commit-revalidate-failed', 'commitRejects');
+                pipelineRecordMetric('epochAborts', 1);
+                continue;
+              }
+              const rootPath = observerApplyPath(node, root) || node._pipelineApplyPath;
+              if (!rootPath) continue;
+              const domNodes = pipelineEntryNodeList(node, []);
+              const slice = domNodes.map((domNode) => entryByNode.get(domNode));
+              if (!slice.length || slice.some((item) => !item)) continue;
+              const template = pipelineBuildSubtreeTemplate(node, slice, rootPath);
+              if (!template) continue;
+              const digest = String(node._pipelineDigest);
+              const orderIndex = observerOrderIndex(node);
+              const parentPath = parentPathOf(rootPath);
+              const parentSig = pipelineParentContextSignature(parent, parentPath, viewport, rootFontPx, styleOfRaw, pipelineParentSigCache);
+              const prepInfo = pipelineLayerCacheKeyInfo('prep', pipelineRuntime, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex);
+              pipelineCacheSet('prep', prepInfo.key, {
+                digest, contextKey: prepInfo.contextKey, parentSig, orderIndex, entries: template.entries,
+              }, undefined, { digest, contextKey: prepInfo.contextKey });
+              if (pipelineMaskHas(2)) {
+                pipelineStoreLayoutSnapshot(pipelineReuseObj, domNodes, viewport, rootFontPx, parentFontPx, digest, parentSig, orderIndex);
+              }
+            }
+          };
+          let pipelineFrameStart = null;
+          const pipelineTraceFields = () => {
+            if (!pipelineFrameStart) return {};
+            const end = pipelineCacheStats();
+            return {
+              pipelinePrepHits: end.layers.prep.hits - pipelineFrameStart.layers.prep.hits,
+              pipelinePrepMisses: end.layers.prep.misses - pipelineFrameStart.layers.prep.misses,
+              pipelinePrepStores: end.layers.prep.stores - pipelineFrameStart.layers.prep.stores,
+              pipelineLayoutHits: end.layers.layout.hits - pipelineFrameStart.layers.layout.hits,
+              pipelineLayoutMisses: end.layers.layout.misses - pipelineFrameStart.layers.layout.misses,
+              pipelineLayoutStores: end.layers.layout.stores - pipelineFrameStart.layers.layout.stores,
+              pipelineNodeIdReused: end.extra.nodeIdReused - pipelineFrameStart.extra.nodeIdReused,
+              pipelineNodeIdRejected: end.extra.nodeIdRejected - pipelineFrameStart.extra.nodeIdRejected,
+              pipelineLayoutApplied: end.extra.layoutApplied - pipelineFrameStart.extra.layoutApplied,
+              pipelineStyleSigReused: end.extra.styleSigReused - pipelineFrameStart.extra.styleSigReused,
+            };
+          };
           const pushTrace = (fields) => {
             if (!trace) return;
             const round = (value) => +(Number(value) || 0).toFixed(2);
             trace.push({
               ...(fields.textBatch ? { textBatch: fields.textBatch } : {}),
+              ...pipelineTraceFields(),
               prepMs: round(fields.prepMs),
               textBatchMs: round(fields.textBatchMs),
               buildMs: round(fields.buildMs),
@@ -2004,6 +2477,9 @@ export function createRustBackend(options = {}) {
           const textBatchActive = () => !!textBatchScheduler && globalThis.__typoraDisableTextBatch !== true;
           const runObserverPass = (checkContainers, allowInitialFull) => {
             const passStarted = trace ? performance.now() : 0;
+            pipelineFrameStart = pipelineRuntime ? pipelineCacheStats() : null;
+            pipelinePassCandidates.clear();
+            pipelineDeepBuiltRoots.clear();
             const batch = observer.takeInvalidations(root);
             const records = batch && batch.records ? batch.records : (Array.isArray(batch) ? batch : []);
             const overflow = batch && batch.overflow === true;
@@ -2030,6 +2506,7 @@ export function createRustBackend(options = {}) {
               applyBoxes(root, response);
               const applied = trace ? performance.now() : 0;
               replaceLiveEntries(fullEntries);
+              capturePipelineCaches(fullEntries);
               obs.ready = true;
               obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
               const container = runAfterLayout(checkContainers);
@@ -2069,6 +2546,7 @@ export function createRustBackend(options = {}) {
               applyBoxes(root, response);
               const applied = trace ? performance.now() : 0;
               replaceLiveEntries(fullEntries);
+              capturePipelineCaches(fullEntries);
               obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
               const container = runAfterLayout(checkContainers);
               pushTrace({
@@ -2124,7 +2602,172 @@ export function createRustBackend(options = {}) {
               addAncestorsShallow(parent);
             };
 
+            const pipelineReusedSources = new Set();
+            const pipelineFullReuseParents = new Set();
+            if (pipelineRuntime) {
+              const processedParents = new Set();
+              for (const record of records) {
+                if (!record || record.kind !== 'structure' || record.op !== 'rebuild' || !record.parent) continue;
+                const parent = record.parent;
+                if (processedParents.has(parent)) continue;
+                processedParents.add(parent);
+                const snapshot = parent._pipelineRebuildSnapshot;
+                if (!snapshot) continue;
+                try {
+                  if (!observerIsAttached(parent, root)) continue;
+                  const childrenAll = observerChildrenList(parent);
+                  const oldChildren = Array.isArray(snapshot.oldChildren) ? snapshot.oldChildren : [];
+                  let hasPseudo = false;
+                  for (const child of childrenAll) if (pipelineIsPseudo(child)) { hasPseudo = true; break; }
+                  if (!hasPseudo) for (const oldChild of oldChildren) if (pipelineIsPseudo(oldChild)) { hasPseudo = true; break; }
+                  if (hasPseudo) continue;
+                  const children = childrenAll;
+                  const digests = [];
+                  for (const child of children) {
+                    const digest = pipelineSubtreeDigest(child, styleOfRaw, firstLineOf);
+                    digests.push(digest);
+                    // 标记本轮 prep 候选子树根（结构/内容/DPR 变化导致不转移的子树据此查 prep 新键并回写模板）。
+                    pipelineSetField(child, '_pipelineDigest', digest);
+                    pipelineSetField(child, '_pipelineCacheRoot', true);
+                    pipelinePassCandidates.add(child);
+                  }
+                  if (!pipelineMaskHas(2)) continue;
+                  const parentDigest = pipelineNodeSelfDigest(parent, styleOfRaw, firstLineOf);
+                  const oldDigests = Array.isArray(snapshot.oldDigests) ? snapshot.oldDigests : [];
+                  if (!(children.length > 0 && parentDigest === snapshot.parentSelfDigest)) continue;
+                  const parentFontPx = ownFontPxOf(parent);
+                  const parentKey = keyOf(parent);
+                  const contextKey = passEnvContextKeyOfFont(parentFontPx);
+                  const usedOldKeys = new Set();
+                  let pairedCount = 0;
+                  const collectPairs = (oldNode, newNode, pairs) => {
+                    if (!oldNode || !newNode) return false;
+                    const oldText = oldNode.nodeType === 3;
+                    const newText = newNode.nodeType === 3;
+                    if (oldText !== newText) return false;
+                    if (oldText) {
+                      const oldRaw = oldNode._text != null ? oldNode._text : (oldNode.textContent != null ? oldNode.textContent : '');
+                      const newRaw = newNode._text != null ? newNode._text : (newNode.textContent != null ? newNode.textContent : '');
+                      if (String(oldRaw) !== String(newRaw)) return false;
+                      pairs.push([oldNode, newNode]);
+                      return true;
+                    }
+                    if (oldNode === newNode) return false;
+                    if (oldNode.nodeType && oldNode.nodeType !== 1) return false;
+                    if (newNode.nodeType && newNode.nodeType !== 1) return false;
+                    if (String(oldNode.tagName || oldNode.tag || '') !== String(newNode.tagName || newNode.tag || '')) return false;
+                    if (String(oldNode.pseudo || '') !== String(newNode.pseudo || '')) return false;
+                    pairs.push([oldNode, newNode]);
+                    const oldKids = childrenOf(oldNode);
+                    const newKids = childrenOf(newNode);
+                    if (oldKids.length !== newKids.length) return false;
+                    for (let ki = 0; ki < oldKids.length; ki += 1) {
+                      if (!collectPairs(oldKids[ki], newKids[ki], pairs)) return false;
+                    }
+                    return true;
+                  };
+                  for (let ci = 0; ci < children.length; ci += 1) {
+                    const target = children[ci];
+                    const source = ci < oldChildren.length ? oldChildren[ci] : null;
+                    if (!source || source === target || observerIsAttached(source, root)) continue;
+                    if (oldDigests[ci] == null || oldDigests[ci] !== digests[ci]) continue;
+                    if (source._pipelineOrderIndex !== ci || source._pipelineParentKey !== parentKey) continue;
+                    if (source._pipelineCacheContextKey !== contextKey) continue;
+                    const sourceKey = obs.keys.get(source);
+                    if (!sourceKey) continue;
+                    // 墓碑/非 live 复核：source key 必须仍指向当前 live 的 source 自身（已删除/墓碑 key 绝不复活）。
+                    if (obs.live.get(sourceKey) !== source) {
+                      pipelineRecordMetric('nodeIdRejected', 1);
+                      pipelineRecordReject('layout', 'nodeid-tombstone', null);
+                      continue;
+                    }
+                    const pairs = [];
+                    if (!collectPairs(source, target, pairs)) {
+                      pipelineRecordMetric('nodeIdRejected', 1);
+                      pipelineRecordReject('layout', 'skeleton-diff', null);
+                      continue;
+                    }
+                    // 命中应用前双射与墓碑复核（原子：任一节点不过，整棵子树不转移、不改写 key）。
+                    let ok = true;
+                    const pairKeys = new Set();
+                    const keyMoves = [];
+                    const targetSet = new Set();
+                    for (const [oldNode, newNode] of pairs) {
+                      if (targetSet.has(newNode)) { ok = false; break; }
+                      targetSet.add(newNode);
+                      if (oldNode.nodeType === 3) continue;
+                      const oldKey = obs.keys.get(oldNode);
+                      if (oldKey != null) {
+                        if (pairKeys.has(oldKey) || usedOldKeys.has(oldKey)) { ok = false; break; }
+                        if (obs.live.get(oldKey) !== oldNode) { ok = false; break; } // 非墓碑/live 校验
+                        pairKeys.add(oldKey);
+                        keyMoves.push([oldKey, oldNode, newNode]);
+                      }
+                    }
+                    if (!ok) {
+                      pipelineRecordMetric('nodeIdRejected', 1);
+                      pipelineRecordReject('layout', 'nodeid-non-bijective', null);
+                      continue;
+                    }
+                    // 原子提交 key/NodeId 转移
+                    for (const key of pairKeys) usedOldKeys.add(key);
+                    for (const [oldKey, , newNode] of keyMoves) {
+                      obs.keys.set(newNode, oldKey);
+                      obs.live.set(oldKey, newNode);
+                    }
+                    let elementPairs = 0;
+                    for (const [oldNode, newNode] of pairs) {
+                      if (oldNode.nodeType === 3) continue;
+                      elementPairs += 1;
+                      if (Number.isInteger(oldNode._nodeId)) pipelineSetField(newNode, '_nodeId', oldNode._nodeId);
+                      for (const field of ['_pipelineOrderIndex', '_pipelineParentKey', '_pipelineCacheContextKey', '_pipelineCacheKey', '_pipelineApplyPath']) {
+                        if (oldNode[field] !== undefined) pipelineSetField(newNode, field, oldNode[field]);
+                      }
+                    }
+                    // layout 快照：命中则直接应用已复核几何（命中不重复写库）；未命中拷贝源盒并写入快照。
+                    const targetNodes = pipelineEntryNodeList(target, []);
+                    const childApplyPath = observerApplyPath(target, root) || '';
+                    const childParentPath = parentPathOf(childApplyPath);
+                    const parentSig = pipelineParentContextSignature(parent, childParentPath, viewport, rootFontPx, styleOfRaw, pipelineParentSigCache);
+                    const layoutHit = pipelineLookupLayoutSnapshot(pipelineReuseObj, targetNodes, viewport, rootFontPx, parentFontPx, digests[ci], parentSig, ci);
+                    if (layoutHit) {
+                      pipelineRecordMetric('layoutApplied', layoutHit.boxes.length);
+                    } else {
+                      for (const [oldNode, newNode] of pairs) if (oldNode.nodeType !== 3) pipelineCopyNodeBox(oldNode, newNode);
+                      if (liveEnvContextKeyOfFont(parentFontPx) !== passEnvContextKeyOfFont(parentFontPx)) {
+                        pipelineRecordReject('layout', 'commit-revalidate-failed', 'commitRejects');
+                        pipelineRecordMetric('epochAborts', 1);
+                      } else {
+                        pipelineStoreLayoutSnapshot(pipelineReuseObj, targetNodes, viewport, rootFontPx, parentFontPx, digests[ci], parentSig, ci);
+                      }
+                    }
+                    pipelineReusedSources.add(source);
+                    pairedCount += 1;
+                    pipelineRecordMetric('nodeIdReused', elementPairs);
+                  }
+                  if (pairedCount > 0 && pairedCount === children.length && children.length === oldChildren.length) {
+                    pipelineFullReuseParents.add(parent);
+                  }
+                } finally {
+                  try { delete parent._pipelineRebuildSnapshot; } catch { parent._pipelineRebuildSnapshot = undefined; }
+                }
+              }
+            } else {
+              for (const record of records) {
+                if (!record || record.kind !== 'structure' || record.op !== 'rebuild' || !record.parent) continue;
+                const parent = record.parent;
+                if (parent._pipelineRebuildSnapshot) {
+                  try { delete parent._pipelineRebuildSnapshot; } catch { parent._pipelineRebuildSnapshot = undefined; }
+                }
+              }
+            }
+
             for (const record of records) {
+              if (pipelineRuntime) {
+                if (record.kind === 'structure' && record.parent && pipelineFullReuseParents.has(record.parent)) continue;
+                if (record.kind === 'structure' && record.op === 'remove' && record.child && pipelineReusedSources.has(record.child)) continue;
+                if (record.kind === 'text' && record.node && pipelineFullReuseParents.has(record.node)) continue;
+              }
               if (!record) continue;
               if (record.kind === 'viewport') {
                 rootMarked = true;
@@ -2280,6 +2923,24 @@ export function createRustBackend(options = {}) {
 
             if (!entries.length && !removeList.length && !viewportChanged) {
               const container = runAfterLayout(checkContainers);
+              if (trace) {
+                pushTrace({
+                  prepMs: 0,
+                  textBatchMs: 0,
+                  buildMs: trace ? performance.now() - passStarted : 0,
+                  kernelMs: 0,
+                  applyMs: 0,
+                  containerMs: container.ms,
+                  upserts: 0,
+                  nodes: 0,
+                  visitedNodes: 0,
+                  recordsProcessed: records.length,
+                  removed: 0,
+                  reset: false,
+                  delta: true,
+                  reused: true,
+                });
+              }
               return container.changed;
             }
 
@@ -2299,6 +2960,7 @@ export function createRustBackend(options = {}) {
             applyBoxes(root, response, { nodeByKey: obs.live });
             const applied = trace ? performance.now() : 0;
             for (const node of detachedTop) removeLiveSubtree(node);
+            capturePipelineCaches(entries);
             obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
             const container = runAfterLayout(checkContainers);
             pushTrace({
