@@ -68,6 +68,7 @@ export function createTextBatchScheduler(options = {}) {
     prebakeEngineHash: options.prebakeEngineHash,
     prebakeRulesDigest: options.prebakeRulesDigest,
     getFontCtx: options.getPrebakeFontCtx,
+    prebakeRetryCooldownMs: options.prebakeRetryCooldownMs,
   });
 
   function createBatch() {

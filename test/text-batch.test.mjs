@@ -1,6 +1,9 @@
 import test, { after, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import zlib from 'node:zlib';
+import { createWxPrebakeFetchImpl, readWxPrebakeText } from '../src/page/wx-prebake-loader.js';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +17,7 @@ import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 import { cssStyleOf } from '../src/page/css.js';
 import * as PT from '../src/layout/prebake-table.js';
 import { buildPrebakeTable } from '../tools/prebake/build-table.mjs';
-import { scanPrebakePackage, PREBAKE_FORBIDDEN_PATTERNS } from '../tools/prebake/scan-package.mjs';
+import { scanPrebakePackage, scanWxPrebakePackage, PREBAKE_FORBIDDEN_PATTERNS, WX_RUNGAME_SEG_BEGIN, WX_RUNGAME_SEG_END } from '../tools/prebake/scan-package.mjs';
 import { computeEngineHash } from '../tools/prebake/engine-hash.mjs';
 import { fontSignatureOf as canonicalFontSignatureOf } from '../src/text/font-signature.js';
 
@@ -516,6 +519,7 @@ const B1_GLOBAL_KEYS = [
 ];
 afterEach(() => {
   for (const k of B1_GLOBAL_KEYS) { try { delete globalThis[k]; } catch { /* ignore */ } }
+  PT.resetPrebakeSharedCache();
 });
 
 const B1_RULES = [
@@ -740,7 +744,7 @@ test('B1-4 负样本变异：样式/fontSize/fontFamily/非枚举 usedFontFamily
     const raw = { ...base };
     mutate(raw);
     const expectedSK = styleCompactKeyOf(cssStyleOf(raw));
-    assert.ok(!built.table.entries.some((e) => e.styleKey === expectedSK), label + ' 前置：变异样式不在预烘表内');
+    assert.ok(!built.table.styleKeys.includes(expectedSK), label + ' 前置：变异样式不在预烘表内');
     const st0 = onSched.prebakeStats();
     const a = runOne(onSched, raw, 'Mut' + label);
     const st1 = onSched.prebakeStats();
@@ -871,58 +875,41 @@ test('B1-7 运行期开关动态切换与 __typoraDisablePrebakeTable 回退：�
   assert.equal(runOne(onSched, { ...cands[0] }, 'k0').key, runOne(refSched, { ...cands[0] }, 'k0').key);
 });
 
-test('B1-8 64 位双哈希顺序无关、同哈希歧义组与坏 fontStylePrefix 条目在加载期剔除防错命中', () => {
+test('B1-8 64 位双哈希顺序无关、同哈希歧义组与越界字符串索引条目在 v2 加载期剔除防错命中', () => {
   const hA = PT.hashStyle64({ fontSize: '14px', color: 'red', width: '20px' });
   const hB = PT.hashStyle64({ width: '20px', color: 'red', fontSize: '14px' });
   assert.deepStrictEqual(hA, hB, 'hashStyle64 对键插入顺序无关');
 
   const env = makeB1Env();
-  const baseEntry = buildB1TestTable(loadB1ManifestCandidates(), env).table.entries[0];
-  // 人为构造同一 (h1,h2) 下两个不同 styleKey/fontKey 的恶意/碰撞条目
-  const evilA = { ...baseEntry };
-  const evilB = { ...baseEntry, styleKey: baseEntry.styleKey + '-different', fontKey: baseEntry.fontKey + '-diff' };
-  evilB.fontStylePrefix = PT.fontStylePrefixOf(evilB.fontKey, evilB.styleKey);
-  const table = {
-    header: {
-      schemaVersion: PT.PREBAKE_SCHEMA_VERSION,
-      engineHash: B1_ENGINE_HASH,
-      rulesDigest: PT.computeRulesDigest(B1_RULES),
-      baselineOff: false,
-      fontSig: PT.fontSigVersionToken(),
-      metricsRev: 0,
-      partition: { viewportBits: viewportBitsOf(env.vpRef.v), parentFontPx: 0, rootFontPx: 16 },
-    },
-    entries: [evilA, evilB],
+  const builtT = buildB1TestTable(loadB1ManifestCandidates(), env);
+  const baseRow = builtT.table.entries[0];
+  assert.ok(Array.isArray(baseRow) && baseRow.length === 6, 'v2 行是 6 整数元组');
+  const dec = PT.decodePrebakeRow(builtT.table, baseRow);
+  assert.equal(dec.fontStylePrefix, PT.fontStylePrefixOf(dec.fontKey, dec.styleKey));
+
+  const rowA = [...baseRow];
+  const rowB = [...baseRow];
+  rowB[5] = (rowB[5] + 1) % builtT.table.styleKeys.length;
+  if (rowB[5] === rowA[5]) rowB[5] = (rowA[5] + 1) % builtT.table.styleKeys.length;
+  rowB[1] = rowA[1];
+  const header = { ...builtT.table.header };
+  const table = { header, fontKeys: [...builtT.table.fontKeys], styleKeys: [...builtT.table.styleKeys], entries: [rowA, rowB] };
+  const ctx = {
+    engineHash: B1_ENGINE_HASH, rulesDigest: PT.computeRulesDigest(B1_RULES), baselineOff: false,
+    fontSig: PT.fontSigVersionToken(), metricsRev: 0, viewportBits: viewportBitsOf(env.vpRef.v), parentFontPx: 0, rootFontPx: 16,
   };
-  const builtIdx = PT.buildPrebakeIndex(table, {
-    engineHash: B1_ENGINE_HASH,
-    rulesDigest: PT.computeRulesDigest(B1_RULES),
-    baselineOff: false,
-    fontSig: PT.fontSigVersionToken(),
-    metricsRev: 0,
-    viewportBits: viewportBitsOf(env.vpRef.v),
-    parentFontPx: 0,
-    rootFontPx: 16,
-  });
+  const builtIdx = PT.buildPrebakeIndex(table, ctx);
   assert.ok(builtIdx.index, '索引仍构建');
   let remaining = 0;
   for (const list of builtIdx.index.values()) remaining += list.length;
-  assert.equal(remaining, 0, '同 (h1,h2) 歧义组被整组剔除，宁可回退绝不错命中');
+  assert.equal(remaining, 0, '同 (h1,h2) 歧义组被整组剔除');
 
-  // 坏 fontStylePrefix 条目（与 fontKey/styleKey 公式不一致）加载期剔除
-  const badPrefix = { ...baseEntry, fontStylePrefix: 'corrupted-prefix' };
-  table.entries = [badPrefix];
-  const builtIdx2 = PT.buildPrebakeIndex(table, {
-    engineHash: B1_ENGINE_HASH,
-    rulesDigest: PT.computeRulesDigest(B1_RULES),
-    baselineOff: false,
-    fontSig: PT.fontSigVersionToken(),
-    metricsRev: 0,
-    viewportBits: viewportBitsOf(env.vpRef.v),
-    parentFontPx: 0,
-    rootFontPx: 16,
-  });
-  assert.equal(builtIdx2.entriesLoaded, 0, 'fontStylePrefix 与 fontKey/styleKey 不符的条目被拒绝加载');
+  const badIdxRow = [baseRow[0], baseRow[1] + 777, baseRow[2], baseRow[3], baseRow[4], 999999];
+  const table2 = { ...table, entries: [badIdxRow] };
+  const builtIdx2 = PT.buildPrebakeIndex(table2, ctx);
+  assert.equal(builtIdx2.entriesLoaded, 0, '越界字符串索引条目被拒绝加载');
+  assert.equal(builtIdx2.reason, null);
+  assert.equal(PT.decodePrebakeRow(table2, badIdxRow), null);
 });
 
 test('B1-9 延迟异步加载期间 100% 回退原路径且结果一致，加载完成后转命中；__typoraDisableTextBatchMetaCache 叠加兼容', async () => {
@@ -1048,4 +1035,442 @@ test('B1-12 rulesDigest 对规则内容原地改敏感、分区 viewportBits 变
   const b = runOne(refSched, loadB1ManifestCandidates()[0], 'vpDpr');
   assert.equal(a.key, b.key, 'viewportBits(DPR) 变后回退逐字节一致');
   assert.equal(onSched.prebakeStats().state, 'rejected', '分区不匹配拒绝旧表');
+});
+
+// ---------------- PREBAKE-1 B1b：v2 紧凑表、共享加载、可重试网络错误、动态 rootFontPx、wx 分包 ----------------
+
+function makeV2Table(env, extra = {}) {
+  const cands = loadB1ManifestCandidates(extra.extraCandidates || 0);
+  return buildB1TestTable(cands, env, extra.header || {});
+}
+
+test('B1b-1 v2 紧凑字符串表结构自校 + v1 schemaVersion 表拒绝回退且永久拒绝不重试', async () => {
+  const env = makeB1Env();
+  const built = makeV2Table(env);
+  assert.equal(built.table.header.schemaVersion, 'prebake-b1-meta-v2');
+  assert.ok(Array.isArray(built.table.fontKeys) && Array.isArray(built.table.styleKeys));
+  assert.equal(new Set(built.table.fontKeys).size, built.table.fontKeys.length, 'fontKeys 无重复');
+  assert.equal(new Set(built.table.styleKeys).size, built.table.styleKeys.length, 'styleKeys 无重复');
+  assert.ok(built.table.fontKeys.length < built.entries, 'fontKey 去重表小于条目数');
+  assert.ok(!built.rawJson.includes('"fontStylePrefix"'), 'v2 JSON 不再内嵌每条 fontStylePrefix 字段名');
+  for (const row of built.table.entries) {
+    assert.ok(Array.isArray(row) && row.length === 6 && row.every((n) => Number.isInteger(n) && n >= 0));
+  }
+  const ctx = {
+    engineHash: B1_ENGINE_HASH, rulesDigest: PT.computeRulesDigest(B1_RULES), baselineOff: false,
+    fontSig: PT.fontSigVersionToken(), metricsRev: env.revRef.v, viewportBits: viewportBitsOf(env.vpRef.v), parentFontPx: 0, rootFontPx: 16,
+  };
+  assert.equal(PT.buildPrebakeIndex(built.table, ctx).entriesLoaded, built.entries);
+
+  const v1Table = {
+    header: { ...built.table.header, schemaVersion: 'prebake-b1-meta-v1' },
+    entries: [{ h1: 1, h2: 2, keyCount: 3, lenSum: 4, styleKey: 'a', fontKey: 'b', fontStylePrefix: '1:b1:a' }],
+  };
+  assert.deepStrictEqual(PT.validatePrebakeHeader(v1Table, ctx), { ok: false, reason: 'schemaVersion' });
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeTable: v1Table });
+  const refSched = env.mkScheduler();
+  const c0 = loadB1ManifestCandidates(0)[0];
+  assert.equal(runOne(onSched, { ...c0 }, 'v1rej').key, runOne(refSched, { ...c0 }, 'v1rej').key);
+  assert.equal(onSched.prebakeStats().state, 'rejected');
+  assert.equal(onSched.prebakeStats().rejectReason, 'schemaVersion');
+  assert.equal(await onSched.prebakeReady, false);
+  runOne(onSched, { ...c0 }, 'v1rej2');
+  assert.equal(onSched.prebakeStats().state, 'rejected', '永久拒绝绝不因后续请求转为加载');
+  assert.equal(onSched.prebakeStats().hits, 0);
+});
+
+test('B1b-2 共享加载 Promise：3 个 scheduler 各注入独立计数 fetchImpl 总计只 fetch 1 次且各自 hits 独立正常', async () => {
+  const env = makeB1Env();
+  const built = makeV2Table(env, { extraCandidates: 20 });
+  globalThis.__typoraEnablePrebakeTable = true;
+  const counters = [0, 0, 0, 0];
+  const mkFetch = (i) => async () => {
+    counters[i] += 1;
+    await new Promise((r) => setTimeout(r, 5));
+    return { ok: true, json: async () => JSON.parse(JSON.stringify(built.table)) };
+  };
+  const url = 'https://b1b.shared.test/shared-table.json';
+  const s1 = env.mkScheduler({ prebakeUrl: url, prebakeFetchImpl: mkFetch(0) });
+  const s2 = env.mkScheduler({ prebakeUrl: url, prebakeFetchImpl: mkFetch(1) });
+  const s3 = env.mkScheduler({ prebakeUrl: url, prebakeFetchImpl: mkFetch(2) });
+  const oks = await Promise.all([s1.prebakeReady, s2.prebakeReady, s3.prebakeReady]);
+  assert.deepStrictEqual(oks, [true, true, true]);
+  assert.equal(counters[0] + counters[1] + counters[2], 1, '3 个控制器共享一次 fetch，总调用次数必须为 1，实测 ' + counters);
+  assert.equal(s1.prebakeStats().state, 'ready');
+  assert.equal(s2.prebakeStats().state, 'ready');
+  assert.equal(s3.prebakeStats().state, 'ready');
+
+  const ref = env.mkScheduler();
+  const samples = loadB1ManifestCandidates(0).slice(0, 60);
+  for (const [idx, s] of [s1, s2, s3].entries()) {
+    const h0 = s.prebakeStats().hits;
+    for (let i = 0; i < samples.length; i += 1) {
+      assert.equal(runOne(s, { ...samples[i] }, 'sh' + i).key, runOne(ref, { ...samples[i] }, 'sh' + i).key);
+    }
+    assert.equal(s.prebakeStats().hits - h0, samples.length, '实例 ' + idx + ' 各自 hits 独立正常增长');
+  }
+  const s4 = env.mkScheduler({ prebakeUrl: url, prebakeFetchImpl: mkFetch(3) });
+  assert.equal(await s4.prebakeReady, true);
+  assert.equal(counters[0] + counters[1] + counters[2] + counters[3], 1, '加载完成后的共享 Promise 继续复用，仍零新增 fetch');
+  assert.ok(runOne(s4, { ...samples[0] }, 'late').key === runOne(ref, { ...samples[0] }, 'late').key);
+  assert.ok(s4.prebakeStats().hits >= 1);
+});
+
+test('B1b-3 网络异常 fetch-error 可重试：失败回退、冷却内不刷请求、prebakeReady 显式触发重试恢复并命中', async () => {
+  const env = makeB1Env();
+  const built = makeV2Table(env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  let fail = true;
+  let fetchCalls = 0;
+  const prebakeFetchImpl = async () => {
+    fetchCalls += 1;
+    if (fail) throw new Error('simulated offline');
+    return { ok: true, json: async () => JSON.parse(JSON.stringify(built.table)) };
+  };
+  const url = 'https://b1b.shared.test/retry-throw.json';
+  const s = env.mkScheduler({ prebakeUrl: url, prebakeFetchImpl, prebakeRetryCooldownMs: 60000 });
+  const ref = env.mkScheduler();
+  const cands = loadB1ManifestCandidates(0);
+
+  const first = runOne(s, { ...cands[0] }, 'first');
+  assert.equal(s.prebakeStats().state, 'loading');
+  assert.equal(first.key, runOne(ref, { ...cands[0] }, 'first').key, '加载中回退一致');
+  assert.equal(await s.prebakeReady, false);
+  let st = s.prebakeStats();
+  assert.equal(st.state, 'error');
+  assert.equal(st.retryable, true);
+  assert.equal(st.rejectReason, 'fetch-error');
+  assert.equal(st.versionMatch, false);
+  assert.equal(fetchCalls, 1);
+
+  assert.equal(runOne(s, { ...cands[1] }, 'inCool').key, runOne(ref, { ...cands[1] }, 'inCool').key);
+  assert.equal(fetchCalls, 1, '冷却期内 lookup 不刷网络请求');
+
+  fail = false;
+  assert.equal(await s.prebakeReady, true);
+  st = s.prebakeStats();
+  assert.equal(st.state, 'ready');
+  assert.equal(st.retryCount, 1);
+  assert.equal(fetchCalls, 2, '重试只新增一次 fetch');
+  const h0 = st.hits;
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(runOne(s, { ...cands[i] }, 'r' + i).key, runOne(ref, { ...cands[i] }, 'r' + i).key);
+  }
+  assert.ok(s.prebakeStats().hits - h0 >= 20, '恢复后预烘表正常命中');
+});
+
+test('B1b-4 HTTP !ok(http-missing) 网络失败：冷却 0 时后续批请求 lookup 自动恢复 + 开关重开立即重试', async () => {
+  const env = makeB1Env();
+  const built = makeV2Table(env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  let okServer = false;
+  const cands = loadB1ManifestCandidates(0);
+  const ref = env.mkScheduler();
+
+  let callsA = 0;
+  const fetchA = async () => { callsA += 1; return okServer ? { ok: true, json: async () => built.table } : { ok: false, status: 404 }; };
+  const sA = env.mkScheduler({ prebakeUrl: 'https://b1b.shared.test/retry-404-a.json', prebakeFetchImpl: fetchA, prebakeRetryCooldownMs: 0 });
+  runOne(sA, { ...cands[0] }, 'a0');
+  assert.equal(await sA.prebakeReady, false);
+  assert.equal(sA.prebakeStats().state, 'error');
+  assert.equal(sA.prebakeStats().rejectReason, 'http-missing');
+  okServer = true;
+  const afterA = runOne(sA, { ...cands[1] }, 'a1');
+  assert.equal(afterA.key, runOne(ref, { ...cands[1] }, 'a1').key);
+  assert.equal(sA.prebakeStats().state, 'loading', '后续 lookup 已同步进入重试 loading');
+  assert.equal(await sA.prebakeReady, true, '加载完成后转 ready');
+  assert.ok(callsA >= 2, '重试 fetch 已真正发起 callsA=' + callsA);
+  const hA = sA.prebakeStats().hits;
+  assert.ok(runOne(sA, { ...cands[2] }, 'a2').key === runOne(ref, { ...cands[2] }, 'a2').key);
+  assert.ok(sA.prebakeStats().hits > hA);
+
+  let callsB = 0;
+  const fetchB = async () => { callsB += 1; return callsB === 1 ? { ok: false, status: 404 } : { ok: true, json: async () => built.table }; };
+  const sB = env.mkScheduler({ prebakeUrl: 'https://b1b.shared.test/retry-404-b.json', prebakeFetchImpl: fetchB, prebakeRetryCooldownMs: 60000 });
+  runOne(sB, { ...cands[0] }, 'b0');
+  await sB.prebakeReady;
+  assert.equal(sB.prebakeStats().state, 'error');
+  globalThis.__typoraEnablePrebakeTable = false;
+  runOne(sB, { ...cands[0] }, 'bOff');
+  assert.equal(sB.prebakeStats().enabled, false, 'off 期读状态记录关闭边沿，同时验证 off 零查表 hits 不变');
+  globalThis.__typoraEnablePrebakeTable = true;
+  runOne(sB, { ...cands[0] }, 'bReOn');
+  assert.equal(sB.prebakeStats().state, 'loading', '开关重开边沿同步进入重试 loading');
+  assert.equal(await sB.prebakeReady, true);
+  assert.ok(callsB >= 2, '开关重开 fetch 已真正发起 callsB=' + callsB);
+  assert.equal(sB.prebakeStats().state, 'ready');
+});
+
+test('B1b-5 永久拒绝（URL 表头 engineHash 不符）与网络错误严格分离：prebakeReady 与请求永不触发重 fetch', async () => {
+  const env = makeB1Env();
+  const bad = JSON.parse(JSON.stringify(makeV2Table(env).table));
+  bad.header.engineHash = 'f'.repeat(64);
+  let calls = 0;
+  const prebakeFetchImpl = async () => { calls += 1; return { ok: true, json: async () => bad }; };
+  globalThis.__typoraEnablePrebakeTable = true;
+  const s = env.mkScheduler({ prebakeUrl: 'https://b1b.shared.test/perm-reject.json', prebakeFetchImpl });
+  assert.equal(await s.prebakeReady, false);
+  assert.equal(s.prebakeStats().state, 'rejected');
+  assert.equal(s.prebakeStats().retryable, false);
+  assert.equal(s.prebakeStats().rejectReason, 'engineHash');
+  assert.equal(await s.prebakeReady, false, '永久 rejected 读 prebakeReady 不重试');
+  const cands = loadB1ManifestCandidates(0);
+  const ref = env.mkScheduler();
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(runOne(s, { ...cands[i] }, 'p' + i).key, runOne(ref, { ...cands[i] }, 'p' + i).key);
+  }
+  assert.equal(calls, 1, '永久拒绝全程只 fetch 一次，绝不重试');
+  assert.equal(s.prebakeStats().state, 'rejected');
+  assert.equal(s.prebakeStats().hits, 0);
+});
+
+test('B1b-6 真实动态 rootFontPx 分区核对：rootFontPx 变化整表拒绝 partition-mismatch 且回退一致', () => {
+  const env = makeB1Env();
+  const built = buildPrebakeTable({
+    candidates: loadB1ManifestCandidates(0),
+    compiledRules: B1_RULES,
+    engineHash: B1_ENGINE_HASH,
+    metricsRev: env.revRef.v,
+    viewportBits: viewportBitsOf(env.vpRef.v),
+    parentFontPx: 0,
+    rootFontPx: 16,
+  });
+  globalThis.__typoraEnablePrebakeTable = true;
+  const fcRef = { rootFontPx: 16 };
+  const onS = env.mkScheduler({ prebakeTable: built.table, getPrebakeFontCtx: () => ({ rootFontPx: fcRef.rootFontPx, parentFontPx: 0 }) });
+  const ref = env.mkScheduler();
+  const cands = loadB1ManifestCandidates(0);
+  assert.ok(runOne(onS, { ...cands[0] }, 'w').key === runOne(ref, { ...cands[0] }, 'w').key);
+  assert.equal(onS.prebakeStats().state, 'ready');
+  assert.ok(onS.prebakeStats().hits >= 1);
+  const hBefore = onS.prebakeStats().hits;
+
+  fcRef.rootFontPx = 20.25;
+  assert.equal(runOne(onS, { ...cands[0] }, 'afterRoot').key, runOne(ref, { ...cands[0] }, 'afterRoot').key);
+  const st = onS.prebakeStats();
+  assert.equal(st.state, 'rejected');
+  assert.equal(st.rejectReason, 'partition-mismatch');
+  assert.equal(st.versionMatch, false);
+  assert.equal(st.hits, hBefore, 'rootFontPx 不匹配后零命中增长');
+});
+
+test('B1b-7 wx-prebake-loader：mock wx FS 返回 gzip 字节经 readPackaged + inflateGzip 读出 JSON 与原表深度全等并驱动控制器命中', async () => {
+  const env = makeB1Env();
+  const built = makeV2Table(env);
+  const rawJson = built.rawJson;
+  const gz = zlib.gzipSync(Buffer.from(rawJson, 'utf8'), { level: 9 });
+  const disk = { 'games/test-game/prebake.bin.gz': new Uint8Array(gz) };
+  const mockWx = {
+    getFileSystemManager() {
+      return {
+        readFileSync(file) {
+          if (Object.prototype.hasOwnProperty.call(disk, file)) return disk[file].slice().buffer;
+          throw new Error('ENOENT: no such file ' + file);
+        },
+      };
+    },
+  };
+
+  const text1 = readWxPrebakeText(mockWx, './games/test-game/prebake.bin.gz', 'games/test-game');
+  assert.equal(typeof text1, 'string');
+  assert.ok(text1.includes('fontFamily'), '解压文本含原始样式字段');
+  assert.deepStrictEqual(JSON.parse(text1), JSON.parse(rawJson), 'inflateGzip 解压后 JSON 与原表深度全等');
+
+  const fetchImpl = createWxPrebakeFetchImpl({ wx: mockWx, packageRoot: 'games/test-game' });
+  const res2 = await fetchImpl('./prebake.bin.gz');
+  assert.equal(res2.ok, true);
+  assert.equal(res2.status, 200);
+  assert.deepStrictEqual(await res2.json(), JSON.parse(rawJson));
+
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onS = env.mkScheduler({
+    prebakeUrl: './games/test-game/prebake.bin.gz',
+    prebakeFetchImpl: createWxPrebakeFetchImpl({ wx: mockWx, packageRoot: 'games/test-game' }),
+  });
+  assert.equal(await onS.prebakeReady, true);
+  assert.equal(onS.prebakeStats().state, 'ready');
+  assert.equal(onS.prebakeStats().entriesLoaded, built.entries);
+  const ref = env.mkScheduler();
+  const cands = loadB1ManifestCandidates(0);
+  for (let i = 0; i < 229; i += 1) {
+    assert.equal(runOne(onS, { ...cands[i] }, 'wx' + (i % 7)).key, runOne(ref, { ...cands[i] }, 'wx' + (i % 7)).key);
+  }
+  assert.ok(onS.prebakeStats().hits >= 229, 'wx 加载器端到端预烘命中 ≥229，实测 ' + onS.prebakeStats().hits);
+});
+
+test('B1b-8 wx 分包时序：分包文件未就绪→http-missing 可重试 error→分包落盘后重试恢复 ready 并命中', async () => {
+  const env = makeB1Env();
+  const built = makeV2Table(env);
+  const gz = new Uint8Array(zlib.gzipSync(Buffer.from(built.rawJson, 'utf8'), { level: 9 }));
+  const disk = {};
+  const mkMockWx = () => ({
+    getFileSystemManager() {
+      return { readFileSync(file) { const k = String(file).split('?')[0]; if (disk[k]) return disk[k]; throw new Error('subpackage not ready'); } };
+    },
+  });
+  globalThis.__typoraEnablePrebakeTable = true;
+  const s = env.mkScheduler({
+    prebakeUrl: './games/test-game/prebake.bin.gz',
+    prebakeFetchImpl: createWxPrebakeFetchImpl({ wx: mkMockWx(), packageRoot: 'games/test-game' }),
+    prebakeRetryCooldownMs: 60000,
+  });
+  const ref = env.mkScheduler();
+  const cands = loadB1ManifestCandidates(0);
+  assert.equal(runOne(s, { ...cands[0] }, 'early').key, runOne(ref, { ...cands[0] }, 'early').key);
+  await s.prebakeReady;
+  let st = s.prebakeStats();
+  assert.equal(st.state, 'error', '分包未就绪属于可重试 error 而非永久 rejected');
+  assert.equal(st.rejectReason, 'http-missing');
+
+  disk['games/test-game/prebake.bin.gz'] = gz;
+  assert.equal(await s.prebakeReady, true);
+  st = s.prebakeStats();
+  assert.equal(st.state, 'ready');
+  assert.equal(runOne(s, { ...cands[3] }, 'after').key, runOne(ref, { ...cands[3] }, 'after').key);
+  assert.ok(s.prebakeStats().hits >= 1);
+
+  delete disk['games/test-game/prebake.bin.gz'];
+  const s2 = env.mkScheduler({
+    prebakeUrl: './games/test-game/prebake.bin.gz?subcase=fresh-s2',
+    prebakeFetchImpl: createWxPrebakeFetchImpl({ wx: mkMockWx(), packageRoot: 'games/test-game' }),
+    prebakeRetryCooldownMs: 0,
+  });
+  runOne(s2, { ...cands[1] }, 's2a');
+  await s2.prebakeReady;
+  assert.equal(s2.prebakeStats().state, 'error');
+  disk['games/test-game/prebake.bin.gz'] = gz;
+  runOne(s2, { ...cands[1] }, 's2b');
+  assert.equal(s2.prebakeStats().state, 'loading', 's2 lookup 自动重试已触发');
+  assert.equal(await s2.prebakeReady, true);
+  assert.equal(s2.prebakeStats().state, 'ready');
+  runOne(s2, { ...cands[1] }, 's2c');
+  assert.ok(s2.prebakeStats().hits >= 1);
+});
+
+test('B1b-9 微信/运行期 fail-closed：engineHash 缺失或不匹配必须拒绝加载，绝不静默接受无哈希表', () => {
+  const env = makeB1Env();
+  const built = makeV2Table(env);
+  const ctxNoHash = {
+    engineHash: '', rulesDigest: PT.computeRulesDigest(B1_RULES), baselineOff: false,
+    fontSig: PT.fontSigVersionToken(), metricsRev: 0, viewportBits: viewportBitsOf(env.vpRef.v), parentFontPx: 0, rootFontPx: 16,
+  };
+  assert.equal(PT.validatePrebakeHeader(built.table, ctxNoHash).reason, 'engineHash');
+
+  globalThis.__typoraEnablePrebakeTable = true;
+  delete globalThis.__typoraPrebakeEngineHash;
+  const s = env.mkScheduler({ prebakeTable: built.table, prebakeEngineHash: '' });
+  const ref = env.mkScheduler();
+  const c0 = loadB1ManifestCandidates(0)[0];
+  assert.equal(runOne(s, { ...c0 }, 'eh').key, runOne(ref, { ...c0 }, 'eh').key);
+  assert.equal(s.prebakeStats().state, 'rejected');
+  assert.equal(s.prebakeStats().rejectReason, 'engineHash');
+  assert.equal(s.prebakeStats().hits, 0);
+});
+
+test('B1b-10 扫描器豁免边界证明：只豁免 game.js 哨兵间游戏段，引擎文件/哨兵外代码全抓，主包 prebake 落位硬拒', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'b1b-scan-'));
+  try {
+    mkdirSync(path.join(tmp, 'shared'), { recursive: true });
+    mkdirSync(path.join(tmp, 'games', 'g1'), { recursive: true });
+    mkdirSync(path.join(tmp, 'lobby'), { recursive: true });
+    writeFileSync(path.join(tmp, 'shared', 'typora.js'), [WX_RUNGAME_SEG_BEGIN + ';', 'const x = process.env.SECRET;', WX_RUNGAME_SEG_END + ';', ''].join('\n'), 'utf8');
+    writeFileSync(path.join(tmp, 'games', 'g1', 'game.js'),
+      ['const { startWxGame } = require("../../shared/typora.js");', 'async function __typoraRunGameInner(a) {', WX_RUNGAME_SEG_BEGIN + ';', 'const g = process.env.GAME_NATIVE;', WX_RUNGAME_SEG_END + ';', '}', 'function __typoraRunGame() {}', ''].join('\n'), 'utf8');
+    writeFileSync(path.join(tmp, 'lobby', 'game.js'), 'const cleanLobby = 1;\n', 'utf8');
+    writeFileSync(path.join(tmp, 'games', 'g1', 'prebake.bin.gz'), zlib.gzipSync(Buffer.from('{}')));
+
+    const s1 = scanWxPrebakePackage(tmp);
+    assert.equal(s1.ok, false, 'shared/typora.js 引擎段含 process.env 必须失败（不受伪造哨兵影响）');
+    assert.ok(s1.hits.some((h) => h.file === 'shared/typora.js' && h.patternId === 'process-api'), '引擎命中被精确定位');
+    assert.equal(s1.exemptSegments, 1, '只有 game.js 一个豁免段生效');
+    assert.equal(s1.exemptSegmentHits, 1, '豁免段内游戏代码 process.env 被单独计数');
+    const g1pf = s1.perFile.find((f) => f.file === 'games/g1/game.js');
+    assert.equal(g1pf.nonExemptHits, 0, 'game.js 非豁免 wrapper 部分 0 命中');
+    assert.equal(s1.placementOk, true, 'games/<id>/prebake.bin.gz 落位合法');
+
+    writeFileSync(path.join(tmp, 'shared', 'typora.js'), 'const cleanEngine = 1;\n', 'utf8');
+    const s2 = scanWxPrebakePackage(tmp);
+    assert.equal(s2.ok, true, '引擎干净 + 仅游戏段含豁免内容时通过: ' + JSON.stringify(s2.hits));
+    assert.equal(s2.hitCount, 0);
+
+    writeFileSync(path.join(tmp, 'games', 'g1', 'game.js'),
+      WX_RUNGAME_SEG_BEGIN + ';process.env.IN_SEG;' + WX_RUNGAME_SEG_END + ';\nconst badWrapper = process.env.WRAPPER_LEAK;\n', 'utf8');
+    const s3 = scanWxPrebakePackage(tmp);
+    assert.equal(s3.ok, false, '哨兵外 wrapper 代码绝不豁免');
+    assert.ok(s3.hits.some((h) => h.file === 'games/g1/game.js' && h.match === 'process.env'));
+
+    writeFileSync(path.join(tmp, 'games', 'g1', 'game.js'), WX_RUNGAME_SEG_BEGIN + ';' + WX_RUNGAME_SEG_END + ';\n', 'utf8');
+    writeFileSync(path.join(tmp, 'prebake.bin.gz'), zlib.gzipSync(Buffer.from('{}')));
+    const s4 = scanWxPrebakePackage(tmp);
+    assert.equal(s4.placementOk, false);
+    assert.equal(s4.ok, false);
+    writeFileSync(path.join(tmp, 'lobby', 'prebake.json'), '{}');
+    const s5 = scanWxPrebakePackage(tmp);
+    assert.ok(s5.placementErrors.length >= 2, '主包根与 lobby 的 prebake 文件全部点名拒绝');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('B1b-11 非分包单包 build-wx 强开 --prebake 直接报错拒绝退出（主包 4MB 纪律）且不产 prebake 文件', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'b1b-wx-reject-'));
+  try {
+    const distDir = path.join(tmp, 'wx-out');
+    const r = spawnSync(process.execPath, [path.join(rootDir, 'tools', 'build-wx.mjs'), 'any-game', '--out', path.join(tmp, 'no-web'), '--dist', distDir, '--prebake'], {
+      cwd: rootDir, encoding: 'utf8',
+    });
+    assert.notEqual(r.status, 0, '非分包强开 prebake 必须非 0 退出，stdout=' + r.stdout + ' stderr=' + r.stderr);
+    assert.match(String(r.stderr || ''), /主包/);
+    assert.match(String(r.stderr || ''), /4MB/);
+    assert.equal(existsSync(path.join(distDir, 'prebake.bin.gz')), false);
+    assert.equal(existsSync(path.join(distDir, 'games')), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('B1b-12 默认 off build-wx（缺省与显式 --no-prebake）不产 prebake 文件、boot/game.js 不写 prebake 全局且两次产物逐字节一致', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'b1b-wx-off-'));
+  try {
+    const siteRoot = path.join(tmp, 'site');
+    const webDir = path.join(siteRoot, 'typora', 'b1b-fixture');
+    mkdirSync(webDir, { recursive: true });
+    writeFileSync(path.join(siteRoot, 'typora', 'layout_kernel.wasm'), readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm')));
+    writeFileSync(path.join(webDir, 'compiled.json'), JSON.stringify({
+      version: 1, game: 'b1b-fixture', viewport: { width: 390, height: 844 },
+      html: { lang: 'zh-CN', title: 't', bodyClass: '' }, root: { tag: 'div', id: 'app', classes: [], attrs: {}, children: [] },
+      rules: [], scripts: ['game.js'], assets: [],
+    }), 'utf8');
+    writeFileSync(path.join(webDir, 'game.iife.js'), 'window.__fixtureLoaded = true;\n', 'utf8');
+
+    const runBuild = (distName, extraArgs) => {
+      const distDir = path.join(tmp, distName);
+      const r = spawnSync(process.execPath, [
+        path.join(rootDir, 'tools', 'build-wx.mjs'), 'b1b-fixture',
+        '--out', webDir, '--dist', distDir, '--subpackage', ...extraArgs,
+      ], { cwd: rootDir, encoding: 'utf8', timeout: 90000 });
+      assert.equal(r.status, 0, 'off build-wx 失败：' + r.stderr + r.stdout);
+      return distDir;
+    };
+    const d1 = runBuild('dist-default', []);
+    const d2 = runBuild('dist-no-prebake', ['--no-prebake']);
+
+    for (const d of [d1, d2]) {
+      assert.equal(existsSync(path.join(d, 'games', 'b1b-fixture', 'prebake.bin.gz')), false);
+      assert.equal(existsSync(path.join(d, 'prebake.bin.gz')), false);
+      const subGameJs = readFileSync(path.join(d, 'games', 'b1b-fixture', 'game.js'), 'utf8');
+      assert.ok(!/prebake/i.test(subGameJs), 'off 分包 game.js 不含任何 prebake 字符串/标记/prebakeUrl');
+      assert.ok(subGameJs.includes('"games/b1b-fixture"'), 'packageRoot 参数保持原样');
+      const scan = scanWxPrebakePackage(d);
+      assert.equal(scan.ok, true, 'off wx 产物扫描（含引擎 shared/typora.js 全量）0 命中: ' + JSON.stringify(scan.hits.slice(0, 3)));
+      assert.equal(scan.exemptSegments, 0, 'off 产物无豁免哨兵段');
+      const sharedRuntime = readFileSync(path.join(d, 'shared', 'typora.js'), 'utf8');
+      assert.ok(!sharedRuntime.includes('__typoraPrebakeSeg='), 'off shared/typora.js 不含段落哨兵');
+    }
+    assert.equal(readFileSync(path.join(d1, 'games', 'b1b-fixture', 'game.js'), 'utf8'), readFileSync(path.join(d2, 'games', 'b1b-fixture', 'game.js'), 'utf8'), '缺省 off 与 --no-prebake 分包 game.js 逐字节相等');
+    assert.equal(readFileSync(path.join(d1, 'shared', 'typora.js'), 'utf8'), readFileSync(path.join(d2, 'shared', 'typora.js'), 'utf8'), '缺省 off 与 --no-prebake shared/typora.js 逐字节相等');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

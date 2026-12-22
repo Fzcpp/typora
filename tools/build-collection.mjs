@@ -14,6 +14,8 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, copyFileSync, writeFileSync, rmSync, statSync } from "node:fs";
 import { brotliCompressSync, gzipSync, constants as zlibConstants } from "node:zlib";
 import { createRequire } from "node:module";
+import { scanWxPrebakePackage, WX_RUNGAME_SEG_BEGIN, WX_RUNGAME_SEG_END } from "./prebake/scan-package.mjs";
+import { computeEngineHash } from "./prebake/engine-hash.mjs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +25,7 @@ const requireFromTypora = createRequire(import.meta.url);
 const { build, buildSync, transformSync } = requireFromTypora("esbuild");
 
 function parseArgs(argv) {
-  const config = { games: "", dist: "", minify: true, wasmBr: true, sharedThree: true, siteBundleGames: "" };
+  const config = { games: "", dist: "", minify: true, wasmBr: true, sharedThree: true, siteBundleGames: "", prebake: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--games") config.games = argv[++i] || "";
@@ -35,6 +37,8 @@ function parseArgs(argv) {
     else if (arg === "--shared-three") config.sharedThree = true;
     else if (arg === "--no-shared-three") config.sharedThree = false;
     else if (arg === "--site-bundle-games") config.siteBundleGames = argv[++i] || "";
+    else if (arg === "--prebake") config.prebake = true;
+    else if (arg === "--no-prebake") config.prebake = false;
     else if (arg.startsWith("--")) throw new Error("[collection] 未知参数 " + arg);
   }
   return config;
@@ -269,6 +273,8 @@ const genDir = path.join(root, "out");
 mkdirSync(genDir, { recursive: true });
 
 // ---- 主包共享 runtime（单例） ----
+const prebakeEngineHash = config.prebake ? computeEngineHash(root) : "";
+const wxPrebakeDefine = config.prebake ? { __TYPORA_PREBAKE_ENGINE_HASH__: JSON.stringify(prebakeEngineHash) } : {};
 const sharedFile = path.join(distDir, "shared", "typora.js");
 buildSync({
   entryPoints: [path.join(root, "src/page/wx-entry.js")],
@@ -282,7 +288,7 @@ buildSync({
   external: ["taffy-layout"],
   minify: config.minify,
   banner: { js: banner },
-  define: { "process.env.NODE_ENV": '"production"' }
+  define: { "process.env.NODE_ENV": '"production"', ...wxPrebakeDefine }
 });
 
 // ---- 主包共享 three（单例） ----
@@ -380,7 +386,9 @@ function gameBodyLines(sourceText, id, paths) {
     // async：部分游戏入口带顶层 await（如 metro-dash），内联进普通函数会语法错误；
     // boot 以 await runGame(scope) 方式调用，async 内层函数天然兼容。
     "async function __typoraRunGameInner(" + GAME_SCOPE_NAMES.join(", ") + ") {",
+    ...((paths && paths.prebakeUrl) ? [WX_RUNGAME_SEG_BEGIN + ";"] : []),
     sourceText,
+    ...((paths && paths.prebakeUrl) ? [WX_RUNGAME_SEG_END + ";"] : []),
     "}",
     "function __typoraRunGame(scope) {",
     "  return __typoraRunGameInner(" + GAME_SCOPE_NAMES.map((name) => "scope[" + JSON.stringify(name) + "]").join(", ") + ");",
@@ -394,6 +402,7 @@ function gameBodyLines(sourceText, id, paths) {
     "    compiledUrl: " + JSON.stringify((paths && paths.compiledUrl) || ("./games/" + id + "/compiled.json.gz")) + ",",
     "    scriptUrl: " + JSON.stringify((paths && paths.scriptUrl) || ("./games/" + id + "/game.iife.js")) + ",",
     "    packageRoot: " + JSON.stringify((paths && paths.packageRoot) || ("games/" + id)) + ",",
+    ...((paths && paths.prebakeUrl) ? ["    prebakeUrl: " + JSON.stringify(paths.prebakeUrl) + ","] : []),
     "    runGame: __typoraRunGame,",
     "    bootToken: typoraOpts.bootToken || null,",
     "    platformHooks: typoraOpts.platformHooks || null,",
@@ -430,7 +439,7 @@ for (const g of games) {
     "// 由 typora/tools/build-collection.mjs 生成（游戏分包入口），不要手改。",
     "const { startWxGame } = require(\"../../shared/typora.js\");",
     ...prelude,
-    ...gameBodyLines(sourceText, g.id),
+    ...gameBodyLines(sourceText, g.id, config.prebake ? { prebakeUrl: "./games/" + g.id + "/prebake.bin.gz" } : undefined),
     ""
   ].join("\n");
   let wrapperOut = wrapperText;
@@ -633,6 +642,32 @@ writeFileSync(path.join(distDir, "code.fortify.config.json"), JSON.stringify({
 }, null, 2) + "\n", "utf8");
 
 // ---- 体积汇报 ----
+// PREBAKE-1 B1b：仅给成功构建的 games/<id> 分包产 prebake.bin.gz（大厅 lobby 与非分包主包均不放）
+if (config.prebake) {
+  try {
+    const { runPrebake } = await import("./prebake/run-prebake.mjs");
+    for (const g of builtGames) {
+      const pb = await runPrebake({
+        game: g.id,
+        webOutDir: g.webDir,
+        out: path.join(distDir, "games", g.id, "prebake.bin.gz"),
+        gzip: true,
+        engineHash: prebakeEngineHash,
+      });
+      if (pb.prebakeRequestsDuringCollection !== 0) throw new Error("采集期意外请求 prebake.json (" + g.id + ")");
+    }
+  } catch (error) {
+    console.error("[collection] prebake 失败（硬失败拒绝静默出包）: " + (error && error.stack ? error.stack : error));
+    process.exit(1);
+  }
+  const scan = scanWxPrebakePackage(distDir);
+  if (!scan.ok) {
+    console.error("[collection] prebake 扫描/主包落位硬门失败: " + JSON.stringify({ hits: scan.hits.slice(0, 5), placementErrors: scan.placementErrors }));
+    process.exit(1);
+  }
+  console.log("[collection] prebake subpackages=" + builtGames.length + " scanNonExemptHits=0 exemptSegHits=" + scan.exemptSegmentHits);
+}
+
 const mainBytes = statSync(path.join(distDir, "game.js")).size + statSync(sharedFile).size + (existsSync(sharedThreeFile) ? statSync(sharedThreeFile).size : 0) + statSync(path.join(distDir, wasmAssetName)).size + dirBytes(path.join(distDir, "lobby"));
 let totalBytes = mainBytes;
 console.log("[collection] → " + distDir);

@@ -19,6 +19,7 @@ import { createGLContext, wantsGL1 } from "../gl/context.js";
 import { createScenePainter } from "./scene.js";
 import { svgStyleTextOf } from "./svg-markup.js";
 import { cssStyleOf, createViewportStyleCache } from "./css.js";
+import { createWxPrebakeFetchImpl } from "./wx-prebake-loader.js";
 import { buildRequest, resolveViewportUnits } from "../layout/rust-backend.js";
 import { parseColor } from "../background.js";
 import { createBackgroundImageRegistry } from "./background-images.js";
@@ -1286,6 +1287,10 @@ export async function startTypora(options = {}) {
     getViewportBits: () => viewportBitsOf(viewport),
     rules: compiled.rules,
     prepareStyle: cssStyleOf,
+    prebakeUrl: options.prebakeUrl || undefined,
+    prebakeFetchImpl: options.prebakeFetchImpl || (platform.name === 'wx' && (options.prebakeUrl || globalThis.__typoraPrebakeUrl)
+      ? createWxPrebakeFetchImpl({ wx: globalThis.wx, packageRoot: options.packageRoot || '' }) : undefined),
+    getPrebakeFontCtx: () => { let rp = 16; try { rp = rootFontSizePx(); } catch { rp = 16; } return { rootFontPx: rp, parentFontPx: 0 }; },
   });
   try { compat.TreeMutationObserver?.bumpMetricsRev?.(measure.getMetricsRev()); } catch { /* 观测器可选 */ }
   let replayPendingTemplateWarmHook = null;
