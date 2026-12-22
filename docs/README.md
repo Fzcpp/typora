@@ -1,17 +1,32 @@
-# Typora 文档导航（2026-12-16 更新）
+# Typora 文档导航（2026-12-23 更新）
 
-本目录是 Typora 适配引擎的文档入口。引擎代码基线为 `7b29000`；`c336d0a` 与后续文档提交只记录 minigame-1 同步和文档整理，不改引擎代码。（2026-12-16 独立性能工作树：`perf/engine-perf-20261216` 的 T1 渲染优化已并入 main（PR #1 → `d7549c1`）；新分支 `perf/next-round-20261216` 基于 `dccb58d` 含 T13 Style 同值写空操作优化，见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。）
+本目录是 Typora 适配引擎的文档入口。**当前 typora 主线（`origin/main`）版本为 `147f2f9`（完整 `147f2f9468b90340fc602e13d941d91d779af032`）**，已含字形彻底去 SDF 位图化（`d4c580b`）、#204 observer 批量记录（`cd3c7c8`）、#205 背景扫描增量（`356d0c9`）、P0 四项（#206–#209）与批一 #211（`c718dc6`）、批二 v1（#212）与批二 v2 二次准入修正（#213，均默认 off）。下方出现的 `7b29000`、`c336d0a` 与 2026-12-16 完整门/minigame-1 描述均为对应历史提交快照留档，不是当前主线版本。
 
-> **当前结论**：浏览器完整门 **27/27**（`full-2026-12-16T07-20-33-026Z.json`，766.9s）；九份同事分析报告的目标**仍未全部完成**，目标保持 active。已同步 `minigame-1` 的最新 runtime 与皇战 `compiled.json.gz`（含真机字形图集整图上传、包内图片解析（含 .gz）、base64 内联 SVG/渲染器 knownSrc，以及本轮圣水条伪元素/`scaleX(0)` 修复），并在微信开发者工具模拟器验证 lobby → 皇室战争标题 → 战斗卡组 → 对战（圣水条 6/10、10/10 按格充能正常；console 无 TypeError / RET_NOT_EXISTS 图片错误）；**用户真机（WeChat Lib 3.18.2 / 360×803）仍需重新预览确认**。最新细节见 [PERFORMANCE.md](PERFORMANCE.md)、[RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) 与 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
+> **当前状态（2026-12-23，替代下方旧结论）**：当前性能目标为 **冷首切 ≤50ms / 稳态回切 ≤33ms / 切屏绘制无单帧 >16.7ms**。持锁实测（`d360c19`）：off 冷首切 **123.3/61.9ms**、稳态 **94.9/42.75ms**；批二 v1 on 稳态 **45.0ms（−52.6%）/ 31.1ms（达 ≤33ms）**，但冷首切回退（169.1/99.6ms），因此**默认 off**，v2（PR #213）已合入 147f2f9 主线（仍默认 off，正式 A/B 复测中）。正式性能门 `timer`/`elixir` 仍 FAIL（模板命中仅观察）。**根仓 typora gitlink 仍 `57d5baf` 未 bump**（未部署），微信 **`minigame-1` 仍 `730166c`**（未包含 #204 之后改动）。
+
+> **历史结论存档（2026-12-16 口径，非当前状态）**：浏览器完整门 **27/27**（`full-2026-12-16T07-20-33-026Z.json`，766.9s）；九份同事分析报告的目标**仍未全部完成**，目标保持 active。已同步 `minigame-1` 的最新 runtime 与皇战 `compiled.json.gz`（含真机字形图集整图上传、包内图片解析（含 .gz）、base64 内联 SVG/渲染器 knownSrc，以及本轮圣水条伪元素/`scaleX(0)` 修复），并在微信开发者工具模拟器验证 lobby → 皇室战争标题 → 战斗卡组 → 对战（圣水条 6/10、10/10 按格充能正常；console 无 TypeError / RET_NOT_EXISTS 图片错误）；**用户真机（WeChat Lib 3.18.2 / 360×803）仍需重新预览确认**。最新细节见 [PERFORMANCE.md](PERFORMANCE.md)、[RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md)、[ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) 与 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
+
+## 0. 根仓权威文档说明（先读这两份，冲突以它们为准）
+
+本仓 `docs/` 下文档含大量按轮次追加的历史记录；**当前架构、实测坐标与目标口径的单一事实源在根仓 `docs/` 下**（绝对路径前缀 `D:/Projects2027/lowpoly-game/docs/`，相对本仓路径 `../../docs/`）：
+
+| 根仓文档 | 定位与用途 | 何时必读 |
+| --- | --- | --- |
+| **`D:/Projects2027/lowpoly-game/docs/ARCHITECTURE-AND-VISION.md`**（权威版 **v2.1**，2026-12-23） | **引擎愿景、架构、实测坐标与性能达标口径的单一事实源**：硬边界（不改游戏源码/不降画质/golden 原版 Chrome/逐 bit 纪律/SDF 已删）、五层管线、持锁 A/B 账本、路线 A（批二快照 v2）/B（Editor 烘焙）/C（draw/collect 治理）/D（Phase 2 分片双缓冲）与已否决路径（PR #210、B4 骨架克隆）、达标线（50/33/16.7ms 与正式计时门）、工具链陷阱与发布状态 | 改渲染/布局/预热/缓存/计时口径前必读；其他文档（README、PERFORMANCE、账本、看板）只引用它，不另立口径 |
+| **`D:/Projects2027/lowpoly-game/docs/EDITOR-PREBAKE-ROADMAP.md`**（2026-12-23 立项） | **开发期 Editor 烘焙（Prebake / Asset Cooking）路线专项权威文档**：开发期预计算、数据进包、**Editor 脚本与开发期依赖零进包**；B1（静态样式键/度量 meta 预烘）→ B2（CSS 规则/选择器预编译）→ B3（模板快速装载）→ B5（绘制侧配套）优先级与 B4 已否决原因；9 项完美验收硬门、包体积/内存预算、PREBAKE-0..3 里程碑 | 做 Editor 烘焙、预烘表、打包管线接入或评估预热/拼键削减路线前必读 |
+
+本仓文档阅读顺序建议：先读上面两份根仓文档 → 再读本仓 [PERFORMANCE.md](PERFORMANCE.md) 文首「当前架构与性能口径（2026-12-23 最新，优先读）」与 [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) 文首「当前目标与最新实测坐标」。
+
+> **工具链陷阱速查**：标准 `template-gate.mjs` 只重打 `typora-runtime.js` 而**不重打 `typora-compat.js`**；凡改 `compat/src/ui/tree.js` 级联/解析器，必须用新鲜 compat bundle（route 拦截或重打夹具核 sha256）验证。`runtime-layout.mjs` 主样式走原生 `getComputedStyle` 不经 `tree.js`，不能据此判定级联改动生效。
 
 ## 1. 文档地图
 
 | 文档 | 用途 | 时效/状态 |
 | --- | --- | --- |
-| [README.md](README.md) | 本索引、当前快照、阅读顺序 | 2026-12-16 |
-| [PERFORMANCE.md](PERFORMANCE.md) | 浏览器/运行时性能手册：基线、量具、已落地优化、下一步 | 主性能文档，持续更新 |
+| [README.md](README.md) | 本索引、当前快照、根仓权威文档说明、阅读顺序 | **2026-12-23 更新**（当前主线 `147f2f9`） |
+| [PERFORMANCE.md](PERFORMANCE.md) | 浏览器/运行时性能手册：基线、量具、已落地优化、下一步 | **文首 2026-12-23 最新口径优先读**（当前主线 `147f2f9`）；下方历史轮次留档 |
 | [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md) | 性能瓶颈分析、第 1 轮（T1）与 T13 轮 A/B 及独立性能工作树交接 | 2026-12-16 更新（`perf/engine-perf-20261216` 已合并为 #1；T13 `perf/next-round-20261216` 基于 `dccb58d`，完整门 27/27） |
-| [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) | 性能目标、硬约束、量化目标、每轮循环与路线图 | 活跃目标；含 Phase 0–24 日志 |
+| [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) | 性能目标、硬约束、量化目标、每轮循环与路线图 | **文首 2026-12-23 当前目标（50/33/16.7ms）与实测坐标优先**；下方 Phase 0–24 为历史日志 |
 | [ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md) | 九份同事分析报告的已落地项与未完成项对照 | 2026-12-16 盘点 |
 | [WX-PERFORMANCE.md](WX-PERFORMANCE.md) | 微信真机/模拟器测量方法、HUD、切屏、点击与直绘复盘 | 2026-12-16 更新 |
 | [WX-MINIGAME.md](WX-MINIGAME.md) | 微信小游戏适配手册：打包管线、踩坑记录、冒烟清单 | 适配手册，2026-12-16 更新 |
@@ -49,10 +64,10 @@
 
 ## 3. 当前状态与剩余项
 
-- 引擎代码已提交并推送 Typora `main`（最新引擎提交 `7b29000`）；根仓 gitlink **未 bump**，不自动部署。
+- 引擎当前 Typora `origin/main` 主线为 **`147f2f9`**（2026-12-23 口径；旧段 `7b29000` 为 2026-12-16 快照）；根仓 typora **gitlink 仍为 `57d5baf` 未 bump**，不自动部署（bump 仅在用户点名发布节点执行）；微信 `minigame-1` 当前基线为 **`730166c`**，尚未同步 #204 之后改动。
 - 游戏源码未改；`games/random-dice` 中他人留下的修改保持不动。
-- `minigame-1` 已同步：只替换 `shared/typora.js`（SHA-256 `ae6ae67528893932…`）与 `layout_kernel.wasm.br`（解压 SHA-256 `47669540df827252…`，544419 B），186 个生成文件与 `out/wx-collection` 逐字节一致，自定义工程配置保留。详见 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
-- 微信开发者工具：`check_wechatide_status` 返回 `versionRelation=equal`、`loginExpired=false`（客户端 `dsh`）；模拟器最新包 lobby → 皇室战争标题 → 卡组 → 对战无 error。真机全矩阵、iOS JSVM 与更新后复测仍未完成。
+- （2026-12-16 历史快照，非当前 `minigame-1` 版本）当时 `minigame-1` 已同步：只替换 `shared/typora.js`（SHA-256 `ae6ae67528893932…`）与 `layout_kernel.wasm.br`（解压 SHA-256 `47669540df827252…`，544419 B），186 个生成文件与 `out/wx-collection` 逐字节一致，自定义工程配置保留。详见 [MINIGAME-1-SYNC.md](MINIGAME-1-SYNC.md)。
+- （2026-12-16 历史快照）微信开发者工具：`check_wechatide_status` 返回 `versionRelation=equal`、`loginExpired=false`（客户端 `dsh`）；模拟器最新包 lobby → 皇室战争标题 → 卡组 → 对战无 error。真机全矩阵、iOS JSVM 与更新后复测仍未完成。
 - 性能目标剩余重点：`fullCollect` 几何-only / 局部增删收敛、保留式渲染与通用 2D 合批、opacity 组/backdrop 专项、Rust session changed-only 输出与释放、切屏可见卡组首次 build/kernel、G1 后续真机/逐 program 验证，以及输入/测量尾部成本。详见 [RENDER-PERF-GOAL.md](RENDER-PERF-GOAL.md) 与 [ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md)。
 
 ## 4. 常用命令

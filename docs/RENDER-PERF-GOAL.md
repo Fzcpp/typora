@@ -1,5 +1,49 @@
 # Typora 渲染性能持续优化目标（2026-12-16 更新）
 
+## 当前目标与最新实测坐标（2026-12-23 最新，优先于下文旧周期目标）
+
+> **口径声明**：本节与根仓 `docs/ARCHITECTURE-AND-VISION.md`（**权威版 v2**，单一事实源）对齐。下方 §0 / §0.1 / §0.2 / §4 / §6 中 **2026-12-22 之前的旧周期目标、26/26 完整门、SDF 混合生产化等表述均为对应 commit 的历史留档**，不再作为当前达标判据（SDF 已于 `d4c580b` 彻底删除）。
+
+### 当前目标（50 / 33 / 16.7ms 与不可让渡边界）
+
+| 口径 | 当前目标（未达不宣布完成） | 当前进度（持锁正式计时口径） |
+|---|---|---|
+| **冷首切峰值帧**（标题→卡组 / 卡组→对战） | **≤ 50 ms**（同窗多轮中位） | `d360c19` off 当前 **123.3 / 61.9 ms**（批二 v1 on 冷首切回退至 169.1 / 99.6ms，默认 off；v2 PR #213 已合入 147f2f9（仍默认 off，正式 A/B 复测中）） |
+| **稳态回切峰值帧**（菜单切屏） | **≤ 33 ms** | 批二 v1 on：稳对战 **31.1 ms（已达标）**；稳卡组 **45.0 ms（−52.6%，推进中）**；`d360c19` off 为 94.9 / 42.75 ms |
+| **单帧预算**（切屏相关绘制帧） | **无单帧 > 16.7 ms** | 由 Phase 2 分片调度（6ms 软 / 8ms 硬预算 + 双缓冲原子切换，路线 D）与路线 A/B/C 减量协同推进；分片不单独等于 ≤50ms 冷首切总时延 |
+| 正式性能门（归一化主判定） | `deck ≤10、battle ≤4、elixir ≤0.5、timer 0.3`；`p99 idle ≤8.0、active ≤16.7`；**模板命中仅观察** | `d4c580b` 现 **3 PASS / 2 FAIL**：`timer` 0.37–0.40（门 0.3）FAIL、`elixir` 0.75–0.79（门 0.5）FAIL（与菜单切屏属不同工作面） |
+| 判定与预算硬门 | 判定集 192/192、runtime 双口径 192/192；`inkMassMax=0.15` 与硬计数 `213/201/361/421` 不动；预热 763/763、5000/2500/1200ms 预算与 1536/50MiB 顶不动 | golden 只能由原版 Chrome 生成；改级联须用新鲜 `typora-compat.js`（见下） |
+| 开发期 Editor 烘焙 | 9 项完美硬门（正确性零退化、零错用旧表、Editor 零进包、不改游戏源码、包体积与内存受控、预热/切屏收益可测、跨平台兼容） | 见根仓 `EDITOR-PREBAKE-ROADMAP.md`（PREBAKE-0 摸底完成部分回填，B1 为首优先，B4 已实测否决关闭） |
+
+硬边界（优先级高于性能数字）：不改游戏源码（`games/*` 只读，全站接入仅 `lowpoly.json` typora 标记走 PR）；不降画质（DPR 降清/放宽容差换性能一律否决，字形仅位图路径）；缓存/增量与 Full oracle **逐 bit** 一致，不用容差掩盖回归。
+
+### 最新实测坐标表（菜单切屏峰值帧 `frameMs` 中位，390×844，持锁 `chrome.lock`）
+
+| 基线 / 配置 | 冷首切卡组 | 冷首切对战 | 稳态卡组 | 稳态对战 | 备注 |
+|---|---:|---:|---:|---:|---|
+| `57d5baf` | 135.6 ms | 69.5 ms | 121.0 ms | 71.3 ms | 早期持锁基线（含 observer 溢出与全树背景扫描） |
+| `48bcfdc` off（P0 + #204/#205） | 133.4 ms | 64.1 ms | 108.4 ms | 45.75 ms | scanMs 17.5→0.1–0.4ms；稳对战 −35.8%（post 探针漂移 windowValid=false，配对方向一致） |
+| `d360c19` off（含批一 #211） | 123.3 ms | 61.9 ms | 94.9 ms | 42.75 ms | 与下行同 HEAD 同窗 |
+| `d360c19` 批二 v1 on | 169.1 ms（冷回退） | 99.6 ms（冷回退） | **45.0 ms（−52.6%）** | **31.1 ms（达 ≤33ms）** | **20/20 逐 bit PASS、763/763 PASS、off 零缓存 PASS**；默认仍 off |
+
+已合入收益与内核/prep 事实：
+- **#204**（`cd3c7c8`）稳态编码 14.2→0.3ms（175.7KB→19.7KB）；**#205**（`356d0c9`）scanMs 17.5→0.1–0.4ms；**P0 #206/#207/#208/#209** 完成 DPR 端到端、compat 文本缓存版本化与 fonts-pending/cursor 取消；**批一 #211**（`c718dc6`，开关 `__typoraDisableTextBatchMetaCache`）prep 等价提速。
+- 内核 `wasmMs` 仅 **1.4–6.5ms 非瓶颈**；`prepMs` 大头为**级联 ~24–29ms（42.5–45%）**与 **text-batch 规范化拼键 ~22ms（35–40%）**，`compactStyle` 仅 ~5ms。
+- **PR #210 子树盒恢复路线已否决关闭**；现行路线为 **批二快照 v2（PR #213 已合入 147f2f9（仍默认 off，正式 A/B 复测中）：二次准入+键轻量化+候选级 childPos）+ 开发期 Editor 烘焙（B1–B5）+ draw/collect 治理（路线 C）+ Phase 2 分片双缓冲（路线 D）**。
+
+### 权威文档指针（先读顺序）
+
+1. **根仓 `docs/ARCHITECTURE-AND-VISION.md`**（路径 `D:/Projects2027/lowpoly-game/docs/ARCHITECTURE-AND-VISION.md`，权威版 **v2**，2026-12-23）：愿景、硬边界、五层管线、实测账本、路线 A/B/C/D 与已否决清单、达标线与发布/部署状态——**引擎性能达标与架构的单一事实源**。
+2. **根仓 `docs/EDITOR-PREBAKE-ROADMAP.md`**（路径 `D:/Projects2027/lowpoly-game/docs/EDITOR-PREBAKE-ROADMAP.md`）：开发期 Editor 烘焙（Prebake / Asset Cooking）专项权威文档——B1–B5 范围（B4 已否决）、9 项完美验收硬门、进包/不进包白名单、版本与回退契约、PREBAKE-0..3 里程碑。
+3. 本仓 `PERFORMANCE.md` 文首 **「当前架构与性能口径（2026-12-23 最新，优先读）」**：完整开关清单、prep 分段与 A/B 表。
+
+> **测试工具链提醒**：`template-gate.mjs` **不重打 `typora-compat.js`**（只重打 `typora-runtime.js`），`boot.js` 优先加载 compat bundle——**凡改 `compat/src/ui/tree.js` 级联或解析器，必须用新鲜 compat bundle（route 拦截或重打夹具并核 sha256）验证**；而 `runtime-layout.mjs` 主样式走 Chrome 原生 `getComputedStyle` 不经 `tree.js`，不能用来证明级联改动生效。另外当前根仓 typora **gitlink 仍 `57d5baf` 未 bump**，微信 **`minigame-1` 仍 `730166c`**，均未包含本页主线收益。
+
+---
+
+（以下为 2026-12-16 起各旧周期原始目标与执行日志，作为历史留档保留，不再单独代表当前目标口径。）
+
+
 > 用法：把本文件作为持续自主优化任务的唯一目标文档；每轮严格按第 5 节循环，并按第 8 节汇报。最新交接记录见 `docs/PERF-HANDOFF-2026-12-15.md`；文档地图与当前快照见 [README.md](README.md)，九份报告的逐项状态见 [ANALYSIS-REPORT-STATUS.md](ANALYSIS-REPORT-STATUS.md)。
 
 ## 0. 当前状态（2026-12-16）
