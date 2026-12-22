@@ -680,6 +680,7 @@ function containsCurrentColor(value) {
 }
 
 /** Initial values used when neither the cascade nor an ancestor sets a value. */
+const EMPTY_STYLE_VARS = Object.freeze({});
 export const INITIAL_STYLE = {
   color: '#000',
   fontFamily: DEFAULT_FONT_FAMILY,
@@ -1608,7 +1609,7 @@ export function matches(node, selector) {
   // 不能命中它（如 .stat span{display:block} 曾把 strong::after 变成块级空盒，
   // 让强元素被当成含块级子盒而跳过自身文本、丢了 #score 大字 PAT-34）。
   if (!node || node.nodeType === 3 || node._pseudo) return false;
-  const text = String(selector ?? '').trim();
+  const text = typeof selector === 'string' ? selector.trim() : String(selector ?? '').trim();
   if (!text) return false;
   // A pseudo-element selector never names an element; matching it applied
   // `*::-webkit-scrollbar` styles to every node.
@@ -1846,6 +1847,13 @@ function refreshActiveRuleIndex() {
   }
   ACTIVE_RULE_INDEX = index;
 }
+function pushUniqueCandidateRules(list, seen, out) {
+  if (!list) return;
+  for (let i = 0; i < list.length; i += 1) {
+    const rule = list[i];
+    if (!seen.has(rule)) { seen.add(rule); out.push(rule); }
+  }
+}
 function candidateRulesForNode(node) {
   const tag = String(node.tagName || "").toLowerCase();
   const id = node.id || "";
@@ -1858,18 +1866,12 @@ function candidateRulesForNode(node) {
   const index = ACTIVE_RULE_INDEX;
   const out = [];
   const seen = new Set();
-  const push = (list) => {
-    if (!list) return;
-    for (const rule of list) {
-      if (!seen.has(rule)) { seen.add(rule); out.push(rule); }
-    }
-  };
-  push(index.universal);
-  if (node.id) push(index.byId.get(node.id));
+  pushUniqueCandidateRules(index.universal, seen, out);
+  if (node.id) pushUniqueCandidateRules(index.byId.get(node.id), seen, out);
   if (node._classes && node._classes.size) {
-    for (const name of node._classes) push(index.byClass.get(name));
+    for (const name of node._classes) pushUniqueCandidateRules(index.byClass.get(name), seen, out);
   }
-  if (tag) push(index.byTag.get(tag));
+  if (tag) pushUniqueCandidateRules(index.byTag.get(tag), seen, out);
   if (out.length > 1) out.sort((a, b) => (ACTIVE_RULE_POSITIONS.get(a) ?? 0) - (ACTIVE_RULE_POSITIONS.get(b) ?? 0));
   RULE_CANDIDATE_CACHE.set(node, { version: ACTIVE_RULES_VERSION, id, tag, classSize, rules: out });
   return out;
@@ -3235,8 +3237,17 @@ export function setActiveElementHook(hook) { activeElementHook = hook; }
 let eventBubbleTail = null;
 export function setEventBubbleTail(hook) { eventBubbleTail = typeof hook === 'function' ? hook : null; }
 
+const CASCADE_ORDER_CACHE = new WeakMap();
 function cascadeOrder(rule) {
-  return rule.specificity ? rule : { ...rule, specificity: specificityOf(rule.selector), order: rule.order ?? 0 };
+  if (rule.specificity) return rule;
+  const cached = CASCADE_ORDER_CACHE.get(rule);
+  if (cached && cached.selector === rule.selector && cached.orderRaw === rule.order
+    && cached.important === rule.important && cached.styleRef === rule.style && cached.varsRef === rule.vars) {
+    return cached.value;
+  }
+  const value = { ...rule, specificity: specificityOf(rule.selector), order: rule.order ?? 0 };
+  CASCADE_ORDER_CACHE.set(rule, { selector: rule.selector, orderRaw: rule.order, important: rule.important, styleRef: rule.style, varsRef: rule.vars, value });
+  return value;
 }
 
 /* ---- CSS @keyframes / animation* timeline (P1) ---- */
@@ -3464,10 +3475,11 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   const elementVars = hasVars ? variablesFor(node, parentComputed, matched, inline) : null;
   let computedHasVar = false;
   let computedHasWideKeyword = false;
-  const applyEntries = (source, trackImportant = false) => {
+  const vars = elementVars || EMPTY_STYLE_VARS;
+  const applyEntries = (source, trackImportant = false, skipKeys = null) => {
     if (!source) return;
-    const vars = elementVars || {};
     for (const key of Object.keys(source)) {
+      if (skipKeys !== null && skipKeys.has(key)) continue;
       const value = source[key];
       if (typeof value === 'string') {
         if (!computedHasVar && value.includes('var(')) computedHasVar = true;

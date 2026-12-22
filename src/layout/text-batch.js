@@ -51,6 +51,11 @@ export function createTextBatchScheduler(options = {}) {
   // Cross-batch meta cache: computed styles are immutable snapshots keyed by object
   // identity, so cssStyle/fontSignature/styleCompactKey can be reused across passes.
   const styleMetaCache = new WeakMap();
+  // 内容寻址小 LRU（上限 512）：innerHTML 新建 rawStyle 对象导致 WeakMap 身份 miss 时，
+  // 若 styleKey/metricsRev 完全相同仍复用 sig 与预拼 fontStylePrefix；键为纯内容串，
+  // 不含 rawStyle 身份引用。回退开关 __typoraDisableTextBatchMetaCache=true 完全走上方原逻辑。
+  const metaContentCache = new Map();
+  const META_CONTENT_CACHE_LIMIT = 512;
 
   function createBatch() {
     const requests = [];
@@ -59,18 +64,48 @@ export function createTextBatchScheduler(options = {}) {
     let finalized = false;
     let summary = null;
 
+    function computeSig(cssStyle) {
+      let sig = null;
+      if (measure && typeof measure.fontSignatureOf === "function") {
+        try { sig = measure.fontSignatureOf(cssStyle); } catch { sig = null; }
+      }
+      return sig;
+    }
+
     function metaOf(rawStyle) {
+      const rollback = globalThis.__typoraDisableTextBatchMetaCache === true;
       if (rawStyle && typeof rawStyle === "object") {
         const cached = styleMetaCache.get(rawStyle);
         if (cached) return cached;
       }
       const cssStyle = prepareStyle(rawStyle || {}) || {};
-      let sig = null;
-      if (measure && typeof measure.fontSignatureOf === "function") {
-        try { sig = measure.fontSignatureOf(cssStyle); } catch { sig = null; }
-      }
+      const sig = computeSig(cssStyle);
       const styleKey = styleCompactKeyOf(cssStyle);
-      const meta = { cssStyle, styleKey, sig };
+      if (rollback) {
+        const meta = { cssStyle, styleKey, sig };
+        if (rawStyle && typeof rawStyle === "object") styleMetaCache.set(rawStyle, meta);
+        return meta;
+      }
+      // 键必须含 sig.key：fontSignatureOf 可能依赖 cssStyle 的非枚举字段（styleCompactKeyOf 只覆盖可枚举键）。
+      const fontKey = sig && sig.key != null ? String(sig.key) : "";
+      const metricsRev = Number(getMetricsRev()) || 0;
+      const fmRevRaw = measure && typeof measure.getFontMetricsRev === "function" ? measure.getFontMetricsRev() : null;
+      const fmRev = fmRevRaw == null ? "" : (Number(fmRevRaw) || 0);
+      const contentKey = metricsRev + "|" + fmRev + "|" + keyPart(fontKey) + keyPart(styleKey);
+      let meta = metaContentCache.get(contentKey);
+      if (meta) {
+        // 命中刷新 LRU 顺序
+        metaContentCache.delete(contentKey);
+        metaContentCache.set(contentKey, meta);
+      } else {
+        const fontStylePrefix = keyPart(fontKey) + keyPart(styleKey);
+        meta = { cssStyle, styleKey, sig, fontStylePrefix };
+        if (metaContentCache.size >= META_CONTENT_CACHE_LIMIT) {
+          const oldest = metaContentCache.keys().next();
+          if (!oldest.done) metaContentCache.delete(oldest.value);
+        }
+        metaContentCache.set(contentKey, meta);
+      }
       if (rawStyle && typeof rawStyle === "object") styleMetaCache.set(rawStyle, meta);
       return meta;
     }
@@ -84,7 +119,10 @@ export function createTextBatchScheduler(options = {}) {
       const sample = opts.sample != null ? String(opts.sample) : "";
       const styleProbe = opts.styleProbe === true ? "1" : "0";
       const lineHeight = opts.lineHeight != null ? String(opts.lineHeight) : "";
-      const dedupeKey = keyPart(fontKey) + keyPart(meta.styleKey) + keyPart(text) + keyPart(sample) + keyPart(styleProbe) + keyPart(lineHeight);
+      const fontStylePrefix = globalThis.__typoraDisableTextBatchMetaCache === true
+        ? (keyPart(fontKey) + keyPart(meta.styleKey))
+        : (meta.fontStylePrefix || (keyPart(fontKey) + keyPart(meta.styleKey)));
+      const dedupeKey = fontStylePrefix + keyPart(text) + keyPart(sample) + keyPart(styleProbe) + keyPart(lineHeight);
       let entry = byKey.get(dedupeKey);
       const wantsMetrics = kind !== "advances";
       const wantsAdvances = kind !== "metrics";
