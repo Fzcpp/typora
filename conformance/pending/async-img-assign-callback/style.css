@@ -1,0 +1,8 @@
+/* #189 三格：80x80 承载绘制面，状态格承载属性/解码断言。 */
+body { margin: 0; padding: 16px; background: #0b0f14; color: #e6edf3; font: 16px/24px sans-serif; }
+.row { display: flex; gap: 10px; }
+.shot { width: 80px; height: 80px; background: #16202b; }
+.shot-img { display: block; width: 80px; height: 80px; }
+.cells { display: flex; gap: 4px; margin-top: 16px; }
+.cell { width: 100px; height: 120px; background: #2fbf71; }
+.cell.bad { background: #e04343; }

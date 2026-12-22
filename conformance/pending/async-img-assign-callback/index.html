@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · async-img-assign-callback</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<!-- #189 pending 三格：A 静态 HTML 直写 data URL 的 img；B 运行时脚本直赋值同一 data URL 到新 img.src；C 赋值登记在 DOMContentLoaded 处理器内（menu.js:37 同款）。准入以浏览器构建页同口径为准，harness 仅子集参考，详见 README 分层标注。 -->
+<div id="stage">
+  <div class="row">
+    <div class="shot" id="shot-a"><img class="shot-img" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYAAACM/rhtAAAAuklEQVR4AezSsQ2DMBAF0BN1hnCRNlGaTMAcbEDBAnTsQYFEzSosAAMwhJGL0/X3r7DER/qym4/Oz27y3ObIfPozR6aRyj8OiF4QBSmICqB9vkEKogJon2+QgqgA2ucbrEbwNexScix/KUEH0379V/xLX4mInljXKSWJSP2CemJ0fW+dlKzjJSXo/7T/HEE9cfQaJBg9lv2PA5qFb0dBn5u1KGgWvh0FfW7WoqBZ+HYU9LlZi4Jm4dvdAAAA//8HL7GaAAAABklEQVQDAM3AjkUAXMsvAAAAAElFTkSuQmCC" alt=""></div>
+    <div class="shot" id="shot-b"></div>
+    <div class="shot" id="shot-c"></div>
+  </div>
+  <div id="cells" class="cells"></div>
+</div>
+</body>
+</html>
