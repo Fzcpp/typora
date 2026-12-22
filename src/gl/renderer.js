@@ -2894,11 +2894,11 @@ export function createRectRenderer(gl, width, height, options = {}) {
   const compositeTex = gl.getUniformLocation(compositeProgram, "u_tex");
   const compositePos = gl.getAttribLocation(compositeProgram, "a_pos");
 
-  const makeTarget = (validate = true) => {
+  const makeTarget = (validate = true, targetW = PW, targetH = PH) => {
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, PW, PH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, targetW, targetH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -3237,7 +3237,12 @@ export function createRectRenderer(gl, width, height, options = {}) {
         const x1 = Math.min(width, Math.ceil(sx + sw));
         const y1 = Math.min(height, Math.ceil(sy + sh));
         if (x1 <= x0 || y1 <= y0) return;
-        gl.scissor(x0 * PS, PH - y1 * PS, (x1 - x0) * PS, (y1 - y0) * PS);
+        if (drawTarget && drawTarget._layerShift) {
+          const s = shiftedScissorBox(drawTarget, x0, y0, x1, y1);
+          gl.scissor(s[0], s[1], s[2], s[3]);
+        } else {
+          gl.scissor(x0 * PS, PH - y1 * PS, (x1 - x0) * PS, (y1 - y0) * PS);
+        }
         insetFill(rect, tint, radii, { spread: 0, ox: 0, oy: 0, insets });
       };
       // 四个圆角区整块画：虚线在角上按周长只有 1~2 段，实画可避免断角。
@@ -3441,49 +3446,78 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 全屏合成到主 MSAA 目标时每像素满覆盖，台阶被原样固化、救不回来。
   // 结构与 makeMsaaTarget 一致（颜色 + 深度模板同采样数），另加 resolveFramebuffer
   // 作 blit 落点；采样 .texture 前必须先 resolveGroupTarget。
-  const makeGroupTarget = () => {
-    const resolved = makeTarget(false);
+  const makeGroupTarget = (targetW = PW, targetH = PH) => {
+    const resolved = makeTarget(false, targetW, targetH);
     // 组目标与主目标使用同一套附件格式：主目标的 MSAA FBO 启动时已校验通过，
     // 组目标不再重复 checkFramebufferStatus（SwiftShader 上该同步校验约 280ms）；
     // 主目标回退到 sceneTarget 时组目标也走单采样 stencil 路径。
     if (!isGL2 || msaaSamples <= 1 || mainTarget === sceneTarget) {
       const stencil = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, PW, PH);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, targetW, targetH);
       gl.bindFramebuffer(gl.FRAMEBUFFER, resolved.framebuffer);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-      return { texture: resolved.texture, framebuffer: resolved.framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: false };
+      return { texture: resolved.texture, framebuffer: resolved.framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: false, _tw: targetW, _th: targetH, _stencilRb: stencil };
     }
     const framebuffer = gl.createFramebuffer();
     const color = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, color);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, PW, PH);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.RGBA8, targetW, targetH);
     const stencil = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, stencil);
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, PW, PH);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH24_STENCIL8, targetW, targetH);
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, stencil);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-    return { texture: resolved.texture, framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: true };
+    return { texture: resolved.texture, framebuffer, resolveFramebuffer: resolved.framebuffer, msaa: true, _tw: targetW, _th: targetH, _colorRb: color, _stencilRb: stencil };
+  };
+  // B5a：尺寸化 run 离屏目标池复用尺寸变化时完整释放旧附件（FBO / 颜色与模板 renderbuffer / resolve 纹理），防泄漏。
+  const disposeGroupTarget = (target) => {
+    if (!target) return;
+    if (target.resolveFramebuffer && target.resolveFramebuffer !== target.framebuffer) gl.deleteFramebuffer(target.resolveFramebuffer);
+    if (target.framebuffer) gl.deleteFramebuffer(target.framebuffer);
+    if (target._colorRb && typeof gl.deleteRenderbuffer === "function") gl.deleteRenderbuffer(target._colorRb);
+    if (target._stencilRb && typeof gl.deleteRenderbuffer === "function") gl.deleteRenderbuffer(target._stencilRb);
+    if (target.texture && typeof gl.deleteTexture === "function") gl.deleteTexture(target.texture);
+    resolvedSerials.delete(target);
   };
   const resolveGroupTarget = (target) => {
     if (!target || !target.msaa) return;
+    const tw = target._tw || PW;
+    const th = target._th || PH;
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.framebuffer);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.resolveFramebuffer);
-    gl.blitFramebuffer(0, 0, PW, PH, 0, 0, PW, PH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.blitFramebuffer(0, 0, tw, th, 0, 0, tw, th, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     resolvedSerials.set(target, gpuWriteSerial);
   };
   const groupTargets = [];
   const groups = [];
   let drawTarget = mainTarget;
+  // 只有 beginRunLayer 使用的 _layerShift 目标才带平移 viewport；普通目标走原 gl.viewport(0, 0, PW, PH)。
+  const bindTargetViewport = (target) => {
+    if (target && target._layerShift) gl.viewport(target._layerVx || 0, target._layerVy || 0, PW, PH);
+    else gl.viewport(0, 0, PW, PH);
+  };
+  // 页逻辑坐标裁剪矩形 [x0, y0, x1, y1] → _layerShift 目标的设备窗口 scissor（外扩取整，不裁掉抗锯齿/阴影）。
+  const shiftedScissorBox = (target, x0, y0, x1, y1) => {
+    const tw = target._tw || PW;
+    const th = target._th || PH;
+    const originX = target._layerOriginX || 0;
+    const bottom = target._layerBottomLine !== undefined ? target._layerBottomLine : PH;
+    const wx0 = Math.max(0, Math.floor(x0 * PS) - originX);
+    const wx1 = Math.min(tw, Math.ceil(x1 * PS) - originX);
+    const wy0 = Math.max(0, bottom - Math.ceil(y1 * PS));
+    const wy1 = Math.min(th, bottom - Math.floor(y0 * PS));
+    return [wx0, wy0, Math.max(0, wx1 - wx0), Math.max(0, wy1 - wy0)];
+  };
   const bindDrawTarget = () => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
-    gl.viewport(0, 0, PW, PH);
+    bindTargetViewport(drawTarget);
   };
   let maskProgram = null;
   const ensureMaskProgram = () => {
@@ -3521,7 +3555,12 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.disable(gl.SCISSOR_TEST);
     if (region) {
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(region[0] * PS, PH - region[3] * PS, (region[2] - region[0]) * PS, (region[3] - region[1]) * PS);
+      if (drawTarget && drawTarget._layerShift) {
+        const s = shiftedScissorBox(drawTarget, region[0], region[1], region[2], region[3]);
+        gl.scissor(s[0], s[1], s[2], s[3]);
+      } else {
+        gl.scissor(region[0] * PS, PH - region[3] * PS, (region[2] - region[0]) * PS, (region[3] - region[1]) * PS);
+      }
     }
     bindDrawTarget();
     gl.enable(gl.BLEND);
@@ -3596,7 +3635,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     }
     const clip = effect.clip;
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.framebuffer);
-    gl.viewport(0, 0, PW, PH);
+    bindTargetViewport(dest);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.STENCIL_TEST);
     gl.enable(gl.BLEND);
@@ -3730,7 +3769,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
 
   const composite = (texture) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
-    gl.viewport(0, 0, PW, PH);
+    bindTargetViewport(drawTarget);
     gl.enable(gl.BLEND);
     applyBlend();
     gl.useProgram(compositeProgram);
@@ -4075,6 +4114,66 @@ export function createRectRenderer(gl, width, height, options = {}) {
       layerProbe.beginPixels = (layerProbe.beginPixels || 0) + PW * PH;
     }
   };
+  // B5a：run 专用区域尺寸离屏层（默认关闭路径仍用 beginLayer(0)，互不影响池）。
+  // 附件按 32 物理像素桶向上取整复用；页面 [x, y, w, h] 经负偏移 viewport 映射到目标局部区域。
+  // 注：viewport 以页 y=ry+rh 为 FBO 底边对齐（GL 左下原点），captureLayer 从对应源偏移拷出同一区域。
+  const runLayerPools = new Map(); // key "slot:WxH"（桶像素）-> target；上限 8 桶，LRU 淘汰即完整释放
+  const RUN_LAYER_POOL_MAX = 8;
+  const beginRunLayer = (region, slot = 0) => {
+    const regionArr = Array.isArray(region) ? region : [0, 0, width, height];
+    const [rx, ry, rw, rh] = regionArr;
+    if (!(rw > 0 && rh > 0)) return beginLayer(slot);
+    flushGroups();
+    const needW = Math.max(1, Math.round(rw * PS));
+    const needH = Math.max(1, Math.round(rh * PS));
+    const allocW = Math.min(PW, Math.max(32, Math.ceil(needW / 32) * 32));
+    const allocH = Math.min(PH, Math.max(32, Math.ceil(needH / 32) * 32));
+    const poolKey = slot + ':' + allocW + 'x' + allocH;
+    let target = runLayerPools.get(poolKey) || null;
+    if (target) {
+      // 命中桶：移到 Map 末尾作为最近使用，不重建附件。
+      runLayerPools.delete(poolKey);
+      runLayerPools.set(poolKey, target);
+    } else {
+      target = makeGroupTarget(allocW, allocH);
+      runLayerPools.set(poolKey, target);
+      const ap = globalThis.__typoraRunLayerAllocProbe;
+      if (ap && typeof ap === "object") {
+        ap.allocated = (ap.allocated || 0) + 1;
+        ap.allocPixels = (ap.allocPixels || 0) + allocW * allocH;
+        ap.allocBytes = (ap.allocBytes || 0) + allocW * allocH * 4;
+      }
+      while (runLayerPools.size > RUN_LAYER_POOL_MAX) {
+        const oldestKey = runLayerPools.keys().next().value;
+        const old = runLayerPools.get(oldestKey);
+        runLayerPools.delete(oldestKey);
+        disposeGroupTarget(old);
+        if (ap && typeof ap === "object") ap.disposed = (ap.disposed || 0) + 1;
+      }
+    }
+    target._layerShift = true;
+    target._layerOriginX = Math.round(rx * PS);
+    target._layerBottomLine = Math.round((ry + rh) * PS);
+    target._layerVx = -target._layerOriginX;
+    target._layerVy = target._layerBottomLine - PH;
+    layerTarget = target;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.framebuffer);
+    bindTargetViewport(layerTarget);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gpuWriteSerial += 1;
+    clipStencilEpoch += 1; gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    layerBaseTarget = drawTarget;
+    drawTarget = layerTarget;
+    lastClips = null;
+    lastClipTarget = null;
+    clipStencilReady = false;
+    gl.enable(gl.BLEND);
+    layerMode = true;
+    applyBlend();
+    return layerTarget;
+  };
   const endLayer = () => {
     const layerProbe = globalThis.__typoraRunLayerProbe;
     const probeOn = !!(layerProbe && typeof layerProbe === "object");
@@ -4149,8 +4248,14 @@ export function createRectRenderer(gl, width, height, options = {}) {
     resolveGroupTarget(layerTarget);
     const probeResolved = probeOn ? performance.now() : 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, layerTarget.resolveFramebuffer || layerTarget.framebuffer);
-    // copyTexSubImage2D 用左下原点：屏幕 y 对应 GL 行 (height - y - h)。
-    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, Math.round(x * PS), Math.round(PH - (y + h) * PS), Math.round(w * PS), Math.round(h * PS));
+    // copyTexSubImage2D 用左下原点：屏幕 y 对应 GL 行 (height - y - h)；区域尺寸层映射在目标底部偏移 0。
+    if (layerTarget._layerShift) {
+      const srcX = Math.round(x * PS) - (layerTarget._layerOriginX || 0);
+      const srcY = (layerTarget._layerBottomLine || PH) - Math.round((y + h) * PS);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, srcX, srcY, Math.round(w * PS), Math.round(h * PS));
+    } else {
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, Math.round(x * PS), Math.round(PH - (y + h) * PS), Math.round(w * PS), Math.round(h * PS));
+    }
     const probeCopied = probeOn ? performance.now() : 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     if (probeOn) {
@@ -4162,7 +4267,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       layerProbe.captureResolveMs = (layerProbe.captureResolveMs || 0) + (probeResolved - probeResolveStart);
       layerProbe.captureCopyMs = (layerProbe.captureCopyMs || 0) + (probeCopied - probeResolved);
       layerProbe.captureRegionPixels = (layerProbe.captureRegionPixels || 0) + w * h;
-      layerProbe.captureFullPixels = (layerProbe.captureFullPixels || 0) + PW * PH;
+      layerProbe.captureFullPixels = (layerProbe.captureFullPixels || 0) + (layerTarget._layerShift ? (layerTarget._tw || PW) * (layerTarget._th || PH) : PW * PH);
     }
     return texture;
   };
@@ -4205,7 +4310,12 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const y0 = Math.max(0, Math.floor(minY));
     const x1 = Math.min(width, Math.ceil(maxX));
     const y1 = Math.min(height, Math.ceil(maxY));
-    gl.scissor(x0 * PS, PH - y1 * PS, Math.max(0, x1 - x0) * PS, Math.max(0, y1 - y0) * PS);
+    if (drawTarget && drawTarget._layerShift) {
+      const s = shiftedScissorBox(drawTarget, x0, y0, x1, y1);
+      gl.scissor(s[0], s[1], s[2], s[3]);
+    } else {
+      gl.scissor(x0 * PS, PH - y1 * PS, Math.max(0, x1 - x0) * PS, Math.max(0, y1 - y0) * PS);
+    }
   };
 
   // 记住最近一次调用方设的裁剪链：draw() 里可能因为 opacity 组切换 FBO，
@@ -4326,6 +4436,13 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 这里只按 url 查表；查不到就当作这一层没画。
   let backgroundImages = new Map();
   const setBackgroundImages = (images) => { backgroundImages = images || new Map(); };
+  // B5a（只读）：段缓存稳定性开关用来判断某背景图纹理解码/替换是否改变，默认关闭路径不调用。
+  const backgroundTextureToken = (url) => {
+    const entry = backgroundImages && backgroundImages.get(url);
+    if (!entry) return "";
+    const nat = entry.natural || [];
+    return (entry.texture ? "T" : "0") + ":" + (nat[0] || 0) + "x" + (nat[1] || 0);
+  };
 
   /** background-size 的单个轴：auto 用源图尺寸，百分比按定位区域。 */
   const sizeAxisFor = (token, area, auto) => {
@@ -4659,6 +4776,13 @@ export function createRectRenderer(gl, width, height, options = {}) {
     setClip,
     backdropBlur,
     beginLayer,
+    beginRunLayer,
+    runLayerPoolInfo() {
+      return [...runLayerPools.entries()]
+        .map(([key, t]) => ({ key, tw: t._tw || PW, th: t._th || PH, msaa: !!t.msaa }))
+        .sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+    },
+    backgroundTextureToken,
     endLayer,
     drawLayer,
     captureLayer,

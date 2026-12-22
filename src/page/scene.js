@@ -166,17 +166,49 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   // 段纹理按包围盒裁剪，一个跨十几行的网格段也可能到几 MB。预算给足，
   // 但真正决定上限的是「总包围盒面积」——见 buildRun 里的面积闸。
   const RUN_BUDGET = 256 * 1024 * 1024;
+  // B5a：段缓存稳定实验（默认 off；__typoraEnableRunCacheStable===true 开启，__typoraDisableRunCacheStable 强制关闭）。
+  // pendingRunSet / pendingRunByKey 只在单次 paint 内短暂非空（finally 必清空），默认关闭路径恒为 null。
+  let pendingRunSet = null;
+  let pendingRunByKey = null;
+  let runPaintStampSeq = 0;
+  const runStableEnabled = () => globalThis.__typoraEnableRunCacheStable === true
+    && globalThis.__typoraDisableRunCacheStable !== true;
+  const bumpStableProbe = (key, amount = 1) => {
+    if (!runStableEnabled()) return;
+    const p = globalThis.__typoraRunCacheStableProbe;
+    if (p && typeof p === "object") p[key] = (p[key] || 0) + amount;
+  };
   const clearRuns = () => {
+    let deletedCount = 0;
+    if (pendingRunSet && pendingRunSet.size) {
+      for (const entry of pendingRunSet) {
+        if (entry && entry.texture && renderer.deleteTexture) { renderer.deleteTexture(entry.texture); deletedCount += 1; }
+      }
+      pendingRunSet.clear();
+      if (pendingRunByKey) pendingRunByKey.clear();
+    }
     for (const variants of runCache.values()) {
       for (const entry of variants) {
-        if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
+        if (renderer.deleteTexture && entry.texture) { renderer.deleteTexture(entry.texture); deletedCount += 1; }
       }
     }
     runCache.clear();
     runBytes = 0;
+    if (runStableEnabled()) {
+      bumpStableProbe("clearRuns", 1);
+      bumpStableProbe("clearRunsDeleted", deletedCount);
+    }
   };
   const dropRun = (entry) => {
     if (!entry) return;
+    if (pendingRunSet && pendingRunSet.delete(entry) && pendingRunByKey) {
+      const bucket = pendingRunByKey.get(entry.structKey);
+      if (bucket) {
+        const at = bucket.indexOf(entry);
+        if (at >= 0) bucket.splice(at, 1);
+        if (!bucket.length) pendingRunByKey.delete(entry.structKey);
+      }
+    }
     if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
     runBytes = Math.max(0, runBytes - (entry.bytes || 0));
   };
@@ -194,6 +226,357 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (kept.length) runCache.set(head, kept);
       else runCache.delete(head);
     }
+  };
+
+  // ---- B5a：稳定段缓存签名与区域 bounds 辅助（仅 runStableEnabled 时调用） ----
+  const stableNodeIds = new WeakMap();
+  let stableNodeIdSeq = 1;
+  const stableNodeId = (node) => {
+    let id = stableNodeIds.get(node);
+    if (!id) { id = stableNodeIdSeq; stableNodeIdSeq += 1; stableNodeIds.set(node, id); }
+    return id;
+  };
+  const structKeyOfItems = (arr) => {
+    const parts = new Array(arr.length);
+    for (let i = 0; i < arr.length; i += 1) parts[i] = stableNodeId(arr[i].node) + (arr[i]._textPassOnly ? "t" : "n");
+    return parts.join(",");
+  };
+  const snapStyleValue = (v) => {
+    if (v === undefined || v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
+    try { return "\u0000" + JSON.stringify(v); } catch { return String(v); }
+  };
+  const styleSnapOf = (style) => {
+    const src = style && typeof style === "object" ? style : {};
+    const keys = Object.keys(src);
+    const vals = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) vals[i] = snapStyleValue(src[keys[i]]);
+    return { keys, vals };
+  };
+  const styleSnapMatches = (snap, style) => {
+    if (!snap) return true;
+    const src = style && typeof style === "object" ? style : {};
+    if (Object.keys(src).length !== snap.keys.length) return false;
+    for (let i = 0; i < snap.keys.length; i += 1) {
+      const k = snap.keys[i];
+      if (!Object.prototype.hasOwnProperty.call(src, k)) return false;
+      if (snapStyleValue(src[k]) !== snap.vals[i]) return false;
+    }
+    return true;
+  };
+  const numArrEq = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const x = a[i], y = b[i];
+      if (x !== y && !(Number.isNaN(x) && Number.isNaN(y))) return false;
+    }
+    return true;
+  };
+  const deepSigEq = (a, b) => {
+    if (a === b) return true;
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) if (!deepSigEq(a[i], b[i])) return false;
+      return true;
+    }
+    return false;
+  };
+  const imageEntrySig = (src) => {
+    const e = imageCache.get(String(src || ""));
+    if (!e) return [null, false, 0, 0, 0, 0, ""];
+    const im = e.image || {};
+    return [
+      e.texture || null, !!im.complete, im.naturalWidth || 0, im.naturalHeight || 0,
+      e.natural ? e.natural[0] || 0 : 0, e.natural ? e.natural[1] || 0 : 0, e.src ? String(e.src) : ""
+    ];
+  };
+  const BG_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]+))\s*\)/g;
+  const bgUrlTokensOf = (style) => {
+    if (!style || typeof renderer.backgroundTextureToken !== "function") return null;
+    let out = null;
+    for (const t of [style.backgroundImage, style.background]) {
+      const s = t == null ? "" : String(t);
+      if (!s || s.indexOf("url(") < 0) continue;
+      BG_URL_RE.lastIndex = 0;
+      let m;
+      while ((m = BG_URL_RE.exec(s))) {
+        const url = String(m[1] != null ? m[1] : (m[2] != null ? m[2] : m[3]) || "").trim();
+        if (!out) out = [];
+        out.push(url + "=" + renderer.backgroundTextureToken(url));
+      }
+    }
+    return out;
+  };
+  const assetSigOf = (item) => {
+    const node = item.node || {};
+    const tag = String(node.tagName || node.tag || "").toLowerCase();
+    let bmp = null;
+    if (tag === "img") {
+      const src = (node.attrs && node.attrs.src) || (item.style && item.style.src) || "";
+      bmp = ["img", String(src), imageEntrySig(src)];
+    } else if (tag === "svg") {
+      const style = item.style || {};
+      const w = Math.max(1, Math.min(2048, Math.round(((item.geometry && item.geometry[2]) || 0) * svgRasterScale) || 1));
+      const h = Math.max(1, Math.min(2048, Math.round(((item.geometry && item.geometry[3]) || 0) * svgRasterScale) || 1));
+      const markup = svgMarkupOf(node, style, styleOfNode, { width: w, height: h, styleText: svgStyleText });
+      const key = markup ? "data:image/svg+xml;base64," + utf8ToBase64(markup) : "";
+      bmp = ["svg", key, imageEntrySig(key)];
+    }
+    const bg = bgUrlTokensOf(item.style);
+    let rangeKey = String(item._rangeKey || "");
+    if (item.range) { try { rangeKey += "|" + JSON.stringify(item.range); } catch { rangeKey += "|r"; } }
+    const chain = item.groupChain || [];
+    const resolvedChain = chain.length ? resolveChainTextures(chain) : chain;
+    const groups = new Array(resolvedChain.length);
+    for (let i = 0; i < resolvedChain.length; i += 1) {
+      const lv = resolvedChain[i] || {};
+      const mask = lv.mask || null;
+      groups[i] = [lv.kind || "", lv.key || null, lv.value, mask ? (mask.texture || null) : null,
+        mask && mask.rect ? Array.from(mask.rect) : null, mask && mask.inv ? Array.from(mask.inv) : null,
+        mask ? !!mask.repeat : false, mask ? !!mask.luminance : false];
+    }
+    return [bmp, bg, rangeKey, groups];
+  };
+  const captureItemSig = (item) => {
+    const g = item.geometry || [];
+    const c = item.content || g;
+    const m = (item.transform && item.transform.matrix) || IDENTITY;
+    const o = (item.transform && item.transform.origin) || [0, 0];
+    const cc = item.clipChain || [];
+    const clips = [];
+    for (let i = 0; i < cc.length; i += 1) {
+      const cl = cc[i] || {};
+      clips.push([cl.rect ? Array.from(cl.rect) : null, cl.world ? Array.from(cl.world) : null, cl.clipPathOnly ? 1 : 0, styleSnapOf(cl.style)]);
+    }
+    const te = textByItem.get(item);
+    const linesSig = te && te.lines ? te.lines.map((l) => String(l.text) + "@" + l.x + ":" + l.baseline + ":" + l.width).join("|") : "";
+    const textSig = te ? [te.key, te.font, te.spacing, te.fill, te.stroke ? te.stroke.width + "|" + te.stroke.color : "",
+      te.shadow ? te.shadow.fill + "|" + te.shadow.x + "|" + te.shadow.y + "|" + te.shadow.blur : "",
+      te.variant ? te.variant.key : "", te.rasterScale || 1, linesSig].join("\u0001") : "";
+    const kids = item.node ? (item.node.childNodes || item.node.children || []) : [];
+    return {
+      node: item.node, textPassOnly: item._textPassOnly === true, fixedGroup: item.fixedGroup || null,
+      positioned: item.positioned === true, childCount: kids.length, domIndex: item._domIndex == null ? -1 : item._domIndex,
+      style: styleSnapOf(item.style),
+      geom: [g[0], g[1], g[2], g[3]], content: [c[0], c[1], c[2], c[3]],
+      matrix: [m[0], m[1], m[2], m[3], m[4], m[5]], origin: [o[0], o[1]],
+      ancestorOpacity: item.ancestorOpacity,
+      clips, textSig, metricsRev: glyphPlanMetricsRev(), planEpoch: glyphPlanEpoch,
+      ownText: ownTextOf(item.node),
+      asset: assetSigOf(item)
+    };
+  };
+  const matchItemSig = (s, item) => {
+    if (!s || s.node !== item.node) return false;
+    if (s.textPassOnly !== (item._textPassOnly === true)) return false;
+    if (s.fixedGroup !== (item.fixedGroup || null)) return false;
+    if (s.positioned !== (item.positioned === true)) return false;
+    const kids = item.node ? (item.node.childNodes || item.node.children || []) : [];
+    if (s.childCount !== kids.length || s.domIndex !== (item._domIndex == null ? -1 : item._domIndex)) return false;
+    if (s.ancestorOpacity !== item.ancestorOpacity) return false;
+    if (!styleSnapMatches(s.style, item.style)) return false;
+    // 交叉校验活节点样式与布局盒：即便调用方漏标脏导致 item 字段未原地刷新，也绝不直接复用旧段纹理。
+    if (!styleSnapMatches(s.style, styleOfNode(item.node))) return false;
+    const lb = boxOf(item.node);
+    if (lb && !numArrEq(s.geom, lb)) return false;
+    const g = item.geometry || [];
+    const c = item.content || g;
+    const m = (item.transform && item.transform.matrix) || IDENTITY;
+    const o = (item.transform && item.transform.origin) || [0, 0];
+    if (!numArrEq(s.geom, [g[0], g[1], g[2], g[3]]) || !numArrEq(s.content, [c[0], c[1], c[2], c[3]])) return false;
+    if (!numArrEq(s.matrix, [m[0], m[1], m[2], m[3], m[4], m[5]]) || !numArrEq(s.origin, [o[0], o[1]])) return false;
+    const cc = item.clipChain || [];
+    if (!s.clips || s.clips.length !== cc.length) return false;
+    for (let i = 0; i < cc.length; i += 1) {
+      const sc = s.clips[i], cl = cc[i] || {};
+      if (!numArrEq(sc[0], cl.rect ? Array.from(cl.rect) : null)) return false;
+      if (!numArrEq(sc[1], cl.world ? Array.from(cl.world) : null)) return false;
+      if (sc[2] !== (cl.clipPathOnly ? 1 : 0) || !styleSnapMatches(sc[3], cl.style || null)) return false;
+    }
+    const te = textByItem.get(item);
+    const linesSig = te && te.lines ? te.lines.map((l) => String(l.text) + "@" + l.x + ":" + l.baseline + ":" + l.width).join("|") : "";
+    const textSig = te ? [te.key, te.font, te.spacing, te.fill, te.stroke ? te.stroke.width + "|" + te.stroke.color : "",
+      te.shadow ? te.shadow.fill + "|" + te.shadow.x + "|" + te.shadow.y + "|" + te.shadow.blur : "",
+      te.variant ? te.variant.key : "", te.rasterScale || 1, linesSig].join("\u0001") : "";
+    if (s.textSig !== textSig || s.metricsRev !== glyphPlanMetricsRev() || s.planEpoch !== glyphPlanEpoch) return false;
+    if (s.ownText !== ownTextOf(item.node)) return false;
+    return deepSigEq(s.asset, assetSigOf(item));
+  };
+  const sigListMatches = (entry, itemsArr, ctxFlags) => {
+    if (!entry || entry.sigCtx !== ctxFlags || !entry.sigs || entry.sigs.length !== itemsArr.length) {
+      noteMissReason("entryMeta");
+      return false;
+    }
+    for (let i = 0; i < itemsArr.length; i += 1) {
+      if (!matchItemSig(entry.sigs[i], itemsArr[i])) {
+        const p = globalThis.__typoraRunCacheStableProbe;
+        if (p && typeof p === "object") noteMissReason(firstMismatchField(entry.sigs[i], itemsArr[i]) || "itemSig");
+        return false;
+      }
+    }
+    return true;
+  };
+  const noteMissReason = (reason) => {
+    const p = globalThis.__typoraRunCacheStableProbe;
+    if (p && typeof p === "object") {
+      if (!p.missReasons) p.missReasons = {};
+      p.missReasons[reason] = (p.missReasons[reason] || 0) + 1;
+    }
+  };
+  const firstMismatchField = (s, item) => {
+    if (!s || s.node !== item.node) return "node";
+    if (s.childCount !== (item.node.childNodes || item.node.children || []).length) return "childCount";
+    if (s.domIndex !== (item._domIndex == null ? -1 : item._domIndex)) return "domIndex";
+    if (s.ancestorOpacity !== item.ancestorOpacity) return "ancestorOpacity";
+    if (!styleSnapMatches(s.style, item.style)) return "styleItem";
+    if (!styleSnapMatches(s.style, styleOfNode(item.node))) return "styleFresh";
+    const g = item.geometry || [];
+    if (!numArrEq(s.geom, [g[0], g[1], g[2], g[3]])) return "geometry";
+    const lb = boxOf(item.node);
+    if (lb && !numArrEq(s.geom, lb)) return "nodeLayoutBox";
+    if (!numArrEq(s.matrix, (item.transform && item.transform.matrix) || IDENTITY)) return "transform";
+    const cc = item.clipChain || [];
+    if (s.clips.length !== cc.length) return "clipLen";
+    for (let i = 0; i < cc.length; i += 1) {
+      const sc = s.clips[i], cl = cc[i] || {};
+      if (!numArrEq(sc[0], cl.rect ? Array.from(cl.rect) : null) || !numArrEq(sc[1], cl.world ? Array.from(cl.world) : null) || sc[2] !== (cl.clipPathOnly ? 1 : 0) || !styleSnapMatches(sc[3], cl.style || null)) return "clipVal";
+    }
+    const te = textByItem.get(item);
+    const linesSig = te && te.lines ? te.lines.map((l) => String(l.text) + "@" + l.x + ":" + l.baseline + ":" + l.width).join("|") : "";
+    const textSig = te ? [te.key, te.font, te.spacing, te.fill, te.stroke ? te.stroke.width + "|" + te.stroke.color : "",
+      te.shadow ? te.shadow.fill + "|" + te.shadow.x + "|" + te.shadow.y + "|" + te.shadow.blur : "",
+      te.variant ? te.variant.key : "", te.rasterScale || 1, linesSig].join("\u0001") : "";
+    if (s.textSig !== textSig) return "textPlan";
+    if (s.metricsRev !== glyphPlanMetricsRev() || s.planEpoch !== glyphPlanEpoch) return "glyphEpoch";
+    if (s.ownText !== ownTextOf(item.node)) return "ownText";
+    if (!deepSigEq(s.asset, assetSigOf(item))) {
+      const a0 = s.asset, a1 = assetSigOf(item);
+      if (!deepSigEq(a0[0], a1[0])) return "assetImgSvg";
+      if (!deepSigEq(a0[1], a1[1])) return "assetBg";
+      if (!deepSigEq(a0[2], a1[2])) return "assetRange";
+      if (!deepSigEq(a0[3], a1[3])) return "assetGroupMask";
+      return "asset";
+    }
+    if (s.fixedGroup !== (item.fixedGroup || null) || s.positioned !== (item.positioned === true)) return "groupPos";
+    return null;
+  };
+
+  const stripShadowColors = (s) => String(s || "")
+    .replace(/(?:rgba?|hsla?)\([^)]*\)/gi, " ")
+    .replace(/#[0-9a-fA-F]{3,8}\b/g, " ");
+  const shadowBleedOf = (raw) => {
+    if (!raw || raw === "none") return null;
+    if (typeof raw === "object") {
+      const x = Number(raw.x) || 0, y = Number(raw.y) || 0, b = Number(raw.blur) || 0, sp = Number(raw.spread) || 0;
+      return [Math.abs(x) + b * 2 + Math.abs(sp) + 8, Math.abs(y) + b * 2 + Math.abs(sp) + 8];
+    }
+    const str = String(raw);
+    if (!str || str === "none") return null;
+    if (str.indexOf("var(") >= 0 || str.indexOf("calc(") >= 0) return [64, 64];
+    const clean = stripShadowColors(str);
+    let mx = 0, my = 0;
+    for (const layer of clean.split(",")) {
+      const nums = (layer.match(/-?(?:\d+\.?\d*|\.\d+)/g) || []).map(Number);
+      if (!nums.length) continue;
+      const ox = nums[0] || 0, oy = nums[1] || 0;
+      const blur = nums.length > 2 ? Math.abs(nums[2] || 0) : 0;
+      const spread = nums.length > 3 ? Math.abs(nums[3] || 0) : 0;
+      mx = Math.max(mx, Math.abs(ox) + blur * 2 + spread + 8);
+      my = Math.max(my, Math.abs(oy) + blur * 2 + spread + 8);
+    }
+    return [mx, my];
+  };
+  const aabbOf = (rect, m) => {
+    const x = rect[0], y = rect[1], w = rect[2], h = rect[3];
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const px = x + u * w, py = y + v * h;
+      const qx = m[0] * px + m[2] * py + m[4];
+      const qy = m[1] * px + m[3] * py + m[5];
+      if (qx < x0) x0 = qx; if (qy < y0) y0 = qy;
+      if (qx > x1) x1 = qx; if (qy > y1) y1 = qy;
+    }
+    return [x0, y0, x1, y1];
+  };
+  // 每项真实外扩（去掉 boxShadow 颜色 RGB 数值误判，含 textShadow/filter/outline）后，
+  // 与祖先 clipChain 外接框及视口求交——item 受 stencil 裁剪，clip 外像素本就画不出来。
+  // 再并集外扩 2px 并夹在视口内（与原 buildRun 的视口边界一致），既不裁阴影/外发光/模糊，也不让屏外项撑满全屏。
+  const computeRunRegionStable = (segmentItems) => {
+    const vw = viewport.width, vh = viewport.height;
+    const vis = new Array(segmentItems.length);
+    let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity;
+    for (let k = 0; k < segmentItems.length; k += 1) {
+      const item = segmentItems[k];
+      const st = item.style || {};
+      const m = item.transform && item.transform.matrix ? item.transform.matrix : IDENTITY;
+      let b = aabbOf(item.geometry, m);
+      let mx = 8, my = 8;
+      const bs = shadowBleedOf(st.boxShadow);
+      if (bs) { mx = Math.max(mx, bs[0]); my = Math.max(my, bs[1]); }
+      const ts = shadowBleedOf(st.textShadow);
+      if (ts) { mx = Math.max(mx, ts[0]); my = Math.max(my, ts[1]); }
+      const f = st.filter && st.filter !== "none" ? String(st.filter) : "";
+      if (f) {
+        let fm = 64;
+        if (f.indexOf("url(") < 0) {
+          const nums = (stripShadowColors(f).match(/-?(?:\d+\.?\d*|\.\d+)/g) || []).map(Number);
+          if (nums.length) fm = Math.max(...nums.map((n) => Math.abs(n))) * 3.5 + 24;
+        }
+        mx = Math.max(mx, fm); my = Math.max(my, fm);
+      }
+      const os = String(st.outlineStyle || "").trim().toLowerCase();
+      if (os && os !== "none") {
+        const ow = Number.parseFloat(st.outlineWidth) || 0;
+        const oo = Number.parseFloat(st.outlineOffset) || 0;
+        const om = Math.max(0, ow + oo) + 4;
+        mx = Math.max(mx, om); my = Math.max(my, om);
+      }
+      let x0 = b[0] - mx, y0 = b[1] - my, x1 = b[2] + mx, y1 = b[3] + my;
+      // 文本行可能出挑到元素盒外（长文案/行高外溢/上下标）：把文本计划里的行盒也并入 bounds，
+      // 避免收紧 margin 后裁掉溢出 geometry 的字形、阴影或装饰线。
+      const te = textByItem.get(item);
+      if (te && te.lines && te.lines.length) {
+        const fs = Number.parseFloat(st.fontSize) || 16;
+        for (let li = 0; li < te.lines.length; li += 1) {
+          const ln = te.lines[li];
+          if (ln.x == null || ln.baseline == null) continue;
+          const lw = Number(ln.width) || 0;
+          const top = ln.baseline - fs * 1.45;
+          const bot = ln.baseline + fs * 0.65;
+          const lb = aabbOf([ln.x, top, Math.max(1, lw), Math.max(1, bot - top)], m);
+          const lx0 = lb[0] - mx, ly0 = lb[1] - my, lx1 = lb[2] + mx, ly1 = lb[3] + my;
+          if (lx0 < x0) x0 = lx0; if (ly0 < y0) y0 = ly0;
+          if (lx1 > x1) x1 = lx1; if (ly1 > y1) y1 = ly1;
+        }
+      }
+      const cc = item.clipChain || [];
+      for (let c = 0; c < cc.length; c += 1) {
+        const cl = cc[c];
+        if (!cl || !cl.rect) continue;
+        const cb = aabbOf(cl.rect, cl.world || IDENTITY);
+        if (cb[0] > x0) x0 = cb[0]; if (cb[1] > y0) y0 = cb[1];
+        if (cb[2] < x1) x1 = cb[2]; if (cb[3] < y1) y1 = cb[3];
+      }
+      if (0 > x0) x0 = 0; if (0 > y0) y0 = 0;
+      if (vw < x1) x1 = vw; if (vh < y1) y1 = vh;
+      vis[k] = [x0, y0, x1, y1];
+      if (x1 > x0 && y1 > y0) {
+        if (x0 < ux0) ux0 = x0; if (y0 < uy0) uy0 = y0;
+        if (x1 > ux1) ux1 = x1; if (y1 > uy1) uy1 = y1;
+      }
+    }
+    if (!(ux1 > ux0 && uy1 > uy0)) return null;
+    const bx = Math.max(0, Math.min(vw, Math.floor(ux0) - 2));
+    const by = Math.max(0, Math.min(vh, Math.floor(uy0) - 2));
+    const ex = Math.max(bx, Math.min(vw, Math.ceil(ux1) + 2));
+    const ey = Math.max(by, Math.min(vh, Math.ceil(uy1) + 2));
+    const bw = ex - bx, bh = ey - by;
+    const drawItems = [];
+    for (let k = 0; k < segmentItems.length; k += 1) {
+      const v = vis[k];
+      if (v[2] > bx && v[0] < bx + bw && v[3] > by && v[1] < by + bh) drawItems.push(segmentItems[k]);
+    }
+    return { bx, by, bw, bh, drawItems };
   };
 
   const textureForImage = (src) => {
@@ -373,6 +756,15 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   function paint(root, options = {}) {
     const skipText = options.skipText === true;
     const skipBoxes = options.skipBoxes === true;
+    const runStableNow = runStableEnabled();
+    const runCtxFlags = [skipBoxes ? 1 : 0, skipText ? 1 : 0, options.transparentClear ? 1 : 0,
+      globalThis.__typoraDisableBackdropGroupOrder === true ? 1 : 0, globalThis.__typoraDisableDrawStyleCache === true ? 1 : 0].join("");
+    if (pendingRunSet) {
+      // 兜底：任何上一帧意外未走完段循环的情况都不遗留游离纹理引用。
+      for (const stale of Array.from(pendingRunSet)) dropRun(stale);
+      pendingRunSet = null;
+      pendingRunByKey = null;
+    }
     // 图集满了才清空重来：平时保留 cell（颜色进缓存键后 cell 数成倍增长），
     // 溢出后每帧给一次重新光栅化的机会，而不是从此所有字形都消失。
     const atlasOverflow = atlas.overflow;
@@ -982,6 +1374,32 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     let liveItemsThisFrame = null;
 
     const fullCollect = () => {
+      const stableReuse = runStableEnabled();
+      if (stableReuse) {
+        // 跨全量 collect 暂存现有段（只转移索引，不删纹理、不动 runBytes），
+        // 段循环按「node 序列结构键 + 完整绘制签名」认领；未被认领的旧段在 finally 统一释放。
+        if (pendingRunSet) {
+          for (const stale of Array.from(pendingRunSet)) dropRun(stale);
+          pendingRunSet = null;
+          pendingRunByKey = null;
+        }
+        pendingRunSet = new Set();
+        pendingRunByKey = new Map();
+        for (const variants of runCache.values()) {
+          for (const entry of variants) {
+            if (!entry) continue;
+            if (!entry.texture || !entry.sigs) { dropRun(entry); continue; }
+            let key = entry.structKey;
+            if (!key) key = entry.structKey = structKeyOfItems(entry.items || []);
+            let bucket = pendingRunByKey.get(key);
+            if (!bucket) { bucket = []; pendingRunByKey.set(key, bucket); }
+            bucket.push(entry);
+            pendingRunSet.add(entry);
+          }
+        }
+        runCache.clear();
+        bumpStableProbe("fullCollectStashed", pendingRunSet.size);
+      }
       items = [];
       textPlan = [];
       itemByNode = new Map();
@@ -990,7 +1408,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       collect(root, [], false, false, "#000", 1, IDENTITY);
       cachedItems = items;
       cachedTextPlan = textPlan;
-      clearRuns();
+      if (!stableReuse) clearRuns();
     };
 
     /**
@@ -3520,27 +3938,48 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
      * 只存这一块（整屏 RGBA 在 1440×900 下是 5MB，11 段就 57MB）。
      */
     const buildRun = (segmentItems) => {
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      let margin = 8;
-      for (const item of segmentItems) {
-        const g = item.geometry;
-        const m = item.transform ? item.transform.matrix : IDENTITY;
-        for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-          const px = g[0] + u * g[2];
-          const py = g[1] + v * g[3];
-          const qx = m[0] * px + m[2] * py + m[4];
-          const qy = m[1] * px + m[3] * py + m[5];
-          x0 = Math.min(x0, qx); y0 = Math.min(y0, qy);
-          x1 = Math.max(x1, qx); y1 = Math.max(y1, qy);
+      const stableBuild = runStableEnabled();
+      let bx = 0, by = 0, bw = 0, bh = 0;
+      let drawList = segmentItems;
+      let sizedLayer = false;
+      if (!stableBuild) {
+        // 原路径逐字保留：开关关闭时不产生任何行为差异。
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        let margin = 8;
+        for (const item of segmentItems) {
+          const g = item.geometry;
+          const m = item.transform ? item.transform.matrix : IDENTITY;
+          for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+            const px = g[0] + u * g[2];
+            const py = g[1] + v * g[3];
+            const qx = m[0] * px + m[2] * py + m[4];
+            const qy = m[1] * px + m[3] * py + m[5];
+            x0 = Math.min(x0, qx); y0 = Math.min(y0, qy);
+            x1 = Math.max(x1, qx); y1 = Math.max(y1, qy);
+          }
+          const shadow = String(item.style.boxShadow || "");
+          const numbers = shadow.match(/-?\d+(?:\.\d+)?/g);
+          if (numbers) for (const raw of numbers) margin = Math.max(margin, Math.abs(Number(raw)) + 8);
         }
-        const shadow = String(item.style.boxShadow || "");
-        const numbers = shadow.match(/-?\d+(?:\.\d+)?/g);
-        if (numbers) for (const raw of numbers) margin = Math.max(margin, Math.abs(Number(raw)) + 8);
+        bx = Math.max(0, Math.floor(x0 - margin));
+        by = Math.max(0, Math.floor(y0 - margin));
+        bw = Math.min(viewport.width, Math.ceil(x1 + margin)) - bx;
+        bh = Math.min(viewport.height, Math.ceil(y1 + margin)) - by;
+      } else {
+        const sr = computeRunRegionStable(segmentItems);
+        if (!sr) return null;
+        bx = sr.bx; by = sr.by; bw = sr.bw; bh = sr.bh;
+        drawList = sr.drawItems;
+        // background-clip:text 与 backdrop 模糊在 shader 里按 gl_FragCoord 采全屏纹理，不能进带平移的小 FBO；
+        // 这类段仍用原全屏 beginLayer(0)，但 region 与 entry.texture 仍是收紧后的小尺寸。
+        const needsScreenSpace = segmentItems.some((it) => {
+          const st = it.style || {};
+          if (String(st.backgroundClip || st.WebkitBackgroundClip || "").includes("text")) return true;
+          const bf = st.backdropFilter || st.WebkitBackdropFilter;
+          return Boolean(bf && /blur\(/i.test(bf));
+        });
+        sizedLayer = !needsScreenSpace && typeof renderer.beginRunLayer === "function";
       }
-      const bx = Math.max(0, Math.floor(x0 - margin));
-      const by = Math.max(0, Math.floor(y0 - margin));
-      const bw = Math.min(viewport.width, Math.ceil(x1 + margin)) - bx;
-      const bh = Math.min(viewport.height, Math.ceil(y1 + margin)) - by;
       // 整段都在视口外（长页面的后半段）：不建纹理，交给调用方跳过。
       if (!(bw > 0 && bh > 0)) return null;
       const bytes = bw * bh * 4;
@@ -3552,9 +3991,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const buildProbeOn = !!(buildProbe && typeof buildProbe === "object");
       const buildProbeStart = buildProbeOn ? performance.now() : 0;
       const begin0 = buildProbeOn ? performance.now() : 0;
-      renderer.beginLayer(0);
+      if (sizedLayer) renderer.beginRunLayer([bx, by, bw, bh], 0);
+      else renderer.beginLayer(0);
       const begin1 = buildProbeOn ? performance.now() : 0;
-      for (const item of segmentItems) drawItem(item);
+      for (const item of drawList) drawItem(item);
       const drawEnd = buildProbeOn ? performance.now() : 0;
       const texture = renderer.captureLayer([bx, by, bw, bh]);
       const captureEnd = buildProbeOn ? performance.now() : 0;
@@ -3573,7 +4013,18 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
       if (!texture) return null;
       runBytes += bytes;
-      return { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes, items: segmentItems };
+      const entry = { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes, items: segmentItems };
+      if (stableBuild) {
+        // 在 drawItem 之后采集签名：位图纹理与 mask 纹理引用正是本次烘焙实际用到的对象。
+        entry.sigs = segmentItems.map(captureItemSig);
+        entry.sigCtx = runCtxFlags;
+        entry.structKey = structKeyOfItems(segmentItems);
+        bumpStableProbe(sizedLayer ? "sizedLayerBuilds" : "fullLayerBuilds", 1);
+        bumpStableProbe("stableBuildRegionPixels", bw * bh);
+        bumpStableProbe("stableBuildDrawItems", drawList.length);
+        if (segmentItems.length >= 100) bumpStableProbe("largeSegmentBuildPixels", bw * bh);
+      }
+      return entry;
     };
 
     // 绘制顺序：**按树序逐个元素画完**（背景 → 边框 → 文字），定位盒留到最后。
@@ -3606,7 +4057,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       // 段纹理存的是像素，图集变化不影响它；这里只记录版本，不做失效。
       runAtlasVersion = atlas.version;
     }
-    if (options.redrawUi === true) clearRuns();
+    const verifyAllRuns = runStableNow && options.redrawUi === true;
+    if (options.redrawUi === true && !runStableNow) clearRuns();
 
     const segments = [];
     let run = null;
@@ -3628,45 +4080,146 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     let runBuilds = 0;
     let runHits = 0;
 
-    for (const segment of segments) {
-      if (segment.liveItem) { drawItem(segment.liveItem); continue; }
-      if (!layerAllowed || segment.items.length < 4) {
-        for (const item of segment.items) drawItem(item);
-        continue;
-      }
-      const head = segment.items[0];
-      const cachedVariants = runCache.get(head);
-      let entry = cachedVariants
-        ? cachedVariants.find((v) => v.items && v.items.length === segment.items.length
-          && v.items.every((it, index) => it === segment.items[index]))
-        : null;
-      if (!entry) {
-        const brT0 = performance.now();
-        entry = buildRun(segment.items);
-        diag.buildRunMs += performance.now() - brT0;
-        if (diag.buildWho.length < 8) {
-          const h = segment.items[0];
-          const who = String(h.node.tagName || h.node.tag || "?") + "." + String(h.node.className || "").trim().replace(/\s+/g, ",")
-            + "@" + Math.round(h.geometry[2]) + "x" + Math.round(h.geometry[3]) + " n=" + segment.items.length;
-          if (!diag.buildWho.includes(who)) diag.buildWho.push(who);
-        }
-        if (!entry) {
+    if (!runStableNow) {
+      for (const segment of segments) {
+        if (segment.liveItem) { drawItem(segment.liveItem); continue; }
+        if (!layerAllowed || segment.items.length < 4) {
           for (const item of segment.items) drawItem(item);
           continue;
         }
-        const variants = runCache.get(head) || [];
-        variants.push(entry);
-        while (variants.length > 8) dropRun(variants.shift());
-        runCache.set(head, variants);
-        runBuilds += 1;
-      } else {
-        runHits += 1;
+        const head = segment.items[0];
+        const cachedVariants = runCache.get(head);
+        let entry = cachedVariants
+          ? cachedVariants.find((v) => v.items && v.items.length === segment.items.length
+            && v.items.every((it, index) => it === segment.items[index]))
+          : null;
+        if (!entry) {
+          const brT0 = performance.now();
+          entry = buildRun(segment.items);
+          diag.buildRunMs += performance.now() - brT0;
+          if (diag.buildWho.length < 8) {
+            const h = segment.items[0];
+            const who = String(h.node.tagName || h.node.tag || "?") + "." + String(h.node.className || "").trim().replace(/\s+/g, ",")
+              + "@" + Math.round(h.geometry[2]) + "x" + Math.round(h.geometry[3]) + " n=" + segment.items.length;
+            if (!diag.buildWho.includes(who)) diag.buildWho.push(who);
+          }
+          if (!entry) {
+            for (const item of segment.items) drawItem(item);
+            continue;
+          }
+          const variants = runCache.get(head) || [];
+          variants.push(entry);
+          while (variants.length > 8) dropRun(variants.shift());
+          runCache.set(head, variants);
+          runBuilds += 1;
+        } else {
+          runHits += 1;
+        }
+        const layerT0 = performance.now();
+        renderer.drawLayer(entry.texture, entry.region);
+        diag.layerMs += performance.now() - layerT0;
+        layerUsed = true;
+        drawn += segment.items.length;
       }
-      const layerT0 = performance.now();
-      renderer.drawLayer(entry.texture, entry.region);
-      diag.layerMs += performance.now() - layerT0;
-      layerUsed = true;
-      drawn += segment.items.length;
+    } else {
+      const stamp = ++runPaintStampSeq;
+      const drainPending = () => {
+        if (pendingRunSet) {
+          for (const entry of Array.from(pendingRunSet)) dropRun(entry);
+          pendingRunSet = null;
+          pendingRunByKey = null;
+        }
+        if (verifyAllRuns) {
+          for (const [head, variants] of [...runCache.entries()]) {
+            const kept = [];
+            for (const entry of variants) {
+              if (entry._lastStamp === stamp) kept.push(entry);
+              else dropRun(entry);
+            }
+            if (kept.length) runCache.set(head, kept);
+            else runCache.delete(head);
+          }
+        }
+      };
+      try {
+        for (const segment of segments) {
+          if (segment.liveItem) { drawItem(segment.liveItem); continue; }
+          if (!layerAllowed || segment.items.length < 4) {
+            for (const item of segment.items) drawItem(item);
+            continue;
+          }
+          const head = segment.items[0];
+          const cachedVariants = runCache.get(head);
+          let entry = cachedVariants
+            ? cachedVariants.find((v) => v.items && v.items.length === segment.items.length
+              && v.items.every((it, index) => it === segment.items[index])
+              && (!verifyAllRuns || sigListMatches(v, segment.items, runCtxFlags)))
+            : null;
+          if (entry) {
+            entry._lastStamp = stamp;
+            runHits += 1;
+            bumpStableProbe(verifyAllRuns ? "redrawUiHits" : "sameRefHits", 1);
+          } else if (pendingRunSet && pendingRunSet.size) {
+            // 跨 fullCollect 认领：node 序列结构键相同 + 逐项签名完全相同才复用旧纹理。
+            const sKey = structKeyOfItems(segment.items);
+            const bucket = pendingRunByKey.get(sKey);
+            let claimed = null;
+            if (!bucket || !bucket.length) noteMissReason("structKey");
+            if (bucket && bucket.length) {
+              for (const cand of bucket) {
+                if (cand._lastStamp === stamp) continue;
+                if (!sigListMatches(cand, segment.items, runCtxFlags)) continue;
+                claimed = cand;
+                break;
+              }
+            }
+            if (claimed) {
+              pendingRunSet.delete(claimed);
+              const idx = bucket.indexOf(claimed);
+              if (idx >= 0) bucket.splice(idx, 1);
+              if (!bucket.length) pendingRunByKey.delete(sKey);
+              claimed.items = segment.items;
+              claimed.count = segment.items.length;
+              claimed._lastStamp = stamp;
+              const variants = runCache.get(head) || [];
+              variants.push(claimed);
+              while (variants.length > 8) dropRun(variants.shift());
+              runCache.set(head, variants);
+              entry = claimed;
+              runHits += 1;
+              bumpStableProbe("crossCollectHits", 1);
+            }
+          }
+          if (!entry) {
+            const brT0 = performance.now();
+            entry = buildRun(segment.items);
+            diag.buildRunMs += performance.now() - brT0;
+            if (diag.buildWho.length < 8) {
+              const h = segment.items[0];
+              const who = String(h.node.tagName || h.node.tag || "?") + "." + String(h.node.className || "").trim().replace(/\s+/g, ",")
+                + "@" + Math.round(h.geometry[2]) + "x" + Math.round(h.geometry[3]) + " n=" + segment.items.length;
+              if (!diag.buildWho.includes(who)) diag.buildWho.push(who);
+            }
+            if (!entry) {
+              for (const item of segment.items) drawItem(item);
+              continue;
+            }
+            entry._lastStamp = stamp;
+            const variants = runCache.get(head) || [];
+            variants.push(entry);
+            while (variants.length > 8) dropRun(variants.shift());
+            runCache.set(head, variants);
+            runBuilds += 1;
+          }
+          const layerT0 = performance.now();
+          renderer.drawLayer(entry.texture, entry.region);
+          diag.layerMs += performance.now() - layerT0;
+          layerUsed = true;
+          drawn += segment.items.length;
+        }
+      } finally {
+        drainPending();
+      }
     }
     // 画完清脏。
     //
@@ -3734,7 +4287,14 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     return prepared;
   };
 
-  return { paint, warmGlyphs, atlasUsage };
+  return {
+    paint, warmGlyphs, atlasUsage,
+    runCacheStats() {
+      let entries = 0;
+      for (const variants of runCache.values()) entries += variants.length;
+      return { heads: runCache.size, entries, runBytes, pending: pendingRunSet ? pendingRunSet.size : 0 };
+    }
+  };
 }
 
 export default createScenePainter;
