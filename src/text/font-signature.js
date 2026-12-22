@@ -553,7 +553,7 @@ function effectiveFontFamilyOf(style) {
  *   tags:{unresolved:string[], unsupported:string[]}
  * }}
  */
-export function fontSignatureOf(style = {}) {
+function computeFontSignatureOf(style = {}) {
   const source = styleTextOf(style);
   const family = normalizeFamilyList(effectiveFontFamilyOf(source));
   const sizeField = canonicalPx(source.fontSize);
@@ -695,6 +695,79 @@ export function fontSignatureOf(style = {}) {
     fields,
     tags: { unresolved, unsupported },
   };
+}
+
+
+// ---------------- FSM-1 纯函数 fontSignatureOf 零长键记忆化（默认 off） ----------------
+// 开关：__typoraEnableFontSigMemo === true 且 __typoraDisableFontSigMemo !== true 时启用。
+// 只缓存纯函数 computeFontSignatureOf 的输出对象；不缓存 registry record（intern 仍自行展开 { ...signature, id, fontSigId: id }）。
+// 结构：外层 Map 以原始 fontFamily（string 或 null）为原生类型化键；内层 Map 延迟到字体族第二次出现才建立，
+// 内层键为其余 19 个原始字段（仅 string/number/null/undefined 原语且 number 有限时）经原生 JSON.stringify 生成的数组元组短串，
+// 绝不拼 canonicalJsonValue 长 JSON 树。键相同必然原始字段输入相同（纯函数同输入同输出），不同格式化等价输入各自建条目但绝不串值。
+// 准入与容量（全部有界，防纯 miss 流驻留大签名对象触发 GC 放大）：
+//   - 外层族首见仅存占位 0（不建内层 Map、不存签名、不拼内层键串）；族再现时才建内层 Map。
+//   - 内层条目首见仅存占位 1（不驻留签名对象）；同内层键第二次出现才写入真实签名对象。
+//   - 每个内层 Map ≤256 槽（满则 clear 当前内层 Map）；每个外层桶 ≤512 族或全局驻留签名计数 ≥8192 时整桶 clear。
+//     内层 clear 不回减全局计数（只多计不少计，保守提前触发整桶清空，保证真实驻留签名数 ≤8192）。
+const FONT_SIG_MEMO_ROOT_CAP = 512;
+const FONT_SIG_MEMO_INNER_CAP = 256;
+const FONT_SIG_MEMO_TOTAL_CAP = 8192;
+// __typoraDisableUsedFontFamily 是唯一影响纯 fontSignatureOf 输出的全局开关（见 effectiveFontFamilyOf），按它分两个独立桶
+const fontSigMemoBuckets = [
+  { root: new Map(), totalStored: 0 },
+  { root: new Map(), totalStored: 0 },
+];
+
+function fontSignatureOfMemo(style) {
+  const s = style && typeof style === "object" ? style : {};
+  const bucket = fontSigMemoBuckets[globalThis.__typoraDisableUsedFontFamily === true ? 1 : 0];
+  const root = bucket.root;
+  const fk = s.fontFamily === undefined ? null : s.fontFamily;
+  if (fk !== null && typeof fk !== "string") return computeFontSignatureOf(s);
+  let inner = root.get(fk);
+  if (inner === undefined) {
+    if (root.size >= FONT_SIG_MEMO_ROOT_CAP || bucket.totalStored >= FONT_SIG_MEMO_TOTAL_CAP) {
+      root.clear();
+      bucket.totalStored = 0;
+    }
+    root.set(fk, 0);
+    return computeFontSignatureOf(s);
+  }
+  const arr = [
+    s.usedFontFamily, s.fontSize, s.fontWeight, s.fontStyle, s.fontStretch, s.letterSpacing,
+    s.wordSpacing, s.textTransform, s.fontVariantNumeric, s.fontFeatureSettings, s.fontKerning,
+    s.direction, s.writingMode, s.textOrientation, s.unicodeBidi, s.lang, s.opticalSizing,
+    s.variationSettings, s.synthesis,
+  ];
+  // 非原始值（对象/数组/布尔等）或非有限数一律旁路原函数：JSON.stringify 只对原始字符串/有限数值/null/undefined 保证一一对应无碰撞
+  for (let i = 0; i < 19; i += 1) {
+    const v = arr[i];
+    if (v !== null && v !== undefined && typeof v !== "string" && typeof v !== "number") return computeFontSignatureOf(s);
+    if (typeof v === "number" && !Number.isFinite(v)) return computeFontSignatureOf(s);
+  }
+  if (inner === 0) {
+    inner = new Map();
+    root.set(fk, inner);
+  }
+  const k = JSON.stringify(arr);
+  const v = inner.get(k);
+  if (v !== undefined && v !== 1) return v;
+  const val = computeFontSignatureOf(s);
+  if (v === 1) {
+    if (inner.size >= FONT_SIG_MEMO_INNER_CAP) inner.clear();
+    inner.set(k, val);
+    bucket.totalStored += 1;
+  } else if (inner.size < FONT_SIG_MEMO_INNER_CAP) {
+    inner.set(k, 1);
+  }
+  return val;
+}
+
+export function fontSignatureOf(style = {}) {
+  if (globalThis.__typoraEnableFontSigMemo === true && globalThis.__typoraDisableFontSigMemo !== true) {
+    return fontSignatureOfMemo(style);
+  }
+  return computeFontSignatureOf(style);
 }
 
 export function fontSignatureKey(input) {
