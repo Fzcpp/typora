@@ -1516,7 +1516,7 @@ export async function startTypora(options = {}) {
   });
   // 首屏各扫一遍：编译树（HTML 内联 url）与活树（级联结果，含 CSS 规则里的 url），URL 去重。
   backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
-  backgroundImages.scan(root);
+  backgroundImages.scan(root, undefined, { compiled });
 
   // B18 Step2b L2b S4：v2 开启时给 prewarm 注入 L2b v2Adapter（onTextMetric + 可替换的 Step2c 模板 warm 钩子）。
   // 主线 L2a 的 TextRegistry.preload / TextBatch 与 Step2c TemplateCache 仍为协议预留（实现按 Chief 挂起），
@@ -1706,7 +1706,7 @@ export async function startTypora(options = {}) {
           || typeof compat.peekPaintSources !== 'function'
           ? null
           : compat.peekPaintSources();
-        backgroundImages.scanDirty(root, undefined, scanSources);
+        backgroundImages.scanDirty(root, undefined, scanSources, { compiled });
       }
       afterScan = performance.now();
       // 只有排版脏才重排：markDirty 会把标记一路传播到祖先，所以 root 的标志就是
