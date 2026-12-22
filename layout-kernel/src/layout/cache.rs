@@ -92,14 +92,8 @@ impl CallKey {
     }
 }
 
-#[derive(Clone)]
-struct CachedLine {
-    start: u32,
-    end: u32,
-    x_rel: f32,
-    width: f32,
-    baseline_rel: f32,
-}
+// WasmBody11 C3：LineBox 是纯值类型（usize/f32），标记 Copy 后扁平行快照可整段 memcpy（不改字段布局/ABI）。
+impl Copy for LineBox {}
 
 /// WasmBody10：行范围存入 CachedSubtree.lines 扁平数组，避免每节点小 Vec 分配/释放。
 #[derive(Clone)]
@@ -131,12 +125,12 @@ impl CachedSubtree {
                 node.rect_rel[0] -= ox; node.rect_rel[1] -= oy;
                 node.content_rel[0] -= ox; node.content_rel[1] -= oy;
                 for line in &mut lines[node.out_start as usize..node.out_end as usize] {
-                    line.x_rel -= ox; line.baseline_rel -= oy;
+                    line.x -= ox; line.baseline -= oy;
                 }
             }
             if node.has_lines_map {
                 for line in &mut lines[node.map_start as usize..node.map_end as usize] {
-                    line.x_rel -= ox; line.baseline_rel -= oy;
+                    line.x -= ox; line.baseline -= oy;
                 }
             }
             if node.has_padding {
@@ -172,8 +166,8 @@ pub struct CachedSubtree {
     /// 最终 pass 命中时复用相对盒、补排 abs 子树并回写完整快照。
     incomplete_out_of_flow: bool,
     nodes: Vec<CachedNode>,
-    /// WasmBody10：所有节点的 out_lines / lines_map 连续存放（范围见 CachedNode）。
-    lines: Vec<CachedLine>,
+    /// WasmBody11：所有节点的 out_lines / lines_map 连续存放为 LineBox（范围见 CachedNode）。
+    lines: Vec<LineBox>,
 }
 
 /// Step2c 模板运行模式（每帧由 v2 produce_output 注入；v1/oracle 默认 Off）。
@@ -220,6 +214,8 @@ pub(crate) struct CacheScratch {
     fresh_slots: Vec<usize>,
     canon_cache: HashMap<usize, CanonCacheEntry>,
     linebox_bufs: Vec<Vec<LineBox>>,
+    /// WasmBody11 C5：Engine 每帧固定缓冲跨帧复用（随 LayoutCache 往返，独立于 W10 开关）。
+    engine_scratch: EngineScratch,
 }
 
 impl CacheScratch {
@@ -235,6 +231,13 @@ impl CacheScratch {
         if self.linebox_bufs.len() >= MAX_POOLED_LINEBOX_BUFS { return; }
         buf.clear();
         self.linebox_bufs.push(buf);
+    }
+
+    /// WasmBody11 C5：归还本帧输出槽位缓冲（清为 None）供下一帧 Engine 复用。
+    pub(crate) fn put_engine_out(&mut self, out: Vec<Option<BoxRecord>>) {
+        if crate::layout::WASM_BODY11_FAST {
+            self.engine_scratch.put_out(out);
+        }
     }
 }
 
@@ -257,6 +260,8 @@ pub struct LayoutCache {
     template_disable: bool,
     /// W1：本帧 measure pass 是否启用 D1 out-of-flow 跳过。
     measure_abs_skip: bool,
+    /// WasmBody11 C5：跨帧 Engine scratch（仅 WASM_BODY11_FAST 下在 new/into_parts 往返）。
+    pub(super) engine_scratch: EngineScratch,
 }
 
 impl LayoutCache {
@@ -307,9 +312,10 @@ impl LayoutCache {
                 hits: 0, misses: 0,
                 reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
                 measure_abs_skip,
+                engine_scratch: scratch.engine_scratch,
             };
         }
-        let CacheScratch { mut touched, mut fresh_slots, mut canon_cache, linebox_bufs } = scratch;
+        let CacheScratch { mut touched, mut fresh_slots, mut canon_cache, linebox_bufs, engine_scratch } = scratch;
         touched.clear();
         if crate::layout::WASM_BODY7_FAST {
             let needed = touched_capacity.max(64);
@@ -326,6 +332,7 @@ impl LayoutCache {
             hits: 0, misses: 0,
             reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
             measure_abs_skip,
+            engine_scratch,
         }
     }
 
@@ -405,7 +412,10 @@ impl LayoutCache {
             } else {
                 std::mem::take(&mut self.touched).into_iter().collect()
             };
-            let scratch = CacheScratch::default();
+            let scratch = CacheScratch {
+                engine_scratch: std::mem::take(&mut self.engine_scratch),
+                ..CacheScratch::default()
+            };
             return (self.entries, self.hits, self.misses, self.reflow_nodes, touched, self.dirty, scratch);
         }
         if crate::layout::WASM_BODY4_FAST {
@@ -453,6 +463,7 @@ impl LayoutCache {
             fresh_slots: std::mem::take(&mut self.fresh_slots),
             canon_cache: std::mem::take(&mut self.canon_cache),
             linebox_bufs: std::mem::take(&mut self.reuse_linebox_bufs),
+            engine_scratch: std::mem::take(&mut self.engine_scratch),
         };
         (self.entries, self.hits, self.misses, self.reflow_nodes, touched, self.dirty, scratch)
     }
@@ -557,9 +568,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 any
             };
-            if let Some(slot) = self.out_of_flow_cache_fast.get_mut(index) {
-                *slot = if found { 2 } else { 1 };
-            }
+            self.set_out_of_flow_cache(index, if found { 2 } else { 1 });
             return found;
         }
         if let Some(cached) = self.out_of_flow_cache.get(&index) {
@@ -610,9 +619,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                         any
                     };
-                    if let Some(slot) = self.out_of_flow_cache_fast.get_mut(index) {
-                        *slot = if found { 2 } else { 1 };
-                    }
+                    self.set_out_of_flow_cache(index, if found { 2 } else { 1 });
                     !found
                 }
             } else {
@@ -908,7 +915,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     fn cached_lines_to_output(
         &mut self,
-        source: &[CachedLine],
+        source: &[LineBox],
         target_x: f32,
         target_y: f32,
         add: bool,
@@ -919,20 +926,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut lines = self.take_output_line_buf(source.len());
         if add {
             lines.extend(source.iter().map(|line| LineBox {
-                start: line.start as usize,
-                end: line.end as usize,
-                x: line.x_rel + target_x,
+                start: line.start,
+                end: line.end,
+                x: line.x + target_x,
                 width: line.width,
-                baseline: line.baseline_rel + target_y,
+                baseline: line.baseline + target_y,
             }));
         } else {
-            lines.extend(source.iter().map(|line| LineBox {
-                start: line.start as usize,
-                end: line.end as usize,
-                x: line.x_rel,
-                width: line.width,
-                baseline: line.baseline_rel,
-            }));
+            // WasmBody11 C3：LineBox 为 Copy，本帧新条目原值写回整段拷贝。
+            lines.extend_from_slice(source);
         }
         lines
     }
@@ -955,9 +957,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 };
                 let source = &entry.lines[node.out_start as usize..node.out_end as usize];
                 let lines = self.cached_lines_to_output(source, target_x, target_y, add);
-                self.out[index] = Some(BoxRecord { rect, content, lines });
+                self.set_out(index, Some(BoxRecord { rect, content, lines }));
             } else {
-                self.out[index] = None;
+                self.set_out(index, None);
             }
             if node.has_lines_map {
                 let source = &entry.lines[node.map_start as usize..node.map_end as usize];
@@ -966,7 +968,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
                 self.lines_of.remove(index);
             }
-            self.padding_boxes[index] = if node.has_padding {
+            let padding = if node.has_padding {
                 Some(if add {
                     [node.padding_rel[0] + target_x, node.padding_rel[1] + target_y, node.padding_rel[2], node.padding_rel[3]]
                 } else {
@@ -975,7 +977,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 None
             };
-            self.effective_fonts[index] = node.effective_font;
+            self.write_padding_font(index, padding, node.effective_font);
             match node.subgrid_origin.as_deref() {
                 Some(origin) => { self.subgrid_origins.insert(index, *origin); }
                 None => {
@@ -1027,17 +1029,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }));
                     lines
                 };
-                self.out[index] = Some(BoxRecord { rect, content, lines });
+                self.set_out(index, Some(BoxRecord { rect, content, lines }));
                 if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
                     self.lines_of.remove(index);
                 }
             } else {
-                self.out[index] = None;
+                self.set_out(index, None);
                 if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
                     self.lines_of.remove(index);
                 }
             }
-            self.padding_boxes[index] = if node.has_padding {
+            let padding = if node.has_padding {
                 Some([
                     node.padding_rel[0] + target_x,
                     node.padding_rel[1] + target_y,
@@ -1047,7 +1049,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 None
             };
-            self.effective_fonts[index] = node.effective_font;
+            self.write_padding_font(index, padding, node.effective_font);
             if !crate::layout::WASM_BODY2_FAST || !self.subgrid_origins.is_empty() {
                 self.subgrid_origins.remove(&index);
             }
@@ -1109,7 +1111,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         };
         // WasmBody10：模板前序已给出节点数，节点缓冲按需一次分配；行存储扁平追加。
         let mut cached_nodes: Vec<CachedNode> = Vec::with_capacity(indices.len().max(8));
-        let mut cached_lines: Vec<CachedLine> = Vec::new();
+        let mut cached_lines: Vec<LineBox> = Vec::new();
         let mut too_large_dirty = false;
         for (position, node_index) in indices.iter().copied().enumerate() {
             self.mark_touched(node_index);
@@ -1140,19 +1142,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if !node.lines.is_empty() {
                     cached_lines.reserve(node.lines.len());
                     for line in &node.lines {
-                        let start = line.start as usize;
-                        let end = line.end as usize;
-                        let x = line.x_rel + target_x;
-                        let baseline = line.baseline_rel + target_y;
-                        lines.push(LineBox { start, end, x, width: line.width, baseline });
-                        cached_lines.push(CachedLine {
-                            start: line.start, end: line.end, x_rel: x, width: line.width, baseline_rel: baseline,
-                        });
+                        let item = LineBox {
+                            start: line.start as usize,
+                            end: line.end as usize,
+                            x: line.x_rel + target_x,
+                            width: line.width,
+                            baseline: line.baseline_rel + target_y,
+                        };
+                        lines.push(item);
+                        cached_lines.push(item);
                     }
                 }
-                self.out[node_index] = Some(BoxRecord { rect, content, lines });
+                self.set_out(node_index, Some(BoxRecord { rect, content, lines }));
             } else {
-                self.out[node_index] = None;
+                self.set_out(node_index, None);
             }
             if !crate::layout::WASM_BODY2_FAST || !self.lines_of.is_empty() {
                 self.lines_of.remove(node_index);
@@ -1167,8 +1170,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 None
             };
-            self.padding_boxes[node_index] = padding;
-            self.effective_fonts[node_index] = node.effective_font;
+            self.write_padding_font(node_index, padding, node.effective_font);
             if !crate::layout::WASM_BODY2_FAST || !self.subgrid_origins.is_empty() {
                 self.subgrid_origins.remove(&node_index);
             }
@@ -1386,8 +1388,30 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             vec![index]
         };
         let mut nodes: Vec<CachedNode>;
-        let mut lines: Vec<CachedLine>;
-        if crate::layout::WASM_BODY8_FAST {
+        let mut lines: Vec<LineBox>;
+        let mut too_large_dirty = false;
+        if crate::layout::WASM_BODY11_FAST {
+            // WasmBody11 C3：保留计数预遍历（大子树一次分配；去掉会触发反复扩容，timer 实测显著变慢），
+            // 但 dirty 槽计数超过上限即判定基线最终会丢弃：直接置 too_large_dirty 跳过第二遍节点/行构建，
+            // 仅保留其后的 capture_template（无其他外部副作用），落盘节点/键与基线一致。
+            let mut count = 0usize;
+            while let Some(current) = stack.pop() {
+                count += 1;
+                if dirty_slot && count > DIRTY_STORE_NODE_LIMIT { break; }
+                for &kid in self.nodes.children(current) { stack.push(kid); }
+            }
+            if dirty_slot && count > DIRTY_STORE_NODE_LIMIT {
+                too_large_dirty = true;
+                nodes = Vec::new();
+                lines = Vec::new();
+            } else {
+                stack.clear();
+                stack.push(index);
+                let node_cap = count.next_power_of_two().max(8);
+                nodes = Vec::with_capacity(node_cap);
+                lines = if WASM_BODY10_FAST { Vec::with_capacity(count) } else { Vec::new() };
+            }
+        } else if crate::layout::WASM_BODY8_FAST {
             // WasmBody8：先数子树节点，按与基线相同的 2 的幂容量一次分配，避免大子树反复扩容搬移；
             // dirty 槽最多数到上限+1，超过则回退基线容量/遍历路径（仍按原语义构满上限后丢弃）。
             let mut count = 0usize;
@@ -1410,7 +1434,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             nodes = Vec::with_capacity(8);
             lines = if WASM_BODY10_FAST { Vec::with_capacity(8) } else { Vec::new() };
         }
-        let mut too_large_dirty = false;
+        if !too_large_dirty {
         while let Some(current) = stack.pop() {
             if dirty_slot && nodes.len() >= DIRTY_STORE_NODE_LIMIT {
                 too_large_dirty = true;
@@ -1437,13 +1461,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 node.rect_rel = record.rect;
                 node.content_rel = record.content;
                 if !crate::layout::WASM_BODY5_FAST || !record.lines.is_empty() {
-                    lines.extend(record.lines.iter().map(|line| CachedLine {
-                        start: line.start as u32,
-                        end: line.end as u32,
-                        x_rel: line.x,
-                        width: line.width,
-                        baseline_rel: line.baseline,
-                    }));
+                    lines.extend(record.lines.iter().copied());
                 }
             }
             node.out_start = out_start as u32;
@@ -1453,13 +1471,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if let Some(node_lines) = self.lines_of.get(current) {
                     node.has_lines_map = true;
                     if !crate::layout::WASM_BODY5_FAST || !node_lines.is_empty() {
-                        lines.extend(node_lines.iter().map(|line| CachedLine {
-                            start: line.start as u32,
-                            end: line.end as u32,
-                            x_rel: line.x,
-                            width: line.width,
-                            baseline_rel: line.baseline,
-                        }));
+                        lines.extend(node_lines.iter().copied());
                     }
                 }
             }
@@ -1471,6 +1483,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             nodes.push(node);
             for &kid in self.nodes.children(current) { stack.push(kid); }
+        }
         }
         if crate::layout::WASM_BODY3_FAST {
             stack.clear();
@@ -1638,7 +1651,7 @@ mod tests {
         let mut e = entry(id);
         let mut nodes = Vec::with_capacity(node_cap);
         let mut lines = Vec::with_capacity(line_cap);
-        lines.push(CachedLine { start: 0, end: 1, x_rel: 2.0, width: 3.0, baseline_rel: 4.0 });
+        lines.push(LineBox { start: 0, end: 1, x: 2.0, width: 3.0, baseline: 4.0 });
         nodes.push(CachedNode {
             index: 0,
             rect_rel: [0.0; 4],
@@ -1672,9 +1685,9 @@ mod tests {
             bottom_margin: 0.0,
         });
         e.lines = vec![
-            CachedLine { start: 0, end: 2, x_rel: 12.0, width: 30.0, baseline_rel: 25.0 },
-            CachedLine { start: 2, end: 4, x_rel: 14.0, width: 40.0, baseline_rel: 27.0 },
-            CachedLine { start: 1, end: 3, x_rel: 13.0, width: 50.0, baseline_rel: 28.0 },
+            LineBox { start: 0, end: 2, x: 12.0, width: 30.0, baseline: 25.0 },
+            LineBox { start: 2, end: 4, x: 14.0, width: 40.0, baseline: 27.0 },
+            LineBox { start: 1, end: 3, x: 13.0, width: 50.0, baseline: 28.0 },
         ];
         e.nodes = vec![
             CachedNode {
@@ -1715,12 +1728,12 @@ mod tests {
         assert_eq!(e.nodes[0].rect_rel, [0.0, 0.0, 60.0, 30.0]);
         assert_eq!(e.nodes[0].content_rel, [1.0, 1.0, 50.0, 20.0]);
         assert_eq!(e.nodes[0].padding_rel, [1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(e.lines[0].x_rel, 2.0);
-        assert_eq!(e.lines[0].baseline_rel, 5.0);
-        assert_eq!(e.lines[1].x_rel, 4.0);
-        assert_eq!(e.lines[1].baseline_rel, 7.0);
-        assert_eq!(e.lines[2].x_rel, 3.0);
-        assert_eq!(e.lines[2].baseline_rel, 8.0);
+        assert_eq!(e.lines[0].x, 2.0);
+        assert_eq!(e.lines[0].baseline, 5.0);
+        assert_eq!(e.lines[1].x, 4.0);
+        assert_eq!(e.lines[1].baseline, 7.0);
+        assert_eq!(e.lines[2].x, 3.0);
+        assert_eq!(e.lines[2].baseline, 8.0);
     }
 
     #[test]
@@ -1747,7 +1760,7 @@ mod tests {
         fresh.origin_abs_x = 5.0;
         fresh.origin_abs_y = 7.0;
         fresh.nodes[0].rect_rel = [5.0, 7.0, 10.0, 11.0];
-        fresh.lines[0] = CachedLine { start: 0, end: 1, x_rel: 6.0, width: 3.0, baseline_rel: 8.0 };
+        fresh.lines[0] = LineBox { start: 0, end: 1, x: 6.0, width: 3.0, baseline: 8.0 };
         fresh.fresh_laid = Some(Laid {
             rect: [5.0, 7.0, 10.0, 11.0],
             content: [5.0, 7.0, 10.0, 11.0],
@@ -1762,8 +1775,8 @@ mod tests {
         let stored = entries.get(&1).and_then(|items| items.first()).expect("stored fresh variant");
         assert!(stored.fresh_laid.is_none(), "帧末 fresh 已转相对");
         assert_eq!(stored.nodes[0].rect_rel, [0.0, 0.0, 10.0, 11.0]);
-        assert_eq!(stored.lines[0].x_rel, 1.0);
-        assert_eq!(stored.lines[0].baseline_rel, 1.0);
+        assert_eq!(stored.lines[0].x, 1.0);
+        assert_eq!(stored.lines[0].baseline, 1.0);
         assert!(touched.is_empty());
         scratch_out.put_touched(touched);
         if WASM_BODY10_FAST {

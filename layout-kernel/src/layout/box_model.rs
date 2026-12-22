@@ -414,8 +414,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             content_w + padding.horizontal(),
             content_h + padding.vertical(),
         ];
-        self.padding_boxes[index] = Some(abs_base);
-        self.effective_fonts[index] = Some(font_size);
+        self.write_padding_font(index, Some(abs_base), Some(font_size));
         let child_base = if positioned { Some(abs_base) } else { base };
 
         let self_text_early = if crate::layout::WASM_BODY5_FAST {

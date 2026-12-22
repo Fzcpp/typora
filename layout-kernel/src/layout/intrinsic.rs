@@ -170,18 +170,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let cw_bits = containing_width.to_bits();
         let font_bits = font.to_bits();
-        let slot = width_cache_slot(index, cw_bits, font_bits);
+        let epoch = self.width_epoch_for(index);
         {
             let cache = self.min_content_width_cache.borrow();
-            let entry = cache.entries[slot];
-            if entry.index == index && entry.cw == cw_bits && entry.font == font_bits {
-                return f32::from_bits(entry.value);
+            if let Some(value) = cache.get(index, cw_bits, font_bits, epoch) {
+                return f32::from_bits(value);
             }
         }
         let value = self.min_content_width_uncached(index, containing_width, font);
-        self.min_content_width_cache.borrow_mut().entries[slot] = WidthCacheEntry {
-            index, cw: cw_bits, font: font_bits, value: value.to_bits(),
-        };
+        self.min_content_width_cache.borrow_mut().put(index, cw_bits, font_bits, epoch, value.to_bits());
         value
     }
 
@@ -349,18 +346,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let cw_bits = containing_width.to_bits();
         let font_bits = font.to_bits();
-        let slot = width_cache_slot(index, cw_bits, font_bits);
+        let epoch = self.width_epoch_for(index);
         {
             let cache = self.intrinsic_width_cache.borrow();
-            let entry = cache.entries[slot];
-            if entry.index == index && entry.cw == cw_bits && entry.font == font_bits {
-                return f32::from_bits(entry.value);
+            if let Some(value) = cache.get(index, cw_bits, font_bits, epoch) {
+                return f32::from_bits(value);
             }
         }
         let value = self.intrinsic_width_uncached(index, containing_width, font);
-        self.intrinsic_width_cache.borrow_mut().entries[slot] = WidthCacheEntry {
-            index, cw: cw_bits, font: font_bits, value: value.to_bits(),
-        };
+        self.intrinsic_width_cache.borrow_mut().put(index, cw_bits, font_bits, epoch, value.to_bits());
         value
     }
 

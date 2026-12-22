@@ -46,7 +46,7 @@ use serde_json::Value;
 use crate::input::{FirstLineText, FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport};
 use crate::layout::{
     run_layout_source, style_field_index, style_field_key, CachedSubtree, CacheScratch, CompiledStyle, LayoutCache,
-    LayoutSource, StyleRaw, TemplateMode, WASM_BODY10_FAST, STYLE_FIELD_COUNT,
+    LayoutSource, StyleRaw, TemplateMode, WASM_BODY10_FAST, WASM_BODY11_FAST, STYLE_FIELD_COUNT,
 };
 use crate::v2_template;
 
@@ -1196,6 +1196,10 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
                 session.cache_scratch.recycle_output_lines(lines);
             }
         }
+    }
+    if WASM_BODY11_FAST {
+        // WasmBody11 C5：输出消费完的 out 槽位清空后归还 EngineScratch，下一帧 Engine 直接复用。
+        session.cache_scratch.put_engine_out(out_boxes);
     }
     session.last_viewport = Some(*viewport);
     Ok(OutputData {
