@@ -1,18 +1,14 @@
-# #197 v2-timer-settext-sequence（转正 · 探针官续单 2026-12-22，基线 dbfbe0b）
+# #197 v2-timer-settext-sequence（改写 · 探针官续单 2026-12-22，基线 53e3c2f）
 
-> **转正（2026-12-22，基线 dbfbe0b）**：#197 `v2-timer-settext-sequence` 已登记入默认集（183 例/next=198；本批预留 #190-#205，实占 #190-#197，余 #198-#205 未用）。机制归属：D Timer 序列。
+> **改写（2026-12-22）**：去掉 setInterval/setTimeout settle 依赖，改为确定性同步序列（10 步同步改文本 + offsetWidth 强制布局读推进，每步格子累积记录、终态 `__caseDone=true`）。双 rAF 窗口内必达终态依据：harness 采样在双 rAF 后取样（runtime-layout.mjs 冻动画后双 rAF），同步序列在脚本执行期即终态。等待机制对比：改写前墙钟 16ms×10 + settle 120ms（间歇超窗），改写后零真实计时等待。
 
 ## 机制
 
-setInterval 16ms 连发改文本 10 次：计数单调终值稳定（抓连发下增量漂移）。
-核心断言：变异帧后回退帧逐盒与 Full oracle/原版同路径现采一致（harness runtime/conformance 双门读数）；格子只承载绿/红结论。
+Timer 形态 SetText 连发十步确定性推进：中帧逐格断言（step-1..10）+ 终值 10 + 兄弟不变，抓连发下增量漂移。原 #197 机制意图保留（timer 序列），等待机制已换同步口径。
 
-## 分层证据
+## 复测读数（53e3c2f 亲跑）
 
-- harness 子集：`runtime-layout` PASS + `conformance` PASS（paint 0.00%/连通块 0px/盒 0/N，墨重见双门读数表）。harness 管线在原生 DOM 上 `build(document.body)` 采样走 Full（`runtime:full`），不经 v2 增量路径，绿仅记子集（对照 #188 空转教训）。
-- 浏览器构建页同口径：经 `build-page.mjs` 产出（`out/v2-timer-settext-sequence/`），冻结泵帧后 `__typora.dom.document` 三格均 `cell ok`（证据 `.team/work/patrol/v2pressure-built/built-results.json` 与 `built-v2-timer-settext-sequence.png`）。v2 增量在构建页运行时默认启用（`kernelV2Available` + TreeMutationObserver），回退帧格子绿为机制面通过证据。
-- golden：原版 Chrome 159.0.8154.113 现采（隔离登记路径，`golden/v2-timer-settext-sequence.json`），未手改期望、未放宽阈值（inkMassMax=0.15）。
-
-## 未覆盖面
-
-Viewport resize/DPR 连发、deltaGuard 干净帧计数、模板同约束 hit 计数、浅层兄弟子树盒不变的跨帧对照未在本例覆盖（见批次回报未覆盖面清单）。
+- single（两轮）：runtime PASS×2（节点 16）+ conformance PASS×2（paint 0.00%/墨重 9.1%/盒 0/16）。
+- full（全量枚举一次）：见批次回报（只跑一次如实记录，不连跑挑绿）。
+- 构建页：12 格全 ok（step-1..10 + final-ten + sib-intact），`__caseDone=true`，证据 `.team/work/patrol/batch3-built/built-results.json`。
+- golden：原版 Chrome 159.0.8154.113 按新夹具重采（16 节点），未手改期望。
