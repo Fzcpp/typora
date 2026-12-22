@@ -195,10 +195,12 @@ async function loadCompat(base, bundle) {
       transformMatrix: m.transformMatrix,
       transformOrigin: m.transformOrigin,
       tickAnimations: m.tickAnimations,
+      clearMeasureCache: m.clearMeasureCache,
+      invalidateMeasureCache: m.invalidateMeasureCache,
 
     };
   }
-  const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule, transformModule, animationModule] = await Promise.all([
+  const [bootModule, platformModule, layoutModule, hostModule, dirtyModule, treeModule, eventModule, transformModule, animationModule, textModule] = await Promise.all([
     import(at + "/boot.js"),
     import(at + "/platform/browser.js"),
     import(at + "/layout/index.js"),
@@ -207,7 +209,8 @@ async function loadCompat(base, bundle) {
     import(at + "/ui/tree.js"),
     import(at + "/ui/events.js"),
     import(at + "/css/transform.js"),
-    import(at + "/ui/animation.js")
+    import(at + "/ui/animation.js"),
+    import(at + "/ui/text.js")
   ]);
   return {
     boot: bootModule.boot,
@@ -239,6 +242,8 @@ async function loadCompat(base, bundle) {
     transformMatrix: transformModule.transformMatrix,
     transformOrigin: transformModule.transformOrigin,
     tickAnimations: animationModule.tickAnimations,
+    clearMeasureCache: textModule.clearMeasureCache,
+    invalidateMeasureCache: textModule.invalidateMeasureCache,
 
   };
 }
@@ -304,7 +309,65 @@ export function createV2TemplateWarmController(options = {}) {
   const getTextBatchDisabled = typeof options.getTextBatchDisabled === "function" ? options.getTextBatchDisabled : () => globalThis.__typoraDisableTextBatch === true;
 
   let warmSeq = 0;
+  let warmGeneration = 0;
+  let warmDisposed = false;
   const pendingTemplateWarm = [];
+  const activeWarmCursors = new Set();
+  // cancelled=经 cancelPendingTemplateWarm 取消的 pending 条数；dropped=累计丢弃（取消+重放时过期丢弃）条数。
+  const pendingStats = { enqueued: 0, replayed: 0, dropped: 0, cancelled: 0, dropReasons: {} };
+
+  // P0④ 回退开关 __typoraDisableWarmGenerationCancel=true：pending/replay/cursor 逐字节回基线语义。
+  const generationModeEnabled = () => globalThis.__typoraDisableWarmGenerationCancel !== true;
+  const metricsRevOf = () => {
+    try {
+      const n = Number(measure && typeof measure.getMetricsRev === "function" ? measure.getMetricsRev() : 0);
+      return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+    } catch { return 0; }
+  };
+  const currentViewportKey = () => {
+    if (typeof options.getViewportKey === "function") {
+      try { return String(options.getViewportKey()); } catch { /* fallback */ }
+    }
+    const dpr = Number(viewport && viewport.dpr != null ? viewport.dpr : options.dpr) || 1;
+    return viewportBitsOf(viewport) + ":dpr:" + String(dpr);
+  };
+  const isBootStopped = () => {
+    if (typeof options.getBootStopped !== "function") return false;
+    try { return options.getBootStopped() === true; } catch { return false; }
+  };
+  const isPrewarmAborted = () => {
+    if (typeof options.getPrewarmStatus !== "function") return false;
+    try {
+      const status = options.getPrewarmStatus();
+      return status === "aborted" || status === "disposed";
+    } catch { return false; }
+  };
+  const recordDrop = (reason) => {
+    pendingStats.dropped += 1;
+    pendingStats.dropReasons[reason] = (pendingStats.dropReasons[reason] || 0) + 1;
+  };
+  const cancelActiveWarmCursors = (reason = "cancelled") => {
+    const list = Array.from(activeWarmCursors);
+    activeWarmCursors.clear();
+    for (const cursor of list) {
+      try { if (cursor && typeof cursor.cancel === "function") cursor.cancel(reason); } catch { /* ignore */ }
+    }
+    return list.length;
+  };
+  const cancelPendingTemplateWarm = (reason = "cancelled") => {
+    const text = String(reason || "cancelled");
+    warmGeneration += 1;
+    const dropped = pendingTemplateWarm.length;
+    pendingTemplateWarm.length = 0;
+    pendingStats.cancelled += dropped;
+    for (let i = 0; i < dropped; i += 1) recordDrop(text);
+    const cursors = cancelActiveWarmCursors(text);
+    return { cancelled: dropped, cursors, generation: warmGeneration };
+  };
+  const dispose = (reason = "disposed") => {
+    warmDisposed = true;
+    return cancelPendingTemplateWarm(reason);
+  };
 
   const fontsReady = () => {
     try { return !!getFontsReady(); } catch { return true; }
@@ -394,12 +457,14 @@ export function createV2TemplateWarmController(options = {}) {
     get result() { return result; },
     progress: { total: 0, warmed: 0, skipped: 0 },
     step() { return { done: true, result, processed: 0 }; },
+    cancel() { return { done: true, result, processed: 0 }; },
   });
 
   // B18 P3：可恢复的模板 warm 游标（单 P3 item 内分批/让出；warmTemplateState 为同步排空包装）。
   // 预条件/基础静态 warm 在创建游标时同步完成；变体逐个经 step({maxVariants,maxMs}) 处理，
   // 支持跨 prewarm 分片恢复，不改 plan 条目数/763 口径。
   const createWarmTemplateCursor = (state, entries, stylesFor) => {
+    if (generationModeEnabled() && (warmDisposed || isBootStopped())) return makeDoneCursor({ ok: false, skipped: "disposed" });
     if (!state || !state.template || !state.template.root) return makeDoneCursor({ ok: false, skipped: "no-template" });
     if (platformName === "wx") return makeDoneCursor({ ok: false, skipped: "wx" });
     if (getPrewarmDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-prewarm" });
@@ -417,10 +482,22 @@ export function createV2TemplateWarmController(options = {}) {
       return makeDoneCursor({ ok: false, skipped: "viewport-mismatch" });
     }
     if (!fontsReady()) {
-      try { pendingTemplateWarm.push({ state, entries, stylesFor }); } catch { /* ignore */ }
+      if (generationModeEnabled() && (warmDisposed || isBootStopped() || isPrewarmAborted())) {
+        const why = warmDisposed || isBootStopped() ? "disposed" : "prewarm-aborted";
+        return makeDoneCursor({ ok: false, skipped: why });
+      }
+      try {
+        const record = generationModeEnabled()
+          ? { state, entries, stylesFor, generation: warmGeneration, metricsRev: metricsRevOf(), viewportBits: currentViewportKey() }
+          : { state, entries, stylesFor };
+        pendingTemplateWarm.push(record);
+        pendingStats.enqueued += 1;
+      } catch { /* ignore */ }
       return makeDoneCursor({ ok: false, skipped: "fonts-not-ready", pending: true });
     }
     try {
+      const cursorGeneration = warmGeneration;
+      const cursorViewportKey = currentViewportKey();
       const rootTree = buildWarmTreeFromTemplate(template.root, stylesFor);
       if (!rootTree) return makeDoneCursor({ ok: false, skipped: "bad-template-tree" });
       const revBefore = measure.getMetricsRev();
@@ -678,14 +755,41 @@ export function createV2TemplateWarmController(options = {}) {
         return null;
       };
 
+      const totalJobs = jobs.length;
       let done = false;
+      let cancelled = false;
       let finalResult = null;
+      const cancelCursor = (reason) => {
+        const text = String(reason || "cancelled");
+        if (!done) {
+          done = true;
+          cancelled = true;
+          finalResult = { ok: false, skipped: text, cancelled: true };
+          // 释放闭包持有的可变集合/子树/entries（即使 prewarm 私有 activeV2Cursor 尚未置 null）。
+          jobs.length = 0;
+          classSlotNodes.clear();
+          if (Array.isArray(templateEntries)) templateEntries.length = 0;
+          if (rootTree && Array.isArray(rootTree._children)) rootTree._children.length = 0;
+          activeWarmCursors.delete(cursor);
+        }
+        return { done: true, result: finalResult, processed: 0 };
+      };
       const cursor = {
         get done() { return done; },
+        get cancelled() { return cancelled; },
         get result() { return done ? finalResult : null; },
-        get progress() { return { total: jobs.length, warmed: variantsWarmed, skipped: variantsSkipped }; },
+        get progress() { return { total: totalJobs, warmed: variantsWarmed, skipped: variantsSkipped }; },
+        cancel: cancelCursor,
         step(stepOptions = {}) {
           if (done) return { done: true, result: finalResult, processed: 0 };
+          if (generationModeEnabled()) {
+            if (warmDisposed || isBootStopped()) return cancelCursor("disposed");
+            if (cursorGeneration !== warmGeneration || isPrewarmAborted()) return cancelCursor("cancelled");
+            if (getPrewarmDisabled()) return cancelCursor("disabled-prewarm");
+            if (getTemplateDisabled()) return cancelCursor("disabled-template-cache");
+            if (metricsRevOf() !== Number(revBefore)) return cancelCursor("metrics-rev-changed");
+            if (currentViewportKey() !== cursorViewportKey) return cancelCursor("viewport-mismatch");
+          }
           try {
             const maxVariantsRaw = Number(stepOptions.maxVariants);
             const maxVariants = Number.isFinite(maxVariantsRaw) && maxVariantsRaw > 0 ? Math.floor(maxVariantsRaw) : Infinity;
@@ -709,14 +813,17 @@ export function createV2TemplateWarmController(options = {}) {
             }
             if (!done && ji >= jobs.length) done = true;
             if (done && !finalResult) finalResult = buildResult();
+            if (done) activeWarmCursors.delete(cursor);
             return { done, result: done ? finalResult : null, processed };
           } catch (error) {
             finalResult = { ok: false, error: String(error && error.message ? error.message : error) };
             done = true;
+            activeWarmCursors.delete(cursor);
             return { done: true, result: finalResult, processed: 0 };
           }
         },
       };
+      activeWarmCursors.add(cursor);
       return cursor;
     } catch (error) {
       return makeDoneCursor({ ok: false, error: String(error && error.message ? error.message : error) });
@@ -731,12 +838,40 @@ export function createV2TemplateWarmController(options = {}) {
     return step && step.result ? step.result : cursor.result;
   };
 
-  const replayPendingTemplateWarm = () => {
+  const replayPendingTemplateWarm = (normalized, meta, lastReason) => {
     const results = [];
-    if (!fontsReady() || !pendingTemplateWarm.length) return results;
+    if (!pendingTemplateWarm.length || !fontsReady()) return results;
     const pending = pendingTemplateWarm.splice(0, pendingTemplateWarm.length);
+    // 回退开关打开：基线行为（只检查 fontsReady，逐条重放并清空本批）。
+    if (!generationModeEnabled()) {
+      for (const item of pending) results.push(warmTemplateState(item.state, item.entries, item.stylesFor));
+      return results;
+    }
+    const currentRev = metricsRevOf();
+    const paramRev = normalized != null && Number.isFinite(Number(normalized)) ? Math.trunc(Number(normalized)) : currentRev;
+    const currentVpKey = currentViewportKey();
     for (const item of pending) {
+      let skip = "";
+      if (warmDisposed || isBootStopped()) skip = "disposed";
+      else if (getPrewarmDisabled()) skip = "disabled-prewarm";
+      else if (getTemplateDisabled()) skip = "disabled-template-cache";
+      else if (isPrewarmAborted()) skip = "prewarm-aborted";
+      else if (!item || item.generation !== warmGeneration) skip = "generation-mismatch";
+      else if (item.metricsRev !== currentRev || paramRev !== currentRev) skip = "metrics-rev-mismatch";
+      else if (item.viewportBits !== currentVpKey) skip = "viewport-mismatch";
+      else if (item.state && item.state.viewport != null) {
+        const stVp = Array.isArray(item.state.viewport)
+          ? { width: Number(item.state.viewport[0]), height: Number(item.state.viewport[1]) }
+          : item.state.viewport;
+        if (stVp && viewportBitsOf(stVp) !== viewportBitsOf(viewport)) skip = "viewport-mismatch";
+      }
+      if (skip) {
+        recordDrop(skip);
+        results.push({ ok: false, skipped: skip, stale: true });
+        continue;
+      }
       const res = warmTemplateState(item.state, item.entries, item.stylesFor);
+      pendingStats.replayed += 1;
       results.push(res);
     }
     return results;
@@ -747,6 +882,12 @@ export function createV2TemplateWarmController(options = {}) {
     createWarmTemplateCursor,
     fontsReady,
     replayPendingTemplateWarm,
+    cancelPendingTemplateWarm,
+    cancelActiveWarmCursors,
+    dispose,
+    get generation() { return warmGeneration; },
+    get activeCursorCount() { return activeWarmCursors.size; },
+    get pendingStats() { return { ...pendingStats, dropReasons: { ...pendingStats.dropReasons } }; },
     get pendingTemplateWarm() { return pendingTemplateWarm.length; },
   };
 }
@@ -763,6 +904,8 @@ export function createV2MetricsRevisionController(options = {}) {
   const treeObserver = options.treeObserver || null;
   const replayPendingTemplateWarm = typeof options.replayPendingTemplateWarm === "function"
     ? options.replayPendingTemplateWarm : null;
+  const clearMeasureCache = typeof options.clearMeasureCache === "function" ? options.clearMeasureCache : null;
+  const cancelPendingTemplateWarm = typeof options.cancelPendingTemplateWarm === "function" ? options.cancelPendingTemplateWarm : null;
   let pendingFullRemeasure = false;
   let metricsRev = 0;
   let lastReason = "";
@@ -785,6 +928,10 @@ export function createV2MetricsRevisionController(options = {}) {
         treeObserver.bumpMetricsRev(normalized);
       }
     } catch { /* 观测器可选 */ }
+    // P0④：metricsRev/字体代次变化必须同步清 compat 旧 measureCache（text.js 键也含代次/metricsRev 双保险）。
+    if (clearMeasureCache) {
+      try { clearMeasureCache(); } catch { /* 清 compat 缓存失败不挡失效闭环 */ }
+    }
     if (replayPendingTemplateWarm) {
       try { replayPendingTemplateWarm(normalized, meta, lastReason); } catch { /* 重放失败不挡布局 */ }
     }
@@ -812,6 +959,9 @@ export function createV2MetricsRevisionController(options = {}) {
     get changes() { return changes; },
     dispose() {
       pendingFullRemeasure = false;
+      if (cancelPendingTemplateWarm) {
+        try { cancelPendingTemplateWarm("metrics-dispose"); } catch { /* ignore */ }
+      }
       if (typeof unsubscribe === "function") {
         try { unsubscribe(); } catch { /* ignore */ }
       }
@@ -1027,12 +1177,24 @@ export async function startTypora(options = {}) {
   });
   try { compat.TreeMutationObserver?.bumpMetricsRev?.(measure.getMetricsRev()); } catch { /* 观测器可选 */ }
   let replayPendingTemplateWarmHook = null;
+  let cancelPendingTemplateWarmHook = null;
+  let v2TemplateWarmController = null;
+  const clearCompatMeasureCache = () => {
+    if (typeof compat.clearMeasureCache === "function") { compat.clearMeasureCache(); return; }
+    if (typeof compat.invalidateMeasureCache === "function") compat.invalidateMeasureCache();
+  };
   const v2MetricsRevision = createV2MetricsRevisionController({
     measure,
     textRegistry,
     treeObserver: compat.TreeMutationObserver,
-    replayPendingTemplateWarm: () => {
-      if (typeof replayPendingTemplateWarmHook === "function") replayPendingTemplateWarmHook();
+    clearMeasureCache: clearCompatMeasureCache,
+    cancelPendingTemplateWarm: (reason) => {
+      if (typeof cancelPendingTemplateWarmHook === "function") return cancelPendingTemplateWarmHook(reason);
+      return undefined;
+    },
+    replayPendingTemplateWarm: (nextRev, meta, reason) => {
+      if (typeof replayPendingTemplateWarmHook === "function") return replayPendingTemplateWarmHook(nextRev, meta, reason);
+      return undefined;
     },
   });
   try { globalThis.__typoraV2MetricsRevision = v2MetricsRevision; } catch { /* ignore */ }
@@ -1044,6 +1206,8 @@ export async function startTypora(options = {}) {
     if (fonts) {
       const readyAtBoot = fonts.status === "loaded";
       const invalidateFonts = (reason) => {
+        // P0④：字体切换除清 measure.js 缓存外，还要清 compat/src/ui/text.js 的 measureCache 并递增其代次。
+        try { clearCompatMeasureCache(); } catch { /* ignore */ }
         try { measure.invalidateFontMetrics(reason); } catch { /* ignore */ }
       };
       if (typeof fonts.addEventListener === "function") {
@@ -1533,7 +1697,12 @@ export async function startTypora(options = {}) {
       viewport,
       getRootFontSize: () => rootFontSizePx(),
       platformName: platform.name,
+      // 视口键含 DPR/renderScale（applyResize 更新 renderScale；本单不动 applyResize，过期项在重放/步进时校验丢弃）。
+      getViewportKey: () => viewportBitsOf(viewport) + ":dpr:" + String(renderScale),
+      getBootStopped: () => bootStopped,
+      getPrewarmStatus: () => (prewarmController && prewarmController.state ? prewarmController.state.status : null),
     });
+    v2TemplateWarmController = templateWarmController;
 
     return {
       enabled: !!(kernel && kernel.kernelV2Available === true),
@@ -1545,6 +1714,9 @@ export async function startTypora(options = {}) {
       createWarmTemplateCursor: templateWarmController.createWarmTemplateCursor,
       fontsReady: templateWarmController.fontsReady,
       replayPendingTemplateWarm: templateWarmController.replayPendingTemplateWarm,
+      cancelPendingTemplateWarm: templateWarmController.cancelPendingTemplateWarm,
+      cancelActiveWarmCursors: templateWarmController.cancelActiveWarmCursors,
+      disposeTemplateWarm: templateWarmController.dispose,
       get pendingTemplateWarm() { return templateWarmController.pendingTemplateWarm; },
       getTemplateStats() { return typeof kernel.getTemplateStats === "function" ? kernel.getTemplateStats() : null; },
       onTextMetric(record) {
@@ -1583,6 +1755,11 @@ export async function startTypora(options = {}) {
   const v2PrewarmAdapter = globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
     ? globalThis.__typoraV2Adapter
     : createBootV2PrewarmAdapter();
+  if (v2PrewarmAdapter && typeof v2PrewarmAdapter.cancelPendingTemplateWarm === "function") {
+    cancelPendingTemplateWarmHook = (reason) => v2PrewarmAdapter.cancelPendingTemplateWarm(reason);
+  } else if (v2TemplateWarmController) {
+    cancelPendingTemplateWarmHook = (reason) => v2TemplateWarmController.cancelPendingTemplateWarm(reason);
+  }
   let prewarmController = null;
   if (globalThis.__typoraDisablePrewarm === true) {
     globalThis.__typoraPrewarmState = {
@@ -1607,10 +1784,21 @@ export async function startTypora(options = {}) {
       isStopped: () => bootStopped,
       ...(v2PrewarmAdapter ? { v2Adapter: v2PrewarmAdapter } : {}),
     });
+    // P0④：不修改 prewarm.js（布局 Phase1 WIP），在 boot 侧包装外部可调用的 abort/dispose/cancelBeforeStart，
+    // 先取消 pending 模板与活动游标再执行原方法。
+    for (const methodName of ["abort", "dispose", "cancelBeforeStart"]) {
+      const original = prewarmController[methodName];
+      if (typeof original !== "function") continue;
+      prewarmController[methodName] = (...args) => {
+        const reason = String(args && args[0] != null ? args[0] : methodName);
+        try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook(reason); } catch { /* ignore */ }
+        return original.apply(prewarmController, args);
+      };
+    }
     if (v2PrewarmAdapter) {
       try { globalThis.__typoraV2PrewarmAdapter = v2PrewarmAdapter; } catch { /* ignore */ }
       if (typeof v2PrewarmAdapter.replayPendingTemplateWarm === "function") {
-        replayPendingTemplateWarmHook = () => v2PrewarmAdapter.replayPendingTemplateWarm();
+        replayPendingTemplateWarmHook = (...args) => v2PrewarmAdapter.replayPendingTemplateWarm(...args);
       }
     }
   }
@@ -1630,8 +1818,24 @@ export async function startTypora(options = {}) {
   const onPrewarmWaitInput = () => {
     prewarmWaitCancelled = true;
     clearPrewarmWait();
+    try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook("input"); } catch { /* ignore */ }
     try { prewarmController?.cancelBeforeStart?.("input"); } catch { /* ignore */ }
   };
+  // prewarm.js 内部 onInput 直接走私有 abort（不经 controller.abort）：在 boot 侧另挂 capture 输入监听，
+  // prewarm 运行中一旦发生输入立即取消 pending/active 模板游标（prewarm 结束后不再触发）。
+  let warmCancelInputBound = false;
+  const onWarmCancelInput = () => {
+    if (bootStopped) return;
+    const ps = prewarmController && prewarmController.state ? prewarmController.state.status : null;
+    if (ps !== "running") return;
+    try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook("input"); } catch { /* ignore */ }
+  };
+  if (prewarmController && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    warmCancelInputBound = true;
+    try { window.addEventListener("pointerdown", onWarmCancelInput, true); } catch { /* ignore */ }
+    try { window.addEventListener("keydown", onWarmCancelInput, true); } catch { /* ignore */ }
+    try { window.addEventListener("touchstart", onWarmCancelInput, true); } catch { /* ignore */ }
+  }
   const schedulePrewarmStart = () => {
     if (!prewarmController || prewarmStartScheduled) return;
     prewarmStartScheduled = true;
@@ -2084,6 +2288,17 @@ export async function startTypora(options = {}) {
     bootStopped = true;
     bootTokenObj.stopped = true;
     try { clearPrewarmWait(); } catch { /* ignore */ }
+    try {
+      if (v2TemplateWarmController && typeof v2TemplateWarmController.dispose === "function") v2TemplateWarmController.dispose("boot-stop");
+    } catch { /* ignore */ }
+    try { v2MetricsRevision?.dispose?.(); } catch { /* ignore */ }
+    try { replayPendingTemplateWarmHook = null; cancelPendingTemplateWarmHook = null; } catch { /* ignore */ }
+    if (warmCancelInputBound) {
+      warmCancelInputBound = false;
+      try { window.removeEventListener("pointerdown", onWarmCancelInput, true); } catch { /* ignore */ }
+      try { window.removeEventListener("keydown", onWarmCancelInput, true); } catch { /* ignore */ }
+      try { window.removeEventListener("touchstart", onWarmCancelInput, true); } catch { /* ignore */ }
+    }
     try { prewarmController?.dispose?.(); } catch { /* 预热停止失败不挡切换 */ }
     try { removeBootLoading(); } catch { /* 加载节点已摘 */ }
     try { if (platform && typeof platform.__deactivate === 'function') platform.__deactivate(); } catch { /* 音频拆除失败不挡切换 */ }
