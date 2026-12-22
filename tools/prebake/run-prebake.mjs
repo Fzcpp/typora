@@ -12,6 +12,7 @@
 import { createServer } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { GAMES_ROOT } from "../../compat/tools/paths.mjs";
@@ -21,6 +22,7 @@ import { compactStyle } from "../../src/layout/rust-backend.js";
 import { computeEngineHash } from "./engine-hash.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+function headerRootFontPx(t) { return t.header.partition.rootFontPx; }
 
 export function parsePrebakeArgs(argv) {
   const out = { game: "", site: "", webOut: "", out: "", viewport: "", seed: 1592594996, budgetGzip: 2 * 1024 * 1024, engineHash: "" };
@@ -233,6 +235,14 @@ export async function runPrebake(options = {}) {
         if (app.root) walk(app.root);
       } catch { /* 非 bundle 或模块重载失败时跳过 */ }
       window.__b1LayoutStyles = layoutStyles;
+      window.__b1RootFontPx = 16;
+      try {
+        const documentRoot = app.dom && app.dom.document ? app.dom.document.documentElement : null;
+        if (documentRoot && typeof treeMod.rootFontSizeOf === "function") {
+          const rpx = Number(treeMod.rootFontSizeOf(documentRoot));
+          if (Number.isFinite(rpx) && rpx > 0) window.__b1RootFontPx = rpx;
+        }
+      } catch { window.__b1RootFontPx = 16; }
       // 收集可点击元素屏幕坐标供 Playwright 真实鼠标点击
       const clickPoints = [];
       try {
@@ -270,6 +280,7 @@ export async function runPrebake(options = {}) {
         layoutStyles: window.__b1LayoutStyles || [],
         viewport: vp,
         metricsRev: app.measure && typeof app.measure.getMetricsRev === "function" ? Number(app.measure.getMetricsRev()) || 0 : 0,
+        rootFontPx: Number(window.__b1RootFontPx) || 16,
       };
     });
     collected.prebakeRequestsDuringOff = prebakeRequests.length;
@@ -314,6 +325,8 @@ export async function runPrebake(options = {}) {
     engineHash,
     metricsRev: Number(collected.metricsRev) || 0,
     viewportBits: vpBits,
+    parentFontPx: 0,
+    rootFontPx: Number(collected.rootFontPx) || 16,
     budgetGzip,
     minEntries: options.minEntries || 0,
   });
@@ -321,7 +334,9 @@ export async function runPrebake(options = {}) {
 
   const outFile = options.out ? path.resolve(options.out) : path.join(adapterDir, "prebake.json");
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  fs.writeFileSync(outFile, built.rawJson, "utf8");
+  const writeGzip = options.gzip === true || String(outFile).endsWith(".gz");
+  if (writeGzip) fs.writeFileSync(outFile, zlib.gzipSync(Buffer.from(built.rawJson, "utf8"), { level: 9 }));
+  else fs.writeFileSync(outFile, built.rawJson, "utf8");
 
   return {
     ok: true,
@@ -332,6 +347,9 @@ export async function runPrebake(options = {}) {
     gzipBytes: built.gzipBytes,
     brotliBytes: built.brotliBytes,
     budgetGzip,
+    onDiskGzip: writeGzip,
+    onDiskBytes: fs.statSync(outFile).size,
+    rootFontPx: headerRootFontPx(table),
     header: table.header,
     recordedBatchStyles: recordedCount,
     layoutCandidates: layoutCount || layoutCompactCount,

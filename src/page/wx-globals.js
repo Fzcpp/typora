@@ -910,7 +910,7 @@ function makeResponse(status, data, binary) {
   };
 }
 
-function readPackaged(wx, url, binary, packageRoot = "") {
+export function readPackaged(wx, url, binary, packageRoot = "") {
   if (/^https?:/i.test(url)) return undefined;
   const fs = typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
   if (!fs) return undefined;
