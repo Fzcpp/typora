@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · flex-end-overflow-collapse</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<!-- #187 flex-end 溢出收起：right 组内容超容器宽时，两臂按钮盒 x 须一致（原版收进容器右锚）。
+     真实面：games/random-dice hud.ts 对手波次盒一臂在场一臂缺席，投降钮 cx 推到 1016.39 溢出视口。
+     本例静态化：容器 248 宽+overflow:hidden，内含定宽钮组与可展开尾部文本组，展开态总宽溢出。 -->
+<div class="bar" id="bar1">
+  <div class="side opp">
+    <span class="wavebox"><span class="wic"></span><span class="wtext">第 1 波</span></span>
+    <span class="hearts"><i></i><i></i><i></i></span>
+    <span class="label">对手</span>
+    <span class="btn speed">1×</span>
+    <span class="btn pause">暂停</span>
+    <span class="btn surrender">投降</span>
+  </div>
+</div>
+<div class="bar" id="bar2">
+  <div class="side opp">
+    <span class="hearts"><i></i><i></i><i></i></span>
+    <span class="label">对手</span>
+    <span class="btn speed">1×</span>
+    <span class="btn pause">暂停</span>
+    <span class="btn surrender">投降</span>
+  </div>
+</div>
+<div id="cells" class="cells"></div>
+</body>
+</html>
