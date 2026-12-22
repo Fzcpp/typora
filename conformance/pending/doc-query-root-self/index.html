@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · doc-query-root-self</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<!-- #188 pending 文档查询漏根元素：脚本给 html 加类后，文档级 querySelector/querySelectorAll/getElementsByClassName 须能命中根元素自身；matches 为对照（两臂应一致为真）。
+     harness 假绿警示：runtime/conformance 管线在原生 DOM 上采样、从不经 shim 文档查询，故本例 harness 双门即使全绿也不能外推；真实判据以浏览器构建页同口径实测为准（Typora 臂三查无一真）。转正须在修复面后以双构建同口径复测为准入，harness 绿不作数。 -->
+<div class="panel"><div class="txt">文档根查询</div></div>
+<div id="cells" class="cells"></div>
+</body>
+</html>
