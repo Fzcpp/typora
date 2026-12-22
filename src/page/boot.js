@@ -128,6 +128,113 @@ export function prefetchWarmManifest(warmManifestUrl, fetchImpl = (typeof fetch 
 }
 
 /**
+ * P0①b 逻辑 DPR 取值：与 computeRenderScale 的平台 DPR 源同源但不做 renderScale 的 cap：
+ * providedPlatform.getSystemInfoSync().pixelRatio（有限且 >0）→ window.devicePixelRatio → globalThis.devicePixelRatio → 1。
+ */
+export function resolveLogicalDpr(providedPlatform = null, env = null) {
+  try {
+    if (providedPlatform && typeof providedPlatform.getSystemInfoSync === "function") {
+      const info = providedPlatform.getSystemInfoSync();
+      const p = Number(info && info.pixelRatio);
+      if (Number.isFinite(p) && p > 0) return p;
+    }
+  } catch { /* 平台信息不可用时继续回退 */ }
+  const win = env && typeof env === "object" ? env : (typeof window !== "undefined" ? window : null);
+  try {
+    const w = win && win.devicePixelRatio != null ? Number(win.devicePixelRatio) : NaN;
+    if (Number.isFinite(w) && w > 0) return w;
+  } catch { /* window.devicePixelRatio 不可读时继续回退 */ }
+  try {
+    const g = Number(globalThis.devicePixelRatio);
+    if (Number.isFinite(g) && g > 0) return g;
+  } catch { /* globalThis.devicePixelRatio 不可读时按 1 */ }
+  return 1;
+}
+
+/**
+ * P0①b applyResize 计划（纯函数）：
+ * enabled=false（__typoraDisableBootDprSync=true）时逐字节回基线：只比宽高、不更新 dpr、setViewport 不含 pixelRatio；
+ * enabled=true 时宽高或逻辑 DPR 任一变化即应用，dpr 缺省按 1 归一比较。
+ */
+export function computeResizePlan(currentViewport, nextSize, nextDpr, enabled = true) {
+  const current = currentViewport && typeof currentViewport === "object" ? currentViewport : {};
+  const next = nextSize && typeof nextSize === "object" ? nextSize : {};
+  const curRaw = Number(current.dpr);
+  const curDpr = Number.isFinite(curRaw) && curRaw > 0 ? curRaw : 1;
+  const nextRaw = Number(nextDpr);
+  const resolvedNextDpr = Number.isFinite(nextRaw) && nextRaw > 0 ? nextRaw : 1;
+  const sizeUnchanged = next.width === current.width && next.height === current.height;
+  if (!enabled) {
+    if (sizeUnchanged) return { apply: false, updateDpr: false, dpr: undefined, setViewportPayload: null };
+    return {
+      apply: true,
+      updateDpr: false,
+      dpr: undefined,
+      setViewportPayload: { width: next.width, height: next.height },
+    };
+  }
+  if (sizeUnchanged && resolvedNextDpr === curDpr) {
+    return { apply: false, updateDpr: false, dpr: curDpr, setViewportPayload: null };
+  }
+  return {
+    apply: true,
+    updateDpr: true,
+    dpr: resolvedNextDpr,
+    setViewportPayload: { width: next.width, height: next.height, pixelRatio: resolvedNextDpr },
+  };
+}
+
+/**
+ * P0①b (resolution: <dpr>dppx) MediaQueryList 监听：跨显示器移动/页面缩放导致 DPR 变化时触发 onChange，
+ * 并重挂新 dpr 的 MQL。兼容 addEventListener/removeEventListener 与旧 addListener/removeListener。
+ */
+export function bindResolutionWatcher(options = {}) {
+  const targetWin = options.win !== undefined ? options.win : (typeof window !== "undefined" ? window : null);
+  const enabled = options.enabled !== false;
+  const getDpr = typeof options.getDpr === "function" ? options.getDpr : () => 1;
+  const onChange = typeof options.onChange === "function" ? options.onChange : null;
+  let mql = null;
+  let listener = null;
+  let disposed = false;
+  const detach = () => {
+    if (!mql || !listener) { mql = null; listener = null; return; }
+    const target = mql;
+    const fn = listener;
+    mql = null;
+    listener = null;
+    try {
+      if (typeof target.removeEventListener === "function") target.removeEventListener("change", fn);
+      else if (typeof target.removeListener === "function") target.removeListener(fn);
+    } catch { /* ignore */ }
+  };
+  const attach = () => {
+    detach();
+    if (disposed || !enabled || !targetWin || typeof targetWin.matchMedia !== "function") return;
+    let nextMql = null;
+    try { nextMql = targetWin.matchMedia("(resolution: " + Number(getDpr()) + "dppx)"); } catch { return; }
+    if (!nextMql) return;
+    const onMqlChange = () => {
+      if (disposed) return;
+      attach();
+      if (onChange) onChange();
+    };
+    mql = nextMql;
+    listener = onMqlChange;
+    try {
+      if (typeof mql.addEventListener === "function") mql.addEventListener("change", onMqlChange);
+      else if (typeof mql.addListener === "function") mql.addListener(onMqlChange);
+    } catch { /* ignore */ }
+  };
+  attach();
+  return {
+    refresh: attach,
+    dispose() { disposed = true; detach(); },
+    get active() { return !disposed && mql != null && listener != null; },
+    get media() { return mql ? mql.media : null; },
+  };
+}
+
+/**
  * 微信包内的 compiled.json 是词典编码格式（build-wx 生成）：对象键换成
  * 字母前缀短码、重复长字符串换成标记对象，boot 读取时还原成普通结构。
  * 网页版仍是明文 JSON，检测不到标记就原样返回。
@@ -1073,6 +1180,10 @@ export async function startTypora(options = {}) {
     };
   };
   const viewport = liveSize();
+  // P0①b：逻辑 DPR 写入共享 viewport（P0① viewportBitsOf/normalizeRequestViewport 与 P0② prewarm 键共用）。
+  const dprSyncEnabled = () => globalThis.__typoraDisableBootDprSync !== true;
+  const liveDpr = () => resolveLogicalDpr(providedPlatform);
+  if (dprSyncEnabled()) viewport.dpr = liveDpr();
   // 物理分辨率超采样倍率：后备缓冲按真实 DPR 建，渲染器内部把像素面放大到物理尺寸
   // （逻辑坐标与着色器不变），真机上文字/图标不再被整屏放大拉糊。上限 3x 且总像素 ≤340 万。
   const computeRenderScale = () => {
@@ -2076,14 +2187,23 @@ export async function startTypora(options = {}) {
     if (bootStopped) return;
     resizeQueued = false;
     const next = liveSize();
-    if (next.width === viewport.width && next.height === viewport.height) return;
+    const syncDpr = dprSyncEnabled();
+    const nextDpr = syncDpr ? liveDpr() : 1;
+    const plan = computeResizePlan(viewport, next, nextDpr, syncDpr);
+    if (!plan.apply) return;
     viewport.width = next.width;
     viewport.height = next.height;
+    if (plan.updateDpr) viewport.dpr = plan.dpr;
     try { textRegistry.setViewportBits?.(viewportBitsOf(viewport)); } catch { /* ignore */ }
     // 同步兼容层实时视口与 @media 环境：命中变化会清计算样式缓存；随后强制全量重排。
     try {
-      booted.dom.setViewport?.({ width: next.width, height: next.height });
+      if (plan.setViewportPayload) booted.dom.setViewport?.(plan.setViewportPayload);
+      else booted.dom.setViewport?.({ width: next.width, height: next.height });
     } catch { /* 自定义平台缺少 shim 接口时仅依赖下方强制重排 */ }
+    if (syncDpr) {
+      // P0④ 清理联动：视口或 DPR 变化后取消过期 pending 模板 warm（P0② prewarm 复合键读共享 options.viewport）。
+      try { v2TemplateWarmController?.cancelPendingTemplateWarm?.("resize"); } catch { /* ignore */ }
+    }
     renderScale = computeRenderScale();
     canvas.width = Math.max(1, Math.round(next.width * renderScale));
     canvas.height = Math.max(1, Math.round(next.height * renderScale));
@@ -2100,10 +2220,21 @@ export async function startTypora(options = {}) {
     forceLayout = true;
     forcePaint = true;
   };
-  window.addEventListener("resize", () => {
+  const scheduleResize = () => {
     if (resizeQueued) return;
     resizeQueued = true;
     requestAnimationFrame(applyResize);
+  };
+  window.addEventListener("resize", scheduleResize);
+  // 浏览器 DPR-only 变化（跨显示器移动/缩放但 CSS 宽高不变）监听；开关关闭或 matchMedia 缺失时不挂。
+  const dprWatcher = bindResolutionWatcher({
+    win: typeof window !== "undefined" ? window : null,
+    getDpr: () => liveDpr(),
+    enabled: dprSyncEnabled(),
+    onChange: () => {
+      if (bootStopped || !dprSyncEnabled()) return;
+      scheduleResize();
+    },
   });
 
   // 微信端品牌加载页：只在 wx 装（网页版启动快且不受影响）。动画全部走 rAF 时间驱动
@@ -2300,6 +2431,9 @@ export async function startTypora(options = {}) {
       try { window.removeEventListener("touchstart", onWarmCancelInput, true); } catch { /* ignore */ }
     }
     try { prewarmController?.dispose?.(); } catch { /* 预热停止失败不挡切换 */ }
+    // P0①b：在 P0④ warm dispose 清理完成之后移除 DPR matchMedia 监听。
+    try { dprWatcher.dispose(); } catch { /* ignore */ }
+    try { window.removeEventListener("resize", scheduleResize); } catch { /* ignore */ }
     try { removeBootLoading(); } catch { /* 加载节点已摘 */ }
     try { if (platform && typeof platform.__deactivate === 'function') platform.__deactivate(); } catch { /* 音频拆除失败不挡切换 */ }
     try { if (compat && typeof compat.disposeCompatGlContexts === 'function') compat.disposeCompatGlContexts(); } catch { /* 离屏上下文回收失败不挡切换 */ }
