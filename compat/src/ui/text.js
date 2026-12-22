@@ -149,9 +149,29 @@ export function measureText(text, style = {}, context = null) {
 
 const measureCache = new Map();
 const MEASURE_CACHE_LIMIT = 4000;
+// P0④：compat 旧度量/换行缓存版本化。字体字符串在 Web Font ready 前后不变，
+// 只凭 font 串做键会在字体切换后命中旧字宽/旧换行。键纳入本地代次 measureGeneration
+// 与 metricsRev（__typoraV2MetricsRevision.metricsRev 或 __typoraMetricsRev）；
+// clearMeasureCache 同时递增代次并清表（双保险防旧键残留）。
+// 回退开关 __typoraDisableTextMeasureCacheRev=true：键退回基线格式（逐字节回基线）。
+let measureGeneration = 0;
+
+function currentMetricsRev() {
+  try {
+    const controller = globalThis.__typoraV2MetricsRevision;
+    if (controller && typeof controller === "object" && controller.metricsRev != null) {
+      const rev = Number(controller.metricsRev);
+      if (Number.isFinite(rev) && rev >= 0) return Math.trunc(rev);
+    }
+  } catch { /* ignore */ }
+  const direct = Number(globalThis.__typoraMetricsRev);
+  return Number.isFinite(direct) && direct >= 0 ? Math.trunc(direct) : 0;
+}
 
 function measureKey(text, font, letterSpacing, maxWidth) {
-  return font + '|' + letterSpacing + '|' + maxWidth + '|' + text;
+  const base = font + '|' + letterSpacing + '|' + maxWidth + '|' + text;
+  if (globalThis.__typoraDisableTextMeasureCacheRev === true) return base;
+  return measureGeneration + ':' + currentMetricsRev() + '|' + base;
 }
 
 /** Cached single-line width: font + content + constraint form the key. */
@@ -223,10 +243,15 @@ export function wrapLines(ctx, text, style = {}, maxWidth = 0) {
   return lines;
 }
 
-export function clearMeasureCache() { measureCache.clear(); }
+export function clearMeasureCache() {
+  measureGeneration += 1;
+  measureCache.clear();
+}
+export function invalidateMeasureCache() { clearMeasureCache(); }
 export function measureCacheSize() { return measureCache.size; }
+export function measureCacheGeneration() { return measureGeneration; }
 
 export default {
   fontString, lineHeightOf, resolveColor, measureText, measureTextCached, wrapLines,
-  parseFontShorthand, clearMeasureCache, measureCacheSize, DEFAULT_FONT_FAMILY
+  parseFontShorthand, clearMeasureCache, invalidateMeasureCache, measureCacheSize, measureCacheGeneration, DEFAULT_FONT_FAMILY
 };
