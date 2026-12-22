@@ -1,0 +1,6 @@
+/* #188 文档查询根自测：格子承载四格断言结论（绿/红），根盒样式不参与判定，只看选择器语义。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 16px/24px sans-serif; }
+.panel { width: 420px; padding: 16px; background: #16202b; }
+.cells { display: flex; gap: 4px; margin-top: 16px; }
+.cell { width: 100px; height: 120px; background: #2fbf71; }
+.cell.bad { background: #e04343; }
