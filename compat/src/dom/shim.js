@@ -485,7 +485,9 @@ export function installDomShim(platform, root, options = {}) {
     }
     return !event.defaultPrevented;
   };
+  let domContentLoadedFired = false;
   const dispatch = (store) => (event) => {
+    if (event && event.type === 'DOMContentLoaded') domContentLoadedFired = true;
     dispatchTo(store, event);
     return !event.defaultPrevented;
   };
@@ -704,6 +706,26 @@ export function installDomShim(platform, root, options = {}) {
     return elementFromPointHook(root, px, py);
   };
 
+  // compat #188：文档级查询作用域含 documentElement 自身 + 其全部后代（含 body）；
+  // 元素级 querySelector/querySelectorAll 仍走 UINode 原语义（只查后代、不含自身）。
+  // 默认开；__typoraDisableDocumentRootSelfQuery=true 恢复旧行为（全委托 root=body）。
+  const documentQuerySelector = (selector) => {
+    if (globalThis.__typoraDisableDocumentRootSelfQuery === true) return root.querySelector(selector);
+    const docEl = documentObject.documentElement;
+    if (docEl && docEl.matches(selector)) return docEl;
+    return docEl ? docEl.querySelector(selector) : root.querySelector(selector);
+  };
+  const documentQuerySelectorAll = (selector) => {
+    if (globalThis.__typoraDisableDocumentRootSelfQuery === true) return root.querySelectorAll(selector);
+    const docEl = documentObject.documentElement;
+    if (!docEl) return root.querySelectorAll(selector);
+    const found = [];
+    if (docEl.matches(selector)) found.push(docEl);
+    const rest = docEl.querySelectorAll(selector);
+    for (let i = 0; i < rest.length; i += 1) found.push(rest[i]);
+    return found;
+  };
+
   const documentObject = {
     body: root,
     documentElement: new UINode('html'),
@@ -752,11 +774,11 @@ export function installDomShim(platform, root, options = {}) {
       node.textContent = text;
       return node;
     },
-    getElementById(id) { return root.querySelector('#' + String(id)); },
+    getElementById(id) { return documentQuerySelector('#' + String(id)); },
     getElementsByClassName(name) {
-      return root.querySelectorAll('.' + String(name).trim().split(/\s+/).join('.'));
+      return documentQuerySelectorAll('.' + String(name).trim().split(/\s+/).join('.'));
     },
-    getElementsByTagName(tag) { return root.querySelectorAll(String(tag)); },
+    getElementsByTagName(tag) { return documentQuerySelectorAll(String(tag)); },
     contains(node) {
       if (node == null) return false;
       if (node === documentObject || node === documentValue) return true;
@@ -770,8 +792,8 @@ export function installDomShim(platform, root, options = {}) {
       }
       return elementFromPointImpl;
     },
-    querySelector(selector) { return root.querySelector(selector); },
-    querySelectorAll(selector) { return root.querySelectorAll(selector); },
+    querySelector(selector) { return documentQuerySelector(selector); },
+    querySelectorAll(selector) { return documentQuerySelectorAll(selector); },
     hasFocus() { return typeof platform.hasFocus === 'function' ? !!platform.hasFocus() : true; },
     get activeElement() { return activeElement; },
     set activeElement(node) { activeElement = node; },
@@ -886,6 +908,7 @@ export function installDomShim(platform, root, options = {}) {
     addEventListener: addListener(windowListeners),
     removeEventListener: removeListener(windowListeners),
     dispatchEvent: (event) => {
+      if (event && event.type === 'DOMContentLoaded') domContentLoadedFired = true;
       dispatchTo(documentListeners, event);
       if (!event.cancelBubble && !event.propagationStopped && !isImmediateStopped(event)) dispatchTo(windowListeners, event);
       return !event.defaultPrevented;
@@ -1046,6 +1069,37 @@ export function installDomShim(platform, root, options = {}) {
   windowObject.document = documentValue;
   documentObject.defaultView = windowValue;
 
+  // compat #189：编译后的游戏脚本在 shim 安装后才执行（等价原生解析期脚本），
+  // startTypora 在脚本执行完成后调用本函数，把 DOMContentLoaded 补发给 document→window 监听者。
+  // readyState 保持既有 'complete' 语义不动（依赖即时初始化分支的既有页面路径不变）；仅补发一次事件。
+  // 独立回退开关 __typoraDisableLateDomContentLoaded=true 恢复旧行为（不派发、无副作用）。
+  const fireDomContentLoaded = () => {
+    if (globalThis.__typoraDisableLateDomContentLoaded === true) return false;
+    if (domContentLoadedFired) return false;
+    domContentLoadedFired = true;
+    const event = new Event('DOMContentLoaded', { bubbles: true, cancelable: false });
+    event.target = documentValue;
+    event.currentTarget = documentValue;
+    const invoke = (store) => {
+      for (const handler of [...(store.get('DOMContentLoaded') || [])]) {
+        if (shouldBreakImmediate(event)) break;
+        try {
+          if (typeof handler === 'function') handler(event);
+          else if (handler && typeof handler.handleEvent === 'function') handler.handleEvent(event);
+        } catch (error) {
+          try { console.error('[typora] DOMContentLoaded listener error', error); } catch { /* ignore */ }
+        }
+        if (shouldBreakImmediate(event)) break;
+      }
+    };
+    invoke(documentListeners);
+    if (!event.cancelBubble && !event.propagationStopped && !isImmediateStopped(event)) {
+      event.currentTarget = windowValue;
+      invoke(windowListeners);
+    }
+    return true;
+  };
+
   // PAT-02 / #158: an element event that bubbles out of the UINode chain must
   // continue to the document and window listener stores, mirroring the browser
   // bubble path (element → … → document → window). Only nodes still connected
@@ -1176,7 +1230,7 @@ export function installDomShim(platform, root, options = {}) {
     windowObject.dispatchEvent({ type: 'resize', width: live.width, height: live.height });
   };
 
-  return { document: documentValue, window: windowValue, $, $$, CustomEvent, getComputedStyle, setViewport, globals: aliases };
+  return { document: documentValue, window: windowValue, $, $$, CustomEvent, getComputedStyle, setViewport, globals: aliases, fireDomContentLoaded };
 }
 
 function queryToSearch(query) {
