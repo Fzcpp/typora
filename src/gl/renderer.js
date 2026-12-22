@@ -2395,6 +2395,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
   let backdropSnapGen = -1;
   let backdropCache = null; // { gen, key, source }
   let backdropTotalMs = 0; // 累计 backdropBlur 耗时（诊断；scene 取帧内差值）
+  // B5c：单调 GPU 写代次（每次 draw/clear 自增），resolvedSerials 记录各 MSAA 目标最近 resolve 时的代次。
+  let gpuWriteSerial = 0;
+  const resolvedSerials = new WeakMap();
 
   const backdropPass = (source, target, stepX, stepY, sigma) => {
     const { backdropProgram, backdropTexLoc, backdropStepLoc, backdropSigmaLoc, backdropPos } = ensureBackdropProgram();
@@ -2411,7 +2414,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(backdropPos);
     gl.vertexAttribPointer(backdropPos, 2, gl.FLOAT, false, 0, 0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disableVertexAttribArray(backdropPos);
     bindDrawTarget();
     gl.enable(gl.BLEND);
@@ -2434,7 +2437,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(boxPos);
     gl.vertexAttribPointer(boxPos, 2, gl.FLOAT, false, 0, 0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disableVertexAttribArray(boxPos);
     bindDrawTarget();
     gl.enable(gl.BLEND);
@@ -2683,7 +2686,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(texSampler, TEX_BASE);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   // 惰性创建字形批次资源：只有真正出现多字形文本时才编译这个小 shader，
@@ -2814,7 +2817,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(state.sampler, TEX_BASE);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, quads.length);
+    gpuWriteSerial += 1; gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, quads.length);
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     if (probe) {
@@ -2881,7 +2884,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       gl.uniform2f(gradRadiusLocs[index], radii[index][0], radii[index][1]);
     }
     gl.uniform1f(gradHasRadius, radii.some((radius) => radius[0] > 0 || radius[1] > 0) ? 1 : 0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   const fullscreen = gl.createBuffer();
@@ -3029,7 +3032,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE + 1);
     gl.bindTexture(gl.TEXTURE_2D, paint);
     gl.uniform1i(tcPaint, TEX_BASE + 1);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
   };
 
@@ -3096,7 +3099,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.uniform4f(colorLoc, r, g, b, alpha);
     gl.uniform1f(rectOpacity, currentOpacity);
     gl.uniform1f(rectCovPow, coveragePow);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   const border = (rect, style, styleEntry = undefined) => {
@@ -3377,7 +3380,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.disableVertexAttribArray(position);
   };
 
@@ -3473,6 +3476,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.resolveFramebuffer);
     gl.blitFramebuffer(0, 0, PW, PH, 0, 0, PW, PH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    resolvedSerials.set(target, gpuWriteSerial);
   };
   const groupTargets = [];
   const groups = [];
@@ -3531,7 +3535,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(groupState.tex, TEX_BASE);
     gl.uniform1f(groupState.alpha, alpha);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     applyBlend();
     if (region) gl.disable(gl.SCISSOR_TEST);
   };
@@ -3621,7 +3625,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.uniform4fv(state.op0, scratch.op0);
     gl.uniform4fv(state.op1, scratch.op1);
     gl.uniform4fv(state.op2, scratch.op2);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     clipStencilReady = false;
   };
   // 统一组栈：opacity 级别与 mask 级别同栈，按场景侧给的链（节点身份）同步开合。
@@ -3633,7 +3637,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
     gl.viewport(0, 0, PW, PH);
     gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    gpuWriteSerial += 1;
+    clipStencilEpoch += 1; gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     clipStencilReady = false;
     const level = { ...entry, target, baseTarget: drawTarget };
     if (entry.kind === "opacity") {
@@ -3671,7 +3676,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.uniform2f(state.canvas, width, height);
     gl.uniform1f(state.repeat, mask.repeat ? 1 : 0);
     gl.uniform1f(state.luminance, mask.luminance ? 1 : 0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     applyBlend();
   };
@@ -3735,7 +3740,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(compositeTex, TEX_BASE);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   const fillPoly = (points, color) => {
@@ -3750,7 +3755,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     applyMatrix(polyMatrix, polyOrigin);
     // parseColorAlpha 返回 4 元组（含量化 alpha）；固定写 1 会把 rgba() 边框画成不透明
     gl.uniform4f(polyColor, color[0], color[1], color[2], color[3] ?? 1);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   const insetFill = (rect, color, radii, shadow) => {
@@ -3798,7 +3803,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     }
     gl.uniform4f(insetColor, color[0], color[1], color[2], color[3]);
     gl.uniform1f(insetOpacity, currentOpacity);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   };
 
   // 模糊支撑集（每侧外扩多少像素）：blurShadow 的各趟 reach 之和。
@@ -3873,7 +3878,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(shadowBlitTex, TEX_BASE);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     currentTransform = savedTransform;
   };
 
@@ -3964,7 +3969,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(clearX0 * PS, PH - clearY1 * PS, (clearX1 - clearX0) * PS, (clearY1 - clearY0) * PS);
       }
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      gpuWriteSerial += 1; gl.clear(gl.COLOR_BUFFER_BIT);
       if (scissorClear) gl.disable(gl.SCISSOR_TEST);
       fill(srect, [tint[0], tint[1], tint[2]], sradii, tint[3]);
       if (shadow.blur > 0) blurShadow(srect, shadow.blur / 2);
@@ -4050,7 +4055,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.disable(gl.STENCIL_TEST);
     gl.clearColor(0, 0, 0, 0);
     const probeClearStart = probeOn ? performance.now() : 0;
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    gpuWriteSerial += 1;
+    clipStencilEpoch += 1; gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     const probeCleared = probeOn ? performance.now() : 0;
     layerBaseTarget = drawTarget;
     drawTarget = layerTarget;
@@ -4083,12 +4089,24 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.enable(gl.BLEND);
     applyBlend();
     const probeResolveStart = probeOn ? performance.now() : 0;
-    if (layerTarget) resolveGroupTarget(layerTarget);
+    // B5c：若自上次 resolveGroupTarget(layerTarget) 后无任何 draw/clear（如 buildRun 已在 captureLayer 里 resolve 并拷走像素），
+    // 目标内容未变，跳过这次全屏 MSAA resolve，并保持与 resolveGroupTarget 尾部相同的 FRAMEBUFFER(null) 绑定。
+    // 回退开关 __typoraDisableEndLayerResolveDedup=true 恢复原行为。所有组/FBO/混合/stencil 恢复职责保持不变。
+    let endResolveSkipped = false;
+    if (layerTarget) {
+      if (layerTarget.msaa && globalThis.__typoraDisableEndLayerResolveDedup !== true && resolvedSerials.get(layerTarget) === gpuWriteSerial) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        endResolveSkipped = true;
+      } else {
+        resolveGroupTarget(layerTarget);
+      }
+    }
     if (probeOn) {
       const probeEnd = performance.now();
       layerProbe.endCalls = (layerProbe.endCalls || 0) + 1;
       layerProbe.endMs = (layerProbe.endMs || 0) + (probeEnd - probeStart);
       layerProbe.endResolveMs = (layerProbe.endResolveMs || 0) + (probeEnd - probeResolveStart);
+      if (endResolveSkipped) layerProbe.endResolveSkipped = (layerProbe.endResolveSkipped || 0) + 1;
     }
     return layerTarget ? layerTarget.texture : null;
   };
@@ -4200,16 +4218,82 @@ export function createRectRenderer(gl, width, height, options = {}) {
   // 仅当 drawTarget 的 stencil 里确实装着 lastClips 且 STENCIL_TEST 已开启时为 true；
   // 清 stencil、切目标、合成组关闭 STENCIL_TEST 时置回 false。
   let clipStencilReady = false;
+  // B5c：stencil 内容/绑定破坏代次。在全部 5 处 COLOR+STENCIL clear、setClip 自身 STENCIL clear 与 present() 处递增；
+  // 普通绘制全程 stencilOp(KEEP,KEEP,KEEP)（本文件仅 setClip 内修改 stencilOp/stencilFunc），不写 stencil。
+  let clipStencilEpoch = 0;
+  let lastClipStencilEpoch = -1;
+  let lastStencilShapesSnapshot = null;
+  const numListEq = (a, b) => {
+    if (a == null || b == null) return a === b;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+    return true;
+  };
+  const snapshotStencilShapes = (shapes) => shapes.map((shape) => ({
+    rect: shape && shape.rect ? Array.from(shape.rect) : null,
+    radii: shape && shape.radii ? shape.radii.map((r) => (Array.isArray(r) ? [r[0], r[1]] : r)) : null,
+    world: shape && shape.world ? Array.from(shape.world) : null,
+  }));
+  const matchStencilShapesSnapshot = (shapes, snap) => {
+    if (!snap || !shapes || shapes.length !== snap.length) return false;
+    for (let i = 0; i < shapes.length; i += 1) {
+      const shape = shapes[i];
+      const snapShape = snap[i];
+      if (!shape || !snapShape) { if (shape !== snapShape) return false; continue; }
+      if (!numListEq(shape.rect, snapShape.rect) || !numListEq(shape.world, snapShape.world)) return false;
+      const ra = shape.radii;
+      const rb = snapShape.radii;
+      if (ra == null || rb == null) { if (ra !== rb) return false; continue; }
+      if (ra.length !== rb.length) return false;
+      for (let r = 0; r < ra.length; r += 1) {
+        const xa = ra[r], xb = rb[r];
+        if (Array.isArray(xa) || Array.isArray(xb)) { if (!numListEq(xa, xb)) return false; }
+        else if (xa !== xb) return false;
+      }
+    }
+    return true;
+  };
   const setClip = (clips) => {
-    lastClips = clips && clips.length ? clips : null;
+    const probe = globalThis.__typoraSetClipProbe;
+    const probeOn = !!(probe && typeof probe === "object");
+    if (probeOn) probe.calls = (probe.calls || 0) + 1;
+    const nonEmpty = !!(clips && clips.length);
+    // B5c 快路径判据（全部满足才跳过 clearStencil 与模板重画）：
+    // 1) 回退开关 __typoraDisableSetClipFastpath 未开；2) 非空 clips；3) clipStencilReady；
+    // 4) 同一 clips 数组引用且同一 drawTarget；5) clipStencilEpoch 与上次画 stencil 时一致；
+    // 6) 当前 activeDrawStyle 下展开的 shapes 数值与快照完全一致（覆盖原地改 rect/world、activeDrawStyle 变化）。
+    if (nonEmpty
+      && globalThis.__typoraDisableSetClipFastpath !== true
+      && clipStencilReady
+      && lastClips === clips
+      && lastClipTarget === drawTarget
+      && clipStencilEpoch === lastClipStencilEpoch) {
+      const shapesNow = clipStencilShapes(clips, activeDrawStyle);
+      if (matchStencilShapesSnapshot(shapesNow, lastStencilShapesSnapshot)) {
+        // 不画任何图元、不清 stencil；仅把 GL 状态置成与全量 setClip 收尾完全一致。
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilFunc(gl.EQUAL, shapesNow.length, 0xff);
+        gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+        gl.colorMask(true, true, true, true);
+        gl.enable(gl.BLEND);
+        if (probeOn) probe.hits = (probe.hits || 0) + 1;
+        return;
+      }
+    }
+    lastClips = nonEmpty ? clips : null;
     lastClipTarget = drawTarget;
-    if (!clips || clips.length === 0) {
+    if (!nonEmpty) {
       clipStencilReady = false;
+      lastClipStencilEpoch = -1;
+      lastStencilShapesSnapshot = null;
+      if (probeOn) probe.emptyClips = (probe.emptyClips || 0) + 1;
       gl.disable(gl.STENCIL_TEST);
       return;
     }
     const savedTransform = currentTransform;
     currentTransform = IDENTITY_TRANSFORM;
+    gpuWriteSerial += 1;
+    clipStencilEpoch += 1;
     gl.enable(gl.STENCIL_TEST);
     gl.clearStencil(0);
     gl.clear(gl.STENCIL_BUFFER_BIT);
@@ -4229,6 +4313,13 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
     currentTransform = savedTransform;
     clipStencilReady = true;
+    lastClipStencilEpoch = clipStencilEpoch;
+    lastStencilShapesSnapshot = snapshotStencilShapes(shapes);
+    if (probeOn) {
+      probe.misses = (probe.misses || 0) + 1;
+      probe.clearStencil = (probe.clearStencil || 0) + 1;
+      probe.templateShapesDrawn = (probe.templateShapesDrawn || 0) + shapes.length;
+    }
   };
 
   // background-image: url(...) 的纹理。图片必须由调用方预解码（渲染是同步的），
@@ -4501,7 +4592,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
       gl.disable(gl.CULL_FACE);
       gl.disable(gl.STENCIL_TEST);
       gl.clearColor(color[0], color[1], color[2], directPresent ? (color[3] ?? 1) : 1);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+      gpuWriteSerial += 1;
+    clipStencilEpoch += 1; gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
       gl.enable(gl.BLEND);
       applyBlend();
     },
@@ -4514,6 +4606,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     present() {
       // backdrop 同帧缓存到此失效（下一帧的快照/模糊重新计算）
       backdropGen += 1;
+      // B5c：present 改变绑定与裁剪状态，下一帧 clear 前若调 setClip 不得按旧 stencil 快路径跳过。
+      clipStencilEpoch += 1;
       // 帧末还没闭合的 opacity 组在这里一次性合回主缓冲。
       flushGroups();
       // 主缓冲与默认帧缓冲采样数相同，直接 blit：省掉「解析到纹理 + 全屏四边形」这一遍
@@ -4550,7 +4644,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
         gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
         gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
         gl.uniform1i(compositeTex, TEX_BASE);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gpuWriteSerial += 1; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         gl.disableVertexAttribArray(compositePos);
       } else {
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, mainTarget.framebuffer);
@@ -4640,7 +4734,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
           gl.enable(gl.SCISSOR_TEST);
           gl.scissor(region[0] * PS, PH - region[3] * PS, (region[2] - region[0]) * PS, (region[3] - region[1]) * PS);
         }
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+        gpuWriteSerial += 1;
+    clipStencilEpoch += 1; gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
         clipStencilReady = false;
         if (region) gl.disable(gl.SCISSOR_TEST);
         ownGroup = { key: ownKey, target, baseTarget, absolute: ancestor * own, baseAbsolute: ancestor, region };
@@ -4662,7 +4757,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
         gl.disable(gl.SCISSOR_TEST);
         gl.disable(gl.STENCIL_TEST);
         gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+        gpuWriteSerial += 1;
+    clipStencilEpoch += 1; gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
         drawTarget = effectFramebuffer;
         bindDrawTarget();
         clipStencilReady = false;
@@ -4735,7 +4831,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
           gl.viewport(0, 0, PW, PH);
           gl.disable(gl.BLEND);
           gl.clearColor(0, 0, 0, 0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
+          gpuWriteSerial += 1; gl.clear(gl.COLOR_BUFFER_BIT);
           // 与 drawShadow 一致：关着混合直写「直通 alpha」进 FBO，合成时再乘一次，
           // 开着 SRC_ALPHA 写会写成预乘形态、被 composite 又乘一次（30% 白只剩 3%）。
           fill(inner, [tint[0], tint[1], tint[2]], innerRadii, tint[3]);
@@ -4788,7 +4884,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
           gl.bindFramebuffer(gl.FRAMEBUFFER, textTarget.framebuffer);
           gl.viewport(0, 0, PW, PH);
           gl.clearColor(0, 0, 0, 0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
+          gpuWriteSerial += 1; gl.clear(gl.COLOR_BUFFER_BIT);
           const savedTint = currentOpacity;
           currentOpacity = 1;
           if (tint[3] > 0) fill(paintRect, [tint[0], tint[1], tint[2]], paintRadii, tint[3]);
