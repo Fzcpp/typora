@@ -52,7 +52,7 @@ function createFakeRenderer() {
     return {
       hasTexture: !!glyphs.texture,
       quads: (glyphs.quads || []).map((quad) => ({
-        rect: [...quad.rect], uv: [...quad.uv], color: [...quad.color], sdf: quad.sdf === true
+        rect: [...quad.rect], uv: [...quad.uv], color: [...quad.color]
       })),
       shadows: (glyphs.shadows || []).map((quad) => ({
         rect: [...quad.rect], uv: [...quad.uv], color: [...quad.color]
@@ -65,10 +65,9 @@ function createFakeRenderer() {
   return {
     draws,
     clear() {}, present() {}, setClip() {},
-    updateTexture() {}, updateTextureRegion() {}, updateSdfTexture() {}, updateSdfTextureRegion() {},
+    updateTexture() {}, updateTextureRegion() {},
     setBackgroundImages() {}, deleteTexture() {}, backdropBlur() { return false; },
     createTexture() { return { fakeTexture: true }; },
-    createSdfTexture() { return { fakeSdfTexture: true }; },
     beginLayer() {}, captureLayer() { return null; }, endLayer() {}, drawLayer() {},
     draw(rect, style, bitmap, content, transform, glyphs, extra) {
       draws.push({

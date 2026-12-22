@@ -74,11 +74,6 @@ function createFakeRenderer() {
     deleteTexture() {},
     setBackgroundImages() {},
     createTexture() { return { fakeTexture: true }; },
-    createSdfTexture() { return { fakeSdfTexture: true }; },
-    updateTexture() {},
-    updateTextureRegion() {},
-    updateSdfTexture() {},
-    updateSdfTextureRegion() {},
     backdropBlur() { return false; },
     beginLayer() {},
     captureLayer() { return null; },
@@ -215,9 +210,7 @@ const glyphSnapshot = (draw) => {
     quads: (glyphs.quads || []).map((quad) => ({
       rect: [...quad.rect],
       uv: [...quad.uv],
-      color: [...quad.color],
-      sdf: quad.sdf === true,
-      ...(quad.sdf ? { sdfRange: quad.sdfRange, sdfBias: quad.sdfBias, sdfScale: quad.sdfScale } : {})
+      color: [...quad.color]
     })),
     shadows: (glyphs.shadows || []).map((quad) => ({ rect: [...quad.rect], uv: [...quad.uv], color: [...quad.color] })),
     decorations: (glyphs.decorations || []).map((mark) => ({ rect: [...mark.rect], color: [...mark.color], alpha: mark.alpha }))
@@ -238,11 +231,9 @@ const withGlyphPlanGlobals = (kind, fn) => {
   const prevSwitch = globalThis.__typoraDisableGlyphPlanCache;
   const prevRev = globalThis.__typoraV2MetricsRevision;
   const prevProbe = globalThis.__typoraGlyphPlanProbe;
-  const prevSdf = globalThis.__typoraGlyphSDF;
   if (kind === "on") {
     delete globalThis.__typoraDisableGlyphPlanCache;
     delete globalThis.__typoraV2MetricsRevision;
-    delete globalThis.__typoraGlyphSDF;
   }
   const probe = {};
   globalThis.__typoraGlyphPlanProbe = probe;
@@ -252,7 +243,6 @@ const withGlyphPlanGlobals = (kind, fn) => {
     if (prevSwitch === undefined) delete globalThis.__typoraDisableGlyphPlanCache; else globalThis.__typoraDisableGlyphPlanCache = prevSwitch;
     if (prevRev === undefined) delete globalThis.__typoraV2MetricsRevision; else globalThis.__typoraV2MetricsRevision = prevRev;
     if (prevProbe === undefined) delete globalThis.__typoraGlyphPlanProbe; else globalThis.__typoraGlyphPlanProbe = prevProbe;
-    if (prevSdf === undefined) delete globalThis.__typoraGlyphSDF; else globalThis.__typoraGlyphSDF = prevSdf;
   }
 };
 
@@ -453,58 +443,34 @@ test("R3 完整键失效矩阵：font/spacing/fill/shadow/stroke/variant/decorat
   }
 });
 
-test("R3 SDF/位图与 emoji 回退：SDF 配置/字号/组合字形失效并与关闭态一致", () => {
+test("R3 纯位图：大字号/emoji/字号变化重跑 prepare 且开启态与关闭态逐字形一致", () => {
   withGlyphPlanGlobals("on", (probe) => {
     const h = makeHarness();
     const style = h.styles.get(h.label);
     style.fontSize = "32px";
     h.painter.paint(h.root, { treeDirty: false });
-    const sdfDraw = lastGlyphDraw(h.renderer);
-    assert.ok(sdfDraw && sdfDraw.glyphs.quads.some((quad) => quad.sdf === true), "32px 普通文本应走 SDF 路径");
-    const prepSdf = probe.prepareCalls || 0;
-    const sdfSnap = glyphSnapshot(sdfDraw);
-
-    globalThis.__typoraGlyphSDF = false;
-    const bitmapDraw = paintFull(h);
-    assert.ok((probe.prepareCalls || 0) > prepSdf, "SDF 开关变化必须重跑 prepare");
-    assert.ok(bitmapDraw.glyphs.quads.every((quad) => !quad.sdf), "关闭 SDF 后走位图图集");
-    assert.notDeepEqual(glyphSnapshot(bitmapDraw), sdfSnap);
-    globalThis.__typoraDisableGlyphPlanCache = true;
-    const offBitmap = paintFull(h);
-    delete globalThis.__typoraDisableGlyphPlanCache;
-    assert.deepEqual(glyphSnapshot(bitmapDraw), glyphSnapshot(offBitmap));
-
-    globalThis.__typoraGlyphSDF = { mode: "hybrid" };
-    const hybridDraw = paintFull(h);
-    assert.ok(hybridDraw.glyphs.quads.some((quad) => quad.sdf === true));
-    const cfgMiss0 = probe.planCacheMisses || 0;
-    globalThis.__typoraGlyphSDF = { mode: "hybrid", bias: 0.15 };
-    const cfgDraw = paintFull(h);
-    assert.ok((probe.planCacheMisses || 0) > cfgMiss0, "SDF 配置变化必须使计划缓存失效");
-    assert.ok(cfgDraw.glyphs.quads.some((quad) => quad.sdf === true));
-    globalThis.__typoraDisableGlyphPlanCache = true;
-    const offCfg = paintFull(h);
-    delete globalThis.__typoraDisableGlyphPlanCache;
-    assert.deepEqual(glyphSnapshot(cfgDraw), glyphSnapshot(offCfg));
-
-    delete globalThis.__typoraGlyphSDF;
-    h.textNode.textContent = "🔒";
-    h.label.lines = [{ ...h.label.lines[0], text: "🔒" }];
-    const emojiDraw = paintFull(h);
-    assert.ok(emojiDraw.glyphs.quads.length > 0);
-    assert.ok(emojiDraw.glyphs.quads.every((quad) => !quad.sdf), "emoji 整行回退位图路径");
-    globalThis.__typoraDisableGlyphPlanCache = true;
-    const offEmoji = paintFull(h);
-    delete globalThis.__typoraDisableGlyphPlanCache;
-    assert.deepEqual(glyphSnapshot(emojiDraw), glyphSnapshot(offEmoji));
+    const bigDraw = lastGlyphDraw(h.renderer);
+    assert.ok(bigDraw && bigDraw.glyphs.quads.length >= 2, "32px 普通文本走位图图集");
+    const prepBig = probe.prepareCalls || 0;
+    const bigSnap = glyphSnapshot(bigDraw);
 
     style.fontSize = "12px";
     const smallDraw = paintFull(h);
-    assert.ok(smallDraw.glyphs.quads.every((quad) => !quad.sdf), "小字保持位图路径");
+    assert.ok((probe.prepareCalls || 0) > prepBig, "字号变化必须重跑 prepare");
+    assert.notDeepEqual(glyphSnapshot(smallDraw), bigSnap);
     globalThis.__typoraDisableGlyphPlanCache = true;
     const offSmall = paintFull(h);
     delete globalThis.__typoraDisableGlyphPlanCache;
     assert.deepEqual(glyphSnapshot(smallDraw), glyphSnapshot(offSmall));
+
+    h.textNode.textContent = "🔒";
+    h.label.lines = [{ ...h.label.lines[0], text: "🔒" }];
+    const emojiDraw = paintFull(h);
+    assert.ok(emojiDraw.glyphs.quads.length > 0);
+    globalThis.__typoraDisableGlyphPlanCache = true;
+    const offEmoji = paintFull(h);
+    delete globalThis.__typoraDisableGlyphPlanCache;
+    assert.deepEqual(glyphSnapshot(emojiDraw), glyphSnapshot(offEmoji));
   });
 });
 
@@ -586,17 +552,15 @@ test("R3 glyphs.js lineQuads 完整键缓存：命中、字段/metricsRev 失效
     assert.deepEqual(offA, offB);
     delete globalThis.__typoraDisableGlyphPlanCache;
 
-    globalThis.__typoraGlyphSDF = { mode: "all" };
     missesBefore = probe.lineQuadsMisses || 0;
-    const sdfRun = atlas.lineQuads(font, "0px", line, "#000", null, undefined, { sdf: true });
-    assert.ok((probe.lineQuadsMisses || 0) > missesBefore, "SDF lineQuads 首次必须 miss");
-    assert.ok(sdfRun.quads.some((quad) => quad.sdf === true));
-    const sdfHits0 = probe.lineQuadsHits || 0;
-    atlas.lineQuads(font, "0px", line, "#000", null, undefined, { sdf: true });
-    assert.equal(probe.lineQuadsHits || 0, sdfHits0 + 1, "SDF lineQuads 同键必须命中");
+    const boostRun = atlas.lineQuads(font, "0px", line, "#000", null, undefined, { scale: 2 });
+    assert.ok((probe.lineQuadsMisses || 0) > missesBefore, "光栅倍率 2 lineQuads 首次必须 miss");
+    const boostHits0 = probe.lineQuadsHits || 0;
+    atlas.lineQuads(font, "0px", line, "#000", null, undefined, { scale: 2 });
+    assert.equal(probe.lineQuadsHits || 0, boostHits0 + 1, "光栅倍率 2 lineQuads 同键必须命中");
     missesBefore = probe.lineQuadsMisses || 0;
-    globalThis.__typoraGlyphSDF = { mode: "all", bias: 0.3 };
-    atlas.lineQuads(font, "0px", line, "#000", null, undefined, { sdf: true });
-    assert.ok((probe.lineQuadsMisses || 0) > missesBefore, "SDF 配置变化必须使 lineQuads 失效");
+    const boostAgain = atlas.lineQuads(font, "0px", line, "#000", null, undefined, { scale: 3 });
+    assert.ok((probe.lineQuadsMisses || 0) > missesBefore, "光栅倍率变化必须使 lineQuads 失效");
+    assert.notDeepEqual(boostAgain.quads[0].uv, boostRun.quads[0].uv, "不同倍率 UV 必须隔离");
   });
 });

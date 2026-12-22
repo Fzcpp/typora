@@ -5,7 +5,7 @@
 import { createRectRenderer, objectBox } from "./gl/renderer.js";
 import { createGLContext, wantsGL1 } from "./gl/context.js";
 import { parseColor, parseColorAlpha } from "./background.js";
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc, variantOf, glyphSdfEligible, glyphSdfTextEligible } from "./text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, setGoldenDoc, variantOf } from "./text/glyphs.js";
 // opacity 的语义只定义一次：生产绘制器（page/scene.js）与这里的判定出图共用。
 import { opacityOf } from "./page/scene.js";
 import { svgRasterMarkup } from "./page/svg-markup.js";
@@ -220,39 +220,29 @@ for (const node of golden.nodes) {
     const shadow = textShadowOf(style);
     const shadowStroke = null;
     const variant = variantOf(style);
-    const eligible = lines.length > 0
-      && glyphSdfEligible(style, stroke, shadow, { matrix: world })
-      && lines.every((line) => glyphSdfTextEligible(line.text));
-    plans.push({ style, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines, eligible });
+    const rasterScale = atlas.rasterScaleOf(font, world);
+    plans.push({ style, font, spacing, variant, fill, stroke, shadow, shadowStroke, lines, rasterScale });
   }
-  // 同一节点（含 ::first-line 分组）共用一条纹理：任一分组不能走 SDF 时整节点回退位图。
-  const nodeSdf = plans.length > 0 && plans.every((plan) => plan.eligible);
   for (const plan of plans) {
+    const prepareOpts = { scale: plan.rasterScale };
     for (const line of plan.lines) {
-      if (nodeSdf) atlas.prepare(plan.font, plan.spacing, line.text, plan.fill, plan.stroke, plan.variant, { sdf: true });
-      else atlas.prepare(plan.font, plan.spacing, line.text, plan.fill, plan.stroke, plan.variant);
-      if (plan.shadow) atlas.prepare(plan.font, plan.spacing, line.text, plan.shadow.fill, plan.shadowStroke, plan.variant);
+      atlas.prepare(plan.font, plan.spacing, line.text, plan.fill, plan.stroke, plan.variant, prepareOpts);
+      if (plan.shadow) atlas.prepare(plan.font, plan.spacing, line.text, plan.shadow.fill, plan.shadowStroke, plan.variant, prepareOpts);
     }
-    textPlan.push({ node, ...plan, sdf: nodeSdf });
+    textPlan.push({ node, ...plan });
   }
 }
-const bitmapAtlas = atlas.bitmap;
-const sdfAtlas = atlas.sdf;
-const bitmapTexture = bitmapAtlas.size > 0 ? renderer.createTexture(bitmapAtlas.canvas) : null;
-const sdfTexture = sdfAtlas && sdfAtlas.size > 0
-  ? renderer.createSdfTexture(sdfAtlas.width, sdfAtlas.height, sdfAtlas.data)
-  : null;
+const atlasTexture = atlas.size > 0 ? renderer.createTexture(atlas.canvas) : null;
 const shape = [];
 for (const entry of textPlan) {
   const quads = [];
   const shadows = [];
+  const opts = { scale: entry.rasterScale };
   for (const line of entry.lines) {
-    const run = entry.sdf
-      ? atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant, { sdf: true })
-      : atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant);
+    const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant, opts);
     for (const quad of run.quads) quads.push(quad);
     if (entry.shadow) {
-      const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke, entry.variant);
+      const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke, entry.variant, opts);
       for (const quad of shadowRun.quads) {
         shadows.push({ ...quad, rect: [quad.rect[0] + entry.shadow.x, quad.rect[1] + entry.shadow.y, quad.rect[2], quad.rect[3]] });
       }
@@ -267,7 +257,7 @@ for (const entry of textPlan) {
     existing.shadows.push(...shadows);
     existing.decorations.push(...decorations);
   } else {
-    textQuads.set(entry.node.path, { texture: entry.sdf ? sdfTexture : bitmapTexture, quads, shadows, decorations });
+    textQuads.set(entry.node.path, { texture: atlasTexture, quads, shadows, decorations });
   }
 }
 if (atlas.overflow) console.warn("[typora] 字形图集溢出 " + atlas.overflow + " 块");

@@ -791,7 +791,7 @@ function removeOverlayDom(h, overlay) {
 function normalizeDraw(draw) {
   const style = draw.style || {};
   const glyphs = draw.glyphs ? {
-    quads: (draw.glyphs.quads || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color], sdf: q.sdf === true })),
+    quads: (draw.glyphs.quads || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color] })),
     shadows: (draw.glyphs.shadows || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color] })),
     decorations: (draw.glyphs.decorations || []).map((d) => ({ rect: [...d.rect], color: [...d.color], alpha: d.alpha }))
   } : null;
@@ -1963,7 +1963,7 @@ function captureFullDraws(h, from) {
     }
     const extra = draw.extra || null;
     const glyphs = draw.glyphs ? {
-      quads: (draw.glyphs.quads || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color], sdf: q.sdf === true })),
+      quads: (draw.glyphs.quads || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color] })),
       shadows: (draw.glyphs.shadows || []).map((q) => ({ rect: [...q.rect], uv: [...q.uv], color: [...q.color] })),
       decorations: (draw.glyphs.decorations || []).map((de) => ({ rect: [...de.rect], color: [...de.color], alpha: de.alpha }))
     } : null;

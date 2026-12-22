@@ -632,7 +632,7 @@ export function createPrewarm(options = {}) {
     addStage('P1', p1);
 
     // P2: 字形按 (styleRef,char) 去重，并按状态优先级分层（deck→battle→...）：
-    // 普通字号按字符组分片，大字号（可能 SDF）单字符一片；跨屏共享样式的字符只在对应层出现。
+    // 普通字号按字符组分片，大字号单字符一片；跨屏共享样式的字符只在对应层出现。
     let totalGlyphChars = 0;
     const p2 = [];
     const refGlyphRank = new Map();

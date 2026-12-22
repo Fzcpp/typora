@@ -115,11 +115,10 @@ function normalizeVisualDraw(draw) {
     glyphs: glyphs ? {
       hasTexture: !!glyphs.texture,
       quads: (glyphs.quads || []).map((quad) => ({
-        rect: Array.from(quad.rect), uv: Array.from(quad.uv), color: Array.from(quad.color), sdf: quad.sdf === true,
-        ...(quad.sdf === true ? { sdfRange: quad.sdfRange, sdfBias: quad.sdfBias, sdfScale: quad.sdfScale } : {})
+        rect: Array.from(quad.rect), uv: Array.from(quad.uv), color: Array.from(quad.color)
       })),
       shadows: (glyphs.shadows || []).map((quad) => ({
-        rect: Array.from(quad.rect), uv: Array.from(quad.uv), color: Array.from(quad.color), sdf: quad.sdf === true
+        rect: Array.from(quad.rect), uv: Array.from(quad.uv), color: Array.from(quad.color)
       })),
       decorations: (glyphs.decorations || []).map((mark) => ({
         rect: Array.from(mark.rect), color: Array.from(mark.color), alpha: mark.alpha
@@ -149,10 +148,9 @@ function createTraceRenderer() {
     endFrame() { return { draws: currentDraws.slice(), rawExtras: currentRawExtras.slice() }; },
     clear() {}, present() {},
     setClip(clips) { currentClip = clips || null; },
-    updateTexture() {}, updateTextureRegion() {}, updateSdfTexture() {}, updateSdfTextureRegion() {},
+    updateTexture() {}, updateTextureRegion() {},
     setBackgroundImages() {},
     createTexture() { textureSeq += 1; return { id: textureSeq, kind: "texture" }; },
-    createSdfTexture() { textureSeq += 1; return { id: textureSeq, kind: "sdf" }; },
     deleteTexture() { calls.deleted += 1; },
     backdropBlur() { return false; },
     beginLayer() { calls.begin += 1; layerStack.push([]); },
@@ -550,8 +548,7 @@ function normalizeLineQuads(result) {
     target: result.target,
     scale: result.scale,
     quads: (result.quads || []).map((quad) => ({
-      rect: Array.from(quad.rect), uv: Array.from(quad.uv), color: Array.from(quad.color), sdf: quad.sdf === true,
-      ...(quad.sdf === true ? { sdfRange: quad.sdfRange, sdfBias: quad.sdfBias, sdfScale: quad.sdfScale } : {})
+      rect: Array.from(quad.rect), uv: Array.from(quad.uv), color: Array.from(quad.color)
     }))
   };
 }

@@ -5,7 +5,7 @@
  * 行内层与文字 → 定位盒。render-golden 那条路吃的是黄金节点数组，这里吃的是运行时
  * 的 UINode 树，所以坐标/裁剪/文字都从活树现取。
  */
-import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, variantOf, glyphSdfEligible, glyphSdfTextEligible, glyphSdfConfigSignature, glyphPlanMetricsRev } from "../text/glyphs.js";
+import { createGlyphAtlas, fontOf, letterSpacingOf, applyTextTransform, textFillOf, textStrokeOf, textDecorationsOf, textShadowOf, variantOf, glyphPlanMetricsRev } from "../text/glyphs.js";
 import { parseColorAlpha } from "../background.js";
 import { stickyTranslationOf } from "../../compat/src/ui/tree.js";
 import { cssStyleOf } from "./css.js";
@@ -143,8 +143,6 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   let glyphPlanEpoch = 0;
   let textTexture = null;
   let textTextureVersion = -1;
-  let sdfTexture = null;
-  let sdfTextureVersion = -1;
   const imageCache = new Map();
   const canvasTextures = new Map();
   // 静态 UI 的绘制清单跨帧复用：只有树里出现脏标记时才重新收集样式/文字/变换。
@@ -511,7 +509,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
 
     // ---- R3：文本计划/字形计划缓存（回退开关 __typoraDisableGlyphPlanCache） ----
     // 缓存只保存纯 JS 计划数据，不含 GL 状态；所有失效条件都来自完整键或显式版本：
-    // font/spacing/fill/shadow/stroke/variant/sdf/metricsRev/行坐标/decorations/background-clip。
+    // font/spacing/fill/shadow/stroke/variant/rasterScale/metricsRev/行坐标/decorations/background-clip。
     const glyphPlanProbeOf = () => {
       const probe = globalThis.__typoraGlyphPlanProbe;
       return probe && typeof probe === "object" ? probe : null;
@@ -568,9 +566,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const metricsRev = glyphPlanMetricsRev();
       const flags = (globalThis.__typoraDisableFontSignatureV2 === true ? 1 : 0)
         | (globalThis.__typoraDisableUsedFontFamily === true ? 2 : 0);
-      const sdfSig = glyphSdfConfigSignature();
       let entry = glyphStyleCache.get(source);
-      if (entry && entry.metricsRev === metricsRev && entry.flags === flags && entry.sdfSig === sdfSig
+      if (entry && entry.metricsRev === metricsRev && entry.flags === flags
         && glyphStyleSnapshotMatches(entry.snapshot, source)) {
         bumpGlyphPlanProbe("textKeyStyleHits");
         return entry;
@@ -598,11 +595,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const textPart = font + "|" + spacing + "|" + (variant ? variant.key : "") + "|" + fill + "|"
         + strokeKey + "|" + String(source.textShadow || "none") + "|" + shadowKey + "|"
         + decoration + "|bc:" + backgroundKey + "|tt:" + String(source.textTransform || "")
-        + "|rev:" + metricsRev + "|cfg:" + sdfSig + "|fl:" + flags;
+        + "|rev:" + metricsRev + "|fl:" + flags;
       entry = {
         font, spacing, fill, stroke, shadow, shadowStroke: null, variant, decoration, backgroundKey, textPart,
         textTransform: source.textTransform,
-        metricsRev, flags, sdfSig,
+        metricsRev, flags,
         snapshot: captureGlyphStyleSnapshot(source)
       };
       glyphStyleCache.set(source, entry);
@@ -671,12 +668,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         + (stroke ? stroke.width + "|" + stroke.color : "") + "|" + own + "|"
         + String(style.textShadow || "none") + "|" + decoration + "|" + lines;
     };
-    const glyphTextKeyOf = (stylePlan, node, knownOwn) => {
+    const glyphTextKeyOf = (stylePlan, node, knownOwn, rasterScale = 1) => {
       const probe = glyphPlanProbeOf();
       const t0 = probe ? performance.now() : 0;
       const own = knownOwn === undefined ? ownTextOf(node) : knownOwn;
       const linesKey = glyphLinesKeyOf(node);
-      const key = stylePlan.textPart + "|" + own + "|" + linesKey;
+      const key = stylePlan.textPart + "|" + own + "|" + linesKey + "|rs:" + rasterScale;
       if (probe) {
         probe.textKeyCalls = (probe.textKeyCalls || 0) + 1;
         probe.textKeyMs = +((Number(probe.textKeyMs) || 0) + (performance.now() - t0)).toFixed(3);
@@ -688,11 +685,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
      * 文本行（`lines=[]`），显示恢复后 `lines` 又回来；只按字体/原文算 key
      * 会让局部刷新早退，字形计划一直停在空数组，文字从此不画。
      */
-    const textKeyOf = (style, node) => {
+    const textKeyOf = (style, node, rasterScale = 1) => {
       if (globalThis.__typoraDisableGlyphPlanCache === true) {
         const probe = glyphPlanProbeOf();
         const t0 = probe ? performance.now() : 0;
-        const key = textKeyOfRaw(style, node);
+        const key = textKeyOfRaw(style, node) + "|rs:" + rasterScale;
         if (probe) {
           probe.textKeyCalls = (probe.textKeyCalls || 0) + 1;
           probe.textKeyBypass = (probe.textKeyBypass || 0) + 1;
@@ -700,61 +697,56 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
         return key;
       }
-      return glyphTextKeyOf(glyphStylePlanOf(style), node);
+      return glyphTextKeyOf(glyphStylePlanOf(style), node, undefined, rasterScale);
     };
-    const prepareGlyphLines = (stylePlan, lines, sdf) => {
+    const prepareGlyphLines = (stylePlan, lines, rasterScale) => {
       const probe = glyphPlanProbeOf();
+      const opts = { scale: rasterScale };
       for (const line of lines) {
-        if (sdf) atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.fill, stylePlan.stroke, stylePlan.variant, { sdf: true });
-        else atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.fill, stylePlan.stroke, stylePlan.variant);
+        atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.fill, stylePlan.stroke, stylePlan.variant, opts);
         if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
         if (stylePlan.shadow) {
-          atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.shadow.fill, stylePlan.shadowStroke, stylePlan.variant);
+          atlas.prepare(stylePlan.font, stylePlan.spacing, line.text, stylePlan.shadow.fill, stylePlan.shadowStroke, stylePlan.variant, opts);
           if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
         }
       }
     };
-    const ensureGlyphPlan = (style, stylePlan, node, own, key, sdfInitial) => {
+    const ensureGlyphPlan = (style, stylePlan, node, own, key, rasterScale) => {
       const state = glyphNodeCache.get(node);
       if (state && state.planKey === key) {
         const lines = state.lines;
-        const sdf = sdfInitial && state.textSdfEligible;
-        const prepared = state.planEpoch === glyphPlanEpoch && state.planSdf === sdf;
+        const prepared = state.planEpoch === glyphPlanEpoch && state.planScale === rasterScale;
         if (!prepared) {
-          prepareGlyphLines(stylePlan, lines, sdf);
-          state.planSdf = sdf;
+          prepareGlyphLines(stylePlan, lines, rasterScale);
+          state.planScale = rasterScale;
           state.planEpoch = glyphPlanEpoch;
           state.glyphKey = null;
           state.glyphEpoch = -1;
         }
         bumpGlyphPlanProbe(prepared ? "planCacheHits" : "planCacheMisses");
-        return { lines, sdf, textSdfEligible: state.textSdfEligible, hit: prepared };
+        return { lines, rasterScale, hit: prepared };
       }
       const planned = [];
-      let textSdfEligible = true;
       for (const line of node.lines || []) {
         const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
         const text = applyTextTransform(raw, stylePlan.textTransform);
         if (!text) continue;
         planned.push({ ...line, text });
-        if (textSdfEligible && !glyphSdfTextEligible(text)) textSdfEligible = false;
       }
-      const sdf = sdfInitial && textSdfEligible;
-      prepareGlyphLines(stylePlan, planned, sdf);
+      prepareGlyphLines(stylePlan, planned, rasterScale);
       let next = state;
       if (!next) {
         next = {};
         glyphNodeCache.set(node, next);
       }
       next.planKey = key;
-      next.planSdf = sdf;
+      next.planScale = rasterScale;
       next.planEpoch = glyphPlanEpoch;
       next.lines = planned;
-      next.textSdfEligible = textSdfEligible;
       next.glyphKey = null;
       next.glyphEpoch = -1;
       bumpGlyphPlanProbe("planCacheMisses");
-      return { lines: planned, sdf, textSdfEligible, hit: false };
+      return { lines: planned, rasterScale, hit: false };
     };
     const glyphPlanCacheKeyOf = (entry) => [
       entry.key,
@@ -764,9 +756,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       entry.stroke ? entry.stroke.width + "|" + entry.stroke.color : "",
       entry.shadow ? entry.shadow.fill + "|" + entry.shadow.x + "|" + entry.shadow.y + "|" + entry.shadow.blur : "",
       entry.variant ? entry.variant.key : "",
-      entry.sdf ? "1" : "0",
+      entry.rasterScale || 1,
       glyphPlanMetricsRev(),
-      glyphSdfConfigSignature(),
       glyphPlanEpoch
     ].join("\u0001");
 
@@ -907,7 +898,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             const shadow = textShadowOf(style);
             const shadowStroke = null;
             const variant = variantOf(style);
-            let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: world });
+            const rasterScale = atlas.rasterScaleOf(font, world);
             const planned = [];
             for (const line of lines) {
               // 内核给的是**码点**下标；emoji 是代理对，按 UTF-16 下标切会少一个字
@@ -916,19 +907,18 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
               const text = applyTextTransform(raw, style.textTransform);
               if (!text) continue;
               planned.push({ ...line, text });
-              if (sdf && !glyphSdfTextEligible(text)) sdf = false;
             }
+            const prepareOpts = { scale: rasterScale };
             for (const plannedLine of planned) {
-              if (sdf) atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, { sdf: true });
-              else atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant);
+              atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, prepareOpts);
               if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
               if (shadow) {
-                atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant);
+                atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant, prepareOpts);
                 if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
               }
             }
             if (planned.length) {
-              const entry = { item, font, spacing, variant, fill, stroke, shadow, shadowStroke, sdf, lines: planned, key: textKeyOf(style, node) };
+              const entry = { item, font, spacing, variant, fill, stroke, shadow, shadowStroke, rasterScale, lines: planned, key: textKeyOf(style, node, rasterScale) };
               textPlan.push(entry);
               textByItem.set(item, entry);
             }
@@ -941,14 +931,14 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             const t0 = probe ? performance.now() : 0;
             const own = ownTextOf(node);
             const stylePlan = glyphStylePlanOf(style);
-            const key = glyphTextKeyOf(stylePlan, node, own);
-            const sdfInitial = glyphSdfEligible(style, stylePlan.stroke, stylePlan.shadow, { matrix: world });
-            const planInfo = ensureGlyphPlan(style, stylePlan, node, own, key, sdfInitial);
+            const rasterScale = atlas.rasterScaleOf(stylePlan.font, world);
+            const key = glyphTextKeyOf(stylePlan, node, own, rasterScale);
+            const planInfo = ensureGlyphPlan(style, stylePlan, node, own, key, rasterScale);
             if (planInfo.lines.length) {
               const entry = {
                 item, font: stylePlan.font, spacing: stylePlan.spacing, variant: stylePlan.variant,
                 fill: stylePlan.fill, stroke: stylePlan.stroke, shadow: stylePlan.shadow,
-                shadowStroke: stylePlan.shadowStroke, sdf: planInfo.sdf, lines: planInfo.lines, key
+                shadowStroke: stylePlan.shadowStroke, rasterScale: planInfo.rasterScale, lines: planInfo.lines, key
               };
               textPlan.push(entry);
               textByItem.set(item, entry);
@@ -1831,17 +1821,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         const shadow = textShadowOf(style);
         const shadowStroke = null;
         const variant = variantOf(style);
-        let sdf = glyphSdfEligible(style, stroke, shadow, { matrix: item.transform && item.transform.matrix });
+        const rasterScale = atlas.rasterScaleOf(font, item.transform && item.transform.matrix);
         const own = ownTextOf(node);
-        if (sdf) {
-          for (const line of node.lines || []) {
-            const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
-            if (!glyphSdfTextEligible(applyTextTransform(raw, style.textTransform))) { sdf = false; break; }
-          }
-        }
-        const key = textKeyOf(style, node);
+        const key = textKeyOf(style, node, rasterScale);
         if (probe) probe.refreshTextPlanCalls = (probe.refreshTextPlanCalls || 0) + 1;
-        if (entry.key === key && entry.sdf === sdf) {
+        if (entry.key === key && entry.rasterScale === rasterScale) {
           if (probe) {
             probe.refreshTextPlanHits = (probe.refreshTextPlanHits || 0) + 1;
             probe.refreshTextPlanBypass = (probe.refreshTextPlanBypass || 0) + 1;
@@ -1855,14 +1839,13 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           const text = applyTextTransform(raw, style.textTransform);
           if (!text) continue;
           planned.push({ ...line, text });
-          if (sdf && !glyphSdfTextEligible(text)) sdf = false;
         }
+        const prepareOpts = { scale: rasterScale };
         for (const plannedLine of planned) {
-          if (sdf) atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, { sdf: true });
-          else atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant);
+          atlas.prepare(font, spacing, plannedLine.text, fill, stroke, variant, prepareOpts);
           if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
           if (shadow) {
-            atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant);
+            atlas.prepare(font, spacing, plannedLine.text, shadow.fill, shadowStroke, variant, prepareOpts);
             if (probe) probe.prepareCalls = (probe.prepareCalls || 0) + 1;
           }
         }
@@ -1874,7 +1857,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         entry.stroke = stroke;
         entry.shadow = shadow;
         entry.shadowStroke = shadowStroke;
-        entry.sdf = sdf;
+        entry.rasterScale = rasterScale;
         entry.lines = planned;
         item._glyphs = undefined;
         if (probe) {
@@ -1888,33 +1871,17 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const t0 = probe ? performance.now() : 0;
       const stylePlan = glyphStylePlanOf(style);
       const own = ownTextOf(node);
-      const key = glyphTextKeyOf(stylePlan, node, own);
-      const sdfInitial = glyphSdfEligible(style, stylePlan.stroke, stylePlan.shadow, { matrix: item.transform && item.transform.matrix });
-      const state = glyphNodeCache.get(node);
-      let sdfTextEligible;
-      if (state && state.planKey === key) {
-        sdfTextEligible = state.textSdfEligible;
-      } else {
-        sdfTextEligible = true;
-        if (sdfInitial) {
-          for (const line of node.lines || []) {
-            const raw = line.text != null ? String(line.text) : Array.from(own).slice(line.start, line.end).join("");
-            const text = applyTextTransform(raw, stylePlan.textTransform);
-            if (!text) continue;
-            if (!glyphSdfTextEligible(text)) { sdfTextEligible = false; break; }
-          }
-        }
-      }
-      const sdfPreview = sdfInitial && sdfTextEligible;
+      const rasterScale = atlas.rasterScaleOf(stylePlan.font, item.transform && item.transform.matrix);
+      const key = glyphTextKeyOf(stylePlan, node, own, rasterScale);
       if (probe) probe.refreshTextPlanCalls = (probe.refreshTextPlanCalls || 0) + 1;
-      if (entry.key === key && entry.sdf === sdfPreview) {
+      if (entry.key === key && entry.rasterScale === rasterScale) {
         if (probe) {
           probe.refreshTextPlanHits = (probe.refreshTextPlanHits || 0) + 1;
           probe.refreshTextPlanMs = +((Number(probe.refreshTextPlanMs) || 0) + (performance.now() - t0)).toFixed(3);
         }
         return; // 文字、样式与行盒都没变，字形计划直接复用
       }
-      const planInfo = ensureGlyphPlan(style, stylePlan, node, own, key, sdfInitial);
+      const planInfo = ensureGlyphPlan(style, stylePlan, node, own, key, rasterScale);
       entry.key = key;
       entry.font = stylePlan.font;
       entry.spacing = stylePlan.spacing;
@@ -1923,7 +1890,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       entry.stroke = stylePlan.stroke;
       entry.shadow = stylePlan.shadow;
       entry.shadowStroke = stylePlan.shadowStroke;
-      entry.sdf = planInfo.sdf;
+      entry.rasterScale = planInfo.rasterScale;
       entry.lines = planInfo.lines;
       item._glyphs = undefined;
       if (probe) {
@@ -3386,72 +3353,34 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 单这一项就能吃掉几毫秒，而绝大多数帧的图集没有任何变化。
     if (textPlan.length) {
       const uploadProbe = globalThis.__typoraGlyphUploadProbe;
-      const bitmapAtlas = atlas.bitmap;
       if (!textTexture) {
-        if (bitmapAtlas.size > 0 || !atlas.sdf) {
-          textTexture = renderer.createTexture(bitmapAtlas.canvas);
-          textTextureVersion = bitmapAtlas.version;
-          bitmapAtlas.takeUpload();
+        if (atlas.size > 0) {
+          textTexture = renderer.createTexture(atlas.canvas);
+          textTextureVersion = atlas.version;
+          atlas.takeUpload();
           if (uploadProbe && typeof uploadProbe === "object") {
             uploadProbe.full = (uploadProbe.full || 0) + 1;
-            uploadProbe.bytes = (uploadProbe.bytes || 0) + bitmapAtlas.canvas.width * bitmapAtlas.canvas.height * 4;
+            uploadProbe.bytes = (uploadProbe.bytes || 0) + atlas.canvas.width * atlas.canvas.height * 4;
           }
         }
-      } else if (textTextureVersion !== bitmapAtlas.version) {
-        const upload = bitmapAtlas.takeUpload();
+      } else if (textTextureVersion !== atlas.version) {
+        const upload = atlas.takeUpload();
         const forceFull = globalThis.__typoraDisableGlyphAtlasPartialUpload === true;
         if (!upload || upload.full || !upload.rect || forceFull) {
-          renderer.updateTexture(textTexture, bitmapAtlas.canvas);
+          renderer.updateTexture(textTexture, atlas.canvas);
           if (uploadProbe && typeof uploadProbe === "object") {
             uploadProbe.full = (uploadProbe.full || 0) + 1;
-            uploadProbe.bytes = (uploadProbe.bytes || 0) + bitmapAtlas.canvas.width * bitmapAtlas.canvas.height * 4;
+            uploadProbe.bytes = (uploadProbe.bytes || 0) + atlas.canvas.width * atlas.canvas.height * 4;
           }
         } else {
-          renderer.updateTextureRegion(textTexture, bitmapAtlas.canvas, upload.rect);
+          renderer.updateTextureRegion(textTexture, atlas.canvas, upload.rect);
           if (uploadProbe && typeof uploadProbe === "object") {
             uploadProbe.region = (uploadProbe.region || 0) + 1;
             uploadProbe.regionPixels = (uploadProbe.regionPixels || 0) + upload.rect[2] * upload.rect[3];
             uploadProbe.bytes = (uploadProbe.bytes || 0) + upload.rect[2] * upload.rect[3] * 4;
           }
         }
-        textTextureVersion = bitmapAtlas.version;
-      }
-      const sdfAtlas = atlas.sdf;
-      if (sdfAtlas && sdfAtlas.size > 0) {
-        if (!sdfTexture) {
-          sdfTexture = renderer.createSdfTexture(sdfAtlas.width, sdfAtlas.height, sdfAtlas.data);
-          sdfTextureVersion = sdfAtlas.version;
-          sdfAtlas.takeUpload();
-          if (uploadProbe && typeof uploadProbe === "object") {
-            uploadProbe.full = (uploadProbe.full || 0) + 1;
-            uploadProbe.bytes = (uploadProbe.bytes || 0) + sdfAtlas.width * sdfAtlas.height;
-            uploadProbe.sdfFull = (uploadProbe.sdfFull || 0) + 1;
-            uploadProbe.sdfBytes = (uploadProbe.sdfBytes || 0) + sdfAtlas.width * sdfAtlas.height;
-          }
-        } else if (sdfTextureVersion !== sdfAtlas.version) {
-          const upload = sdfAtlas.takeUpload();
-          const forceFull = globalThis.__typoraDisableGlyphAtlasPartialUpload === true;
-          if (!upload || upload.full || !upload.rect || forceFull) {
-            renderer.updateSdfTexture(sdfTexture, sdfAtlas.width, sdfAtlas.height, sdfAtlas.data);
-            if (uploadProbe && typeof uploadProbe === "object") {
-              uploadProbe.full = (uploadProbe.full || 0) + 1;
-              uploadProbe.bytes = (uploadProbe.bytes || 0) + sdfAtlas.width * sdfAtlas.height;
-              uploadProbe.sdfFull = (uploadProbe.sdfFull || 0) + 1;
-              uploadProbe.sdfBytes = (uploadProbe.sdfBytes || 0) + sdfAtlas.width * sdfAtlas.height;
-            }
-          } else {
-            renderer.updateSdfTextureRegion(sdfTexture, sdfAtlas.width, sdfAtlas.height, sdfAtlas.data, upload.rect);
-            if (uploadProbe && typeof uploadProbe === "object") {
-              uploadProbe.region = (uploadProbe.region || 0) + 1;
-              uploadProbe.regionPixels = (uploadProbe.regionPixels || 0) + upload.rect[2] * upload.rect[3];
-              uploadProbe.bytes = (uploadProbe.bytes || 0) + upload.rect[2] * upload.rect[3];
-              uploadProbe.sdfRegion = (uploadProbe.sdfRegion || 0) + 1;
-              uploadProbe.sdfRegionPixels = (uploadProbe.sdfRegionPixels || 0) + upload.rect[2] * upload.rect[3];
-              uploadProbe.sdfBytes = (uploadProbe.sdfBytes || 0) + upload.rect[2] * upload.rect[3];
-            }
-          }
-          sdfTextureVersion = sdfAtlas.version;
-        }
+        textTextureVersion = atlas.version;
       }
     }
     // 外部驱动的画布（three.js 的 #stage）：它的内容每帧都在变，但我们收不到 DOM 改动，
@@ -3467,13 +3396,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const quads = [];
       const shadows = [];
       const style = item.style || {};
+      const opts = { scale: entry.rasterScale || 1 };
       for (const line of entry.lines) {
-        const run = entry.sdf
-          ? atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant, { sdf: true })
-          : atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant);
+        const run = atlas.lineQuads(entry.font, entry.spacing, line, entry.fill, entry.stroke, entry.variant, opts);
         for (const quad of run.quads) quads.push(quad);
         if (entry.shadow) {
-          const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke, entry.variant);
+          const shadowRun = atlas.lineQuads(entry.font, entry.spacing, line, entry.shadow.fill, entry.shadowStroke, entry.variant, opts);
           for (const quad of shadowRun.quads) {
             shadows.push({
               ...quad,
@@ -3483,8 +3411,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
       }
       const decorations = textDecorationsOf(style, entry.lines);
-      const texture = entry.sdf ? sdfTexture : textTexture;
-      return { texture, quads, shadows, decorations, clips: item.clipChain };
+      return { texture: textTexture, quads, shadows, decorations, clips: item.clipChain };
     };
     const glyphsFor = (item) => {
       if (skipText) return null;
@@ -3509,7 +3436,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const key = glyphPlanCacheKeyOf(entry);
       if (state && state.glyphKey === key && state.glyphEpoch === glyphPlanEpoch) {
         const result = {
-          texture: entry.sdf ? sdfTexture : textTexture,
+          texture: textTexture,
           quads: state.quads,
           shadows: state.shadows,
           decorations: state.decorations,
@@ -3798,13 +3725,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const variant = variantOf(style);
       const lines = text.split(/\r?\n/).filter((line) => line.length > 0);
       if (!lines.length) continue;
-      let sdf = glyphSdfEligible(style, stroke, shadow, {});
-      if (sdf) {
-        for (const line of lines) if (!glyphSdfTextEligible(line)) { sdf = false; break; }
-      }
       for (const line of lines) {
-        if (sdf) atlas.prepare(font, spacing, line, fill, stroke, variant, { sdf: true });
-        else atlas.prepare(font, spacing, line, fill, stroke, variant);
+        atlas.prepare(font, spacing, line, fill, stroke, variant);
         if (shadow) atlas.prepare(font, spacing, line, shadow.fill, null, variant);
       }
       prepared += 1;
