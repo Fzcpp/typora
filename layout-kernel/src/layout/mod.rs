@@ -56,6 +56,13 @@ pub const WASM_BODY8_FAST: bool = true;
 /// wire/输出帧/stats/硬计数须逐字节一致，与 WASM_BODY9/10 开关无耦合。
 pub const WASM_BODY11_FAST: bool = true;
 
+/// #187 flex-end 溢出收起语义修复（编译期回退开关）：
+/// 置 false 重建 wasm 恢复 9912cda 基线路径：flex-end 负剩余被夹到 0（整组按左锚排布），
+/// 且零宽 row flex 容器被当作主轴未定而跳过收缩（尾部文本盒保持自然宽）。
+/// 默认 true：flex-end/end/right 保留负剩余起点（负坐标左溢 + overflow:hidden 裁剪），
+/// row flex 主轴宽 0 视为确定尺寸，子项照常收缩到 min-width/auto_min。
+pub const FLEX_END_OVERFLOW_COLLAPSE_FIX: bool = true;
+
 use std::collections::HashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};

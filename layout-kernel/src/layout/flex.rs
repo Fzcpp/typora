@@ -382,6 +382,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let gap_main = if row_axis { column_gap } else { row_gap };
         let gap_cross = if row_axis { row_gap } else { column_gap };
         let main_extent = if row_axis { cw } else { ch };
+        let main_definite = if crate::layout::FLEX_END_OVERFLOW_COLLAPSE_FIX && row_axis {
+            true
+        } else {
+            main_extent > 0.0
+        };
         let cross_extent = if row_axis { ch } else { cw };
         let (anon_preserve, anon_nowrap) = if crate::layout::WASM_BODY2_FAST {
             container_style.white_space_flags()
@@ -955,7 +960,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
 
         // 分行。
-        let limit = if main_extent > 0.0 { main_extent } else { f32::INFINITY };
+        let limit = if main_definite { main_extent } else { f32::INFINITY };
         let mut lines: Vec<Vec<usize>> = if crate::layout::INLINE_BOX_FLEX_FAST {
             Vec::with_capacity(if wrap { 2 } else { 1 })
         } else {
@@ -993,7 +998,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if line.len() > 1 { total += gap_main * (line.len() as f32 - 1.0); }
             // 主轴尺寸未定（容器 auto 高/宽、main_extent=0）时没有剩余空间可分：
             // 拿无穷大当 limit 会把 flex:1 子项撑成 Inf 并污染出 NaN（弹窗 sheet 塌陷实测）。
-            let free = if main_extent > 0.0 { limit - total } else { 0.0 };
+            let free = if main_definite { limit - total } else { 0.0 };
             let grow_sum: f32 = line.iter().map(|slot| items[*slot].grow).sum();
             if free > 0.01 && grow_sum > 0.0 {
                 for slot in line {
@@ -1019,7 +1024,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         total_now += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
                     }
                     if line.len() > 1 { total_now += gap_main * (line.len() as f32 - 1.0); }
-                    let free_now = if main_extent > 0.0 { limit - total_now } else { 0.0 };
+                    let free_now = if main_definite { limit - total_now } else { 0.0 };
                     if free_now >= -0.01 { break; }
                     let mut shrink_sum = 0.0f32;
                     for slot in line {
@@ -1224,7 +1229,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             let gaps = if count > 1 { gap_main * (count as f32 - 1.0) } else { 0.0 };
             // 同上：主轴未定时没有剩余空间，justify 按 0 剩余排布（防 Inf/NaN 污染起点）。
-            let rest = if main_extent > 0.0 { (limit - main_used - gaps).max(0.0) } else { 0.0 };
+            let rest_raw = limit - main_used - gaps;
+            let rest = if main_definite {
+                if crate::layout::FLEX_END_OVERFLOW_COLLAPSE_FIX && matches!(justify, "flex-end" | "end" | "right") {
+                    rest_raw
+                } else {
+                    rest_raw.max(0.0)
+                }
+            } else {
+                0.0
+            };
             // CSS Flexbox §9.5：这一行的 auto 外边距先平分剩余空间，剩下的才交给 justify-content。
             // 打砖块/水果忍者的 .progress-note（margin-left:auto）就是这条。
             let mut auto_units = 0usize;
