@@ -1,5 +1,6 @@
 # #187 flex-end-overflow-collapse（pending · 探针官续单 2026-12-22，基线 9912cda）
 
+> **转正（2026-12-22，基线 d50c9ec/PR #198 修复后）**：#187 `flex-end-overflow-collapse` 已登记入默认集（175 例/next=190）。回退开关（编译期）：`layout-kernel/src/layout/mod.rs:64` 的 `FLEX_END_OVERFLOW_COLLAPSE_FIX`（默认 true），置 false 重建 wasm 恢复旧对齐语义。
 **状态**：FAIL（双门均红，同一根因），按纪律入 pending 不登记红门、**不放宽阈值、不改 golden 期望凑绿**。编号 **187** 已由总组长预留（`next=187` 起点，`cases.json` 未登记此例）；转正条件见文末。
 
 ## 机制
