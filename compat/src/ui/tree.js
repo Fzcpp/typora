@@ -3597,21 +3597,47 @@ function resolveComputedStyleBase(node, rules = [], variables = {}) {
 // off 时 resolveComputedStyle 仅一次布尔判断后直通 resolveComputedStyleBase：
 // 不读缓存、不写缓存、不 freeze 任何对象、不新增任何缓存分配（Map 首次 on 才惰性创建）。
 const COMPUTED_SNAPSHOT_CACHE_LIMIT = 2048;
+// v2 二次准入：固定 64KB Bloom filter（524,288 bit，双 bit 判定），仅决定 miss 时是否现在写快照。
+// 铁律：cache.get 查找永远用完整精确字符串 key，Bloom 指纹绝不用作 Map 键；
+// Bloom 假阳性/碰撞最坏只是提前写快照（或清零后多记一次首见），不会导致任何错值命中。
+const ADMISSION_BLOOM_BYTES = 65536;
+const ADMISSION_BLOOM_BIT_MASK = 524287; // 524,288 - 1（2 的幂）
+const ADMISSION_BLOOM_RESET_INSERTS = 32768; // 有界 Bloom 定期清零防长期满载退化为全放行
 let computedSnapshotCache = null;
-const VARS_CONTENT_KEY_CACHE = new WeakMap();
+let admissionBloom = null;
+let admissionBloomInserts = 0;
+const VARS_OBJ_ID_MAP = new WeakMap();
+let varsObjIdSeq = 0;
+const CLASS_HASH_CACHE = new Map(); // 类名 -> 32 位预哈希（有界 4096），类哈希用可交换累加免反复逐字扫
+const TAG_LOWER_MAP = new Map();
+const RULE_FLAG_CACHE = new WeakMap(); // rule -> 单规则选择器特征标记
+const CAND_ARRAY_FLAG_CACHE = new WeakMap(); // candidateRulesForNode 结果数组引用 -> 候选合并特征
 const SNAPSHOT_UNSUPPORTED = Symbol('computedSnapshotUnsupported');
+const KEY_PARTS = [];
+const NUM_PARTS = [];
+const CLS_SCRATCH = [];
+const ROOT_PX_MEMO = new WeakMap(); // 根节点 top -> { fontSize, w, h, value }
+const PARENT_FPX_MEMO = new WeakMap(); // parent 节点 -> { cRef, oRef, w, h, rp, value }
+const CTX_OUT = { h1: 0, h2: 0 };
 
 let computedCacheStatsObj = null;
 function computedCacheStatsInternal() {
   if (!computedCacheStatsObj) {
     computedCacheStatsObj = {
-      hits: 0, misses: 0, bypasses: 0, uncachedUnsupported: 0, sharedAssignments: 0,
+      hits: 0, misses: 0, admissionSkipped: 0, snapshotWrites: 0,
+      bypasses: 0, uncachedUnsupported: 0, sharedAssignments: 0,
       keyMs: 0, computeMs: 0, computeCount: 0,
       reset() {
-        this.hits = 0; this.misses = 0; this.bypasses = 0; this.uncachedUnsupported = 0;
+        this.hits = 0; this.misses = 0; this.admissionSkipped = 0; this.snapshotWrites = 0;
+        this.bypasses = 0; this.uncachedUnsupported = 0;
         this.sharedAssignments = 0; this.keyMs = 0; this.computeMs = 0; this.computeCount = 0;
       },
     };
+    Object.defineProperty(computedCacheStatsObj, 'size', {
+      get() { return computedSnapshotCache ? computedSnapshotCache.size : 0; },
+      enumerable: true,
+      configurable: true,
+    });
     try { globalThis.__typoraComputedContentCacheStats = computedCacheStatsObj; } catch { /* ignore */ }
   }
   return computedCacheStatsObj;
@@ -3625,11 +3651,14 @@ export function computedContentCacheStats(resetCounters = false) {
     enabled: globalThis.__typoraEnableComputedContentCache === true,
     hits: s.hits,
     misses: s.misses,
+    admissionSkipped: s.admissionSkipped,
+    snapshotWrites: s.snapshotWrites,
     bypasses: s.bypasses,
     uncachedUnsupported: s.uncachedUnsupported,
     sharedAssignments: s.sharedAssignments,
     size: computedSnapshotCache ? computedSnapshotCache.size : 0,
     maxSize: COMPUTED_SNAPSHOT_CACHE_LIMIT,
+    bloomBytes: ADMISSION_BLOOM_BYTES,
     keyMs: s.keyMs,
     computeMs: s.computeMs,
     computeCount: s.computeCount,
@@ -3646,17 +3675,85 @@ function buildAttrNameHashes(names) {
   }
   return out;
 }
-const FROZEN_PARENT_SUMMARY_CACHE = new WeakMap();
-function computedParentSummaryPart(parentComputed) {
-  if (!parentComputed) return '0.0|v0:';
-  const canMemo = Object.isFrozen(parentComputed);
-  if (canMemo) {
-    const hit = FROZEN_PARENT_SUMMARY_CACHE.get(parentComputed);
-    if (hit !== undefined) return hit;
+
+// _vars 由 variablesFor 保证从不原地改旧对象（只直通父引用或新建），故同一 _vars 引用必同内容。
+// 分配 WeakMap 整数 id（O(1)），新对象第一次见仅取一次 id 不排序不拼变量串；不同对象同内容只多 miss 不错命中。
+// _vars 由 variablesFor 保证不原地改旧对象；对内容哈希对做 WeakMap 记忆（新 _vars 对象只算一次），
+// 既保持跨重建同内容键等价（稳态命中率），又避免每次排序拼长变量串（仅推两个整数进 header）。
+const VARS_HASH_PAIR_CACHE = new WeakMap();
+function varsHashPair(vars, out, offset) {
+  if (!vars || typeof vars !== 'object') { out[offset] = 0; out[offset + 1] = 0; return; }
+  const ver = VARS_DEFAULTS_VERSION.get(vars);
+  const cached = VARS_HASH_PAIR_CACHE.get(vars);
+  if (cached && cached.ver === ver) { out[offset] = cached.h1; out[offset + 1] = cached.h2; return; }
+  const keys = Object.keys(vars).sort();
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i], v = vars[k];
+    const vs = v == null ? '' : (typeof v === 'string' ? v : String(v));
+    for (let j = 0; j < k.length; j += 1) { h1 = Math.imul(h1 ^ k.charCodeAt(j), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ k.charCodeAt(j), 0x85ebca6b) >>> 0; }
+    h1 = Math.imul(h1 ^ 0x3a, 0x01000193) >>> 0;
+    for (let j = 0; j < vs.length; j += 1) { h1 = Math.imul(h1 ^ vs.charCodeAt(j), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (vs.charCodeAt(j) + j), 0x85ebca6b) >>> 0; }
+    h1 = Math.imul(h1 ^ 0x7c, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ 0x3b, 0x85ebca6b) >>> 0;
   }
-  const part = computedInheritedHashKey(parentComputed) + '|v' + computedVarsContentKey(parentComputed._vars);
-  if (canMemo) FROZEN_PARENT_SUMMARY_CACHE.set(parentComputed, part);
-  return part;
+  const rec = { ver, h1: h1 >>> 0, h2: h2 >>> 0 };
+  VARS_HASH_PAIR_CACHE.set(vars, rec);
+  out[offset] = rec.h1; out[offset + 1] = rec.h2;
+}
+
+function tagLowerCached(tagName) {
+  const t = String(tagName || '');
+  let l = TAG_LOWER_MAP.get(t);
+  if (l === undefined) {
+    l = t.toLowerCase();
+    if (TAG_LOWER_MAP.size < 2048) TAG_LOWER_MAP.set(t, l);
+  }
+  return l;
+}
+
+function classHashInt(c) {
+  let h = CLASS_HASH_CACHE.get(c);
+  if (h !== undefined) return h;
+  h = 0x811c9dc5;
+  for (let i = 0; i < c.length; i += 1) h = Math.imul(h ^ c.charCodeAt(i), 0x01000193) >>> 0;
+  if (CLASS_HASH_CACHE.size < 4096) CLASS_HASH_CACHE.set(c, h);
+  return h;
+}
+
+const FROZEN_PARENT_SUMMARY_CACHE = new WeakMap();
+const UNFROZEN_PSUM = { hA: 0, hB: 0, vA: 0, vB: 0 };
+const INHERITED_KEY_ARR = [...INHERITED_PROPS];
+function computedInheritedHashPair(parentComputed, out) {
+  let a = 0x811c9dc5, b = 0x9e3779b9;
+  for (let i = 0; i < INHERITED_KEY_ARR.length; i += 1) {
+    const v = parentComputed[INHERITED_KEY_ARR[i]];
+    const s = v == null ? '' : (typeof v === 'string' ? v : String(v));
+    for (let j = 0; j < s.length; j += 1) {
+      const c = s.charCodeAt(j);
+      a = Math.imul(a ^ c, 0x01000193) >>> 0;
+      b = Math.imul(b ^ (c + i), 0x85ebca6b) >>> 0;
+    }
+    a = Math.imul(a ^ 0x5a, 0x01000193) >>> 0;
+    b = Math.imul(b ^ 0x3c, 0x85ebca6b) >>> 0;
+  }
+  out.hA = a >>> 0; out.hB = b >>> 0;
+}
+function fillParentSummary(parentComputed, out) {
+  if (!parentComputed) { out.hA = 0; out.hB = 0; } else computedInheritedHashPair(parentComputed, out);
+  varsHashPair(parentComputed ? parentComputed._vars : null, VARS_TMP4, 0);
+  out.vA = VARS_TMP4[0]; out.vB = VARS_TMP4[1];
+}
+const VARS_TMP4 = [0, 0];
+function computedParentSummary4(parentComputed) {
+  // 与 _computed 内容不可变不变量一致（全仓对 _computed 仅整引用赋值/置 null，无属性原地写）：
+  // 无论父快照是否 freeze，同一 _computed 对象引用的继承字段与 _vars 引用均不变，均可按引用 WeakMap 记忆。
+  if (!parentComputed || typeof parentComputed !== 'object') { UNFROZEN_PSUM.hA = 0; UNFROZEN_PSUM.hB = 0; UNFROZEN_PSUM.vA = 0; UNFROZEN_PSUM.vB = 0; return UNFROZEN_PSUM; }
+  const hit = FROZEN_PARENT_SUMMARY_CACHE.get(parentComputed);
+  if (hit) return hit;
+  const obj = { hA: 0, hB: 0, vA: 0, vB: 0 };
+  fillParentSummary(parentComputed, obj);
+  FROZEN_PARENT_SUMMARY_CACHE.set(parentComputed, obj);
+  return obj;
 }
 
 let computedEnvFlagMemo = null;
@@ -3698,71 +3795,100 @@ function computedEnvFlags() {
     scan(rule.selector);
   }
   const attrSet = new Set(ATTRIBUTE_NAMES);
-  attrSet.add('type'); // uaStyleFor 与 UA 规则 type 匹配依赖
+  attrSet.add('type');
+  const attrNames = [...attrSet].sort();
   computedEnvFlagMemo = {
     ruleVer: ACTIVE_RULES_VERSION,
     pseudoRev: PSEUDO_RULES_REV,
     firstLineVer: FIRST_LINE_RULES_VERSION,
-    attrNames: [...attrSet].sort(), attrNameSet: attrSet, attrNameHashCodes: buildAttrNameHashes([...attrSet].sort()),
+    attrNames,
+    attrNamesJson: attrNames.map((n) => JSON.stringify(n)),
+    attrNameSet: attrSet,
+    attrNameHashCodes: buildAttrNameHashes(attrNames),
     hasHas, hasContainer, hasClassAttr, hasSiblingCombinator, hasOfType, hasFocusWithin, hasChildPos, hasEmpty,
   };
   return computedEnvFlagMemo;
 }
 
+// 单规则特征缓存 + 按候选数组引用合并缓存（候选数组为 candidateRulesForNode 产出的不变数组）
+const CHILD_POS_RE = /:(?:first-child|last-child|only-child|nth-child|nth-last-child)(?![A-Za-z-])/;
+const OF_TYPE_RE = /:nth-last-of-type\(|:nth-of-type\(|:first-of-type|:last-of-type|:only-of-type/;
+const CLASS_ATTR_SEL_RE = /\[class\b/i;
+function ruleFlagsOf(rule) {
+  if (!rule || typeof rule !== 'object') return { sel: '', childPos: false, ofType: false, classAttr: false, sibComb: false };
+  const sel = String(rule.selector || '');
+  let rf = RULE_FLAG_CACHE.get(rule);
+  if (rf && rf.sel === sel) return rf;
+  const noAttr = sel.replace(/\[[^\]]*\]/g, '');
+  rf = {
+    sel,
+    childPos: CHILD_POS_RE.test(sel),
+    ofType: OF_TYPE_RE.test(sel),
+    classAttr: CLASS_ATTR_SEL_RE.test(sel),
+    sibComb: noAttr.includes('+') || noAttr.includes('~'),
+  };
+  RULE_FLAG_CACHE.set(rule, rf);
+  return rf;
+}
+const CAND_FLAG_VARIANTS = [];
+for (let m = 0; m < 16; m += 1) {
+  CAND_FLAG_VARIANTS.push({ childPos: !!(m & 1), ofType: !!(m & 2), classAttr: !!(m & 4), sibComb: !!(m & 8) });
+}
+function computedCandidateFlags(node, env) {
+  const em = (env.hasChildPos ? 1 : 0) | (env.hasOfType ? 2 : 0) | (env.hasClassAttr ? 4 : 0) | (env.hasSiblingCombinator ? 8 : 0);
+  if (!em) return CAND_FLAG_VARIANTS[0];
+  const cand = candidateRulesForNode(node);
+  let allM = CAND_ARRAY_FLAG_CACHE.get(cand);
+  if (allM === undefined) {
+    let m = 0;
+    for (let i = 0; i < cand.length; i += 1) {
+      const rf = ruleFlagsOf(cand[i]);
+      if (rf.childPos) m |= 1;
+      if (rf.ofType) m |= 2;
+      if (rf.classAttr) m |= 4;
+      if (rf.sibComb) m |= 8;
+    }
+    CAND_ARRAY_FLAG_CACHE.set(cand, m);
+    allM = m;
+  }
+  return CAND_FLAG_VARIANTS[allM & em];
+}
+
 function computedContentCacheBypass(node, rules, env) {
   if (!node || node.nodeType !== 1 || rules !== ACTIVE_RULES) return true;
-  // :has() 依赖子树/兄弟结构匹配、容器查询依赖 CONTAINER_SIZES 上趟尺寸，均保守旁路。
   if (env.hasHas || env.hasContainer) return true;
-  // 动画/transition 活跃覆盖态旁路（自身 overlay 非空或存在活动动画/过渡实例）。
   const overlay = node._animatedStyle;
   if (overlay) {
     for (const key in overlay) return true;
   }
   if (node._cssAnimations && node._cssAnimations.length) return true;
   if (node._transitions && node._transitions.length) return true;
-  // 根元素整树仅 1 个，旁路可避免 rootFontSizeOf 对未生成根 _computed 的递归。
   if (!node.parentElement) return true;
   return false;
 }
 
-function computedKeyPart(v) {
-  const s = String(v);
-  return s.length + ':' + s;
+function cachedRootPxOf(node) {
+  let top = node.parentElement;
+  while (top && top.parentElement) top = top.parentElement;
+  if (!top) return 16;
+  const fontSize = top._computed ? top._computed.fontSize : null;
+  const w = MEDIA_VIEWPORT.width, h = MEDIA_VIEWPORT.height;
+  const m = ROOT_PX_MEMO.get(top);
+  if (m && m.fontSize === fontSize && m.w === w && m.h === h) return m.value;
+  const value = rootFontSizeOf(node);
+  ROOT_PX_MEMO.set(top, { fontSize, w, h, value });
+  return value;
 }
 
-// 保持 Object.keys 声明顺序（简写/longhand 覆盖顺序影响 computed 结果，不能排序内联键！）
-function computedValueKey(v, depth = 0) {
-  if (v == null) return 'n;';
-  const t = typeof v;
-  if (t === 'string') return 's' + computedKeyPart(v);
-  if (t === 'number' || t === 'boolean') return t.charAt(0) + computedKeyPart(v);
-  if (t !== 'object' || depth > 6) return 'o' + computedKeyPart(String(v));
-  if (Array.isArray(v)) {
-    let out = 'a' + v.length + '[';
-    for (let i = 0; i < v.length; i += 1) out += computedValueKey(v[i], depth + 1);
-    return out + ']';
-  }
-  let out = '{';
-  for (const k of Object.keys(v)) out += computedKeyPart(k) + computedValueKey(v[k], depth + 1);
-  return out + '}';
-}
-
-// variablesFor 对既有 _vars 从不原地写（仅直通父引用或新建对象），故可按对象 WeakMap 记忆其内容规范化键。
-// _vars 仅以 vars[name] 按名查值，键序不影响结果，排序后跨不同父对象同内容可共享。
-function computedVarsContentKey(vars) {
-  if (!vars || typeof vars !== 'object') return '';
-  const ver = VARS_DEFAULTS_VERSION.get(vars);
-  const cached = VARS_CONTENT_KEY_CACHE.get(vars);
-  if (cached && cached.ver === ver) return cached.kp;
-  const keys = Object.keys(vars).sort();
-  let body = '';
-  for (let i = 0; i < keys.length; i += 1) {
-    const k = keys[i];
-    body += computedKeyPart(k) + computedValueKey(vars[k]);
-  }
-  const kp = computedKeyPart(keys.length + '{' + body + '}');
-  VARS_CONTENT_KEY_CACHE.set(vars, { ver, kp });
-  return kp;
+function cachedParentFontPxOf(parent) {
+  if (!parent) return 16;
+  const cRef = parent._computed, oRef = parent._animatedStyle || null;
+  const w = MEDIA_VIEWPORT.width, h = MEDIA_VIEWPORT.height;
+  const m = PARENT_FPX_MEMO.get(parent);
+  if (m && m.cRef === cRef && m.oRef === oRef && m.w === w && m.h === h) return m.value;
+  const value = resolvedFontPxOf(parent);
+  PARENT_FPX_MEMO.set(parent, { cRef, oRef, w, h, value });
+  return value;
 }
 
 function currentMetricsRevForComputedKey() {
@@ -3777,181 +3903,8 @@ function currentMetricsRevForComputedKey() {
   return Number.isFinite(direct) && direct >= 0 ? Math.trunc(direct) : 0;
 }
 
-// 仅含选择器匹配可观察的节点自身字段（供自身键与祖先链上下文哈希复用）
-function computedSelectorKeyOf(node, env) {
-  const tag = String(node.tagName || '').toLowerCase();
-  let classes = '';
-  if (node._classes && node._classes.size) classes = [...node._classes].sort().join(' ');
-  let out = 't' + computedKeyPart(tag) + 'i' + computedKeyPart(node.id || '') + 'c' + computedKeyPart(classes);
-  // 仅当存在 [class=...] 属性选择器时类名插入序才参与 getAttribute('class') 匹配
-  if (env.hasClassAttr) out += 'C' + computedKeyPart(node.className == null ? '' : String(node.className));
-  out += 'r' + computedKeyPart(node.role || '');
-  // 仅选择器/伪类/attr() 名册内属性入键（未引用的 data-* 游戏状态属性变化不影响样式，不打破共享）
-  const attrs = node.attrs || {};
-  const attrKeys = Object.keys(attrs).filter((k) => env.attrNameSet.has(k)).sort();
-  out += 'a[';
-  for (let i = 0; i < attrKeys.length; i += 1) {
-    const k = attrKeys[i];
-    out += computedKeyPart(k) + computedValueKey(attrs[k]);
-  }
-  out += ']';
-  const pseudoBits = (node._focused ? 1 : 0)
-    | (node._focusVisible ? 2 : 0)
-    | (focusModalityDisabled() ? 4 : 0)
-    | (focusInputModality === 'keyboard' ? 8 : 0)
-    | (env.hasFocusWithin && hasFocusWithin(node) ? 16 : 0);
-  out += 'p' + pseudoBits;
-
-  // 结构位仅在对应选择器在册时入键（否则同组兄弟不应因 childIdx 不同而无法共享快照）
-  const parent = node.parentElement;
-  if (env.hasEmpty) {
-    let hasNonPseudoKid = false;
-    for (const k of node._children || []) { if (!k._pseudo) { hasNonPseudoKid = true; break; } }
-    out += 'e' + (!hasNonPseudoKid && !node._text ? 1 : 0);
-  }
-  if (env.hasChildPos || env.hasOfType) {
-    const tagLower = tag;
-    let childIdx = 0;
-    let elemCount = 0;
-    let ofTypeIdx = 0;
-    let ofTypeCount = 0;
-    if (parent && parent._children) {
-      for (const c of parent._children) {
-        if (c._pseudo || c.nodeType !== 1) continue;
-        elemCount += 1;
-        if (c === node) childIdx = elemCount;
-        if (env.hasOfType && String(c.tagName || '').toLowerCase() === tagLower) {
-          ofTypeCount += 1;
-          if (c === node) ofTypeIdx = ofTypeCount;
-        }
-      }
-    }
-    out += 's';
-    if (env.hasChildPos) out += childIdx + ',' + elemCount;
-    if (env.hasOfType) out += '|' + ofTypeIdx + ',' + ofTypeCount;
-    out += ';';
-  }
-  if (env.hasSiblingCombinator && parent && parent._children) {
-    let hA = 0x811c9dc5;
-    let hB = 0x9e3779b9;
-    for (const c of parent._children) {
-      if (c === node) break;
-      if (c._pseudo || c.nodeType !== 1) continue;
-      const sig = String(c.tagName || '').toLowerCase() + '#' + (c.id || '') + '.' + [...(c._classes || [])].join(' ');
-      for (let i = 0; i < sig.length; i += 1) {
-        const code = sig.charCodeAt(i);
-        hA = Math.imul(hA ^ code, 0x01000193) >>> 0;
-        hB = Math.imul(hB ^ (code + i), 0x85ebca6b) >>> 0;
-      }
-      hA = Math.imul(hA ^ 0x2c, 0x01000193) >>> 0;
-      hB = Math.imul(hB ^ 0x7c, 0xc2b2ae35) >>> 0;
-    }
-    out += 'b' + hA.toString(36) + '.' + hB.toString(36);
-  }
-  return out;
-}
-
-let _mhA = 0;
-let _mhB = 0;
-function mhStr(s) {
-  let a = _mhA, b = _mhB;
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i);
-    a = Math.imul(a ^ c, 0x01000193) >>> 0;
-    b = Math.imul(b ^ (c + i), 0x85ebca6b) >>> 0;
-  }
-  _mhA = (a ^ 0x5bd1e995) >>> 0; _mhB = (b ^ 0x2f3c9d) >>> 0;
-}
-function mhInt(v) {
-  _mhA = Math.imul((_mhA ^ v) >>> 0, 0x01000193) >>> 0;
-  _mhB = Math.imul((_mhB ^ (v + 0x9e37)) >>> 0, 0x85ebca6b) >>> 0;
-}
-const computedCtxResultObj = { h1: 0, h2: 0 };
-
-// 非递归整数滚动祖先上下文对（无中间字符串/无 WeakMap memo 分配）
-function computedCtxHashesOf(node, env) {
-  let chainA = 0x811c9dc5 >>> 0;
-  let chainB = 0x9e3779b9 >>> 0;
-  const hasClsAttr = env.hasClassAttr;
-  const attrNames = env.attrNames;
-  const attrHashCodes = env.attrNameHashCodes;
-  const hasFwFlag = env.hasFocusWithin;
-  const hasEmpty = env.hasEmpty;
-  const hasChildPos = env.hasChildPos;
-  const hasOfType = env.hasOfType;
-  const hasSib = env.hasSiblingCombinator;
-  // 只哈希祖先链（自身已由精确排序 ownKey 覆盖，避免把自身类插入序混入祖先上下文）
-  for (let cur = node.parentElement; cur; cur = cur.parentElement) {
-    _mhA = 0x811c9dc5; _mhB = 0x9e3779b9;
-    mhStr(String(cur.tagName || '').toLowerCase());
-    mhStr(String(cur.id || ''));
-    const cls = cur._classes;
-    mhInt(cls ? cls.size : 0);
-    if (cls) for (const cn of cls) mhStr(cn);
-    if (hasClsAttr) mhStr(cur.className == null ? '' : String(cur.className));
-    mhStr(String(cur.role || ''));
-    const cattrs = cur.attrs || {};
-    for (let i = 0; i < attrNames.length; i += 1) {
-      const v = cattrs[attrNames[i]];
-      if (v === undefined) continue;
-      mhInt(attrHashCodes[i]); mhStr(String(v));
-    }
-    const bits = (cur._focused ? 1 : 0) | (cur._focusVisible ? 2 : 0) | (focusModalityDisabled() ? 4 : 0)
-      | (focusInputModality === 'keyboard' ? 8 : 0) | (hasFwFlag && hasFocusWithin(cur) ? 16 : 0);
-    mhInt(bits);
-    if (hasEmpty) {
-      let hasKid = 0;
-      const kids = cur._children || [];
-      for (let i = 0; i < kids.length; i += 1) { if (!kids[i]._pseudo) { hasKid = 1; break; } }
-      mhInt((!hasKid && !cur._text) ? 1 : 0);
-    }
-    if (hasChildPos || hasOfType || hasSib) {
-      const p = cur.parentElement;
-      let ci = 0, ec = 0, oi = 0, oc = 0;
-      if (p && p._children) {
-        for (let i = 0; i < p._children.length; i += 1) {
-          const c = p._children[i];
-          if (c._pseudo || c.nodeType !== 1) continue;
-          ec += 1; if (c === cur) ci = ec;
-          if (hasOfType && String(c.tagName || '').toLowerCase() === tagLowerOf(cur)) { oc += 1; if (c === cur) oi = oc; }
-        }
-      }
-      if (hasChildPos) { mhInt(ci); mhInt(ec); }
-      if (hasOfType) { mhInt(oi); mhInt(oc); }
-      if (hasSib && p && p._children) {
-        let sibA = 0x811c9dc5, sibB = 0x9e3779b9;
-        for (let i = 0; i < p._children.length; i += 1) {
-          const c = p._children[i];
-          if (c === cur) break;
-          if (c._pseudo || c.nodeType !== 1) continue;
-          const cs = String(c.tagName || '').toLowerCase() + '#' + (c.id || '');
-          for (let j = 0; j < cs.length; j += 1) { sibA = Math.imul(sibA ^ cs.charCodeAt(j), 0x01000193) >>> 0; sibB = Math.imul(sibB ^ cs.charCodeAt(j), 0x85ebca6b) >>> 0; }
-        }
-        mhInt(sibA); mhInt(sibB);
-      }
-    }
-    chainA = Math.imul((chainA ^ _mhA) >>> 0, 0x01000193) >>> 0;
-    chainB = Math.imul((chainB ^ _mhB) >>> 0, 0x85ebca6b) >>> 0;
-  }
-  computedCtxResultObj.h1 = chainA >>> 0; computedCtxResultObj.h2 = chainB >>> 0;
-  return computedCtxResultObj;
-}
-
-const INHERITED_KEY_ARR = [...INHERITED_PROPS];
-function computedInheritedHashKey(parentComputed) {
-  if (!parentComputed) return '0.0';
-  _mhA = 0x811c9dc5; _mhB = 0x9e3779b9;
-  for (let i = 0; i < INHERITED_KEY_ARR.length; i += 1) {
-    const v = parentComputed[INHERITED_KEY_ARR[i]];
-    mhStr(v == null ? '' : (typeof v === 'string' ? v : String(v)));
-  }
-  return _mhA.toString(36) + '.' + _mhB.toString(36);
-}
-
-function tagLowerOf(n) { return String(n.tagName || '').toLowerCase(); }
-
 let computedEnvKeyCache = null;
-function computedEnvKeyString(rootPx, parentFontPx) {
+function computedEnvKeyStr(rootPx, parentFontPx) {
   const mRev = currentMetricsRevForComputedKey();
   const rm = MEDIA_ENV.reducedMotion ? 1 : 0;
   const pc = MEDIA_ENV.pointerCoarse ? 1 : 0;
@@ -3962,9 +3915,10 @@ function computedEnvKeyString(rootPx, parentFontPx) {
     && c.dpr === MEDIA_ENV.devicePixelRatio && c.mr === mRev && c.rp === rootPx && c.pfp === parentFontPx) {
     return c.str;
   }
-  const str = ACTIVE_RULES_VERSION + ',' + FIRST_LINE_RULES_VERSION + ',' + ACTIVE_VAR_DEFAULTS_VERSION
+  const raw = ACTIVE_RULES_VERSION + ',' + FIRST_LINE_RULES_VERSION + ',' + ACTIVE_VAR_DEFAULTS_VERSION
     + ',' + MEDIA_VIEWPORT.width + ',' + MEDIA_VIEWPORT.height + ',' + rm
     + ',' + cs + ',' + pc + ',' + MEDIA_ENV.devicePixelRatio + ',' + mRev + ',' + rootPx + ',' + parentFontPx;
+  const str = raw;
   computedEnvKeyCache = {
     rv: ACTIVE_RULES_VERSION, flv: FIRST_LINE_RULES_VERSION, vdv: ACTIVE_VAR_DEFAULTS_VERSION,
     mw: MEDIA_VIEWPORT.width, mh: MEDIA_VIEWPORT.height, rm, cs, pc, dpr: MEDIA_ENV.devicePixelRatio,
@@ -3973,35 +3927,213 @@ function computedEnvKeyString(rootPx, parentFontPx) {
   return str;
 }
 
-function computedOwnKeyOf(node, env, selectorKey) {
-  // inline：与 resolveComputedStyleBase 完全一致的过滤与键序（不排序，保留简写覆盖顺序）
-  const inlineValues = node.style && node.style._values && typeof node.style._values === 'object'
-    ? node.style._values
-    : null;
+// netstring 原语：P 内严格交替放 [字符串长度, 字符串]（长度数字由 C++ join 转十进制），无需任何转义与 JSON.stringify，
+// 对任意含控制符 \u0001/引号/冒号的字段值都严格一一对应。
+function pushNs(parts, s) { parts.push(s.length, s); } // 内联友好：V8 会内联该 2-push 小函数
+function pushNsVal(parts, v) {
+  if (typeof v === 'string') { parts.push(v.length, v); return; }
+  const t = typeof v;
+  const s = v === undefined ? '~undef' : (t === 'number' || t === 'boolean' || v === null || t === 'object' ? JSON.stringify(v) : String(v));
+  // 非字符串加类型前缀防字符串 '12' 与数字 12 混淆
+  const tag = v === undefined ? 'u' : (v === null ? 'n' : (t === 'object' ? 'o' : (t === 'number' ? 'd' : 'b')));
+  const out = tag + ':' + (v === undefined ? '' : (t === 'object' || v === null ? s : String(v)));
+  parts.push(out.length, out);
+}
+
+
+// 祖先链上下文整数滚动哈希（仅哈希祖先；按节点候选 flags 门控 childPos/ofType/classAttr/sib，避免无关位置/兄弟扫描）
+function computedCtxHashesOf(node, env, flags) {
+  let chainA = 0x811c9dc5 >>> 0;
+  let chainB = 0x9e3779b9 >>> 0;
+  const useClsAttr = flags.classAttr;
+  const attrNames = env.attrNames;
+  const attrHashCodes = env.attrNameHashCodes;
+  const attrCount = attrNames.length;
+  const hasFwFlag = env.hasFocusWithin;
+  const hasEmpty = env.hasEmpty;
+  const hasChildPos = flags.childPos;
+  const hasOfType = flags.ofType;
+  const hasSib = flags.sibComb;
+  for (let cur = node.parentElement; cur; cur = cur.parentElement) {
+    // 全部用纯局部变量做 FNV 双通道累积，不读写模块全局、不调用 mhStr/mhInt
+    let h1 = 0x811c9dc5 >>> 0, h2 = 0x9e3779b9 >>> 0;
+    const ts = tagLowerCached(cur.tagName);
+    for (let j = 0; j < ts.length; j += 1) { const c = ts.charCodeAt(j); h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (c + j), 0x85ebca6b) >>> 0; }
+    h1 = Math.imul(h1 ^ 0x2f, 0x01000193) >>> 0;
+    const cid = cur.id;
+    if (cid) { const idS = String(cid); for (let j = 0; j < idS.length; j += 1) { h1 = Math.imul(h1 ^ idS.charCodeAt(j), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ idS.charCodeAt(j), 0x85ebca6b) >>> 0; } }
+    h1 = Math.imul(h1 ^ 0x3a, 0x01000193) >>> 0;
+    const cls = cur._classes;
+    if (cls) {
+      let sum = 0, x = 0;
+      for (const cn of cls) { const ch = classHashInt(cn); sum = (sum + ch) >>> 0; x ^= ch; }
+      h1 = Math.imul(h1 ^ (sum & 0xffff), 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (cls.size ^ (x & 0xffff)), 0x85ebca6b) >>> 0;
+      h1 = Math.imul(h1 ^ ((sum >>> 16) & 0xffff), 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (((x >>> 16) & 0xffff) + 7), 0x85ebca6b) >>> 0;
+    }
+    if (useClsAttr) {
+      const cn = cur.className == null ? '' : String(cur.className);
+      for (let j = 0; j < cn.length; j += 1) { h1 = Math.imul(h1 ^ cn.charCodeAt(j), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (cn.charCodeAt(j) + j), 0x85ebca6b) >>> 0; }
+    }
+    if (cur.role) {
+      const rs = String(cur.role);
+      for (let j = 0; j < rs.length; j += 1) { h1 = Math.imul(h1 ^ rs.charCodeAt(j), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ rs.charCodeAt(j), 0x85ebca6b) >>> 0; }
+    }
+    const cattrs = cur.attrs || {};
+    for (let i = 0; i < attrCount; i += 1) {
+      const v = cattrs[attrNames[i]];
+      if (v === undefined) continue;
+      const vs = typeof v === 'string' ? v : String(v);
+      const ac = attrHashCodes[i];
+      h1 = Math.imul(h1 ^ ac, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (ac >>> 8), 0x85ebca6b) >>> 0;
+      for (let j = 0; j < vs.length; j += 1) { h1 = Math.imul(h1 ^ vs.charCodeAt(j), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ vs.charCodeAt(j), 0x85ebca6b) >>> 0; }
+      h1 = Math.imul(h1 ^ 0x7c, 0x01000193) >>> 0;
+    }
+    let bits = (cur._focused ? 1 : 0) | (cur._focusVisible ? 2 : 0) | (focusModalityDisabled() ? 4 : 0)
+      | (focusInputModality === 'keyboard' ? 8 : 0) | (hasFwFlag && hasFocusWithin(cur) ? 16 : 0);
+    h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (bits + 13), 0x85ebca6b) >>> 0;
+    if (hasEmpty) {
+      let hasKid = 0;
+      const kids = cur._children || [];
+      for (let i = 0; i < kids.length; i += 1) { if (!kids[i]._pseudo) { hasKid = 1; break; } }
+      const eb = (!hasKid && !cur._text) ? 1 : 0;
+      h1 = Math.imul(h1 ^ eb, 0x01000193) >>> 0;
+    }
+    if (hasChildPos || hasOfType) {
+      const p = cur.parentElement;
+      let ci = 0, ec = 0, oi = 0, oc = 0;
+      if (p && p._children) {
+        const tagLow = ts;
+        for (let i = 0; i < p._children.length; i += 1) {
+          const c = p._children[i];
+          if (c._pseudo || c.nodeType !== 1) continue;
+          ec += 1; if (c === cur) ci = ec;
+          if (hasOfType && tagLowerCached(c.tagName) === tagLow) { oc += 1; if (c === cur) oi = oc; }
+        }
+      }
+      if (hasChildPos) { h1 = Math.imul(h1 ^ ci, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (ec + 3), 0x85ebca6b) >>> 0; }
+      if (hasOfType) { h1 = Math.imul(h1 ^ (oi + 31), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (oc + 17), 0x85ebca6b) >>> 0; }
+    }
+    if (hasSib) {
+      const p = cur.parentElement;
+      if (p && p._children) {
+        let sa = 0x811c9dc5 >>> 0;
+        for (let i = 0; i < p._children.length; i += 1) {
+          const c = p._children[i];
+          if (c === cur) break;
+          if (c._pseudo || c.nodeType !== 1) continue;
+          const ct = tagLowerCached(c.tagName);
+          for (let j = 0; j < ct.length; j += 1) sa = Math.imul(sa ^ ct.charCodeAt(j), 0x01000193) >>> 0;
+          if (c.id) sa = Math.imul(sa ^ 0x2b, 0x01000193) >>> 0;
+          if (c._classes) for (const cn of c._classes) sa = (sa + classHashInt(cn)) >>> 0;
+        }
+        h1 = Math.imul(h1 ^ sa, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (sa >>> 7), 0x85ebca6b) >>> 0;
+      }
+    }
+    chainA = Math.imul((chainA ^ h1) >>> 0, 0x01000193) >>> 0;
+    chainB = Math.imul((chainB ^ h2) >>> 0, 0x85ebca6b) >>> 0;
+  }
+  CTX_OUT.h1 = chainA >>> 0; CTX_OUT.h2 = chainB >>> 0;
+}
+
+// 数值部分放入 N（顺序由 mask 唯一决定），字符串部分以 netstring (len, str) 推入 P。
+function computedSelfPush(node, env, flags, P, N) {
+  const mask = (flags.childPos ? 1 : 0) | (flags.ofType ? 2 : 0) | (flags.classAttr ? 4 : 0) | (flags.sibComb ? 8 : 0) | (env.hasEmpty ? 16 : 0);
+  N.push(mask);
+  // 字符串固定顺序：tag、id、sorted classes、[className?]、role
+  P.push((tagLowerCached(node.tagName)).length, (tagLowerCached(node.tagName)));
+  P.push((node.id || '').length, (node.id || ''));
+  let classes = '';
+  const clsSet = node._classes;
+  if (clsSet && clsSet.size === 1) classes = clsSet.values().next().value || '';
+  else if (clsSet && clsSet.size > 1) {
+    CLS_SCRATCH.length = 0;
+    for (const c of clsSet) CLS_SCRATCH.push(c);
+    CLS_SCRATCH.sort();
+    classes = CLS_SCRATCH.join(' ');
+  }
+  P.push((classes).length, (classes));
+  if (flags.classAttr) P.push((node.className == null ? '' : String(node.className)).length, (node.className == null ? '' : String(node.className)));
+  P.push((node.role || '').length, (node.role || ''));
+
+  // attrs（名册内按固定排序 attrNames 顺序 → 字符串无需另加键名也能对齐，但仍保留长度分隔稳妥）
+  const attrs = node.attrs || {};
+  const attrNames = env.attrNames;
+  for (let i = 0; i < attrNames.length; i += 1) {
+    const v = attrs[attrNames[i]];
+    if (v === undefined) continue;
+    P.push((attrNames[i]).length, (attrNames[i]));
+    pushNsVal(P, v);
+  }
+
+  const pseudoBits = (node._focused ? 1 : 0)
+    | (node._focusVisible ? 2 : 0)
+    | (focusModalityDisabled() ? 4 : 0)
+    | (focusInputModality === 'keyboard' ? 8 : 0)
+    | (env.hasFocusWithin && hasFocusWithin(node) ? 16 : 0);
+  N.push(pseudoBits);
+
+  if (env.hasEmpty) {
+    let hasNonPseudoKid = false;
+    const kids = node._children || [];
+    for (let i = 0; i < kids.length; i += 1) { if (!kids[i]._pseudo) { hasNonPseudoKid = true; break; } }
+    N.push((!hasNonPseudoKid && !node._text) ? 1 : 0);
+  }
+  if (flags.childPos || flags.ofType) {
+    const parent = node.parentElement;
+    let childIdx = 0, elemCount = 0, ofTypeIdx = 0, ofTypeCount = 0;
+    if (parent && parent._children) {
+      const tagLow = tagLowerCached(node.tagName);
+      for (let i = 0; i < parent._children.length; i += 1) {
+        const c = parent._children[i];
+        if (c._pseudo || c.nodeType !== 1) continue;
+        elemCount += 1; if (c === node) childIdx = elemCount;
+        if (flags.ofType && tagLowerCached(c.tagName) === tagLow) { ofTypeCount += 1; if (c === node) ofTypeIdx = ofTypeCount; }
+      }
+    }
+    if (flags.childPos) N.push(childIdx, elemCount);
+    if (flags.ofType) N.push(ofTypeIdx, ofTypeCount);
+  }
+  if (flags.sibComb && node.parentElement && node.parentElement._children) {
+    const kids = node.parentElement._children;
+    let hA = 0x811c9dc5, hB = 0x9e3779b9;
+    for (let i = 0; i < kids.length; i += 1) {
+      const c = kids[i];
+      if (c === node) break;
+      if (c._pseudo || c.nodeType !== 1) continue;
+      const ct = tagLowerCached(c.tagName);
+      for (let j = 0; j < ct.length; j += 1) { hA = Math.imul(hA ^ ct.charCodeAt(j), 0x01000193) >>> 0; hB = Math.imul(hB ^ ct.charCodeAt(j), 0x85ebca6b) >>> 0; }
+      if (c._classes) for (const cn of c._classes) { const ch = classHashInt(cn); hA = (hA + ch) >>> 0; hB ^= ch; }
+      if (c.id) { const idS = String(c.id); for (let j = 0; j < idS.length; j += 1) hA = Math.imul(hA ^ idS.charCodeAt(j), 0x01000193) >>> 0; }
+    }
+    N.push(hA >>> 0, hB >>> 0);
+  }
+
+  // inline（保留声明顺序不排序）— 先算数量进 N 以便字符串区无需分隔标记
+  const inlineValues = node.style && node.style._values && typeof node.style._values === 'object' ? node.style._values : null;
   const bag = inlineValues || (node.style && typeof node.style.toJSON === 'function' ? node.style.toJSON() : { ...(node.style || {}) });
   const bootKeys = node._bootRuleKeys;
-  let inlineKey = '';
+  const bagKeys = Object.keys(bag);
   let inlineCount = 0;
-  let inlineBody = '';
-  for (const key of Object.keys(bag)) {
-    if (bootKeys && bootKeys.has(key)) continue;
-    inlineCount += 1;
-    inlineBody += computedKeyPart(key) + computedValueKey(bag[key]);
+  for (let i = 0; i < bagKeys.length; i += 1) { const k = bagKeys[i]; if (!(bootKeys && bootKeys.has(k))) inlineCount += 1; }
+  N.push(inlineCount);
+  for (let i = 0; i < bagKeys.length; i += 1) {
+    const k = bagKeys[i];
+    if (bootKeys && bootKeys.has(k)) continue;
+    P.push((k).length, (k));
+    pushNsVal(P, bag[k]);
   }
-  inlineKey = inlineCount + '{' + inlineBody + '}';
 
-  // node.baseStyle（伪盒 syncPseudo 产物或自定义 baseStyle）：按内容入键而非对象引用（syncPseudo 每次换新对象）
-  let basePart = '0;';
-  if (node.baseStyle && typeof node.baseStyle === 'object') {
-    let bCount = 0;
-    let bBody = '';
-    for (const k of Object.keys(node.baseStyle)) {
-      bCount += 1;
-      bBody += computedKeyPart(k) + computedValueKey(node.baseStyle[k]);
-    }
-    basePart = bCount + '{' + bBody + '}';
+  const base = node.baseStyle;
+  const hasBase = !!(base && typeof base === 'object');
+  const baseKeys = hasBase ? Object.keys(base) : [];
+  N.push(baseKeys.length);
+  for (let i = 0; i < baseKeys.length; i += 1) {
+    const k = baseKeys[i];
+    P.push((k).length, (k));
+    pushNsVal(P, base[k]);
   }
-  return selectorKey + 's' + (node._pseudo ? String(node._pseudo) : '') + ';' + inlineKey + 'b' + basePart;
 }
 
 function copySnapshotValue(v, depth) {
@@ -4035,7 +4167,6 @@ function freezeSnapshotTree(v) {
   for (const k of Object.keys(v)) freezeSnapshotTree(v[k]);
 }
 
-// 从基线级联产物构造「纯数据深拷贝 + 深冻结」快照：绝不 freeze rule.style/inline/parent._vars 原引用。
 function buildFrozenComputedSnapshot(computed) {
   const snapshot = {};
   for (const key of Object.keys(computed)) {
@@ -4063,6 +4194,28 @@ function buildFrozenComputedSnapshot(computed) {
   return snapshot;
 }
 
+// 64KB 双 bit Bloom：返回 true=指纹此前已见过（允许本次写快照）；false=首次见（已记录两位，本次跳过写快照）
+function bloomCheckAndMark(fp1, fp2) {
+  const bloom = admissionBloom;
+  const b1 = fp1 >>> 0, b2 = fp2 >>> 0;
+  const i1 = b1 & ADMISSION_BLOOM_BIT_MASK;
+  const i2 = b2 & ADMISSION_BLOOM_BIT_MASK;
+  const byte1 = i1 >>> 3, mask1 = 1 << (i1 & 7);
+  const byte2 = i2 >>> 3, mask2 = 1 << (i2 & 7);
+  const seen = ((bloom[byte1] & mask1) !== 0) && ((bloom[byte2] & mask2) !== 0);
+  if (!seen) {
+    bloom[byte1] |= mask1;
+    bloom[byte2] |= mask2;
+    admissionBloomInserts += 1;
+    // 定期清零维持低假阳性率；清零只可能让部分二见键再被当首见跳过一次写，绝不产生错误命中
+    if (admissionBloomInserts >= ADMISSION_BLOOM_RESET_INSERTS) {
+      bloom.fill(0);
+      admissionBloomInserts = 0;
+    }
+  }
+  return seen;
+}
+
 function resolveComputedStyleViaContentCache(node, rules, variables) {
   const stats = computedCacheStatsInternal();
   const env = computedEnvFlags();
@@ -4071,47 +4224,72 @@ function resolveComputedStyleViaContentCache(node, rules, variables) {
     return resolveComputedStyleBase(node, rules, variables);
   }
   if (!computedSnapshotCache) computedSnapshotCache = new Map();
+  if (!admissionBloom) admissionBloom = new Uint8Array(ADMISSION_BLOOM_BYTES);
   const cache = computedSnapshotCache;
 
-  // 先确保父链 _computed 已解析（与基线 3426-3427 完全一致），供父继承与父 _vars 入键
+  // 先确保父链 _computed 已解析（与基线一致），供父继承/父 _vars id 入键
   const parent = node.parentElement;
   const parentComputed = parent ? (parent._computed || resolveComputedStyle(parent, rules, variables)) : null;
 
   const tk0 = performance.now();
-  const selectorKey = computedSelectorKeyOf(node, env);
-  const ctxH = computedCtxHashesOf(node, env);
-  const ownKey = computedOwnKeyOf(node, env, selectorKey);
-  const rootPx = rootFontSizeOf(node);
-  const parentFontPx = parent ? resolvedFontPxOf(parent) : 16;
-  const envKey = computedEnvKeyString(rootPx, parentFontPx);
-  const parentSummary = computedParentSummaryPart(parentComputed);
-  const key = ctxH.h1.toString(36) + '.' + ctxH.h2.toString(36)
-    + '|' + parentSummary
-    + '|' + envKey + '|' + ownKey;
+  const flags = computedCandidateFlags(node, env);
+  computedCtxHashesOf(node, env, flags);
+  const ctxH1 = CTX_OUT.h1, ctxH2 = CTX_OUT.h2;
+  const rootPx = cachedRootPxOf(node);
+  const parentFontPx = parent ? cachedParentFontPxOf(parent) : 16;
+  const envStr = computedEnvKeyStr(rootPx, parentFontPx);
+  const ps = computedParentSummary4(parentComputed);
+
+  const N = NUM_PARTS;
+  const P = KEY_PARTS;
+  N.length = 0;
+  P.length = 0;
+  N.push(ctxH1, ctxH2, ps.hA, ps.hB, ps.vA, ps.vB);
+  P.push(0, 0); // 预留 (headerStr.length, headerStr) 头槽位
+  pushNs(P, envStr); // envStr 以 netstring 写入 P，紧邻其后就是 selfPush 字符串区
+  computedSelfPush(node, env, flags, P, N); // N 追加 mask + 结构数字 + inlineCount/baseCount；P 追加 netstring 字符串
+  const headerStr = N.join(','); // N 仅含整数（由 ',' 分隔），作 netstring 首段时以长度前缀界定，100% 无歧义
+  P[0] = headerStr.length;
+  P[1] = headerStr;
+  const key = P.join(''); // P 严格为 [len, str, len, str, ...]，一次 C++ join 成扁平串
+  // 从完整精确 key 派生两个 32 位指纹给 Bloom（仅准入用；全串 FNV 保证低假阳性率）
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < key.length; i += 1) h1 = Math.imul(h1 ^ key.charCodeAt(i), 0x01000193) >>> 0;
+  let h2 = Math.imul(h1 ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+  h2 ^= h2 >>> 15;
   const cachedHit = cache.get(key);
   const tk1 = performance.now();
   stats.keyMs += tk1 - tk0;
 
   if (cachedHit !== undefined) {
     const snapshot = cachedHit;
-    // 真 LRU：命中后移到 Map 尾部
     cache.delete(key);
     cache.set(key, snapshot);
     node._computed = snapshot;
     node._computedStale = null;
     node._computedTouched = true;
-    // 与基线每次级联重算一致地同步节点 CSS 动画列表（内部签名未变时 O(1) 早退）
     syncCssAnimations(node, snapshot);
     stats.hits += 1;
     stats.sharedAssignments += 1;
-    stats.size = cache.size;
     return snapshot;
   }
 
+  // miss：查「首见指纹」准入。首见只记 Bloom 指纹，直接返回基线未冻结原结果，跳过深拷贝/深冻结/写 LRU！
+  stats.misses += 1;
+  const seenBefore = bloomCheckAndMark(h1, h2);
+  if (!seenBefore) {
+    stats.admissionSkipped += 1;
+    const tc0 = performance.now();
+    const firstResult = resolveComputedStyleBase(node, rules, variables);
+    stats.computeMs += performance.now() - tc0;
+    stats.computeCount += 1;
+    return firstResult;
+  }
+
+  // 第二次见到（或 Bloom 假阳性保守放行）：正常算基线级联后构造深拷贝深冻结快照写入 LRU
   const tc0 = performance.now();
   const computed = resolveComputedStyleBase(node, rules, variables);
-  const tc1 = performance.now();
-  stats.computeMs += tc1 - tc0;
+  stats.computeMs += performance.now() - tc0;
   stats.computeCount += 1;
   const snapshot = buildFrozenComputedSnapshot(computed);
   if (snapshot) {
@@ -4122,13 +4300,10 @@ function resolveComputedStyleViaContentCache(node, rules, variables) {
     node._computed = snapshot;
     node._computedStale = null;
     node._computedTouched = true;
-    stats.misses += 1;
-    stats.size = cache.size;
+    stats.snapshotWrites += 1;
     return snapshot;
   }
-  // 遇到非纯数据嵌套对象（非 plain object / array）时保守放弃该条目缓存，保留基线结果
   stats.uncachedUnsupported += 1;
-  stats.misses += 1;
   return computed;
 }
 
