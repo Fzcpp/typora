@@ -52,6 +52,7 @@ let TREE_MUTATION_FRAME = 0;
 let TREE_MUTATION_OVERFLOW = false;
 let TREE_MUTATION_METRICS_REV = 0;
 let TREE_MUTATION_VIEWPORT_GEN = 0;
+let TREE_MUTATION_SUSPEND = 0;
 const TREE_MUTATION_F32 = new Float32Array(1);
 const TREE_MUTATION_U32 = new Uint32Array(TREE_MUTATION_F32.buffer);
 function treeMutationBitsOfF32(value) {
@@ -61,6 +62,21 @@ function treeMutationBitsOfF32(value) {
 }
 function treeMutationDisabled() {
   return globalThis.__typoraDisableTreeMutationObserver === true;
+}
+function observerOverflowFixDisabled() {
+  return globalThis.__typoraDisableObserverOverflowFix === true;
+}
+function treeMutationRefConnectedToDocument(ref) {
+  let top = ref || null;
+  let guard = 0;
+  while (top && top.parentElement && guard++ < 100000) top = top.parentElement;
+  return !!(top && top._ownerDocument);
+}
+function treeMutationRecordDetached(record) {
+  for (const ref of [record.node, record.parent, record.child]) {
+    if (ref && treeMutationRefConnectedToDocument(ref)) return false;
+  }
+  return true;
 }
 function topTreeRootOf(node) {
   let top = node || null;
@@ -73,6 +89,7 @@ function recordInternalField(record, name, value) {
 }
 function pushTreeMutation(kind, node, details = {}) {
   if (treeMutationDisabled()) return null;
+  if (TREE_MUTATION_SUSPEND > 0) return null;
   const kindCode = TREE_MUTATION_KIND_CODE[kind];
   if (!kindCode) return null;
   if (TREE_MUTATION_OVERFLOW || TREE_MUTATION_RECORDS.length >= TREE_MUTATION_LIMIT) {
@@ -316,6 +333,10 @@ export function takeInvalidations(root = null) {
     // upcoming Structure insert rebuilds their full state, so stale records
     // can be dropped instead of leaking into another tree batch.
     if (record.topAtRecord == null) continue;
+    // 观察器溢出修复：已脱离文档的子树/离屏节点（以及被整批重渲染丢弃的临时
+    // 节点）不会再由当前根消费，继续留在缓冲会跨帧累积直至 4096 溢出。
+    // 关闭回退开关时保持旧行为（仅丢弃 topAtRecord == null）。
+    if (!observerOverflowFixDisabled() && treeMutationRecordDetached(record)) continue;
     remaining.push(record);
   }
   TREE_MUTATION_RECORDS.length = 0;
@@ -3988,8 +4009,30 @@ export class UINode {
 
   get innerHTML() { return this.textContent; }
   set innerHTML(html) {
-    this.textContent = '';
-    for (const node of parseFragment(html)) this.appendChild(node);
+    if (observerOverflowFixDisabled() || treeMutationDisabled()) {
+      this.textContent = '';
+      for (const node of parseFragment(html)) this.appendChild(node);
+      return;
+    }
+    // 观察器溢出修复：整段 innerHTML 重建先暂停细粒度记录，避免临时片段节点/
+    // 中间重渲染把记录缓冲灌满；只保留旧顶层子节点 remove、目标重建与文本记录，
+    // 由 v2 后端按结构父节点深建新子树（几何口径不变）。
+    const previous = [];
+    for (const child of this._children) {
+      if (child.nodeType !== 3) previous.push(child);
+    }
+    TREE_MUTATION_SUSPEND += 1;
+    try {
+      this.textContent = '';
+      for (const node of parseFragment(html)) this.appendChild(node);
+    } finally {
+      TREE_MUTATION_SUSPEND -= 1;
+    }
+    for (const child of previous) {
+      pushTreeMutation('structure', this, { parent: this, child, op: 'remove' });
+    }
+    pushTreeMutation('structure', this, { parent: this, child: null, op: 'rebuild' });
+    pushTreeMutation('text', this, { scope: 'self' });
   }
 
   get innerText() { return this.textContent; }
