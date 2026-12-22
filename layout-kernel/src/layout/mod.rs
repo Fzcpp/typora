@@ -71,6 +71,7 @@ mod table;
 mod text;
 
 pub use cache::{CachedSubtree, LayoutCache};
+pub(crate) use cache::{CacheScratch, WASM_BODY10_FAST};
 pub(crate) use cache::TemplateMode;
 pub use compiled_style::CompiledStyle;
 pub(crate) use compiled_style::StyleRaw;

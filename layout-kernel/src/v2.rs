@@ -45,8 +45,8 @@ use serde_json::Value;
 
 use crate::input::{FirstLineText, FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport};
 use crate::layout::{
-    run_layout_source, style_field_index, style_field_key, CachedSubtree, CompiledStyle, LayoutCache,
-    LayoutSource, StyleRaw, TemplateMode, STYLE_FIELD_COUNT,
+    run_layout_source, style_field_index, style_field_key, CachedSubtree, CacheScratch, CompiledStyle, LayoutCache,
+    LayoutSource, StyleRaw, TemplateMode, WASM_BODY10_FAST, STYLE_FIELD_COUNT,
 };
 use crate::v2_template;
 
@@ -174,6 +174,8 @@ struct V2Session {
     /// 本帧仅需进入稀疏输出候选、但不强制缓存失效的槽位（display:none 切换的后代）。
     force_output: HashSet<usize>,
     subtree_cache: HashMap<usize, Vec<CachedSubtree>>,
+    /// WasmBody10：布局缓存跨帧复用缓冲（仅 WASM_BODY10_FAST 使用）。
+    cache_scratch: CacheScratch,
     last_viewport: Option<Viewport3>,
     /// Step2c：本 tree_key 会话的 warm/live 模式（首次帧定 mode；混用 protocol_error）。
     warm: Option<bool>,
@@ -1081,7 +1083,11 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
         .filter(|slot| session.slots.get(**slot).and_then(|entry| entry.as_ref()).is_some())
         .count().min(u32::MAX as usize) as u32;
     let before_template = v2_template::stats();
-    let mut cache = LayoutCache::new(dirty, std::mem::take(&mut session.subtree_cache));
+    let mut cache = LayoutCache::new_with_scratch(
+        dirty,
+        std::mem::take(&mut session.subtree_cache),
+        std::mem::take(&mut session.cache_scratch),
+    );
     let template_mode = if session.warm == Some(true) {
         TemplateMode::Warm(session.marks.clone())
     } else {
@@ -1089,7 +1095,7 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
     };
     cache.configure_template(template_mode, disable_template);
     let layout_viewport = Viewport { width: viewport.width, height: viewport.height };
-    let (out_boxes, cache_out) = {
+    let (mut out_boxes, cache_out) = {
         let source = V2Source {
             slots: &session.slots,
             texts: &session.texts,
@@ -1105,10 +1111,11 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
     let template_misses = after_template.misses.saturating_sub(before_template.misses).min(u32::MAX as u64) as u32;
     let template_entries = after_template.entries.min(u32::MAX as usize) as u32;
     let template_bytes = after_template.bytes.min(u32::MAX as usize) as u32;
-    let (entries, cache_hits, cache_misses, reflow_nodes, touched, mut dirty_slots) = cache_out
+    let (entries, cache_hits, cache_misses, reflow_nodes, touched, mut dirty_slots, cache_scratch) = cache_out
         .expect("cached layout returns cache")
-        .into_parts();
+        .into_parts_with_scratch();
     session.subtree_cache = entries;
+    session.cache_scratch = cache_scratch;
     let mut boxes: Vec<OutBox> = Vec::new();
     let mut lines_out: Vec<OutLine> = Vec::new();
     let mut removed_ids: Vec<u32> = Vec::new();
@@ -1140,7 +1147,7 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
             );
             slots_vec.extend(dirty_slots.iter().copied());
             slots_vec.extend(forced_output.drain());
-            slots_vec.extend(touched.into_iter());
+            slots_vec.extend(touched.iter().copied());
             slots_vec.sort_unstable();
             slots_vec.dedup();
             ordered = slots_vec;
@@ -1180,6 +1187,15 @@ fn produce_output(session: &mut V2Session, viewport: &Viewport3, full_snapshot: 
         // W3：清空后回填 session.dirty，保留 HashSet 容量供下一帧失效传播复用。
         dirty_slots.clear();
         session.dirty = dirty_slots;
+    }
+    if WASM_BODY10_FAST {
+        session.cache_scratch.put_touched(touched);
+        for slot in out_boxes.iter_mut() {
+            if let Some(record) = slot.as_mut() {
+                let lines = std::mem::take(&mut record.lines);
+                session.cache_scratch.recycle_output_lines(lines);
+            }
+        }
     }
     session.last_viewport = Some(*viewport);
     Ok(OutputData {
@@ -1482,6 +1498,7 @@ fn build_session_from_full(prev: Option<&V2Session>, r: &mut Reader, warm: bool,
         dirty: HashSet::new(),
         force_output: HashSet::new(),
         subtree_cache: HashMap::new(),
+        cache_scratch: CacheScratch::default(),
         last_viewport: None,
         warm: Some(warm),
         marks,
