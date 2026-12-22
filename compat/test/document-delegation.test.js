@@ -437,3 +437,34 @@ test('#189 DOMContentLoaded document 层 stopPropagation 阻断 window，回退�
     delete globalThis.__typoraDisableLateDomContentLoaded;
   }
 });
+test('#188 document 级查询包含 documentElement 自身与后代，元素级 querySelector 保持不含自身语义', () => {
+  const { dom } = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+  const doc = dom.document;
+  const de = doc.documentElement;
+  de.classList.add('probe-root');
+  assert.equal(doc.querySelector('.probe-root'), de, 'document.querySelector 命中 html 自身');
+  assert.equal(doc.querySelector('html.probe-root'), de, '复合选择器命中 html 自身');
+  assert.equal(doc.querySelectorAll('.probe-root').length, 1);
+  assert.equal(doc.querySelectorAll('.probe-root')[0], de);
+  assert.equal(doc.getElementsByClassName('probe-root').length, 1);
+  assert.equal(de.matches('.probe-root'), true, 'matches 对照保持 true');
+  assert.equal(de.querySelector('.probe-root'), null, '元素级 querySelector 不含自身');
+  assert.equal(de.querySelectorAll('.probe-root').length, 0, '元素级 querySelectorAll 不含自身');
+  assert.equal(doc.querySelector('body'), dom.document.body, '文档级查询按原生口径含 body 自身');
+  assert.equal(doc.getElementsByTagName('body').length, 1);
+  assert.ok(doc.querySelector('#host'), '既有后代查询保持命中');
+
+  globalThis.__typoraDisableDocumentRootSelfQuery = true;
+  try {
+    const oldBoot = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+    const oldDoc = oldBoot.dom.document;
+    oldDoc.documentElement.classList.add('probe-root');
+    assert.equal(oldDoc.querySelector('.probe-root'), null);
+    assert.equal(oldDoc.querySelectorAll('.probe-root').length, 0);
+    assert.equal(oldDoc.getElementsByClassName('probe-root').length, 0);
+    assert.equal(oldDoc.documentElement.matches('.probe-root'), true);
+    assert.ok(oldDoc.querySelector('#host'), '回退后后代查询保持');
+  } finally {
+    delete globalThis.__typoraDisableDocumentRootSelfQuery;
+  }
+});

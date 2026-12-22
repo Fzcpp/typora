@@ -706,6 +706,26 @@ export function installDomShim(platform, root, options = {}) {
     return elementFromPointHook(root, px, py);
   };
 
+  // compat #188：文档级查询作用域含 documentElement 自身 + 其全部后代（含 body）；
+  // 元素级 querySelector/querySelectorAll 仍走 UINode 原语义（只查后代、不含自身）。
+  // 默认开；__typoraDisableDocumentRootSelfQuery=true 恢复旧行为（全委托 root=body）。
+  const documentQuerySelector = (selector) => {
+    if (globalThis.__typoraDisableDocumentRootSelfQuery === true) return root.querySelector(selector);
+    const docEl = documentObject.documentElement;
+    if (docEl && docEl.matches(selector)) return docEl;
+    return docEl ? docEl.querySelector(selector) : root.querySelector(selector);
+  };
+  const documentQuerySelectorAll = (selector) => {
+    if (globalThis.__typoraDisableDocumentRootSelfQuery === true) return root.querySelectorAll(selector);
+    const docEl = documentObject.documentElement;
+    if (!docEl) return root.querySelectorAll(selector);
+    const found = [];
+    if (docEl.matches(selector)) found.push(docEl);
+    const rest = docEl.querySelectorAll(selector);
+    for (let i = 0; i < rest.length; i += 1) found.push(rest[i]);
+    return found;
+  };
+
   const documentObject = {
     body: root,
     documentElement: new UINode('html'),
@@ -754,11 +774,11 @@ export function installDomShim(platform, root, options = {}) {
       node.textContent = text;
       return node;
     },
-    getElementById(id) { return root.querySelector('#' + String(id)); },
+    getElementById(id) { return documentQuerySelector('#' + String(id)); },
     getElementsByClassName(name) {
-      return root.querySelectorAll('.' + String(name).trim().split(/\s+/).join('.'));
+      return documentQuerySelectorAll('.' + String(name).trim().split(/\s+/).join('.'));
     },
-    getElementsByTagName(tag) { return root.querySelectorAll(String(tag)); },
+    getElementsByTagName(tag) { return documentQuerySelectorAll(String(tag)); },
     contains(node) {
       if (node == null) return false;
       if (node === documentObject || node === documentValue) return true;
@@ -772,8 +792,8 @@ export function installDomShim(platform, root, options = {}) {
       }
       return elementFromPointImpl;
     },
-    querySelector(selector) { return root.querySelector(selector); },
-    querySelectorAll(selector) { return root.querySelectorAll(selector); },
+    querySelector(selector) { return documentQuerySelector(selector); },
+    querySelectorAll(selector) { return documentQuerySelectorAll(selector); },
     hasFocus() { return typeof platform.hasFocus === 'function' ? !!platform.hasFocus() : true; },
     get activeElement() { return activeElement; },
     set activeElement(node) { activeElement = node; },
