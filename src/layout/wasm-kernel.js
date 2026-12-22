@@ -3567,17 +3567,32 @@ function writeHeader(w, kind, flags, frameId, viewport, treeKey) {
   w.str(treeKey);
 }
 
+function resolveViewportDpr(source) {
+  const raw = source.dpr != null ? source.dpr : (source.pixelRatio != null ? source.pixelRatio : null);
+  if (raw != null) {
+    const explicit = Number(raw);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  }
+  try {
+    const globalDpr = Number(globalThis.devicePixelRatio);
+    if (Number.isFinite(globalDpr) && globalDpr > 0) return globalDpr;
+  } catch { /* 无全局 DPR 时按 1 */ }
+  return 1;
+}
+
 function normalizeViewport(viewport) {
   const source = viewport || {};
   const width = f32Of(source.width);
   const height = f32Of(source.height);
-  const dpr = source.dpr == null ? 1 : f32Of(source.dpr);
+  const dpr = f32Of(resolveViewportDpr(source));
   return { width, height, dpr };
 }
 
 function sameViewport(a, b) {
   if (!a || !b) return false;
-  return a.width === b.width && a.height === b.height;
+  const aDpr = a.dpr == null ? 1 : a.dpr;
+  const bDpr = b.dpr == null ? 1 : b.dpr;
+  return a.width === b.width && a.height === b.height && aDpr === bDpr;
 }
 
 function isInSubtree(path, root) {
@@ -5005,7 +5020,7 @@ export function createWasmKernel(api, options = {}) {
     tree.meta = built.meta;
     tree.sentStyles = built.sentStyles;
     tree.sentTexts = built.sentTexts;
-    tree.lastViewport = { width: viewport.width, height: viewport.height };
+    tree.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
     tree.initialized = true;
     if (activeOpsPrepFlags !== null && activeOpsPrepFlags.eventFastPath) tree.lastMetricsRev = currentMetricsRev();
   }
@@ -5620,7 +5635,7 @@ export function createWasmKernel(api, options = {}) {
       oldMeta.textCacheInline = node.inline;
       oldMeta.textCacheTextMetrics = node.textMetrics;
       oldMeta.textCacheFontMetrics = node.fontMetrics;
-      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
       tree.initialized = true;
       tree.lastMetricsRev = defaultMetricsRev;
       if (detail) {
@@ -5652,7 +5667,7 @@ export function createWasmKernel(api, options = {}) {
       oldMeta.textCacheTextMetrics = node.textMetrics;
       oldMeta.textCacheFontMetrics = node.fontMetrics;
       if (needUpsert) tree.sentTexts.add(textId);
-      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
       tree.initialized = true;
       tree.lastMetricsRev = defaultMetricsRev;
       if (detail) {
@@ -6352,7 +6367,7 @@ export function createWasmKernel(api, options = {}) {
     // 不调用 kernel_step，clean/空 op 帧严格 0 内核调用。
     if (ops.length === 0) {
       prep.commit();
-      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
       tree.initialized = true;
       if (frameMetricsRev !== undefined && activeOpsPrepFlags !== null && activeOpsPrepFlags.eventFastPath) tree.lastMetricsRev = frameMetricsRev;
       return decodedToResponseTimed(tree, { status: 0, flags: 0, boxes: [], lines: [], removedIds: [] }, detail);
@@ -6426,7 +6441,7 @@ export function createWasmKernel(api, options = {}) {
       commitFull(tree, result.built, viewport);
     } else {
       prep.commit();
-      tree.lastViewport = { width: viewport.width, height: viewport.height };
+      tree.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
       tree.initialized = true;
       if (frameMetricsRev !== undefined && activeOpsPrepFlags !== null && activeOpsPrepFlags.eventFastPath) tree.lastMetricsRev = frameMetricsRev;
     }
