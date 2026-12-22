@@ -297,3 +297,192 @@ test("B5c 切口 B 安全边界：未 capture 消费 endLayer 返回纹理、或
   renderer.endLayer();
   assert.equal(gl.__state.blits - b0, 1, "captureLayer 之后又有新绘制，endLayer 必须重新 resolve");
 });
+
+// ---- B5a：beginRunLayer 区域尺寸离屏目标、视口映射与池防泄漏 ----
+function createTrackedRunGl({ width = 120, height = 80, samples = 4 } = {}) {
+  let seq = 0x5000;
+  const state = {
+    read: null, draw: null, framebuffers: [], viewport: [], scissor: [], blits: [], copies: [], texImages: [], rbStorage: [], clears: []
+  };
+  const handles = {
+    texture: new Set(), framebuffer: new Set(), renderbuffer: new Set(),
+    created: { texture: 0, framebuffer: 0, renderbuffer: 0 },
+    deleted: { texture: 0, framebuffer: 0, renderbuffer: 0 }
+  };
+  const base = {
+    SRC_ALPHA: 0x0302, ONE: 1, ONE_MINUS_SRC_ALPHA: 0x0303, ZERO: 0,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d, SAMPLES: 0x80a9, MAX_SAMPLES: 0x8d57, MAX_TEXTURE_SIZE: 0x0d33,
+    drawingBufferWidth: width, drawingBufferHeight: height,
+    __state: state, __handles: handles
+  };
+  const target = new Proxy(base, {
+    get(obj, prop) {
+      if (prop in obj) return obj[prop];
+      if (typeof prop === "string" && /^[A-Z][A-Z0-9_]*$/.test(prop)) { seq += 1; obj[prop] = seq; return obj[prop]; }
+      if (prop === "createTexture" || prop === "createRenderbuffer" || prop === "createFramebuffer") {
+        const kind = prop === "createTexture" ? "texture" : (prop === "createRenderbuffer" ? "renderbuffer" : "framebuffer");
+        obj[prop] = () => { handles.created[kind] += 1; const h = { kind, id: ++seq }; handles[kind].add(h); return h; };
+        return obj[prop];
+      }
+      if (prop === "deleteTexture" || prop === "deleteRenderbuffer" || prop === "deleteFramebuffer") {
+        const kind = prop === "deleteTexture" ? "texture" : (prop === "deleteRenderbuffer" ? "renderbuffer" : "framebuffer");
+        obj[prop] = (h) => {
+          if (!h) return;
+          handles.deleted[kind] += 1;
+          if (!handles[kind].has(h)) throw new Error("double/unknown delete of " + kind + " " + h.id);
+          handles[kind].delete(h);
+        };
+        return obj[prop];
+      }
+      if (prop === "bindFramebuffer") {
+        obj[prop] = (kind, fb) => {
+          if (kind === obj.FRAMEBUFFER) { state.read = fb; state.draw = fb; }
+          else if (kind === obj.READ_FRAMEBUFFER) state.read = fb;
+          else if (kind === obj.DRAW_FRAMEBUFFER) state.draw = fb;
+          state.framebuffers.push([kind, fb]);
+        };
+        return obj[prop];
+      }
+      if (prop === "viewport") { obj[prop] = (x, y, w, h) => { state.viewport.push([x, y, w, h]); }; return obj[prop]; }
+      if (prop === "scissor") { obj[prop] = (x, y, w, h) => { state.scissor.push([x, y, w, h]); }; return obj[prop]; }
+      if (prop === "blitFramebuffer") { obj[prop] = (...args) => { state.blits.push(args); }; return obj[prop]; }
+      if (prop === "copyTexSubImage2D") { obj[prop] = (...args) => { state.copies.push(args); }; return obj[prop]; }
+      if (prop === "texImage2D") { obj[prop] = (...args) => { if (typeof args[3] === "number") state.texImages.push([args[3], args[4]]); }; return obj[prop]; }
+      if (prop === "renderbufferStorage" || prop === "renderbufferStorageMultisample") {
+        obj[prop] = (...args) => { state.rbStorage.push(args.slice(-2)); };
+        return obj[prop];
+      }
+      if (prop === "getParameter") {
+        obj[prop] = (pname) => {
+          if (pname === obj.MAX_COMBINED_TEXTURE_IMAGE_UNITS) return 16;
+          if (pname === obj.SAMPLES || pname === obj.MAX_SAMPLES) return samples;
+          if (pname === obj.MAX_TEXTURE_SIZE) return 4096;
+          if (pname === obj.SCISSOR_BOX) return [0, 0, width, height];
+          return 1;
+        };
+        return obj[prop];
+      }
+      if (prop === "checkFramebufferStatus") { obj[prop] = () => obj.FRAMEBUFFER_COMPLETE; return obj[prop]; }
+      if (prop === "getShaderParameter" || prop === "getProgramParameter") { obj[prop] = () => true; return obj[prop]; }
+      if (prop === "getContextAttributes") { obj[prop] = () => ({ alpha: true, antialias: true, depth: true, stencil: true }); return obj[prop]; }
+      if (prop === "isContextLost") { obj[prop] = () => false; return obj[prop]; }
+      if (prop === "getError") { obj[prop] = () => 0; return obj[prop]; }
+      if (typeof prop === "string") { obj[prop] = () => undefined; return obj[prop]; }
+      return undefined;
+    }
+  });
+  return target;
+}
+
+test("B5a beginRunLayer：按区域 32px 桶分配小目标、负偏移 viewport、桶尺寸 resolve 与 (0,0) 拷贝", () => {
+  const gl = createTrackedRunGl({ width: 120, height: 80, samples: 4 });
+  const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+  renderer.clear([0, 0, 0, 1]);
+  gl.__state.viewport.length = 0;
+
+  const region = [20, 10, 50, 30]; // 50x30 → 32px 桶 64x32
+  renderer.beginRunLayer(region, 0);
+  const pool = renderer.runLayerPoolInfo();
+  assert.deepEqual(pool, [{ key: "0:64x32", tw: 64, th: 32, msaa: true }], "run 池目标尺寸为 64x32 而不是全屏 120x80");
+  assert.deepEqual(gl.__state.viewport[gl.__state.viewport.length - 1], [-20, (10 + 30 - 80), 120, 80], "viewport 映射页 (20, 10) 到 FBO 左上");
+
+  // 段内画普通盒子：图元必须画到 run 层 FBO（layerTarget.framebuffer）且保持偏移 viewport。
+  const drawsBefore = gl.__state.draw.length;
+  void drawsBefore;
+  renderer.setClip([{ rect: [20, 10, 50, 30], style: { borderRadius: "0" } }]);
+  renderer.draw([22, 12, 30, 20], { backgroundColor: "rgb(200, 30, 40)", borderRadius: "0" }, null, null, IDENTITY, null, { groupChain: [], skipOwnOpacity: true });
+  assert.deepEqual(gl.__state.viewport[gl.__state.viewport.length - 1], [-20, -40, 120, 80], "draw 内部 bindDrawTarget 仍保持 run 偏移 viewport");
+
+  const blitsBeforeCap = gl.__state.blits.length;
+  const tex = renderer.captureLayer([20, 10, 50, 30]);
+  assert.ok(tex && tex.__w === 50 && tex.__h === 30, "captureLayer 返回 50x30 段纹理");
+  const capBlit = gl.__state.blits[blitsBeforeCap];
+  assert.ok(capBlit, "captureLayer 前触发了 MSAA resolve");
+  assert.deepEqual(capBlit.slice(0, 8), [0, 0, 64, 32, 0, 0, 64, 32], "MSAA resolve 只 blit 64x32 桶尺寸而非全屏 120x80");
+  const lastCopy = gl.__state.copies[gl.__state.copies.length - 1];
+  assert.deepEqual(lastCopy.slice(4, 8), [0, 0, 50, 30], "copyTexSubImage2D 从目标局部 (0,0) 拷出 50x30");
+
+  renderer.endLayer();
+  assert.deepEqual(gl.__state.viewport[gl.__state.viewport.length - 1], [0, 0, 120, 80], "endLayer 恢复主目标 viewport");
+
+  // 同一桶尺寸再建：复用池目标不重分配；不同桶尺寸各占一桶互不销毁；超 8 桶 LRU 淘汰并完整释放。
+  const allocAp = { allocated: 0, disposed: 0 };
+  globalThis.__typoraRunLayerAllocProbe = allocAp;
+  try {
+    renderer.beginRunLayer([24, 12, 48, 28], 0); // 同样 64x32 桶
+    renderer.captureLayer([24, 12, 48, 28]);
+    renderer.endLayer();
+    assert.equal(allocAp.allocated || 0, 0, "同桶尺寸直接复用池目标");
+    assert.equal(allocAp.disposed || 0, 0);
+    renderer.beginRunLayer([0, 0, 90, 50], 0); // 90x50 → 96x64 桶
+    const pool2 = renderer.runLayerPoolInfo();
+    assert.equal(pool2.length, 2, "两个不同桶尺寸各保留一个池目标，避免交替构建反复重建");
+    assert.equal(allocAp.allocated, 1);
+    assert.equal(allocAp.disposed || 0, 0);
+    renderer.captureLayer([0, 0, 90, 50]);
+    renderer.endLayer();
+
+    // 再开 9 个不同桶尺寸触发 LRU 淘汰：池最多 8 个目标，被逐出目标句柄全部释放。
+    for (let i = 0; i < 10; i += 1) {
+      renderer.beginRunLayer([0, 0, 20 + i * 3, 20], i + 10);
+      renderer.captureLayer([0, 0, 20 + i * 3, 20]);
+      renderer.endLayer();
+    }
+    assert.ok(renderer.runLayerPoolInfo().length <= 8, "池目标总数受上限 8 约束");
+    assert.ok(allocAp.disposed > 0, "超上限时已触发淘汰释放");
+  } finally {
+    delete globalThis.__typoraRunLayerAllocProbe;
+  }
+});
+
+test("B5a run 离屏池高频尺寸变化零泄漏（纹理/FBO/renderbuffer 创建-销毁严格守恒），且默认 beginLayer 不受影响", () => {
+  const gl = createTrackedRunGl({ width: 120, height: 80, samples: 4 });
+  const renderer = createRectRenderer(gl, 120, 80, { directPresent: false });
+  renderer.clear([0, 0, 0, 1]);
+
+  const sizes = [
+    [4, 4, 30, 20], [8, 12, 90, 50], [10, 6, 28, 18], [0, 0, 118, 76], [20, 30, 40, 20], [2, 60, 60, 18]
+  ];
+  const countsBefore = { ...gl.__handles.created };
+  for (let round = 0; round < 20; round += 1) {
+    for (const [x, y, w, h] of sizes) {
+      renderer.beginRunLayer([x, y, w, h], 0);
+      renderer.setClip([{ rect: [x, y, w, h], style: {} }]);
+      renderer.draw([x + 1, y + 1, Math.max(2, w - 4), Math.max(2, h - 4)], { backgroundColor: "rgb(20, 30, 40)" }, null, null, IDENTITY, null, { groupChain: [], skipOwnOpacity: true });
+      const tex = renderer.captureLayer([x, y, w, h]);
+      renderer.endLayer();
+      renderer.drawLayer(tex, [x, y, w, h]);
+      renderer.deleteTexture(tex);
+    }
+  }
+  // runLayerPool 常驻 1 个当前桶目标：其句柄数（1 纹理 + 2 FBO + 2 renderbuffer）之外全部已回收。
+  const createdDelta = {
+    texture: gl.__handles.created.texture - countsBefore.texture,
+    framebuffer: gl.__handles.created.framebuffer - countsBefore.framebuffer,
+    renderbuffer: gl.__handles.created.renderbuffer - countsBefore.renderbuffer
+  };
+  const deletedDelta = {
+    texture: gl.__handles.deleted.texture,
+    framebuffer: gl.__handles.deleted.framebuffer,
+    renderbuffer: gl.__handles.deleted.renderbuffer
+  };
+  // 池内当前存活桶数（runLayerPoolInfo）对应每个目标 1 纹理 + 2 FBO + 2 renderbuffer；其余全部已删除。
+  const poolEntries = renderer.runLayerPoolInfo();
+  assert.ok(poolEntries.length > 0 && poolEntries.length <= 8, "池目标数在 1..8 之间，实际 " + poolEntries.length);
+  for (const kind of ["texture", "framebuffer", "renderbuffer"]) {
+    const residual = createdDelta[kind] - deletedDelta[kind];
+    const expectedPoolResidual = kind === "texture" ? poolEntries.length : poolEntries.length * 2;
+    assert.equal(residual, expectedPoolResidual, kind + " 除当前池内目标外全部已删除，无泄漏（residual=" + residual + ", pool=" + poolEntries.length + "）");
+  }
+
+  // 默认 beginLayer 仍是全屏 120x80 池与全屏坐标（验证 off 路径零改动）。
+  gl.__state.viewport.length = 0;
+  gl.__state.copies.length = 0;
+  renderer.beginLayer(0);
+  assert.deepEqual(gl.__state.viewport[gl.__state.viewport.length - 1], [0, 0, 120, 80]);
+  renderer.captureLayer([10, 12, 40, 20]);
+  const c = gl.__state.copies[gl.__state.copies.length - 1];
+  assert.deepEqual(c.slice(4, 8), [10, 80 - 32, 40, 20], "默认 captureLayer 仍从页坐标对应的全屏偏移拷贝");
+  renderer.endLayer();
+});
