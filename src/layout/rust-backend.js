@@ -428,7 +428,27 @@ const hasTransformContainingBlock = (style, node) => {
   return Boolean(raw);
 };
 
+// P0① DPR-only：请求 viewport 统一带 dpr。显式 viewport.dpr/pixelRatio 优先，
+// 否则退回 globalThis.devicePixelRatio（与 boot computeRenderScale 同源），最后 1。
+// 内核 writeHeader/note_viewport 以 (width,height,dpr) 三元组推进 viewport_gen，
+// DPR-only 变化必须产生新请求/新缓存键，而不是被当成同视口丢弃。
+export function normalizeRequestViewport(viewport) {
+  const source = viewport && typeof viewport === 'object' ? viewport : {};
+  const raw = source.dpr != null ? source.dpr : (source.pixelRatio != null ? source.pixelRatio : null);
+  let dpr = raw != null ? Number(raw) : NaN;
+  if (!(Number.isFinite(dpr) && dpr > 0)) {
+    dpr = 0;
+    try {
+      const globalDpr = Number(globalThis.devicePixelRatio);
+      if (Number.isFinite(globalDpr) && globalDpr > 0) dpr = globalDpr;
+    } catch { /* 无全局 DPR 时按 1 */ }
+    if (!(dpr > 0)) dpr = 1;
+  }
+  return { width: source.width, height: source.height, dpr };
+}
+
 export function buildRequest(root, viewport, options = {}) {
+  viewport = normalizeRequestViewport(viewport);
   const measure = options.measure || (() => null);
   // 生产路径上节点的 `style` 是 boot 期的基线包，真正的计算值（继承、运行时 class 变化）
   // 在布局样式里。注入 styleOf 让内核吃计算值；没注入时退回 node.style。
@@ -1225,7 +1245,7 @@ export function buildRequest(root, viewport, options = {}) {
     const initialParentPx = rootParentFontPx != null ? rootParentFontPx : rootFontPx;
     walk(root, initialPath, initialParentPx, rootOrderIndex, rootParentKey, null);
   }
-  return { viewport: { width: viewport.width, height: viewport.height }, nodes };
+  return { viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr }, nodes };
 }
 
 /** 把内核结果写回树：node.layout 是绘制端与几何 getter 认的形状。 */
@@ -1775,6 +1795,7 @@ export function createRustBackend(options = {}) {
     },
     compute(viewport, localOptions = {}) {
       if (!root) return false;
+      viewport = normalizeRequestViewport(viewport);
       const localRoot = localOptions && localOptions.localRoot ? localOptions.localRoot : null;
       const requestOptions = localRoot ? { ...options, localRoot } : options;
       const kernel = options.kernel;
@@ -1990,7 +2011,8 @@ export function createRustBackend(options = {}) {
             fullRemeasurePending = false;
             const viewportChanged = !obs.lastViewport
               || obs.lastViewport.width !== viewport.width
-              || obs.lastViewport.height !== viewport.height;
+              || obs.lastViewport.height !== viewport.height
+              || (obs.lastViewport.dpr == null ? 1 : obs.lastViewport.dpr) !== viewport.dpr;
             // C5：初始 Full 与 metricsRev/字体失效触发的同 tree_key/NodeId Full 重测共用此路（不发 Reset 帧）。
             if ((allowInitialFull && !obs.ready) || fullRemeasureNow) {
               const passBatch = textBatchActive() ? textBatchScheduler.createBatch() : null;
@@ -2000,7 +2022,7 @@ export function createRustBackend(options = {}) {
               const built = trace ? performance.now() : 0;
               const response = kernel.layout({
                 tree: state.tree,
-                viewport: { width: viewport.width, height: viewport.height },
+                viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
                 nodes: fullEntries,
               }, kernelDetail);
               const laid = trace ? performance.now() : 0;
@@ -2009,7 +2031,7 @@ export function createRustBackend(options = {}) {
               const applied = trace ? performance.now() : 0;
               replaceLiveEntries(fullEntries);
               obs.ready = true;
-              obs.lastViewport = { width: viewport.width, height: viewport.height };
+              obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
               const container = runAfterLayout(checkContainers);
               pushTrace({
                 prepMs: entriesBuilt - passStarted,
@@ -2037,7 +2059,7 @@ export function createRustBackend(options = {}) {
               const built = trace ? performance.now() : 0;
               const response = kernel.layoutDelta({
                 tree: state.tree,
-                viewport: { width: viewport.width, height: viewport.height },
+                viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
                 reset: true,
                 remove: [],
                 upsert: fullEntries,
@@ -2047,7 +2069,7 @@ export function createRustBackend(options = {}) {
               applyBoxes(root, response);
               const applied = trace ? performance.now() : 0;
               replaceLiveEntries(fullEntries);
-              obs.lastViewport = { width: viewport.width, height: viewport.height };
+              obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
               const container = runAfterLayout(checkContainers);
               pushTrace({
                 prepMs: entriesBuilt - passStarted,
@@ -2266,7 +2288,7 @@ export function createRustBackend(options = {}) {
             const built = trace ? performance.now() : 0;
             const response = kernel.layoutDelta({
               tree: state.tree,
-              viewport: { width: viewport.width, height: viewport.height },
+              viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
               reset: false,
               remove: removeList,
               upsert: entries,
@@ -2277,7 +2299,7 @@ export function createRustBackend(options = {}) {
             applyBoxes(root, response, { nodeByKey: obs.live });
             const applied = trace ? performance.now() : 0;
             for (const node of detachedTop) removeLiveSubtree(node);
-            obs.lastViewport = { width: viewport.width, height: viewport.height };
+            obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
             const container = runAfterLayout(checkContainers);
             pushTrace({
               prepMs: entriesBuilt - passStarted,

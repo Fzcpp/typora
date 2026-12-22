@@ -24,16 +24,41 @@ export function f32BitsOf(value) {
   return U32[0] >>> 0;
 }
 
-/** 当前视口 f32 bits 对（规范字符串 "wbits:hbits"）。 */
+// P0① DPR-only：DPR 纳入 canonical viewport bits。缺省 dpr 与内核
+// writeHeader/normalizeViewport 同源：显式 dpr/pixelRatio 优先，否则退回
+// globalThis.devicePixelRatio，最后 1（Node/单测无全局时为 1，旧字节不变）。
+export function viewportDprOf(viewport) {
+  const source = viewport && typeof viewport === "object" ? viewport : {};
+  const raw = source.dpr != null ? source.dpr : (source.pixelRatio != null ? source.pixelRatio : null);
+  if (raw != null) {
+    const explicit = Number(raw);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  }
+  try {
+    const globalDpr = Number(globalThis.devicePixelRatio);
+    if (Number.isFinite(globalDpr) && globalDpr > 0) return globalDpr;
+  } catch { /* 无全局 DPR 时按 1 */ }
+  return 1;
+}
+
+/** 当前视口 f32 bits 三元组（规范字符串 "wbits:hbits:dprbits"）。 */
 export function viewportBitsOf(viewport) {
   const source = viewport || {};
-  return f32BitsOf(source.width) + ":" + f32BitsOf(source.height);
+  return f32BitsOf(source.width) + ":" + f32BitsOf(source.height) + ":" + f32BitsOf(viewportDprOf(source));
 }
 
 function normalizeViewportBits(bits) {
-  if (Array.isArray(bits) && bits.length >= 2) return (Number(bits[0]) >>> 0) + ":" + (Number(bits[1]) >>> 0);
+  if (Array.isArray(bits) && bits.length >= 2) {
+    const dprBits = bits.length >= 3 ? (Number(bits[2]) >>> 0) : f32BitsOf(1);
+    return (Number(bits[0]) >>> 0) + ":" + (Number(bits[1]) >>> 0) + ":" + dprBits;
+  }
   if (bits && typeof bits === "object" && bits.width != null && bits.height != null) return viewportBitsOf(bits);
-  if (typeof bits === "string") return bits;
+  if (typeof bits === "string") {
+    // 旧版两位串按 dpr=1 归一，避免新旧键混用。
+    const legacy = /^(\d+):(\d+)$/.exec(bits);
+    if (legacy) return legacy[1] + ":" + legacy[2] + ":" + f32BitsOf(1);
+    return bits;
+  }
   return "";
 }
 
