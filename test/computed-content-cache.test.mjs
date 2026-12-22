@@ -167,16 +167,15 @@ test('CCC 01：开关默认 off——不创建缓存、不 freeze _computed、�
   const onA = el('div', 'slot-card', el('div', 'deck', el('div', 'div')));
   const onB = el('div', 'slot-card');
   onA.parentElement.appendChild(onB);
-  // v2 契约更新：首见不写快照不冻结，二见写快照，三见/后续同键节点命中共享
-  const a1 = T.resolveComputedStyle(onA, currentRulesRef);
-  assert.equal(Object.isFrozen(a1), false, 'v2 首见返回未冻结基线对象');
+  // v3 契约：首见即写基线原生引用（未冻结）；第二次及后续同键节点立即命中同一引用
+  const a = T.resolveComputedStyle(onA, currentRulesRef);
+  assert.equal(Object.isFrozen(a), false, 'v3 原生 computed 引用不做 Object.freeze');
   onA._computed = null; onA._computedStale = null;
   const a2 = T.resolveComputedStyle(onA, currentRulesRef);
-  assert.equal(Object.isFrozen(a2), true, 'v2 二见写入冻结快照');
-  onB._computed = null;
+  assert.equal(a2, a, '第二次查询命中首见刚写入的原生引用');
+  onB._computed = null; onB._computedStale = null;
   const b = T.resolveComputedStyle(onB, currentRulesRef);
-  assert.equal(b, a2, 'on 后同键节点命中同一冻结快照');
-  const a = a2;
+  assert.equal(b, a, '同键兄弟节点命中同一缓存引用');
 
   globalThis.__typoraEnableComputedContentCache = false;
   T.computedContentCacheStats(true);
@@ -219,14 +218,28 @@ test('CCC 02：on 同内容跨子树共享同一深冻结引用，且与 c718dc6
   curRoot.innerHTML = htmlStr;
   const curCards = findAll(curRoot);
   assert.ok(curCards.length === 2 && refCards.length === 2, 'innerHTML 解析出两张卡');
-  const s1 = primeKey(curCards[0]); // v2：先经二次准入把快照写入缓存
-  const s2 = T.resolveComputedStyle(curCards[1], CARD_RULES); // 第二个同键节点直接命中该快照
-  assert.equal(s1, s2, '不同文本的同内容卡牌 _computed 是同一快照对象引用');
-  assert.ok(Object.isFrozen(s1));
-  assert.ok(Object.isFrozen(s1._vars));
-  for (const v of Object.values(s1)) if (v && typeof v === 'object') assert.ok(Object.isFrozen(v), '嵌套对象值也冻结');
+  const s1 = primeKey(curCards[0]);
+  curCards[1]._computed = null; curCards[1]._computedStale = null;
+  const s2 = T.resolveComputedStyle(curCards[1], CARD_RULES);
+  assert.equal(s1, s2, '不同文本的同内容卡牌 _computed 是同一缓存原生引用');
+  assert.equal(curCards[0]._computed, s1);
+  assert.equal(curCards[1]._computed, s1);
   assertComputedEq(s1, refStyles[0], 'card0 vs refTree');
   assertComputedEq(s2, refStyles[1], 'card1 vs refTree');
+  // 共享不污染不变量：节点 A 改类/inline 失效重算后 _computed 换新引用，原共享条目 s1 字段未被改动且仍与基线 oracle 一致
+  const s1ColorBefore = s1.color;
+  const s1JsonBefore = JSON.stringify(s1);
+  curCards[0].style.color = 'rgb(251, 2, 3)';
+  curCards[0].invalidateComputed();
+  assert.equal(curCards[0]._computed, null, 'invalidateComputed 后节点 A 的 _computed 置 null');
+  curCards[0]._computedStale = null;
+  const aNew = T.resolveComputedStyle(curCards[0], CARD_RULES);
+  assert.notEqual(aNew, s1, '改 inline 后节点 A 拿到新计算对象');
+  assert.equal(curCards[0]._computed, aNew);
+  assert.equal(s1.color, s1ColorBefore, '共享缓存条目 color 未被节点 A 修改污染');
+  assert.equal(JSON.stringify(s1), s1JsonBefore, '共享缓存条目字段整体未被污染');
+  assertComputedEq(s1, refStyles[0], '共享条目仍与基线 oracle 一致');
+  assertComputedEq(curCards[1]._computed, refStyles[1], '兄弟节点缓存引用仍与基线一致');
   const curTitle = curCards[0]._children.find((k) => k.nodeType === 1 && k._classes && k._classes.has('title')); assert.ok(curTitle);
   assertComputedEq(T.resolveComputedStyle(curTitle, CARD_RULES), refTitleStyle, 'nested title vs refTree');
 });
@@ -272,17 +285,18 @@ function expectOffFor(node, rules) {
 
 // v2 二次准入契约（2026-12-23 修正）：首次见只记 Bloom 指纹、不写快照不 freeze，返回基线未冻结原结果；
 // 第二次见才写冻结快照；第三次见直接命中缓存返回同一引用。
-// primeKey 将节点当前内容键推进到「已入缓存且命中同一冻结快照」状态并返回该快照。
+// v3 契约（2026-12-23）：首见即把基线原生 computed 引用写入缓存（不拷贝不 freeze）；第二次见立即命中同一引用。
+// primeKey 返回该节点当前内容键对应的「已入缓存的共享原生引用」（两次连续强制重查返回 === 同一引用即确认命中缓存）。
 function primeKey(node) {
   globalThis.__typoraEnableComputedContentCache = true;
   let prev = null;
   for (let i = 0; i < 8; i += 1) {
     node._computed = null; node._computedStale = null;
     const cur = T.resolveComputedStyle(node, currentRulesRef);
-    if (prev && cur === prev && Object.isFrozen(cur)) return cur;
+    if (prev && cur === prev) return cur;
     prev = cur;
   }
-  throw new Error('primeKey failed to reach shared frozen snapshot');
+  throw new Error('primeKey failed to reach shared cached reference');
 }
 
 test('CCC 04（反例1）：祖先 --var 改值（子无自有变量）——子键经父 _vars 内容变化失效，computed 变且不串旧快照', () => {
@@ -363,7 +377,7 @@ test('CCC 07（反例3/4）：:hover（_classes hover）与 :active（编译为 
   // v2 契约更新：idle 首见时只记指纹未入快照缓存，撤销回 idle 为第二次见 → 写快照；再查第三次命中同一引用
   const back = T.resolveComputedStyle(btn, currentRulesRef);
   assertComputedEq(back, idle, '撤销 hover/pressed 后 computed 与最初 idle 值等价');
-  assert.equal(Object.isFrozen(back), true);
+  assert.equal(Object.isFrozen(back), false, 'v3 缓存值不 freeze');
   btn._computed = null; btn._computedStale = null;
   const backHit = T.resolveComputedStyle(btn, currentRulesRef);
   assert.equal(backHit, back, 'idle 第三次见命中刚写入的快照');
@@ -641,7 +655,7 @@ test('CCC 17（反例16）：动画 overlay 非空 / 活动动画 transition 节
   assert.equal(base1.color, 'rgb(20, 30, 40)');
   assert.equal(T.layoutStyleOf(a2).color, 'rgb(20, 30, 40)', '兄弟静态节点不受动画兄弟影响');
   // 共享快照直接给下游用也不会把动画色写进冻结对象
-  assert.equal(Object.isFrozen(a1._computed), true);
+  assertComputedEq(a1._computed, base1, 'overlay 旁路重算值仍与基线一致（不依赖 freeze）');
 
   // _cssAnimations / _transitions 活跃也旁路
   delete a1._animatedStyle;
@@ -725,7 +739,7 @@ test('CCC 19（反例18 + 结构位）：文本内容变与 :empty/:nth-child/:f
   void p;
 });
 
-test('CCC 20：CSS 变量 fallback、currentColor、css-wide inherit/unset/initial 与 !important 混合快照深冻结正确', () => {
+test('CCC 20：CSS 变量 fallback、currentColor、css-wide inherit/unset/initial 与 !important 混合原生引用值正确', () => {
   setRules([
     { selector: '.c', style: { color: 'rgb(12, 34, 56)', borderTopColor: 'currentColor', outlineColor: 'currentColor', backgroundColor: 'var(--bg, rgba(1, 2, 3, 0.5))', lineHeight: 'inherit' }, order: 0 },
     { selector: '.d', style: { fontSize: 'unset', color: 'unset', borderTopWidth: 'inherit' }, order: 1 },
@@ -739,7 +753,7 @@ test('CCC 20：CSS 变量 fallback、currentColor、css-wide inherit/unset/initi
   const offS = expectOffFor(a, currentRulesRef);
   assertComputedEq(onS, offS, 'mixed css-wide/currentColor');
   assert.ok(onS.borderTopColor && !/currentcolor/i.test(String(onS.borderTopColor)), 'currentColor 已定稿');
-  assert.ok(Object.isFrozen(onS));
+  assert.equal(Object.isFrozen(onS), false, 'v3 原生引用未 freeze');
 });
 
 test('CCC 21：保守旁路——:has() 规则、容器查询规则、非纯数据嵌套对象值', () => {
@@ -766,12 +780,10 @@ test('CCC 21：保守旁路——:has() 规则、容器查询规则、非纯数�
   const mapVal = new Map([['k', 'v']]);
   m.baseStyle = { customMap: mapVal };
   T.computedContentCacheStats(true);
-  const out1 = T.resolveComputedStyle(m, currentRulesRef);
-  assert.equal(T.computedContentCacheStats().admissionSkipped, 1, '首见先走二次准入跳过写快照');
-  assert.equal(out1.customMap, mapVal);
-  m._computed = null; m._computedStale = null;
-  const out = T.resolveComputedStyle(m, currentRulesRef); // 二见尝试构造快照 → 触发 Map 非纯数据兜底
-  assert.equal(T.computedContentCacheStats().uncachedUnsupported, 1, '二见 Map 值触发纯数据快照保守兜底');
+  const out = T.resolveComputedStyle(m, currentRulesRef); // v3 首见即写前检查纯值 → Map 非纯数据直接跳过写缓存
+  assert.equal(T.computedContentCacheStats().uncachedUnsupported, 1, '首见 Map 值触发非纯数据保守跳过写');
+  assert.equal(T.computedContentCacheStats().storeCount, 0, 'Map 值不写缓存 storeCount=0');
+  assert.equal(T.computedContentCacheStats().admissionSkipped, 0, 'v3 admissionSkipped 恒 0');
   assert.equal(out.customMap, mapVal);
   assert.equal(Object.isFrozen(out), false);
 });
@@ -842,7 +854,7 @@ test('CCC 23：祖先类/属性选择器链与 +/~ 兄弟组合器上下文入�
   expectOnEqualsOff(it, 'focus-within reset');
 });
 
-test('CCC 24：有界 LRU 上限 2048——超顶淘汰最旧，最新条目保留且值全部与基线一致', () => {
+test('CCC 24：有界 LRU 上限 2048——首趟即写 2200 唯一键直接压到 2048 淘汰最旧，抽样值与基线一致', () => {
   setRules([{ selector: '.lru', style: { color: 'rgb(1, 2, 3)' }, order: 0 }]);
   globalThis.__typoraEnableComputedContentCache = true;
   const root = el('div');
@@ -852,63 +864,54 @@ test('CCC 24：有界 LRU 上限 2048——超顶淘汰最旧，最新条目保�
     n.style.height = (i + 1) + 'px';
     nodes.push(n);
   }
-  // v2 契约更新：第一轮 2200 个唯一键全部首见 → 只记 Bloom 不写快照（size 与 snapshotWrites 零增长）
   T.computedContentCacheStats(true);
-  const sizeBeforeP1 = T.computedContentCacheStats().size;
-  for (const n of nodes) { n._computed = null; n._computedStale = null; T.resolveComputedStyle(n, currentRulesRef); }
-  const sP1 = T.computedContentCacheStats();
-  assert.equal(sP1.size, sizeBeforeP1, 'v2 冷首见首轮零快照写入（LRU size 不变）');
-  assert.equal(sP1.snapshotWrites, 0, 'v2 冷首见首轮 snapshotWrites=0');
-  assert.ok(sP1.admissionSkipped >= 2180, 'v2 绝大部分唯一键被二次准入拦截');
-  // 第二轮同 2200 键为第二次见 → 写快照并受 2048 LRU 上限严格约束
   for (const n of nodes) { n._computed = null; n._computedStale = null; T.resolveComputedStyle(n, currentRulesRef); }
   const s = T.computedContentCacheStats();
-  assert.equal(s.size, 2048, 'LRU 上限严格 2048');
+  assert.equal(s.size, 2048, '首趟即写后 LRU 上限严格 2048');
   assert.equal(s.maxSize, 2048);
-  // 最旧的已被淘汰、最新插入的仍在缓存中
+  assert.equal(s.storeCount, 2200, '首趟 2200 次全部写缓存 storeCount=2200');
+  assert.equal(s.admissionSkipped, 0, 'v3 admissionSkipped 恒 0');
+  // 最新写入的条目在缓存中（强制清 _computed 后重查直接命中）
   T.computedContentCacheStats(true);
   nodes[nodes.length - 1]._computed = null; nodes[nodes.length - 1]._computedStale = null;
   T.resolveComputedStyle(nodes[nodes.length - 1], currentRulesRef);
-  assert.equal(T.computedContentCacheStats().hits, 1, '最新条目未被淘汰');
-  for (let i = 2000; i < 2200; i += 17) {
+  assert.equal(T.computedContentCacheStats().hits, 1, '最新条目未被淘汰直接命中');
+  for (let i = 2050; i < 2200; i += 13) {
     const off = expectOffFor(nodes[i], currentRulesRef);
-    const on = T.resolveComputedStyle(nodes[i], currentRulesRef);
+    const on = primeKey(nodes[i]);
     assertComputedEq(on, off, 'lru item ' + i);
     assert.equal(on.height, (i + 1) + 'px');
   }
   assert.ok(T.computedContentCacheStats().size <= 2048);
 });
 
-test('CCC 25：共享快照不被后续节点改脏；冻结快照不连带冻结 rule.style 原嵌套对象', () => {
-  // rule.style 里放带 var() 的对象/数组形态值（applyElementVariables 会原地改嵌套 inner 属性！）
-  const sharedNested = { color: 'var(--accent)', inner: 'var(--accent)' };
-  const sharedArr = ['0px 2px 4px var(--accent)', '2px 0px 1px #000000'];
-  const rule = { selector: '.v', style: { color: 'var(--accent, #123456)', boxShadow: sharedArr, customShadowObj: sharedNested }, order: 0 };
+test('CCC 25：共享原生引用不 freeze，节点失效/变更重算不污染共享缓存条目', () => {
+  const rule = { selector: '.v', style: { color: 'var(--accent, #123456)', fontSize: '14px' }, order: 0 };
   setRules([rule]);
   const p1 = el('div'); p1.style.setProperty('--accent', '#ff0000');
   const a = el('div', 'v', p1);
+  const a2 = el('div', 'v', p1); // 与 a 同环境兄弟
   const b = el('div', 'v', el('div'));
   globalThis.__typoraEnableComputedContentCache = true;
   const sa = primeKey(a);
-  assert.ok(Object.isFrozen(sa));
-  // 关键：rule.style 的原始嵌套对象绝不能被冻结，否则基线后续对其它 vars 节点 applyElementVariables 写 value[inner] 会抛 TypeError
-  assert.equal(Object.isFrozen(sharedArr), false, 'rule.style 原数组不被快照连带 freeze');
-  assert.equal(Object.isFrozen(sharedNested), false, 'rule.style 原对象不被快照连带 freeze');
+  assert.equal(Object.isFrozen(sa), false, 'v3 共享引用为基线原生对象不做 freeze');
+  // 同环境第二兄弟直接命中同一引用
+  a2._computed = null; a2._computedStale = null;
+  assert.equal(T.resolveComputedStyle(a2, currentRulesRef), sa, '同环境兄弟命中同一引用');
+  // 节点 a 改类/inline 变化失效后重算 → _computed 变新引用，缓存中的 sa 与兄弟 a2 的缓存引用字段不变
+  const saColor = sa.color;
+  a.style.setProperty('--accent', '#00ff00');
+  a.invalidateComputed();
+  assert.equal(a._computed, null);
+  a._computedStale = null;
+  const aNew = T.resolveComputedStyle(a, currentRulesRef);
+  assert.notEqual(aNew, sa, '不同内容键得到不同缓存引用');
+  assert.notEqual(aNew.color, saColor);
+  assert.equal(sa.color, saColor, '旧共享条目字段未被新计算污染');
+  assertComputedEq(sa, expectOffFor(a2, currentRulesRef), 'a2 缓存值与基线一致');
+  assertComputedEq(aNew, expectOffFor(a, currentRulesRef), 'a 新值与基线一致');
   const sb = T.resolveComputedStyle(b, currentRulesRef);
-  assert.ok(sb.color === '#123456' || sb.color != null, '第二节点正常计算不抛错');
   assertComputedEq(sb, expectOffFor(b, currentRulesRef));
-
-  // 尝试篡改共享快照本身（严格模式抛错）→ 快照值不变
-  const frozenVal = sa.fontSize;
-  assert.throws(() => { sa.fontSize = '999px'; }, TypeError);
-  assert.equal(sa.fontSize, frozenVal);
-  if (sa._vars) assert.throws(() => { sa._vars['--accent'] = 'green'; }, TypeError);
-
-  // invalidateComputed 后重算拿回的仍是同一内容快照（同键命中）且值正确
-  b._computed = null;
-  const bAgain = T.resolveComputedStyle(b, currentRulesRef);
-  assertComputedEq(bAgain, expectOffFor(b, currentRulesRef));
-  assert.equal(a._computed.fontSize, sa.fontSize);
 });
 
 test('CCC 26：40+ 卡组真实 DOM 树 buildRequest 全量 nodes 逐字段 deepEqual + JSON 序列化一致 + 文本度量序列一致 + wasm Full 盒逐 f32 bit 相等', () => {
@@ -1104,7 +1107,7 @@ test('CCC 27：模拟 innerHTML 重建统计——命中率、键生成 ms（≤
   assert.equal(compactSharedRefs, sharedComputed, '共享快照节点 compactStyle 返回同一缓存引用（下游 styleMetaCache WeakMap 随之命中）');
 });
 
-test('V2 28：二次准入精确三段式——首见只记 Bloom 不写快照不 freeze、二见写快照、三见命中同一引用', () => {
+test('V2 28：v3 首见即写引用（无深拷贝无 freeze）→ 第二次立即命中同一引用 → 失效后再查仍命中同一缓存引用', () => {
   setRules([{ selector: '.item', style: { color: 'rgb(10, 20, 30)', fontSize: '13px' }, order: 0 }]);
   const parent = el('div', '', el('div'));
   const a = el('div', 'item', parent);
@@ -1112,69 +1115,64 @@ test('V2 28：二次准入精确三段式——首见只记 Bloom 不写快照�
   const offRef = expectOffFor(a, currentRulesRef);
   T.computedContentCacheStats(true);
   const size0 = T.computedContentCacheStats().size;
-
   const runClean = () => { a._computed = null; a._computedStale = null; return T.resolveComputedStyle(a, currentRulesRef); };
+
   const r1 = runClean();
   const s1 = T.computedContentCacheStats();
-  assert.equal(s1.size, size0, '首见 LRU size 不变');
-  assert.equal(s1.snapshotWrites, 0, '首见 snapshotWrites=0');
-  assert.equal(s1.admissionSkipped, 1, '首见 admissionSkipped=1');
   assert.equal(s1.misses, 1);
-  assert.equal(Object.isFrozen(r1), false, '首见返回未冻结基线对象');
-  assert.equal(a._computed, r1, '首见 node._computed 与基线返回一致');
-  assertComputedEq(r1, offRef, '首见值与基线一致');
+  assert.equal(s1.hits, 0);
+  assert.equal(s1.storeCount, 1, '首见立即 storeCount+1 写缓存');
+  assert.equal(s1.admissionSkipped, 0, 'v3 admissionSkipped 恒 0');
+  assert.equal(s1.size, Math.min(2048, size0 + 1), '首见 LRU size 立即 +1（满载淘汰除外）');
+  assert.equal(globalThis.__typoraComputedContentCacheStats.size, s1.size, '全局 live stats.size getter 同步');
+  assert.equal(Object.isFrozen(r1), false, '原生引用未 freeze');
+  assert.equal(a._computed, r1, 'node._computed 就是写入缓存的同一引用');
+  assertComputedEq(r1, offRef, '首见值与基线 deepStrictEqual');
 
   const r2 = runClean();
   const s2 = T.computedContentCacheStats();
-  assert.equal(s2.snapshotWrites, 1, '二见 snapshotWrites=1');
-  assert.equal(s2.size, Math.min(2048, size0 + 1), '二见 LRU size +1（满载 2048 时淘汰最旧保持不变）');
-  assert.equal(globalThis.__typoraComputedContentCacheStats.size, s2.size, '全局 live stats.size getter 同步反映真实缓存条目数');
-  assert.equal(s2.admissionSkipped, 1, '二见不再 admissionSkipped');
-  assert.equal(Object.isFrozen(r2), true, '二见返回冻结快照');
-  assertComputedEq(r2, offRef, '二见快照值与基线一致');
+  assert.equal(r2, r1, '第二次立即命中同一原生引用 ===');
+  assert.equal(s2.hits, 1);
+  assert.equal(s2.misses, 1);
+  assert.equal(s2.storeCount, 1, '命中不重复写');
 
+  // 触发节点级失效（不修改字段本身）后再查仍命中同一缓存引用
+  a.invalidateComputed();
+  assert.equal(a._computed, null);
   const r3 = runClean();
-  const s3 = T.computedContentCacheStats();
-  assert.equal(r3, r2, '三见返回与二见同一快照引用');
-  assert.equal(s3.hits, 1, '三见 hits=1');
-  assert.equal(s3.misses, 2, '首见 miss + 二见 miss = 2，三见命中不再新增 miss');
-  assert.equal(s3.size, Math.min(2048, size0 + 1));
+  assert.equal(r3, r1, 'invalidateComputed 后同键重查仍取同一缓存引用');
+  assertComputedEq(r3, offRef, '缓存引用值仍与基线一致');
 });
 
-test('V2 29：64KB Bloom 有界且经历清零/高碰撞后，Map 仅用完整精确 key 查找绝不串值', () => {
+
+test('V2 29：v3 首趟即写有界 LRU——2500 个唯一键首趟直接压到 size=2048 且抽样值与基线 deepStrictEqual（无 freeze）', () => {
   setRules([{ selector: '.f', style: { color: '#112233' }, order: 0 }]);
   globalThis.__typoraEnableComputedContentCache = true;
-  assert.equal(T.computedContentCacheStats().bloomBytes, 65536, 'Bloom 固定 64KB');
-
-  // 灌 34,000 个唯一键触发一次 32,768 插入阈值的 Bloom 清零路径
   const root = el('div');
-  for (let i = 0; i < 34000; i += 1) {
+  const items = [];
+  for (let i = 0; i < 2500; i += 1) {
     const n = el('span', 'f', root);
     n.style.width = (i + 0.25) + 'px';
-    T.resolveComputedStyle(n, currentRulesRef);
-  }
-  assert.ok(T.computedContentCacheStats().size <= 2048, 'Bloom 与快照缓存容量均有界');
-
-  // 饱和后 160 组不同样式节点乱序 3 轮对拍，绝不允许因指纹碰撞而串值
-  const items = [];
-  for (let i = 0; i < 160; i += 1) {
-    const n = el('div', 'f', root);
-    n.style.width = (10 + (i % 40)) + 'px';
-    n.style.height = (20 + Math.floor(i / 40)) + 'px';
-    n.style.color = i % 2 === 0 ? 'rgb(' + (i % 255) + ', 10, 20)' : 'rgb(1, ' + (i % 255) + ', 30)';
     items.push(n);
   }
-  for (let round = 0; round < 3; round += 1) {
-    const order = items.map((_, i) => (i * 37 + round * 53) % items.length);
-    for (const idx of order) {
-      const n = items[idx];
-      const off = expectOffFor(n, currentRulesRef);
-      n._computed = null; n._computedStale = null;
-      const on = T.resolveComputedStyle(n, currentRulesRef);
-      assertComputedEq(on, off, 'Bloom 碰撞后值仍精确 @' + idx + ' round ' + round);
-    }
+  T.computedContentCacheStats(true);
+  for (const n of items) { n._computed = null; n._computedStale = null; T.resolveComputedStyle(n, currentRulesRef); }
+  const s = T.computedContentCacheStats();
+  assert.equal(s.size, 2048, '首趟写入 2500 后 LRU 严格保持 2048');
+  assert.equal(s.storeCount, 2500);
+  assert.equal(s.hits, 0, '2500 个首趟唯一键零命中');
+  assert.equal(s.admissionSkipped, 0);
+  // 前 452 条已被淘汰：强制重查时要么 miss 重算写回，要么命中——值都必须与基线 deepStrictEqual
+  for (let i = 0; i < 2500; i += 61) {
+    const off = expectOffFor(items[i], currentRulesRef);
+    items[i]._computed = null; items[i]._computedStale = null;
+    const on = T.resolveComputedStyle(items[i], currentRulesRef);
+    assertComputedEq(on, off, '抽样值与基线一致 @' + i);
+    assert.equal(Object.isFrozen(on), false, '生产缓存不做 freeze');
+    assert.ok(T.computedContentCacheStats().size <= 2048);
   }
 });
+
 
 test('V2 30：候选规则级 childPos 门控——全局有 nth-child 但候选无时跨位置共享；候选含 nth-child 时不共享', () => {
   // 全局含 nth-child（.other 类名进索引，不进 .item 候选）
@@ -1283,7 +1281,7 @@ test('V2 32：键防分隔符碰撞——字段含 \u0001/\u0002/引号/反斜�
   }
 });
 
-test('V2 33：冷首轮唯一键全部首见被二次准入拦截零/极少写快照，二见写、三见全命中且全程与基线等价', () => {
+test('V2 33：v3 cycle 1 首见即写零推迟、cycle 2 全部命中同一引用，命中率 100% 且值全与基线等价', () => {
   setRules([{ selector: '.c', style: { fontSize: '14px' }, order: 0 }]);
   globalThis.__typoraEnableComputedContentCache = true;
   const root = el('div');
@@ -1291,40 +1289,30 @@ test('V2 33：冷首轮唯一键全部首见被二次准入拦截零/极少写�
   const nodes = [];
   for (let i = 0; i < count; i += 1) {
     const n = el('div', 'c', root);
-    n.style.width = (3000 + i) + 'px'; // 200 个内容各不相同的唯一键
+    n.style.width = (3000 + i) + 'px';
     nodes.push(n);
   }
-  // 冷首轮：全部首见
+  // cycle 1：首见全部写引用（允许同树内同键更早命中），记录首见写入率
   T.computedContentCacheStats(true);
-  const s0 = T.computedContentCacheStats();
-  const sizeBefore = s0.size;
   for (const n of nodes) { n._computed = null; n._computedStale = null; const r = T.resolveComputedStyle(n, currentRulesRef); assert.equal(Object.isFrozen(r), false); }
   const s1 = T.computedContentCacheStats();
-  assert.equal(s1.misses, count, '冷首轮全部非命中 miss');
+  assert.equal(s1.misses, count, '首趟 200 个唯一键全部 miss');
   assert.equal(s1.hits, 0);
-  // 不变量：非旁路 miss 恰分为 admissionSkipped、写快照成功、非纯数据放弃三类
-  assert.equal(s1.misses, s1.admissionSkipped + s1.snapshotWrites + s1.uncachedUnsupported, 'miss 分类严格闭合');
-  assert.ok(s1.admissionSkipped >= count * 0.95, '冷首轮 ≥95% 被二次准入拦截跳过深拷贝/freeze/写缓存');
-  assert.ok(s1.size - sizeBefore === s1.snapshotWrites, '首轮 size 增量等于 snapshotWrites');
+  assert.equal(s1.storeCount, count, '首趟全部写入引用 storeCount=200（无二次推迟）');
+  assert.equal(s1.admissionSkipped, 0);
 
-  // 第二轮：全部第二次见 → 全部写快照
-  for (const n of nodes) { n._computed = null; n._computedStale = null; const r = T.resolveComputedStyle(n, currentRulesRef); assert.ok(Object.isFrozen(r)); }
-  const s2 = T.computedContentCacheStats();
-  // 第二轮写快照差值应为 count 减去首轮已写的 snapshotWrites（其余首轮被拦截键本轮二见全部写入）
-  const w2 = s2.snapshotWrites - s1.snapshotWrites;
-  assert.equal(w2, count - s1.snapshotWrites, '第二轮将剩余未写条目全部补齐写入');
-
-  // 第三轮：全部命中缓存共享冻结快照，且值与基线 deepStrictEqual
+  // cycle 2：同 200 键全部命中同一缓存引用
   T.computedContentCacheStats(true);
   for (const n of nodes) {
     n._computed = null; n._computedStale = null;
     const r = T.resolveComputedStyle(n, currentRulesRef);
-    assert.ok(Object.isFrozen(r));
-    assertComputedEq(r, expectOffFor(n, currentRulesRef), '暖命中值与基线一致');
+    assert.equal(n._computed, r);
   }
-  const s3 = T.computedContentCacheStats();
-  assert.equal(s3.hits, count, '第三轮 200 键全部命中');
-  assert.equal(s3.misses, 0);
+  const s2 = T.computedContentCacheStats();
+  assert.equal(s2.hits, count, 'cycle 2 命中率 100% (200/200)');
+  assert.equal(s2.misses, 0);
+  assert.equal(s2.storeCount, 0);
+  for (const n of nodes) assertComputedEq(n._computed, expectOffFor(n, currentRulesRef), 'cycle 2 缓存值与基线一致');
 });
 
 
@@ -1371,4 +1359,32 @@ test('V2 34：v2 根/父字号 WeakMap 记忆缓存失效——根 fontSize 或�
   const afterParentOn = T.resolveComputedStyle(rb, currentRulesRef);
   assertComputedEq(afterParentOn, expectOffFor(rb, currentRulesRef), '父字号改后 computed 与基线一致');
   void beforeOff;
+});
+
+test('V2 35：共享原生引用泛化不污染对拍——多组样式内联/类名反复切换失效重算后共享条目仍与基线 oracle 一致', () => {
+  setRules([
+    { selector: '.card', style: { color: 'var(--c, #112233)', fontSize: '14px', lineHeight: '18px' }, order: 0 },
+    { selector: '.card.hot', style: { color: 'var(--c, #ff0000)', fontWeight: '700' }, order: 1 },
+  ]);
+  T.setActiveVariables({ '--c': '#112233' });
+  const parent = el('div');
+  const a = el('div', 'card', parent);
+  const b = el('div', 'card', parent);
+  globalThis.__typoraEnableComputedContentCache = true;
+  const shared = primeKey(a);
+  b._computed = null; b._computedStale = null;
+  assert.equal(T.resolveComputedStyle(b, currentRulesRef), shared, '同键兄弟命中共享原生引用');
+  const snapshotJson = JSON.stringify(shared);
+  // 对 a 反复切换类/变量/失效 10 轮，共享条目本身绝不被原地改
+  for (let k = 0; k < 10; k += 1) {
+    a.classList.toggle('hot');
+    a.style.setProperty('--c', k % 2 ? '#222222' : '#333333');
+    a.invalidateComputed();
+    assert.equal(a._computed, null);
+    T.resolveComputedStyle(a, currentRulesRef);
+    assert.equal(JSON.stringify(shared), snapshotJson, '第 ' + k + ' 轮后共享缓存条目未被原地修改');
+  }
+  assertComputedEq(shared, b._computed, '兄弟引用仍是原共享条目');
+  b._computed = null; b._computedStale = null;
+  assertComputedEq(T.resolveComputedStyle(b, currentRulesRef), expectOffFor(b, currentRulesRef), '兄弟重取仍与基线一致');
 });

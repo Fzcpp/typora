@@ -3597,38 +3597,35 @@ function resolveComputedStyleBase(node, rules = [], variables = {}) {
 // off 时 resolveComputedStyle 仅一次布尔判断后直通 resolveComputedStyleBase：
 // 不读缓存、不写缓存、不 freeze 任何对象、不新增任何缓存分配（Map 首次 on 才惰性创建）。
 const COMPUTED_SNAPSHOT_CACHE_LIMIT = 2048;
-// v2 二次准入：固定 64KB Bloom filter（524,288 bit，双 bit 判定），仅决定 miss 时是否现在写快照。
-// 铁律：cache.get 查找永远用完整精确字符串 key，Bloom 指纹绝不用作 Map 键；
-// Bloom 假阳性/碰撞最坏只是提前写快照（或清零后多记一次首见），不会导致任何错值命中。
-const ADMISSION_BLOOM_BYTES = 65536;
-const ADMISSION_BLOOM_BIT_MASK = 524287; // 524,288 - 1（2 的幂）
-const ADMISSION_BLOOM_RESET_INSERTS = 32768; // 有界 Bloom 定期清零防长期满载退化为全放行
+// v3：去掉深拷贝/Object.freeze/Bloom 二次准入，首见即把基线原生 computed 引用直接 cache.set。
+// 安全性前提（已全仓核实并经质检复核）：代码对 _computed 仅整引用赋值/置 null 或只读属性，从不 _computed[k]= 原地写；
+// _vars 由 variablesFor 不原地改旧对象、important 在 defineProperty 前已定型、_currentColorRaw 每次新建，均可共享。
 let computedSnapshotCache = null;
-let admissionBloom = null;
-let admissionBloomInserts = 0;
-const VARS_OBJ_ID_MAP = new WeakMap();
-let varsObjIdSeq = 0;
-const CLASS_HASH_CACHE = new Map(); // 类名 -> 32 位预哈希（有界 4096），类哈希用可交换累加免反复逐字扫
+const VARS_HASH_PAIR_CACHE = new WeakMap();
+const CLASS_HASH_CACHE = new Map(); // 类名 -> 32 位预哈希（有界 4096）
 const TAG_LOWER_MAP = new Map();
-const RULE_FLAG_CACHE = new WeakMap(); // rule -> 单规则选择器特征标记
-const CAND_ARRAY_FLAG_CACHE = new WeakMap(); // candidateRulesForNode 结果数组引用 -> 候选合并特征
-const SNAPSHOT_UNSUPPORTED = Symbol('computedSnapshotUnsupported');
+const RULE_FLAG_CACHE = new WeakMap();
+const CAND_ARRAY_FLAG_CACHE = new WeakMap(); // candidateRulesForNode 候选数组引用 -> 合并特征位掩码
+const PARENT_SUMMARY_CACHE = new WeakMap(); // parentComputed 引用 -> { hA,hB,vA,vB }
+const ROOT_PX_MEMO = new WeakMap();
+const PARENT_FPX_MEMO = new WeakMap();
 const KEY_PARTS = [];
 const NUM_PARTS = [];
 const CLS_SCRATCH = [];
-const ROOT_PX_MEMO = new WeakMap(); // 根节点 top -> { fontSize, w, h, value }
-const PARENT_FPX_MEMO = new WeakMap(); // parent 节点 -> { cRef, oRef, w, h, rp, value }
 const CTX_OUT = { h1: 0, h2: 0 };
+const UNFROZEN_PSUM = { hA: 0, hB: 0, vA: 0, vB: 0 };
+const INHERITED_KEY_ARR = [...INHERITED_PROPS];
+const VARS_TMP = [0, 0];
 
 let computedCacheStatsObj = null;
 function computedCacheStatsInternal() {
   if (!computedCacheStatsObj) {
     computedCacheStatsObj = {
-      hits: 0, misses: 0, admissionSkipped: 0, snapshotWrites: 0,
+      hits: 0, misses: 0, admissionSkipped: 0, storeCount: 0, snapshotWrites: 0,
       bypasses: 0, uncachedUnsupported: 0, sharedAssignments: 0,
       keyMs: 0, computeMs: 0, computeCount: 0,
       reset() {
-        this.hits = 0; this.misses = 0; this.admissionSkipped = 0; this.snapshotWrites = 0;
+        this.hits = 0; this.misses = 0; this.admissionSkipped = 0; this.storeCount = 0; this.snapshotWrites = 0;
         this.bypasses = 0; this.uncachedUnsupported = 0;
         this.sharedAssignments = 0; this.keyMs = 0; this.computeMs = 0; this.computeCount = 0;
       },
@@ -3651,14 +3648,14 @@ export function computedContentCacheStats(resetCounters = false) {
     enabled: globalThis.__typoraEnableComputedContentCache === true,
     hits: s.hits,
     misses: s.misses,
-    admissionSkipped: s.admissionSkipped,
-    snapshotWrites: s.snapshotWrites,
+    admissionSkipped: s.admissionSkipped, // v3 恒 0（保留字段兼容外部脚本）
+    storeCount: s.storeCount,
+    snapshotWrites: s.snapshotWrites, // 与 storeCount 同步镜像，兼容旧字段名
     bypasses: s.bypasses,
     uncachedUnsupported: s.uncachedUnsupported,
     sharedAssignments: s.sharedAssignments,
     size: computedSnapshotCache ? computedSnapshotCache.size : 0,
     maxSize: COMPUTED_SNAPSHOT_CACHE_LIMIT,
-    bloomBytes: ADMISSION_BLOOM_BYTES,
     keyMs: s.keyMs,
     computeMs: s.computeMs,
     computeCount: s.computeCount,
@@ -3676,11 +3673,7 @@ function buildAttrNameHashes(names) {
   return out;
 }
 
-// _vars 由 variablesFor 保证从不原地改旧对象（只直通父引用或新建），故同一 _vars 引用必同内容。
-// 分配 WeakMap 整数 id（O(1)），新对象第一次见仅取一次 id 不排序不拼变量串；不同对象同内容只多 miss 不错命中。
-// _vars 由 variablesFor 保证不原地改旧对象；对内容哈希对做 WeakMap 记忆（新 _vars 对象只算一次），
-// 既保持跨重建同内容键等价（稳态命中率），又避免每次排序拼长变量串（仅推两个整数进 header）。
-const VARS_HASH_PAIR_CACHE = new WeakMap();
+// _vars 只读不变：内容哈希对经 WeakMap 按对象记忆，仅在新 _vars 对象第一次见时算一次，后续 O(1) 取两个整数。
 function varsHashPair(vars, out, offset) {
   if (!vars || typeof vars !== 'object') { out[offset] = 0; out[offset + 1] = 0; return; }
   const ver = VARS_DEFAULTS_VERSION.get(vars);
@@ -3720,9 +3713,6 @@ function classHashInt(c) {
   return h;
 }
 
-const FROZEN_PARENT_SUMMARY_CACHE = new WeakMap();
-const UNFROZEN_PSUM = { hA: 0, hB: 0, vA: 0, vB: 0 };
-const INHERITED_KEY_ARR = [...INHERITED_PROPS];
 function computedInheritedHashPair(parentComputed, out) {
   let a = 0x811c9dc5, b = 0x9e3779b9;
   for (let i = 0; i < INHERITED_KEY_ARR.length; i += 1) {
@@ -3740,19 +3730,16 @@ function computedInheritedHashPair(parentComputed, out) {
 }
 function fillParentSummary(parentComputed, out) {
   if (!parentComputed) { out.hA = 0; out.hB = 0; } else computedInheritedHashPair(parentComputed, out);
-  varsHashPair(parentComputed ? parentComputed._vars : null, VARS_TMP4, 0);
-  out.vA = VARS_TMP4[0]; out.vB = VARS_TMP4[1];
+  varsHashPair(parentComputed ? parentComputed._vars : null, VARS_TMP, 0);
+  out.vA = VARS_TMP[0]; out.vB = VARS_TMP[1];
 }
-const VARS_TMP4 = [0, 0];
 function computedParentSummary4(parentComputed) {
-  // 与 _computed 内容不可变不变量一致（全仓对 _computed 仅整引用赋值/置 null，无属性原地写）：
-  // 无论父快照是否 freeze，同一 _computed 对象引用的继承字段与 _vars 引用均不变，均可按引用 WeakMap 记忆。
   if (!parentComputed || typeof parentComputed !== 'object') { UNFROZEN_PSUM.hA = 0; UNFROZEN_PSUM.hB = 0; UNFROZEN_PSUM.vA = 0; UNFROZEN_PSUM.vB = 0; return UNFROZEN_PSUM; }
-  const hit = FROZEN_PARENT_SUMMARY_CACHE.get(parentComputed);
+  const hit = PARENT_SUMMARY_CACHE.get(parentComputed);
   if (hit) return hit;
   const obj = { hA: 0, hB: 0, vA: 0, vB: 0 };
   fillParentSummary(parentComputed, obj);
-  FROZEN_PARENT_SUMMARY_CACHE.set(parentComputed, obj);
+  PARENT_SUMMARY_CACHE.set(parentComputed, obj);
   return obj;
 }
 
@@ -3802,15 +3789,12 @@ function computedEnvFlags() {
     pseudoRev: PSEUDO_RULES_REV,
     firstLineVer: FIRST_LINE_RULES_VERSION,
     attrNames,
-    attrNamesJson: attrNames.map((n) => JSON.stringify(n)),
-    attrNameSet: attrSet,
     attrNameHashCodes: buildAttrNameHashes(attrNames),
     hasHas, hasContainer, hasClassAttr, hasSiblingCombinator, hasOfType, hasFocusWithin, hasChildPos, hasEmpty,
   };
   return computedEnvFlagMemo;
 }
 
-// 单规则特征缓存 + 按候选数组引用合并缓存（候选数组为 candidateRulesForNode 产出的不变数组）
 const CHILD_POS_RE = /:(?:first-child|last-child|only-child|nth-child|nth-last-child)(?![A-Za-z-])/;
 const OF_TYPE_RE = /:nth-last-of-type\(|:nth-of-type\(|:first-of-type|:last-of-type|:only-of-type/;
 const CLASS_ATTR_SEL_RE = /\[class\b/i;
@@ -3830,6 +3814,7 @@ function ruleFlagsOf(rule) {
   RULE_FLAG_CACHE.set(rule, rf);
   return rf;
 }
+
 const CAND_FLAG_VARIANTS = [];
 for (let m = 0; m < 16; m += 1) {
   CAND_FLAG_VARIANTS.push({ childPos: !!(m & 1), ofType: !!(m & 2), classAttr: !!(m & 4), sibComb: !!(m & 8) });
@@ -3867,30 +3852,6 @@ function computedContentCacheBypass(node, rules, env) {
   return false;
 }
 
-function cachedRootPxOf(node) {
-  let top = node.parentElement;
-  while (top && top.parentElement) top = top.parentElement;
-  if (!top) return 16;
-  const fontSize = top._computed ? top._computed.fontSize : null;
-  const w = MEDIA_VIEWPORT.width, h = MEDIA_VIEWPORT.height;
-  const m = ROOT_PX_MEMO.get(top);
-  if (m && m.fontSize === fontSize && m.w === w && m.h === h) return m.value;
-  const value = rootFontSizeOf(node);
-  ROOT_PX_MEMO.set(top, { fontSize, w, h, value });
-  return value;
-}
-
-function cachedParentFontPxOf(parent) {
-  if (!parent) return 16;
-  const cRef = parent._computed, oRef = parent._animatedStyle || null;
-  const w = MEDIA_VIEWPORT.width, h = MEDIA_VIEWPORT.height;
-  const m = PARENT_FPX_MEMO.get(parent);
-  if (m && m.cRef === cRef && m.oRef === oRef && m.w === w && m.h === h) return m.value;
-  const value = resolvedFontPxOf(parent);
-  PARENT_FPX_MEMO.set(parent, { cRef, oRef, w, h, value });
-  return value;
-}
-
 function currentMetricsRevForComputedKey() {
   try {
     const controller = globalThis.__typoraV2MetricsRevision;
@@ -3915,10 +3876,9 @@ function computedEnvKeyStr(rootPx, parentFontPx) {
     && c.dpr === MEDIA_ENV.devicePixelRatio && c.mr === mRev && c.rp === rootPx && c.pfp === parentFontPx) {
     return c.str;
   }
-  const raw = ACTIVE_RULES_VERSION + ',' + FIRST_LINE_RULES_VERSION + ',' + ACTIVE_VAR_DEFAULTS_VERSION
+  const str = ACTIVE_RULES_VERSION + ',' + FIRST_LINE_RULES_VERSION + ',' + ACTIVE_VAR_DEFAULTS_VERSION
     + ',' + MEDIA_VIEWPORT.width + ',' + MEDIA_VIEWPORT.height + ',' + rm
     + ',' + cs + ',' + pc + ',' + MEDIA_ENV.devicePixelRatio + ',' + mRev + ',' + rootPx + ',' + parentFontPx;
-  const str = raw;
   computedEnvKeyCache = {
     rv: ACTIVE_RULES_VERSION, flv: FIRST_LINE_RULES_VERSION, vdv: ACTIVE_VAR_DEFAULTS_VERSION,
     mw: MEDIA_VIEWPORT.width, mh: MEDIA_VIEWPORT.height, rm, cs, pc, dpr: MEDIA_ENV.devicePixelRatio,
@@ -3927,21 +3887,43 @@ function computedEnvKeyStr(rootPx, parentFontPx) {
   return str;
 }
 
-// netstring 原语：P 内严格交替放 [字符串长度, 字符串]（长度数字由 C++ join 转十进制），无需任何转义与 JSON.stringify，
-// 对任意含控制符 \u0001/引号/冒号的字段值都严格一一对应。
-function pushNs(parts, s) { parts.push(s.length, s); } // 内联友好：V8 会内联该 2-push 小函数
-function pushNsVal(parts, v) {
-  if (typeof v === 'string') { parts.push(v.length, v); return; }
-  const t = typeof v;
-  const s = v === undefined ? '~undef' : (t === 'number' || t === 'boolean' || v === null || t === 'object' ? JSON.stringify(v) : String(v));
-  // 非字符串加类型前缀防字符串 '12' 与数字 12 混淆
-  const tag = v === undefined ? 'u' : (v === null ? 'n' : (t === 'object' ? 'o' : (t === 'number' ? 'd' : 'b')));
-  const out = tag + ':' + (v === undefined ? '' : (t === 'object' || v === null ? s : String(v)));
-  parts.push(out.length, out);
+function cachedRootPxOf(node) {
+  let top = node.parentElement;
+  while (top && top.parentElement) top = top.parentElement;
+  if (!top) return 16;
+  const fontSize = top._computed ? top._computed.fontSize : null;
+  const w = MEDIA_VIEWPORT.width, h = MEDIA_VIEWPORT.height;
+  const m = ROOT_PX_MEMO.get(top);
+  if (m && m.fontSize === fontSize && m.w === w && m.h === h) return m.value;
+  const value = rootFontSizeOf(node);
+  ROOT_PX_MEMO.set(top, { fontSize, w, h, value });
+  return value;
 }
 
+function cachedParentFontPxOf(parent) {
+  if (!parent) return 16;
+  const cRef = parent._computed, oRef = parent._animatedStyle || null;
+  const w = MEDIA_VIEWPORT.width, h = MEDIA_VIEWPORT.height;
+  const m = PARENT_FPX_MEMO.get(parent);
+  if (m && m.cRef === cRef && m.oRef === oRef && m.w === w && m.h === h) return m.value;
+  const value = resolvedFontPxOf(parent);
+  PARENT_FPX_MEMO.set(parent, { cRef, oRef, w, h, value });
+  return value;
+}
 
-// 祖先链上下文整数滚动哈希（仅哈希祖先；按节点候选 flags 门控 childPos/ofType/classAttr/sib，避免无关位置/兄弟扫描）
+// 单 token 编码：普通字符串（不以 '#' 开头、不含 \u0001 分隔符）直接原样 push 原字符串引用（零新字符串分配！）；
+// 仅少数含 '#' 前缀或分隔符的字符串走 '#' + JSON.stringify(s)（JSON 内 \u0001 被转义不含原始分隔符，前缀 '#' 与原样 token 完全不重叠）。
+// 非字符串值也走 '#' + JSON.stringify(v)（undefined 用 '#u'，与所有 JSON 文本不冲突），因此每个值恰好占一个 token。
+function pushKeyToken(P, v) {
+  if (typeof v === 'string') {
+    if (v.charCodeAt(0) !== 35 && v.indexOf('\u0001') === -1) { P.push(v); return; }
+    P.push('#' + JSON.stringify(v));
+    return;
+  }
+  if (v === undefined) { P.push('#u'); return; }
+  P.push('#' + JSON.stringify(v));
+}
+
 function computedCtxHashesOf(node, env, flags) {
   let chainA = 0x811c9dc5 >>> 0;
   let chainB = 0x9e3779b9 >>> 0;
@@ -3955,7 +3937,6 @@ function computedCtxHashesOf(node, env, flags) {
   const hasOfType = flags.ofType;
   const hasSib = flags.sibComb;
   for (let cur = node.parentElement; cur; cur = cur.parentElement) {
-    // 全部用纯局部变量做 FNV 双通道累积，不读写模块全局、不调用 mhStr/mhInt
     let h1 = 0x811c9dc5 >>> 0, h2 = 0x9e3779b9 >>> 0;
     const ts = tagLowerCached(cur.tagName);
     for (let j = 0; j < ts.length; j += 1) { const c = ts.charCodeAt(j); h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (c + j), 0x85ebca6b) >>> 0; }
@@ -3990,26 +3971,24 @@ function computedCtxHashesOf(node, env, flags) {
       for (let j = 0; j < vs.length; j += 1) { h1 = Math.imul(h1 ^ vs.charCodeAt(j), 0x01000193) >>> 0; h2 = Math.imul(h2 ^ vs.charCodeAt(j), 0x85ebca6b) >>> 0; }
       h1 = Math.imul(h1 ^ 0x7c, 0x01000193) >>> 0;
     }
-    let bits = (cur._focused ? 1 : 0) | (cur._focusVisible ? 2 : 0) | (focusModalityDisabled() ? 4 : 0)
+    const bits = (cur._focused ? 1 : 0) | (cur._focusVisible ? 2 : 0) | (focusModalityDisabled() ? 4 : 0)
       | (focusInputModality === 'keyboard' ? 8 : 0) | (hasFwFlag && hasFocusWithin(cur) ? 16 : 0);
     h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (bits + 13), 0x85ebca6b) >>> 0;
     if (hasEmpty) {
       let hasKid = 0;
       const kids = cur._children || [];
       for (let i = 0; i < kids.length; i += 1) { if (!kids[i]._pseudo) { hasKid = 1; break; } }
-      const eb = (!hasKid && !cur._text) ? 1 : 0;
-      h1 = Math.imul(h1 ^ eb, 0x01000193) >>> 0;
+      h1 = Math.imul(h1 ^ ((!hasKid && !cur._text) ? 1 : 0), 0x01000193) >>> 0;
     }
     if (hasChildPos || hasOfType) {
       const p = cur.parentElement;
       let ci = 0, ec = 0, oi = 0, oc = 0;
       if (p && p._children) {
-        const tagLow = ts;
         for (let i = 0; i < p._children.length; i += 1) {
           const c = p._children[i];
           if (c._pseudo || c.nodeType !== 1) continue;
           ec += 1; if (c === cur) ci = ec;
-          if (hasOfType && tagLowerCached(c.tagName) === tagLow) { oc += 1; if (c === cur) oi = oc; }
+          if (hasOfType && tagLowerCached(c.tagName) === ts) { oc += 1; if (c === cur) oi = oc; }
         }
       }
       if (hasChildPos) { h1 = Math.imul(h1 ^ ci, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (ec + 3), 0x85ebca6b) >>> 0; }
@@ -4037,13 +4016,13 @@ function computedCtxHashesOf(node, env, flags) {
   CTX_OUT.h1 = chainA >>> 0; CTX_OUT.h2 = chainB >>> 0;
 }
 
-// 数值部分放入 N（顺序由 mask 唯一决定），字符串部分以 netstring (len, str) 推入 P。
-function computedSelfPush(node, env, flags, P, N) {
+// 数值全部入 N（固定顺序），字符串/值全部以「单 token」经 pushKeyToken 入 P；P 最后用 '\u0001' 一次 join 成扁平串。
+// N.join(',') 的 header 串仅含数字与逗号，作为 P[0] 固定首 token（不以 '#' 开头不含分隔符），之后各 token 由 header 内 mask 与三个 count 唯一分段。
+function computedSelfTokens(node, env, flags, P, N) {
   const mask = (flags.childPos ? 1 : 0) | (flags.ofType ? 2 : 0) | (flags.classAttr ? 4 : 0) | (flags.sibComb ? 8 : 0) | (env.hasEmpty ? 16 : 0);
   N.push(mask);
-  // 字符串固定顺序：tag、id、sorted classes、[className?]、role
-  P.push((tagLowerCached(node.tagName)).length, (tagLowerCached(node.tagName)));
-  P.push((node.id || '').length, (node.id || ''));
+  pushKeyToken(P, tagLowerCached(node.tagName));
+  pushKeyToken(P, node.id || '');
   let classes = '';
   const clsSet = node._classes;
   if (clsSet && clsSet.size === 1) classes = clsSet.values().next().value || '';
@@ -4053,18 +4032,23 @@ function computedSelfPush(node, env, flags, P, N) {
     CLS_SCRATCH.sort();
     classes = CLS_SCRATCH.join(' ');
   }
-  P.push((classes).length, (classes));
-  if (flags.classAttr) P.push((node.className == null ? '' : String(node.className)).length, (node.className == null ? '' : String(node.className)));
-  P.push((node.role || '').length, (node.role || ''));
+  pushKeyToken(P, classes);
+  if (flags.classAttr) pushKeyToken(P, node.className == null ? '' : String(node.className));
+  pushKeyToken(P, node.role || '');
 
-  // attrs（名册内按固定排序 attrNames 顺序 → 字符串无需另加键名也能对齐，但仍保留长度分隔稳妥）
   const attrs = node.attrs || {};
   const attrNames = env.attrNames;
-  for (let i = 0; i < attrNames.length; i += 1) {
-    const v = attrs[attrNames[i]];
+  const attrLen = attrNames.length;
+  let attrCnt = 0;
+  // 先算 attr 数量放 N，再按固定 attrNames 顺序推 (key, val) token 对
+  for (let i = 0; i < attrLen; i += 1) if (attrs[attrNames[i]] !== undefined) attrCnt += 1;
+  N.push(attrCnt);
+  for (let i = 0; i < attrLen; i += 1) {
+    const k = attrNames[i];
+    const v = attrs[k];
     if (v === undefined) continue;
-    P.push((attrNames[i]).length, (attrNames[i]));
-    pushNsVal(P, v);
+    pushKeyToken(P, k);
+    pushKeyToken(P, v);
   }
 
   const pseudoBits = (node._focused ? 1 : 0)
@@ -4097,7 +4081,7 @@ function computedSelfPush(node, env, flags, P, N) {
   }
   if (flags.sibComb && node.parentElement && node.parentElement._children) {
     const kids = node.parentElement._children;
-    let hA = 0x811c9dc5, hB = 0x9e3779b9;
+    let hA = 0x811c9dc5 >>> 0, hB = 0x9e3779b9 >>> 0;
     for (let i = 0; i < kids.length; i += 1) {
       const c = kids[i];
       if (c === node) break;
@@ -4110,7 +4094,7 @@ function computedSelfPush(node, env, flags, P, N) {
     N.push(hA >>> 0, hB >>> 0);
   }
 
-  // inline（保留声明顺序不排序）— 先算数量进 N 以便字符串区无需分隔标记
+  // inline（保留声明顺序不排序）：先 push inlineCount 到 N（在 N 尾部固定顺序），再推 key/val token
   const inlineValues = node.style && node.style._values && typeof node.style._values === 'object' ? node.style._values : null;
   const bag = inlineValues || (node.style && typeof node.style.toJSON === 'function' ? node.style.toJSON() : { ...(node.style || {}) });
   const bootKeys = node._bootRuleKeys;
@@ -4121,8 +4105,8 @@ function computedSelfPush(node, env, flags, P, N) {
   for (let i = 0; i < bagKeys.length; i += 1) {
     const k = bagKeys[i];
     if (bootKeys && bootKeys.has(k)) continue;
-    P.push((k).length, (k));
-    pushNsVal(P, bag[k]);
+    pushKeyToken(P, k);
+    pushKeyToken(P, bag[k]);
   }
 
   const base = node.baseStyle;
@@ -4131,89 +4115,26 @@ function computedSelfPush(node, env, flags, P, N) {
   N.push(baseKeys.length);
   for (let i = 0; i < baseKeys.length; i += 1) {
     const k = baseKeys[i];
-    P.push((k).length, (k));
-    pushNsVal(P, base[k]);
+    pushKeyToken(P, k);
+    pushKeyToken(P, base[k]);
   }
 }
 
-function copySnapshotValue(v, depth) {
-  if (v == null || typeof v !== 'object') {
-    return (typeof v === 'function' || typeof v === 'symbol') ? SNAPSHOT_UNSUPPORTED : v;
-  }
-  if (depth > 12) return SNAPSHOT_UNSUPPORTED;
-  if (Array.isArray(v)) {
-    const out = new Array(v.length);
-    for (let i = 0; i < v.length; i += 1) {
-      const c = copySnapshotValue(v[i], depth + 1);
-      if (c === SNAPSHOT_UNSUPPORTED) return SNAPSHOT_UNSUPPORTED;
-      out[i] = c;
+// 仅检查不拷贝不 freeze：跳过非纯样式值（function/symbol/Map/类实例等）的写入，普通 string/number/boolean/null/数组/plain object 均可直接共享。
+function isPlainComputedValues(computed) {
+  const keys = Object.keys(computed);
+  for (let i = 0; i < keys.length; i += 1) {
+    const v = computed[keys[i]];
+    if (v === null || typeof v !== 'object') {
+      if (typeof v === 'function' || typeof v === 'symbol') return false;
+      continue;
     }
-    return out;
-  }
-  const proto = Object.getPrototypeOf(v);
-  if (proto !== Object.prototype && proto !== null) return SNAPSHOT_UNSUPPORTED;
-  const out = {};
-  for (const k of Object.keys(v)) {
-    const c = copySnapshotValue(v[k], depth + 1);
-    if (c === SNAPSHOT_UNSUPPORTED) return SNAPSHOT_UNSUPPORTED;
-    out[k] = c;
-  }
-  return out;
-}
-
-function freezeSnapshotTree(v) {
-  if (!v || typeof v !== 'object' || Object.isFrozen(v)) return;
-  Object.freeze(v);
-  for (const k of Object.keys(v)) freezeSnapshotTree(v[k]);
-}
-
-function buildFrozenComputedSnapshot(computed) {
-  const snapshot = {};
-  for (const key of Object.keys(computed)) {
-    const copied = copySnapshotValue(computed[key], 0);
-    if (copied === SNAPSHOT_UNSUPPORTED) return null;
-    snapshot[key] = copied;
-  }
-  const important = computed.important instanceof Set ? new Set(computed.important) : new Set(EMPTY_IMPORTANT_SET);
-  Object.defineProperty(snapshot, 'important', { value: important, enumerable: false, writable: false, configurable: false });
-  Object.defineProperty(snapshot, '_inheritsColor', { value: computed._inheritsColor === true, enumerable: false, writable: false, configurable: false });
-  if (computed._currentColorRaw) {
-    const rawCopy = copySnapshotValue(computed._currentColorRaw, 0);
-    if (rawCopy === SNAPSHOT_UNSUPPORTED) return null;
-    freezeSnapshotTree(rawCopy);
-    Object.defineProperty(snapshot, '_currentColorRaw', { value: rawCopy, enumerable: false, writable: false, configurable: false });
-  }
-  if (computed._vars) {
-    const varsCopy = copySnapshotValue(computed._vars, 0);
-    if (varsCopy === SNAPSHOT_UNSUPPORTED) return null;
-    freezeSnapshotTree(varsCopy);
-    Object.defineProperty(snapshot, '_vars', { value: varsCopy, enumerable: false, writable: false, configurable: false });
-  }
-  freezeSnapshotTree(snapshot);
-  Object.freeze(important);
-  return snapshot;
-}
-
-// 64KB 双 bit Bloom：返回 true=指纹此前已见过（允许本次写快照）；false=首次见（已记录两位，本次跳过写快照）
-function bloomCheckAndMark(fp1, fp2) {
-  const bloom = admissionBloom;
-  const b1 = fp1 >>> 0, b2 = fp2 >>> 0;
-  const i1 = b1 & ADMISSION_BLOOM_BIT_MASK;
-  const i2 = b2 & ADMISSION_BLOOM_BIT_MASK;
-  const byte1 = i1 >>> 3, mask1 = 1 << (i1 & 7);
-  const byte2 = i2 >>> 3, mask2 = 1 << (i2 & 7);
-  const seen = ((bloom[byte1] & mask1) !== 0) && ((bloom[byte2] & mask2) !== 0);
-  if (!seen) {
-    bloom[byte1] |= mask1;
-    bloom[byte2] |= mask2;
-    admissionBloomInserts += 1;
-    // 定期清零维持低假阳性率；清零只可能让部分二见键再被当首见跳过一次写，绝不产生错误命中
-    if (admissionBloomInserts >= ADMISSION_BLOOM_RESET_INSERTS) {
-      bloom.fill(0);
-      admissionBloomInserts = 0;
+    if (!Array.isArray(v)) {
+      const proto = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== null) return false;
     }
   }
-  return seen;
+  return true;
 }
 
 function resolveComputedStyleViaContentCache(node, rules, variables) {
@@ -4224,10 +4145,8 @@ function resolveComputedStyleViaContentCache(node, rules, variables) {
     return resolveComputedStyleBase(node, rules, variables);
   }
   if (!computedSnapshotCache) computedSnapshotCache = new Map();
-  if (!admissionBloom) admissionBloom = new Uint8Array(ADMISSION_BLOOM_BYTES);
   const cache = computedSnapshotCache;
 
-  // 先确保父链 _computed 已解析（与基线一致），供父继承/父 _vars id 入键
   const parent = node.parentElement;
   const parentComputed = parent ? (parent._computed || resolveComputedStyle(parent, rules, variables)) : null;
 
@@ -4245,65 +4164,44 @@ function resolveComputedStyleViaContentCache(node, rules, variables) {
   N.length = 0;
   P.length = 0;
   N.push(ctxH1, ctxH2, ps.hA, ps.hB, ps.vA, ps.vB);
-  P.push(0, 0); // 预留 (headerStr.length, headerStr) 头槽位
-  pushNs(P, envStr); // envStr 以 netstring 写入 P，紧邻其后就是 selfPush 字符串区
-  computedSelfPush(node, env, flags, P, N); // N 追加 mask + 结构数字 + inlineCount/baseCount；P 追加 netstring 字符串
-  const headerStr = N.join(','); // N 仅含整数（由 ',' 分隔），作 netstring 首段时以长度前缀界定，100% 无歧义
-  P[0] = headerStr.length;
-  P[1] = headerStr;
-  const key = P.join(''); // P 严格为 [len, str, len, str, ...]，一次 C++ join 成扁平串
-  // 从完整精确 key 派生两个 32 位指纹给 Bloom（仅准入用；全串 FNV 保证低假阳性率）
-  let h1 = 0x811c9dc5;
-  for (let i = 0; i < key.length; i += 1) h1 = Math.imul(h1 ^ key.charCodeAt(i), 0x01000193) >>> 0;
-  let h2 = Math.imul(h1 ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
-  h2 ^= h2 >>> 15;
+  P.push(''); // P[0] 固定留给 headerStr
+  pushKeyToken(P, envStr); // envStr 为数字/逗号/小写字母无分隔符与 # 前缀，单 token 原样入
+  computedSelfTokens(node, env, flags, P, N);
+  const headerStr = N.join(',');
+  P[0] = headerStr;
+  const key = P.join('\u0001');
   const cachedHit = cache.get(key);
   const tk1 = performance.now();
   stats.keyMs += tk1 - tk0;
 
   if (cachedHit !== undefined) {
-    const snapshot = cachedHit;
-    cache.delete(key);
-    cache.set(key, snapshot);
-    node._computed = snapshot;
+    // 命中：直接令 node._computed 指向同一个基线原生 computed 引用，跳过重算级联
+    node._computed = cachedHit;
     node._computedStale = null;
     node._computedTouched = true;
-    syncCssAnimations(node, snapshot);
+    syncCssAnimations(node, cachedHit);
     stats.hits += 1;
     stats.sharedAssignments += 1;
-    return snapshot;
+    return cachedHit;
   }
 
-  // miss：查「首见指纹」准入。首见只记 Bloom 指纹，直接返回基线未冻结原结果，跳过深拷贝/深冻结/写 LRU！
+  // 首见即写（无 Bloom 推迟、无深拷贝、无 freeze）：跑基线拿原生结果引用后直接存引用
   stats.misses += 1;
-  const seenBefore = bloomCheckAndMark(h1, h2);
-  if (!seenBefore) {
-    stats.admissionSkipped += 1;
-    const tc0 = performance.now();
-    const firstResult = resolveComputedStyleBase(node, rules, variables);
-    stats.computeMs += performance.now() - tc0;
-    stats.computeCount += 1;
-    return firstResult;
-  }
-
-  // 第二次见到（或 Bloom 假阳性保守放行）：正常算基线级联后构造深拷贝深冻结快照写入 LRU
   const tc0 = performance.now();
   const computed = resolveComputedStyleBase(node, rules, variables);
   stats.computeMs += performance.now() - tc0;
   stats.computeCount += 1;
-  const snapshot = buildFrozenComputedSnapshot(computed);
-  if (snapshot) {
-    cache.set(key, snapshot);
+  if (isPlainComputedValues(computed)) {
+    cache.set(key, computed);
     while (cache.size > COMPUTED_SNAPSHOT_CACHE_LIMIT) {
       cache.delete(cache.keys().next().value);
     }
-    node._computed = snapshot;
-    node._computedStale = null;
-    node._computedTouched = true;
-    stats.snapshotWrites += 1;
-    return snapshot;
+    node._computed = computed; // 与基线赋值一致（基线内部已赋值同一对象）
+    stats.storeCount += 1;
+    stats.snapshotWrites += 1; // 兼容旧字段名
+  } else {
+    stats.uncachedUnsupported += 1;
   }
-  stats.uncachedUnsupported += 1;
   return computed;
 }
 
