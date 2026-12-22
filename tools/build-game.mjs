@@ -8,10 +8,11 @@
  * 编译（HTML/CSS → compiled.json、游戏 bundle）由 typora 自带的兼容层编译器完成；
  * 这里只把引导脚本换成 typora 的：布局走 Rust 内核，绘制走 WebGL2。
  */
-import { copyFileSync, existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { GAMES_ROOT } from "../compat/tools/paths.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const compatDir = path.join(root, "compat");
@@ -30,6 +31,8 @@ function parseArgs(argv) {
     if (arg === "--runtime-prefix") { config.runtimePrefix = argv[++index] || ""; continue; }
     if (arg === "--compat-prefix") { config.compatPrefix = argv[++index] || ""; continue; }
     if (arg === "--wasm") { config.wasm = argv[++index] || ""; continue; }
+    if (arg === "--prebake") { config.prebake = true; continue; }
+    if (arg === "--no-prebake") { config.prebake = false; continue; }
     if (arg.startsWith("--")) throw new Error("[typora-build] 未知参数 " + arg);
     rest.push(arg);
   }
@@ -47,6 +50,25 @@ const config = parseArgs(process.argv.slice(2));
 if (!config.game) {
   console.error("[typora-build] 用法: node tools/build-game.mjs <gameId> [--out <目录>] [--runtime-prefix ../src] [--compat-prefix ../compat/src] [--wasm ../layout_kernel.wasm]");
   process.exit(2);
+}
+
+// PREBAKE-1 B1 可选预烘开关：显式 --prebake（或环境变量 TYPORA_PREBAKE=1）或游戏 lowpoly.json 的 typoraPrebake===true。
+// 默认不传时完全走原路径：不跑额外 Chrome、不产 prebake.json、typora-boot.js / index.html 与基线逐字节一致。
+function readLowpolyPrebakeFlag(gameId) {
+  try {
+    const f = path.join(GAMES_ROOT, gameId, "lowpoly.json");
+    if (!existsSync(f)) return false;
+    const j = JSON.parse(readFileSync(f, "utf8"));
+    return j && j.typoraPrebake === true;
+  } catch { return false; }
+}
+const lowpolyPrebake = readLowpolyPrebakeFlag(config.game);
+const envPrebake = process.env.TYPORA_PREBAKE;
+const prebakeEnabled = config.prebake === true || envPrebake === "1" || (config.prebake !== false && envPrebake !== "0" && lowpolyPrebake);
+let prebakeEngineHash = "";
+if (prebakeEnabled) {
+  const { computeEngineHash } = await import("./prebake/engine-hash.mjs");
+  prebakeEngineHash = computeEngineHash(root);
 }
 
 const outDir = config.out ? path.resolve(config.out) : path.join(root, "build", config.game);
@@ -69,8 +91,12 @@ const compatPrefix = trim(config.compatPrefix) || relativeImport(outDir, path.jo
 const runtimePrefix = trim(config.runtimePrefix) || relativeImport(outDir, path.join(root, "src"));
 const wasm = trim(config.wasm) || relativeImport(outDir, path.join(root, "layout-kernel", "dist", "layout_kernel.wasm"));
 
+const prebakeBootGlobals = prebakeEnabled
+  ? ["globalThis.__typoraPrebakeUrl = \"./prebake.json\";", "globalThis.__typoraPrebakeEngineHash = " + JSON.stringify(prebakeEngineHash) + ";"]
+  : [];
 const bootSource = [
   "// 由 typora/tools/build-game.mjs 生成，请勿手改。",
+  ...prebakeBootGlobals,
   "import { startTypora } from " + JSON.stringify(runtimePrefix + "/page/boot.js") + ";",
   "await startTypora({",
   "  compatBase: " + JSON.stringify(compatPrefix) + ",",
@@ -106,7 +132,7 @@ try {
     [path.join(root, "src", "page", "boot.js"), path.join(outDir, "typora-runtime.js")],
     [compatEntry, path.join(outDir, "typora-compat.js")]
   ]) {
-    buildSync({
+    const esbuildOptions = {
       entryPoints: [entry],
       outfile,
       bundle: true,
@@ -118,7 +144,9 @@ try {
       // 兼容层里有一个可选的 `await import('taffy-layout')` 兜底后端（运行时 try/catch），
       // 让它保持动态 import、不参与打包。
       external: ["taffy-layout"]
-    });
+    };
+    if (prebakeEnabled) esbuildOptions.define = { __TYPORA_PREBAKE_ENGINE_HASH__: JSON.stringify(prebakeEngineHash) };
+    buildSync(esbuildOptions);
   }
   unlinkSync(compatEntry);
   bundled = true;
@@ -131,6 +159,7 @@ try {
 if (bundled) {
   const bundledBoot = [
     "// 由 typora/tools/build-game.mjs 生成（打包版），不要手改。",
+    ...prebakeBootGlobals,
     "import { startTypora } from \"./typora-runtime.js\";",
     "await startTypora({",
     "  compatBase: " + JSON.stringify(compatPrefix) + ",",
@@ -173,6 +202,31 @@ writeFileSync(path.join(outDir, "index.html"), [
   ""
 ].join("\n"), "utf8");
 
+// PREBAKE-1 B1 打包钩子：开启时产出 site/typora/<id>/prebake.json（与 warm-manifest 同级）并跑 Editor 零进包扫描硬门。
+if (prebakeEnabled) {
+  try {
+    const { runPrebake } = await import("./prebake/run-prebake.mjs");
+    const { scanPrebakePackage } = await import("./prebake/scan-package.mjs");
+    let bakedVp = null;
+    try { bakedVp = JSON.parse(readFileSync(path.join(outDir, "compiled.json"), "utf8")).viewport || null; } catch { bakedVp = null; }
+    const vpW = config.viewport && config.viewport.width > 0 ? config.viewport.width : (bakedVp && bakedVp.width > 0 ? bakedVp.width : 800);
+    const vpH = config.viewport && config.viewport.height > 0 ? config.viewport.height : (bakedVp && bakedVp.height > 0 ? bakedVp.height : 997);
+    const pb = await runPrebake({
+      game: config.game,
+      webOutDir: outDir,
+      viewport: vpW + "x" + vpH,
+      engineHash: prebakeEngineHash,
+    });
+    if (pb.prebakeRequestsDuringCollection !== 0) throw new Error("[typora-build] 采集期意外发起 prebake.json 请求");
+    const scan = scanPrebakePackage(outDir);
+    if (!scan.ok) throw new Error("[typora-build] Editor 特征进包扫描失败: " + JSON.stringify(scan.hits.slice(0, 5)));
+    if (!existsSync(path.join(outDir, "prebake.json"))) throw new Error("[typora-build] prebake.json 未生成");
+    console.log("[typora-build] prebake entries=" + pb.entries + " raw=" + pb.rawBytes + "B gzip=" + pb.gzipBytes + "B br=" + pb.brotliBytes + "B");
+  } catch (error) {
+    console.error("[typora-build] prebake 失败（硬失败拒绝静默回退出包）:", error && error.message ? error.message : error);
+    process.exit(1);
+  }
+}
 console.log("[typora-build] " + config.game + " → " + outDir);
 console.log("  compat : " + compatPrefix);
 console.log("  runtime: " + runtimePrefix);

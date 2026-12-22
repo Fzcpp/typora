@@ -11,6 +11,7 @@
  * 无文本请求 / 全 preload 命中时零 measure 调用。
  */
 import { styleCompactKeyOf } from "./text-registry.js";
+import { createPrebakeController, isPrebakeEnabled } from "./prebake-table.js";
 
 const EMPTY_OPTIONS = Object.freeze({});
 
@@ -56,6 +57,18 @@ export function createTextBatchScheduler(options = {}) {
   // 不含 rawStyle 身份引用。回退开关 __typoraDisableTextBatchMetaCache=true 完全走上方原逻辑。
   const metaContentCache = new Map();
   const META_CONTENT_CACHE_LIMIT = 512;
+  // B1 预烘表控制器（默认 off；仅 __typoraEnablePrebakeTable=true 且未设 __typoraDisablePrebakeTable 时查表/异步加载）
+  const prebakeController = createPrebakeController({
+    getMetricsRev,
+    getViewportBits,
+    rules: options.rules,
+    prebakeUrl: options.prebakeUrl,
+    prebakeFetchImpl: options.prebakeFetchImpl,
+    prebakeTable: options.prebakeTable,
+    prebakeEngineHash: options.prebakeEngineHash,
+    prebakeRulesDigest: options.prebakeRulesDigest,
+    getFontCtx: options.getPrebakeFontCtx,
+  });
 
   function createBatch() {
     const requests = [];
@@ -80,6 +93,18 @@ export function createTextBatchScheduler(options = {}) {
       }
       const cssStyle = prepareStyle(rawStyle || {}) || {};
       const sig = computeSig(cssStyle);
+      // B1 预烘表命中：省掉 styleCompactKeyOf 长串序列化与 fontStylePrefix 拼串；sig 实时算保证会话 id/metricsRev 精确
+      if (isPrebakeEnabled()) {
+        const prebakeEntry = prebakeController.lookup(cssStyle, sig);
+        if (prebakeEntry) {
+          const prebakedStyleKey = prebakeEntry.styleKey;
+          const meta = rollback
+            ? { cssStyle, styleKey: prebakedStyleKey, sig }
+            : { cssStyle, styleKey: prebakedStyleKey, sig, fontStylePrefix: prebakeEntry.fontStylePrefix };
+          if (rawStyle && typeof rawStyle === "object") styleMetaCache.set(rawStyle, meta);
+          return meta;
+        }
+      }
       const styleKey = styleCompactKeyOf(cssStyle);
       if (rollback) {
         const meta = { cssStyle, styleKey, sig };
@@ -328,6 +353,8 @@ export function createTextBatchScheduler(options = {}) {
     createBatch,
     stats,
     resetStats,
+    prebakeStats: () => prebakeController.stats(),
+    get prebakeReady() { return prebakeController.readyPromise; },
   };
 }
 
