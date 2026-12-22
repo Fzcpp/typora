@@ -21,7 +21,7 @@
  */
 
 import { buildRequest, compactStyle, resolveViewportUnits } from '../layout/rust-backend.js';
-import { styleCompactKeyOf, viewportBitsOf } from '../layout/text-registry.js';
+import { styleCompactKeyOf, viewportBitsOf, f32BitsOf } from '../layout/text-registry.js';
 import { cssStyleOf } from './css.js';
 
 export const PREWARM_MANIFEST_SCHEMA = 'b17-warm-manifest-v1';
@@ -313,6 +313,10 @@ export function createPrewarm(options = {}) {
       templateVariantsSkipped: 0,
       templateCursorSteps: 0,
       templateCursorYields: 0,
+      // P0② 新增只读观测计数（不改既有字段语义）：
+      activeCursorCancelCount: 0,
+      v2P3StepOverChunkCount: 0,
+      v2P3MaxStepMs: 0,
       skippedReasons: {},
     },
   };
@@ -419,9 +423,20 @@ export function createPrewarm(options = {}) {
     } catch { /* ignore */ }
   };
 
+  const cancelActiveV2Cursor = (reason) => {
+    if (!activeV2Cursor) return;
+    const entry = activeV2Cursor;
+    activeV2Cursor = null;
+    state.v2.activeCursorCancelCount += 1;
+    try {
+      if (entry.cursor && typeof entry.cursor.cancel === 'function') entry.cursor.cancel(reason);
+    } catch { /* 取消回调异常不阻断清理 */ }
+  };
+
   const finish = (status, reason) => {
     if (finished) return;
     finished = true;
+    cancelActiveV2Cursor(reason || status || 'finish');
     clearSchedule();
     detachInput();
     finishStageTiming();
@@ -441,6 +456,7 @@ export function createPrewarm(options = {}) {
   const cancelBeforeStart = (reason) => {
     if (finished) return;
     finished = true;
+    cancelActiveV2Cursor(reason || 'cancelled');
     clearSchedule();
     detachInput();
     state.status = 'aborted';
@@ -485,13 +501,20 @@ export function createPrewarm(options = {}) {
     return Number.isFinite(px) && px > 0 ? px : parentPx;
   };
   const stylesFor = (ref) => {
-    const key = String(ref || '');
-    let cached = styleCache.get(key);
-    if (cached) return cached;
-    const raw = resolveRawStyle(key) || {};
+    const styleKey = String(ref || '');
+    const raw = resolveRawStyle(styleKey) || {};
     const parentRaw = raw.parentFontPx != null ? Number(raw.parentFontPx) : 16;
     const parentFontPx = Number.isFinite(parentRaw) && parentRaw > 0 ? parentRaw : 16;
     const rootPx = rootFontPx();
+    // P0② 复合键：styleRef + 当前 viewport bits（P0① 合入后自动含 DPR）+ 根/父字号 f32 bits
+    // + flex baseline 回退开关位。复合键保留跨上下文条目，pending replay 晚到时可按新上下文重建。
+    const key = styleKey
+      + '|' + viewportBitsOf(options.viewport)
+      + '|' + f32BitsOf(rootPx)
+      + '|' + f32BitsOf(parentFontPx)
+      + '|' + (globalThis.__typoraDisableFlexBaselineAlign === true ? '1' : '0');
+    let cached = styleCache.get(key);
+    if (cached) return cached;
     const compact = compactStyle(raw, options.viewport, parentFontPx, rootPx);
     // P1 度量样式：与运行期 measure 回调一致（rust 布局 compactStyle → cssStyleOf）。
     const css = cssStyleOf(compact);
@@ -1010,9 +1033,15 @@ export function createPrewarm(options = {}) {
             const cursorObj = options.v2Adapter.createWarmTemplateCursor(stateArg, entries, stylesFor);
             activeV2Cursor = { item, cursor: cursorObj };
           }
+          if (finished || !activeV2Cursor) {
+            if (finished) return;
+            continue;
+          }
+          const activeEntry = activeV2Cursor;
+          const cur = activeEntry.cursor;
           let step = null;
+          const stepStarted = nowMs();
           try {
-            const cur = activeV2Cursor.cursor;
             if (cur && !cur.done) {
               state.v2.templateCursorSteps += 1;
               step = cur.step({ maxVariants: V2_P3_CURSOR_MAX_VARIANTS, maxMs: V2_P3_CURSOR_MAX_MS });
@@ -1023,6 +1052,16 @@ export function createPrewarm(options = {}) {
           } catch (e) {
             recordError(e);
             step = { done: true, result: { ok: false, error: String(e && e.message ? e.message : e) } };
+          }
+          // P0②：只读观测 P3 单次 step 耗时超过 chunkMs 的次数（不改 maxMs 100 原行为）。
+          const stepMs = nowMs() - stepStarted;
+          if (stepMs > state.v2.v2P3MaxStepMs) state.v2.v2P3MaxStepMs = round3(stepMs);
+          if (stepMs > chunkMs) state.v2.v2P3StepOverChunkCount += 1;
+          // step 内若同步触发 abort/dispose/finish，activeV2Cursor 已被清空且 finished=true：
+          // 不再应用旧 result、不推进 cursor/completed、不继续 step。
+          if (finished || activeV2Cursor !== activeEntry) {
+            if (finished) return;
+            continue;
           }
           if (!step.done) state.v2.templateCursorYields += 1;
           if (step.done) {
@@ -1165,7 +1204,7 @@ export function createPrewarm(options = {}) {
   };
 
   const dispose = () => {
-    if (finished) { clearSchedule(); detachInput(); return; }
+    if (finished) { cancelActiveV2Cursor('disposed'); clearSchedule(); detachInput(); return; }
     if (!started) { cancelBeforeStart('disposed'); return; }
     abort('disposed');
   };
