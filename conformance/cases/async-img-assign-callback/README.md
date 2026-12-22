@@ -1,5 +1,6 @@
 # #189 async-img-assign-callback（pending · 探针官续单 2026-12-22，基线 876c22a）
 
+> **转正（2026-12-22，基线 d50c9ec/PR #198 修复后）**：#189 `async-img-assign-callback` 已登记入默认集（175 例/next=190）。回退开关（运行期）：`__typoraDisableLateDomContentLoaded === true` 不补发 DOMContentLoaded、恢复旧行为（`compat/src/dom/shim.js:1075`，`readyState` 仍恒 complete）。harness 绿仅子集记录，机制判据为浏览器构建页同口径 A/B/C 属性+截图（d50c9ec 复测三格属性均 370 且画出）；`complete`/`naturalWidth` 读回面为单列线索，不在本例判定内。
 **状态**：FAIL（浏览器构建页同口径实测 C 格为空、A/B 绿，按补遗单判据准入），按纪律入 pending 不登记默认集、**不放宽阈值、不改 golden 期望凑绿**。编号 **189** 由总组长预留保留不顺延（`cases.json` 未登记此例，保持 172 例/`next=187`）；转正条件见文末。**harness 双门绿仅子集参考、不得冒称真实页通过**：`runtime/conformance` 管线在原生 DOM 上采样、从不经 shim 生命周期，`DOMContentLoaded` 在原生页必触发，本例 harness 恒绿无牙（对照 #188 同类教训）。
 
 ## 机制

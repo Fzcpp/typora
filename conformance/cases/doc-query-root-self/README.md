@@ -1,5 +1,6 @@
 # #188 doc-query-root-self（pending · 探针官续单 2026-12-22，基线 876c22a）
 
+> **转正（2026-12-22，基线 d50c9ec/PR #198 修复后）**：#188 `doc-query-root-self` 已登记入默认集（175 例/next=190）。回退开关（运行期）：`globalThis.__typoraDisableDocumentRootSelfQuery === true` 恢复旧委托行为（`compat/src/dom/shim.js:711-720`）。harness 绿仅子集记录，机制判据为浏览器构建页同口径四路（d50c9ec 复测四路全中、四格全绿）。
 **状态**：FAIL（浏览器构建页同口径实测三查无一真，与真实游戏面一致），按纪律入 pending 不登记、不以 harness 全绿转正。编号 **188** 已由总组长预留（`next=187` 起点，`cases.json` 未登记此例）；转正条件见文末。**harness 双门全绿为空转**：判定管线在原生 DOM 上采样、从不经 shim 文档查询，本例在 harness 下恒绿，不能外推、不能作转正依据。
 
 ## 机制
