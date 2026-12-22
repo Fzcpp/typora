@@ -1,5 +1,84 @@
 # typora 性能手册（2026-12-16 更新）
 
+## 当前架构与性能口径（2026-12-23 最新，优先读）
+
+> **口径声明（单一事实源对齐）**：本节为当前唯一现行性能口径。**下方 2026-12-22 之前的数字与叙述均为对应 commit 的历史记录**（含早期 SDF 原型/混合讨论、141/141 或 136/136 判定集、27/27 完整门、`7b29000` / `minigame-1` 已同步最新等表述），不代表现行基线或当前状态。引擎权威总纲与权威达标线以根仓 `docs/ARCHITECTURE-AND-VISION.md`（权威版 **v2.1**，2026-12-23）与 `docs/EDITOR-PREBAKE-ROADMAP.md` 为准；冲突时以根仓 v2 与最新持锁实测报告为准。
+
+### A. 当前主线（`147f2f9`）已合入内容与回退开关
+
+主线 HEAD：`147f2f9468b90340fc602e13d941d91d779af032`（`147f2f9`，含批二 v2 #213）。字形已于 `d4c580b`（PR #201）**彻底删除 SDF、只保留位图**（缩放文本按整数 boost 烘焙并纳入缓存键），SDF 无双图集/着色器/开关残留。
+
+| 项 | PR / 提交 | 内容与实测收益 | 开关（未特别注明均默认保持现行行为） |
+|---|---|---|---|
+| Observer 批量记录 | **#204** `cd3c7c8` | innerHTML 事务内暂停细粒度记录、事务后一次性 remove/rebuild，消除稳态 678 节点整树 reset 溢出：增量编码 **14.2ms → 0.3ms**、载荷 **175.7KB（175,685B）→ 19.7KB（19,728B）** | `__typoraDisableObserverOverflowFix` |
+| 背景扫描增量 | **#205** `356d0c9` | 无 CSS url 背景时只扫变化源内联 URL，`scanMs` **17.5ms → 0.1–0.4ms**（styleReads=0） | `__typoraDisableBackgroundSourceScan` |
+| P0①（布局侧）/ P0①b | **#206** `6b38124` / **#209** | #206 把 DPR 贯通 buildRequest/compute/observer/sameViewport/`viewportBitsOf` 三元串与内核 `viewport_gen`；#209 补齐 boot `applyResize` DPR 早退与 `viewport.dpr`、`setViewport({pixelRatio})` 与 resolution MQL | **布局侧 P0① #206 无开关**（回滚=revert）；boot 段 #209 开关 `__typoraDisableBootDprSync` |
+| P0②（prewarm 键与游标） | **#208** `a60eda8` | `styleCache` 复合键（styleRef + viewportBits 含 DPR + rootPx/parentPx f32 bits + baselineOff）+ `activeV2Cursor` 在 finish/abort/dispose 取消释放；`V2_P3_CURSOR_MAX_MS=100` 保留（压到 5ms 会掉 763→759 撞爆 5000ms 预算），仅加只读超限计数 | **布局线 P0② #208 无开关**（回滚=revert） |
+| P0④（文本缓存与 fonts-pending） | **#207** `4481c79` | compat `measureCache` 纳入 `measureGeneration+metricsRev`、字体/metricsRev 失效清缓存；fonts-pending 带 generation/metricsRev/viewportBits 严格校验重放；cursor `cancel` 与自停守卫 | `__typoraDisableTextMeasureCacheRev`、`__typoraDisableWarmGenerationCancel` |
+| 批一 prep 等价提速 | **#211** `c718dc6` | `styleCompactKeyOf` 单趟收集+原生 stringify（V8 手工拼串实测更慢已弃用）、text-batch `metaOf` 内容 LRU（含 `metricsRev`/`fontKey`，512 条）与预拼 `fontStylePrefix`、纯单 `px` 正则快路径、单趟 `removeLiveSubtrees`、级联少分配；输出逐字节等价 | `__typoraDisableTextBatchMetaCache` |
+| 批二 v1（共享快照，**默认 off**） | **#212**（并入 `d360c19`） | 同内容键命中的节点共享深拷贝后深冻结的 `_computed` 快照引用，下游引用 WeakMap（`COMPACT_STYLE_CACHE`、text-batch `styleMetaCache`）连锁命中 | **实验期默认 off**：`__typoraEnableComputedContentCache === true` 开启 |
+| 批二 v2（二次准入修正，**默认 off**） | **#213**（合入为 `147f2f9`） | 64KB Bloom 二次见到才写快照（Map 查找仍用完整精确 key）、netstring 轻量键与候选规则级 `childPos` 门控；本地微基准冷首轮相对 OFF 由正额外开销转为无正额外开销，正式 A/B 复测中 | **实验期默认 off**：`__typoraEnableComputedContentCache === true` 开启 |
+
+### B. 持锁 A/B 实测坐标（菜单切屏峰值帧 `frameMs` 中位）
+
+场景：皇室战争标题→卡组→对战（390×844，seed 1592594996，`chrome.lock` 正式持锁计时口径；跨表不同窗口比较仅作趋势参考，结论以同 HEAD 同窗 on/off 配对为准）：
+
+| 基线 / 配置 | 冷首切卡组 | 冷首切对战 | 稳态卡组 | 稳态对战 | 说明 |
+|---|---:|---:|---:|---:|---|
+| `57d5baf`（#203 专测基线） | **135.6 ms** | **69.5 ms** | **121.0 ms** | **71.3 ms** | 含 observer 4096 记录溢出整树 reset 与全树背景扫描 |
+| `48bcfdc` off（P0+#204/#205） | **133.4 ms** | **64.1 ms** | **108.4 ms** | **45.75 ms** | scanMs 降至 0.1–0.4ms；该窗 post 探针漂移使 windowValid=false，但配对方向一致 |
+| `d360c19` off（含批一 #211，批二关） | **123.3 ms** | **61.9 ms** | **94.9 ms** | **42.75 ms** | 与下一行**同 HEAD、同窗严格对比** |
+| `d360c19` 批二 v1 **on** | **169.1 ms（冷回退）** | **99.6 ms（冷回退）** | **45.0 ms（−52.6%）** | **31.1 ms（达 ≤33ms）** | **20/20 逐 bit PASS、763/763 PASS、off 零缓存 PASS** |
+
+- **批二 v1 正确性**：20/20 canonical checkpoint **逐 bit PASS**（与 Full oracle 逐 bit 一致）、预热 **763/763 PASS**、`budgetExceeded=false`、`off` 臂**零缓存 PASS**（关态确实不走共享快照缓存）。但**冷首切回退**，因此当前**默认保持 off**，未切默认。
+- **v1 冷回退根因**：菜单切屏 `innerHTML` 重建约 311 个新 DOM 节点，按对象身份的 WeakMap 缓存大面积 miss；v1 冷首切内容键查找**全 miss**（miss 13,935 次），先付复杂长键构造税（`keyMs` 90 窗口累计 859ms，均值 **9.55ms/窗**）与**全 miss 时的深拷贝 + 深冻结**快照写入成本（GC 后堆多 7.87MiB）。结果是冷首切多花约 21µs/次无效开销，稳态则因共享引用命中大幅受益（稳卡组 −52.6%、稳对战 31.1ms）。
+- **v2 修正（PR #213 已合入 147f2f9 主线，仍默认 off，正式 A/B 复测中）**：二次准入 + 键轻量化 + 候选级门控。
+  1. **二次准入**：轻量 Bloom 指纹只决定「miss 是否写入快照」，Map 查找始终用完整精确 key（指纹碰撞绝不错命中），首见跳过深拷贝/深冻结/写 LRU；
+  2. **键轻量化**：减少长字符串拼键开销；
+  3. **候选级 `childPos`**：`childIdx`/`className` 位置与属性门控细化到**本节点候选规则**而非全局规则表（避免 40 张卡因位置序号不同拆键）。
+  达标门：冷首切相对 off 不回退（≤3% 内或更快）且稳态保持大胜、正确性全过，再由 Chief 裁决是否切默认开启。
+
+### C. 瓶颈分工与 `prepMs` 拆分（为什么不再优先改 Rust/wasm）
+
+- **内核 wasm 非菜单切屏瓶颈**：峰值帧 `wasmMs` 实测仅 **1.4–6.5ms**（opsPrep 1–5ms），TextBatch 度量 `preloadHits` 100%、预热 763/763 且模板命中稳定。因此下一阶段杠杆在 **JS 适配层 prep/collect/draw 与开发期预构建前移**，不优先改 Rust/wasm。
+- **`prepMs` 互斥拆分**（off 冷卡组约 **63.5ms** / 稳卡组约 **57.25ms**）：
+  - **级联读取 `layoutStyleOf`**：**42.5–45%（约 24–29ms；对战占 67–73%）**——`resolveComputedStyle` 选择器匹配、`Object.keys`/`applyEntries` 展开；
+  - **text-batch 规范化拼键 `text-batch.request`**（`metaOf` → `cssStyleOf`/`fontSignatureOf`/`styleCompactKeyOf`）：**35–40%（约 22ms）**——每峰值帧 **735–1,061 次 `JSON.stringify`**、约 **5,600 次 `Object.keys`**，只为查已预热的度量缓存；
+  - **`compactStyle`**：**7.8–10%（约 5ms）**；prep 内 GC self 为 **0ms**。
+
+### D. 路线取舍与新路线全景（取代旧「仅线性三件套」表述）
+
+- **已否决关闭（防回潮）**：PR #210（`305418b`）**子树盒恢复路线已否决关闭**——Phase 1 首版「子树 canonical 长串 + NodeId 转移/旧盒快照恢复 + L3 collect replay」实测 on 比 off **慢 49.7% / 27.8% / 7.7% / 39.7%**，L1 命中率仅 **3.77%**（parentSig 读写时点错位），`collectMs` 因 canonical 与重绑倒挂，盒恢复还引入 2⁻¹³px f32 加和顺序差。禁止再走「每次拼接整子树 JSON/canonical 长串做键」或「JS 重放 collect 列表替代直接 collect」路线。
+- **当前新路线（多路线协同）**：
+  1. **路线 A：批二快照 v2**（PR #213 已合入 147f2f9（仍默认 off，正式 A/B 复测中））：二次准入 + 键轻量化 + 候选级 `childPos`，修复冷首切回退后裁决默认开启；
+  2. **路线 B：开发期 Editor 烘焙（B1–B5）**：打包前由引擎 Editor 脚本对游戏构建产物预计算并产出紧凑数据文件进包，**Editor 脚本与开发期依赖零进包**，运行期只留轻量只读查表加载器与未命中回退。细则、9 项完美硬门与 PREBAKE-0..3 里程碑见根仓 `docs/EDITOR-PREBAKE-ROADMAP.md`：
+     - **B1** 静态样式键与度量 meta 预烘表（目标砍掉 ~22ms 规范化拼键税的可命中部分；须 O(1) 轻量入口索引，先算长键再查表等于白忙）；
+     - **B2** CSS 规则解析与选择器预编译桶索引产物；
+     - **B3** 模板快速装载（缩短 3.2–4.7s 运行期预热至毫秒级装载；严禁 dump 含 NodeId 指针的 wasm 内存快照硬灌）；
+     - ~~B4 innerHTML 骨架模板克隆~~：**已实测预研否决关闭**（原 `parseFragment` 整屏解析仅 ~1.3ms，骨架走 UINode setter 加速比 0.82–1.0×，最多省 ~1.23ms；副发现 `syncMs` 大头在外层 `createElement`/DOM API 组装与失效标记）；
+     - **B5** 运行时绘制侧配套线（run 动静分离、FBO/纹理池化、渲染样式按共享快照复用与参数预烘）。
+  3. **路线 C：draw / buildRun / collect / rendererDraw 治理**：runCache 命中率已 95–97.9%，但每次切换固定 **60–90 次 runBuilds**「钉子户」段；冷首切 `collectMs` ~21.6ms（`cssStyleOf` self 约 25%、`resolveViewportUnits` 约 10%）、`buildRun` 约 23–25ms、`rendererDraw` 约 14ms。先由性能官专项 CPU profile 定量冻结参数，再动 `scene.js`（动静拆 run、FBO 尺寸池化、渲染样式按快照引用缓存/预烘、`TypedArray` 缓冲复用与按纹理批处理）。
+  4. **路线 D：Phase 2 分片调度 + 双缓冲原子切换**：prep/collect/draw 非原子部分按 **6ms 软 / 8ms 硬** 帧预算切片，旧屏保持显示、新屏后台建成后原子替换（`kernel_step` 单次原子段与 GL layer 原子操作不可中断）。明确物理边界：分片消除单帧 >16.7ms 长帧体感卡顿，但**不单独等于 ≤50ms 冷首切总时延答案**，必须与 A/B/C 减量协同。
+
+### E. ⚠️ 工具链重大陷阱（2026-12-23 实测发现，改动级联必读）
+
+> **`template-gate.mjs` 不重打 `typora-compat.js`！** 标准 `template-gate` 只重建 `typora-runtime.js`，而 `boot.js` **优先加载 compat bundle（`typora-compat.js`）**。因此：
+> - **凡修改 `compat/src/ui/tree.js` 级联或 `tree.js` 内解析器，必须用新鲜 compat bundle 验证**：通过 `page.route` 拦截注入由当前源码现打包的 `typora-compat.js`，或重打夹具（重跑夹具准备脚本），并**核对 `typora-compat.js` 的 sha256 与标记字符串**，否则会得到「改动未生效」的假绿或「零收益」假结论！
+> - **`runtime-layout.mjs` 主布局样式走 Chrome 原生 `getComputedStyle`，不经 `tree.js` 级联**：`runtime-layout` 192/192 通过**不能**证明 `tree.js` 级联改动已生效，更不能替代级联等价/逐 bit 对拍验证！
+> - 另注意本机 Chrome 159 headless 环境限制：CDP `Emulation.setDeviceMetricsOverride` 仅改 `deviceScaleFactor` 不自动派发 resize/MQL change，DPR 相关测试须显式触发 resize 验证逻辑链。
+
+### F. 正式 Gate 门与发布状态现状（2026-12-23）
+
+- **正式性能门（非菜单切屏工作面）**：`timer` **0.37–0.40（门 0.3）FAIL**、`elixir` **0.75–0.79（门 0.5）FAIL**（`d4c580b` 归一化主判定现 3 PASS / 2 FAIL），与菜单切屏属不同工作面，另行定性不混派；`battle` 门存在贴线风险需关注。**模板命中仅观察**，不作硬阻断门。
+- **硬约束不变**：`inkMassMax=0.15` 不放宽、硬计数 `213/201/361/421` 不动、golden 只能由原版 Chrome 生成（不得手改）、预热 763/763 与 5000/2500/1200ms 预算及 1536 entries / 50MiB TemplateCache 顶不动；判定集与 runtime 现行口径为 **192/192 全绿、runtime 双口径 192/192**。
+- **子仓主线 ≠ 已部署**：typora `origin/main` 已到 `147f2f9`，但根仓 `origin/main`（经 GitHub `ls-remote` 核实的完整 sha `3c8138113c770b78f2601b410f9e7bae2809b1e5`，短哈希 `3c81381`）的 **typora gitlink 仍指 `57d5baf` 未 bump**——#204/#205/P0/批一/批二均**未部署上线**（根仓 bump 与部署仅在用户点名发布节点执行）。
+- **微信端滞后**：微信 `minigame-1` **仍为 `730166c`**，不含 #204/#205、P0 与批一/批二；微信模拟器切屏峰值未实测，真机 DPR 发糊与水果忍者首帧错位未闭环（证据分层：mock < 插件 H5 < 模拟器 < 真机，真机复验须用户亲自执行）。
+
+---
+
+（以下为 2026-12-22 之前各轮原始性能手册记录，按 commit 历史留档保留。）
+
+
 本文记录 typora 当前的性能基线、测量入口、已落地优化和下一步空间。**改渲染/布局/启动路径前先读一遍，改完按这里的门验证。** 持续自主打磨的目标、约束与验收见 `docs/RENDER-PERF-GOAL.md`；文档地图与最新快照见 `docs/README.md`。
 
 > **当前状态（2026-12-16）**：最新完整门 `full-2026-12-16T07-20-33-026Z.json` **27/27（766.9s）**，unit 182/182、runtime layout 141/141、conformance 141/141、pixel probes 69/69、page-diff 羊 0.38%/0.32%、三款 wx-smoke PASS（均 `glyph full-atlas=true`）。皇战最新六轮 A/B 为 `clash-frame-2026-12-16T07-27-21-014Z.json`：frame 中位 **8.8→5.2ms**、frame p99 **24.3→18.3ms**、collect 中位 **6.6→3.1ms**（圣水条恢复逐格充能后的真实 HUD 工作量，A/B 门槛通过）。九份分析报告目标**未全部完成**；`minigame-1` 已同步最新 runtime 与皇战 compiled（圣水条修复），详见 `docs/MINIGAME-1-SYNC.md`。**独立性能工作树第 1 轮（`typora-perf`，分支 `perf/engine-perf-20261216`，已 rebase 到 `3c33dce`）已完成渲染热路径两处优化（字形裁剪链复用、视口边缘平移阴影本地缓存）；补跑完整门 `full-2026-12-16T08-17-17-128Z.json` **27/27（735.2s）**（unit 182/182、runtime 141/141、conformance 141/141、pixel probes 69/69、layer 0 差异、page-diff 羊 0.38%/0.32%、三款 wx-smoke PASS），三轮 `anim-all` 压力门 PASS（typora p99 40.1ms ≤ 48.11ms、>30ms 34/540）；微信模拟器/真机/九款全矩阵未在本分支复验，分析、A/B 与交接见 [PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md](PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md)。**
