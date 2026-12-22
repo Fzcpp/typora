@@ -100,7 +100,7 @@ const manifest = {
   charsets: { digits: '0-9', symbols: [], cjk: [], latin: [] },
   formats: ['m:ss', '×N', 'N/M', 'N.N', '+N', 'N%', '0-10'],
   dynamicStyles: [], assets: { icons: [], images: [], backgrounds: [] },
-  programs: ['rect', 'backdrop', 'glyph', 'glyph-sdf'],
+  programs: ['rect', 'backdrop', 'glyph'],
 };
 const allDynamic = new Set(); const allSymbols = new Set([':', '×', '/', '%', '+', '·', '♛', '←', '!']); const allCjk = new Set(); const allLatin = new Set(); const allAssets = new Set();
 const globalStyleByJson = new Map(); let globalStyleSeq = 0;
