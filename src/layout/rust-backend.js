@@ -115,6 +115,8 @@ export function styleFor(style = {}) {
 // rem 也在这里预解析成 px（内核不识 rem；v2 wire 不动，JS 侧按真实根字号折算）。
 const RESOLVE_UNIT_RE = /(?:^|[^\w-])-?(?:\d*\.)?\d+(?:vmin|vmax|vw|vh|rem)\b/i;
 const SIMPLE_RUNTIME_LENGTH_RE = /^(-?(?:\d+\.?\d*|\.\d+))(vmin|vmax|vw|vh|rem)$/i;
+// 纯单 px 字符串铁定不含 rem/vw/vh/vmin/vmax，提前跳过单位正则扫描（输出严格不变）。
+const PURE_SINGLE_PX_RE = /^-?(?:\d+\.?\d*|\.\d+)px$/;
 
 function runtimeLengthContext(width, height, fontSize, rootFontSize) {
   const w = width > 0 ? width : null;
@@ -253,7 +255,7 @@ export function resolveViewportUnits(style, viewport, rootFontSize = 16, parentF
       if (typeof px === 'number' && Number.isFinite(px)) style[key] = snapBorderWidthPx(px) + 'px';
       continue;
     }
-    if (typeof value !== 'string' || !RESOLVE_UNIT_RE.test(value)) continue;
+    if (typeof value !== 'string' || PURE_SINGLE_PX_RE.test(value) || !RESOLVE_UNIT_RE.test(value)) continue;
     const px = resolveRuntimeLength(value, lengthContext);
     if (typeof px === 'number' && Number.isFinite(px)) {
       style[key] = px + 'px';
@@ -1940,9 +1942,20 @@ export function createRustBackend(options = {}) {
             obs.live.clear();
             syncLiveEntries(entries);
           };
-          const removeLiveSubtree = (rootNode) => {
-            for (const [key, node] of [...obs.live.entries()]) {
-              if (observerNodeIsInSubtree(node, rootNode)) {
+          // 单次扫描移除一批 detached 根的所有子孙 live 项（原逐根全表扫+数组拷贝改为单趟 Map 迭代）：
+          // 节点自身或其任一 parentElement 祖先在 detachedSet 中即移除，存活键集与原逐根删除完全一致。
+          const removeLiveSubtrees = (rootNodes) => {
+            if (!Array.isArray(rootNodes) || !rootNodes.length) return;
+            const detachedSet = rootNodes.length === 1 ? new Set([rootNodes[0]]) : new Set(rootNodes);
+            for (const [key, node] of obs.live) {
+              let cursor = node || null;
+              let guard = 0;
+              let found = false;
+              while (cursor && guard++ < 100000) {
+                if (detachedSet.has(cursor)) { found = true; break; }
+                cursor = cursor.parentElement || null;
+              }
+              if (found) {
                 obs.live.delete(key);
                 if (obs.sigCache) obs.sigCache.delete(key);
               }
@@ -2298,7 +2311,7 @@ export function createRustBackend(options = {}) {
             syncLiveEntries(entries);
             applyBoxes(root, response, { nodeByKey: obs.live });
             const applied = trace ? performance.now() : 0;
-            for (const node of detachedTop) removeLiveSubtree(node);
+            removeLiveSubtrees(detachedTop);
             obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
             const container = runAfterLayout(checkContainers);
             pushTrace({
