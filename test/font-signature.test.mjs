@@ -296,3 +296,312 @@ test('S1 键规范化：浮点噪声同 key 命中缓存；回退开关保留旧
     else globalThis.__typoraDisableFontSignatureV2 = prev;
   }
 });
+
+// ---------------- FSM-1 纯函数 fontSignatureOf 记忆化测试（开关 __typoraEnableFontSigMemo 默认 off） ----------------
+
+const FSM_MEMO_GLOBALS = ['__typoraEnableFontSigMemo', '__typoraDisableFontSigMemo', '__typoraDisableUsedFontFamily'];
+after(() => {
+  for (const k of FSM_MEMO_GLOBALS) { try { delete globalThis[k]; } catch { /* ignore */ } }
+});
+
+function withMemoFlags(enable, disable, fn) {
+  const prevE = globalThis.__typoraEnableFontSigMemo;
+  const prevD = globalThis.__typoraDisableFontSigMemo;
+  if (enable === undefined) delete globalThis.__typoraEnableFontSigMemo; else globalThis.__typoraEnableFontSigMemo = enable;
+  if (disable === undefined) delete globalThis.__typoraDisableFontSigMemo; else globalThis.__typoraDisableFontSigMemo = disable;
+  try { return fn(); } finally {
+    if (prevE === undefined) delete globalThis.__typoraEnableFontSigMemo; else globalThis.__typoraEnableFontSigMemo = prevE;
+    if (prevD === undefined) delete globalThis.__typoraDisableFontSigMemo; else globalThis.__typoraDisableFontSigMemo = prevD;
+  }
+}
+const baselineSig = (s) => withMemoFlags(false, undefined, () => fontSignatureOf(s));
+const baselineSigDisable = (s) => withMemoFlags(true, true, () => fontSignatureOf(s));
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function buildFsmRandomStyles(count) {
+  const rand = mulberry32(0x51a3c9e7);
+  const pick = (arr) => arr[Math.floor(rand() * arr.length) % arr.length];
+  const families = [
+    'sans-serif', 'SERIF', 'Monospace', '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
+    "'Noto Sans SC', 思源黑体, PingFang SC, sans-serif", '  Arial   ,   "Helvetica Neue"  , monospace  ',
+    '"A\\"B Font", fallback-serif', "'Single Quoted Font', Georgia", '"CJK 字体 名", system-ui', '"inherit", serif',
+    '', '   ', null, undefined, 'Times New Roman', 'Bahnschrift, "DIN Alternate", sans-serif',
+  ];
+  const usedFamilies = [undefined, null, '', '   ', 'Used Custom CJK 字体', '  Microsoft YaHei  ', 'SimSun, serif', 123];
+  const sizes = [14, 16, 11.5456, 0, -0, -3, 100.25, NaN, Infinity, -Infinity, '14px', '14.0px', ' 12.5px ', '.75rem', '1.2em', '120%', 'clamp(12px, 2vw, 20px)', 'calc(1em + 2px)', '16', '', 'normal', null, undefined, 14.0000001];
+  const weights = [400, 700, 350.6, 1, 1000, 1500, -10, 'normal', 'bold', 'BOLD', 'lighter', ' 650 ', '400', 400, NaN, '', null, undefined];
+  const styles = ['normal', 'italic', 'oblique', 'oblique 10deg', 'oblique -12.5deg', 'oblique 0.25turn', 'oblique 1.5708rad', 'oblique 100grad', 'oblique  bad ', 'ITALIC', '', null, undefined, 12, NaN];
+  const stretches = ['normal', 'condensed', 'ultra-condensed', 'extra-expanded', '75%', '112.5%', '100', 100, 75, 200.5, 'CONDENSED', 'weird', NaN, null, undefined];
+  const spacings = ['normal', '0px', '2px', '-1.5px', '0.05em', '3px', 0, 1.5, ' 2.50px ', '', null, undefined, 'var(--ls)', NaN];
+  const variants = ['normal', 'tabular-nums', 'tnum lining-nums', 'lnum tnum', 'tnum tnum', 'unknown-x tabular-nums', 'normal tabular-nums', '  TNUM   ZERO  ', '', null, undefined];
+  const features = ['normal', '"kern" 1, "liga" 0', '"tnum", "onum" on', '"kern" off', '"a" 2, "b" 3, "a" 1', '"kern 1', '"unclosed', 'kern 0', '', null, undefined, ['x']];
+  const kernings = ['auto', 'normal', 'none', 'AUTO', ' weird-kern ', '', null, undefined];
+  const dirs = ['ltr', 'rtl', 'LTR', 'initial', '', null, undefined];
+  const transforms = ['none', 'uppercase', 'lowercase', 'capitalize', 'NONE', 'weird-tf', '', null, undefined];
+  const wms = ['horizontal-tb', 'vertical-rl', 'vertical-lr', 'sideways-lr', 'HORIZONTAL-TB', '', null, undefined];
+  const tos = ['mixed', 'upright', 'sideways', 'MIXED', '', null, undefined];
+  const bidi = ['normal', 'embed', 'isolate', 'NORMAL', '', null, undefined];
+  const langs = ['zh-CN', 'en-US', 'ZH-cn', '  en  ', '', null, undefined];
+  const opt = ['auto', 'none', 'AUTO', '', null, undefined];
+  const vars = ['"wght" 650', '"wdth" 80, "wght" 500', '"WGHT"  700', 'normal', '', null, undefined];
+  const synth = ['weight style', 'none', 'WEIGHT STYLE', 'weight', '', null, undefined];
+  const ALL_FIELDS = [
+    'fontFamily', 'usedFontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'letterSpacing', 'wordSpacing',
+    'textTransform', 'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning', 'direction', 'writingMode',
+    'textOrientation', 'unicodeBidi', 'lang', 'opticalSizing', 'variationSettings', 'synthesis',
+  ];
+  const pools = [families, usedFamilies, sizes, weights, styles, stretches, spacings, spacings, transforms, variants, features, kernings, dirs, wms, tos, bidi, langs, opt, vars, synth];
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    // 随机打乱字段写入顺序（证明 memo 不依赖 style 自有键插入顺序）
+    const order = ALL_FIELDS.slice();
+    for (let j = order.length - 1; j > 0; j -= 1) {
+      const k = Math.floor(rand() * (j + 1));
+      const tmp = order[j]; order[j] = order[k]; order[k] = tmp;
+    }
+    const obj = {};
+    for (const key of order) {
+      const poolIdx = ALL_FIELDS.indexOf(key);
+      if (rand() < 0.32) continue; // 模拟字段缺省
+      obj[key] = pick(pools[poolIdx]);
+    }
+    // 30% 样式倾向落在有限热点模板域以制造真实缓存命中（覆盖 二见准入/命中 路径）
+    if (i % 10 < 3) {
+      obj.fontFamily = pick(families.slice(0, 6));
+      obj.fontSize = pick(['12px', '14px', '16px', '18px', 14]);
+      obj.fontWeight = pick([400, 700, 'bold']);
+    }
+    out.push(obj);
+  }
+  return out;
+}
+
+test('FSM1-1 ≥55,000 组随机样式三轮 memo on vs 强制基线 deepStrictEqual / key / fontString / 序列化字段序与 keyBytes 一致', () => {
+  const N = 55000;
+  const styles = buildFsmRandomStyles(N);
+  assert.ok(styles.length >= 50000);
+  const savedUff = globalThis.__typoraDisableUsedFontFamily;
+  let compared = 0;
+  try {
+    // 后半程切换 __typoraDisableUsedFontFamily 验证两个缓存桶各自与对应基线一致
+    for (let round = 0; round < 3; round += 1) {
+      for (let start = 0; start < N; start += 1000) {
+        globalThis.__typoraDisableUsedFontFamily = (round === 2 && start >= 20000 && start < 40000) ? true : undefined;
+        const end = Math.min(N, start + 1000);
+        const ref = [];
+        for (let i = start; i < end; i += 1) ref.push(baselineSigDisable(styles[i]));
+        const got = withMemoFlags(true, undefined, () => {
+          const arr = [];
+          for (let i = start; i < end; i += 1) arr.push(fontSignatureOf(styles[i]));
+          return arr;
+        });
+        for (let k = 0; k < got.length; k += 1) {
+          const g = got[k];
+          const b = ref[k];
+          assert.equal(g.key, b.key, 'key 相等 round=' + round + ' i=' + (start + k));
+          assert.equal(g.fontString, b.fontString, 'fontString 相等 i=' + (start + k));
+          if (round === 1) assert.deepStrictEqual(g, b, 'deepStrictEqual i=' + (start + k));
+          assert.equal(JSON.stringify(g), JSON.stringify(b), '字段顺序/JSON 序列化逐字节一致 i=' + (start + k));
+          compared += 1;
+        }
+      }
+    }
+  } finally {
+    if (savedUff === undefined) delete globalThis.__typoraDisableUsedFontFamily;
+    else globalThis.__typoraDisableUsedFontFamily = savedUff;
+  }
+  assert.ok(compared >= 165000, '累计逐项对拍次数 ≥16.5 万，实测 ' + compared);
+});
+
+test('FSM1-2 memo on 命中时同内容新对象连续两次 Object.is 为 true，且纯缓存对象不被 intern 写入 id/fontSigId', () => {
+  const templates = Array.from({ length: 200 }, (_, i) => ({
+    fontFamily: 'CleanHotFont' + (i % 8) + ', sans-serif', fontSize: (12 + (i % 25)) + 'px',
+    fontWeight: [400, 600, 700, 800][i % 4], letterSpacing: ((i % 5) * 0.1) + 'px',
+  }));
+  withMemoFlags(true, undefined, () => {
+    for (let r = 0; r < 5; r += 1) for (const t of templates) fontSignatureOf({ ...t });
+    let sharedCount = 0;
+    for (let i = 0; i < templates.length; i += 1) {
+      const a = fontSignatureOf({ ...templates[i] });
+      const b = fontSignatureOf({ ...templates[i] });
+      assert.deepStrictEqual(a, baselineSig(templates[i]));
+      if (Object.is(a, b)) sharedCount += 1;
+    }
+    assert.equal(sharedCount, 200, '纯字符串热点模板在容量内应 200/200 复用同一引用，实测 ' + sharedCount);
+
+    const reg = createFontSignatureRegistry();
+    const sig = fontSignatureOf({ fontFamily: 'PureRefFont', fontSize: '15px', fontWeight: 600 });
+    const rec1 = reg.intern(sig);
+    assert.notEqual(rec1, sig, 'intern 新建展开 record 而非改写传入对象');
+    assert.equal(rec1.id, 1);
+    assert.equal(rec1.fontSigId, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(sig, 'id'), false, '纯缓存签名对象不被写入会话 id');
+    assert.equal(Object.prototype.hasOwnProperty.call(sig, 'fontSigId'), false);
+    const rec2 = reg.intern({ fontFamily: 'PureRefFont', fontSize: '15px', fontWeight: 600 });
+    assert.equal(rec2, rec1, '同 registry 内 intern 仍按自身 byKey 幂等返回同一 record');
+    assert.equal(rec2.id, 1);
+    assert.equal(fontSignatureOf({ fontFamily: 'PureRefFont', fontSize: '15px', fontWeight: 600 }).key, sig.key);
+  });
+});
+
+test('FSM1-3 createFontSignatureRegistry 在 memo on/off 下 id/fontSigId 序列与多实例独立性 100% 一致', () => {
+  const seq = buildFsmRandomStyles(1800).concat(buildFsmRandomStyles(400).slice(0, 300));
+  const runTrace = (memoOn) => withMemoFlags(memoOn, undefined, () => {
+    const reg = createFontSignatureRegistry();
+    const trace = [];
+    for (let i = 0; i < seq.length; i += 1) {
+      const s = seq[i];
+      if (i % 3 === 0) trace.push(['sig', reg.signatureOf(s).id, reg.signatureOf(s).fontSigId]);
+      else if (i % 3 === 1) trace.push(['id', reg.idOf(s)]);
+      else {
+        const pre = baselineSig(s);
+        const r = reg.intern(pre);
+        trace.push(['internPre', r.id, r.fontSigId, r.key]);
+      }
+      if (i % 250 === 249) reg.clear();
+      trace.push(['size', reg.size]);
+    }
+    return trace;
+  });
+  const offTrace = runTrace(false);
+  const onTrace = runTrace(true);
+  const onTrace2 = runTrace(true);
+  assert.deepStrictEqual(onTrace, offTrace, 'memo on/off 的 id、fontSigId 与 size 轨迹完全一致');
+  assert.deepStrictEqual(onTrace2, onTrace);
+
+  // memo 已缓存其他 50 个字体后，新建独立 registry 仍从 id=1 独立分配且 record 不跨实例共享
+  withMemoFlags(true, undefined, () => {
+    const regA = createFontSignatureRegistry();
+    for (let i = 0; i < 50; i += 1) regA.idOf({ fontFamily: 'F' + i });
+    const regB = createFontSignatureRegistry();
+    const aRec = regA.intern({ fontFamily: 'SharedFont' });
+    const bRec = regB.intern({ fontFamily: 'SharedFont' });
+    assert.equal(bRec.id, 1);
+    assert.equal(regB.idOf({ fontFamily: 'F0' }), 2, '另一实例的 id 序列不受纯函数 memo 共享影响');
+    assert.notEqual(aRec, bRec, '不同 registry 的 record 对象各自独立');
+  });
+});
+
+test('FSM1-4 开关矩阵（默认未设/Enable/Disable 优先/两者同设/on 中途切 off）与 __typoraDisableUsedFontFamily 动态分桶', () => {
+  const st = { fontFamily: 'SwitchFont, sans-serif', fontSize: '15px', fontWeight: 500 };
+  // 默认未设 off
+  withMemoFlags(undefined, undefined, () => {
+    const a = fontSignatureOf(st); const b = fontSignatureOf({ ...st });
+    assert.equal(Object.is(a, b), false);
+    assert.deepStrictEqual(a, baselineSig(st));
+  });
+  // Disable 优先于 Enable
+  withMemoFlags(true, true, () => {
+    for (let i = 0; i < 6; i += 1) fontSignatureOf(st);
+    assert.equal(Object.is(fontSignatureOf(st), fontSignatureOf(st)), false, 'Disable=true 优先强制关闭');
+    assert.equal(baselineSigDisable(st).key, fontSignatureOf(st).key);
+  });
+  withMemoFlags(true, undefined, () => {
+    const freshA = { fontFamily: 'Sw2', fontSize: '13px' };
+    for (let i = 0; i < 4; i += 1) fontSignatureOf({ ...freshA });
+    assert.equal(Object.is(fontSignatureOf({ ...freshA }), fontSignatureOf({ ...freshA })), true, 'on 下连续新对象命中同引用');
+  });
+  // on 中途切 off → 立即不读写缓存且结果一致；再开回 on 结果仍一致
+  withMemoFlags(true, undefined, () => {
+    for (let i = 0; i < 5; i += 1) fontSignatureOf({ ...st });
+    globalThis.__typoraEnableFontSigMemo = false;
+    const offA = fontSignatureOf({ ...st });
+    const offB = fontSignatureOf({ ...st });
+    assert.equal(Object.is(offA, offB), false, '运行中切 off 立即停用缓存');
+    assert.deepStrictEqual(offA, baselineSig(st));
+    globalThis.__typoraEnableFontSigMemo = true;
+    assert.equal(fontSignatureOf({ ...st }).key, baselineSig(st).key);
+  });
+
+  // usedFontFamily 全局开关分桶隔离
+  const both = { fontFamily: 'ComputedFam', usedFontFamily: 'ActualUsedFam', fontSize: '14px' };
+  const prevU = globalThis.__typoraDisableUsedFontFamily;
+  try {
+    withMemoFlags(true, undefined, () => {
+      for (let r = 0; r < 5; r += 1) {
+        globalThis.__typoraDisableUsedFontFamily = false;
+        assert.equal(fontSignatureOf({ ...both }).key, baselineSig(both).key);
+        globalThis.__typoraDisableUsedFontFamily = true;
+        assert.equal(fontSignatureOf({ ...both }).key, withMemoFlags(false, undefined, () => fontSignatureOf(both)).key);
+      }
+      globalThis.__typoraDisableUsedFontFamily = false;
+      assert.equal(Object.is(fontSignatureOf({ ...both }), fontSignatureOf({ ...both })), true);
+    });
+  } finally {
+    if (prevU === undefined) delete globalThis.__typoraDisableUsedFontFamily;
+    else globalThis.__typoraDisableUsedFontFamily = prevU;
+  }
+});
+
+test('FSM1-5 碰撞边界专项：number 与 string 区分（fontStretch 100 vs "100"）、控制字符/引号/JSON 串、非原语与非有限数旁路', () => {
+  withMemoFlags(true, undefined, () => {
+    // fontStretch number 100 与 string '100' 基线语义不同，memo 不得串值
+    const numStretch = { fontFamily: 'F', fontSize: '14px', fontStretch: 100 };
+    const strStretch = { fontFamily: 'F', fontSize: '14px', fontStretch: '100' };
+    for (let i = 0; i < 6; i += 1) {
+      const a = fontSignatureOf({ ...numStretch });
+      const b = fontSignatureOf({ ...strStretch });
+      assert.deepStrictEqual(a, baselineSig(numStretch));
+      assert.deepStrictEqual(b, baselineSig(strStretch));
+      assert.notEqual(a.key, b.key, 'fontStretch 数值 100 与字符串 100 语义不同不得串键');
+    }
+    // 非原语数组/对象/布尔与非有限数：旁路原函数也必须与基线逐字节一致
+    const weirds = [
+      { fontFamily: ['A', 'B'], fontSize: '14px' },
+      { fontFamily: { toString() { return 'CustomObj'; } }, fontSize: '14px' },
+      { fontFamily: 'A', fontSize: '14px', fontVariantNumeric: ['tnum'] },
+      { fontFamily: 'A', fontSize: NaN, fontWeight: 400 },
+      { fontFamily: 'A', fontSize: Infinity },
+      { fontFamily: 'A', fontSize: -Infinity },
+      { fontFamily: 'A', fontSize: '14px', fontStyle: NaN },
+      { fontFamily: 'A', fontSize: '14px', fontFeatureSettings: ['a'] },
+      { fontFamily: 'A', fontSize: '14px', fontWeight: true },
+      { fontFamily: Symbol('symfam'), fontSize: '14px' },
+      { fontFamily: 'A' + String.fromCharCode(1) + ':"x"', fontSize: '14px', letterSpacing: '2px' },
+      { fontFamily: 'A', fontSize: '14px', letterSpacing: String.fromCharCode(1) + '2' },
+      { fontFamily: '["a","b"]', fontStyle: '{"x":1}', textTransform: '14:foo' },
+      null, undefined, 123, 'plain-string-style',
+    ];
+    for (const w of weirds) {
+      for (let r = 0; r < 4; r += 1) {
+        const got = fontSignatureOf(w);
+        const ref = baselineSig(w);
+        assert.equal(got.key, ref.key);
+        assert.equal(got.fontString, ref.fontString);
+        assert.deepStrictEqual(got, ref);
+      }
+    }
+    // null 与 undefined 的等价字段共享命中也安全（fontSize null/undefined 基线同值）
+    assert.equal(fontSignatureOf({ fontSize: null }).key, fontSignatureOf({ fontSize: undefined }).key);
+  });
+});
+
+test('FSM1-6 容量上限淘汰压力：数万唯一族与唯一内层键压力下全部结果正确且淘汰后缓存仍健康复用', () => {
+  withMemoFlags(true, undefined, () => {
+    for (let i = 0; i < 30000; i += 1) {
+      const s = { fontFamily: 'CapFam' + i, fontSize: (10 + (i % 20)) + 'px' };
+      const r = fontSignatureOf(s);
+      if (i % 1500 === 0) assert.deepStrictEqual(r, baselineSig(s));
+    }
+    for (let i = 0; i < 20000; i += 1) {
+      const s = { fontFamily: 'SameBigFam', fontSize: (8 + i * 0.001).toFixed(4) + 'px' };
+      const r = fontSignatureOf(s);
+      if (i % 1000 === 0) assert.equal(r.key, baselineSig(s).key);
+    }
+    const small = { fontFamily: 'PostCapFam', fontSize: '15px', fontWeight: 700 };
+    for (let i = 0; i < 5; i += 1) fontSignatureOf({ ...small });
+    const a = fontSignatureOf({ ...small });
+    const b = fontSignatureOf({ ...small });
+    assert.equal(Object.is(a, b), true, '整桶淘汰后新热点数据仍能正常建立缓存并复用引用');
+    assert.deepStrictEqual(a, baselineSig(small));
+  });
+});
