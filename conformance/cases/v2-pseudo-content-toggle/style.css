@@ -1,0 +1,6 @@
+body { margin:0; padding:16px; background:#0b0f14; color:#e6edf3; font:16px/24px sans-serif; }
+.box { width:160px; padding:10px; background:#16202b; }
+.cells { display:flex; gap:4px; margin-top:16px; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+.pseudo-on::before { content:"伪元素行"; display:block; background:#2d6cdf; padding:4px; }
