@@ -1,6 +1,7 @@
-import test, { after, beforeEach } from 'node:test';
+import test, { after, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createFakeTextDom, FAKE_TEXT_BASE_STYLE } from './helpers/fake-text-dom.mjs';
@@ -11,6 +12,11 @@ import { createTextBatchScheduler } from '../src/layout/text-batch.js';
 import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from '../src/layout/text-registry.js';
 import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 import { cssStyleOf } from '../src/page/css.js';
+import * as PT from '../src/layout/prebake-table.js';
+import { buildPrebakeTable } from '../tools/prebake/build-table.mjs';
+import { scanPrebakePackage, PREBAKE_FORBIDDEN_PATTERNS } from '../tools/prebake/scan-package.mjs';
+import { computeEngineHash } from '../tools/prebake/engine-hash.mjs';
+import { fontSignatureOf as canonicalFontSignatureOf } from '../src/text/font-signature.js';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const wasmBytes = readFileSync(path.join(rootDir, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
@@ -498,4 +504,548 @@ test('TextBatch A2-plus：fontSig 透传后批内签名读取 0 次，等价且�
   assert.equal(JSON.stringify(slotB.result.metrics), JSON.stringify(ref2.measure(plain('14px', '100%'), 'same', null, {})));
   assert.equal(JSON.stringify(slotC.result.metrics), JSON.stringify(ref2.measure(plain('20px', '125%'), 'same', null, {})));
   assert.notEqual(slotB.result.metrics.width, slotC.result.metrics.width);
+});
+
+// ---------------- PREBAKE-1 B1 预烘表单测（直接挂入现有 npm test 显式清单文件，不改 package.json） ----------------
+
+const B1_GLOBAL_KEYS = [
+  '__typoraEnablePrebakeTable', '__typoraDisablePrebakeTable', '__typoraPrebakeUrl',
+  '__typoraPrebakeEngineHash', '__typoraPrebakeFontCtx', '__typoraPrebakeStats', '__typoraPrebakeFetchImpl',
+  '__typoraDisableTextBatchMetaCache', '__typoraDisableFlexBaselineAlign', '__typoraDisableFontSignatureV2',
+  '__typoraDisableUsedFontFamily',
+];
+afterEach(() => {
+  for (const k of B1_GLOBAL_KEYS) { try { delete globalThis[k]; } catch { /* ignore */ } }
+});
+
+const B1_RULES = [
+  { selector: '.a', style: { fontSize: '14px', color: '#123456' }, specificity: 10, order: 0 },
+  { selector: '.b', style: { fontSize: '16px', lineHeight: '20px' }, specificity: 10, order: 1 },
+];
+const B1_ENGINE_HASH = 'e'.repeat(64);
+
+function makeB1Measure(revRef) {
+  return {
+    fontSignatureOf(style) {
+      const s = canonicalFontSignatureOf(style || {});
+      return { key: s.key, variant: s.variant, metricsRev: revRef ? revRef.v : 0, fontString: s.fontString, fontSigId: 7 };
+    },
+    getMetricsRev: () => (revRef ? revRef.v : 0),
+    beginMeasureBatch(list) {
+      return {
+        hits: list.map((r) => ({
+          requestId: r.requestId,
+          metrics: { width: String(r.text || '').length * 7, ascent: 12, descent: 3, strutAscent: 12, normalLineHeight: 16, xHeight: 7, trimWidth: 10, spaceWidth: 4, lineAscent: 12, lineBoxHeight: 16 },
+          advances: [7, 8],
+          fontSigId: 7,
+          metricsRev: revRef ? revRef.v : 0,
+        })),
+        misses: [],
+      };
+    },
+  };
+}
+
+function makeB1Env(extra = {}) {
+  const revRef = extra.revRef || { v: 0 };
+  const vpRef = extra.vpRef || { v: { width: 390, height: 844, dpr: 1 } };
+  const mkMeasure = () => makeB1Measure(revRef);
+  const mkScheduler = (opts = {}) => createTextBatchScheduler({
+    measure: mkMeasure(),
+    prepareStyle: cssStyleOf,
+    getMetricsRev: () => revRef.v,
+    getViewportBits: () => viewportBitsOf(vpRef.v),
+    rules: B1_RULES,
+    prebakeEngineHash: B1_ENGINE_HASH,
+    ...opts,
+  });
+  return { revRef, vpRef, mkScheduler };
+}
+
+function loadB1ManifestCandidates(extraCount = 40) {
+  const manifest = JSON.parse(readFileSync(path.join(rootDir, 'tools', 'warm-manifests', 'clash-royale.json'), 'utf8'));
+  const styles = manifest.styles || {};
+  const list = Object.keys(styles).map((k) => ({ ...styles[k] }));
+  for (let i = 0; i < extraCount; i += 1) {
+    const base = { ...list[i % list.length] };
+    base.letterSpacing = (0.1 + i * 0.13).toFixed(3) + 'px';
+    list.push(base);
+  }
+  return list;
+}
+
+function buildB1TestTable(candidates, env, extraHeader = {}) {
+  const built = buildPrebakeTable({
+    candidates,
+    compiledRules: B1_RULES,
+    engineHash: B1_ENGINE_HASH,
+    metricsRev: env.revRef.v,
+    viewportBits: viewportBitsOf(env.vpRef.v),
+    parentFontPx: 0,
+    rootFontPx: 16,
+  });
+  if (Object.keys(extraHeader).length) {
+    return { ...built, table: { ...built.table, header: { ...built.table.header, ...extraHeader } } };
+  }
+  return built;
+}
+
+// 跑一个请求并把全部可观察输出抽成 JSON 可比对形状
+function runOne(scheduler, rawStyle, text, opts = null, kind = 'both') {
+  const batch = scheduler.createBatch();
+  const e = batch.request(rawStyle, text, null, opts, kind);
+  const summary = batch.finalize();
+  return {
+    key: e.key, // dedupeKey：内含预拼 fontStylePrefix（keyPart(fontKey)+keyPart(styleKey)），逐字节相等即证前缀与 styleKey 全等
+    style: e.style,
+    fontSig: e.fontSig,
+    result: e.result,
+    summary,
+  };
+}
+
+test('B1-1 开关矩阵：默认 off 与 __typoraDisablePrebakeTable=true 时 0 查表活动、0 fetch、输出逐字节同基线', async () => {
+  const env = makeB1Env();
+  const cands = loadB1ManifestCandidates();
+  const built = buildB1TestTable(cands, env);
+  assert.ok(built.entries >= 229, '预烘表条目 ≥229，实测 ' + built.entries);
+  let fetchCalls = 0;
+  const prebakeFetchImpl = async () => { fetchCalls += 1; return { ok: true, json: async () => JSON.parse(JSON.stringify(built.table)) }; };
+
+  const onFlagOff = env.mkScheduler({ prebakeTable: built.table, prebakeFetchImpl });
+  const refSched = env.mkScheduler();
+  let s = onFlagOff.prebakeStats();
+  assert.equal(s.enabled, false);
+
+  globalThis.__typoraDisablePrebakeTable = true;
+  globalThis.__typoraEnablePrebakeTable = true; // 同时开两个开关时 Disable 必须优先否决
+  const sDisable = onFlagOff.prebakeStats();
+  assert.equal(sDisable.enabled, false);
+
+  for (let i = 0; i < 60; i += 1) {
+    const raw = { ...cands[i % cands.length] };
+    const a = runOne(onFlagOff, raw, 'T' + (i % 7));
+    const b = runOne(refSched, { ...cands[i % cands.length] }, 'T' + (i % 7));
+    assert.equal(a.key, b.key, '关闭态 dedupeKey 与基线逐字节相等');
+    assert.deepStrictEqual(a.style, b.style);
+    assert.deepStrictEqual(a.result, b.result);
+  }
+  s = onFlagOff.prebakeStats();
+  assert.equal(s.hits, 0); assert.equal(s.misses, 0); assert.equal(s.fallbacks, 0); assert.equal(s.lookups, 0);
+  assert.equal(fetchCalls, 0, '关闭态绝不发起任何 fetch');
+});
+
+test('B1-2 真实异步 fetch 加载 + ≥229 预烘样本与基线逐字节全等对拍，且硬断言查表命中数 ≥229（非静默回退假 PASS）', async () => {
+  const env = makeB1Env();
+  const cands = loadB1ManifestCandidates(40);
+  const built = buildB1TestTable(cands, env);
+  assert.ok(built.entries >= 229);
+  let fetchCalls = 0;
+  const prebakeFetchImpl = async (url) => {
+    fetchCalls += 1;
+    assert.equal(url, 'https://example.test/prebake.json');
+    return { ok: true, json: async () => JSON.parse(JSON.stringify(built.table)) };
+  };
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeFetchImpl, prebakeUrl: 'https://example.test/prebake.json' });
+  const refSched = env.mkScheduler();
+  const okLoaded = await onSched.prebakeReady;
+  assert.equal(okLoaded, true, '异步预烘表加载就绪');
+  assert.equal(fetchCalls, 1, '只发起一次异步 fetch');
+  const stBefore = onSched.prebakeStats();
+  assert.equal(stBefore.state, 'ready');
+  assert.equal(stBefore.versionMatch, true);
+  assert.ok(stBefore.entriesLoaded >= 229);
+
+  const sampleCount = Math.min(240, cands.length);
+  const hitsStart = stBefore.hits;
+  for (let i = 0; i < sampleCount; i += 1) {
+    // 每次新建对象绕过 WeakMap 身份缓存，强制走内容查表/原 metaOf 逻辑
+    const a = runOne(onSched, { ...cands[i] }, 'SampleText' + (i % 5));
+    const b = runOne(refSched, { ...cands[i] }, 'SampleText' + (i % 5));
+    assert.equal(a.key, b.key, '样本 ' + i + ' dedupeKey 逐字节 ===');
+    assert.deepStrictEqual(a.style, b.style, '样本 ' + i + ' cssStyle deepEqual');
+    assert.deepStrictEqual(a.fontSig, b.fontSig, '样本 ' + i + ' fontSig deepEqual');
+    assert.deepStrictEqual(a.result, b.result, '样本 ' + i + ' 批结果 deepEqual');
+  }
+  const stAfter = onSched.prebakeStats();
+  assert.ok(stAfter.hits - hitsStart >= 229, '预烘表实际命中 ≥229，实测增量 ' + (stAfter.hits - hitsStart));
+  assert.ok(stAfter.misses <= 5, '预烘样本域内 miss 极低，实测 ' + stAfter.misses);
+});
+
+test('B1-3 完整 buildRequest deferMeasures 文本批次 on/off 输出逐字段 deepStrictEqual 且确实命中预烘表', async () => {
+  const env = makeB1Env();
+  const tree = buildTree();
+  // 先录制真实 buildRequest 传给 textBatch.request 的 styleArg，保证预烘域就是运行期真实请求样式
+  const recorded = [];
+  const recBatch = env.mkScheduler();
+  const recB = recBatch.createBatch();
+  const recOrigReq = recB.request;
+  recB.request = (style, text, node, opts, kind) => {
+    recorded.push(style && typeof style === 'object' ? { ...style } : style);
+    return recOrigReq(style, text, node, opts, kind);
+  };
+  buildRequest(tree, { width: 320, height: 240 }, { deferMeasures: true, textBatch: recB, styleOf: (n) => n.style, measure: () => null });
+  recB.finalize();
+  assert.ok(recorded.length > 0, '录制到真实请求样式');
+
+  const built = buildB1TestTable(recorded, env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeTable: built.table });
+  const offSched = env.mkScheduler();
+
+  const runPass = (sched) => {
+    const root = buildTree();
+    const b = sched.createBatch();
+    const returned = [];
+    const origReq = b.request;
+    b.request = (style, text, node, opts, kind) => {
+      const e = origReq(style, text, node, opts, kind);
+      if (!returned.includes(e)) returned.push(e);
+      return e;
+    };
+    buildRequest(root, { width: 320, height: 240 }, {
+      deferMeasures: true, textBatch: b, styleOf: (n) => n.style, measure: () => null,
+    });
+    const summary = b.finalize();
+    return JSON.stringify(returned.map((e) => ({
+      requestId: e.requestId, key: e.key, style: e.style, text: e.text,
+      options: e.options, fontSig: e.fontSig, needsMetrics: e.needsMetrics,
+      needsAdvances: e.needsAdvances, result: e.result,
+    }))) + '\n' + JSON.stringify(summary);
+  };
+  const onOut = runPass(onSched);
+  const offOut = runPass(offSched);
+  assert.equal(onOut, offOut, '完整 buildRequest 文本批次 entries 逐字节一致');
+  const st = onSched.prebakeStats();
+  assert.ok(st.hits > 0, 'buildRequest 批次确实走了预烘表 hits=' + st.hits);
+});
+
+test('B1-4 负样本变异：样式/fontSize/fontFamily/非枚举 usedFontFamily/fontSig 变未命中或复核拦截回退且与基线逐字节一致', () => {
+  const env = makeB1Env();
+  const cands = loadB1ManifestCandidates();
+  const built = buildB1TestTable(cands, env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeTable: built.table });
+  const refSched = env.mkScheduler();
+  const base = { ...cands[5] };
+
+  const variants = [
+    ['fontSize 改', (o) => { o.fontSize = '37.137px'; }],
+    ['fontFamily 改（fontSig 变）', (o) => { o.fontFamily = 'B1NonexistentFontXYZ, Monospace'; }],
+    ['color 改（class/样式变）', (o) => { o.color = 'rgb(201, 3, 199)'; }],
+    ['lineHeight 改', (o) => { o.lineHeight = '31.371px'; }],
+  ];
+  for (const [label, mutate] of variants) {
+    const raw = { ...base };
+    mutate(raw);
+    const expectedSK = styleCompactKeyOf(cssStyleOf(raw));
+    assert.ok(!built.table.entries.some((e) => e.styleKey === expectedSK), label + ' 前置：变异样式不在预烘表内');
+    const st0 = onSched.prebakeStats();
+    const a = runOne(onSched, raw, 'Mut' + label);
+    const st1 = onSched.prebakeStats();
+    const b = runOne(refSched, { ...raw }, 'Mut' + label);
+    assert.equal(a.key, b.key, label + '：回退后 dedupeKey 与基线逐字节一致');
+    assert.deepStrictEqual(a.fontSig, b.fontSig);
+    assert.equal(st1.hits - st0.hits, 0, label + '：变异样本不得错命中旧表项');
+  }
+
+  // 非枚举 usedFontFamily：cssStyleOf 只拷可枚举键，但在直接哈希/签名层必须区分该维（且最终请求结果与基线一致）
+  const nonEnumA = { ...base };
+  const nonEnumB = { ...base };
+  Object.defineProperty(nonEnumB, 'usedFontFamily', { value: 'CustomHiddenFont', enumerable: false });
+  assert.notEqual(PT.hashStyle64(nonEnumB).h2, PT.hashStyle64(nonEnumA).h2, 'hashStyle64 混入非枚举 usedFontFamily 到 h2');
+  assert.notEqual(canonicalFontSignatureOf(nonEnumB).key, canonicalFontSignatureOf(nonEnumA).key, 'fontSignatureOf 区分非枚举 usedFontFamily');
+  const rA = runOne(onSched, nonEnumB, 'NE');
+  const rB = runOne(refSched, nonEnumB, 'NE');
+  assert.equal(rA.key, rB.key, '非枚举 usedFontFamily 请求结果与基线逐字节一致');
+
+  // _vars 属性（--custom 变量）变化：cssStyleOf 过滤 --* 但 var() 已在上游替换；测试改变非 var 内容键不受影响且与基线一致
+  const withVar = { ...base, '--custom': 'x1' };
+  const withVar2 = { ...base, '--custom': 'x2' };
+  assert.equal(runOne(onSched, withVar, 'V').key, runOne(refSched, withVar, 'V').key);
+  assert.equal(runOne(onSched, withVar2, 'V').key, runOne(refSched, withVar2, 'V').key);
+});
+
+test('B1-5 表头 7 维字段及分区子字段逐个篡改：validatePrebakeHeader 精确拒绝 + 控制器整表拒绝且回退结果与基线一致', async () => {
+  const env = makeB1Env();
+  const cands = loadB1ManifestCandidates();
+  const built = buildB1TestTable(cands, env);
+  const baseTable = built.table;
+  const baseHeader = baseTable.header;
+
+  const tampers = [
+    ['schemaVersion', (h) => { h.schemaVersion = 'tampered-schema'; }, 'schemaVersion'],
+    ['engineHash', (h) => { h.engineHash = 'f'.repeat(64); }, 'engineHash'],
+    ['rulesDigest', (h) => { h.rulesDigest = '0-0000'; }, 'rulesDigest'],
+    ['baselineOff', (h) => { h.baselineOff = true; }, 'baselineOff'],
+    ['fontSig', (h) => { h.fontSig = '9:1:0'; }, 'fontSig'],
+    ['metricsRev', (h) => { h.metricsRev = baseHeader.metricsRev + 99; }, 'metricsRev'],
+    ['partition.viewportBits', (h) => { h.partition.viewportBits = '1:2:3'; }, 'partition'],
+    ['partition.parentFontPx', (h) => { h.partition.parentFontPx = 22; }, 'partition'],
+    ['partition.rootFontPx', (h) => { h.partition.rootFontPx = 24; }, 'partition'],
+  ];
+
+  for (const [label, mutate, reason] of tampers) {
+    const clone = JSON.parse(JSON.stringify(baseTable));
+    mutate(clone.header);
+    // 纯函数校验
+    const ctx = {
+      engineHash: B1_ENGINE_HASH,
+      rulesDigest: PT.computeRulesDigest(B1_RULES),
+      baselineOff: false,
+      fontSig: PT.fontSigVersionToken(),
+      metricsRev: env.revRef.v,
+      viewportBits: viewportBitsOf(env.vpRef.v),
+      parentFontPx: 0,
+      rootFontPx: 16,
+    };
+    const v = PT.validatePrebakeHeader(clone, ctx);
+    assert.equal(v.ok, false, label + ' 必须拒绝');
+    assert.equal(v.reason, reason, label + ' 拒绝原因码正确');
+
+    // 控制器整表拒绝 + 输出仍与基线逐字节一致
+    globalThis.__typoraEnablePrebakeTable = true;
+    const onSched = env.mkScheduler({ prebakeTable: clone });
+    const refSched = env.mkScheduler();
+    onSched.createBatch().request({ ...cands[0] }, 'x'); // 触发初始化
+    assert.equal(onSched.prebakeStats().state, 'rejected', label + ' 控制器进入 rejected');
+    assert.equal(onSched.prebakeStats().versionMatch, false);
+    assert.equal(onSched.prebakeStats().hits, 0, label + ' 拒绝后零命中');
+    const a = runOne(onSched, { ...cands[1] }, 'Fallback');
+    const b = runOne(refSched, { ...cands[1] }, 'Fallback');
+    assert.equal(a.key, b.key, label + ' 拒绝后回退结果逐字节一致');
+  }
+});
+
+test('B1-6 运行期 metricsRev 代次变化：动态表头绑定失效，整表拒用并回退原函数且结果逐字节一致', () => {
+  const env = makeB1Env();
+  const cands = loadB1ManifestCandidates();
+  const built = buildB1TestTable(cands, env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeTable: built.table });
+  const refSched = env.mkScheduler();
+
+  runOne(onSched, { ...cands[3] }, 'warm');
+  const before = onSched.prebakeStats();
+  assert.equal(before.state, 'ready');
+  assert.ok(before.hits >= 1);
+
+  env.revRef.v = env.revRef.v + 1;
+  const a = runOne(onSched, { ...cands[3] }, 'afterRev');
+  const b = runOne(refSched, { ...cands[3] }, 'afterRev');
+  const st = onSched.prebakeStats();
+  assert.equal(st.state, 'rejected', 'metricsRev 改变立即整表拒用');
+  assert.equal(st.versionMatch, false);
+  assert.equal(st.rejectReason, 'dynamic-header-mismatch');
+  assert.equal(a.key, b.key, 'metricsRev 变后回退结果与基线逐字节一致');
+  assert.deepStrictEqual(a.fontSig, b.fontSig, 'metricsRev 变后 fontSig.metricsRev 与基线实时一致');
+});
+
+test('B1-7 运行期开关动态切换与 __typoraDisablePrebakeTable 回退：关闭期间 0 新增查表，重开或回退均与基线一致', () => {
+  const env = makeB1Env();
+  const cands = loadB1ManifestCandidates();
+  const built = buildB1TestTable(cands, env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeTable: built.table });
+  const refSched = env.mkScheduler();
+
+  runOne(onSched, { ...cands[0] }, 'k0');
+  const stOn = onSched.prebakeStats();
+  assert.ok(stOn.hits >= 1);
+
+  globalThis.__typoraEnablePrebakeTable = false;
+  const beforeOffA = runOne(onSched, { ...cands[1] }, 'offA');
+  const stOff = onSched.prebakeStats();
+  assert.equal(stOff.hits, stOn.hits, '关开关期间 hits 零增长');
+  assert.equal(stOff.lookups, stOn.lookups, '关开关期间 lookups 零增长');
+  assert.equal(beforeOffA.key, runOne(refSched, { ...cands[1] }, 'offA').key);
+
+  globalThis.__typoraEnablePrebakeTable = true;
+  globalThis.__typoraDisablePrebakeTable = true;
+  const beforeDisable = runOne(onSched, { ...cands[2] }, 'disA');
+  assert.equal(onSched.prebakeStats().lookups, stOn.lookups, 'Disable 开关期间仍零查表');
+  assert.equal(beforeDisable.key, runOne(refSched, { ...cands[2] }, 'disA').key);
+
+  delete globalThis.__typoraDisablePrebakeTable;
+  assert.equal(runOne(onSched, { ...cands[0] }, 'k0').key, runOne(refSched, { ...cands[0] }, 'k0').key);
+});
+
+test('B1-8 64 位双哈希顺序无关、同哈希歧义组与坏 fontStylePrefix 条目在加载期剔除防错命中', () => {
+  const hA = PT.hashStyle64({ fontSize: '14px', color: 'red', width: '20px' });
+  const hB = PT.hashStyle64({ width: '20px', color: 'red', fontSize: '14px' });
+  assert.deepStrictEqual(hA, hB, 'hashStyle64 对键插入顺序无关');
+
+  const env = makeB1Env();
+  const baseEntry = buildB1TestTable(loadB1ManifestCandidates(), env).table.entries[0];
+  // 人为构造同一 (h1,h2) 下两个不同 styleKey/fontKey 的恶意/碰撞条目
+  const evilA = { ...baseEntry };
+  const evilB = { ...baseEntry, styleKey: baseEntry.styleKey + '-different', fontKey: baseEntry.fontKey + '-diff' };
+  evilB.fontStylePrefix = PT.fontStylePrefixOf(evilB.fontKey, evilB.styleKey);
+  const table = {
+    header: {
+      schemaVersion: PT.PREBAKE_SCHEMA_VERSION,
+      engineHash: B1_ENGINE_HASH,
+      rulesDigest: PT.computeRulesDigest(B1_RULES),
+      baselineOff: false,
+      fontSig: PT.fontSigVersionToken(),
+      metricsRev: 0,
+      partition: { viewportBits: viewportBitsOf(env.vpRef.v), parentFontPx: 0, rootFontPx: 16 },
+    },
+    entries: [evilA, evilB],
+  };
+  const builtIdx = PT.buildPrebakeIndex(table, {
+    engineHash: B1_ENGINE_HASH,
+    rulesDigest: PT.computeRulesDigest(B1_RULES),
+    baselineOff: false,
+    fontSig: PT.fontSigVersionToken(),
+    metricsRev: 0,
+    viewportBits: viewportBitsOf(env.vpRef.v),
+    parentFontPx: 0,
+    rootFontPx: 16,
+  });
+  assert.ok(builtIdx.index, '索引仍构建');
+  let remaining = 0;
+  for (const list of builtIdx.index.values()) remaining += list.length;
+  assert.equal(remaining, 0, '同 (h1,h2) 歧义组被整组剔除，宁可回退绝不错命中');
+
+  // 坏 fontStylePrefix 条目（与 fontKey/styleKey 公式不一致）加载期剔除
+  const badPrefix = { ...baseEntry, fontStylePrefix: 'corrupted-prefix' };
+  table.entries = [badPrefix];
+  const builtIdx2 = PT.buildPrebakeIndex(table, {
+    engineHash: B1_ENGINE_HASH,
+    rulesDigest: PT.computeRulesDigest(B1_RULES),
+    baselineOff: false,
+    fontSig: PT.fontSigVersionToken(),
+    metricsRev: 0,
+    viewportBits: viewportBitsOf(env.vpRef.v),
+    parentFontPx: 0,
+    rootFontPx: 16,
+  });
+  assert.equal(builtIdx2.entriesLoaded, 0, 'fontStylePrefix 与 fontKey/styleKey 不符的条目被拒绝加载');
+});
+
+test('B1-9 延迟异步加载期间 100% 回退原路径且结果一致，加载完成后转命中；__typoraDisableTextBatchMetaCache 叠加兼容', async () => {
+  const env = makeB1Env();
+  const built = buildB1TestTable(loadB1ManifestCandidates(), env);
+  let resolveFetch;
+  const prebakeFetchImpl = () => new Promise((resolve) => { resolveFetch = () => resolve({ ok: true, json: async () => JSON.parse(JSON.stringify(built.table)) }); });
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeFetchImpl });
+  const refSched = env.mkScheduler();
+
+  // 触发加载但 promise 尚未 resolve → state=loading 期间全部回退
+  const early = runOne(onSched, { ...candsSafe(0) }, 'early');
+  assert.equal(onSched.prebakeStats().state, 'loading');
+  assert.equal(early.key, runOne(refSched, candsSafe(0), 'early').key, '加载未完成期间结果与基线逐字节一致');
+  assert.ok(onSched.prebakeStats().fallbacks >= 1);
+
+  await new Promise((r) => setTimeout(r, 0)); // 等微任务真正调用 fetchImpl 后再 resolve
+  assert.equal(typeof resolveFetch, 'function');
+  resolveFetch();
+  await onSched.prebakeReady;
+  assert.equal(onSched.prebakeStats().state, 'ready');
+  const hitAfter = runOne(onSched, candsSafe(0), 'afterLoad');
+  assert.equal(hitAfter.key, runOne(refSched, candsSafe(0), 'afterLoad').key);
+  assert.ok(onSched.prebakeStats().hits >= 1);
+
+  // metaCache 回退开关打开时：B1 命中构造的 meta 形状与基线 rollback 分支一致（无 fontStylePrefix 自有键）
+  globalThis.__typoraDisableTextBatchMetaCache = true;
+  const rbA = runOne(onSched, candsSafe(1), 'rb');
+  globalThis.__typoraEnablePrebakeTable = false;
+  const rbOff = runOne(refSched, candsSafe(1), 'rb');
+  assert.equal(rbA.key, rbOff.key);
+  assert.deepStrictEqual(Object.keys(rbA.fontSig || {}), Object.keys(rbOff.fontSig || {}));
+
+  function candsSafe(i) { return { ...loadB1ManifestCandidates(0)[i % 229] }; }
+});
+
+test('B1-10 大量表外唯一未命中（≥600）后全部回退一致，预烘索引样本仍正常命中且值一致', () => {
+  const env = makeB1Env();
+  const cands = loadB1ManifestCandidates();
+  const built = buildB1TestTable(cands, env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeTable: built.table });
+  const refSched = env.mkScheduler();
+  for (let i = 0; i < 600; i += 1) {
+    const raw = { ...cands[i % cands.length], width: (5000.137 + i * 0.371) + 'px' }; // 表外动态样式 → 全回退
+    const a = runOne(onSched, raw, 'u' + i);
+    const b = runOne(refSched, { ...raw }, 'u' + i);
+    assert.equal(a.key, b.key);
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const a = runOne(onSched, { ...cands[i] }, 'hit' + i);
+    const b = runOne(refSched, { ...cands[i] }, 'hit' + i);
+    assert.equal(a.key, b.key);
+  }
+  const st = onSched.prebakeStats();
+  assert.ok(st.misses >= 600, '表外样式全部记录 miss 并回退');
+  assert.ok(st.hits > 0, '同时预烘样本仍命中');
+});
+
+test('B1-11 8 类 Editor 零进包正则扫描器：8 类违规逐一捕获、合法 .buffer 子串不误报；computeEngineHash 敏感且确定', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'b1-scan-test-'));
+  try {
+    const clean = path.join(tmp, 'clean.js');
+    writeFileSync(clean, 'const ab = new ArrayBuffer(8); const v = ab.buffer; const b = { buffer: 1 }; function f(buffer) { return buffer.trim(); } const s = "process.title";\n', 'utf8');
+    const cleanScan = scanPrebakePackage(tmp);
+    assert.equal(cleanScan.ok, true, '合法 .buffer/buffer 不误报: ' + JSON.stringify(cleanScan.hits));
+
+    const samples = [
+      'import x from "tools/prebake/run-prebake.mjs";',
+      'const { chromium } = require("playwright");',
+      'import fs from "node:fs";',
+      'const p = require( "path" );',
+      'console.log(__dirname, __filename);',
+      'const e = process.env.HOME;',
+      'const buf = Buffer.from("a");',
+      'import "esm/node_modules/playwright/index.js";',
+    ];
+    samples.forEach((code, i) => writeFileSync(path.join(tmp, 'bad' + i + '.js'), code + '\n', 'utf8'));
+    const dirty = scanPrebakePackage(tmp);
+    assert.equal(dirty.ok, false);
+    assert.ok(dirty.hitCount >= samples.length, '8 类违规全部捕获 hitCount=' + dirty.hitCount);
+    assert.deepStrictEqual(new Set(dirty.hits.map((h) => h.patternId)), new Set(PREBAKE_FORBIDDEN_PATTERNS.map((p) => p.id)), '8 类 patternId 全覆盖');
+    assert.equal(PT.PREBAKE_ENGINE_FILES.includes('src/layout/prebake-table.js'), true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // computeEngineHash 在临时根按 PREBAKE_ENGINE_FILES 结构生成文件验证确定性与敏感性
+  const tmpEng = mkdtempSync(path.join(os.tmpdir(), 'b1-eng-test-'));
+  try {
+    for (const rel of PT.PREBAKE_ENGINE_FILES) {
+      const f = path.join(tmpEng, rel);
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, 'content of ' + rel, 'utf8');
+    }
+    const h1 = computeEngineHash(tmpEng);
+    assert.match(h1, /^[0-9a-f]{64}$/);
+    assert.equal(computeEngineHash(tmpEng), h1, '同内容哈希确定一致');
+    writeFileSync(path.join(tmpEng, PT.PREBAKE_ENGINE_FILES[0]), 'changed content', 'utf8');
+    assert.notEqual(computeEngineHash(tmpEng), h1, '源文件内容变则 engineHash 变');
+  } finally {
+    rmSync(tmpEng, { recursive: true, force: true });
+  }
+});
+
+test('B1-12 rulesDigest 对规则内容原地改敏感、分区 viewportBits 变化触发拒用回退', () => {
+  const rulesCopy = JSON.parse(JSON.stringify(B1_RULES));
+  const d1 = PT.computeRulesDigest(rulesCopy);
+  rulesCopy[0].style.fontSize = '99px';
+  const d2 = PT.computeRulesDigest(rulesCopy);
+  assert.notEqual(d1, d2, 'rule.style 原地改后 rulesDigest 必变');
+
+  const env = makeB1Env();
+  const built = buildB1TestTable(loadB1ManifestCandidates(), env);
+  globalThis.__typoraEnablePrebakeTable = true;
+  const onSched = env.mkScheduler({ prebakeTable: built.table });
+  const refSched = env.mkScheduler();
+  runOne(onSched, loadB1ManifestCandidates()[0], 'v0');
+  // viewport DPR-only 变 → 分区 viewportBits 改变 → 拒绝旧分区回退
+  env.vpRef.v = { ...env.vpRef.v, dpr: 2 };
+  const a = runOne(onSched, loadB1ManifestCandidates()[0], 'vpDpr');
+  const b = runOne(refSched, loadB1ManifestCandidates()[0], 'vpDpr');
+  assert.equal(a.key, b.key, 'viewportBits(DPR) 变后回退逐字节一致');
+  assert.equal(onSched.prebakeStats().state, 'rejected', '分区不匹配拒绝旧表');
 });

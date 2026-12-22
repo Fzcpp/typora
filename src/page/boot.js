@@ -1284,6 +1284,7 @@ export async function startTypora(options = {}) {
     textRegistry,
     getMetricsRev: () => measure.getMetricsRev(),
     getViewportBits: () => viewportBitsOf(viewport),
+    rules: compiled.rules,
     prepareStyle: cssStyleOf,
   });
   try { compat.TreeMutationObserver?.bumpMetricsRev?.(measure.getMetricsRev()); } catch { /* 观测器可选 */ }
@@ -2396,7 +2397,7 @@ export async function startTypora(options = {}) {
     engine: "typora",
     mode: "gl2-page",
     canvas, gl, get renderer() { return renderer; }, root, dom: booted.dom, platform, input,
-    viewport, compiled, backgroundImages, prewarm: prewarmController,
+    viewport, compiled, backgroundImages, prewarm: prewarmController, measure, textBatch,
     refresh() { forceLayout = true; forcePaint = true; forceUi = true; },
     resize: applyResize,
     // 同进程切换接口：stop() 拆除本代（幂等）；showBootLoading 供切换器在加载分包期间
