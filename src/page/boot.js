@@ -2461,6 +2461,14 @@ export async function startTypora(options = {}) {
     removeBootLoading();
     throw error;
   }
+  // #189：网页/wx 两条注入路径的游戏脚本均已执行完；补发 DOMContentLoaded（默认开，独立回退开关在 shim）。
+  try {
+    if (booted && booted.dom && typeof booted.dom.fireDomContentLoaded === "function") {
+      booted.dom.fireDomContentLoaded();
+    }
+  } catch (error) {
+    try { console.error("[typora] DOMContentLoaded 派发异常", error && error.message ? error.message : error); } catch { /* ignore */ }
+  }
   schedulePrewarmStart();
   // 入口脚本跑完后**不要同步摘**加载页：第二次进入同一款游戏（模块已缓存、bundle 执行
   // 很快）时同步摘会让加载页存活不到一帧，看起来"第二次切换没有 loading"。统一给

@@ -387,3 +387,53 @@ test('UINode.tabIndex 默认 button/input/select/textarea 为 0，显式 tabinde
   const focusables = [button, explicit, disabled].filter((el) => !el.disabled && el.tabIndex !== -1 && el.getClientRects().length > 0);
   assert.deepEqual(focusables, [button], '默认可见 button 进入 focusables；显式 -1 与 disabled 排除');
 });
+
+test('#189 fireDomContentLoaded 在游戏脚本完成后补发给 document/window 监听者且只派发一次', () => {
+  const { dom } = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+  const doc = dom.document;
+  const win = dom.window;
+  assert.equal(doc.readyState, 'complete', '既有 readyState 语义保持不变');
+  const calls = [];
+  const onDoc = (event) => calls.push(['doc', event.target === doc, event.currentTarget === doc, event.bubbles === true, event.type]);
+  const onWin = (event) => calls.push(['win', event.target === doc, event.currentTarget === win, event.bubbles === true, event.type]);
+  doc.addEventListener('DOMContentLoaded', onDoc);
+  win.addEventListener('DOMContentLoaded', onWin);
+  assert.equal(dom.fireDomContentLoaded(), true);
+  assert.deepEqual(calls, [
+    ['doc', true, true, true, 'DOMContentLoaded'],
+    ['win', true, true, true, 'DOMContentLoaded'],
+  ]);
+  assert.equal(dom.fireDomContentLoaded(), false, '重复调用不得二次派发');
+  assert.equal(calls.length, 2);
+  let late = 0;
+  doc.addEventListener('DOMContentLoaded', () => { late += 1; });
+  assert.equal(dom.fireDomContentLoaded(), false);
+  assert.equal(late, 0, '已触发后新增监听者不再补发（保持后注册不触发语义）');
+  doc.removeEventListener('DOMContentLoaded', onDoc);
+  win.removeEventListener('DOMContentLoaded', onWin);
+});
+
+test('#189 DOMContentLoaded document 层 stopPropagation 阻断 window，回退开关恢复旧不派发行为', () => {
+  const { dom } = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+  const doc = dom.document;
+  const win = dom.window;
+  let docHits = 0;
+  let winHits = 0;
+  doc.addEventListener('DOMContentLoaded', (event) => { docHits += 1; event.stopPropagation(); });
+  win.addEventListener('DOMContentLoaded', () => { winHits += 1; });
+  assert.equal(dom.fireDomContentLoaded(), true);
+  assert.equal(docHits, 1);
+  assert.equal(winHits, 0, 'document 层 stopPropagation 不再冒泡到 window');
+
+  globalThis.__typoraDisableLateDomContentLoaded = true;
+  try {
+    const oldBoot = boot({ platform: fakePlatform(), compiled: fixture(), installGlobals: false });
+    let hits = 0;
+    oldBoot.dom.document.addEventListener('DOMContentLoaded', () => { hits += 1; });
+    oldBoot.dom.window.addEventListener('DOMContentLoaded', () => { hits += 1; });
+    assert.equal(oldBoot.dom.fireDomContentLoaded(), false);
+    assert.equal(hits, 0, '回退开关开启时不补发 DOMContentLoaded');
+  } finally {
+    delete globalThis.__typoraDisableLateDomContentLoaded;
+  }
+});

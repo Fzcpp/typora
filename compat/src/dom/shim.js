@@ -485,7 +485,9 @@ export function installDomShim(platform, root, options = {}) {
     }
     return !event.defaultPrevented;
   };
+  let domContentLoadedFired = false;
   const dispatch = (store) => (event) => {
+    if (event && event.type === 'DOMContentLoaded') domContentLoadedFired = true;
     dispatchTo(store, event);
     return !event.defaultPrevented;
   };
@@ -886,6 +888,7 @@ export function installDomShim(platform, root, options = {}) {
     addEventListener: addListener(windowListeners),
     removeEventListener: removeListener(windowListeners),
     dispatchEvent: (event) => {
+      if (event && event.type === 'DOMContentLoaded') domContentLoadedFired = true;
       dispatchTo(documentListeners, event);
       if (!event.cancelBubble && !event.propagationStopped && !isImmediateStopped(event)) dispatchTo(windowListeners, event);
       return !event.defaultPrevented;
@@ -1046,6 +1049,37 @@ export function installDomShim(platform, root, options = {}) {
   windowObject.document = documentValue;
   documentObject.defaultView = windowValue;
 
+  // compat #189：编译后的游戏脚本在 shim 安装后才执行（等价原生解析期脚本），
+  // startTypora 在脚本执行完成后调用本函数，把 DOMContentLoaded 补发给 document→window 监听者。
+  // readyState 保持既有 'complete' 语义不动（依赖即时初始化分支的既有页面路径不变）；仅补发一次事件。
+  // 独立回退开关 __typoraDisableLateDomContentLoaded=true 恢复旧行为（不派发、无副作用）。
+  const fireDomContentLoaded = () => {
+    if (globalThis.__typoraDisableLateDomContentLoaded === true) return false;
+    if (domContentLoadedFired) return false;
+    domContentLoadedFired = true;
+    const event = new Event('DOMContentLoaded', { bubbles: true, cancelable: false });
+    event.target = documentValue;
+    event.currentTarget = documentValue;
+    const invoke = (store) => {
+      for (const handler of [...(store.get('DOMContentLoaded') || [])]) {
+        if (shouldBreakImmediate(event)) break;
+        try {
+          if (typeof handler === 'function') handler(event);
+          else if (handler && typeof handler.handleEvent === 'function') handler.handleEvent(event);
+        } catch (error) {
+          try { console.error('[typora] DOMContentLoaded listener error', error); } catch { /* ignore */ }
+        }
+        if (shouldBreakImmediate(event)) break;
+      }
+    };
+    invoke(documentListeners);
+    if (!event.cancelBubble && !event.propagationStopped && !isImmediateStopped(event)) {
+      event.currentTarget = windowValue;
+      invoke(windowListeners);
+    }
+    return true;
+  };
+
   // PAT-02 / #158: an element event that bubbles out of the UINode chain must
   // continue to the document and window listener stores, mirroring the browser
   // bubble path (element → … → document → window). Only nodes still connected
@@ -1176,7 +1210,7 @@ export function installDomShim(platform, root, options = {}) {
     windowObject.dispatchEvent({ type: 'resize', width: live.width, height: live.height });
   };
 
-  return { document: documentValue, window: windowValue, $, $$, CustomEvent, getComputedStyle, setViewport, globals: aliases };
+  return { document: documentValue, window: windowValue, $, $$, CustomEvent, getComputedStyle, setViewport, globals: aliases, fireDomContentLoaded };
 }
 
 function queryToSearch(query) {
