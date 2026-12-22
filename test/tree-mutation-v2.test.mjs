@@ -1523,3 +1523,267 @@ test('P99-Render A：shallow 祖先签名命中短路，开关 on/off 帧逐字�
     setActivePseudoRules([]);
   }
 });
+
+test('观察器溢出修复：innerHTML 整批重建合并记录，稳态回切不落入 overflow Full reset，几何与 Full oracle 逐 bit 一致', (t) => {
+  resetGlobals();
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  const viewport = { width: 800, height: 600 };
+  const cardMarkup = (index) => '<span class="cost" style="display:inline-block;width:10px;height:12px">' + index + '</span>'
+    + '<span class="art" style="display:inline-block;width:20px;height:16px"><img alt="" style="display:inline-block;width:12px;height:12px"></span>'
+    + '<span class="name" style="display:inline-block;width:40px;height:12px">C' + index + '</span>';
+  const detailMarkup = '<div style="display:block;width:120px"><span style="display:inline-block;width:20px;height:10px">D</span>'
+    + '<span style="display:inline-block;width:30px;height:10px">E</span></div>';
+  const makeScenario = () => {
+    const body = new UINode('body');
+    body.style.width = '800px';
+    body.style.fontSize = '14px';
+    body.style.lineHeight = '20px';
+    const hidden = new UINode('div');
+    hidden.style.display = 'none';
+    for (let row = 0; row < 96; row += 1) {
+      const line = new UINode('div');
+      line.style.display = 'block';
+      line.style.width = '60px';
+      line.style.height = '10px';
+      const a = new UINode('span');
+      a.style.display = 'inline-block';
+      a.appendChild(textNode('H' + row));
+      const b = new UINode('span');
+      b.style.display = 'inline-block';
+      b.appendChild(textNode('I' + row));
+      line.appendChild(a);
+      line.appendChild(b);
+      hidden.appendChild(line);
+    }
+    body.appendChild(hidden);
+    const slots = new UINode('div');
+    slots.style.display = 'block';
+    slots.style.width = '240px';
+    slots.style.height = '24px';
+    const collection = new UINode('div');
+    collection.style.display = 'block';
+    collection.style.width = '400px';
+    collection.style.height = '120px';
+    const detail = new UINode('div');
+    detail.style.display = 'block';
+    detail.style.width = '160px';
+    detail.style.height = '24px';
+    const title = new UINode('div');
+    title.style.display = 'block';
+    title.style.width = '200px';
+    title.style.height = '16px';
+    body.appendChild(slots);
+    body.appendChild(collection);
+    body.appendChild(detail);
+    body.appendChild(title);
+    const renderOnce = () => {
+      slots.innerHTML = '';
+      for (let i = 0; i < 8; i += 1) {
+        const btn = new UINode('button');
+        btn.className = 'card slot-card';
+        btn.style.display = 'block';
+        btn.style.width = '50px';
+        btn.style.height = '20px';
+        btn.innerHTML = cardMarkup(i);
+        slots.appendChild(btn);
+      }
+      collection.innerHTML = '';
+      for (let i = 0; i < 42; i += 1) {
+        const btn = new UINode('button');
+        btn.className = 'card';
+        btn.style.display = 'block';
+        btn.style.width = '60px';
+        btn.style.height = '24px';
+        btn.innerHTML = cardMarkup(i + 20);
+        collection.appendChild(btn);
+      }
+      detail.innerHTML = detailMarkup;
+      title.innerHTML = '';
+      for (let i = 0; i < 8; i += 1) {
+        const mini = new UINode('span');
+        mini.className = 'mini-card';
+        mini.style.display = 'inline-block';
+        mini.style.width = '12px';
+        mini.style.height = '12px';
+        mini.innerHTML = '<img alt="" style="display:block;width:8px;height:8px"><i style="display:inline-block;width:4px;height:4px">' + i + '</i>';
+        title.appendChild(mini);
+      }
+    };
+    renderOnce();
+    const renderDeckTwice = () => { renderOnce(); renderOnce(); };
+    return { body, slots, collection, detail, title, renderDeckTwice };
+  };
+  const oracleForCurrentState = () => {
+    const fresh = makeScenario();
+    const request = buildRequest(fresh.body, viewport, { ...measureOptions, styleOf: layoutStyleOf, fullHiddenWalk: true });
+    applyBoxes(fresh.body, oracleLayoutFull(request));
+    return collectState(fresh.body);
+  };
+  const runArm = (disabled) => {
+    resetGlobals();
+    TreeMutationObserver.reset();
+    if (disabled) globalThis.__typoraDisableObserverOverflowFix = true;
+    else delete globalThis.__typoraDisableObserverOverflowFix;
+    globalThis.__typoraLayoutTrace = [];
+    setTextWidthHook((node, text) => measure(layoutStyleOf(node), text));
+    const scenario = makeScenario();
+    const frames = [];
+    const wrapped = {
+      memory: api.memory,
+      alloc: (n) => api.alloc(n),
+      result_ptr: () => api.result_ptr(),
+    };
+    wrapped.kernel_step = (pointer, length) => {
+      const input = new Uint8Array(api.memory.buffer, pointer, length).slice();
+      const out = api.kernel_step(pointer, length);
+      const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out).slice();
+      frames.push({ input, output });
+      return out;
+    };
+    const backend = createRustBackend({
+      kernel: createWasmKernel(wrapped), measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver,
+    });
+    backend.mount(scenario.body);
+    backend.compute(viewport);
+    assert.equal(frames.length, 1, '初始 Full 一帧');
+    TreeMutationObserver.reset();
+    globalThis.__typoraLayoutTrace.length = 0;
+    const cycles = [];
+    for (let cycle = 1; cycle <= 4; cycle += 1) {
+      scenario.renderDeckTwice();
+      const before = frames.length;
+      globalThis.__typoraLayoutTrace.length = 0;
+      backend.compute(viewport);
+      const added = frames.slice(before);
+      assert.ok(added.length >= 1, 'cycle ' + cycle + ' 应发 observer 帧');
+      const firstKind = parseLk2Frame(added[0].input).kind;
+      const fullFrame = added.some((frame) => parseLk2Frame(frame.input).kind === 'full');
+      const traces = (globalThis.__typoraLayoutTrace || []).filter((entry) => !entry.deltaError);
+      const main = traces[0] || {};
+      const nodeCount = main.nodes || main.upserts || 0;
+      const encodeMs = Number(main.jsonEncodeMs) || 0;
+      const inputBytes = Math.max(...added.map((frame) => frame.input.length));
+      const state = collectState(scenario.body);
+      const oracle = oracleForCurrentState();
+      assertSameState(state, oracle, (disabled ? 'fallback-' : 'fixed-') + 'cycle-' + cycle);
+      cycles.push({ cycle, firstKind, fullFrame, reset: main.reset === true, nodes: nodeCount, encodeMs, inputBytes, frames: added.length });
+    }
+    delete globalThis.__typoraDisableObserverOverflowFix;
+    return { cycles, state: collectState(scenario.body) };
+  };
+  try {
+    const fixed = runArm(false);
+    const fallback = runArm(true);
+    for (const row of fixed.cycles) {
+      assert.equal(row.fullFrame, false, 'fixed cycle ' + row.cycle + ' 不得走 Full fallback');
+      assert.equal(row.reset, false, 'fixed cycle ' + row.cycle + ' 不得 reset 整树');
+      assert.equal(row.firstKind, 'delta', 'fixed cycle ' + row.cycle + ' 应为 delta');
+    }
+    const fixedMaxNodes = Math.max(...fixed.cycles.map((row) => row.nodes));
+    const fixedMaxInput = Math.max(...fixed.cycles.map((row) => row.inputBytes));
+    const fallbackFull = fallback.cycles.filter((row) => row.reset || row.fullFrame);
+    assert.ok(fallbackFull.length > 0, '回退开关必须复现 overflow Full reset（旧路径）');
+    const fallbackMaxNodes = Math.max(...fallbackFull.map((row) => row.nodes));
+    const fallbackMaxInput = Math.max(...fallbackFull.map((row) => row.inputBytes));
+    assert.ok(fixedMaxNodes < fallbackMaxNodes, '修复档稳态 delta 节点数应显著小于旧全量 reset：' + fixedMaxNodes + ' vs ' + fallbackMaxNodes);
+    assert.ok(fixedMaxInput < fallbackMaxInput, '修复档稳态输入字节应显著小于旧全量 reset：' + fixedMaxInput + ' vs ' + fallbackMaxInput);
+    for (const row of fixed.cycles) assert.ok(Number.isFinite(row.encodeMs) && row.encodeMs >= 0, 'encodeMs 读数有效');
+    t.diagnostic('observer-overflow-fixed maxNodes=' + fixedMaxNodes + ' maxInputBytes=' + fixedMaxInput
+      + ' encodeMs=' + fixed.cycles.map((row) => row.encodeMs).join('/')
+      + ' | fallbackFullNodes=' + fallbackMaxNodes + ' fallbackInputBytes=' + fallbackMaxInput
+      + ' encodeMs=' + fallbackFull.map((row) => row.encodeMs).join('/'));
+  } finally {
+    delete globalThis.__typoraDisableObserverOverflowFix;
+    delete globalThis.__typoraLayoutTrace;
+    TreeMutationObserver.reset();
+    setTextWidthHook(null);
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+  }
+});
+
+test('观察器溢出修复：delta 隐藏 svg 时派生 path 盒与 Full 逐盒一致归零，回退开关保持旧行为', () => {
+  resetGlobals();
+  setActiveRules([]);
+  setActivePseudoRules([]);
+  TreeMutationObserver.reset();
+  const viewport = { width: 800, height: 600 };
+  const svgMarkup = '<svg viewBox="0 0 24 24" width="24" height="24" style="display:block;width:24px;height:24px"><path d="M0 0h24v24H0z"></path></svg>';
+  const buildPanel = (hidden) => {
+    const body = new UINode('body');
+    body.style.width = '800px';
+    body.style.fontSize = '14px';
+    body.style.lineHeight = '20px';
+    const panel = new UINode('div');
+    panel.style.display = hidden ? 'none' : 'block';
+    panel.style.width = '100px';
+    panel.style.height = '100px';
+    panel.innerHTML = svgMarkup;
+    body.appendChild(panel);
+    return { body, panel };
+  };
+  const findTag = (node, tag) => {
+    if (String(node.tagName || '').toLowerCase() === tag) return node;
+    for (const child of node._children || []) {
+      const found = findTag(child, tag);
+      if (found) return found;
+    }
+    return null;
+  };
+  const oracleBody = buildPanel(true).body;
+  applyBoxes(oracleBody, oracleLayoutFull(buildRequest(oracleBody, viewport, { ...measureOptions, styleOf: layoutStyleOf, fullHiddenWalk: true })));
+  const oracle = collectState(oracleBody);
+  const run = (disabled) => {
+    resetGlobals();
+    TreeMutationObserver.reset();
+    if (disabled) globalThis.__typoraDisableObserverOverflowFix = true;
+    else delete globalThis.__typoraDisableObserverOverflowFix;
+    setTextWidthHook((node, text) => measure(layoutStyleOf(node), text));
+    const made = buildPanel(false);
+    const path = findTag(made.panel, 'path');
+    assert.ok(path, 'svg path 应存在');
+    const frames = [];
+    const wrapped = {
+      memory: api.memory,
+      alloc: (n) => api.alloc(n),
+      result_ptr: () => api.result_ptr(),
+    };
+    wrapped.kernel_step = (pointer, length) => {
+      const input = new Uint8Array(api.memory.buffer, pointer, length).slice();
+      const out = api.kernel_step(pointer, length);
+      const output = new Uint8Array(api.memory.buffer, api.result_ptr(), out).slice();
+      frames.push({ input, output });
+      return out;
+    };
+    const backend = createRustBackend({
+      kernel: createWasmKernel(wrapped), measure, advances, styleOf: layoutStyleOf, treeObserver: TreeMutationObserver,
+    });
+    backend.mount(made.body);
+    backend.compute(viewport);
+    assert.ok(path.layout.w > 0 && path.layout.h > 0, '初始可见 svg path 应回填几何盒');
+    made.panel.style.display = 'none';
+    const before = frames.length;
+    backend.compute(viewport);
+    const added = frames.slice(before);
+    assert.equal(added.length, 1, '隐藏 svg 应发一帧 delta');
+    assert.equal(parseLk2Frame(added[0].input).kind, 'delta');
+    return { state: collectState(made.body), layout: path.layout };
+  };
+  try {
+    const fixed = run(false);
+    assertSameState(fixed.state, oracle, 'svg hide delta');
+    assert.equal(fixed.layout.w, 0, 'hidden svg path w 归零');
+    assert.equal(fixed.layout.h, 0, 'hidden svg path h 归零');
+    const legacy = run(true);
+    assert.ok(legacy.layout.w > 0 || legacy.layout.h > 0, '回退开关复现隐藏后派生 path 盒残留');
+  } finally {
+    delete globalThis.__typoraDisableObserverOverflowFix;
+    TreeMutationObserver.reset();
+    setTextWidthHook(null);
+    resetGlobals();
+    setActiveRules([]);
+    setActivePseudoRules([]);
+  }
+});

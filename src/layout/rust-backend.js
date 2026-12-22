@@ -1414,6 +1414,11 @@ function applySparseBoxes(root, response, options) {
   }
   for (const svg of touchedSvg) {
     if (svg.layout && svg.layout.w > 0 && svg.layout.h > 0) layoutSvgChildBoxes(svg, svg.layout);
+    // 观察器溢出修复：稀疏 delta 把 svg 盒收成 0（例如隐藏屏幕）时，同步清零
+    // 派生 <svg> 子图形盒，与 Full reset 的逐盒结果一致；回退开关关闭时保持旧路径。
+    else if (globalThis.__typoraDisableObserverOverflowFix !== true) {
+      for (const child of childrenOf(svg)) resetNodeBox(child);
+    }
   }
   return applied;
 }
