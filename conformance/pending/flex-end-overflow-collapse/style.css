@@ -1,0 +1,19 @@
+/* #187 flex-end 溢出收起语义：容器固定宽 248 + overflow:hidden + justify-content:flex-end。
+   bar1 内容总宽溢出（波次组在场，复刻真实面对账形态），bar2 不溢出对照。
+   关键断言：溢出时按钮盒位置两臂一致（收进容器右锚），不得按内容总宽左锚把尾钮推出容器。 */
+body { margin: 0; padding: 20px; background: #0b0f14; color: #e6edf3; font: 14px/20px Arial, sans-serif; }
+.bar { width: 248px; height: 56px; margin: 0 0 16px; overflow: hidden; background: #16213a; border: 1px solid #2d4a7a; }
+.side.opp { display: flex; align-items: center; justify-content: flex-end; gap: 10px; height: 56px; padding: 0 16px; box-sizing: border-box; }
+.wavebox { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; min-width: 0; }
+.wic { width: 15px; height: 15px; background: #38bdf8; flex: none; }
+.wtext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hearts { display: inline-flex; gap: 3px; flex: none; }
+.hearts i { width: 19px; height: 19px; background: #ff5a6e; flex: none; }
+.label { white-space: nowrap; flex: none; }
+.btn { display: inline-flex; align-items: center; justify-content: center; height: 40px; box-sizing: border-box; white-space: nowrap; flex: none; border: 1px solid #2d4a7a; background: #1d2f45; }
+.btn.speed { width: 62px; }
+.btn.pause { width: 50px; }
+.btn.surrender { width: 50px; }
+.cells { display: flex; gap: 4px; margin-top: 4px; }
+.cell { width: 100px; height: 120px; background: #2fbf71; }
+.cell.bad { background: #e04343; }
