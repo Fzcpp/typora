@@ -253,6 +253,7 @@ const BOX_FRAGMENT = [
   "precision highp float;",
   "uniform sampler2D u_tex;",
   "uniform vec2 u_step;",
+  "uniform vec4 u_uvClamp;",
   "uniform int u_radius;",
   "in vec2 v_uv;",
   "out vec4 outColor;",
@@ -260,7 +261,7 @@ const BOX_FRAGMENT = [
   "  vec4 sum = vec4(0.0);",
   "  float count = 0.0;",
   "  for (int i = -u_radius; i <= u_radius; i++) {",
-  "    sum += texture(u_tex, v_uv + u_step * float(i));",
+  "    sum += texture(u_tex, clamp(v_uv + u_step * float(i), u_uvClamp.xy, u_uvClamp.zw));",
   "    count += 1.0;",
   "  }",
   "  outColor = sum / count;",
@@ -274,6 +275,7 @@ const BOX_FRAGMENT_GL1 = [
   "precision highp float;",
   "uniform sampler2D u_tex;",
   "uniform vec2 u_step;",
+  "uniform vec4 u_uvClamp;",
   "uniform int u_radius;",
   "varying vec2 v_uv;",
   "void main() {",
@@ -281,7 +283,7 @@ const BOX_FRAGMENT_GL1 = [
   "  float count = 0.0;",
   `  for (int i = -${BOX_TAP_MAX}; i <= ${BOX_TAP_MAX}; i++) {`,
   "    if (i >= -u_radius && i <= u_radius) {",
-  "      sum += texture2D(u_tex, v_uv + u_step * float(i));",
+  "      sum += texture2D(u_tex, clamp(v_uv + u_step * float(i), u_uvClamp.xy, u_uvClamp.zw));",
   "      count += 1.0;",
   "    }",
   "  }",
@@ -1342,6 +1344,73 @@ function boxRadiiFor(sigma) {
   for (let index = 0; index < count; index += 1) radii.push(((index < mixed ? small : large) - 1) / 2);
   return radii.map((value) => Math.max(1, Math.round(value)));
 }
+
+const BOX_IDENTITY_CLAMP = Object.freeze([0, 0, 1, 1]);
+
+/**
+ * backdrop-filter 元素的世界空间边框盒（CSS 逻辑像素、屏幕 top-down [x0, y0, x1, y1]）。
+ * 变换与 origin 合成公式与 backdropBlur 的 clipWorld 及 blitShadow 的 applyTransform 完全一致。
+ */
+export function computeBackdropWorldBounds(rect, transform = null) {
+  const x = Number(rect && rect[0]) || 0;
+  const y = Number(rect && rect[1]) || 0;
+  const w = Math.max(0, Number(rect && rect[2]) || 0);
+  const h = Math.max(0, Number(rect && rect[3]) || 0);
+  const m = (transform && transform.matrix) || [1, 0, 0, 1, 0, 0];
+  const o = (transform && transform.origin) || [0, 0];
+  const m0 = Number(m[0]) || 0, m1 = Number(m[1]) || 0, m2 = Number(m[2]) || 0, m3 = Number(m[3]) || 0;
+  const ox = Number(o[0]) || 0, oy = Number(o[1]) || 0;
+  const e = (Number(m[4]) || 0) + ox - (m0 * ox + m2 * oy);
+  const f = (Number(m[5]) || 0) + oy - (m1 * ox + m3 * oy);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    const px = x + u * w, py = y + v * h;
+    const qx = m0 * px + m2 * py + e;
+    const qy = m1 * px + m3 * py + f;
+    if (qx < x0) x0 = qx;
+    if (qx > x1) x1 = qx;
+    if (qy < y0) y0 = qy;
+    if (qy > y1) y1 = qy;
+  }
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return [0, 0, 1, 1];
+  return [x0, y0, x1, y1];
+}
+
+/**
+ * backdrop-filter 源采样裁剪与 UV clamp 区间（纯函数，供渲染器与无 GL 单测共用）。
+ * Chrome/Skia 的 backdrop blur 只把「元素边框盒内的 backdrop 像素」作为模糊源，并在该边界做 clamp-to-edge
+ * （Skia Blur 的 kClamp 语义）；外侧背景像素不得渗入边缘内侧的模糊平均。
+ * 返回物理像素边界（sx/syTop 为屏幕 top-down 整数起点，sw/sh 保证 >=1 且不越出画布）以及该边界在
+ * 半分辨率乒乓纹理（blurW×blurH，GL 底起行坐标）上覆盖的纹素下标区间 [L..R]×[Lb..Rb] 与对应 texel 中心 UV
+ * clampUv = [uLo, vLo, uHi, vHi]。盒式核的每次采样 UV 夹在 [uLo,uHi]/[vLo,vHi] 内时，所有落在区间外的采样
+ * 都精确命中边界 texel 中心 (L 或 R)，等价于把半分辨率模糊限制在该子区间并对边缘 texel 做 CLAMP_TO_EDGE。
+ */
+export function computeBackdropCropSample(rect, transform = null, viewportWidth, viewportHeight, scale = 1) {
+  const ps = Math.min(3, Math.max(1, Number(scale) || 1));
+  const vw = Number(viewportWidth) || 0;
+  const vh = Number(viewportHeight) || 0;
+  const pw = Math.max(1, Math.round(vw * ps));
+  const ph = Math.max(1, Math.round(vh * ps));
+  const blurW = Math.max(1, Math.ceil(vw / 2));
+  const blurH = Math.max(1, Math.ceil(vh / 2));
+  const [x0, y0, x1, y1] = computeBackdropWorldBounds(rect, transform);
+  const sx = Math.min(Math.max(0, Math.round(x0 * ps)), pw - 1);
+  const ex = Math.min(Math.max(sx + 1, Math.round(x1 * ps)), pw);
+  const sw = ex - sx;
+  const syTop = Math.min(Math.max(0, Math.round(y0 * ps)), ph - 1);
+  const ey = Math.min(Math.max(syTop + 1, Math.round(y1 * ps)), ph);
+  const sh = ey - syTop;
+  const syGl = ph - ey;
+  const clampIdx = (v, hi) => Math.min(hi, Math.max(0, v));
+  const L = clampIdx(Math.floor((sx * blurW) / pw), blurW - 1);
+  const R = Math.max(L, clampIdx(Math.ceil(((sx + sw) * blurW) / pw) - 1, blurW - 1));
+  const Lb = clampIdx(Math.floor((syGl * blurH) / ph), blurH - 1);
+  const Rb = Math.max(Lb, clampIdx(Math.ceil(((syGl + sh) * blurH) / ph) - 1, blurH - 1));
+  return {
+    sx, syTop, sw, sh, L, R, Lb, Rb,
+    clampUv: [(L + 0.5) / blurW, (Lb + 0.5) / blurH, (R + 0.5) / blurW, (Rb + 0.5) / blurH]
+  };
+}
 // ---- GL 对象记账（同进程切换回收用）----
 // 渲染器与直绘模式下的 three 共用同一上下文；切换游戏（boot stop）时必须把本代在该
 // 上下文上建的所有纹理/缓冲/程序/FBO 删掉，否则每切一次漏一轮显存。createRectRenderer
@@ -2346,6 +2415,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
       boxPos: gl.getAttribLocation(boxProgram, "a_pos"),
       boxTexLoc: gl.getUniformLocation(boxProgram, "u_tex"),
       boxStepLoc: gl.getUniformLocation(boxProgram, "u_step"),
+      boxUvClampLoc: gl.getUniformLocation(boxProgram, "u_uvClamp"),
       boxRadiusLoc: gl.getUniformLocation(boxProgram, "u_radius")
     };
     return boxState;
@@ -2421,9 +2491,9 @@ export function createRectRenderer(gl, width, height, options = {}) {
     applyBlend();
   };
 
-  // 一趟盒式（1D）。半径单位是像素。
-  const boxPass = (source, target, stepX, stepY, radius, targetW = width, targetH = height) => {
-    const { boxProgram, boxTexLoc, boxStepLoc, boxRadiusLoc, boxPos } = ensureBoxProgram();
+  // 一趟盒式（1D）。半径单位是像素。uvClamp 为采样 UV 夹取区间 [uLo, vLo, uHi, vHi]，默认 (0,0,1,1) 与 CLAMP_TO_EDGE 等价。
+  const boxPass = (source, target, stepX, stepY, radius, targetW = width, targetH = height, uvClamp = null) => {
+    const { boxProgram, boxTexLoc, boxStepLoc, boxUvClampLoc, boxRadiusLoc, boxPos } = ensureBoxProgram();
     gl.bindFramebuffer(gl.FRAMEBUFFER, backdropFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
     gl.viewport(0, 0, targetW, targetH);
@@ -2433,6 +2503,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     gl.bindTexture(gl.TEXTURE_2D, source);
     gl.uniform1i(boxTexLoc, TEX_BASE);
     gl.uniform2f(boxStepLoc, stepX / targetW, stepY / targetH);
+    const uvC = uvClamp || BOX_IDENTITY_CLAMP;
+    gl.uniform4f(boxUvClampLoc, uvC[0], uvC[1], uvC[2], uvC[3]);
     gl.uniform1i(boxRadiusLoc, isGL2 ? radius : Math.min(radius, BOX_TAP_MAX));
     gl.bindBuffer(gl.ARRAY_BUFFER, backdropBuffer);
     gl.enableVertexAttribArray(boxPos);
@@ -2462,41 +2534,60 @@ export function createRectRenderer(gl, width, height, options = {}) {
     // （原版自己关掉 backdrop-filter 是 2.37 / 10.57，作为「完全没模糊」的基准）。
     const sigma = radius;
     const cacheKey = Math.round(sigma * 2) / 2;
+    // 回退开关：__typoraDisableBackdropEdgeClamp=true 恢复旧的「整屏快照模糊后再裁元素矩形」行为；
+    // 旧回退开关 __typoraDisableBackdropRectUv=true 也一并走旧路径以保持其整屏 UV 语义。
+    const edgeClampOn = globalThis.__typoraDisableBackdropEdgeClamp !== true
+      && globalThis.__typoraDisableBackdropRectUv !== true;
+    const activeTransform = globalThis.__typoraDisableBackdropTransform === true
+      ? null
+      : (elementTransform || currentTransform);
+    // 整帧快照：GPU 侧 copyTexSubImage2D（同帧只取一次）。只在 backdropSnapGen !== backdropGen 时拷贝，
+    // 与原全屏路径的触发条件完全一致（缓存命中时快照本来就已是当前代）。
+    if (backdropSnapGen !== backdropGen) {
+      const snapTarget = snapshotTarget || mainTarget;
+      let snapFramebuffer = sceneTarget.framebuffer;
+      if (snapTarget === mainTarget) {
+        resolveScene();
+        snapFramebuffer = sceneTarget.framebuffer;
+      } else if (snapTarget && snapTarget.resolveFramebuffer) {
+        resolveGroupTarget(snapTarget);
+        snapFramebuffer = snapTarget.resolveFramebuffer;
+      } else {
+        snapFramebuffer = snapTarget.framebuffer;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, snapFramebuffer);
+      gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
+      gl.bindTexture(gl.TEXTURE_2D, snapTexture);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, PW, PH);
+      backdropSnapGen = backdropGen;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
     let source = null;
-    if (backdropCache && backdropCache.gen === backdropGen && backdropCache.key === cacheKey) {
+    if (edgeClampOn) {
+      // Chrome/Skia backdrop blur 的源只取「元素边框盒内的 backdrop 像素」，并在该边界 clamp-to-edge（Skia Blur kClamp）。
+      // 在原半分辨率乒乓目标 backdropA/B 上做同一组三档可分离盒式模糊，但每趟核采样的 UV 都夹在元素边框盒
+      // 对应的半分辨率 texel 中心区间 u_uvClamp 内：框外采样精确落到边界 texel 中心，框外像素不进模糊核。
+      // 与旧的「同帧同半径共享全屏模糊缓存」互斥（缓存仅在下方回退分支读写），且贴回在返回前同步完成。
+      const info = computeBackdropCropSample(rect, activeTransform, width, height, PS);
+      let chainSource = snapTexture;
+      let target = backdropA;
+      boxPass(chainSource, target, 0, 0, 0, blurW, blurH, info.clampUv);
+      chainSource = target;
+      target = backdropB;
+      for (const boxRadius of boxRadiiFor(sigma / 2)) {
+        const boxR = Math.max(1, boxRadius);
+        boxPass(chainSource, target, 1, 0, boxR, blurW, blurH, info.clampUv);
+        chainSource = target;
+        target = target === backdropA ? backdropB : backdropA;
+        boxPass(chainSource, target, 0, 1, boxR, blurW, blurH, info.clampUv);
+        chainSource = target;
+        target = target === backdropA ? backdropB : backdropA;
+      }
+      source = chainSource;
+    } else if (backdropCache && backdropCache.gen === backdropGen && backdropCache.key === cacheKey) {
       source = backdropCache.source;
     } else {
-      // 整帧快照：GPU 侧 copyTexSubImage2D（同帧只取一次，不同半径共用同一快照）。
-      // 以前走 readPixels + texSubImage2D，每次全帧回读 + 上传，实测 7.4ms/帧
-      // （首页的 .screen 覆盖全屏，backdrop-filter 每帧都要快照一次）——GPU 同步等待，
-      // 是页面「点一下要等半天」的头号开销。上下文改 alpha:true 后这条路径合法。
-      // 快照只能从单采样纹理取：多重采样 FBO 上 copyTexSubImage2D 是 INVALID_OPERATION。
-      // 先解析当前帧，取完再切回主目标继续画。
-      if (backdropSnapGen !== backdropGen) {
-        // backdrop 采样的是「当前绘制目标中已经画好的画面」：
-        // - 主目标：MSAA 先 resolve 到 sceneTarget 再拷；
-        // - 组/图层目标：不能读主缓冲，opacity 组的 backdrop root 只包含组内已绘内容；
-        // - 元素自身 opacity 走 ownGroup 时，backdrop 仍应采样其外层 baseTarget，不能采空的 ownGroup。
-        const snapTarget = snapshotTarget || mainTarget;
-        let snapFramebuffer = sceneTarget.framebuffer;
-        if (snapTarget === mainTarget) {
-          resolveScene();
-          snapFramebuffer = sceneTarget.framebuffer;
-        } else if (snapTarget && snapTarget.resolveFramebuffer) {
-          resolveGroupTarget(snapTarget);
-          snapFramebuffer = snapTarget.resolveFramebuffer;
-        } else {
-          snapFramebuffer = snapTarget.framebuffer;
-        }
-        gl.bindFramebuffer(gl.FRAMEBUFFER, snapFramebuffer);
-        gl.activeTexture(gl.TEXTURE0 + TEX_BASE);
-        gl.bindTexture(gl.TEXTURE_2D, snapTexture);
-        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, PW, PH);
-        backdropSnapGen = backdropGen;
-      }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget.framebuffer);
-      // 先 1:1 降采样到半分辨率（radius=0 就是单点 LINEAR 采样），
-      // 再三档可分离盒式、每档 x/y 各一趟（共 6 趟）——全部在半分辨率上做。
+      // 原全屏模糊链（回退路径逐字保留）。
       let chainSource = snapTexture;
       let target = backdropA;
       boxPass(chainSource, target, 0, 0, 0, blurW, blurH);
@@ -2527,10 +2618,8 @@ export function createRectRenderer(gl, width, height, options = {}) {
     const savedClips = lastClips;
     // 回退开关：
     // - __typoraDisableBackdropTransform=true：忽略元素变换，按未变换布局矩形贴回（旧错位）。
-    // - __typoraDisableBackdropRectUv=true：恢复整张纹理 a_pos 映射（整屏压进矩形）。
-    const activeTransform = globalThis.__typoraDisableBackdropTransform === true
-      ? null
-      : (elementTransform || currentTransform);
+    // - __typoraDisableBackdropRectUv=true：恢复整张纹理 a_pos 映射（整屏压进矩形，并走旧全屏模糊路径）。
+    // - __typoraDisableBackdropEdgeClamp=true：回退旧的整屏快照模糊路径（不再做边框盒 UV clamp）。
     let clipWorld = null;
     if (activeTransform) {
       const m = activeTransform.matrix;
@@ -3376,6 +3465,7 @@ export function createRectRenderer(gl, width, height, options = {}) {
     if (pass.box) {
       gl.uniform1i(state.boxTexLoc, TEX_BASE);
       gl.uniform2f(state.boxStepLoc, axis === "x" ? 1 / width : 0, axis === "y" ? 1 / height : 0);
+      gl.uniform4f(state.boxUvClampLoc, 0, 0, 1, 1);
       gl.uniform1i(state.boxRadiusLoc, pass.reach);
     } else {
       gl.uniform1i(state.backdropTexLoc, TEX_BASE);
