@@ -44,6 +44,7 @@ export async function startWxGame(options = {}) {
     wasmUrl: options.wasmUrl || "./layout_kernel.wasm",
     compiledUrl: options.compiledUrl || "./compiled.json",
     packageRoot: options.packageRoot || "",
+    warmManifestUrl: options.warmManifestUrl != null ? options.warmManifestUrl : null,
     prebakeUrl: options.prebakeUrl || undefined,
     scriptUrl: options.scriptUrl || "./game.iife.js",
     bootToken,
