@@ -1,0 +1,10 @@
+body { margin:0; padding:16px; background:#0b0f14; color:#e6edf3; font:16px/24px sans-serif; }
+.cells { display:flex; gap:4px; margin-top:16px; flex-wrap:wrap; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+.steps { width:304px; display:grid; background:#16202b; padding:0; }
+.step { display:flex; align-items:center; gap:12px; padding:12px 14px; }
+.num { flex:0 0 28px; height:28px; background:#2d6cdf; }
+.step p { margin:3px 0 0; font-size:12px; line-height:18px; }
+.tall-inner { height:300px; background:#24344a; }
+.step div { flex-grow:0; }
