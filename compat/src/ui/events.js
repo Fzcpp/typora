@@ -47,12 +47,21 @@ function inBox(box, x, y) {
   return x >= nx && x <= nx + w && y >= ny && y <= ny + h;
 }
 
-function containsPoint(node, x, y) {
-  // 视觉盒是主判据；布局盒作为兜底。悬停 transform 会把元素从光标下移开，
-  // 若只认视觉盒，`.mover:hover` 刚生效就会立刻丢 hover（光标停在旧位置）。
-  // 兜底用「扣掉祖先滚动偏移的布局盒」：既不丢 transform 元素的 hover，
-  // 也不会让已经滚走的行在旧位置仍然能点到。
+function hasOwnTransform(node) {
+  if (!node || typeof tree.layoutStyleOf !== 'function') return false;
+  const raw = tree.layoutStyleOf(node).transform;
+  const text = raw == null ? '' : String(raw).trim();
+  return text !== '' && text !== 'none';
+}
+
+function containsPoint(node, x, y, visualOnly = false) {
+  // 视觉盒是主判据；布局盒只在「节点自身带 transform」时作为防 hover 自激兜底。
+  // 若节点自身 transform 为 none（仅祖先有 translate/scale 等变换），node.layout 是
+  // 未叠加祖先变换的绝对坐标，与绘制位置可相差祖先平移量（如 left:50% + translateX(-50%)
+  // 让子树整体左移 width/2）；再按 layout 兜底会在别处画出一块幽灵命中盒，抢占兄弟
+  // 节点的真实视觉点击（#216）。
   if (inBox(visualBoxOf(node), x, y)) return true;
+  if (visualOnly || !hasOwnTransform(node)) return false;
   const layout = node.layout;
   if (!layout) return false;
   const scroll = typeof tree.ancestorScrollOf === 'function'
@@ -100,10 +109,21 @@ function hitOrderChildren(children) {
 export function hitTest(root, x, y) {
   const probe = globalThis.__typoraInputProbe || null;
   if (probe) probe.hitTestCalls = (probe.hitTestCalls || 0) + 1;
-  return hitTestAt(root, x, y, probe);
+  return hitTestAt(root, x, y, probe, false);
 }
 
-function hitTestAt(root, x, y, probe) {
+/**
+ * Pure visual-box hit test in client coordinates (CSSOM View elementFromPoint semantics):
+ * never falls back to the pre-transform layout box. Used for DOM elementFromPoint and
+ * press/release click hit testing so a click only lands where the element is painted.
+ */
+export function hitTestVisual(root, x, y) {
+  const probe = globalThis.__typoraInputProbe || null;
+  if (probe) probe.hitTestCalls = (probe.hitTestCalls || 0) + 1;
+  return hitTestAt(root, x, y, probe, true);
+}
+
+function hitTestAt(root, x, y, probe, visualOnly = false) {
   if (probe) probe.nodesVisited = (probe.nodesVisited || 0) + 1;
   // One computed-style read covers hidden/display/visibility and pointer-events.
   // Reading root.style.pointerEvents only saw the boot-time flattened value, so
@@ -118,10 +138,10 @@ function hitTestAt(root, x, y, probe) {
   // 浏览器里它们照样能收到指针事件。文档根不参与命中裁剪，子节点仍逐层判断。
   const doc = root.ownerDocument;
   const documentRoot = !root.parentElement || (doc && (doc.body === root || doc.documentElement === root));
-  if (!documentRoot && !containsPoint(root, x, y)) return null;
+  if (!documentRoot && !containsPoint(root, x, y, visualOnly)) return null;
   const ordered = hitOrderChildren(root._children || []);
   for (let index = ordered.length - 1; index >= 0; index--) {
-    const hit = hitTestAt(ordered[index].child, x, y, probe);
+    const hit = hitTestAt(ordered[index].child, x, y, probe, visualOnly);
     if (hit) return hit;
   }
   return String(style.pointerEvents || '').trim().toLowerCase() === 'none' ? null : root;
@@ -328,7 +348,7 @@ export function createInput(platform, getRoot, getCanvas) {
     startPoint = point;
     // 指针/触摸按下代表输入模态是 pointer：随后 target.focus() 不应置 :focus-visible。
     if (typeof tree.notePointerInput === 'function') tree.notePointerInput();
-    const hitNode = hitTest(getRoot(), point.x, point.y);
+    const hitNode = hitTestVisual(getRoot(), point.x, point.y);
     const target = nearestInteractive(hitNode);
     pressed = target;
     setPressed(target);
@@ -471,7 +491,7 @@ export function createInput(platform, getRoot, getCanvas) {
       return;
     }
     scrollGesture = null;
-    const hit = nearestInteractive(hitTest(getRoot(), point.x, point.y));
+    const hit = nearestInteractive(hitTestVisual(getRoot(), point.x, point.y));
     const target = pressed || hit;
     const epochBefore = typeof tree.mutationEpoch === 'function' ? tree.mutationEpoch() : null;
     if (target) {
@@ -508,7 +528,7 @@ export function createInput(platform, getRoot, getCanvas) {
       const rect = canvas?.getBoundingClientRect?.();
       const x = Number(event.clientX || 0) - (rect?.left || 0);
       const y = Number(event.clientY || 0) - (rect?.top || 0);
-      const hit = hitTest(getRoot(), x, y);
+      const hit = hitTestVisual(getRoot(), x, y);
       if (!hit) return;
       let scroller = null;
       for (let current = hit; current; current = current.parentElement) {
@@ -528,9 +548,9 @@ export function createInput(platform, getRoot, getCanvas) {
   }
 
   return {
-    hitTest: (x, y) => nearestInteractive(hitTest(getRoot(), x, y)),
+    hitTest: (x, y) => nearestInteractive(hitTestVisual(getRoot(), x, y)),
     getHovered: () => hovered
   };
 }
 
-export default { hitTest, createInput };
+export default { hitTest, hitTestVisual, createInput };

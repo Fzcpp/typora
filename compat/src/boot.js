@@ -2,12 +2,12 @@ import { UINode, matches, uaStyleFor, setActiveRules, setActivePseudoRules, setA
 import { installDomShim, setElementFromPointHook } from './dom/shim.js';
 import { setFontLineHeightProvider } from './layout/js.js';
 import { setActiveKeyframes } from './ui/animation.js';
-import { hitTest } from './ui/events.js';
+import { hitTestVisual } from './ui/events.js';
 import { flushLayout } from './ui/layout-host.js';
 
 setElementFromPointHook((hitRoot, x, y) => {
   flushLayout();
-  return hitTest(hitRoot, x, y);
+  return hitTestVisual(hitRoot, x, y);
 });
 
 /**
