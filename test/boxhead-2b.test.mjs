@@ -345,3 +345,149 @@ test('原生外观 v3 #215：nativePartTransform 与宿主矩阵精确复合且 
     assert.ok(Math.hypot(gx - wx, gy - wy) < 1e-9, '合成矩阵逐点一致');
   }
 });
+
+// ---- range 原生轨道未填充段配色（Chrome UA accent-color / color-scheme 实测规则）纯函数单测 ----
+const rgGeom = [10, 20, 160, 16];
+const rangeVisualOf = (node, style = {}, context = {}) => nativeControlVisualFor(node, rgGeom, style, { appearance: 'auto', authorCustomized: false, ...context });
+const trackPart = (v) => v.parts[0];
+const thumbPart = (v) => v.parts[1];
+
+test('原生 range 轨道色：浅色/normal auto accent 与浅色表面保持 #efefef（不误改浅灰尾）', () => {
+  const rg = { tagName: 'input', attrs: { type: 'range', value: '80' } };
+  const vAuto = rangeVisualOf(rg, { direction: 'ltr', color: '#111111' }, { accentColor: 'auto' });
+  assert.equal(trackPart(vAuto).style.backgroundColor, 'rgb(239, 239, 239)');
+  assert.match(String(trackPart(vAuto).style.backgroundImage), /rgb\(239, 239, 239\)/);
+  assert.equal(thumbPart(vAuto).style.backgroundColor, 'rgb(0, 117, 255)');
+
+  // 浅色表面祖先（白底）且 accent 不可读时仍保持浅轨 #efefef
+  const body = new UINode('body');
+  body._computed = { background: { color: '#ffffff' }, backgroundColor: 'transparent', color: '#111111' };
+  const input = new UINode('input');
+  input.attrs = { type: 'range', value: '80' };
+  body.appendChild(input);
+  const vProdLight = rangeVisualOf(input, { direction: 'ltr', color: '#111111', backgroundColor: 'transparent' });
+  assert.equal(trackPart(vProdLight).style.backgroundColor, 'rgb(239, 239, 239)');
+  assert.equal(thumbPart(vProdLight).style.backgroundColor, 'rgb(0, 117, 255)');
+});
+
+test('原生 range 轨道色：显式 color-scheme dark（context/style/内联）给 Chrome dark 深轨与 dark auto 滑块色，显式 light 优先于深背景', () => {
+  const rg = { tagName: 'input', attrs: { type: 'range', value: '80' } };
+  const vCtxDark = rangeVisualOf(rg, {}, { accentColor: 'auto', colorScheme: 'dark' });
+  assert.equal(trackPart(vCtxDark).style.backgroundColor, 'rgb(59, 59, 59)');
+  assert.match(String(trackPart(vCtxDark).style.backgroundImage), /rgb\(59, 59, 59\)/);
+  assert.equal(thumbPart(vCtxDark).style.backgroundColor, 'rgb(153, 200, 255)');
+
+  const rgInlineDark = { tagName: 'input', attrs: { type: 'range', value: '80', style: 'color-scheme: dark' } };
+  const vInlineDark = rangeVisualOf(rgInlineDark, { color: '#eeeeee' });
+  assert.equal(trackPart(vInlineDark).style.backgroundColor, 'rgb(59, 59, 59)');
+  assert.equal(thumbPart(vInlineDark).style.backgroundColor, 'rgb(153, 200, 255)');
+
+  // 显式 light/normal 覆盖深色表面背景启发式
+  const darkParent = new UINode('div');
+  darkParent._computed = { background: { color: 'rgb(13, 18, 45)' }, color: '#eaf0ff' };
+  const child = new UINode('input');
+  child.attrs = { type: 'range', value: '80' };
+  darkParent.appendChild(child);
+  const vLightOverride = rangeVisualOf(child, { color: '#eaf0ff', colorScheme: 'light' });
+  assert.equal(trackPart(vLightOverride).style.backgroundColor, 'rgb(239, 239, 239)');
+  assert.equal(thumbPart(vLightOverride).style.backgroundColor, 'rgb(0, 117, 255)');
+});
+
+test('原生 range 轨道色：已知非 auto accent 色按 Chrome 实测亮度阈值选浅轨/深轨（采样 Chrome 真值路径）', () => {
+  const rg = { tagName: 'input', attrs: { type: 'range', value: '80' } };
+  const cyan = rangeVisualOf(rg, {}, { accentColor: '#2ee6ff' });
+  assert.equal(trackPart(cyan).style.backgroundColor, 'rgb(59, 59, 59)', '亮青色 accent 对应深灰轨道 59');
+  assert.equal(thumbPart(cyan).style.backgroundColor, 'rgb(46, 230, 255)');
+
+  const red = rangeVisualOf(rg, {}, { accentColor: '#ff0000' });
+  assert.equal(trackPart(red).style.backgroundColor, 'rgb(239, 239, 239)', '暗红 accent 对应浅灰轨道 239');
+  assert.equal(thumbPart(red).style.backgroundColor, 'rgb(255, 0, 0)');
+  const darkRed = rangeVisualOf(rg, {}, { accentColor: 'rgb(255, 0, 0)', colorScheme: 'dark' });
+  assert.equal(trackPart(darkRed).style.backgroundColor, 'rgb(239, 239, 239)', 'Chrome 实测 dark+accent红 仍是浅轨 239');
+
+  // 实测翻转阈值边界（浅色 138/140、深色 132/134）
+  assert.equal(trackPart(rangeVisualOf(rg, {}, { accentColor: '#8a8a8a' })).style.backgroundColor, 'rgb(239, 239, 239)');
+  assert.equal(trackPart(rangeVisualOf(rg, {}, { accentColor: '#8c8c8c' })).style.backgroundColor, 'rgb(59, 59, 59)');
+  assert.equal(trackPart(rangeVisualOf(rg, {}, { accentColor: '#848484', colorScheme: 'dark' })).style.backgroundColor, 'rgb(239, 239, 239)');
+  assert.equal(trackPart(rangeVisualOf(rg, {}, { accentColor: '#868686', colorScheme: 'dark' })).style.backgroundColor, 'rgb(59, 59, 59)');
+});
+
+test('原生 range 轨道色：生产编译丢 accent 时按祖先合成深色表面回退深轨且不硬改进度蓝，浅表面回到浅轨，key 随表面变化', () => {
+  const body = new UINode('body');
+  body._computed = { background: { color: '#070a18' }, backgroundColor: 'transparent', color: '#eaf0ff' };
+  const panel = new UINode('div');
+  panel._computed = { background: { color: 'rgba(14, 19, 48, 0.86)' }, backgroundColor: 'transparent', color: '#eaf0ff' };
+  const row = new UINode('div');
+  row._computed = { backgroundColor: 'transparent', color: '#eaf0ff' };
+  const input = new UINode('input');
+  input.attrs = { type: 'range', value: '80', min: '0', max: '100' };
+  body.appendChild(panel);
+  panel.appendChild(row);
+  row.appendChild(input);
+
+  const style = { direction: 'ltr', color: '#eaf0ff', backgroundColor: 'transparent' };
+  const ctx = { appearance: 'auto', authorCustomized: false };
+  const vDark = nativeControlVisualFor(input, rgGeom, style, ctx);
+  assert.ok(vDark && vDark.kind === 'range');
+  assert.equal(trackPart(vDark).style.backgroundColor, 'rgb(59, 59, 59)');
+  assert.match(String(trackPart(vDark).style.backgroundImage), /rgb\(59, 59, 59\)/);
+  assert.equal(thumbPart(vDark).style.backgroundColor, 'rgb(0, 117, 255)', '表面启发式不硬改进度/滑块默认蓝');
+  assert.equal(nativeControlStateKey(input, rgGeom, style, ctx), vDark.key, '状态键与视觉投影一致');
+
+  // 切换为浅色表面与深文字 → 回浅轨且状态键变化
+  body._computed = { background: { color: '#ffffff' }, backgroundColor: 'transparent', color: '#111111' };
+  panel._computed = { background: { color: '#ffffff' }, backgroundColor: 'transparent', color: '#111111' };
+  const lightStyle = { ...style, color: '#111111' };
+  const vLight = nativeControlVisualFor(input, rgGeom, lightStyle, ctx);
+  assert.equal(trackPart(vLight).style.backgroundColor, 'rgb(239, 239, 239)');
+  assert.notEqual(vLight.key, vDark.key, '轨道底色改变必须改变状态键以触发重绘');
+});
+
+test('原生 range 轨道色：内联 accent-color（含 var() 与 CSS 变量）可读时直接参与轨道亮度判定', () => {
+  const inlineCyan = { tagName: 'input', attrs: { type: 'range', value: '80', style: 'accent-color: #2ee6ff' } };
+  const vCyan = rangeVisualOf(inlineCyan, {});
+  assert.equal(trackPart(vCyan).style.backgroundColor, 'rgb(59, 59, 59)');
+  assert.equal(thumbPart(vCyan).style.backgroundColor, 'rgb(46, 230, 255)');
+
+  const varNode = { tagName: 'input', attrs: { type: 'range', value: '80', style: 'accent-color: var(--acc)' }, _computed: { _vars: { '--acc': '#0075ff' } } };
+  const vVar = rangeVisualOf(varNode, {});
+  assert.equal(trackPart(vVar).style.backgroundColor, 'rgb(239, 239, 239)', '#0075ff 蓝 accent 对应浅轨');
+  assert.equal(thumbPart(vVar).style.backgroundColor, 'rgb(0, 117, 255)');
+});
+
+test('原生 range 轨道色：disabled / 作者伪元素轨道规则 / appearance:none / 回退开关行为保持不变', () => {
+  const rg = { tagName: 'input', attrs: { type: 'range', value: '80' } };
+  const vDis = rangeVisualOf(rg, {}, { disabled: true, accentColor: '#2ee6ff' });
+  assert.equal(trackPart(vDis).style.backgroundColor, 'rgb(210, 210, 210)', '禁用轨道保持原禁用灰');
+  assert.equal(thumbPart(vDis).style.backgroundColor, 'rgb(150, 150, 150)');
+
+  const compiled = { rules: [{ selector: 'input::-webkit-slider-runnable-track', style: { height: '6px', backgroundColor: '#35506e' }, specificity: [0, 1, 1], order: 1 }] };
+  assert.equal(nativeControlVisualFor({ tagName: 'input', attrs: { type: 'range' } }, rgGeom, {}, { appearance: 'auto', compiled, accentColor: '#2ee6ff' }), null);
+  assert.equal(rangeVisualOf(rg, {}, { appearance: 'none' }), null);
+
+  globalThis.__typoraDisableNativeControlPaint = true;
+  try {
+    assert.equal(rangeVisualOf(rg, {}, { accentColor: '#2ee6ff' }), null);
+    assert.equal(nativeControlStateKey(rg, rgGeom, {}, {}), 'none');
+  } finally {
+    delete globalThis.__typoraDisableNativeControlPaint;
+  }
+});
+
+test('原生 range 轨道色：透明背景层与关键字防御（transparent/auto 不当成不透明黑，normal 当浅色）', () => {
+  // 内层祖先 rgba(255,255,255,0) 全透明，外层白底 → 合成仍是白底，轨道浅灰 #efefef
+  const outer = new UINode('div');
+  outer._computed = { backgroundColor: '#ffffff', color: '#111111' };
+  const inner = new UINode('div');
+  inner._computed = { backgroundColor: 'rgba(255,255,255,0)', color: '#111111' };
+  const input = new UINode('input');
+  input.attrs = { type: 'range', value: '80' };
+  outer.appendChild(inner);
+  inner.appendChild(input);
+  const v = nativeControlVisualFor(input, rgGeom, { backgroundColor: 'transparent', color: '#111111' }, { appearance: 'auto', authorCustomized: false });
+  assert.equal(trackPart(v).style.backgroundColor, 'rgb(239, 239, 239)');
+
+  const vNormal = rangeVisualOf({ tagName: 'input', attrs: { type: 'range' } }, { colorScheme: 'normal' }, { accentColor: 'auto' });
+  assert.equal(trackPart(vNormal).style.backgroundColor, 'rgb(239, 239, 239)');
+  assert.equal(thumbPart(vNormal).style.backgroundColor, 'rgb(0, 117, 255)');
+});

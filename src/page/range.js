@@ -10,7 +10,7 @@
  * 回退开关：__typoraDisableRangePaint=true 时不生成 range 部件（恢复旧绘制）。
  */
 import { matches } from "../../compat/src/ui/tree.js";
-import { parseColor } from "../background.js";
+import { parseColor, parseColorAlpha } from "../background.js";
 import { cssStyleOf } from "./css.js";
 
 const TRACK_PSEUDO = "::-webkit-slider-runnable-track";
@@ -320,6 +320,15 @@ export function rangeVisualFor(node, geometry, style, context = {}) {
 
 const DEFAULT_ACCENT_RGB = "rgb(0, 117, 255)";
 const NATIVE_TRACK_REST_RGB = "rgb(239, 239, 239)";
+// Chrome 实测 UA range 轨道内芯色：浅轨 #efefef（rgb(239,239,239)）与深轨 #3b3b3b（rgb(59,59,59)）。
+const DARK_TRACK_REST_RGB = "rgb(59, 59, 59)";
+// Chrome color-scheme:dark 且 accent-color:auto 实测滑块/进度色 rgb(153,200,255)。
+const DARK_AUTO_ACCENT_RGB = "rgb(153, 200, 255)";
+// Chrome 非 auto accent 的轨道明暗阈值（sRGB 相对亮度）：实测浅色 scheme 在 #8a8a8a(L≈0.25415)→239
+// 与 #8c8c8c(L≈0.26225)→59 之间翻转，深色 scheme 在 #848484(L≈0.23074)→239 与 #868686(L≈0.23840)→59
+// 之间翻转；取两个翻转区间中点作通用阈值，与具体游戏或游戏色值无关。
+const TRACK_LUM_THRESHOLD_LIGHT = 0.2582;
+const TRACK_LUM_THRESHOLD_DARK = 0.23457;
 const AUTHOR_CONTROL_PAINT_KEYS = [
   "background", "backgroundColor", "backgroundImage",
   "border", "borderWidth", "borderStyle", "borderColor",
@@ -363,6 +372,192 @@ function normalizedAccentRgb(style, context = {}) {
   }
   const rgb = parseColor(text);
   return "rgb(" + Math.round(rgb[0] * 255) + ", " + Math.round(rgb[1] * 255) + ", " + Math.round(rgb[2] * 255) + ")";
+}
+
+const AUTO_ACCENT_TOKENS = new Set(["", "auto", "none", "initial", "inherit", "unset", "revert", "normal"]);
+const NON_COLOR_WORDS = new Set(["auto", "normal", "none", "inherit", "initial", "unset", "revert", "thin", "medium", "thick", "currentcolor"]);
+
+function inlineDeclMap(text) {
+  const map = new Map();
+  if (text == null) return map;
+  for (const part of String(text).split(";")) {
+    const idx = part.indexOf(":");
+    if (idx < 0) continue;
+    const k = part.slice(0, idx).trim().toLowerCase();
+    const v = part.slice(idx + 1).trim().replace(/\s*!important\s*$/i, "").trim();
+    if (k && v) map.set(k, v);
+  }
+  return map;
+}
+
+function nodeInlineStyleText(node) {
+  if (!node) return "";
+  const attrs = node.attrs || null;
+  if (attrs && attrs.style != null) return String(attrs.style);
+  if (typeof node.getAttribute === "function") {
+    const s = node.getAttribute("style");
+    if (s != null) return String(s);
+  }
+  return "";
+}
+
+function rangeInlineAccessor(node) {
+  const map = inlineDeclMap(nodeInlineStyleText(node));
+  const styleObj = node && node.style;
+  return (prop, camelProp) => {
+    if (styleObj && typeof styleObj.getPropertyValue === "function") {
+      try {
+        const v = styleObj.getPropertyValue(prop);
+        if (v != null && String(v).trim() !== "") return String(v).trim();
+      } catch { /* 非 DOM CSSStyleDeclaration 时继续 */ }
+    }
+    if (styleObj && camelProp && styleObj[camelProp] != null && String(styleObj[camelProp]).trim() !== "") {
+      return String(styleObj[camelProp]).trim();
+    }
+    return map.has(prop) ? map.get(prop) : null;
+  };
+}
+
+// 只把合法 CSS 颜色交给 parseColorAlpha（parseColorAlpha 对 "auto" 等非颜色字会兜底成不透明黑）。
+function solidColorAlpha(value, currentColor) {
+  const text = String(value == null ? "" : value).trim().toLowerCase();
+  if (!text || text === "transparent") return null;
+  if (NON_COLOR_WORDS.has(text)) return null;
+  const isFn = /^(?:rgb|rgba|hsl|hsla|color)\s*\(/.test(text);
+  const isHex = text[0] === "#" && /^#[0-9a-f]{3,8}$/.test(text);
+  const isNamed = /^[a-z]{3,20}$/.test(text);
+  if (!isFn && !isHex && !isNamed) return null;
+  const out = parseColorAlpha(text, currentColor || "");
+  if (!Array.isArray(out) || out.length !== 4 || out.some((n) => !Number.isFinite(n))) return null;
+  return out[3] > 0 ? out : null;
+}
+
+function srgbToLinear(c) {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function relLuminance01(r, g, b) {
+  return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+}
+
+function colorSchemeMode(value) {
+  if (value == null || String(value).trim() === "") return null;
+  const text = String(value).trim().toLowerCase();
+  if (text === "normal" || text === "light" || text.startsWith("light ")) return "light";
+  if (text === "dark" || text.startsWith("dark ")) return "dark";
+  return null;
+}
+
+function nodeBgLayer(node, styleArg, isSelf) {
+  const comp = node && (node._computed || node.computedStyle) ? (node._computed || node.computedStyle) : null;
+  const currentColor = (isSelf && styleArg && styleArg.color) || (comp && comp.color) || (styleArg && styleArg.color) || "";
+  const candidates = [];
+  if (isSelf && styleArg) {
+    candidates.push(styleArg.backgroundColor, styleArg.background);
+  }
+  if (comp) {
+    // UINode 的 _computed.background 常是 { color, layers } 对象而 backgroundColor 留 "transparent"。
+    candidates.push(comp.backgroundColor, comp.background);
+  }
+  if (comp && comp.background && typeof comp.background === "object" && comp.background.color != null) {
+    candidates.unshift(comp.background.color);
+  }
+  for (const cand of candidates) {
+    if (cand == null || typeof cand === "object") continue;
+    const rgba = solidColorAlpha(cand, currentColor);
+    if (rgba) return rgba;
+  }
+  const inline = inlineDeclMap(nodeInlineStyleText(node));
+  for (const prop of ["background-color", "background"]) {
+    if (!inline.has(prop)) continue;
+    const rgba = solidColorAlpha(inline.get(prop), currentColor);
+    if (rgba) return rgba;
+  }
+  return null;
+}
+
+// 沿祖先链把半透明实色背景从外层（接近根）向内层叠到默认白底画布上，得到输入控件周围的有效表面色。
+function effectiveSurfaceRgb(node, style) {
+  const layers = [];
+  const first = nodeBgLayer(node, style, true);
+  if (first) layers.push(first);
+  let cur = node ? node.parentElement || null : null;
+  let guard = 0;
+  while (cur && guard++ < 24) {
+    if (cur.nodeType != null && cur.nodeType !== 1) break;
+    const layer = nodeBgLayer(cur, null, false);
+    if (layer) layers.push(layer);
+    cur = cur.parentElement || null;
+  }
+  let r = 1, g = 1, b = 1;
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    const [lr, lg, lb, a] = layers[i];
+    r = r * (1 - a) + lr * a;
+    g = g * (1 - a) + lg * a;
+    b = b * (1 - a) + lb * a;
+  }
+  return [r, g, b];
+}
+
+/**
+ * 原生 range 的 UA 配色（accent 与未填充轨道底色）纯解析。
+ * 优先级与来源：
+ *  - accent：context.accentColor（采样端给 Chrome 真值）> style.accentColor > 内联 style accent-color（含 var() 解析）。
+ *    accent 为已知非 auto 色时，按 Chrome 实测亮度阈值选深轨 rgb(59,59,59) 或浅轨 rgb(239,239,239)；
+ *    accent 为已知 auto 时，按已知 color-scheme（dark 深轨、其余浅轨 rgb(239,239,239)，未给 color-scheme 按默认 normal）。
+ *  - color-scheme：context.colorScheme > style.colorScheme > 内联 style color-scheme（含显式 normal=light）。
+ *  - 生产编译器 IGNORED 丢弃 accent-color 导致 accent 不可读时：优先信显式 color-scheme；两者皆不可读再用稳妥的
+ *    「祖先合成深色表面（相对亮度<0.18）且浅文字」判定深轨，且此时不改动进度/滑块色（保持默认蓝，accent 青色属另案 P2）。
+ */
+function nativeRangeSkinOf(node, style = {}, context = {}) {
+  const readInline = rangeInlineAccessor(node);
+  const rawVars = {
+    ...((context.compiled && context.compiled.variables) || {}),
+    ...((context.compiled && context.compiled.dynamicVariables) || {}),
+    ...((node && node._computed && node._computed._vars) || {})
+  };
+
+  let accentRaw = context.accentColor != null ? context.accentColor : (style && style.accentColor);
+  if (accentRaw == null || String(accentRaw).trim() === "") accentRaw = readInline("accent-color", "accentColor");
+  const hasKnownAccent = accentRaw != null && String(accentRaw).trim() !== "";
+  const accentText = hasKnownAccent ? substituteVars(String(accentRaw).trim(), rawVars, 0).trim() : "";
+  const isAutoAccent = !hasKnownAccent || AUTO_ACCENT_TOKENS.has(accentText.toLowerCase());
+
+  let schemeRaw = context.colorScheme != null ? context.colorScheme : (style && style.colorScheme);
+  if (schemeRaw == null || String(schemeRaw).trim() === "") schemeRaw = readInline("color-scheme", "colorScheme");
+  const scheme = colorSchemeMode(schemeRaw);
+
+  let accent = normalizedAccentRgb(style, context);
+  if (!isAutoAccent) {
+    const rgb = parseColor(accentText, (style && style.color) || "");
+    accent = "rgb(" + Math.round(rgb[0] * 255) + ", " + Math.round(rgb[1] * 255) + ", " + Math.round(rgb[2] * 255) + ")";
+  } else if (scheme === "dark" && context.accentColor == null && (style == null || style.accentColor == null)) {
+    accent = DARK_AUTO_ACCENT_RGB;
+  } else if (hasKnownAccent && scheme === "dark") {
+    // accent 显式为 auto 且 color-scheme 明确为 dark：Chrome dark auto 滑块色也是 rgb(153,200,255)。
+    accent = DARK_AUTO_ACCENT_RGB;
+  }
+
+  let inactiveTrack = NATIVE_TRACK_REST_RGB;
+  if (hasKnownAccent) {
+    if (isAutoAccent) {
+      inactiveTrack = scheme === "dark" ? DARK_TRACK_REST_RGB : NATIVE_TRACK_REST_RGB;
+    } else {
+      const rgb = parseColor(accent, style && style.color || "");
+      const lum = relLuminance01(rgb[0], rgb[1], rgb[2]);
+      const threshold = scheme === "dark" ? TRACK_LUM_THRESHOLD_DARK : TRACK_LUM_THRESHOLD_LIGHT;
+      inactiveTrack = lum >= threshold ? DARK_TRACK_REST_RGB : NATIVE_TRACK_REST_RGB;
+    }
+  } else if (scheme === "dark" || scheme === "light") {
+    inactiveTrack = scheme === "dark" ? DARK_TRACK_REST_RGB : NATIVE_TRACK_REST_RGB;
+  } else {
+    const [r, g, b] = effectiveSurfaceRgb(node, style);
+    const bgLum = relLuminance01(r, g, b);
+    const fgRgb = parseColor((style && style.color) || (node && node._computed && node._computed.color) || "#000000", "#000000");
+    const fgLum = relLuminance01(fgRgb[0], fgRgb[1], fgRgb[2]);
+    if (bgLum < 0.18 && fgLum > bgLum) inactiveTrack = DARK_TRACK_REST_RGB;
+  }
+  return { accent, inactiveTrack };
 }
 
 function checkboxCheckedOf(node, context = {}) {
@@ -460,7 +655,8 @@ function nativeStateKeyOf(kind, node, geometry, style, context) {
     return ["native-cb", checkboxCheckedOf(node, context) ? 1 : 0, disabled, accent, direction, g].join("|");
   }
   const st = nativeRangeStateOf(node, context);
-  return ["native-rg", st.value, st.min, st.max, st.step, disabled, accent, direction, g].join("|");
+  const skin = nativeRangeSkinOf(node, style, context);
+  return ["native-rg", st.value, st.min, st.max, st.step, disabled, skin.accent, skin.inactiveTrack, direction, g].join("|");
 }
 
 /** 原生控件状态键（供 scene 的 rangeWatch 每帧廉价比对；勾选/数值/几何/强调色变化都会改变它）。 */
@@ -536,8 +732,9 @@ export function nativeControlVisualFor(node, geometry, style = {}, context = {})
   if (kind === "range") {
     const st = nativeRangeStateOf(node, context);
     const disabled = nativeDisabledOf(node, context);
-    const accent = disabled ? "rgb(150, 150, 150)" : normalizedAccentRgb(style, context);
-    const inactiveTrack = disabled ? "rgb(210, 210, 210)" : NATIVE_TRACK_REST_RGB;
+    const skin = nativeRangeSkinOf(node, style, context);
+    const accent = disabled ? "rgb(150, 150, 150)" : skin.accent;
+    const inactiveTrack = disabled ? "rgb(210, 210, 210)" : skin.inactiveTrack;
     const rtl = String((style && style.direction) || "").trim().toLowerCase() === "rtl";
 
     // 与 Chrome 原生 range 对齐：轨道约 6.5px 高居中于 16px 外盒，左蓝右浅灰硬停点，滑块 15×15 圆。
