@@ -1,0 +1,9 @@
+* { box-sizing:border-box; }
+body { margin:0; background:#0b0f14; color:#edf5fa; font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif; font-size:16px; }
+.cells { position:fixed; right:12px; bottom:12px; display:flex; gap:4px; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+.app { position:fixed; inset:0; width:390px; height:844px; overflow:hidden; }
+.mode-bar { position:absolute; left:50%; bottom:8px; transform:translateX(-50%); z-index:6; display:flex; gap:5px; padding:5px; border-radius:999px; background:rgba(8,14,22,0.78); border:1px solid #26303c; }
+.mode-bar button { min-width:44px; padding:6px 8px; border-radius:999px; border:1px solid transparent; background:transparent; font-size:10px; color:#a7b0bc; font-family:inherit; }
+.mode-bar button.on { background:#ffb03a; border-color:#ffb03a; color:#241704; font-weight:700; }
