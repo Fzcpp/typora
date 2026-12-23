@@ -346,7 +346,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         cursor = top + line_box;
                     }
                     None => {
-                        let laid = self.layout_box(kid, x, top, cw, ch, kid_font, base, Some((fit, None)), &[]);
+                        // display:inline 内含块级子盒（CSS 2.1 §9.2.1.1 block-in-inline）：块子盒在包含块内容宽里排版，
+                        // 不能按 max-content 的 fit 强塞 forced 宽（否则 fit 比父内宽多出 border/padding 差时行内壳与块子盒
+                        // 一起超宽、该折行的文本不折行，如 Flippy .mode-copy 得 154 而非父内容宽 152）。
+                        let has_block_child = self.kids_of(kid).iter().copied()
+                            .any(|c| !self.is_display_none(c) && !self.is_out_of_flow(c) && !self.is_inline_display(c));
+                        let forced = if has_block_child { None } else { Some((fit, None)) };
+                        let bx = if has_block_child { cx + kid_margin.left } else { x };
+                        let laid = self.layout_box(kid, bx, top, cw, ch, kid_font, base, forced, &[]);
                         cursor = laid.rect[1] + laid.rect[3];
                     }
                 }

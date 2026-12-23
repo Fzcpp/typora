@@ -2992,6 +2992,29 @@ const lengthPx = (value, reference, fontSize) => {
   return number;
 };
 
+// clientWidth/clientHeight/clientLeft/clientTop 需要扣掉的 border 宽。
+// JS 布局写 _frame，直接读 _frame；Rust writeNodeBox 只写 layout/contentLayout（_frame 为 null），
+// 回退读计算样式 border 宽度（同 scrollHeight/stickyTranslationOf 回退口径）。两源互斥，绝不双扣。
+function clientBorderInsets(node) {
+  const frame = node._frame;
+  if (frame) {
+    return {
+      left: Number(frame.borderLeft) || 0,
+      right: Number(frame.borderRight) || 0,
+      top: Number(frame.borderTop) || 0,
+      bottom: Number(frame.borderBottom) || 0,
+    };
+  }
+  const style = layoutStyleOf(node);
+  const fontPx = Number.parseFloat(String(style.fontSize || 16)) || 16;
+  const refW = Number(node.layout && node.layout.w) || 0;
+  const px = (key) => Number(lengthPx(style[key], refW, fontPx)) || 0;
+  return {
+    left: px('borderLeftWidth'), right: px('borderRightWidth'),
+    top: px('borderTopWidth'), bottom: px('borderBottomWidth'),
+  };
+}
+
 /**
  * position: sticky 的视口位移。静态布局不动，滚动到边界时把盒子平移，
  * 并夹在最近滚动容器的视口和父级包含块之间。没有滚动祖先时返回 0。
@@ -4672,16 +4695,16 @@ export class UINode {
   // border box (CSSOM View); games size canvases from clientWidth.
   get clientWidth() {
     flushLayout();
-    const frame = this._frame;
-    return Math.round(Math.max(0, this.layout.w - (frame ? frame.borderLeft + frame.borderRight : 0)));
+    const b = clientBorderInsets(this);
+    return Math.round(Math.max(0, this.layout.w - (b.left + b.right)));
   }
   get clientHeight() {
     flushLayout();
-    const frame = this._frame;
-    return Math.round(Math.max(0, this.layout.h - (frame ? frame.borderTop + frame.borderBottom : 0)));
+    const b = clientBorderInsets(this);
+    return Math.round(Math.max(0, this.layout.h - (b.top + b.bottom)));
   }
-  get clientLeft() { flushLayout(); return this._frame ? this._frame.borderLeft : 0; }
-  get clientTop() { flushLayout(); return this._frame ? this._frame.borderTop : 0; }
+  get clientLeft() { flushLayout(); return clientBorderInsets(this).left; }
+  get clientTop() { flushLayout(); return clientBorderInsets(this).top; }
   get offsetWidth() { flushLayout(); return Math.round(this.layout.w); }
   get offsetHeight() { flushLayout(); return Math.round(this.layout.h); }
   get scrollTop() { return this.data.scrollTop || 0; }
