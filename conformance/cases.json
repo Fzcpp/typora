@@ -988,6 +988,11 @@
       "added": "2026-12-22"
     },
     {
+      "number": 206,
+      "id": "img-readback-surface",
+      "added": "2026-12-23"
+    },
+    {
       "number": 207,
       "id": "v2-dpr-toggle-built",
       "added": "2026-12-22"
