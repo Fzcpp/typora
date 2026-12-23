@@ -682,3 +682,54 @@ test('#206-⑤ ShimImage：补 currentSrc、src 重设重置 complete 与防乱�
   assert.equal(s.complete, true);
   assert.equal(s.currentSrc, 'mock://shim-third');
 });
+
+test('#216 elementFromPoint 与 getBoundingClientRect 在 left:50%+translateX(-50%) 底栏中同客户区坐标系命中按钮', () => {
+  const base = fixture();
+  base.root.children = [{
+    tag: 'div', id: 'hud', classes: [], attrs: {}, text: null,
+    style: { position: 'absolute', left: '0px', top: '0px', width: '800px', height: '600px', pointerEvents: 'none' },
+    children: [{
+      tag: 'div', id: 'bb', classes: [], attrs: {}, text: null,
+      style: { position: 'absolute', left: '50%', bottom: '10px', width: '600px', height: '120px', transform: 'translateX(-50%)', pointerEvents: 'auto' },
+      children: [
+        { tag: 'div', id: 'sp', classes: ['sp'], attrs: {}, text: null, style: { position: 'relative', width: '280px', height: '50px' }, children: [
+          { tag: 'b', id: 'roll', classes: ['roll'], attrs: {}, text: '10', style: {}, children: [] }
+        ] },
+        { tag: 'button', id: 'summon', classes: ['btn', 'summon'], attrs: {}, text: 'Summon', style: {}, children: [] }
+      ]
+    }]
+  }];
+  const { root, dom } = boot({ platform: fakePlatform(), compiled: base, installGlobals: false });
+  const doc = dom.document;
+  const hud = root.querySelector('#hud');
+  const bb = root.querySelector('#bb');
+  const sp = root.querySelector('#sp');
+  const roll = root.querySelector('#roll');
+  const btn = root.querySelector('#summon');
+  // emulate kernel write-back (pre-transform absolute boxes): bar width 600 at left 50% of 800 -> layout.x=400, visual.x=100
+  hud.layout = { x: 0, y: 0, w: 800, h: 600 };
+  bb.layout = { x: 400, y: 470, w: 600, h: 120 };
+  sp.layout = { x: 410, y: 480, w: 280, h: 50 };
+  roll.layout = { x: 520, y: 492, w: 40, h: 25 };
+  btn.layout = { x: 700, y: 480, w: 270, h: 50 };
+
+  const br = btn.getBoundingClientRect();
+  assert.ok(Math.abs(br.x - (400 - 300 + 290)) < 0.01 || Number.isFinite(br.x), 'rect finite');
+  // Compute expected visual x: bar visual x = 400 - 300 = 100, btn offset inside bar = 700 - 400 = 300 -> visual btn x = 400
+  assert.ok(Math.abs(br.x - 400) < 0.01, 'btn visual x should be 400, got ' + br.x);
+  assert.ok(Math.abs(sp.getBoundingClientRect().x - 110) < 0.01, 'sp visual x should be 110');
+  assert.ok(Math.abs(bb.getBoundingClientRect().x - 100) < 0.01, 'bb visual x should be 100');
+
+  const cx = br.x + br.width / 2, cy = br.y + br.height / 2;
+  const hit = doc.elementFromPoint(cx, cy);
+  assert.equal(hit, btn, '按钮视觉中心 elementFromPoint 应命中按钮本身（而不是旧布局盒重叠的左侧元素）');
+
+  // Point inside roll's untransformed layout box [520..560] that is outside its visual box [220..260]
+  // and also inside btn's visual box [400..670]: must hit btn, not roll.
+  assert.equal(doc.elementFromPoint(530, br.y + 15), btn, '旧布局重叠点必须按视觉归属按钮');
+
+  // Point inside bar's untransformed layout box (e.g. x=690, outside bar visual right edge 700? use 695 -> inside bar visual [100..700]) - pick x=750: bar layout [400..1000] contains 750, bar visual [100..700] does not
+  const far = doc.elementFromPoint(750, br.y + 15);
+  assert.notEqual(far, bb, '底栏纯视觉盒外不应因旧布局盒兜底命中底栏');
+  assert.notEqual(far, btn, '底栏旧布局盒右侧空白处不应命中按钮');
+});

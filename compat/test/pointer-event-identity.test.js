@@ -110,3 +110,59 @@ test('滚动接管派发的 pointercancel 也带同一 pointerId', () => {
   assert.equal(typeof ids.down, 'number');
   assert.equal(ids.cancel, ids.down, 'pointercancel 必须与 pointerdown 同一 pointerId');
 });
+
+test('#216 left:50%+translateX(-50%) 居中底栏内按钮在视觉中心真实指针点击命中且 click=1，不点中左侧旧布局盒', () => {
+  const handlers = {};
+  const platform = {
+    getSystemInfoSync: () => ({ pointerCoarse: false }),
+    onTouchStart: (cb) => { handlers.start = cb; },
+    onTouchMove: (cb) => { handlers.move = cb; },
+    onTouchEnd: (cb) => { handlers.end = cb; },
+    now: () => 0, raf: () => 1, caf: () => {}
+  };
+  const BLOCK = { display: 'block', visibility: 'visible', pointerEvents: 'auto', position: 'static', zIndex: 'auto' };
+  const root = new UINode('body');
+  root.layout = { x: 0, y: 0, w: 390, h: 844 };
+  root._computed = { ...BLOCK };
+  const hud = new UINode('div');
+  hud.layout = { x: 0, y: 0, w: 390, h: 844 };
+  hud._computed = { ...BLOCK, position: 'absolute', pointerEvents: 'none' };
+  root.appendChild(hud);
+  const bb = new UINode('div');
+  bb.layout = { x: 195, y: 714.8, w: 378, h: 119.2 };
+  bb._computed = { ...BLOCK, position: 'absolute', zIndex: '3', transform: 'translateX(-50%)' };
+  hud.appendChild(bb);
+  const sp = new UINode('div');
+  sp.layout = { x: 204, y: 723.8, w: 175, h: 51.2 };
+  sp._computed = { ...BLOCK, position: 'relative' };
+  bb.appendChild(sp);
+  const roll = new UINode('b');
+  roll.layout = { x: 272.074, y: 744.8, w: 38.852, h: 25.2 };
+  roll._computed = { ...BLOCK };
+  sp.appendChild(roll);
+  const btn = new UINode('button');
+  btn.layout = { x: 385, y: 723.8, w: 179, h: 51.2 };
+  btn._computed = { ...BLOCK };
+  bb.appendChild(btn);
+
+  const seen = { btnDown: 0, btnClick: 0, btnPd: 0, spDown: 0, rollDown: 0 };
+  btn.addEventListener('pointerdown', () => { seen.btnDown += 1; });
+  btn.addEventListener('click', () => { seen.btnClick += 1; });
+  sp.addEventListener('pointerdown', () => { seen.spDown += 1; });
+  roll.addEventListener('pointerdown', () => { seen.rollDown += 1; });
+
+  const input = createInput(platform, () => root, () => null);
+  const br = btn.getBoundingClientRect();
+  assert.ok(Math.abs(br.x - 196) < 1e-6, 'btn visual x = 196');
+  const cx = br.x + br.width / 2, cy = br.y + br.height / 2;
+  assert.equal(input.hitTest(cx, cy), btn, 'input.hitTest 在视觉中心命中按钮');
+
+  const ev = (x, y) => ({ touches: [{ x, y }], changedTouches: [{ x, y }] });
+  handlers.start(ev(cx, cy));
+  handlers.end(ev(cx, cy));
+
+  assert.equal(seen.btnDown, 1, 'pointerdown 到达按钮 1 次');
+  assert.equal(seen.btnClick, 1, 'click 到达按钮 1 次');
+  assert.equal(seen.spDown, 0, '左侧 .sp-box 不应抢点击');
+  assert.equal(seen.rollDown, 0, '<b class=roll> 不应抢点击');
+});

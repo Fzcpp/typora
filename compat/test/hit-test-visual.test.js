@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as tree from '../src/ui/tree.js';
 import { UINode } from '../src/ui/tree.js';
-import { hitTest } from '../src/ui/events.js';
+import { hitTest, hitTestVisual } from '../src/ui/events.js';
 
 /**
  * Hit testing must follow the painted (transformed) box, not the layout box.
@@ -120,4 +120,48 @@ test('命中测试只读：不标脏、不写样式、不触发重排', () => {
   assert.equal(card.dirty.paint, false);
   assert.equal(root.style.cssText, rootStyle);
   assert.equal(card.style.cssText, cardStyle);
+});
+
+
+// ---- #216 regression: left:50% + translateX(-50%) container visual vs pre-transform layout hit ----
+function makeCenteredBottomBarRoot() {
+  const root = makeNode({ tag: 'body', w: 390, h: 844 });
+  const hud = makeNode({ w: 390, h: 844, parent: root });
+  hud.style.position = 'absolute';
+  hud.style.pointerEvents = 'none';
+  // layout x = 50% * 390 = 195, visual x = 195 - 378/2 = 6
+  const bar = makeNode({ x: 195, y: 714.8, w: 378, h: 119.2, transform: 'translateX(-50%)', parent: hud });
+  bar.style.position = 'absolute';
+  bar.style.zIndex = '3';
+  bar.style.pointerEvents = 'auto';
+  const sp = makeNode({ x: 204, y: 723.8, w: 175, h: 51.2, parent: bar });
+  sp.style.position = 'relative';
+  sp.className = 'sp-box';
+  const bRoll = makeNode({ x: 272.074, y: 744.8, w: 38.852, h: 25.2, parent: sp });
+  bRoll.tagName = 'B';
+  const btn = makeNode({ x: 385, y: 723.8, w: 179, h: 51.2, parent: bar });
+  btn.tagName = 'BUTTON';
+  btn.className = 'btn summon';
+  return { root, bar, sp, bRoll, btn };
+}
+
+
+test('#216 祖先 translateX(-50%) 子树：无自身 transform 的后代不再用预变换布局盒产生幽灵命中', needsVisualRect, () => {
+  const { root, sp, bRoll, btn } = makeCenteredBottomBarRoot();
+  // 按钮视觉盒 [196..375]，旧布局盒 [385..564]；左侧 <b class=roll> 旧布局盒在 [272..311]。
+  const cx = 285.5, cy = 749.4;
+  assert.equal(visualRectOfX(btn), 196);
+  assert.equal(hitTest(root, cx, cy), btn, '视觉中心应命中 .btn.summon 而非左侧 <b> 的旧布局盒');
+  assert.notEqual(hitTest(root, 285.5, 749.4), bRoll);
+  assert.notEqual(hitTest(root, 285.5, 749.4), sp);
+});
+
+function visualRectOfX(n) { return n.getBoundingClientRect().x; }
+
+test('#216 hitTestVisual：elementFromPoint 语义纯按视觉盒，不匹配自身 transform 的旧布局盒', needsVisualRect, () => {
+  const root = makeNode({ tag: 'body', w: 500, h: 500 });
+  const card = makeNode({ x: 100, y: 100, w: 80, h: 40, transform: 'translate(200px, 150px)', parent: root });
+  // 视觉盒 (300..380, 250..290)，旧布局盒 (100..180, 100..140)
+  assert.equal(hitTestVisual(root, 320, 270), card, '视觉位置命中');
+  assert.equal(hitTestVisual(root, 120, 120), root, '纯视觉命中不在旧布局盒误中 transform 元素');
 });
