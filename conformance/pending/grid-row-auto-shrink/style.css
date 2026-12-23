@@ -1,0 +1,10 @@
+* { box-sizing:border-box; }
+body { margin:0; font-size:13.5px; background:#111820; color:#edf5fa; }
+.cells { position:fixed; right:12px; bottom:12px; display:flex; gap:4px; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+#lobby { display:grid; grid-template-columns:1fr; grid-template-rows:minmax(9rem,1fr) auto auto; overflow-y:auto; padding:12px 14px; gap:14px; width:390px; height:632px; }
+.col { min-height:0; display:flex; flex-direction:column; justify-content:center; gap:11px; }
+.col-stage { grid-row:1; } .col-cast { grid-row:2; } .col-maps { grid-row:3; }
+.panel { flex:0 1 auto; }
+#cast-p1 { height:148px; } #cast-p2 { height:142px; } #maps-p1 { height:249px; }
