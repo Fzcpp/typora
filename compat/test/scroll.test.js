@@ -208,3 +208,100 @@ test('N3 嵌套滚动容器各自用自身 paddingBottom，祖先/子孙互不�
   inner._frame.paddingBottom = 30;
   assert.equal(inner.scrollHeight, 180, '内层内容底相对值更新为 150+30');
 });
+
+// ---- #213：clientWidth/clientHeight 扣 border（_frame 存在与缺失两路防双扣）+ box-sizing 两模式宽度 + 行内含块子盒内宽 ----
+import { readFileSync } from 'node:fs';
+import { buildRequest, applyBoxes } from '../../src/layout/rust-backend.js';
+import { createWasmKernel } from '../../src/layout/wasm-kernel.js';
+
+test('#213 clientWidth/clientHeight/clientLeft/clientTop 在 _frame 缺失时按计算 border 扣减、_frame 存在时不重复扣', () => {
+  const borderStyle = {
+    boxSizing: 'border-box', borderLeftWidth: '3px', borderRightWidth: '4px', borderTopWidth: '2px', borderBottomWidth: '5px',
+  };
+  // Rust writeNodeBox 路径：只写 layout/contentLayout，_frame 为 null
+  for (const boxSizing of ['border-box', 'content-box']) {
+    const el = make({ w: 178, h: 123, style: { ...borderStyle, boxSizing } });
+    el._frame = null;
+    assert.equal(el.clientWidth, 171, boxSizing + ': clientWidth = border-box 178 - borderX 7（不含 padding 26 不参与扣除）');
+    assert.equal(el.clientHeight, 116);
+    assert.equal(el.clientLeft, 3);
+    assert.equal(el.clientTop, 2);
+  }
+  // JS 布局路径：_frame 存在时只信 _frame，即使 style/_computed 里有更大的 border 宽度也不重复扣
+  const framed = make({ w: 178, h: 123, style: { ...borderStyle, borderLeftWidth: '20px', borderTopWidth: '20px' } });
+  framed._frame = frameOf({ bl: 3, br: 4, bt: 2, bb: 5, pl: 12, pr: 12 });
+  assert.equal(framed.clientWidth, 171, '有 _frame 时不得再扣 _computed 的 borderLeftWidth=20');
+  assert.equal(framed.clientHeight, 116);
+  assert.equal(framed.clientLeft, 3);
+  assert.equal(framed.clientTop, 2);
+});
+
+test('#213 box-sizing 两模式真实内核布局：border-box 与 content-box 的 layout.w/contentLayout.w/clientWidth 一致且不双扣 border', async () => {
+  const bytes = readFileSync(new URL('../../layout-kernel/dist/layout_kernel.wasm', import.meta.url));
+  const kernel = createWasmKernel((await WebAssembly.instantiate(bytes, {})).instance.exports);
+  const pad12Border1 = {
+    display: 'block', width: '178px', paddingTop: '12px', paddingRight: '12px', paddingBottom: '12px', paddingLeft: '12px',
+    borderTopWidth: '1px', borderRightWidth: '1px', borderBottomWidth: '1px', borderLeftWidth: '1px',
+  };
+  // content-box 同外宽需把 CSS width 设为内容宽 152（152+24+2 = 178）
+  for (const [boxSizing, cssW] of [['border-box', '178px'], ['content-box', '152px']]) {
+    const st = { ...pad12Border1, boxSizing, width: cssW };
+    const raw = {
+      tagName: 'div', tag: 'div', nodeType: 1, style: st, text: '',
+      _children: [], children: [], childNodes: [],
+    };
+    const body = { tagName: 'body', tag: 'body', nodeType: 1, style: { margin: '0px' }, text: '', _children: [raw], children: [raw], childNodes: [raw] };
+    const resp = kernel.layout(buildRequest(body, { width: 390, height: 844 }, { measure: () => null }));
+    applyBoxes(body, resp);
+    const u = new UINode('div');
+    u.layout = { ...raw.layout };
+    u.contentLayout = { ...raw.contentLayout };
+    u.style = { ...st };
+    u._frame = null;
+    assert.ok(Math.abs(u.layout.w - 178) < 0.5, boxSizing + ': border-box 外宽 layout.w=178，实际 ' + u.layout.w);
+    assert.ok(Math.abs(u.contentLayout.w - 152) < 0.5, boxSizing + ': contentLayout.w=152，实际 ' + u.contentLayout.w);
+    assert.equal(u.clientWidth, 176, boxSizing + ': clientWidth 应为 176（扣 border 2，不扣 padding、不双扣）');
+    assert.equal(u.clientLeft, 1);
+  }
+});
+
+test('#213 行内壳含块级子盒（Flippy .mode-copy）按父内容宽 152 排版折 2 行；纯文本 inline 仍收缩不撑满', async () => {
+  const bytes = readFileSync(new URL('../../layout-kernel/dist/layout_kernel.wasm', import.meta.url));
+  const kernel = createWasmKernel((await WebAssembly.instantiate(bytes, {})).instance.exports);
+  const el = (tag, style, children = [], text = '') => {
+    const kids = text ? [{ tagName: '#text', tag: '#text', nodeType: 3, text, style: {}, _children: [], children: [] }] : children;
+    return { tagName: tag, tag, nodeType: 1, style, _children: kids, children: kids, childNodes: kids, text };
+  };
+  const measure = (style, text) => {
+    const fs = Number.parseFloat(String((style && style.fontSize) || '16')) || 16;
+    const lh = Number.parseFloat(String((style && style.lineHeight) || '')) || fs * 1.5;
+    const w = Array.from(String(text || '')).length * fs;
+    return { width: w, height: String(text || '') ? lh : 0, lineHeight: lh, normalLineHeight: lh, ascent: lh * 0.8, descent: lh * 0.2, lineAscent: lh * 0.8, trimWidth: w };
+  };
+  const advances = (style, text) => {
+    const fs = Number.parseFloat(String((style && style.fontSize) || '16')) || 16;
+    return Array.from(String(text || '')).map(() => fs);
+  };
+  const copy = el('span', { display: 'inline' }, [
+    el('b', { display: 'block', fontSize: '17px', lineHeight: '20px', marginBottom: '5px' }, [], '标准'),
+    el('small', { display: 'block', fontSize: '11px', lineHeight: '16.5px' }, [], '原地翻刀，攒满连击条得分翻倍'),
+  ]);
+  const glyph = el('span', { display: 'block', fontSize: '24px', lineHeight: '24px', marginBottom: '12px' }, [], '∞');
+  const pure = el('span', { display: 'inline', fontSize: '11px', lineHeight: '16.5px' }, [], '短');
+  const card = el('div', {
+    display: 'block', boxSizing: 'border-box', width: '178px', paddingTop: '12px', paddingRight: '12px', paddingBottom: '12px', paddingLeft: '12px',
+    borderTopWidth: '1px', borderRightWidth: '1px', borderBottomWidth: '1px', borderLeftWidth: '1px', textAlign: 'left',
+  }, [glyph, copy, pure]);
+  const body = el('body', { margin: '0px', width: '390px', boxSizing: 'border-box' }, [card]);
+  const resp = kernel.layout(buildRequest(body, { width: 390, height: 844 }, { measure, advances }));
+  applyBoxes(body, resp);
+
+  const [, copyOut, pureOut] = body.children[0].children;
+  const c = body.children[0];
+  assert.ok(Math.abs(c.layout.w - 178) < 0.5 && Math.abs(c.contentLayout.w - 152) < 0.5, 'card 外宽 178 / 内容宽 152');
+  assert.ok(Math.abs(copyOut.layout.w - 152) < 0.5 && Math.abs(copyOut.contentLayout.w - 152) < 0.5, 'mode-copy 内容宽应为父内容宽 152（修复前被 max-content 撑成 154），实际 ' + copyOut.layout.w);
+  const smallOut = copyOut.children[1];
+  assert.ok(Math.abs(smallOut.layout.w - 152) < 0.5, 'small 宽 152，实际 ' + smallOut.layout.w);
+  assert.ok(Math.abs(smallOut.layout.h - 33) < 0.5, 'small 应在 152 宽下折 2 行高 33（修复前按 154 排 1 行 16.5），实际 ' + smallOut.layout.h);
+  assert.ok(pureOut.layout.w < 20, '不含块级子盒的纯文本 inline 宽度不被强拉成父宽 152，实际 ' + pureOut.layout.w);
+});
