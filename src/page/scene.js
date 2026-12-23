@@ -12,7 +12,7 @@ import { cssStyleOf } from "./css.js";
 import { svgMarkupOf } from "./svg-markup.js";
 import { utf8ToBase64 } from "./base64.js";
 import { maskLayersOf, maskCompositeOf, maskModeOf, resolveMaskTile, maskOriginInsets, rasterizeMaskGradient, compositeMaskCanvases } from "./mask.js";
-import { isRangeInput, rangeStateKey, rangeVisualFor } from "./range.js";
+import { isRangeInput, rangeStateKey, rangeVisualFor, nativeControlVisualFor, nativeControlStateKey, nativePartTransform } from "./range.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const EMPTY_CHAIN = [];
@@ -415,6 +415,21 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       viewportHeight: viewport.height
     });
     const syncRangeItem = (item, style) => {
+      // 原生未自定义 range / checkbox 走与采样 emit 共用的 nativeControl 纯函数投影；
+      // 命中原生外观时清空旧 range 部件，避免两套 thumb/track 叠加绘制。
+      const nativeVisual = nativeControlVisualFor(item.node, item.geometry, style, rangeContext());
+      if (nativeVisual) {
+        item.nativeControl = nativeVisual;
+        item._nativeKey = nativeVisual.key;
+        item._nativeDrawStyle = nativeVisual.stylePatch ? { ...style, ...nativeVisual.stylePatch } : style;
+        item.range = null;
+        item._rangeKey = null;
+        rangeWatch.add(item);
+        return;
+      }
+      item.nativeControl = null;
+      item._nativeKey = null;
+      item._nativeDrawStyle = null;
       if (!isRangeInput(item.node)) {
         if (item.range) { item.range = null; item._rangeKey = null; rangeWatch.delete(item); }
         return;
@@ -3191,6 +3206,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const context = rangeContext();
       for (const item of rangeWatch) {
         if (!item || itemByNode.get(item.node) !== item) { rangeChanged = true; break; }
+        if (item.nativeControl) {
+          if (nativeControlStateKey(item.node, item.geometry, item.style, context) !== (item._nativeKey || "none")) { rangeChanged = true; break; }
+          continue;
+        }
         const key = rangeStateKey(item.node, item.geometry, item.style, context);
         if (key !== (item._rangeKey || "none")) { rangeChanged = true; break; }
       }
@@ -3508,7 +3527,18 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         : ensureItemDrawExtra(item, textPassOnly, backdropRadius, legacyBackdrop);
       const backdropMsBefore = backdropRadius > 0 && !legacyBackdrop && typeof renderer.backdropMs === "number" ? renderer.backdropMs : 0;
       const rdT0 = performance.now();
-      if (renderer.draw(item.geometry, item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
+      if (renderer.draw(item.geometry, item._nativeDrawStyle || item.style, bitmap, item.content, transform, glyphs, extra)) drawn += 1;
+      // 原生控件外观部件紧跟本盒之后绘制（同裁剪链、同 opacity 组链、同祖先变换）。
+      if (item.nativeControl && !extra.skipBox && Array.isArray(item.nativeControl.parts)) {
+        const nativeExtra = {
+          skipBox: false, skipText: true, ancestorOpacity: extra.ancestorOpacity,
+          skipOwnOpacity: true, groupChain: extra.groupChain, backdrop: 0
+        };
+        for (const part of item.nativeControl.parts) {
+          if (!part || !part.rect || !part.style) continue;
+          if (renderer.draw(part.rect, part.style, null, part.rect, nativePartTransform(transform, part), null, nativeExtra)) drawn += 1;
+        }
+      }
       if (backdropRadius > 0 && !legacyBackdrop && typeof renderer.backdropMs === "number") diag.backdropMs += renderer.backdropMs - backdropMsBefore;
       diag.rendererDrawMs += performance.now() - rdT0;
       if (tag === "canvas") diag.canvasMs += performance.now() - diagT0;

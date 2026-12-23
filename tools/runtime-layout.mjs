@@ -191,9 +191,9 @@ for (const id of cases) {
 
       // range 轨道/拇指不在节点树里：在 original 页按 Chrome CSSOM 伪规则 + 同一条 rangeVisualFor 产出，
       // 随 runtime 表交给 render-golden 的判定出图，避免判定图与生产 scene 两套外观口径。
-      // 仅含 range input 的页面才加载 CSS 编译器与 range 模块，避免拖慢普通 runtime-layout 全量。
+      // 仅含 range / checkbox input 的页面才加载 CSS 编译器与 range 模块，避免拖慢普通 runtime-layout 全量。
       let rangeSupport = null;
-      if (document.querySelector('input[type="range"]')) {
+      if (document.querySelector('input[type="range"], input[type="checkbox"]')) {
         try {
           const [{ compileCSS }, { UINode }, rangeModule, cssModule] = await Promise.all([
             import(base + "/compat/src/css/compile.js"),
@@ -214,7 +214,7 @@ for (const id of cases) {
           } catch { /* 无样式表/不可读时仍走 rangeVisualFor fallback */ }
           rangeSupport = {
             authoredCss, UINode, cssStyleOf: cssModule.cssStyleOf,
-            rangeVisualFor: rangeModule.rangeVisualFor
+            rangeVisualFor: rangeModule.rangeVisualFor, rangeModule
           };
         } catch { rangeSupport = null; }
       }
@@ -257,7 +257,20 @@ for (const id of cases) {
           });
         } catch { return null; }
       };
-
+      // 原生 range / checkbox 投影：守卫与几何全部复用 range.js 纯函数，只 emit 纯 JSON nativeControl。
+      const nativeControlOf = (node, box) => {
+        const el = node && node.host, rm = rangeSupport && rangeSupport.rangeModule;
+        if (!rm || !el || el.tagName !== "INPUT") return null;
+        try {
+          const inputType = String(el.type || "").toLowerCase(), cs = getComputedStyle(el);
+          if (inputType !== "range" && inputType !== "checkbox") return null;
+          const authorCustomized = rm.nativeControlAuthorCustomized(rangeSupport.authoredCss.rules, (s) => el.matches(s), inputType, el.style);
+          return rm.nativeControlVisualFor({ tagName: "input", type: inputType, attrs: { type: inputType } }, [box.x, box.y, box.w, box.h], node.style || {}, {
+            inputType, appearance: cs.appearance || cs.webkitAppearance, accentColor: cs.accentColor, checked: !!el.checked, disabled: !!el.disabled,
+            value: el.value, min: el.min, max: el.max, step: el.step, authorCustomized, disableRange: disableRangePaint
+          });
+        } catch { return null; }
+      };
       const svgMarkupByPath = new Map();
       const build = (element, nodePath) => {
         const golden = byPath.get(nodePath);
@@ -398,7 +411,8 @@ for (const id of cases) {
         const content = node.contentLayout || box;
         const ownText = (node.children || []).filter((child) => String(child.tag || "") === "#text").map((child) => child.text || "").join("");
         const style = node.style || {};
-        const range = rangeOf(node, box);
+        const nativeControl = nativeControlOf(node, box);
+        const range = nativeControl ? null : rangeOf(node, box);
         // 逐字符偏移**不**在这里补：内核给的是行盒（x/width/baseline），绘制端按字形宽
         // 缩放拟合到 line.width 反而更准（试过用 advances 累加喂 starts：text-mechanics
         // 0.01% → 0.02%，连通块 33 → 40px，已回退）。
@@ -421,6 +435,7 @@ for (const id of cases) {
           content: [content.x, content.y, content.w, content.h],
           lines,
           ...(range ? { range } : {}),
+          ...(nativeControl ? { nativeControl } : {}),
           painted: style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity ?? 1) > 0 && box.w * box.h > 0,
           ...(node.firstLineStyle ? { firstLineStyle: node.firstLineStyle } : {}),
           ...(node.bitmap ? { bitmap: node.bitmap, natural: node.natural } : {}),

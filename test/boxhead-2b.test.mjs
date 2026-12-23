@@ -7,6 +7,7 @@ import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 import { parseFontShorthand } from '../compat/src/ui/text.js';
 import { parseBorderShorthand } from '../compat/src/css/values.js';
 import { resolveViewportUnits, compactStyle } from '../src/layout/rust-backend.js';
+import { nativeControlVisualFor, nativeControlStateKey, nativePartTransform, isNativeControlAppearance } from '../src/page/range.js';
 
 test('root font size evaluates calc(clamp(...vh...)) with the live viewport', () => {
   setMediaEnvironment({ width: 1000, height: 900 }, {});
@@ -240,4 +241,107 @@ test('input intrinsic v2 #215：按 runtime-layout 采样模式（golden 快照 
   assert.ok(Math.abs(rg100.layout.w - 200) < 0.5 && Math.abs(rg100.layout.h - 16) < 0.05, 'width:100% 宽度按父内容宽 200 不被改 129，实际 ' + JSON.stringify(rg100.layout));
   const inputEntries = req.nodes.filter(n => n.tag === 'input');
   assert.ok(inputEntries.length === 5, '5 个 input entry');
+});
+
+// ---- #215 v3 rework: native range / checkbox default appearance pure projection ----
+test('原生外观 v3 #215：range 默认双段轨道+圆滑块与 stylePatch，appearance:none/作者伪规则/自定义规则守卫不误伤', () => {
+  const rg = new UINode('input');
+  rg.attrs = { type: 'range', min: '0', max: '100', value: '80' };
+  const geom = [62, 55.5, 160, 16];
+  const v = nativeControlVisualFor(rg, geom, { direction: 'ltr' }, { appearance: 'auto', authorCustomized: false });
+  assert.ok(v && v.kind === 'range');
+  assert.equal(v.parts.length, 2);
+  assert.equal(v.stylePatch.backgroundColor, 'rgba(0, 0, 0, 0)');
+  const [track, thumb] = v.parts;
+  assert.ok(Math.abs(track.rect[3] - 6.5) < 1e-6, '原生轨道高约 6.5px');
+  assert.match(String(track.style.backgroundImage), /linear-gradient\(90deg/);
+  assert.match(String(track.style.backgroundImage), /rgb\(0, 117, 255\)/);
+  assert.match(String(track.style.backgroundImage), /rgb\(239, 239, 239\)/);
+  assert.equal(thumb.rect[2], 15);
+  assert.equal(thumb.rect[3], 15);
+  assert.equal(thumb.style.borderTopLeftRadius, '50%');
+  assert.equal(thumb.style.backgroundColor, 'rgb(0, 117, 255)');
+  assert.equal(nativeControlStateKey(rg, geom, { direction: 'ltr' }, { appearance: 'auto' }), v.key);
+
+  assert.equal(nativeControlVisualFor(rg, geom, {}, { appearance: 'none' }), null, 'appearance:none 不启用');
+  assert.equal(nativeControlVisualFor(rg, geom, {}, { appearance: 'auto', authorCustomized: true }), null, '作者自定义不启用');
+
+  // 作者自定义轨道伪元素规则（compat compiled.rules 形态）命中时也不启用原生回退。
+  const authored = new UINode('input');
+  authored.attrs = { type: 'range', value: '50' };
+  const compiled = { rules: [{ selector: 'input::-webkit-slider-runnable-track', style: { height: '6px', backgroundColor: '#35506e' }, specificity: [0, 1, 1], order: 1 }] };
+  assert.equal(isNativeControlAppearance(authored, {}, { appearance: 'auto', compiled }), false);
+  assert.equal(nativeControlVisualFor(authored, geom, {}, { appearance: 'auto', compiled }), null);
+  // 非目标 input 类型与 range 绘制关闭开关。
+  assert.equal(nativeControlVisualFor({ tagName: 'input', attrs: { type: 'text' } }, geom, {}, {}), null);
+  globalThis.__typoraDisableNativeControlPaint = true;
+  try {
+    assert.equal(nativeControlVisualFor(rg, geom, {}, { appearance: 'auto' }), null);
+  } finally {
+    delete globalThis.__typoraDisableNativeControlPaint;
+  }
+});
+
+test('原生外观 v3 #215：checkbox 投影读取当前 checked（attrs.checked / checked setter），翻转改变勾部件与状态键', () => {
+  const cb = new UINode('input');
+  cb.attrs = { type: 'checkbox', checked: '' };
+  const geom = [20, 20, 13, 13];
+  const v1 = nativeControlVisualFor(cb, geom, {}, { appearance: 'auto', authorCustomized: false });
+  assert.ok(v1 && v1.kind === 'checkbox');
+  assert.equal(v1.parts.length, 3, 'checked 时有底盒 + 2 段勾笔画');
+  assert.equal(v1.parts[0].style.backgroundColor, 'rgb(0, 117, 255)');
+  assert.equal(v1.parts[1].style.backgroundColor, '#ffffff');
+  assert.ok(Array.isArray(v1.parts[1].matrix) && Array.isArray(v1.parts[1].origin), '勾笔画带旋转矩阵与原点');
+  assert.deepEqual(v1.parts[0].rect, [20, 20, 13, 13]);
+
+  // 直接删 attrs.checked（tree.js 翻转所写位置）后重新求值：勾消失。
+  delete cb.attrs.checked;
+  const v2 = nativeControlVisualFor(cb, geom, {}, { appearance: 'auto', authorCustomized: false });
+  assert.equal(v2.parts.length, 1, 'unchecked 时只剩底盒');
+  assert.equal(v2.parts[0].style.backgroundColor, '#ffffff');
+  assert.notEqual(v2.key, v1.key);
+  assert.equal(nativeControlStateKey(cb, geom, {}, { appearance: 'auto' }), v2.key);
+
+  // 走 checked setter 再勾上：恢复 3 部件且 key 回到初始值。
+  cb.checked = true;
+  assert.equal(cb.attrs.checked, 'true');
+  const v3 = nativeControlVisualFor(cb, geom, {}, { appearance: 'auto', authorCustomized: false });
+  assert.equal(v3.parts.length, 3);
+  assert.equal(v3.key, v1.key);
+
+  // ui-controls 形态的 appearance:none + 自定义背景边框一律不启用原生外观。
+  assert.equal(nativeControlVisualFor(cb, [0, 0, 14, 14], { backgroundColor: 'rgb(11, 15, 20)', borderTopWidth: '1px', borderTopStyle: 'solid' }, {}), null);
+  assert.equal(nativeControlVisualFor(cb, geom, {}, { appearance: 'none' }), null);
+});
+
+test('原生外观 v3 #215：accent-color 覆盖默认蓝并解析为 rgb 渐变/填充色，auto 回落 #0075ff', () => {
+  const cb = { tagName: 'input', attrs: { type: 'checkbox', checked: '' } };
+  const cyan = nativeControlVisualFor(cb, [0, 0, 20, 20], {}, { appearance: 'auto', authorCustomized: false, accentColor: 'rgb(46, 230, 255)' });
+  assert.equal(cyan.parts[0].style.backgroundColor, 'rgb(46, 230, 255)');
+  const rg = { tagName: 'input', attrs: { type: 'range', value: '50' } };
+  const rgCyan = nativeControlVisualFor(rg, [0, 0, 100, 16], {}, { appearance: 'auto', authorCustomized: false, accentColor: '#2ee6ff' });
+  assert.equal(rgCyan.parts[1].style.backgroundColor, 'rgb(46, 230, 255)');
+  assert.ok(String(rgCyan.parts[0].style.backgroundImage).includes('rgb(46, 230, 255)'));
+  const rgAuto = nativeControlVisualFor(rg, [0, 0, 100, 16], {}, { appearance: 'auto', authorCustomized: false, accentColor: 'auto' });
+  assert.equal(rgAuto.parts[1].style.backgroundColor, 'rgb(0, 117, 255)');
+});
+
+test('原生外观 v3 #215：nativePartTransform 与宿主矩阵精确复合且 nativeControl 可纯 JSON 往返', () => {
+  const itemT = { matrix: [0, 1, -1, 0, 50, 20], origin: [10, 12] };
+  const cb = { tagName: 'input', attrs: { type: 'checkbox', checked: 'true' } };
+  const v = nativeControlVisualFor(cb, [5, 6, 13, 13], {}, { appearance: 'auto', authorCustomized: false });
+  const roundTrip = JSON.parse(JSON.stringify(v));
+  assert.deepEqual(roundTrip, v, 'emit 表 JSON 序列化后投影不丢字段');
+  const part = roundTrip.parts[1];
+  const t = nativePartTransform(itemT, part);
+  const m = t.matrix, o = t.origin;
+  for (const [px, py] of [[part.rect[0], part.rect[1]], [part.rect[0] + part.rect[2], part.rect[1] + part.rect[3]]]) {
+    const gx = o[0] + m[0] * (px - o[0]) + m[2] * (py - o[1]) + m[4];
+    const gy = o[1] + m[1] * (px - o[0]) + m[3] * (py - o[1]) + m[5];
+    const lx = part.origin[0] + part.matrix[0] * (px - part.origin[0]) + part.matrix[2] * (py - part.origin[1]);
+    const ly = part.origin[1] + part.matrix[1] * (px - part.origin[0]) + part.matrix[3] * (py - part.origin[1]);
+    const wx = itemT.origin[0] + itemT.matrix[0] * (lx - itemT.origin[0]) + itemT.matrix[2] * (ly - itemT.origin[1]) + itemT.matrix[4];
+    const wy = itemT.origin[1] + itemT.matrix[1] * (lx - itemT.origin[0]) + itemT.matrix[3] * (ly - itemT.origin[1]) + itemT.matrix[5];
+    assert.ok(Math.hypot(gx - wx, gy - wy) < 1e-9, '合成矩阵逐点一致');
+  }
 });
