@@ -8,7 +8,7 @@
  * 编译（HTML/CSS → compiled.json、游戏 bundle）由 typora 自带的兼容层编译器完成；
  * 这里只把引导脚本换成 typora 的：布局走 Rust 内核，绘制走 WebGL2。
  */
-import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -79,13 +79,6 @@ const result = await buildGame({
   viewport: config.viewport || undefined
 });
 
-// 预热清单是可选优化：只有 tools/warm-manifests/<game>.json 存在才复制并启用请求，
-// 其余游戏向 boot 显式传 warmManifestUrl: null（不发请求，避免 404 console error）。
-const warmManifestSource = path.join(root, "tools", "warm-manifests", config.game + ".json");
-const hasWarmManifest = existsSync(warmManifestSource);
-const warmManifestUrl = hasWarmManifest ? "./warm-manifest.json" : null;
-if (hasWarmManifest) copyFileSync(warmManifestSource, path.join(outDir, "warm-manifest.json"));
-
 // 兼容层：DOM shim / 级联 / 事件 / 编译产物读取都在 typora 自带的 compat/src 里（平台无关）。
 const compatPrefix = trim(config.compatPrefix) || relativeImport(outDir, path.join(compatDir, "src"));
 const runtimePrefix = trim(config.runtimePrefix) || relativeImport(outDir, path.join(root, "src"));
@@ -103,7 +96,6 @@ const bootSource = [
   "  wasmUrl: " + JSON.stringify(wasm) + ",",
   "  compiledUrl: \"./compiled.json\",",
   "  scriptUrl: \"./game.iife.js\",",
-  "  warmManifestUrl: " + JSON.stringify(warmManifestUrl),
   "});",
   ""
 ].join("\n");
@@ -167,8 +159,7 @@ if (bundled) {
     "  wasmUrl: " + JSON.stringify(wasm) + ",",
     "  compiledUrl: \"./compiled.json\",",
     "  scriptUrl: \"./game.iife.js\",",
-    "  warmManifestUrl: " + JSON.stringify(warmManifestUrl),
-    "});",
+      "});",
     ""
   ].join("\n");
   writeFileSync(path.join(outDir, "typora-boot.js"), bundledBoot, "utf8");
@@ -202,7 +193,7 @@ writeFileSync(path.join(outDir, "index.html"), [
   ""
 ].join("\n"), "utf8");
 
-// PREBAKE-1 B1 打包钩子：开启时产出 site/typora/<id>/prebake.json（与 warm-manifest 同级）并跑 Editor 零进包扫描硬门。
+// PREBAKE-1 B1 打包钩子：开启时产出 site/typora/<id>/prebake.json 并跑 Editor 零进包扫描硬门。
 if (prebakeEnabled) {
   try {
     const { runPrebake } = await import("./prebake/run-prebake.mjs");

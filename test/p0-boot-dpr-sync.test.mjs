@@ -32,7 +32,7 @@ const withEnv = (fn) => {
 function runApplyResizeHarness({
   viewport, size, nextDpr, enabled = true, renderScaleFor = (dpr) => Math.min(2, Math.max(1, dpr)),
 }) {
-  const events = { setViewport: [], bits: [], warmCancel: [], canvasRebuild: 0 };
+  const events = { setViewport: [], bits: [], canvasRebuild: 0 };
   const next = { width: size.width, height: size.height };
   const plan = computeResizePlan(viewport, next, nextDpr, enabled);
   if (!plan.apply) return { applied: false, viewport, events, plan };
@@ -43,7 +43,6 @@ function runApplyResizeHarness({
   events.bits.push(bits);
   const payload = plan.setViewportPayload || { width: next.width, height: next.height };
   events.setViewport.push(payload);
-  if (enabled) events.warmCancel.push('resize');
   const renderScale = renderScaleFor(enabled ? (viewport.dpr || 1) : (nextDpr || 1));
   const canvas = { width: Math.max(1, Math.round(next.width * renderScale)), height: Math.max(1, Math.round(next.height * renderScale)) };
   events.canvasRebuild += 1;
@@ -82,10 +81,8 @@ test('② DPR-only（同宽高 dpr 1→2）不早退：viewport.dpr=2、setViewp
     assert.notEqual(bitsAfter.split(':')[2], bitsBefore.split(':')[2], 'bits 三元尾段（dpr f32 bits）改变');
     assert.equal(bitsAfter.split(':')[2], String(f32BitsOf(2)));
     assert.equal(out.canvas.width, 780, 'DPR-only 下 canvas 物理后备缓冲按新 renderScale 重建');
-    assert.deepEqual(out.events.warmCancel, ['resize']);
-    // 源码接线断言：确保 boot.js applyResize 确实使用 computeResizePlan 并调用 cancelPendingTemplateWarm
+    // 源码接线断言：确保 boot.js applyResize 确实使用 computeResizePlan（模板预热线已退役）
     assert.match(bootSource, /const plan = computeResizePlan\(viewport, next, nextDpr, syncDpr\);/);
-    assert.match(bootSource, /v2TemplateWarmController\?\.cancelPendingTemplateWarm\?\.\("resize"\)/);
   });
 });
 
@@ -117,7 +114,6 @@ test('④ 开关 __typoraDisableBootDprSync=true：DPR-only 早退、setViewport
     assert.equal('dpr' in viewport, false, '开关开启时 viewport 不附加 dpr');
     assert.deepEqual(sizeChange.events.setViewport[0], { width: 420, height: 844 });
     assert.equal('pixelRatio' in sizeChange.events.setViewport[0], false, 'setViewport 参数不含 pixelRatio');
-    assert.deepEqual(sizeChange.events.warmCancel, [], '回退态不附加 resize cancel 副作用');
 
     let mqlCalls = 0;
     const fakeWin = { matchMedia: () => { mqlCalls += 1; return {}; } };

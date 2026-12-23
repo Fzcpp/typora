@@ -106,26 +106,26 @@ function resolveAgainstBase(url) {
 }
 
 /**
- * 预热清单预取（B15）：与游戏资源并行、异步不阻塞启动；返回值永不 reject。
- * - warmManifestUrl 为 null/falsy（构建期无清单）：不发请求，由预热器按 manifest-unavailable 静默跳过；
- * - HTTP 404：可选清单缺失，返回 null（manifest-unavailable）；
- * - 网络错误 / 非 404 状态 / 同步异常：返回 { manifestError } 供预热器记录为 manifest-error（不 console、不阻断启动）。
+ * Live Self-Warm 幕撤除门禁：预热完成前所有非强制撤幕请求只登记 pending 不真撤；
+ * release() 在预热完成后统一放行并补执行 pending 撤幕，保证「预热完成 → 撤 loading 幕 → 游戏可见」。
  */
-export function prefetchWarmManifest(warmManifestUrl, fetchImpl = (typeof fetch === "function" ? fetch : null)) {
-  const failure = (error) => ({ manifestError: String(error && error.message ? error.message : error || "manifest-error") });
-  if (!warmManifestUrl) return Promise.resolve(null);
-  if (typeof fetchImpl !== "function") return null;
-  try {
-    return fetchImpl(resolveAgainstBase(warmManifestUrl), { cache: "default" })
-      .then((response) => {
-        if (response && response.ok) return response.text();
-        if (response && response.status === 404) return null;
-        return failure("warm-manifest HTTP " + (response && response.status != null ? response.status : "unknown"));
-      })
-      .catch(failure);
-  } catch (error) {
-    return Promise.resolve(failure(error));
-  }
+export function createLoadingRevealGate(doRemove, initialReleased = false) {
+  let released = initialReleased === true;
+  let pendingRemove = false;
+  return {
+    get released() { return released; },
+    get pendingRemove() { return pendingRemove; },
+    requestRemove(force = false) {
+      if (force === true || released) { doRemove(); return true; }
+      pendingRemove = true;
+      return false;
+    },
+    release() {
+      released = true;
+      if (pendingRemove) { pendingRemove = false; doRemove(); return true; }
+      return false;
+    },
+  };
 }
 
 /**
@@ -387,650 +387,6 @@ async function loadCompat(base, bundle) {
 }
 
 /**
- * B18 A0：把 templateVariants 的文本槽 overrides 应用到完整模板根的克隆。
- * 文本槽按非空白 text 节点前序计数（生成器与控制器同语义）；targetRootIndex 为元素前序下标。
- */
-export function applyTemplateVariantOverrides(root, targetRootIndex, overrides) {
-  let elemIndex = 0;
-  let inside = false;
-  let textSlot = 0;
-  const cloneNode = (node) => {
-    if (!node || typeof node !== "object") return node;
-    if (node.kind === "text") {
-      const original = String(node.text == null ? "" : node.text);
-      if (inside && original.trim() !== "") {
-        const key = String(textSlot);
-        textSlot += 1;
-        if (overrides && Object.prototype.hasOwnProperty.call(overrides, key)) {
-          return { ...node, text: String(overrides[key]) };
-        }
-      }
-      return { ...node };
-    }
-    if (node.kind === "element" && node.node) {
-      return { ...node, node: cloneNode(node.node) };
-    }
-    const myIndex = elemIndex;
-    elemIndex += 1;
-    const isTarget = myIndex === targetRootIndex;
-    if (isTarget) { inside = true; textSlot = 0; }
-    const out = { ...node };
-    if (Array.isArray(node.content)) out.content = node.content.map((part) => cloneNode(part));
-    if (isTarget) { inside = false; }
-    return out;
-  };
-  return cloneNode(root);
-}
-
-/**
- * B18 Step2c C4：v2 prewarm P3 的模板 warm 真控制器（从 boot 闭包抽出以便单测）。
- * 只消费 manifest snapshot.template + stylesFor，构造纯数据树 → buildRequest/TextBatch →
- * kernel.warmTemplateFrame(独立 warm tree_key) → Reset；不读写 live DOM/UINode、不调用 applyBoxes。
- */
-export function createV2TemplateWarmController(options = {}) {
-  const measure = options.measure;
-  const textBatch = options.textBatch || null;
-  const kernel = options.kernel;
-  const viewport = options.viewport || { width: 0, height: 0 };
-  const getRootFontSize = typeof options.getRootFontSize === "function" ? options.getRootFontSize : () => 16;
-  const platformName = String(options.platformName || "web");
-  const getFontsReady = typeof options.getFontsReady === "function" ? options.getFontsReady : () => {
-    try {
-      const fonts = typeof document !== "undefined" && document.fonts ? document.fonts : null;
-      return !fonts || fonts.status === "loaded";
-    } catch { return true; }
-  };
-  const getPrewarmDisabled = typeof options.getPrewarmDisabled === "function" ? options.getPrewarmDisabled : () => globalThis.__typoraDisablePrewarm === true;
-  const getTemplateDisabled = typeof options.getTemplateDisabled === "function" ? options.getTemplateDisabled : () => globalThis.__typoraDisableTemplateCache === true;
-  const getHudTemplateVariantsDisabled = typeof options.getHudTemplateVariantsDisabled === "function"
-    ? options.getHudTemplateVariantsDisabled : () => globalThis.__typoraDisableHudTemplateVariants === true;
-  const getTextBatchDisabled = typeof options.getTextBatchDisabled === "function" ? options.getTextBatchDisabled : () => globalThis.__typoraDisableTextBatch === true;
-
-  let warmSeq = 0;
-  let warmGeneration = 0;
-  let warmDisposed = false;
-  const pendingTemplateWarm = [];
-  const activeWarmCursors = new Set();
-  // cancelled=经 cancelPendingTemplateWarm 取消的 pending 条数；dropped=累计丢弃（取消+重放时过期丢弃）条数。
-  const pendingStats = { enqueued: 0, replayed: 0, dropped: 0, cancelled: 0, dropReasons: {} };
-
-  // P0④ 回退开关 __typoraDisableWarmGenerationCancel=true：pending/replay/cursor 逐字节回基线语义。
-  const generationModeEnabled = () => globalThis.__typoraDisableWarmGenerationCancel !== true;
-  const metricsRevOf = () => {
-    try {
-      const n = Number(measure && typeof measure.getMetricsRev === "function" ? measure.getMetricsRev() : 0);
-      return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
-    } catch { return 0; }
-  };
-  const currentViewportKey = () => {
-    if (typeof options.getViewportKey === "function") {
-      try { return String(options.getViewportKey()); } catch { /* fallback */ }
-    }
-    const dpr = Number(viewport && viewport.dpr != null ? viewport.dpr : options.dpr) || 1;
-    return viewportBitsOf(viewport) + ":dpr:" + String(dpr);
-  };
-  const isBootStopped = () => {
-    if (typeof options.getBootStopped !== "function") return false;
-    try { return options.getBootStopped() === true; } catch { return false; }
-  };
-  const isPrewarmAborted = () => {
-    if (typeof options.getPrewarmStatus !== "function") return false;
-    try {
-      const status = options.getPrewarmStatus();
-      return status === "aborted" || status === "disposed";
-    } catch { return false; }
-  };
-  const recordDrop = (reason) => {
-    pendingStats.dropped += 1;
-    pendingStats.dropReasons[reason] = (pendingStats.dropReasons[reason] || 0) + 1;
-  };
-  const cancelActiveWarmCursors = (reason = "cancelled") => {
-    const list = Array.from(activeWarmCursors);
-    activeWarmCursors.clear();
-    for (const cursor of list) {
-      try { if (cursor && typeof cursor.cancel === "function") cursor.cancel(reason); } catch { /* ignore */ }
-    }
-    return list.length;
-  };
-  const cancelPendingTemplateWarm = (reason = "cancelled") => {
-    const text = String(reason || "cancelled");
-    warmGeneration += 1;
-    const dropped = pendingTemplateWarm.length;
-    pendingTemplateWarm.length = 0;
-    pendingStats.cancelled += dropped;
-    for (let i = 0; i < dropped; i += 1) recordDrop(text);
-    const cursors = cancelActiveWarmCursors(text);
-    return { cancelled: dropped, cursors, generation: warmGeneration };
-  };
-  const dispose = (reason = "disposed") => {
-    warmDisposed = true;
-    return cancelPendingTemplateWarm(reason);
-  };
-
-  const fontsReady = () => {
-    try { return !!getFontsReady(); } catch { return true; }
-  };
-
-  const buildWarmTreeFromTemplate = (node, stylesFor) => {
-    if (!node || typeof node !== "object") return null;
-    if (node.kind === "text") {
-      const text = String(node.text == null ? "" : node.text);
-      return { nodeType: 3, tagName: "#text", tag: "#text", text, nodeValue: text, textContent: text, style: {}, children: [], childNodes: [] };
-    }
-    if (node.kind === "element" && node.node && Array.isArray(node.content) === false) {
-      // 容错：允许外层包 {kind:'element', node:{...}} 的单层包装
-      return buildWarmTreeFromTemplate({ ...node.node, kind: "element" }, stylesFor);
-    }
-    const resolved = node.styleRef != null && typeof stylesFor === "function" ? stylesFor(node.styleRef) : null;
-    const raw = resolved && resolved.raw ? { ...resolved.raw } : {};
-    const firstResolved = node.firstLineStyleRef != null && typeof stylesFor === "function" ? stylesFor(node.firstLineStyleRef) : null;
-    const firstRaw = firstResolved && firstResolved.raw ? { ...firstResolved.raw } : null;
-    const flags = node.flags && typeof node.flags === "object" ? node.flags : {};
-    const kids = [];
-    for (const part of Array.isArray(node.content) ? node.content : []) {
-      if (!part) continue;
-      if (part.kind === "text") {
-        const text = String(part.text == null ? "" : part.text);
-        if (!text) continue;
-        kids.push({ nodeType: 3, tagName: "#text", tag: "#text", text, nodeValue: text, textContent: text, style: {}, children: [], childNodes: [] });
-      } else if (part.kind === "element") {
-        const child = buildWarmTreeFromTemplate(part.node || part, stylesFor);
-        if (child) kids.push(child);
-      }
-    }
-    const tag = String(node.tag || "div").toLowerCase();
-    const intrinsic = Array.isArray(flags.intrinsic) && flags.intrinsic.length >= 2
-      && Number(flags.intrinsic[0]) > 0 && Number(flags.intrinsic[1]) > 0
-      ? { width: Number(flags.intrinsic[0]), height: Number(flags.intrinsic[1]) } : null;
-    return {
-      nodeType: 1,
-      tagName: tag.toUpperCase(),
-      tag,
-      style: raw,
-      firstLineStyle: firstRaw,
-      colSpan: Number.isFinite(Number(flags.colSpan)) ? Number(flags.colSpan) : 1,
-      rowSpan: Number.isFinite(Number(flags.rowSpan)) ? Number(flags.rowSpan) : 1,
-      intrinsicSize: intrinsic,
-      transformContainingBlock: flags.transformCB === true,
-      children: kids,
-      childNodes: kids,
-      _children: kids,
-      text: "",
-    };
-  };
-
-  const nowMs = () => (typeof performance !== "undefined" && performance && typeof performance.now === "function" ? performance.now() : Date.now());
-
-  const buildWarmEntries = (rootTree, stylesFor, revBefore) => {
-    const useBatch = !getTextBatchDisabled() && textBatch && typeof textBatch.createBatch === "function";
-    const batch = useBatch ? textBatch.createBatch() : null;
-    const request = buildRequest(rootTree, viewport, {
-      rootFontSize: getRootFontSize(),
-      measure: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
-      advances: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
-      styleOf: (node) => (node && node.style) || {},
-      firstLineStyleOf: (node) => (node && node.firstLineStyle) || null,
-      fullHiddenWalk: true,
-      ...(batch ? { textBatch: batch, deferMeasures: true } : {}),
-    });
-    if (batch) batch.finalize();
-    return { entries: Array.isArray(request.nodes) ? request.nodes : [], revBefore };
-  };
-
-  const runWarmFrame = (entries, templateMarks, warmKey, revBefore) => {
-    const warm = kernel.warmTemplateFrame({
-      treeKey: warmKey,
-      viewport: { width: viewport.width, height: viewport.height },
-      entries,
-      templateMarks,
-      disableTemplate: getTemplateDisabled(),
-    });
-    const reset = kernel.resetWarmTree ? kernel.resetWarmTree(warmKey, { width: viewport.width, height: viewport.height }) : null;
-    if (measure.getMetricsRev() !== revBefore) return { skipped: "metrics-rev-changed" };
-    return { warm, reset };
-  };
-
-  const makeDoneCursor = (result) => ({
-    done: true,
-    get result() { return result; },
-    progress: { total: 0, warmed: 0, skipped: 0 },
-    step() { return { done: true, result, processed: 0 }; },
-    cancel() { return { done: true, result, processed: 0 }; },
-  });
-
-  // B18 P3：可恢复的模板 warm 游标（单 P3 item 内分批/让出；warmTemplateState 为同步排空包装）。
-  // 预条件/基础静态 warm 在创建游标时同步完成；变体逐个经 step({maxVariants,maxMs}) 处理，
-  // 支持跨 prewarm 分片恢复，不改 plan 条目数/763 口径。
-  const createWarmTemplateCursor = (state, entries, stylesFor) => {
-    if (generationModeEnabled() && (warmDisposed || isBootStopped())) return makeDoneCursor({ ok: false, skipped: "disposed" });
-    if (!state || !state.template || !state.template.root) return makeDoneCursor({ ok: false, skipped: "no-template" });
-    if (platformName === "wx") return makeDoneCursor({ ok: false, skipped: "wx" });
-    if (getPrewarmDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-prewarm" });
-    if (getTemplateDisabled()) return makeDoneCursor({ ok: false, skipped: "disabled-template-cache" });
-    if (!kernel || kernel.kernelV2Available !== true || typeof kernel.warmTemplateFrame !== "function") {
-      return makeDoneCursor({ ok: false, skipped: "no-v2-kernel" });
-    }
-    const template = state.template;
-    const marks = Array.isArray(template.marks) ? template.marks.slice(0, 64) : [];
-    if (!marks.length) return makeDoneCursor({ ok: false, skipped: "no-template-marks" });
-    const stateViewport = Array.isArray(state.viewport)
-      ? { width: Number(state.viewport[0]), height: Number(state.viewport[1]) }
-      : (state.viewport && typeof state.viewport === "object" ? state.viewport : null);
-    if (stateViewport && (viewportBitsOf(stateViewport) !== viewportBitsOf(viewport))) {
-      return makeDoneCursor({ ok: false, skipped: "viewport-mismatch" });
-    }
-    if (!fontsReady()) {
-      if (generationModeEnabled() && (warmDisposed || isBootStopped() || isPrewarmAborted())) {
-        const why = warmDisposed || isBootStopped() ? "disposed" : "prewarm-aborted";
-        return makeDoneCursor({ ok: false, skipped: why });
-      }
-      try {
-        const record = generationModeEnabled()
-          ? { state, entries, stylesFor, generation: warmGeneration, metricsRev: metricsRevOf(), viewportBits: currentViewportKey() }
-          : { state, entries, stylesFor };
-        pendingTemplateWarm.push(record);
-        pendingStats.enqueued += 1;
-      } catch { /* ignore */ }
-      return makeDoneCursor({ ok: false, skipped: "fonts-not-ready", pending: true });
-    }
-    try {
-      const cursorGeneration = warmGeneration;
-      const cursorViewportKey = currentViewportKey();
-      const rootTree = buildWarmTreeFromTemplate(template.root, stylesFor);
-      if (!rootTree) return makeDoneCursor({ ok: false, skipped: "bad-template-tree" });
-      const revBefore = measure.getMetricsRev();
-      const base = buildWarmEntries(rootTree, stylesFor, revBefore);
-      const templateEntries = base.entries;
-      const stateIndexRaw = Number(state.stateIndex);
-      const stateIndex = Number.isFinite(stateIndexRaw) && stateIndexRaw >= 0
-        ? Math.trunc(stateIndexRaw) : Math.max(0, (Number(state.templateId) || 1) - 1);
-      const templateMarks = [];
-      let ordinal = 0;
-      for (const markIndexRaw of marks) {
-        const markIndex = Number(markIndexRaw);
-        if (!Number.isInteger(markIndex) || markIndex < 0 || markIndex >= templateEntries.length) continue;
-        ordinal += 1;
-        const templateId = stateIndex * 64 + ordinal;
-        if (templateId <= 0) continue;
-        templateMarks.push({ path: templateEntries[markIndex].path, templateId });
-      }
-      if (!templateMarks.length) return makeDoneCursor({ ok: false, skipped: "no-template-marks" });
-      warmSeq += 1;
-      const warmKey = "warm:" + warmSeq + ":" + String(state.id || "state") + ":" + String(state.templateId || 1);
-      const baseRun = runWarmFrame(templateEntries, templateMarks, warmKey, revBefore);
-      if (baseRun.skipped) return makeDoneCursor({ ok: false, skipped: baseRun.skipped });
-      const { warm, reset } = baseRun;
-      if (!warm || warm.ok !== true) {
-        return makeDoneCursor({ ok: false, error: (warm && warm.error) || (warm ? ("kernel status " + warm.status) : "warmTemplateFrame failed") });
-      }
-      let warmNodes = templateEntries.length;
-      let marksCount = templateMarks.length;
-      let templateHits = Number(warm.templateHits) || 0;
-      let templateMisses = Number(warm.templateMisses) || 0;
-      let templateEntriesMax = Number(warm.templateEntries) || 0;
-      let templateBytesMax = Number(warm.templateBytes) || 0;
-      let resetOk = !!(reset && reset.ok === true);
-      let resetEntries = reset ? Number(reset.templateEntries) || 0 : 0;
-      let resetBytes = reset ? Number(reset.templateBytes) || 0 : 0;
-
-      const wantVariants = !getHudTemplateVariantsDisabled()
-        && state.templateVariants && typeof state.templateVariants === "object"
-        && Array.isArray(state.templateVariants.classes) && state.templateVariants.classes.length > 0;
-      if (!wantVariants) {
-        return makeDoneCursor({
-          ok: true, warmKey, warmNodes, marks: marksCount,
-          templateHits, templateMisses, templateEntries: templateEntriesMax, templateBytes: templateBytesMax,
-          resetOk, resetEntries, resetBytes,
-        });
-      }
-
-      const classes = state.templateVariants.classes;
-      const jobs = [];
-      for (let ci = 0; ci < classes.length; ci += 1) {
-        const cls = classes[ci];
-        if (!cls || !Array.isArray(cls.variants)) continue;
-        for (let vi = 0; vi < cls.variants.length; vi += 1) jobs.push({ ci, vi, cls, variant: cls.variants[vi] });
-      }
-      const budgetRaw = Number(state.budgetRemainingMs);
-      const deadline = Number.isFinite(budgetRaw) && budgetRaw >= 0 ? nowMs() + budgetRaw : Infinity;
-      let ji = 0;
-      let variantsWarmed = 0;
-      let variantsSkipped = 0;
-      let variantsSkippedReason = "";
-      const buildResult = () => ({
-        ok: true, warmKey, warmNodes, marks: marksCount,
-        templateHits, templateMisses, templateEntries: templateEntriesMax, templateBytes: templateBytesMax,
-        resetOk, resetEntries, resetBytes,
-        variantsTotal: jobs.length, variantsWarmed, variantsSkipped,
-        ...(variantsSkippedReason ? { variantsSkippedReason } : {}),
-      });
-      if (!jobs.length) return makeDoneCursor(buildResult());
-
-      // B18 完整303 P3 优化：复用同一份模板 DOM 树/样式对象引用（compactStyle WeakMap 可命中），
-      // 每个变体只改目标类非空白文本槽并重建 entries；非标准槽回退到完整克隆路径。
-      const domElementAt = (target) => {
-        let idx = 0;
-        let found = null;
-        const walk = (node) => {
-          if (!node || found || node.nodeType !== 1) return;
-          const cur = idx;
-          idx += 1;
-          if (cur === target) { found = node; return; }
-          for (const kid of (node._children || node.children || node.childNodes || [])) walk(kid);
-        };
-        walk(rootTree);
-        return found;
-      };
-      let domElementCount = 0;
-      const countDomElements = (node) => {
-        if (!node || node.nodeType !== 1) return;
-        domElementCount += 1;
-        for (const kid of (node._children || node.children || node.childNodes || [])) countDomElements(kid);
-      };
-      countDomElements(rootTree);
-      const domEntriesAligned = domElementCount === templateEntries.length;
-      const collectSlotEntries = (rootEl, rootIndex) => {
-        const out = [];
-        let elemIdx = rootIndex - 1;
-        const walk = (node) => {
-          elemIdx += 1;
-          const currentIndex = elemIdx;
-          for (const kid of (node._children || node.children || node.childNodes || [])) {
-            if (!kid) continue;
-            if (kid.nodeType === 3 || kid.tagName === "#text" || kid.tag === "#text") {
-              const text = String(kid.text != null ? kid.text : (kid.nodeValue != null ? kid.nodeValue : (kid.textContent != null ? kid.textContent : "")));
-              if (text.trim() === "") continue;
-              const baseEntry = templateEntries[currentIndex];
-              const inline = baseEntry && baseEntry.inline;
-              const supported = !!(baseEntry && baseEntry.tag === String(node.tag || "").toLowerCase()
-                && baseEntry.text === text && Array.isArray(inline) && inline.length === 1 && inline[0] && inline[0].type === "text"
-                && !baseEntry.firstLine && !node.firstLineStyle
-                && !(node.style && Object.prototype.hasOwnProperty.call(node.style, "chWidth")));
-              out.push({ textNode: kid, element: node, elementIndex: currentIndex, baseText: text, supported });
-            } else if (kid.nodeType === 1) {
-              walk(kid);
-            }
-          }
-        };
-        if (rootEl) walk(rootEl);
-        return out;
-      };
-      const classSlotNodes = new Map();
-      for (const cls of classes) {
-        if (!cls || !Array.isArray(cls.variants) || !cls.variants.length) continue;
-        if (classSlotNodes.has(cls)) continue;
-        const rootIndexCheck = Number(cls.rootIndex);
-        let nodes = [];
-        if (Number.isInteger(rootIndexCheck) && rootIndexCheck >= 0) {
-          const el = domElementAt(rootIndexCheck);
-          if (el) nodes = collectSlotEntries(el, rootIndexCheck);
-        }
-        classSlotNodes.set(cls, nodes);
-      }
-
-      const measureWrapped = (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts);
-      const advancesWrapped = (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts);
-      const buildPatchedTextEntry = (slotItem, newText) => {
-        const baseEntry = templateEntries[slotItem.elementIndex];
-        const element = slotItem.element;
-        const style = { ...baseEntry.style };
-        delete style.chWidth;
-        const text = String(newText);
-        const inlineMetrics = measureWrapped(style, text, element, undefined);
-        let inlineItem;
-        if (text.trim() && inlineMetrics) {
-          inlineItem = {
-            type: "text",
-            width: inlineMetrics.width,
-            ascent: inlineMetrics.ascent,
-            descent: inlineMetrics.descent,
-            strutAscent: inlineMetrics.strutAscent || 0,
-            ...(inlineMetrics.normalLineHeight ? { normalLineHeight: inlineMetrics.normalLineHeight } : {}),
-            ...(inlineMetrics.normalLineHeight ? { naturalLineHeight: inlineMetrics.normalLineHeight } : {}),
-            trimWidth: inlineMetrics.trimWidth == null ? inlineMetrics.width : inlineMetrics.trimWidth,
-            ...(inlineMetrics.lineBoxHeight ? { lineAscent: inlineMetrics.lineAscent, lineBoxHeight: inlineMetrics.lineBoxHeight } : {}),
-            text,
-            textOffset: 0,
-            advances: advancesWrapped(style, text, element, undefined),
-          };
-        } else {
-          inlineItem = { type: "text", width: inlineMetrics ? inlineMetrics.spaceWidth || 0 : 0, trimWidth: 0, ascent: 0, descent: 0, text, textOffset: 0 };
-        }
-        const entry = { ...baseEntry, text, inline: [inlineItem] };
-        const own = measureWrapped(style, text, element, undefined);
-        if (own && text.trim()) entry.textMetrics = own; else delete entry.textMetrics;
-        const font = measureWrapped(style, text.trim() ? text : null, element, undefined);
-        if (font) {
-          if (globalThis.__typoraDisableChLength !== true && Number.isFinite(font.chWidth) && font.chWidth > 0) {
-            entry.style = { ...style, chWidth: font.chWidth + "px" };
-          } else {
-            entry.style = { ...style };
-          }
-          const rawLineHeight = style && style.lineHeight;
-          const normalLineHeight = rawLineHeight == null || rawLineHeight === "" || String(rawLineHeight).trim().toLowerCase() === "normal";
-          const primary = normalLineHeight ? measureWrapped(style, null, element, { sample: "Hg" }) : null;
-          entry.fontMetrics = {
-            ascent: font.ascent,
-            descent: font.descent,
-            strutAscent: font.strutAscent || 0,
-            ...(font.normalLineHeight ? { normalLineHeight: font.normalLineHeight } : {}),
-            ...(font.lineBoxHeight ? { lineAscent: font.lineAscent, lineBoxHeight: font.lineBoxHeight } : {}),
-            ...(primary && primary.normalLineHeight ? { primaryNormalLineHeight: primary.normalLineHeight, primaryLineAscent: primary.lineAscent } : {}),
-          };
-        } else {
-          delete entry.fontMetrics;
-        }
-        return entry;
-      };
-
-      const runJob = (job) => {
-        const cls = job.cls;
-        const rootIndex = Number(cls.rootIndex);
-        const relMarks = Array.isArray(cls.marks) ? cls.marks : [];
-        const variant = job.variant;
-        if (!Number.isInteger(rootIndex) || rootIndex < 0 || !relMarks.length || !variant) {
-          variantsSkipped += 1;
-          return null;
-        }
-        const overrides = variant.overrides || {};
-        const slotNodes = classSlotNodes.get(cls) || [];
-        const overrideEntries = Object.entries(overrides);
-        const slotKeysValid = overrideEntries.every(([slotKey]) => {
-          const slotIdx = Number(slotKey);
-          return Number.isInteger(slotIdx) && slotIdx >= 0 && slotIdx < slotNodes.length;
-        });
-        const canFastPath = domEntriesAligned && slotNodes.length > 0 && slotKeysValid && slotNodes.every((item) => item.supported);
-        let variantEntries;
-        if (canFastPath) {
-          const patched = [];
-          for (const [slotKey, value] of overrideEntries) {
-            const item = slotNodes[Number(slotKey)];
-            const newText = String(value);
-            if (newText === item.baseText) continue;
-            patched.push({ index: item.elementIndex, entry: buildPatchedTextEntry(item, newText) });
-          }
-          if (!patched.length) {
-            variantEntries = templateEntries;
-          } else {
-            variantEntries = templateEntries.slice();
-            for (const patch of patched) variantEntries[patch.index] = patch.entry;
-          }
-        } else {
-          const variantTemplate = applyTemplateVariantOverrides(template.root, rootIndex, overrides);
-          const variantRootTree = buildWarmTreeFromTemplate(variantTemplate, stylesFor);
-          if (!variantRootTree) { variantsSkipped += 1; return null; }
-          variantEntries = buildWarmEntries(variantRootTree, stylesFor, revBefore).entries;
-        }
-        const variantMarks = [];
-        let markOrdinal = 0;
-        for (const relMarkRaw of relMarks) {
-          const relMark = Number(relMarkRaw);
-          const fullMark = rootIndex + relMark;
-          if (!Number.isInteger(relMark) || relMark < 0 || fullMark < 0 || fullMark >= variantEntries.length) continue;
-          markOrdinal += 1;
-          const templateId = (stateIndex + 1) * 4096 + job.ci * 1024 + job.vi * 64 + markOrdinal;
-          if (templateId <= 0) continue;
-          variantMarks.push({ path: variantEntries[fullMark].path, templateId });
-        }
-        if (!variantMarks.length) { variantsSkipped += 1; return null; }
-        const variantKey = warmKey + ":variant:" + job.ci + ":" + job.vi;
-        const variantRun = runWarmFrame(variantEntries, variantMarks, variantKey, revBefore);
-        if (variantRun.skipped) return { ok: false, skipped: variantRun.skipped };
-        if (!variantRun.warm || variantRun.warm.ok !== true) {
-          const vw = variantRun.warm;
-          return { ok: false, error: (vw && vw.error) || (vw ? ("kernel status " + vw.status) : "warmTemplateFrame failed") };
-        }
-        variantsWarmed += 1;
-        templateHits += Number(variantRun.warm.templateHits) || 0;
-        templateMisses += Number(variantRun.warm.templateMisses) || 0;
-        templateEntriesMax = Math.max(templateEntriesMax, Number(variantRun.warm.templateEntries) || 0);
-        templateBytesMax = Math.max(templateBytesMax, Number(variantRun.warm.templateBytes) || 0);
-        warmNodes += variantEntries.length;
-        marksCount += variantMarks.length;
-        if (!(variantRun.reset && variantRun.reset.ok === true)) resetOk = false;
-        resetEntries = Math.max(resetEntries, variantRun.reset ? Number(variantRun.reset.templateEntries) || 0 : 0);
-        resetBytes = Math.max(resetBytes, variantRun.reset ? Number(variantRun.reset.templateBytes) || 0 : 0);
-        return null;
-      };
-
-      const totalJobs = jobs.length;
-      let done = false;
-      let cancelled = false;
-      let finalResult = null;
-      const cancelCursor = (reason) => {
-        const text = String(reason || "cancelled");
-        if (!done) {
-          done = true;
-          cancelled = true;
-          finalResult = { ok: false, skipped: text, cancelled: true };
-          // 释放闭包持有的可变集合/子树/entries（即使 prewarm 私有 activeV2Cursor 尚未置 null）。
-          jobs.length = 0;
-          classSlotNodes.clear();
-          if (Array.isArray(templateEntries)) templateEntries.length = 0;
-          if (rootTree && Array.isArray(rootTree._children)) rootTree._children.length = 0;
-          activeWarmCursors.delete(cursor);
-        }
-        return { done: true, result: finalResult, processed: 0 };
-      };
-      const cursor = {
-        get done() { return done; },
-        get cancelled() { return cancelled; },
-        get result() { return done ? finalResult : null; },
-        get progress() { return { total: totalJobs, warmed: variantsWarmed, skipped: variantsSkipped }; },
-        cancel: cancelCursor,
-        step(stepOptions = {}) {
-          if (done) return { done: true, result: finalResult, processed: 0 };
-          if (generationModeEnabled()) {
-            if (warmDisposed || isBootStopped()) return cancelCursor("disposed");
-            if (cursorGeneration !== warmGeneration || isPrewarmAborted()) return cancelCursor("cancelled");
-            if (getPrewarmDisabled()) return cancelCursor("disabled-prewarm");
-            if (getTemplateDisabled()) return cancelCursor("disabled-template-cache");
-            if (metricsRevOf() !== Number(revBefore)) return cancelCursor("metrics-rev-changed");
-            if (currentViewportKey() !== cursorViewportKey) return cancelCursor("viewport-mismatch");
-          }
-          try {
-            const maxVariantsRaw = Number(stepOptions.maxVariants);
-            const maxVariants = Number.isFinite(maxVariantsRaw) && maxVariantsRaw > 0 ? Math.floor(maxVariantsRaw) : Infinity;
-            const maxMsRaw = Number(stepOptions.maxMs);
-            const maxMs = Number.isFinite(maxMsRaw) && maxMsRaw > 0 ? maxMsRaw : 0;
-            const stepStart = nowMs();
-            let processed = 0;
-            while (ji < jobs.length) {
-              if (nowMs() >= deadline) {
-                variantsSkipped = jobs.length - ji;
-                variantsSkippedReason = "budget";
-                ji = jobs.length;
-                break;
-              }
-              const failure = runJob(jobs[ji]);
-              ji += 1;
-              processed += 1;
-              if (failure) { finalResult = failure; done = true; break; }
-              if (processed >= maxVariants) break;
-              if (maxMs > 0 && nowMs() - stepStart >= maxMs) break;
-            }
-            if (!done && ji >= jobs.length) done = true;
-            if (done && !finalResult) finalResult = buildResult();
-            if (done) activeWarmCursors.delete(cursor);
-            return { done, result: done ? finalResult : null, processed };
-          } catch (error) {
-            finalResult = { ok: false, error: String(error && error.message ? error.message : error) };
-            done = true;
-            activeWarmCursors.delete(cursor);
-            return { done: true, result: finalResult, processed: 0 };
-          }
-        },
-      };
-      activeWarmCursors.add(cursor);
-      return cursor;
-    } catch (error) {
-      return makeDoneCursor({ ok: false, error: String(error && error.message ? error.message : error) });
-    }
-  };
-
-  const warmTemplateState = (state, entries, stylesFor) => {
-    const cursor = createWarmTemplateCursor(state, entries, stylesFor);
-    if (cursor.done) return cursor.result;
-    let step = cursor.step({});
-    while (step && step.done !== true) step = cursor.step({});
-    return step && step.result ? step.result : cursor.result;
-  };
-
-  const replayPendingTemplateWarm = (normalized, meta, lastReason) => {
-    const results = [];
-    if (!pendingTemplateWarm.length || !fontsReady()) return results;
-    const pending = pendingTemplateWarm.splice(0, pendingTemplateWarm.length);
-    // 回退开关打开：基线行为（只检查 fontsReady，逐条重放并清空本批）。
-    if (!generationModeEnabled()) {
-      for (const item of pending) results.push(warmTemplateState(item.state, item.entries, item.stylesFor));
-      return results;
-    }
-    const currentRev = metricsRevOf();
-    const paramRev = normalized != null && Number.isFinite(Number(normalized)) ? Math.trunc(Number(normalized)) : currentRev;
-    const currentVpKey = currentViewportKey();
-    for (const item of pending) {
-      let skip = "";
-      if (warmDisposed || isBootStopped()) skip = "disposed";
-      else if (getPrewarmDisabled()) skip = "disabled-prewarm";
-      else if (getTemplateDisabled()) skip = "disabled-template-cache";
-      else if (isPrewarmAborted()) skip = "prewarm-aborted";
-      else if (!item || item.generation !== warmGeneration) skip = "generation-mismatch";
-      else if (item.metricsRev !== currentRev || paramRev !== currentRev) skip = "metrics-rev-mismatch";
-      else if (item.viewportBits !== currentVpKey) skip = "viewport-mismatch";
-      else if (item.state && item.state.viewport != null) {
-        const stVp = Array.isArray(item.state.viewport)
-          ? { width: Number(item.state.viewport[0]), height: Number(item.state.viewport[1]) }
-          : item.state.viewport;
-        if (stVp && viewportBitsOf(stVp) !== viewportBitsOf(viewport)) skip = "viewport-mismatch";
-      }
-      if (skip) {
-        recordDrop(skip);
-        results.push({ ok: false, skipped: skip, stale: true });
-        continue;
-      }
-      const res = warmTemplateState(item.state, item.entries, item.stylesFor);
-      pendingStats.replayed += 1;
-      results.push(res);
-    }
-    return results;
-  };
-
-  return {
-    warmTemplateState,
-    createWarmTemplateCursor,
-    fontsReady,
-    replayPendingTemplateWarm,
-    cancelPendingTemplateWarm,
-    cancelActiveWarmCursors,
-    dispose,
-    get generation() { return warmGeneration; },
-    get activeCursorCount() { return activeWarmCursors.size; },
-    get pendingStats() { return { ...pendingStats, dropReasons: { ...pendingStats.dropReasons } }; },
-    get pendingTemplateWarm() { return pendingTemplateWarm.length; },
-  };
-}
-
-/**
  * B18 Step2c C5：metricsRev / 字体失效闭环控制器（从 boot 闭包抽出以便单测）。
  * measure.onMetricsRevChange → TextRegistry.setMetricsRev + observer.bumpMetricsRev
  * + 置 fullRemeasure 标志（由 rust-backend consumeFullRemeasure 消费，同 tree_key/NodeId 发 Full）
@@ -1118,7 +474,6 @@ export async function startTypora(options = {}) {
     bootToken = null,
     hideBootLoading = false,
     stickyBootLoading = false,
-    warmManifestUrl = "./warm-manifest.json",
     maxRenderScale,
     maxRenderPixels
   } = options;
@@ -1300,14 +655,6 @@ export async function startTypora(options = {}) {
   });
   const root = booted.root;
 
-  // B15 预热 manifest 预取：与游戏资源并行、异步不阻塞启动；预热器消费同一 promise（避免首帧后
-  // manifest 排在模型/纹理请求之后把网络等待算进预热预算）。
-  // warmManifestUrl 为 null/falsy（构建期无清单）时不发请求，预热器按 manifest-unavailable 静默跳过。
-  let prewarmManifestPromise = null;
-  if (globalThis.__typoraDisablePrewarm !== true) {
-    prewarmManifestPromise = prefetchWarmManifest(warmManifestUrl);
-  }
-
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
   const instance = await wasmInstancePromise;
   const api = instance.exports;
@@ -1333,9 +680,6 @@ export async function startTypora(options = {}) {
     getPrebakeFontCtx: () => { let rp = 16; try { rp = rootFontSizePx(); } catch { rp = 16; } return { rootFontPx: rp, parentFontPx: 0 }; },
   });
   try { compat.TreeMutationObserver?.bumpMetricsRev?.(measure.getMetricsRev()); } catch { /* 观测器可选 */ }
-  let replayPendingTemplateWarmHook = null;
-  let cancelPendingTemplateWarmHook = null;
-  let v2TemplateWarmController = null;
   const clearCompatMeasureCache = () => {
     if (typeof compat.clearMeasureCache === "function") { compat.clearMeasureCache(); return; }
     if (typeof compat.invalidateMeasureCache === "function") compat.invalidateMeasureCache();
@@ -1345,14 +689,6 @@ export async function startTypora(options = {}) {
     textRegistry,
     treeObserver: compat.TreeMutationObserver,
     clearMeasureCache: clearCompatMeasureCache,
-    cancelPendingTemplateWarm: (reason) => {
-      if (typeof cancelPendingTemplateWarmHook === "function") return cancelPendingTemplateWarmHook(reason);
-      return undefined;
-    },
-    replayPendingTemplateWarm: (nextRev, meta, reason) => {
-      if (typeof replayPendingTemplateWarmHook === "function") return replayPendingTemplateWarmHook(nextRev, meta, reason);
-      return undefined;
-    },
   });
   try { globalThis.__typoraV2MetricsRevision = v2MetricsRevision; } catch { /* ignore */ }
   // B18 Step2b L2b S4 + Step2c C5：字体在启动后异步就绪/加载完成时失效字体度量缓存并递增 metricsRev/fontMetricsRev；
@@ -1756,13 +1092,11 @@ export async function startTypora(options = {}) {
   const svgStyleText = svgStyleTextOf(compiled.rules || []);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
-  const imageAwareRunInvalidationOn = () => globalThis.__typoraEnableImageAwareRunInvalidation === true
-    && globalThis.__typoraDisableImageAwareRunInvalidation !== true;
   let scene = createScenePainter({
     renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
     transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
     // 图片解码完成通知：强制下一帧重绘并清段缓存（含图段在解码完成前烘焙的空白会被重建）。
-    onImageReady: () => { forcePaint = true; if (!imageAwareRunInvalidationOn()) forceUi = true; }
+    onImageReady: () => { forcePaint = true; forceUi = true; }
   });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
@@ -1804,7 +1138,7 @@ export async function startTypora(options = {}) {
   // token 与平台、全局定时器包装共用同一对象（入口在创建平台/装全局时传入）。
   let bootStopped = false;
   const bootTokenObj = bootToken || { stopped: false };
-  const removeBootLoading = () => {
+  const doRemoveBootLoading = () => {
     bootLoadingSticky = false;
     if (perfEnabled) console.log('[typora-loading] remove');
     if (bootLoadingTimer) {
@@ -1817,7 +1151,11 @@ export async function startTypora(options = {}) {
       bootLoadingLabelEl = null;
     }
     try { globalThis.wx?.hideLoading?.(); } catch { /* 无 wx 时忽略 */ }
+    if (globalThis.__typoraLiveWarmTimeline) globalThis.__typoraLiveWarmTimeline.loadingRemovedAt = performance.now();
   };
+  try { globalThis.__typoraLiveWarmTimeline = { prewarmStartedAt: 0, prewarmFinishedAt: 0, loadingShownAt: 0, loadingRemovedAt: 0 }; } catch { /* ignore */ }
+  const liveWarmGate = createLoadingRevealGate(doRemoveBootLoading, globalThis.__typoraDisablePrewarm === true);
+  const removeBootLoading = (force = false) => liveWarmGate.requestRemove(force === true);
   // 直绘合成是否已认领启用（游戏脚本执行后按平台认领标记确认，见下方 step 5 后）。
   let directActive = false;
   // 认领可能发生在顶层 await 之后（如 clash 先加载模型再建 renderer），故每帧懒检查一次，
@@ -1841,49 +1179,23 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
   backgroundImages.scan(root, undefined, { compiled });
 
-  // B18 Step2b L2b S4：v2 开启时给 prewarm 注入 L2b v2Adapter（onTextMetric + 可替换的 Step2c 模板 warm 钩子）。
-  // 主线 L2a 的 TextRegistry.preload / TextBatch 与 Step2c TemplateCache 仍为协议预留（实现按 Chief 挂起），
-  // 因此默认 adapter 只收拢 P1 的字体签名/度量记录并在 kernel 无 warmTemplateState 时保留 P3 热身。
+  // Live Self-Warm：P1 度量记录经 textRegistry.preload 灌入共享注册表（不挂 manifest P3 模板合成预热方法）。
   const createBootV2PrewarmAdapter = () => {
     const preloaded = new Map();
     let metricsSeen = 0;
     let preloadAccepted = 0;
     let preloadRejected = 0;
-    const templateWarmController = createV2TemplateWarmController({
-      measure,
-      textBatch,
-      kernel,
-      viewport,
-      getRootFontSize: () => rootFontSizePx(),
-      platformName: platform.name,
-      // 视口键含 DPR/renderScale（applyResize 更新 renderScale；本单不动 applyResize，过期项在重放/步进时校验丢弃）。
-      getViewportKey: () => viewportBitsOf(viewport) + ":dpr:" + String(renderScale),
-      getBootStopped: () => bootStopped,
-      getPrewarmStatus: () => (prewarmController && prewarmController.state ? prewarmController.state.status : null),
-    });
-    v2TemplateWarmController = templateWarmController;
-
     return {
       enabled: !!(kernel && kernel.kernelV2Available === true),
       measure,
       registry: textRegistry,
       textBatch,
       preloaded,
-      warmTemplateState: templateWarmController.warmTemplateState,
-      createWarmTemplateCursor: templateWarmController.createWarmTemplateCursor,
-      fontsReady: templateWarmController.fontsReady,
-      replayPendingTemplateWarm: templateWarmController.replayPendingTemplateWarm,
-      cancelPendingTemplateWarm: templateWarmController.cancelPendingTemplateWarm,
-      cancelActiveWarmCursors: templateWarmController.cancelActiveWarmCursors,
-      disposeTemplateWarm: templateWarmController.dispose,
-      get pendingTemplateWarm() { return templateWarmController.pendingTemplateWarm; },
-      getTemplateStats() { return typeof kernel.getTemplateStats === "function" ? kernel.getTemplateStats() : null; },
       onTextMetric(record) {
         if (!record || typeof record !== "object") return;
         metricsSeen += 1;
         const key = String(record.styleRef || "") + "\u0000" + String(record.text || "");
         preloaded.set(key, record);
-        // B18 Step2c C1：I17 preload 条目进入共享 TextRegistry（失败不阻断预热）。
         try {
           const entry = {
             fontKey: record.fontSigKey,
@@ -1914,133 +1226,70 @@ export async function startTypora(options = {}) {
   const v2PrewarmAdapter = globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
     ? globalThis.__typoraV2Adapter
     : createBootV2PrewarmAdapter();
-  if (v2PrewarmAdapter && typeof v2PrewarmAdapter.cancelPendingTemplateWarm === "function") {
-    cancelPendingTemplateWarmHook = (reason) => v2PrewarmAdapter.cancelPendingTemplateWarm(reason);
-  } else if (v2TemplateWarmController) {
-    cancelPendingTemplateWarmHook = (reason) => v2TemplateWarmController.cancelPendingTemplateWarm(reason);
-  }
   let prewarmController = null;
   if (globalThis.__typoraDisablePrewarm === true) {
     globalThis.__typoraPrewarmState = {
       status: "disabled", stage: null, completed: 0, total: 0, elapsedMs: 0, prewarmMs: 0,
-      skipped: [], errors: [], abortedByInput: false, abortedReason: "disabled",
-      cellsBefore: 0, cellsAfter: 0, atlasUsageBefore: null, atlasUsageAfter: null
+      skipped: [], skipReasons: {}, errors: [], textMeasured: 0, glyphCalls: 0, glyphPrepared: 0,
+      abortedByInput: false, abortedReason: "disabled", mode: "live-self-warm"
     };
   } else {
     prewarmController = createPrewarm({
-      manifestUrl: warmManifestUrl ? resolveAgainstBase(warmManifestUrl) : null,
-      manifestPromise: prewarmManifestPromise,
+      root,
+      styleOf: (node) => styleOfNode(node),
+      fontPxOf: (node) => relativeFontPx(node),
+      glyphStyleOf: (node) => sceneRenderStyleOf(node),
+      excludeNode: () => bootLoadingNode,
       viewport, platformName: platform.name,
       rootFontSize: () => rootFontSizePx(),
       measure,
-      measureFn: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
-      advancesFn: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
+      measureFn: (style, text, node, opts) => measure.measure(style, text, node, opts),
+      advancesFn: (style, text, node, opts) => measure.advances(style, text, node, opts),
       // scene/renderer 会随 resize 重建；用委托对象始终指向当前实例。
       scene: { warmGlyphs: (reqs) => scene.warmGlyphs(reqs), atlasUsage: () => scene.atlasUsage() },
-      get renderer() { return renderer; }, gl, kernel,
       kickPrograms: () => kickRendererPrograms(gl),
       win: window,
-      isStopped: () => bootStopped,
+      isStopped: () => bootStopped || bootTokenObj.stopped === true,
+      bootToken: bootTokenObj,
+      fontsReady: () => {
+        try { const f = typeof document !== "undefined" ? document.fonts : null; return !f || f.status === "loaded"; }
+        catch { return true; }
+      },
       ...(v2PrewarmAdapter ? { v2Adapter: v2PrewarmAdapter } : {}),
     });
-    // P0④：不修改 prewarm.js（布局 Phase1 WIP），在 boot 侧包装外部可调用的 abort/dispose/cancelBeforeStart，
-    // 先取消 pending 模板与活动游标再执行原方法。
-    for (const methodName of ["abort", "dispose", "cancelBeforeStart"]) {
-      const original = prewarmController[methodName];
-      if (typeof original !== "function") continue;
-      prewarmController[methodName] = (...args) => {
-        const reason = String(args && args[0] != null ? args[0] : methodName);
-        try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook(reason); } catch { /* ignore */ }
-        return original.apply(prewarmController, args);
-      };
-    }
     if (v2PrewarmAdapter) {
       try { globalThis.__typoraV2PrewarmAdapter = v2PrewarmAdapter; } catch { /* ignore */ }
-      if (typeof v2PrewarmAdapter.replayPendingTemplateWarm === "function") {
-        replayPendingTemplateWarmHook = (...args) => v2PrewarmAdapter.replayPendingTemplateWarm(...args);
-      }
     }
   }
-  let prewarmStartScheduled = false;
-  let prewarmWaitTimer = null;
-  let prewarmWaitInputBound = false;
-  let prewarmWaitCancelled = false;
-  const clearPrewarmWait = () => {
-    if (prewarmWaitTimer != null) { try { clearTimeout(prewarmWaitTimer); } catch { /* ignore */ } prewarmWaitTimer = null; }
-    if (prewarmWaitInputBound) {
-      prewarmWaitInputBound = false;
-      try { window.removeEventListener("pointerdown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("keydown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("touchstart", onPrewarmWaitInput, true); } catch { /* ignore */ }
-    }
-  };
-  const onPrewarmWaitInput = () => {
-    prewarmWaitCancelled = true;
-    clearPrewarmWait();
-    try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook("input"); } catch { /* ignore */ }
-    try { prewarmController?.cancelBeforeStart?.("input"); } catch { /* ignore */ }
-  };
-  // prewarm.js 内部 onInput 直接走私有 abort（不经 controller.abort）：在 boot 侧另挂 capture 输入监听，
-  // prewarm 运行中一旦发生输入立即取消 pending/active 模板游标（prewarm 结束后不再触发）。
-  let warmCancelInputBound = false;
-  const onWarmCancelInput = () => {
-    if (bootStopped) return;
-    const ps = prewarmController && prewarmController.state ? prewarmController.state.status : null;
-    if (ps !== "running") return;
-    try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook("input"); } catch { /* ignore */ }
-  };
-  if (prewarmController && typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    warmCancelInputBound = true;
-    try { window.addEventListener("pointerdown", onWarmCancelInput, true); } catch { /* ignore */ }
-    try { window.addEventListener("keydown", onWarmCancelInput, true); } catch { /* ignore */ }
-    try { window.addEventListener("touchstart", onWarmCancelInput, true); } catch { /* ignore */ }
-  }
-  const schedulePrewarmStart = () => {
-    if (!prewarmController || prewarmStartScheduled) return;
-    prewarmStartScheduled = true;
-    const begin = () => {
-      clearPrewarmWait();
-      if (!bootStopped && !prewarmWaitCancelled) { try { prewarmController.start(); } catch { /* 预热失败不挡启动 */ } }
-    };
-    // 等待期间用户先输入：不再后台抢主线程（状态记为 aborted/input）。
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      prewarmWaitInputBound = true;
-      try { window.addEventListener("pointerdown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.addEventListener("keydown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.addEventListener("touchstart", onPrewarmWaitInput, true); } catch { /* ignore */ }
-    }
-    // 首帧后先等主线程出现连续可调度窗口再启动：避开游戏自身首帧同步长任务
-    // （如 three.js 首次 WebGLProgram.getUniforms 在软件 GL 下可阻塞 ~1.8s）；
-    // 若页面没有长任务，约 384ms 静默后即开始；有长任务则在其结束后的首个 tick 启动。
-    const waitQuiet = () => {
-      const nowFn = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
-      const t0 = nowFn();
-      let last = t0;
-      let quietTicks = 0;
-      const TICK_MS = 48;
-      const QUIET_NEED = 8;
-      const MAX_WAIT_MS = 1800;
-      const tick = () => {
-        prewarmWaitTimer = null;
-        if (bootStopped || prewarmWaitCancelled) return;
-        const now = nowFn();
-        const gap = now - last;
-        last = now;
-        if (gap <= 140) quietTicks += 1; else quietTicks = 0;
-        if (quietTicks >= QUIET_NEED || now - t0 >= MAX_WAIT_MS) { begin(); return; }
-        prewarmWaitTimer = setTimeout(tick, TICK_MS);
-      };
-      prewarmWaitTimer = setTimeout(tick, TICK_MS);
-    };
-    const waitFirstPaint = () => {
-      if (bootStopped || prewarmWaitCancelled) return;
-      if (paints > 0) waitQuiet();
-      else requestAnimationFrame(waitFirstPaint);
-    };
-    if (typeof requestAnimationFrame !== "function") { prewarmWaitTimer = setTimeout(begin, 16); return; }
-    requestAnimationFrame(waitFirstPaint);
+
+  const waitForFontsReadyBounded = async (budgetMs) => {
+    try {
+      const fonts = typeof document !== "undefined" ? document.fonts : null;
+      if (!fonts || fonts.status === "loaded") return true;
+      const waitMs = Math.max(50, Math.min(800, Number(budgetMs) || 1200));
+      const readyP = fonts.ready && typeof fonts.ready.then === "function" ? fonts.ready.then(() => true, () => false) : Promise.resolve(false);
+      await Promise.race([readyP, new Promise((resolve) => setTimeout(() => resolve(false), waitMs))]);
+    } catch { /* ignore */ }
+    try { const f = document.fonts; return !f || f.status === "loaded"; } catch { return true; }
   };
 
+  // Live Self-Warm 幕内执行：真实首屏布局与字体就绪 → 自采样预热完成（或预算/异常安全收尾）→ 门禁放行撤幕。
+  const runLiveSelfWarmInCurtain = async () => {
+    const tl = globalThis.__typoraLiveWarmTimeline;
+    if (tl) tl.prewarmStartedAt = performance.now();
+    try {
+      if (bootStopped || !prewarmController || globalThis.__typoraDisablePrewarm === true) return;
+      try { forceLayout = true; runPendingLayout(true); } catch { /* 首屏补排失败不挡后续 */ }
+      const budgetRaw = Number(globalThis.__typoraPrewarmBudgetMs);
+      const budgetForFonts = Number.isFinite(budgetRaw) && budgetRaw > 0 ? budgetRaw : 1200;
+      await waitForFontsReadyBounded(budgetForFonts);
+      if (bootStopped) return;
+      try { await prewarmController.start(); } catch { /* 预热异常已在控制器内收尾 */ }
+    } finally {
+      if (tl) tl.prewarmFinishedAt = performance.now();
+      liveWarmGate.release();
+    }
+  };
   const paintFrame = (now) => {
     if (bootStopped) return;
     // realm rAF 可能不带时间戳或传 0（见 wx 平台 raf 的注释）：消毒后再喂动画时钟，
@@ -2083,16 +1332,6 @@ export async function startTypora(options = {}) {
         runPendingLayout(forceLayout);
         forceLayout = false;
         layouts += 1;
-      }
-      // HFLUSH-1（默认 off）：延迟到 rAF 的点击后 hover 重评估在本帧布局后、scene.paint 前消费；
-      // 纯绘制 hover 直接进本帧 scene.paint，仅 hover 改动几何（layoutVersion 变化）时补跑一次增量 layout。
-      if (globalThis.__typoraEnableDeferHoverFlush === true
-        && globalThis.__typoraDisableDeferHoverFlush !== true
-        && input && typeof input.consumePendingHoverRefresh === 'function') {
-        if (input.consumePendingHoverRefresh()) {
-          runPendingLayout(false);
-          layouts += 1;
-        }
       }
       // 布局/容器查询期间可能又 markDirtySource；在 scene 重收前一次取走本帧源列表，
       // 避免 scene 再遍历整棵树找 _paintSource。开关回退时仍然取走（防止集合累积）。
@@ -2258,10 +1497,6 @@ export async function startTypora(options = {}) {
       if (plan.setViewportPayload) booted.dom.setViewport?.(plan.setViewportPayload);
       else booted.dom.setViewport?.({ width: next.width, height: next.height });
     } catch { /* 自定义平台缺少 shim 接口时仅依赖下方强制重排 */ }
-    if (syncDpr) {
-      // P0④ 清理联动：视口或 DPR 变化后取消过期 pending 模板 warm（P0② prewarm 复合键读共享 options.viewport）。
-      try { v2TemplateWarmController?.cancelPendingTemplateWarm?.("resize"); } catch { /* ignore */ }
-    }
     renderScale = computeRenderScale();
     canvas.width = Math.max(1, Math.round(next.width * renderScale));
     canvas.height = Math.max(1, Math.round(next.height * renderScale));
@@ -2271,7 +1506,7 @@ export async function startTypora(options = {}) {
     scene = createScenePainter({
       renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
-      onImageReady: () => { forcePaint = true; if (!imageAwareRunInvalidationOn()) forceUi = true; }
+      onImageReady: () => { forcePaint = true; forceUi = true; }
     });
     // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。
     backgroundImages.attachRenderer(renderer);
@@ -2419,6 +1654,7 @@ export async function startTypora(options = {}) {
       // rAF 时间驱动：徽章上下漂浮 + 光晕呼吸 + 进度条/百分比（3s 窗口），只写 transform/文本。
       const spinStart = (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') ? performance.now() : Date.now();
       bootLoadingShownAt = spinStart;
+      if (globalThis.__typoraLiveWarmTimeline) globalThis.__typoraLiveWarmTimeline.loadingShownAt = spinStart;
       let lastPct = -1;
       let glowTick = 0;
       const spinTick = () => {
@@ -2476,23 +1712,12 @@ export async function startTypora(options = {}) {
     if (bootStopped) return;
     bootStopped = true;
     bootTokenObj.stopped = true;
-    try { clearPrewarmWait(); } catch { /* ignore */ }
-    try {
-      if (v2TemplateWarmController && typeof v2TemplateWarmController.dispose === "function") v2TemplateWarmController.dispose("boot-stop");
-    } catch { /* ignore */ }
     try { v2MetricsRevision?.dispose?.(); } catch { /* ignore */ }
-    try { replayPendingTemplateWarmHook = null; cancelPendingTemplateWarmHook = null; } catch { /* ignore */ }
-    if (warmCancelInputBound) {
-      warmCancelInputBound = false;
-      try { window.removeEventListener("pointerdown", onWarmCancelInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("keydown", onWarmCancelInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("touchstart", onWarmCancelInput, true); } catch { /* ignore */ }
-    }
     try { prewarmController?.dispose?.(); } catch { /* 预热停止失败不挡切换 */ }
     // P0①b：在 P0④ warm dispose 清理完成之后移除 DPR matchMedia 监听。
     try { dprWatcher.dispose(); } catch { /* ignore */ }
     try { window.removeEventListener("resize", scheduleResize); } catch { /* ignore */ }
-    try { removeBootLoading(); } catch { /* 加载节点已摘 */ }
+    try { removeBootLoading(true); } catch { /* 加载节点已摘 */ }
     try { if (platform && typeof platform.__deactivate === 'function') platform.__deactivate(); } catch { /* 音频拆除失败不挡切换 */ }
     try { if (compat && typeof compat.disposeCompatGlContexts === 'function') compat.disposeCompatGlContexts(); } catch { /* 离屏上下文回收失败不挡切换 */ }
     let disposed = 0;
@@ -2865,7 +2090,7 @@ export async function startTypora(options = {}) {
     globalThis.__typoraError = error;
     // 堆栈打全：devtools 控制台对 Error 对象只显示前几帧，字符串才能看到脚本内行号。
     console.error("[typora-wx] 游戏脚本异常 (" + (error && error.name) + ")", error && error.stack ? String(error.stack) : String(error));
-    removeBootLoading();
+    removeBootLoading(true);
     throw error;
   }
   // #189：网页/wx 两条注入路径的游戏脚本均已执行完；补发 DOMContentLoaded（默认开，独立回退开关在 shim）。
@@ -2876,7 +2101,8 @@ export async function startTypora(options = {}) {
   } catch (error) {
     try { console.error("[typora] DOMContentLoaded 派发异常", error && error.message ? error.message : error); } catch { /* ignore */ }
   }
-  schedulePrewarmStart();
+  // Live Self-Warm 在幕内完成自采样预热后才放行幕撤除（__typoraDisablePrewarm 时门禁已默认放行，立即返回）。
+  await runLiveSelfWarmInCurtain();
   // 入口脚本跑完后**不要同步摘**加载页：第二次进入同一款游戏（模块已缓存、bundle 执行
   // 很快）时同步摘会让加载页存活不到一帧，看起来"第二次切换没有 loading"。统一给
   // 约 0.7s 的可见窗口再摘（paintFrame 的首帧+450ms 路径可能更早摘，二者都非 sticky 才执行；
