@@ -163,6 +163,7 @@ export function createInput(platform, getRoot, getCanvas) {
   // pointermove/up/cancel 上按 id 过滤；缺字段会让松手链静默失效（PAT-32）。
   const POINTER_ID = 1;
   let hovered = null;
+  let hoverRefreshPending = false;
   let pressed = null;
   let pressedClass = null;
   let startPoint = null;
@@ -300,7 +301,11 @@ export function createInput(platform, getRoot, getCanvas) {
    * which drops the hovered node and leaves `hovered` pointing at a detached
    * node; Chrome re-evaluates the element under a stationary cursor for us.
    */
-  const refreshHover = (knownHit = undefined, canReuse = false) => {
+  // HFLUSH-1：默认 off；仅开关开启时常规 pointerup/click 后的 hover 重评估才延迟到 rAF，fling 分支始终走原同步路径。
+  const deferHoverFlushEnabled = () => globalThis.__typoraEnableDeferHoverFlush === true
+    && globalThis.__typoraDisableDeferHoverFlush !== true;
+
+  const refreshHover = (knownHit = undefined, canReuse = false, allowDefer = false) => {
     const root = getRoot();
     if (hovered && (!root || !root.contains(hovered))) {
       hovered.classList.remove('hover');
@@ -314,6 +319,10 @@ export function createInput(platform, getRoot, getCanvas) {
       setHover(knownHit || null);
       return;
     }
+    if (allowDefer && deferHoverFlushEnabled()) {
+      hoverRefreshPending = true;
+      return;
+    }
     // The replacement nodes have no layout until the next frame. Hit testing
     // them here needs the same synchronous layout a browser getBoundingClientRect
     // would force, otherwise every box is still 0×0 and we would clear hover.
@@ -322,6 +331,8 @@ export function createInput(platform, getRoot, getCanvas) {
   };
 
   platform.onTouchStart((event) => {
+    // HFLUSH-1：新的按下先取消上一次 click 遗留的延迟 hover pending，避免覆盖新 press 状态（off 时本已为 false）。
+    hoverRefreshPending = false;
     const point = toLocal(event);
     cancelFling();
     lastPoint = point;
@@ -494,7 +505,7 @@ export function createInput(platform, getRoot, getCanvas) {
       && tree.mutationEpoch() === epochBefore;
     const reuseHit = globalThis.__typoraDisableRefreshHoverFastPath !== true
       && unchanged && !layoutPending;
-    refreshHover(hit, reuseHit);
+    refreshHover(hit, reuseHit, true);
     setPressed(null);
     pressed = null;
     startPoint = null;
@@ -529,7 +540,26 @@ export function createInput(platform, getRoot, getCanvas) {
 
   return {
     hitTest: (x, y) => nearestInteractive(hitTest(getRoot(), x, y)),
-    getHovered: () => hovered
+    getHovered: () => hovered,
+    consumePendingHoverRefresh() {
+      if (!hoverRefreshPending) return false;
+      hoverRefreshPending = false;
+      if (!deferHoverFlushEnabled()) {
+        // 开关在 pending 期间被关回 off：回退同步 refreshHover 保证 hover 不丢。
+        refreshHover(undefined, false, false);
+        return false;
+      }
+      const root = getRoot();
+      if (!root || coarsePointer || !lastPoint) return false;
+      if (hovered && !root.contains(hovered)) {
+        hovered.classList.remove('hover');
+        hovered = null;
+      }
+      const versionBefore = typeof tree.layoutVersion === 'function' ? tree.layoutVersion() : 0;
+      setHover(nearestInteractive(hitTest(root, lastPoint.x, lastPoint.y)));
+      const versionAfter = typeof tree.layoutVersion === 'function' ? tree.layoutVersion() : 0;
+      return versionAfter !== versionBefore;
+    }
   };
 }
 
