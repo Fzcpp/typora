@@ -1,9 +1,11 @@
 * { box-sizing:border-box; }
 body { margin:0; background:#0b0f14; color:#edf5fa; font:16px sans-serif; }
-.cells { position:fixed; right:12px; bottom:12px; display:flex; gap:4px; }
-.cell { width:100px; height:120px; background:#2fbf71; }
+.cells { position:fixed; left:8px; top:8px; right:auto; bottom:auto; display:flex; gap:4px; }
+.cell { width:40px; height:24px; background:#2fbf71; }
 .cell.bad { background:#e04343; }
-.stage { position:relative; width:390px; height:844px; }
-.bottombar { position:absolute; z-index:3; left:50%; bottom:10px; display:flex; align-items:stretch; gap:10px; width:min(930px, calc(100% - 16px)); padding:10px; border:1px solid #26303c; background:#141e2a; transform:translateX(-50%); pointer-events:auto; height:80px; }
-.sp-box { position:relative; display:flex; flex-direction:column; align-items:center; justify-content:center; min-width:96px; padding:4px 10px; border:1px solid #26303c; background:#1c2b3a; width:96px; }
-.btn.summon { display:flex; flex-direction:column; align-items:center; justify-content:center; min-width:100px; width:179px; background:#5de8ff; border:1px solid #5de8ff; color:#04121c; font-size:16px; }
+/* #216 单测几何 1:1：hud pointer-events:none 覆盖视口，底栏 absolute left:50% + translateX(-50%) */
+.hud { position:absolute; inset:0; pointer-events:none; }
+.bottombar { position:absolute; z-index:3; left:50%; bottom:10px; display:flex; align-items:stretch; gap:10px; width:378px; height:119.2px; padding:10px; border:1px solid #26303c; background:#141e2a; transform:translateX(-50%); pointer-events:auto; }
+.sp-box { position:relative; display:flex; flex-direction:column; align-items:center; justify-content:center; width:175px; height:99.2px; padding:4px 10px; border:1px solid #26303c; background:#1c2b3a; }
+.roll { display:block; width:38.852px; height:25.2px; font-size:21px; line-height:1.2; text-align:center; }
+.btn.summon { display:flex; flex-direction:column; align-items:center; justify-content:center; width:179px; min-width:100px; background:#5de8ff; border:1px solid #5de8ff; color:#04121c; font-size:16px; }
