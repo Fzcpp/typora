@@ -1,7 +1,7 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { boot } from '../src/boot.js';
-import { layoutStyleOf, matches } from '../src/ui/tree.js';
+import { layoutStyleOf, matches, setActiveRules, candidateRulesForNode, resolveComputedStyle, UINode } from '../src/ui/tree.js';
 import { compileCSS } from '../src/css/compile.js';
 import { createInput } from '../src/ui/events.js';
 
@@ -546,3 +546,234 @@ test('运行时 border 简写含 var()+color-mix()：先展开 color-mix 再拆�
   assert.equal(style.borderTopWidth, 2);
 });
 
+// ---------------- CASC-1 级联静态规则域三快路径测试（默认开，__typoraDisableCascadeRuleFastpath 强制关） ----------------
+
+function withCascFast(on, fn) {
+  const prev = globalThis.__typoraDisableCascadeRuleFastpath;
+  if (on === undefined) delete globalThis.__typoraDisableCascadeRuleFastpath;
+  else globalThis.__typoraDisableCascadeRuleFastpath = on ? false : true;
+  try { return fn(); } finally {
+    if (prev === undefined) delete globalThis.__typoraDisableCascadeRuleFastpath;
+    else globalThis.__typoraDisableCascadeRuleFastpath = prev;
+  }
+}
+after(() => {
+  delete globalThis.__typoraDisableCascadeRuleFastpath;
+  try { setActiveRules([]); } catch { /* ignore */ }
+});
+
+function cascRng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function cascNode(tag, id, classes, style = {}) {
+  const attrs = id ? { id } : {};
+  return { nodeType: 1, tagName: tag, id: id || '', _classes: new Set(classes || []), attrs, style: { ...style }, getAttribute(name) { return attrs[name] != null ? attrs[name] : null; } };
+}
+
+function snapshotCascadeComputed(c) {
+  return {
+    json: JSON.stringify(c),
+    keys: Object.keys(c).sort(),
+    values: Object.fromEntries(Object.keys(c).map((k) => [k, c[k]])),
+    important: [...(c.important || [])].sort(),
+  };
+}
+
+test('CASC-1-A 2,000 张不同模拟 ACTIVE_RULES 规则表 × 10 节点 = 20,000 组 candidateRulesForNode 默认开与强制关逐项引用 === 且顺序全等', () => {
+  const rnd = cascRng(0xCA5C0001);
+  const pick = (arr) => arr[Math.floor(rnd() * arr.length) % arr.length];
+  const tags = ['div', 'span', 'section', 'button', 'p', 'ul', 'li'];
+  const clsNames = Array.from({ length: 40 }, (_, i) => 'c' + i);
+  const extraSel = ['*', '[data-k="x,y"]', ':not(.off, .skip)', 'div.c1 > span', '.a .b', '.a:hover', '.a, .b', '[class]', 'unknown-tag-x'];
+  const stylePool = [
+    { color: 'rgb(10,20,30)', fontSize: '14px' },
+    { color: 'var(--main-color)', padding: '4px' },
+    { margin: 'inherit', backgroundColor: 'initial' },
+    { color: 'unset', border: '1px solid #223344' },
+    { borderTopColor: 'revert', fontWeight: 700 },
+    { display: 'flex', gap: '8px' },
+  ];
+
+  let groups = 0;
+  let sameRefArrays = 0;
+  let computedChecks = 0;
+  try {
+    for (let t = 0; t < 2000; t += 1) {
+      const count = 30 + (t % 110);
+      const table = [];
+      for (let i = 0; i < count; i += 1) {
+        let sel;
+        const kind = i % 7;
+        const c = pick(clsNames);
+        if (kind === 0) sel = '*';
+        else if (kind === 1) sel = '#id' + (i % 30);
+        else if (kind === 2) sel = '.' + c;
+        else if (kind === 3) sel = pick(tags) + '.' + c;
+        else if (kind === 4) sel = pick(tags);
+        else sel = pick(extraSel).replace('c1', c);
+        const r = {
+          selector: sel,
+          order: Math.floor(rnd() * 10000),
+          specificity: rnd() < 0.85 ? [0, (i % 4), i % 10] : undefined,
+          important: rnd() < 0.18 ? true : false,
+          style: { ...pick(stylePool) },
+        };
+        table.push(r);
+        if (rnd() < 0.15) table.push(r);
+      }
+      setActiveRules(table);
+      const activeRef = table;
+      for (let k = 0; k < 10; k += 1) {
+        const tag = pick(tags).toUpperCase();
+        const classes = [pick(clsNames), pick(clsNames), pick(clsNames)];
+        const id = rnd() < 0.5 ? 'id' + Math.floor(rnd() * 30) : '';
+        const baseStyle = { fontSize: '12px' };
+        const makeN = () => cascNode(tag, id, classes, baseStyle);
+        const offArr = withCascFast(false, () => candidateRulesForNode(makeN()));
+        const onArr = withCascFast(true, () => candidateRulesForNode(makeN()));
+        assert.equal(onArr.length, offArr.length, 't=' + t + ' k=' + k + ' 候选数量一致');
+        for (let j = 0; j < onArr.length; j += 1) {
+          assert.equal(onArr[j], offArr[j], '逐项规则对象引用 === 且顺序一致 t=' + t + ' k=' + k + ' j=' + j);
+        }
+        groups += 1;
+        const nSame = makeN();
+        const a1 = withCascFast(true, () => candidateRulesForNode(nSame));
+        const a2 = withCascFast(true, () => candidateRulesForNode(nSame));
+        if (a1 === a2) sameRefArrays += 1;
+
+        if (k === 0) {
+          const nA = makeN();
+          const nB = makeN();
+          const cOff = withCascFast(false, () => resolveComputedStyle(nA, activeRef, {}));
+          const cOn = withCascFast(true, () => resolveComputedStyle(nB, activeRef, {}));
+          assert.deepStrictEqual(snapshotCascadeComputed(cOn), snapshotCascadeComputed(cOff), 'resolveComputedStyle on/off 全属性与 important 一致');
+          computedChecks += 1;
+        }
+      }
+    }
+  } finally {
+    setActiveRules([]);
+    delete globalThis.__typoraDisableCascadeRuleFastpath;
+  }
+  assert.ok(groups >= 20000, '累计 candidate 对拍组数 ≥20000，实测 ' + groups);
+  assert.ok(computedChecks >= 2000);
+  assert.equal(sameRefArrays, 20000, '默认开下同一节点 WeakMap 候选缓存仍返回同一数组引用');
+});
+
+test('CASC-1-B 静态规则 style 粗筛与 inline/baseStyle/自定义 rules 严格区分：内联与自定义规则原地改后不失效、var/wide/border/important 等价', () => {
+  const rules = [
+    { selector: '.box', order: 1, style: { color: 'rgb(10, 20, 30)', fontSize: '14px', lineHeight: '20px' } },
+    { selector: '.box', order: 2, style: { backgroundColor: 'var(--bg, rgb(9,9,9))' } },
+    { selector: '.wide', order: 3, style: { color: 'inherit', marginTop: 'initial' } },
+    { selector: '.wide2', order: 4, style: { color: 'unset', marginLeft: 'revert' } },
+    { selector: '.bdr', order: 5, style: { border: '2px solid #112233', borderTopWidth: '3px' } },
+    { selector: '.imp', order: 6, important: true, style: { color: 'rgb(200, 10, 10)', padding: '5px' } },
+  ];
+  const vars = { '--bg': 'rgb(44, 55, 66)' };
+  const runResolve = (node, ruleArg, onFlag) => withCascFast(onFlag, () => resolveComputedStyle(node, ruleArg, vars));
+  try {
+    setActiveRules(rules);
+    const activeRef = rules;
+    const sharedInline = { color: 'rgb(1, 1, 1)' };
+    for (const cls of [['box'], ['wide'], ['wide2'], ['bdr'], ['imp'], ['box', 'imp'], ['box', 'wide', 'bdr']]) {
+      const inlineBag = { ...sharedInline };
+      const nOff = cascNode('DIV', '', cls, inlineBag);
+      const nOn = cascNode('DIV', '', cls, inlineBag);
+      const cOff = runResolve(nOff, activeRef, false);
+      const cOn = runResolve(nOn, activeRef, true);
+      assert.deepStrictEqual(snapshotCascadeComputed(cOn), snapshotCascadeComputed(cOff), 'ACTIVE_RULES 下类组合 ' + cls.join(',') + ' on/off 计算样式一致');
+
+      inlineBag.color = 'var(--bg)';
+      inlineBag.width = 'inherit';
+      const nOn2 = cascNode('DIV', '', cls, inlineBag);
+      const nOff2 = cascNode('DIV', '', cls, inlineBag);
+      assert.deepStrictEqual(snapshotCascadeComputed(runResolve(nOn2, activeRef, true)), snapshotCascadeComputed(runResolve(nOff2, activeRef, false)), '原地改内联加 var()/inherit 后 on/off 仍一致');
+    }
+
+    const sharedRuleStyle = { color: 'rgb(50, 60, 70)', padding: '3px' };
+    const customRules = [{ selector: '.dyn', order: 1, style: sharedRuleStyle }];
+    assert.notEqual(customRules, activeRef);
+    const stepVals = ['rgb(50, 60, 70)', 'inherit', 'initial', 'unset', 'var(--bg)', 'rgb(1, 2, 3)'];
+    for (const v of stepVals) {
+      sharedRuleStyle.color = v;
+      const nOn = cascNode('DIV', '', ['dyn'], {});
+      const nOff = cascNode('DIV', '', ['dyn'], {});
+      const onC = runResolve(nOn, customRules, true);
+      const offC = runResolve(nOff, customRules, false);
+      assert.deepStrictEqual(snapshotCascadeComputed(onC), snapshotCascadeComputed(offC), '自定义 rules style 原地改为 ' + v + ' 后 on/off 一致');
+      assert.equal(onC.color, offC.color);
+    }
+  } finally {
+    delete globalThis.__typoraDisableCascadeRuleFastpath;
+    setActiveRules([]);
+  }
+});
+
+test('CASC-1-C 5 万组随机 selector 文本验证 matches 缓存开关 on/off 输出完全一致与 4096 上限压力', () => {
+  const rnd = cascRng(0x5E1EC707);
+  const pick = (arr) => arr[Math.floor(rnd() * arr.length) % arr.length];
+  const pool = [];
+  for (let r = 0; r < 6; r += 1) {
+    const root = new UINode('div', { attrs: { class: 'root r' + r, 'data-x': 'a,b' } });
+    for (let i = 0; i < 6; i += 1) {
+      const tag = pick(['div', 'span', 'button', 'p']);
+      const cls = pick(['btn', 'item a', 'card btn', 'x']) + (i % 2 ? ' odd' : ' even');
+      const child = new UINode(tag, { attrs: { class: cls, id: 'n' + r + '_' + i, title: 'a,b' } });
+      if (i % 3 === 0) child.appendChild(new UINode('span', { attrs: { class: 'leaf a' } }));
+      root.appendChild(child);
+      pool.push(child, root);
+    }
+  }
+  const atoms = ['*', 'div', 'span', '.btn', '.a', '#n1_2', '[data-x]', '[data-x="a,b"]', '[title=\'a,b\']', ':first-child', ':nth-child(2n+1)', '.item.a', 'div.btn', ':not(.btn, .a)', ':is(.btn, span)', ':where(.a, div)', ':not(:is(.x, .y, span))', ':not([title=\'a,b\'], #nope)'];
+  const combs = [' ', ' > ', ' + ', ' ~ '];
+  const buildSelector = () => {
+    const parts = [];
+    const n = 1 + Math.floor(rnd() * 4);
+    for (let i = 0; i < n; i += 1) {
+      let s = '';
+      const len = 1 + Math.floor(rnd() * 3);
+      for (let j = 0; j < len; j += 1) s += (j === 0 ? '' : pick(combs)) + pick(atoms);
+      parts.push(s);
+    }
+    return parts.join(', ');
+  };
+
+  const extraWeird = [
+    ':not("a,b", .btn)', ':is([data-x="a,b"], .odd)', ':not(:not(.a), :is(.b, .c))',
+    '[title="a,b"], .btn', ':where(:not(.a, .b), .item)', '', '   ', '.btn,', ',.btn', ',,', 'div, , span',
+  ];
+
+  let checked = 0;
+  try {
+    for (let i = 0; i < 50000; i += 1) {
+      const sel = i < extraWeird.length ? extraWeird[i] : buildSelector();
+      const node = pool[i % pool.length];
+      const offRes = withCascFast(false, () => matches(node, sel));
+      const onResDefault = withCascFast(true, () => matches(node, sel));
+      const onResExplicitFalse = (() => {
+        const prev = globalThis.__typoraDisableCascadeRuleFastpath;
+        globalThis.__typoraDisableCascadeRuleFastpath = false;
+        try { return matches(node, sel); } finally { globalThis.__typoraDisableCascadeRuleFastpath = prev; }
+      })();
+      assert.equal(onResDefault, offRes, 'matches 默认开与强制关一致 i=' + i + ' sel=' + sel);
+      assert.equal(onResExplicitFalse, offRes);
+      checked += 1;
+    }
+    for (let i = 0; i < 5000; i += 1) {
+      const sel = '.c' + i + ', .d' + i + ' > span, [data-v="x,' + i + '"]';
+      const node = pool[(i * 7) % pool.length];
+      assert.equal(withCascFast(true, () => matches(node, sel)), withCascFast(false, () => matches(node, sel)));
+      assert.equal(withCascFast(true, () => matches(node, sel)), withCascFast(false, () => matches(node, sel)));
+    }
+  } finally {
+    delete globalThis.__typoraDisableCascadeRuleFastpath;
+  }
+  assert.ok(checked >= 50000, 'matches 对拍数量 ≥50,000，实测 ' + checked);
+});

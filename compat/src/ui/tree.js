@@ -1188,7 +1188,10 @@ export function parseFragment(html) {
 
 const compoundCache = new Map();
 
-function splitSelectorList(text) {
+// CASC-1：纯字符串分段缓存（on 默认开启，上限 4096 满则整表 clear）。
+// 返回数组已 Object.freeze 且全仓 7 个调用点均为只读遍历/.some/.map，绝不原地改元素，故可直接共享引用。
+const SPLIT_SELECTOR_LIST_CACHE = new Map();
+function computeSplitSelectorList(text) {
   const parts = [];
   let depth = 0;
   let quote = '';
@@ -1203,6 +1206,16 @@ function splitSelectorList(text) {
   }
   if (buffer.trim()) parts.push(buffer.trim());
   return parts.filter(Boolean);
+}
+function splitSelectorList(text) {
+  if (globalThis.__typoraDisableCascadeRuleFastpath === true) return computeSplitSelectorList(text);
+  const key = String(text);
+  const hit = SPLIT_SELECTOR_LIST_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const parts = Object.freeze(computeSplitSelectorList(key));
+  if (SPLIT_SELECTOR_LIST_CACHE.size >= 4096) SPLIT_SELECTOR_LIST_CACHE.clear();
+  SPLIT_SELECTOR_LIST_CACHE.set(key, parts);
+  return parts;
 }
 
 function parseAttribute(inner) {
@@ -1814,10 +1827,19 @@ function clearRuleCandidateCache(node) {
   if (node) RULE_CANDIDATE_CACHE.delete(node);
 }
 
+let ACTIVE_RULE_POS_STAMP = new Int32Array(0);
+const ACTIVE_RULE_POS_MAP = new Map();
+const ACTIVE_RULE_POS_SCRATCH = [];
+const ACTIVE_RULE_POS_STATE = { count: 0 };
+let candidateRuleStamp = 0;
 function refreshActiveRuleIndex() {
   ACTIVE_RULES_VERSION += 1;
+  // 时间戳数组与 ACTIVE_RULES 版本严格同步重建并清零计数（绝不跨代次复用旧下标）
+  ACTIVE_RULE_POS_STAMP = new Int32Array(ACTIVE_RULES.length);
+  ACTIVE_RULE_POS_MAP.clear();
+  candidateRuleStamp = 0;
   const index = { universal: [], byId: new Map(), byClass: new Map(), byTag: new Map() };
-  ACTIVE_RULES.forEach((rule, position) => { if (rule) ACTIVE_RULE_POSITIONS.set(rule, position); });
+  ACTIVE_RULES.forEach((rule, position) => { if (rule) { ACTIVE_RULE_POSITIONS.set(rule, position); ACTIVE_RULE_POS_MAP.set(rule, position); } });
   for (const rule of ACTIVE_RULES) {
     if (!rule) continue;
     const parts = splitSelectorList(String(rule.selector ?? ""))
@@ -1854,7 +1876,7 @@ function pushUniqueCandidateRules(list, seen, out) {
     if (!seen.has(rule)) { seen.add(rule); out.push(rule); }
   }
 }
-function candidateRulesForNode(node) {
+function candidateRulesForNodeBaseline(node) {
   const tag = String(node.tagName || "").toLowerCase();
   const id = node.id || "";
   const classSize = node._classes ? node._classes.size : 0;
@@ -1873,6 +1895,77 @@ function candidateRulesForNode(node) {
   }
   if (tag) pushUniqueCandidateRules(index.byTag.get(tag), seen, out);
   if (out.length > 1) out.sort((a, b) => (ACTIVE_RULE_POSITIONS.get(a) ?? 0) - (ACTIVE_RULE_POSITIONS.get(b) ?? 0));
+  RULE_CANDIDATE_CACHE.set(node, { version: ACTIVE_RULES_VERSION, id, tag, classSize, rules: out });
+  return out;
+}
+// 模块级非重入同步收集辅助：把桶内规则 position 去重追加进预分配 scratch（无闭包/临时数组分配）
+function appendBucketPositionsToScratch(list, stamp, stampArr) {
+  if (!list) return true;
+  let n = ACTIVE_RULE_POS_STATE.count;
+  const posMap = ACTIVE_RULE_POS_MAP;
+  for (let i = 0; i < list.length; i += 1) {
+    const rule = list[i];
+    const pos = rule ? posMap.get(rule) : undefined;
+    if (typeof pos !== "number" || pos < 0 || pos >= stampArr.length || ACTIVE_RULES[pos] !== rule) {
+      ACTIVE_RULE_POS_STATE.count = n;
+      return false;
+    }
+    if (stampArr[pos] !== stamp) {
+      stampArr[pos] = stamp;
+      ACTIVE_RULE_POS_SCRATCH[n] = pos;
+      n += 1;
+    }
+  }
+  ACTIVE_RULE_POS_STATE.count = n;
+  return true;
+}
+
+// CASC-1 候选合并快路径（默认开，__typoraDisableCascadeRuleFastpath=true 强制走上方基线）：
+// 去重后的 position 为互不相同的整数（每个数组下标只写一次），故整数升序排序即与基线 (posA-posB) 比较器逐元素同序、零平局歧义。
+export function candidateRulesForNode(node) {
+  if (globalThis.__typoraDisableCascadeRuleFastpath === true) return candidateRulesForNodeBaseline(node);
+  const tag = String(node.tagName || "").toLowerCase();
+  const id = node.id || "";
+  const classSize = node._classes ? node._classes.size : 0;
+  const cached = RULE_CANDIDATE_CACHE.get(node);
+  if (cached && cached.version === ACTIVE_RULES_VERSION && cached.id === id
+    && cached.tag === tag && cached.classSize === classSize) {
+    return cached.rules;
+  }
+  const index = ACTIVE_RULE_INDEX;
+  let stampArr = ACTIVE_RULE_POS_STAMP;
+  if (stampArr.length < ACTIVE_RULES.length) {
+    stampArr = new Int32Array(ACTIVE_RULES.length);
+    ACTIVE_RULE_POS_STAMP = stampArr;
+    candidateRuleStamp = 0;
+  }
+  candidateRuleStamp += 1;
+  if (candidateRuleStamp >= 0x3fffffff) { stampArr.fill(0); candidateRuleStamp = 1; }
+  const stamp = candidateRuleStamp;
+  ACTIVE_RULE_POS_STATE.count = 0;
+
+  const okUniversal = appendBucketPositionsToScratch(index.universal, stamp, stampArr);
+  const okId = okUniversal && !(node.id && !appendBucketPositionsToScratch(index.byId.get(node.id), stamp, stampArr));
+  let okClasses = okId;
+  if (okClasses && node._classes && node._classes.size) {
+    for (const name of node._classes) {
+      if (!appendBucketPositionsToScratch(index.byClass.get(name), stamp, stampArr)) { okClasses = false; break; }
+    }
+  }
+  const okTag = okClasses && !(tag && !appendBucketPositionsToScratch(index.byTag.get(tag), stamp, stampArr));
+  if (!okTag) return candidateRulesForNodeBaseline(node);
+
+  const n = ACTIVE_RULE_POS_STATE.count;
+  const buf = ACTIVE_RULE_POS_SCRATCH;
+  // 原地插入排序整数 position：候选通常数十条以内，零排序临时分配
+  for (let i = 1; i < n; i += 1) {
+    const v = buf[i];
+    let j = i - 1;
+    while (j >= 0 && buf[j] > v) { buf[j + 1] = buf[j]; j -= 1; }
+    buf[j + 1] = v;
+  }
+  const out = new Array(n);
+  for (let k = 0; k < n; k += 1) out[k] = ACTIVE_RULES[buf[k]];
   RULE_CANDIDATE_CACHE.set(node, { version: ACTIVE_RULES_VERSION, id, tag, classSize, rules: out });
   return out;
 }
@@ -3421,6 +3514,23 @@ function sameComputedStyle(next, prev) {
   return true;
 }
 
+// CASC-1：规则静态 style 元信息位掩码缓存（bit0=含 var( 或宽关键字；bit1=含 border/边框边简写触发键）。
+// 位只增不减，两位皆 1 时可提前 break；调用点严格限定 rules===ACTIVE_RULES 的 rule.style，绝不缓存 inline style。
+const STATIC_RULE_STYLE_META = new WeakMap();
+function staticRuleStyleMetaOf(source) {
+  let m = STATIC_RULE_STYLE_META.get(source);
+  if (m !== undefined) return m;
+  m = 0;
+  for (const key of Object.keys(source)) {
+    const value = source[key];
+    if (key === 'border' || RUNTIME_BORDER_SIDES[key]) m |= 2;
+    if (typeof value === 'string' && (value.includes('var(') || isCssWideKeywordValue(value))) m |= 1;
+    if (m === 3) break;
+  }
+  STATIC_RULE_STYLE_META.set(source, m);
+  return m;
+}
+
 function resolveComputedStyleBase(node, rules = [], variables = {}) {
   const computed = { ...INITIAL_STYLE };
   const parent = node.parentElement;
@@ -3476,8 +3586,22 @@ function resolveComputedStyleBase(node, rules = [], variables = {}) {
   let computedHasVar = false;
   let computedHasWideKeyword = false;
   const vars = elementVars || EMPTY_STYLE_VARS;
-  const applyEntries = (source, trackImportant = false, skipKeys = null) => {
+  // 仅对 ACTIVE_RULES 规则条目的静态 style 对象启用粗筛缓存；inline/baseStyle/uaStyle/自定义 rules 一律传 false 走原路径
+  const cascadeFastStatic = globalThis.__typoraDisableCascadeRuleFastpath !== true && rules === ACTIVE_RULES;
+  const applyEntries = (source, trackImportant = false, skipKeys = null, staticRuleStyle = false) => {
     if (!source) return;
+    if (staticRuleStyle && globalThis.__typoraDisableCascadeRuleFastpath !== true) {
+      const meta = staticRuleStyleMetaOf(source);
+      // meta===0 保证该 style 所有字符串值均无 var( 且非 CSS 宽关键字，且无任何 border/边框边简写键触发：纯赋值与原循环逐字节等价
+      if (meta === 0) {
+        for (const key of Object.keys(source)) {
+          if (skipKeys !== null && skipKeys.has(key)) continue;
+          computed[key] = source[key];
+          if (trackImportant) addImportant(key);
+        }
+        return;
+      }
+    }
     for (const key of Object.keys(source)) {
       if (skipKeys !== null && skipKeys.has(key)) continue;
       const value = source[key];
@@ -3514,7 +3638,7 @@ function resolveComputedStyleBase(node, rules = [], variables = {}) {
   for (const rule of matched) {
     if (rule.important) continue;
     if (rule.style && Object.prototype.hasOwnProperty.call(rule.style, 'color')) hasColorDeclaration = true;
-    applyEntries(rule.style);
+    applyEntries(rule.style, false, null, cascadeFastStatic);
   }
   if (node.baseStyle) {
     if (Object.prototype.hasOwnProperty.call(node.baseStyle, 'color')) hasColorDeclaration = true;
@@ -3525,7 +3649,7 @@ function resolveComputedStyleBase(node, rules = [], variables = {}) {
   for (const rule of matched) {
     if (!rule.important) continue;
     if (rule.style && Object.prototype.hasOwnProperty.call(rule.style, 'color')) hasColorDeclaration = true;
-    applyEntries(rule.style, true);
+    applyEntries(rule.style, true, null, cascadeFastStatic);
   }
   if (important) for (const key in inline) important.delete(key);
 
