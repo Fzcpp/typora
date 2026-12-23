@@ -192,3 +192,70 @@ test('N1/N2 Auto 列收缩边界：显式 Fixed 列不被收缩、容器宽 auto
   applyBoxes(body2, resp2);
   assert.ok(body2.children[0].children[0].layout.w >= 250 - 0.5, `未超宽 Auto 列不得负向收缩，实际 ${body2.children[0].children[0].layout.w}`);
 });
+
+
+// ---- #212 Grid 行向 Auto 负向收缩（Chrome 最小夹具实测规则）回归 ----
+const r212Child = (innerHs, minH, flexCol = false) => n12Node('div', {
+  ...(flexCol ? { display: 'flex', flexDirection: 'column', justifyContent: 'center' } : {}),
+  ...(minH !== undefined ? { minHeight: minH } : {})
+}, innerHs.map((h) => n12Node('div', { height: h + 'px', ...(flexCol ? { flexShrink: 0 } : {}) })));
+
+function r212Run({ h, rowsT, kids, gap = '10px', w = '300px', extraGrid = {} }) {
+  const gStyle = { display: 'grid', width: w, rowGap: gap, gridTemplateRows: rowsT, ...extraGrid };
+  if (h !== null) gStyle.height = h;
+  const body = n12Node('body', { margin: '0px', width: '500px', height: '900px' }, [n12Node('div', gStyle, kids)]);
+  const resp = kernel.layout(buildRequest(body, { width: 500, height: 900 }));
+  applyBoxes(body, resp);
+  const g = body.children[0];
+  return { containerH: g.layout.h, boxes: kids.map((k) => k.layout), trackHs: kids.map((k) => k.layout.h) };
+}
+
+test('#212 行向 Auto 水填充：两 min-height:0 auto 行不等内容在定高容器内收缩为相等轨道且总轨道+gap=容器高，minmax min 不被侵吞', () => {
+  // Chrome V1：min-height:0、内容 300/250、容器 400、gap 10 → 195/195（非按超额比例）
+  const r1 = r212Run({ h: '400px', rowsT: 'auto auto', kids: [r212Child([300], '0px'), r212Child([250], '0px')] });
+  assert.ok(Math.abs(r1.trackHs[0] - 195) < 0.5 && Math.abs(r1.trackHs[1] - 195) < 0.5, 'V1 应均分 195/195，实际 ' + r1.trackHs.join(','));
+  assert.ok(Math.abs(r1.trackHs[0] + r1.trackHs[1] + 10 - r1.containerH) < 0.5, '总轨道+gap 恰好装满容器高');
+
+  // Chrome V2 上限饱和重分配：内容 300/100、budget 380 → 280/100（小 cap 先到顶，余量全给大 cap）
+  const r2 = r212Run({ h: '390px', rowsT: 'auto auto', kids: [r212Child([300], '0px'), r212Child([100], '0px')] });
+  assert.ok(Math.abs(r2.trackHs[0] - 280) < 0.5 && Math.abs(r2.trackHs[1] - 100) < 0.5, 'V2 应得 280/100，实际 ' + r2.trackHs.join(','));
+
+  // Boxhead 形态：minmax(9rem,1fr) auto auto + min-height:0 flex 列项，容器内容高 608.5、root 13.504 → min 9rem 不被侵吞、两 auto 行相等
+  const body = n12Node('body', { margin: '0px', fontSize: '13.504px', width: '390px', height: '844px' }, [
+    n12Node('div', { display: 'grid', width: '390px', height: '608.5px', boxSizing: 'content-box', fontSize: '13.504px', rowGap: '12.153px', gridTemplateRows: 'minmax(121.536px, 1fr) auto auto' }, [
+      n12Node('div', {}),
+      r212Child([180, 120.89], '0px', true),
+      r212Child([150, 99.51], '0px', true)
+    ])
+  ]);
+  const resp = kernel.layout(buildRequest(body, { width: 390, height: 844 }));
+  applyBoxes(body, resp);
+  const lob = body.children[0];
+  const hs = lob.children.map((k) => k.layout.h);
+  assert.ok(hs[0] >= 9 * 13.504 - 0.5, 'minmax 9rem 下限不被侵吞，实际 row0=' + hs[0]);
+  assert.ok(Math.abs(hs[1] - hs[2]) < 0.5, '两 auto 行应相等，实际 ' + hs[1] + ' vs ' + hs[2]);
+  assert.ok(Math.abs(hs[1] - 231.329) < 1.0, '两 auto 行应接近 Chrome 231.328，实际 ' + hs[1]);
+  assert.ok(Math.abs(hs[0] + hs[1] + hs[2] + 2 * 12.153 - 608.5) < 1.0, '轨道+gap 应装满内容盒高');
+});
+
+test('#212 min-height 下限不破、自动 min-height:auto 下限保持、Fixed 行不被收缩、非定高容器不收缩、容器加高恢复', () => {
+  // Chrome M3：显式 min-height 140/180 为下限，从下限等量 +35 → 175/215
+  const rMin = r212Run({ h: '400px', rowsT: 'auto auto', kids: [r212Child([300], '140px'), r212Child([250], '180px')] });
+  assert.ok(Math.abs(rMin.trackHs[0] - 175) < 0.5 && Math.abs(rMin.trackHs[1] - 215) < 0.5, 'M3 下限水填充应 175/215，实际 ' + rMin.trackHs.join(','));
+
+  // Chrome M1：普通块 auto min-height 下限为内容高 300/250，总和超预算时保持下限不跌破
+  const rFloor = r212Run({ h: '400px', rowsT: 'auto auto', kids: [r212Child([300]), r212Child([250])] });
+  assert.ok(Math.abs(rFloor.trackHs[0] - 300) < 0.5 && Math.abs(rFloor.trackHs[1] - 250) < 0.5, 'M1 下限不破应保持 300/250，实际 ' + rFloor.trackHs.join(','));
+
+  // 非定高容器（height:auto）不触发收缩
+  const rAuto = r212Run({ h: null, rowsT: 'auto auto', kids: [r212Child([300], '0px'), r212Child([250], '0px')] });
+  assert.ok(rAuto.trackHs[0] >= 300 - 0.5 && rAuto.trackHs[1] >= 250 - 0.5, 'height:auto 非定高容器不收缩');
+
+  // Fixed 行不被收缩
+  const rFixed = r212Run({ h: '400px', rowsT: '200px auto auto', kids: [r212Child([200]), r212Child([250], '0px'), r212Child([250], '0px')] });
+  assert.ok(Math.abs(rFixed.trackHs[0] - 200) < 0.5, 'Fixed 行 200px 必须保持');
+
+  // 容器加高无溢出时恢复自然内容高度（不被收缩）
+  const rTall = r212Run({ h: '900px', rowsT: 'auto auto', kids: [r212Child([300], '0px'), r212Child([250], '0px')] });
+  assert.ok(rTall.trackHs[0] >= 300 - 0.5 && rTall.trackHs[1] >= 250 - 0.5, '容器加高恢复自然行高');
+});

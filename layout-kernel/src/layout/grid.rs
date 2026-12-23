@@ -1160,6 +1160,104 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
 
+        // #212：行向 Auto 负向收缩（对齐 Chrome 实测 CSS Grid §12.4 水填充规则）。
+        // 仅在定高内容盒 ch > 0 且总轨道 + gap 超出 ch 时触发：从各 Auto 行 base 下限（显式 min-height
+        // 或 auto-min 内容最小高）向各自 growth limit（当前 max-content 行高）做等增量水填充；
+        // 下限之和已超预算时保持在下限（与 Chrome M1/M2 一致），Fixed 与 Fr/MinMaxFr 下限不侵吞。
+        let mut row_auto_water_shrunk: Vec<usize> = Vec::new();
+        if ch > 0.0 {
+            let gaps_for_auto = row_gap * (row_count as f32 - 1.0).max(0.0);
+            let used_h_before_auto = row_sizes.iter().take(row_count).sum::<f32>() + gaps_for_auto;
+            if used_h_before_auto > ch + 0.01 {
+                let auto_rows: Vec<usize> = rows.iter().enumerate()
+                    .filter(|(r, spec)| *r < row_count && matches!(spec, TrackSpec::Auto))
+                    .map(|(r, _)| r)
+                    .collect();
+                if !auto_rows.is_empty() {
+                    let mut non_auto_h = 0.0f32;
+                    for (r, spec) in rows.iter().take(row_count).enumerate() {
+                        if !matches!(spec, TrackSpec::Auto) { non_auto_h += row_sizes.get(r).copied().unwrap_or(0.0); }
+                    }
+                    let auto_budget = (ch - non_auto_h - gaps_for_auto).max(0.0);
+                    let n_auto = auto_rows.len();
+                    let mut bases = vec![0.0f32; n_auto];
+                    let mut caps = vec![0.0f32; n_auto];
+                    for (i, &r) in auto_rows.iter().enumerate() {
+                        let cur = row_sizes[r];
+                        caps[i] = cur;
+                        let mut floor = 0.0f32;
+                        for cell in &cells {
+                            if cell.row != r || cell.row_span > 1 { continue; }
+                            if cell.index == ANON {
+                                floor = floor.max(if crate::layout::WASM_BODY6_FAST { self.line_height_of_for_style(index, style_value, font_size) } else { self.line_height_of(index, font_size) });
+                                continue;
+                            }
+                            let kid_style = self.style_of(cell.index);
+                            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(cell.index, font_size) };
+                            let chrome_v = self.padding_edges(cell.index, &kid_style, cw, kid_font).vertical()
+                                + self.border_edges(cell.index, &kid_style, cw, kid_font).vertical();
+                            let col_w = column_sizes.get(cell.col).copied().unwrap_or(cw).max(0.0);
+                            let min_h_raw = if crate::layout::WASM_BODY6_FAST { kid_style.min_height_len(ch, kid_font) } else { self.length_key(cell.index, "minHeight", ch, kid_font) };
+                            let item_floor = match min_h_raw {
+                                Some(px) => {
+                                    if kid_style.is_border_box() { px.max(chrome_v) } else { px.max(0.0) + chrome_v }
+                                }
+                                None => {
+                                    let auto_c = if kid_style.overflow_visible_axis(false) {
+                                        self.min_content_height(cell.index, col_w, ch, kid_font, None)
+                                    } else { 0.0 };
+                                    let h_opt = if crate::layout::WASM_BODY6_FAST { kid_style.height_len(ch, kid_font) } else { self.length_key(cell.index, "height", ch, kid_font) };
+                                    let h_c = h_opt.map(|h| if kid_style.is_border_box() { (h - chrome_v).max(0.0) } else { h }).unwrap_or(0.0);
+                                    auto_c.max(h_c) + chrome_v
+                                }
+                            };
+                            floor = floor.max(item_floor);
+                        }
+                        bases[i] = floor.min(cur);
+                    }
+                    let sum_base: f32 = bases.iter().sum();
+                    let sum_cap: f32 = caps.iter().sum();
+                    if auto_budget < sum_cap - 0.01 && auto_budget >= sum_base - 0.01 && sum_cap > sum_base + 0.01 {
+                        let mut target = bases.clone();
+                        let mut active = vec![true; n_auto];
+                        let mut active_count = n_auto;
+                        for i in 0..n_auto {
+                            if target[i] >= caps[i] - 0.0001 { active[i] = false; active_count -= 1; }
+                        }
+                        let mut remaining = (auto_budget - sum_base).max(0.0);
+                        for _ in 0..(2 * n_auto + 2) {
+                            if active_count == 0 || remaining <= 0.0001 { break; }
+                            let share = remaining / active_count as f32;
+                            let mut saturated_this = false;
+                            for i in 0..n_auto {
+                                if !active[i] { continue; }
+                                if target[i] + share > caps[i] - 0.0001 {
+                                    let room = (caps[i] - target[i]).max(0.0);
+                                    target[i] = caps[i];
+                                    remaining = (remaining - room).max(0.0);
+                                    active[i] = false;
+                                    active_count -= 1;
+                                    saturated_this = true;
+                                }
+                            }
+                            if !saturated_this {
+                                for i in 0..n_auto {
+                                    if active[i] { target[i] += share; }
+                                }
+                                remaining = 0.0;
+                            }
+                        }
+                        for (i, &r) in auto_rows.iter().enumerate() {
+                            if target[i] < row_sizes[r] - 0.01 {
+                                row_sizes[r] = target[i];
+                                row_auto_water_shrunk.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 剩余空间分配：`align-content` / `justify-content`。
         //
         // 默认值 normal 在 grid 里等价 stretch：**auto 轨道**吃掉剩余空间。少这一步，
@@ -1202,6 +1300,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // 跨行项同样跳过：它的 rect[3] 是自己的高，拿来抬单行最小值会把均摊结果作废。
             if cell.row_span > 1 { continue; }
             if !rows.get(cell.row).map(|spec| matches!(spec, TrackSpec::Auto)).unwrap_or(false) { continue; }
+            // #212：本次按水填充有意收缩的行不因子项自然内容高大于轨道而再抬回去（Chrome 允许子项在收缩轨道内居中双向溢出）。
+            if !row_auto_water_shrunk.is_empty() && row_auto_water_shrunk.contains(&cell.row) { continue; }
             let used = match self.out.get(cell.index).and_then(|slot| slot.as_ref()) {
                 Some(entry) => {
                     let kid_style = self.style_of(cell.index);
