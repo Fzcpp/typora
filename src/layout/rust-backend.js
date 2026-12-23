@@ -449,6 +449,25 @@ export function normalizeRequestViewport(viewport) {
   return { width: source.width, height: source.height, dpr };
 }
 
+// P-ENTRY 第 3 项：单遍原地删除 detachedTop 子树对应的 live/sigCache 键（ES Map 迭代中 delete 当前项规范安全）。
+export function removeDetachedLiveEntries(live, sigCache, rootNodes) {
+  if (!live || !Array.isArray(rootNodes) || !rootNodes.length) return;
+  const detachedSet = rootNodes.length === 1 ? new Set([rootNodes[0]]) : new Set(rootNodes);
+  for (const [key, node] of live) {
+    let cursor = node || null;
+    let guard = 0;
+    let found = false;
+    while (cursor && guard++ < 100000) {
+      if (detachedSet.has(cursor)) { found = true; break; }
+      cursor = cursor.parentElement || null;
+    }
+    if (found) {
+      live.delete(key);
+      if (sigCache) sigCache.delete(key);
+    }
+  }
+}
+
 export function buildRequest(root, viewport, options = {}) {
   viewport = normalizeRequestViewport(viewport);
   const measure = options.measure || (() => null);
@@ -483,6 +502,9 @@ export function buildRequest(root, viewport, options = {}) {
   const fullHiddenWalk = options.fullHiddenWalk === true;
   const shallowRequest = options.shallow === true;
   const skipShallowDescend = options.skipShallowDescend === true;
+  const prepFast = globalThis.__typoraDisableLayoutPrepFastpath !== true;
+  // shallowRequest 时不递归 walk，childPaths 从不被读取：快路径跳过 Map 分配与写入；off 保持原逻辑。
+  const trackChildPaths = prepFast ? !shallowRequest : true;
   const nodeKeyFn = typeof options.nodeKey === 'function' ? options.nodeKey : null;
   const rootParentKey = options.rootParentKey != null ? options.rootParentKey : null;
   const rootOrderIndex = options.rootOrderIndex != null && Number.isFinite(Number(options.rootOrderIndex)) ? Number(options.rootOrderIndex) : 0;
@@ -706,7 +728,7 @@ export function buildRequest(root, viewport, options = {}) {
       const inline = [];
       const texts = [];
       const counters = new Map();
-      childPaths = new Map();
+      if (trackChildPaths) childPaths = new Map();
       let elementOrder = 0;
       let textOffset = 0;
       const deferredTextItems = [];
@@ -732,7 +754,7 @@ export function buildRequest(root, viewport, options = {}) {
         if (child.pseudo) {
           const pseudoPath = path + '::' + child.pseudo;
           const pseudoKey = stableKeys ? keyForNode(child, pseudoPath) : pseudoPath;
-          childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
+          if (trackChildPaths) childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
           inline.push({ type: 'element', path: pseudoKey });
           continue;
         }
@@ -740,7 +762,7 @@ export function buildRequest(root, viewport, options = {}) {
         counters.set(tag, index);
         const childPath = path + '/' + tag + '[' + index + ']';
         const childKey = stableKeys ? keyForNode(child, childPath) : childPath;
-        childPaths.set(child, [childPath, elementOrder++, childKey]);
+        if (trackChildPaths) childPaths.set(child, [childPath, elementOrder++, childKey]);
         inline.push({ type: 'element', path: childKey });
       }
       entry.text = texts.join('');
@@ -847,7 +869,7 @@ export function buildRequest(root, viewport, options = {}) {
     const inline = [];
     const texts = [];
     const counters = new Map();
-    childPaths = new Map();
+    if (trackChildPaths) childPaths = new Map();
     let elementOrder = 0;
     // 文本段在 node.text 里的起点：各文本节点按顺序拼，偏移也按顺序累加。
     let textOffset = 0;
@@ -908,7 +930,7 @@ export function buildRequest(root, viewport, options = {}) {
       if (child.pseudo) {
         const pseudoPath = path + '::' + child.pseudo;
         const pseudoKey = stableKeys ? keyForNode(child, pseudoPath) : pseudoPath;
-        childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
+        if (trackChildPaths) childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
         inline.push({ type: 'element', path: pseudoKey });
         continue;
       }
@@ -916,7 +938,7 @@ export function buildRequest(root, viewport, options = {}) {
       counters.set(tag, index);
       const childPath = path + '/' + tag + '[' + index + ']';
       const childKey = stableKeys ? keyForNode(child, childPath) : childPath;
-      childPaths.set(child, [childPath, elementOrder++, childKey]);
+      if (trackChildPaths) childPaths.set(child, [childPath, elementOrder++, childKey]);
       inline.push({ type: 'element', path: childKey });
     }
     entry.text = texts.join('');
@@ -2016,6 +2038,7 @@ export function createRustBackend(options = {}) {
 
           const textBatchActive = () => !!textBatchScheduler && globalThis.__typoraDisableTextBatch !== true;
           const runObserverPass = (checkContainers, allowInitialFull) => {
+            const prepFast = globalThis.__typoraDisableLayoutPrepFastpath !== true;
             const passStarted = trace ? performance.now() : 0;
             const batch = observer.takeInvalidations(root);
             const records = batch && batch.records ? batch.records : (Array.isArray(batch) ? batch : []);
@@ -2311,7 +2334,8 @@ export function createRustBackend(options = {}) {
             syncLiveEntries(entries);
             applyBoxes(root, response, { nodeByKey: obs.live });
             const applied = trace ? performance.now() : 0;
-            removeLiveSubtrees(detachedTop);
+            if (prepFast) removeDetachedLiveEntries(obs.live, obs.sigCache, detachedTop);
+            else removeLiveSubtrees(detachedTop);
             obs.lastViewport = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
             const container = runAfterLayout(checkContainers);
             pushTrace({

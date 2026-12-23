@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createFakeTextDom, FAKE_TEXT_BASE_STYLE } from './helpers/fake-text-dom.mjs';
 import { createTextMeasure } from '../src/text/measure.js';
 import { resetMeasureSurface } from '../src/text/measure-surface.js';
-import { buildRequest, createRustBackend, applyBoxes } from '../src/layout/rust-backend.js';
+import { buildRequest, createRustBackend, applyBoxes, removeDetachedLiveEntries } from '../src/layout/rust-backend.js';
 import { createTextBatchScheduler } from '../src/layout/text-batch.js';
 import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from '../src/layout/text-registry.js';
 import { createWasmKernel } from '../src/layout/wasm-kernel.js';
@@ -1757,5 +1757,194 @@ test('CSM-1-e TextBatch 全链路：开启值级共享后 innerHTML 新样式引
     }
   } finally {
     clearCsmMemo();
+  }
+});
+
+
+// ---------------- P-ENTRY 四项快路径 ON/OFF 严格等价测试（__typoraDisableLayoutPrepFastpath） ----------------
+
+function withPrepFast(on, fn) {
+  const prev = globalThis.__typoraDisableLayoutPrepFastpath;
+  try {
+    if (on === undefined) delete globalThis.__typoraDisableLayoutPrepFastpath;
+    else globalThis.__typoraDisableLayoutPrepFastpath = on;
+    return fn();
+  } finally {
+    if (prev === undefined) delete globalThis.__typoraDisableLayoutPrepFastpath;
+    else globalThis.__typoraDisableLayoutPrepFastpath = prev;
+  }
+}
+
+afterEach(() => {
+  delete globalThis.__typoraDisableLayoutPrepFastpath;
+});
+
+test('P-ENTRY-2 styleCompactKeyOf 快路径与 OFF 原路径在 6000+ 对抗样式对象上逐字符全等', () => {
+  let seed = 0xC0FFEE11;
+  const rnd = () => { seed = (seed + 0x6D2B79F5) >>> 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const keys = ['color', 'a"b', 'c\\d', 'emoji😀', '独\uD800', '\u2028\u2029', '控制\n\t\r\u0000', 'z-index', '0', ''];
+  const vals = [
+    null, undefined, true, false, 0, -0, 1.23456789, -42, NaN, Infinity, -Infinity,
+    '', 'plain', 'a"b\\c\n😀', '1:2,3', [1, 'x', null], { a: 1, b: 'q"uote' }, [], 10n,
+  ];
+  const explicit = [
+    { color: 'red', width: undefined }, { 'a"b': 'c\\d', '': 'emoji😀\uD800' },
+    { n: -0 }, { n: 0 }, { n: NaN }, { n: Infinity }, { a: undefined, b: null }, {}, null, undefined, 123, 'abc',
+  ];
+  for (const obj of explicit) {
+    assert.equal(withPrepFast(true, () => styleCompactKeyOf(obj)), withPrepFast(undefined, () => styleCompactKeyOf(obj)));
+  }
+  let checked = 0;
+  for (let i = 0; i < 6000; i += 1) {
+    const o = {};
+    const count = Math.floor(rnd() * 8);
+    for (let j = 0; j < count; j += 1) {
+      const k = keys[Math.floor(rnd() * keys.length)] + (rnd() < 0.2 ? String(i % 13) : '');
+      const v = vals[Math.floor(rnd() * vals.length)];
+      o[k] = v;
+    }
+    if (i % 97 === 0) o.cyclic = o; // JSON.stringify 抛循环引用异常 → catch String 分支
+    const offKey = withPrepFast(true, () => styleCompactKeyOf(o));
+    const onKey = withPrepFast(undefined, () => styleCompactKeyOf(o));
+    assert.equal(onKey, offKey, 'styleCompactKeyOf 逐字节不等 i=' + i);
+    checked += 1;
+  }
+  assert.ok(checked >= 5000);
+});
+
+test('P-ENTRY-1 text-batch sid 短键去重 ON/OFF 分组/顺序/entry.key/needs 合并与 finalize metrics 全等（含同 styleKey 不同 fontKey）', () => {
+  const makeRun = () => {
+    const makeStyle = (size, tag, hue) => {
+      const s = { ...FAKE_TEXT_BASE_STYLE, fontSize: size + 'px', color: 'rgb(' + hue + ', 20, 30)' };
+      Object.defineProperty(s, 'fontTag', { value: tag, enumerable: false });
+      return s;
+    };
+    const styles = [];
+    for (let i = 0; i < 12; i += 1) {
+      styles.push(makeStyle(12 + (i % 4), 'f' + (i % 3), i % 5));
+      styles.push(makeStyle(12 + (i % 4), 'f_alt' + (i % 2), i % 5)); // 同 styleKey、不同 fontKey 边界
+    }
+    const byReq = new Map();
+    const measureMock = {
+      fontSignatureOf: (st) => ({ key: 'sig:' + (st.fontTag || 'none') + ':' + st.fontSize }),
+      getMetricsRev: () => 1,
+      getFontMetricsRev: () => 2,
+      beginMeasureBatch: (reqs) => { byReq.clear(); for (const r of reqs) byReq.set(r.requestId, r); return { hits: [], misses: reqs.map((r) => ({ requestId: r.requestId })) }; },
+      prefetchMeasureBatch: () => {},
+      finalizeMeasureBatch: (misses) => misses.map((m) => {
+        const r = byReq.get(m.requestId);
+        return { requestId: m.requestId, metrics: { width: r.text.length * 3 + parseFloat(r.style.fontSize), height: 20 }, advances: [(r.text.charCodeAt(0) || 7), r.text.length] };
+      }),
+    };
+    const scheduler = createTextBatchScheduler({ measure: measureMock, prepareStyle: (s) => s || {} });
+    const batch = scheduler.createBatch();
+    const canonical = [];
+    const returned = [];
+    const texts = ['AB', 'A', '', '1:2', '2:1', '😀', 'x:y'];
+    for (let i = 0; i < 500; i += 1) {
+      const st = styles[(i * 7 + (i >> 3)) % styles.length];
+      const text = texts[(i * 3) % texts.length];
+      const opts = i % 6 === 0 ? { sample: 'Hg' } : i % 6 === 1 ? { styleProbe: true } : i % 6 === 2 ? { lineHeight: 22 } : null;
+      const kind = ['both', 'metrics', 'advances'][i % 3];
+      const entry = batch.request(st, text, null, opts, kind);
+      canonical.push(entry);
+      returned.push(entry);
+    }
+    const summary = batch.finalize();
+    const uniqueCanonical = canonical.filter((e, idx) => canonical.indexOf(e) === idx);
+    return {
+      summary,
+      returnedMap: returned.map((e) => canonical.indexOf(e)),
+      canonical: uniqueCanonical.map((e) => ({
+        key: e.key, requestId: e.requestId, text: e.text, needsMetrics: e.needsMetrics, needsAdvances: e.needsAdvances,
+        options: e.options, result: e.result
+      }))
+    };
+  };
+  const offRes = withPrepFast(true, makeRun);
+  const onRes = withPrepFast(undefined, makeRun);
+  assert.deepStrictEqual(onRes.summary, offRes.summary);
+  assert.deepStrictEqual(onRes.returnedMap, offRes.returnedMap, '去重合并分组与顺序完全一致');
+  assert.deepStrictEqual(onRes.canonical, offRes.canonical, 'entry 全字段（含 entry.key 与 finalize result）完全一致');
+  assert.ok(onRes.canonical.length > 0 && onRes.canonical.length < 500, '确有去重合并发生');
+});
+
+test('P-ENTRY-4 shallowRequest 跳过 childPaths 后 deferBatch 与非 defer 两分支 entry 全字段一致', () => {
+  const measureFn = (style, text) => {
+    const t = String(text == null ? '' : text);
+    return { width: t.length * 6 + (parseFloat(style && style.fontSize) || 16), ascent: 10, descent: 3, strutAscent: 11, spaceWidth: 4, chWidth: 7 };
+  };
+  const advancesFn = (style, text) => Array.from(String(text || '')).map((c) => c.charCodeAt(0));
+  const makeTree = () => {
+    const p1 = el('span', { fontSize: '12px' }, [textNode('a"1'), el('b', { fontSize: '14px' }, [textNode('x')])]);
+    const p2 = el('span', { fontSize: '13px' }, [textNode('  ')]);
+    return el('div', { width: '200px', fontSize: '16px' }, [p1, textNode('hello'), p2]);
+  };
+  const makeBatchMeasure = () => {
+    const byReq = new Map();
+    return {
+      fontSignatureOf: (st) => ({ key: 'sig:' + (st && st.fontSize || '') }),
+      measure: measureFn,
+      advances: advancesFn,
+      getMetricsRev: () => 0,
+      beginMeasureBatch: (reqs) => { byReq.clear(); for (const r of reqs) byReq.set(r.requestId, r); return { hits: [], misses: reqs.map((r) => ({ requestId: r.requestId })) }; },
+      prefetchMeasureBatch: () => {},
+      finalizeMeasureBatch: (misses) => misses.map((m) => {
+        const r = byReq.get(m.requestId);
+        const metrics = measureFn(r.style, r.text) || { width: 1, ascent: 1, descent: 1 };
+        return { requestId: m.requestId, metrics, advances: advancesFn(r.style, r.text) };
+      })
+    };
+  };
+  for (const defer of [false, true]) {
+    for (const shallow of [true, false]) {
+      const runOnce = () => {
+        const root = makeTree();
+        const scheduler = createTextBatchScheduler({ measure: makeBatchMeasure(), prepareStyle: (s) => s || {} });
+        const batch = defer ? scheduler.createBatch() : null;
+        const opts = {
+          styleOf: (n) => n.style || {},
+          measure: measureFn,
+          advances: advancesFn,
+          shallow,
+          ...(defer ? { deferMeasures: true, textBatch: batch } : {})
+        };
+        const res = buildRequest(root, VP, opts);
+        if (batch) batch.finalize();
+        return JSON.parse(JSON.stringify(res));
+      };
+      const offOut = withPrepFast(true, runOnce);
+      const onOut = withPrepFast(undefined, runOnce);
+      assert.deepStrictEqual(onOut, offOut, 'shallow=' + shallow + ' defer=' + defer + ' buildRequest 输出全等');
+      assert.ok(onOut.nodes.length >= (shallow ? 1 : 3));
+    }
+  }
+});
+
+test('P-ENTRY-3 removeDetachedLiveEntries 单遍删除与串行基线剩余 live/sigCache 键集一致（含 sigCache=null 与重叠根）', () => {
+  const makeNode = (parentElement = null) => ({ parentElement });
+  const rootNode = makeNode(null);
+  const d1 = makeNode(rootNode), d2 = makeNode(rootNode), d3 = makeNode(rootNode);
+  const d1c = makeNode(d1), d1g = makeNode(d1c), d2c = makeNode(d2);
+  const keep1 = makeNode(rootNode), keep2 = makeNode(null);
+  const buildMaps = () => {
+    const pairs = [['k1', d1], ['k2', d1c], ['k3', d1g], ['k4', d2], ['k5', d2c], ['k6', d3], ['k7', keep1], ['k8', keep2]];
+    return { live: new Map(pairs), sig: new Map(pairs.map(([k]) => [k, 'sig-' + k])) };
+  };
+  for (const roots of [[], [d1], [d1, d1c, d2], [d2, d1]]) {
+    const off = buildMaps();
+    for (const r of roots) {
+      for (const [k, n] of [...off.live.entries()]) {
+        let c = n; while (c && c !== r) c = c.parentElement || null;
+        if (c === r) { off.live.delete(k); off.sig.delete(k); }
+      }
+    }
+    const on = buildMaps();
+    withPrepFast(undefined, () => removeDetachedLiveEntries(on.live, on.sig, roots));
+    assert.deepStrictEqual([...on.live.keys()].sort(), [...off.live.keys()].sort());
+    assert.deepStrictEqual([...on.sig.keys()].sort(), [...off.sig.keys()].sort());
+    const noSig = buildMaps().live;
+    removeDetachedLiveEntries(noSig, null, roots);
+    assert.deepStrictEqual([...noSig.keys()].sort(), [...off.live.keys()].sort());
   }
 });

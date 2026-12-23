@@ -72,8 +72,12 @@ export function createTextBatchScheduler(options = {}) {
   });
 
   function createBatch() {
+    const prepFast = globalThis.__typoraDisableLayoutPrepFastpath !== true;
     const requests = [];
     const byKey = new Map();
+    // P-ENTRY：批内 styleKey 双射整数 sid（仅作 byKey 查找短键；entry.key 保留原拼法以兼容外部断言）
+    const styleKeyIds = new Map();
+    let nextStyleId = 0;
     const applies = [];
     let finalized = false;
     let summary = null;
@@ -149,7 +153,13 @@ export function createTextBatchScheduler(options = {}) {
         ? (keyPart(fontKey) + keyPart(meta.styleKey))
         : (meta.fontStylePrefix || (keyPart(fontKey) + keyPart(meta.styleKey)));
       const dedupeKey = fontStylePrefix + keyPart(text) + keyPart(sample) + keyPart(styleProbe) + keyPart(lineHeight);
-      let entry = byKey.get(dedupeKey);
+      let lookupKey = dedupeKey;
+      if (prepFast) {
+        let sid = styleKeyIds.get(meta.styleKey);
+        if (sid === undefined) { sid = nextStyleId; nextStyleId += 1; styleKeyIds.set(meta.styleKey, sid); }
+        lookupKey = 'i' + sid + ':' + keyPart(fontKey) + keyPart(text) + keyPart(sample) + keyPart(styleProbe) + keyPart(lineHeight);
+      }
+      let entry = byKey.get(lookupKey);
       const wantsMetrics = kind !== "advances";
       const wantsAdvances = kind !== "metrics";
       if (entry) {
@@ -186,7 +196,7 @@ export function createTextBatchScheduler(options = {}) {
           });
         } catch { entry.preload = null; }
       }
-      byKey.set(dedupeKey, entry);
+      byKey.set(lookupKey, entry);
       requests.push(entry);
       return entry;
     }
