@@ -1293,6 +1293,27 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let outer_cross = line_cross - item.cross_lead - item.cross_trail - item.chrome_cross;
                 let cross_used = if flex_align_is_stretch(&item.align, item.align_kind) && item.cross_css.is_none() && !cross_auto {
                     outer_cross.max(0.0)
+                } else if !row_axis && !wrap && item.cross_css.is_none() && !cross_auto && cross_extent > 0.0 {
+                    // PM-HUD-1（#211）：列向 nowrap width:auto 非 stretch 交叉宽取 fit-content 而非纯 max-content。
+                    // fit-content = min(max-content, max(min-content, avail))，再夹显式 min-width/max-width（内容盒口径）。
+                    let natural_c = (natural[*slot] - item.cross_lead - item.cross_trail - item.chrome_cross).max(0.0);
+                    let avail_c = outer_cross.max(0.0);
+                    match item.node {
+                        Some(kid) => {
+                            let kid_style = self.style_of(kid);
+                            let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
+                            let border_box = kid_style.is_border_box();
+                            let to_cw = |px: f32| if border_box { (px - item.chrome_cross).max(0.0) } else { px.max(0.0) };
+                            let mc_c = self.min_content_width(kid, cw, kid_font);
+                            let min_w_c = (if crate::layout::WASM_BODY6_FAST { kid_style.min_width_len(cw, kid_font) } else { self.length_key(kid, "minWidth", cw, kid_font) }).map(to_cw).unwrap_or(0.0);
+                            let max_w_c = (if crate::layout::WASM_BODY6_FAST { kid_style.max_width_len(cw, kid_font) } else { self.length_key(kid, "maxWidth", cw, kid_font) }).map(to_cw);
+                            let fit_c = natural_c.min(avail_c.max(mc_c)).max(min_w_c).max(0.0);
+                            let clamped = match max_w_c { Some(mw) => fit_c.min(mw.max(0.0)), None => fit_c };
+                            // 交叉 auto margin 已排除；cross_offset 非 auto 分支用 line_cross - outer 支持 flex-end 负偏移。
+                            clamped
+                        }
+                        None => natural_c.min(avail_c),
+                    }
                 } else {
                     (natural[*slot] - item.cross_lead - item.cross_trail - item.chrome_cross).max(0.0)
                 };
