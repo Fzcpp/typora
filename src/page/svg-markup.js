@@ -100,28 +100,70 @@ export function svgIntrinsicOf(attrs = {}) {
  * width/height 改写成栅格像素（保 viewBox 由浏览器缩放）。
  * styleText 里的 currentColor 一并替换，所以注入必须在换色之前。
  */
+// <svg 开标签边界：标签名后的 \b 保证 <svg 后是非单词字符（空白、> 或 /），不会误中 <svgfoo>；同时跳过引号值里的 >。
+const SVG_OPEN_TAG_RE = /<svg\b(?:[^>"']|"[^"]*"|'[^']*')*>/i;
+
+// 完整「属性名 [= 值]」记号：引号内值随整个记号一次消费，不会在引号内二次匹配属性名。
+const SVG_ATTR_TOKEN_RE = /([A-Za-z_:][A-Za-z0-9:._-]*)(\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+))?/g;
+
+/**
+ * 改写根 <svg> 开标签内部的裸 width/height 与 xmlns。
+ * 只认完整属性名（token 的 name 精确等于 width/height/xmlns，忽略大小写）：
+ *  - stroke-width 等带连字符前缀的属性名绝不会被当成 width；
+ *  - data-note="width=9" 这类引号属性值里的字符串也不会被误改；
+ *  - 有裸属性时原位替换其值（保持原有属性顺序），没有时在根开标签末尾补属性；
+ *  - 自闭合 <svg .../> 保持自闭合，且只处理根开标签、不动子图形的 width/height。
+ */
+function rewriteSvgRootOpenTag(whole, w, h) {
+  let body = whole.slice(4, -1); // 去掉 "<svg" 与末尾 ">"
+  let selfClose = false;
+  if (/\/\s*$/.test(body)) {
+    selfClose = true;
+    body = body.replace(/\/\s*$/, "");
+  }
+  let hasXmlns = false;
+  let widthDone = false;
+  let heightDone = false;
+  const edits = [];
+  SVG_ATTR_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = SVG_ATTR_TOKEN_RE.exec(body)) !== null) {
+    const lower = m[1].toLowerCase();
+    const start = m.index;
+    const end = start + m[0].length;
+    if (lower === "xmlns") {
+      hasXmlns = true;
+    } else if (lower === "width" && !widthDone) {
+      widthDone = true;
+      edits.push({ start, end, text: 'width="' + w + '"' });
+    } else if (lower === "height" && !heightDone) {
+      heightDone = true;
+      edits.push({ start, end, text: 'height="' + h + '"' });
+    }
+  }
+  // 倒序拼接原位替换，前面的下标不受后续长度变化影响
+  for (let i = edits.length - 1; i >= 0; i -= 1) {
+    const e = edits[i];
+    body = body.slice(0, e.start) + e.text + body.slice(e.end);
+  }
+  if (!hasXmlns) body += ' xmlns="http://www.w3.org/2000/svg"';
+  if (!widthDone) body += ' width="' + w + '"';
+  if (!heightDone) body += ' height="' + h + '"';
+  return "<svg" + body + (selfClose ? "/" : "") + ">";
+}
+
 export function prepareSvgMarkup(markup, { width, height, color, styleText } = {}) {
   let out = String(markup || "").trim();
   if (!out) return "";
   if (styleText) {
     const css = String(styleText).replace(/</g, "");
-    if (css) out = out.replace(/<svg\b[^>]*>/i, (whole) => whole + "<style>" + css + "</style>");
+    if (css) out = out.replace(SVG_OPEN_TAG_RE, (whole) => whole + "<style>" + css + "</style>");
   }
   const ink = color && !/^currentcolor$/i.test(String(color).trim()) ? String(color) : "#000";
   out = out.replace(/currentcolor/gi, ink);
   const w = Math.max(1, Math.round(Number(width) || 0) || 300);
   const h = Math.max(1, Math.round(Number(height) || 0) || 150);
-  out = out.replace(/<svg\b([^>]*)>/i, (whole, attrs) => {
-    let a = attrs;
-    if (!/\bxmlns\s*=/.test(a)) a += ' xmlns="http://www.w3.org/2000/svg"';
-    a = /\bwidth\s*=/.test(a)
-      ? a.replace(/\bwidth\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/, 'width="' + w + '"')
-      : a + ' width="' + w + '"';
-    a = /\bheight\s*=/.test(a)
-      ? a.replace(/\bheight\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/, 'height="' + h + '"')
-      : a + ' height="' + h + '"';
-    return "<svg" + a + ">";
-  });
+  out = out.replace(SVG_OPEN_TAG_RE, (whole) => rewriteSvgRootOpenTag(whole, w, h));
   return out;
 }
 
@@ -141,7 +183,32 @@ export function svgRasterMarkup(markup, style = {}, box = [0, 0, 0, 0], rasterSc
   return doc ? { markup: doc, width, height } : null;
 }
 
-const serializeNode = (node, styleOf, isRoot) => {
+// PRESENTATION 中除 opacity（组透明度，不继承）外均为可继承的 SVG 表现属性。
+const INHERITABLE_PRESENTATION = new Set(
+  PRESENTATION.map(([, attr]) => attr).filter((attr) => attr !== "opacity")
+);
+
+const parseInlineStyle = (text) => {
+  const map = new Map();
+  if (text == null) return map;
+  for (const decl of String(text).split(";")) {
+    const idx = decl.indexOf(":");
+    if (idx < 0) continue;
+    const prop = decl.slice(0, idx).trim().toLowerCase();
+    const value = decl.slice(idx + 1).trim().replace(/\s*!important\s*$/i, "").trim();
+    if (prop && value) map.set(prop, value);
+  }
+  return map;
+};
+
+const findAttrKey = (attrs, attr) => {
+  if (attrs.has(attr)) return attr;
+  const lower = attr.toLowerCase();
+  for (const key of attrs.keys()) if (key.toLowerCase() === lower) return key;
+  return null;
+};
+
+const serializeNode = (node, styleOf, isRoot, inherited = Object.create(null)) => {
   if (!node) return "";
   const tag = tagNameOf(node);
   if (!tag || tag === "#text") {
@@ -155,21 +222,55 @@ const serializeNode = (node, styleOf, isRoot) => {
     if (key === "svg" || value == null) continue;
     attrs.set(attrNameOf(key), String(value));
   }
+  const styleKey = findAttrKey(attrs, "style");
+  const inlineStyle = parseInlineStyle(styleKey != null ? attrs.get(styleKey) : null);
+  let computed = null;
   if (!isRoot && typeof styleOf === "function") {
-    let computed = null;
     try { computed = styleOf(node); } catch { computed = null; }
-    if (computed) {
-      for (const [key, attr] of PRESENTATION) {
-        if (attrs.has(attr)) continue;
-        const value = computed[key];
-        if (value == null || value === "") continue;
+  }
+  for (const [key, attr] of PRESENTATION) {
+    // 节点自身表现属性优先，不被 computed 或继承回退覆盖（保留既有契约）。
+    if (findAttrKey(attrs, attr) != null) continue;
+    // 节点内联 style 已声明该 CSS 属性时，style 属性原样输出且优先级高于表现属性，无需重复注入。
+    if (inlineStyle.has(attr)) continue;
+    if (!isRoot) {
+      const value = computed ? computed[key] : null;
+      if (value != null && value !== "") {
+        // computed 非空：页面 CSS 明确作用于该子图形（覆盖从父级继承的表现值）。
         attrs.set(attr, String(value));
+        continue;
+      }
+      // computed 读回空串/null（兼容层对 SVG 表现属性存在空串读回）：
+      // 回退保留从祖先表现属性/内联 style 传下来的有效继承值；opacity 不继承故不在 inherited 中。
+      const fallback = inherited[attr];
+      if (INHERITABLE_PRESENTATION.has(attr) && fallback != null && fallback !== "") {
+        attrs.set(attr, String(fallback));
       }
     }
   }
+  // 传给子树的继承上下文：祖先继承值 → 本节点最终表现属性/内联 style（内联 style 优先级最高，不含 opacity）。
+  const nextInherited = Object.create(null);
+  for (const attr of INHERITABLE_PRESENTATION) {
+    if (inherited[attr] != null && inherited[attr] !== "") nextInherited[attr] = inherited[attr];
+  }
+  for (const [, attr] of PRESENTATION) {
+    if (!INHERITABLE_PRESENTATION.has(attr)) continue;
+    const inlineVal = inlineStyle.get(attr);
+    if (inlineVal != null && inlineVal !== "") {
+      nextInherited[attr] = inlineVal;
+      continue;
+    }
+    const k = findAttrKey(attrs, attr);
+    if (k != null) {
+      const v = attrs.get(k);
+      if (v != null && v !== "") nextInherited[attr] = String(v);
+    }
+  }
   const attrText = [...attrs.entries()].map(([k, v]) => " " + k + '="' + escapeAttr(v) + '"').join("");
-  const kids = (node.children && node.children.length ? node.children : node.childNodes) || [];
-  const inner = [...kids].map((kid) => serializeNode(kid, styleOf, false)).join("")
+  const kids = (node.children && node.children.length ? node.children : null)
+    || (node._children && node._children.length ? node._children : null)
+    || node.childNodes || [];
+  const inner = [...kids].map((kid) => serializeNode(kid, styleOf, false, nextInherited)).join("")
     || escapeText(node.textContent && node.children && node.children.length === 0 ? "" : "");
   return inner
     ? "<" + tag + attrText + ">" + inner + "</" + tag + ">"

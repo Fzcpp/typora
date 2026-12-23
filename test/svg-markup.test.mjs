@@ -210,3 +210,187 @@ test('PAT-23/#162：显式属性或 CSS 尺寸的 SVG 不被强制 100%；非方
   assert.ok(near(wideRect.layout.x, 6.25) && near(wideRect.layout.y, 6.25) && near(wideRect.layout.w, 37.5) && near(wideRect.layout.h, 12.5), JSON.stringify(wideRect.layout));
 });
 
+
+// 解析开标签里属性的辅助（测试内用记号解析器，只认完整属性名，避免 stroke-width 或引号内文本干扰断言）
+const attrMapOf = (openTag) => {
+  const inner = openTag.replace(/^<[a-z]+/i, '').replace(/\/?>$/, '');
+  const map = new Map();
+  const tokenRe = /([A-Za-z_:][A-Za-z0-9:._-]*)(\s*=\s*("[^"]*"|'[^']*'|[^\s"'<>]+))?/g;
+  let m;
+  while ((m = tokenRe.exec(inner)) !== null) {
+    let v = m[3];
+    if (v == null) v = '';
+    else if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    const key = m[1].toLowerCase();
+    if (!map.has(key)) map.set(key, v);
+  }
+  return map;
+};
+const openTagOf = (markup, tag = 'svg') => {
+  const re = new RegExp(String.raw`[<]` + tag + String.raw`(?:[^>"']|"[^"]*"|'[^']*')*>` , 'i');
+  const m = markup.match(re);
+  assert.ok(m, '应能找到 <' + tag + '> 开标签: ' + markup);
+  return m[0];
+};
+const attrValOf = (openTag, name) => {
+  const map = attrMapOf(openTag);
+  const key = name.toLowerCase();
+  return map.has(key) ? map.get(key) : null;
+};
+const tagFragmentOf = (markup, tag) => {
+  const re = new RegExp(String.raw`[<]` + tag + String.raw`\b(?:[^>"']|"[^"]*"|'[^']*')*(?:/>|>)`, 'i');
+  const m = markup.match(re);
+  assert.ok(m, '应能找到 <' + tag + '> 片段: ' + markup);
+  return m[0];
+};
+
+test('prepareSvgMarkup（#218）：BH.icon 只有 stroke-width 无裸 width 时只补裸尺寸，stroke-width 绝不被改成像素宽', () => {
+  const inSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>';
+  const out = prepareSvgMarkup(inSvg, { width: 34, height: 34, color: 'rgb(255, 198, 41)' });
+  const root = openTagOf(out, 'svg');
+  assert.equal(attrValOf(root, 'width'), '34', '根必须有裸 width="34"');
+  assert.equal(attrValOf(root, 'height'), '34', '根必须有裸 height="34"');
+  assert.equal(attrValOf(root, 'stroke-width'), '2', 'stroke-width 必须仍为 "2" 而不是 34');
+  assert.equal(attrValOf(root, 'stroke-linecap'), 'round');
+  assert.equal(attrValOf(root, 'stroke-linejoin'), 'round');
+  assert.equal(attrValOf(root, 'viewBox'), '0 0 24 24');
+  assert.equal(attrValOf(root, 'fill'), 'none');
+  assert.equal(attrValOf(root, 'stroke'), 'rgb(255, 198, 41)', 'currentColor 应替换为给定 color');
+  assert.match(root, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  // 子 <path> 不应被根尺寸污染出裸 width/height 属性
+  const pathTag = tagFragmentOf(out, 'path');
+  assert.equal(attrValOf(pathTag, 'width'), null, '<path> 不得继承/获得根像素 width');
+  assert.equal(attrValOf(pathTag, 'height'), null, '<path> 不得继承/获得根像素 height');
+});
+
+test('prepareSvgMarkup（#218）：已有裸 width/height（多值空格/单双引号/无引号）只改裸属性，不动引号内文本与连字符属性', () => {
+  const inSvg = '<svg\n  data-label="width=99 height=88"\n  data-xmlns="x"\n  stroke-width = 2\n  width = \'16\'\t\n  HEIGHT\t=\t24\n  viewBox="0 0 24 24"></svg>';
+  const out = prepareSvgMarkup(inSvg, { width: 40, height: 50, color: '#000' });
+  const root = openTagOf(out, 'svg');
+  assert.equal(attrValOf(root, 'width'), '40');
+  assert.equal(attrValOf(root, 'height'), '50');
+  assert.equal(attrValOf(root, 'data-label'), 'width=99 height=88', '其它属性引号值里的 width=99 文本绝不能被改');
+  assert.equal(attrValOf(root, 'data-xmlns'), 'x');
+  assert.equal(attrValOf(root, 'stroke-width'), '2', 'stroke-width=2 无引号形式也不得被改');
+  assert.match(root, /stroke-width\s*=\s*2/, 'stroke-width 原写法保留');
+  assert.equal(attrValOf(root, 'viewBox'), '0 0 24 24');
+  assert.match(root, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/, 'data-xmlns 不应阻止补真正的 xmlns');
+  // 裸 width / height 各只出现一次
+  const tokenNames = [];
+  for (const m of root.replace(/^<svg/i, '').replace(/>$/, '').matchAll(/([A-Za-z_:][A-Za-z0-9:._-]*)(\s*=\s*("[^"]*"|'[^']*'|[^\s"'<>]+))?/g)) {
+    tokenNames.push(m[1].toLowerCase());
+  }
+  assert.equal(tokenNames.filter((n) => n === 'width').length, 1, '根裸 width 属性恰好一个: ' + root);
+  assert.equal(tokenNames.filter((n) => n === 'height').length, 1, '根裸 height 属性恰好一个: ' + root);
+});
+
+test('prepareSvgMarkup（#218）：自闭合根与已有 xmlns 保序、不重复，无 xmlns 时补齐', () => {
+  const selfClosed = prepareSvgMarkup('<svg stroke-width="1.5" viewBox="0 0 24 24"/>', { width: 20, height: 22, color: '#000' });
+  assert.ok(selfClosed.startsWith('<svg') && selfClosed.includes('/>'), '自闭合根应保持自闭合: ' + selfClosed);
+  const root = openTagOf(selfClosed, 'svg');
+  assert.equal(attrValOf(root, 'width'), '20');
+  assert.equal(attrValOf(root, 'height'), '22');
+  assert.equal(attrValOf(root, 'stroke-width'), '1.5');
+  assert.equal(attrValOf(root, 'xmlns'), 'http://www.w3.org/2000/svg');
+
+  const withNs = prepareSvgMarkup('<svg xmlns="http://www.w3.org/2000/svg" width="24" stroke-width="3"><rect width="24" height="24"/></svg>', { width: 48, height: 56, color: '#000' });
+  assert.equal((withNs.match(/xmlns=/g) || []).length, 1, '已有 xmlns 不得重复');
+  const r2 = openTagOf(withNs, 'svg');
+  assert.equal(attrValOf(r2, 'width'), '48');
+  assert.equal(attrValOf(r2, 'height'), '56');
+  assert.equal(attrValOf(r2, 'stroke-width'), '3');
+  assert.match(withNs, /<rect width="24" height="24"\/>/, '子 <rect> 自身 width/height 保持原值不被根改写');
+});
+
+test('svgMarkupOf（#218）：computed 表现属性全空串时回退父级继承 fill/stroke/stroke-width 等，opacity 不继承、根像素宽高不下传', () => {
+  const path = fakeNode('path', { d: 'M13 2 4 14h7l-1 8 9-12h-7z' });
+  const svg = fakeNode('svg', {
+    viewbox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2',
+    'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-opacity': '0.9', 'fill-opacity': '0.8',
+    opacity: '0.5'
+  }, [path]);
+  const styleOf = () => ({
+    fill: '', stroke: '', strokeWidth: '', fillOpacity: '', strokeOpacity: '',
+    strokeLinecap: '', strokeLinejoin: '', strokeDasharray: '', opacity: ''
+  });
+  const out = svgMarkupOf(svg, { color: 'rgb(255, 198, 41)' }, styleOf, { width: 34, height: 34 });
+  const root = openTagOf(out, 'svg');
+  assert.equal(attrValOf(root, 'width'), '34');
+  assert.equal(attrValOf(root, 'height'), '34');
+  assert.equal(attrValOf(root, 'stroke-width'), '2');
+  assert.equal(attrValOf(root, 'opacity'), '0.5');
+
+  const pathTag = tagFragmentOf(out, 'path');
+  assert.equal(attrValOf(pathTag, 'fill'), 'none', '<path> 应拿到继承回退 fill="none"');
+  assert.equal(attrValOf(pathTag, 'stroke'), 'rgb(255, 198, 41)', '<path> 应拿到 currentColor 解析后的 stroke 描边色');
+  assert.equal(attrValOf(pathTag, 'stroke-width'), '2', '<path> stroke-width 应为继承的 2 而非根像素宽');
+  assert.equal(attrValOf(pathTag, 'stroke-linecap'), 'round');
+  assert.equal(attrValOf(pathTag, 'stroke-linejoin'), 'round');
+  assert.equal(attrValOf(pathTag, 'stroke-opacity'), '0.9');
+  assert.equal(attrValOf(pathTag, 'fill-opacity'), '0.8');
+  assert.equal(attrValOf(pathTag, 'opacity'), null, 'opacity 不继承，不得把根 opacity 复制到 <path>');
+  assert.equal(attrValOf(pathTag, 'width'), null, '<path> 不得获得根补的像素 width');
+  assert.equal(attrValOf(pathTag, 'height'), null, '<path> 不得获得根补的像素 height');
+});
+
+test('svgMarkupOf（#218）：子自身表现属性/中间父级属性/内联 style 优先于祖先继承回退且不被空串抹掉', () => {
+  const pInG = fakeNode('path', { d: 'M0 0L4 4' });
+  const g = fakeNode('g', { fill: '#ff0000', 'stroke-width': '4' }, [pInG]);
+  const pInline = fakeNode('path', { d: 'M1 1L2 2', style: 'stroke-width: 3; fill: #00ff00' });
+  const circle = fakeNode('circle', { r: '5', stroke: 'blue' });
+  const svg = fakeNode('svg', { fill: 'none', stroke: '#123456', 'stroke-width': '2' }, [g, pInline, circle]);
+  const styleOf = () => ({ fill: '', stroke: '', strokeWidth: '' });
+  const out = svgMarkupOf(svg, { color: '#abcdef' }, styleOf, { width: 20, height: 20 });
+
+  const gTag = tagFragmentOf(out, 'g');
+  assert.equal(attrValOf(gTag, 'fill'), '#ff0000');
+  assert.equal(attrValOf(gTag, 'stroke-width'), '4');
+
+  const tags = [...out.matchAll(/<(?:path|circle)\b[^>]*\/>/g)].map((m) => m[0]);
+  assert.equal(tags.length, 3, '应有三个子图形: ' + out);
+  const [p1, p2, c1] = tags;
+  assert.equal(attrValOf(p1, 'fill'), '#ff0000', '子图形继承最近父级 <g> 的有效 fill');
+  assert.equal(attrValOf(p1, 'stroke-width'), '4', '子图形继承最近父级 <g> 的 stroke-width');
+  assert.equal(attrValOf(p1, 'stroke'), '#123456', 'stroke 仍继承根 <svg> 的 stroke');
+
+  assert.ok(p2.includes('style="stroke-width: 3; fill: #00ff00"'), '内联 style 原样保留');
+  assert.equal(attrValOf(p2, 'fill'), null, '内联 style 已声明 fill 时不重复注入 fill');
+  assert.equal(attrValOf(p2, 'stroke-width'), null, '内联 style 已声明 stroke-width 时不重复注入');
+  assert.equal(attrValOf(p2, 'stroke'), '#123456', '内联 style 未声明的 stroke 继承根值');
+
+  assert.equal(attrValOf(c1, 'stroke'), 'blue', '自身 stroke 属性不被空 computed 或继承回退覆盖');
+  assert.equal(attrValOf(c1, 'fill'), 'none', '自身未写 fill 时回退根 fill=none');
+  assert.equal(attrValOf(c1, 'stroke-width'), '2', '自身未写 stroke-width 时回退根 stroke-width=2');
+});
+
+test('svgMarkupOf（#218）：内联 style 优先级与 computed 非空覆盖的混合形态', () => {
+  const pInline = fakeNode('path', { d: 'M1 1L2 2', style: 'stroke-width: 3; fill: #00ff00' });
+  const pCss = fakeNode('path', { d: 'M3 3L4 4' });
+  const svg = fakeNode('svg', { fill: 'none', stroke: 'currentColor', 'stroke-width': '2' }, [pInline, pCss]);
+  const styleOf = (n) => n === pInline
+    ? { fill: 'rgb(9,9,9)', stroke: 'rgb(7,7,7)', strokeWidth: '99px' }
+    : { fill: 'rgb(10, 20, 30)', stroke: '', strokeWidth: '' };
+  const out = svgMarkupOf(svg, { color: '#ff9f43' }, styleOf, { width: 16, height: 16 });
+  const tags = [...out.matchAll(/<path\b[^>]*\/>/g)].map((m) => m[0]);
+  assert.equal(tags.length, 2, '应有两个 path: ' + out);
+  const [t0, t1] = tags;
+  assert.ok(t0.includes('style="stroke-width: 3; fill: #00ff00"'), '内联 style 原样保留');
+  assert.equal(attrValOf(t0, 'fill'), null, '内联 style 已有 fill 时不再注入 fill 表现属性');
+  assert.equal(attrValOf(t0, 'stroke-width'), null, '内联 style 已有 stroke-width 时不被 computed 99px 覆盖');
+  assert.equal(attrValOf(t0, 'stroke'), 'rgb(7,7,7)', '内联 style 未声明的 stroke 可用 computed 非空值');
+
+  assert.equal(attrValOf(t1, 'fill'), 'rgb(10, 20, 30)', 'computed 非空 fill 覆盖从根继承的 fill=none');
+  assert.equal(attrValOf(t1, 'stroke'), '#ff9f43', 'computed stroke 为空串时回退继承根的 currentColor（已换 color）');
+  assert.equal(attrValOf(t1, 'stroke-width'), '2', 'computed strokeWidth 为空串时回退根的 2');
+});
+
+test('prepareSvgMarkup（#218）：属性值含 > 时 styleText 仍注入完整根开标签之后且 stroke-width 不变', () => {
+  const inSvg = '<svg data-cmp="a>b" viewBox="0 0 24 24" stroke-width="2"><path class="a" d="M0 0h4"/></svg>';
+  const out = prepareSvgMarkup(inSvg, { width: 34, height: 34, color: '#112233', styleText: '.a{fill:currentColor}' });
+  assert.ok(out.includes('<style>.a{fill:#112233}</style><path'), '<style> 必须注入在完整 <svg ...> 开标签之后、<path> 之前: ' + out);
+  const root = openTagOf(out, 'svg');
+  assert.equal(attrValOf(root, 'data-cmp'), 'a>b');
+  assert.equal(attrValOf(root, 'width'), '34');
+  assert.equal(attrValOf(root, 'height'), '34');
+  assert.equal(attrValOf(root, 'stroke-width'), '2');
+});
