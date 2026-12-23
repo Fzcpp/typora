@@ -376,3 +376,69 @@ test('justify-content:center 不溢出基线与 safe/unsafe center 边界不变'
   ]);
   assert.deepEqual(unsafeOver.rel, [[0, -30, 50, 130], [0, 100, 50, 130]], 'unsafe center 溢出对称（首子 y=-30）');
 });
+
+// ---- row/column flex 交叉轴 stretch 与 max/min cross size 钳制（对齐 Chrome 矩阵） ----
+const smRun = (contStyle, items) => {
+  const body = fcNode('body', { margin: '0px', width: '800px', height: '900px' }, [
+    fcNode('div', { display: 'flex', width: '600px', height: '300px', boxSizing: 'border-box', ...contStyle }, items)
+  ]);
+  const resp = fcKernel.layout(buildRequest(body, { width: 800, height: 900 }, { measure: () => null }));
+  applyBoxes(body, resp);
+  const cont = body.children[0];
+  return cont.children.map((it) => ({ x: +(it.layout.x - cont.layout.x).toFixed(3), y: +(it.layout.y - cont.layout.y).toFixed(3), w: +it.layout.w.toFixed(3), h: +it.layout.h.toFixed(3) }));
+};
+const smItem = (st = {}, innerH = 20) => fcNode('div', { width: '80px', boxSizing: 'border-box', ...st }, [
+  fcNode('div', { height: innerH + 'px', width: '10px' })
+]);
+
+test('flex stretch + max-height 被截断到上限且贴 cross-start（含 border-box padding/border 不双扣）', () => {
+  const plain = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ maxHeight: '150px' })]);
+  assert.deepEqual(plain, [{ x: 0, y: 0, w: 80, h: 150 }], 'stretch 子项高应夹到 150 且 y=0');
+
+  const selfStretch = smRun({ height: '300px', alignItems: 'flex-start' }, [smItem({ alignSelf: 'stretch', maxHeight: '150px' })]);
+  assert.deepEqual(selfStretch, [{ x: 0, y: 0, w: 80, h: 150 }], 'align-self:stretch 同样夹到 150');
+
+  const bb = smRun({ height: '300px', alignItems: 'stretch' }, [
+    fcNode('div', { width: '80px', boxSizing: 'border-box', paddingTop: '10px', paddingBottom: '10px', borderTopWidth: '2px', borderBottomWidth: '2px', maxHeight: '150px' }, [fcNode('div', { height: '20px', width: '10px' })])
+  ]);
+  assert.equal(bb[0].h, 150, 'border-box 外高 150（内容 cross 夹到 150-24=126）');
+  assert.equal(bb[0].y, 0);
+});
+
+test('flex 普通 stretch（无 max-height）行为与数值 100% 不变', () => {
+  const out = smRun({ height: '200px', alignItems: 'stretch' }, [
+    fcNode('div', { width: '50px' }, [fcNode('div', { height: '30px', width: '10px' })]),
+    fcNode('div', { width: '60px', height: '40px' })
+  ]);
+  assert.deepEqual(out[0], { x: 0, y: 0, w: 50, h: 200 }, '无约束子项仍拉伸到 200');
+  assert.deepEqual(out[1], { x: 50, y: 0, w: 60, h: 40 }, '显式 height 子项不受影响');
+});
+
+test('flex stretch 与交叉轴 margin:auto 组合：不拉伸，按钳后自然/显式尺寸居中', () => {
+  const autoMargins = { marginTop: 'auto', marginBottom: 'auto', marginLeft: 'auto', marginRight: 'auto' };
+  const smallContent = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ ...autoMargins, maxHeight: '150px' }, 20)]);
+  assert.deepEqual(smallContent, [{ x: 260, y: 140, w: 80, h: 20 }], '自然高 20 垂直居中 y=(300-20)/2=140（左右 margin auto 同时水平居中到 260，与 Chrome 一致）');
+  const h200 = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ ...autoMargins, maxHeight: '150px', height: '200px' }, 20)]);
+  assert.deepEqual(h200, [{ x: 260, y: 75, w: 80, h: 150 }], '显式 200 夹到 150 后垂直居中 dy=75');
+});
+
+test('非 stretch（center/flex-start）交叉尺寸同样受 max/min 约束且偏移按钳后尺寸重算', () => {
+  const center = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ alignSelf: 'center', height: '200px', maxHeight: '150px' })]);
+  assert.deepEqual(center, [{ x: 0, y: 75, w: 80, h: 150 }], 'center 下夹到 150 后居中 dy=75');
+  const start = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ alignSelf: 'flex-start', height: '200px', maxHeight: '150px' })]);
+  assert.deepEqual(start, [{ x: 0, y: 0, w: 80, h: 150 }]);
+  const minCenter = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ alignSelf: 'center', minHeight: '200px' }, 20)]);
+  assert.deepEqual(minCenter, [{ x: 0, y: 50, w: 80, h: 200 }], 'min-height 200 下限生效并居中');
+});
+
+test('stretch 的 min-height 高于容器内交叉高可撑高且贴 cross-start；column stretch max-width 同理', () => {
+  const minBig = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ minHeight: '360px' })]);
+  assert.deepEqual(minBig, [{ x: 0, y: 0, w: 80, h: 360 }], 'min-height 360 > 拉伸 300 时取 360 且 y=0');
+  const pctMax = smRun({ height: '300px', alignItems: 'stretch' }, [smItem({ maxHeight: '50%' })]);
+  assert.deepEqual(pctMax, [{ x: 0, y: 0, w: 80, h: 150 }], '百分比 max-height 50% 按容器内高折 150');
+  const col = smRun({ flexDirection: 'column', width: '200px', height: '300px', alignItems: 'stretch' }, [
+    fcNode('div', { height: '40px', maxWidth: '120px' })
+  ]);
+  assert.deepEqual(col, [{ x: 0, y: 0, w: 120, h: 40 }], 'column stretch 子项 max-width 120 生效且 x=0');
+});
+
