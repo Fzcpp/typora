@@ -2982,6 +2982,13 @@ function contentExtent(node, includeSelfBox = true) {
   return { right, bottom };
 }
 
+// 纯滚动偏移只写 data.scroll*：visualRectOf/stickyTranslationOf 与 scene 的 scrollWorld
+// 都在读取/收集时现场读 data.scroll*，无需为此整树重排；标 paint 仍登记 _paintSource 供增量刷新。
+// A/B 回退开关每次 setter 调用动态读取 globalThis，不在模块顶层缓存。
+function markScrollOffsetDirty(node) {
+  node.markDirty(globalThis.__typoraScrollDirtyLayoutLegacy === true ? 'layout' : 'paint');
+}
+
 const lengthPx = (value, reference, fontSize) => {
   if (value == null || value === '' || value === 'auto') return null;
   const text = String(value).trim();
@@ -4717,7 +4724,7 @@ export class UINode {
     const next = Math.max(0, Math.min(max, Number(value) || 0));
     if (next === this.scrollTop) return;
     this.data.scrollTop = next;
-    this.markDirty('layout');
+    markScrollOffsetDirty(this);
     this.dispatchEvent({ type: 'scroll', bubbles: false });
   }
   get scrollLeft() { return this.data.scrollLeft || 0; }
@@ -4727,7 +4734,7 @@ export class UINode {
     const next = Math.max(0, Math.min(max, Number(value) || 0));
     if (next === this.scrollLeft) return;
     this.data.scrollLeft = next;
-    this.markDirty('layout');
+    markScrollOffsetDirty(this);
     this.dispatchEvent({ type: 'scroll', bubbles: false });
   }
   get scrollWidth() {

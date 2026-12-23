@@ -192,3 +192,36 @@ test('滚到边界被钳住后反向拖动立即回滚', () => {
   assert.equal(page.scroller.scrollTop, 250, '反向拖动从边界立即回滚，不用先退掉超出的位移');
   page.end(100, -270);
 });
+
+test('SCROLL-PAINT-1 触摸拖动与惯性写 scrollTop 走 paint 标脏并触发 scroll 事件，落点与 legacy 一致', () => {
+  const run = (legacy) => {
+    const prev = globalThis.__typoraScrollDirtyLayoutLegacy;
+    if (legacy) globalThis.__typoraScrollDirtyLayoutLegacy = true;
+    else delete globalThis.__typoraScrollDirtyLayoutLegacy;
+    try {
+      const page = setup();
+      page.scroller.clearDirty();
+      page.root.clearDirty();
+      let sawLayoutDirtyOnPaintScroll = false;
+      const onScroll = () => { if (page.scroller.dirty.layout && !legacy) sawLayoutDirtyOnPaintScroll = true; };
+      page.scroller.addEventListener('scroll', onScroll);
+      page.setTime(0);
+      page.start(100, 110);
+      page.advance(16);
+      page.move(100, 80);
+      page.advance(16);
+      page.move(100, 70);
+      page.end(100, 70);
+      page.runFrames(80);
+      return { finalScrollTop: page.scroller.scrollTop, scrolls: page.stats.scrolls, sawLayoutDirtyOnPaintScroll, rafsLeft: page.rafs.size };
+    } finally {
+      if (prev === undefined) delete globalThis.__typoraScrollDirtyLayoutLegacy;
+      else globalThis.__typoraScrollDirtyLayoutLegacy = prev;
+    }
+  };
+  const def = run(false);
+  const leg = run(true);
+  assert.ok(def.finalScrollTop > 25, '触摸滑动与惯性正常推动 scrollTop');
+  assert.equal(def.sawLayoutDirtyOnPaintScroll, false, '默认模式触摸滚动不再标 layout 脏');
+  assert.deepEqual(def, leg, '触摸拖动+惯性最终 scrollTop 与 scroll 事件次数与 legacy 完全一致');
+});
