@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRequest, compactStyle } from '../src/layout/rust-backend.js';
+import { readFileSync } from 'node:fs';
+import { buildRequest, compactStyle, applyBoxes } from '../src/layout/rust-backend.js';
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 
 const FLAG = '__typoraDisableFlexBaselineAlign';
 const VIEWPORT = { width: 400, height: 300 };
@@ -94,4 +96,72 @@ test('full 与普通/批量探针 walk 都遵守 __typoraDisableFlexBaselineAlig
     assert.equal(baseline.flex.style.alignItems, 'baseline', mode + ': 默认保留 alignItems');
     assert.equal(baseline.child.style.alignSelf, 'baseline', mode + ': 默认保留 alignSelf');
   }
+});
+
+
+// ---- PM-HUD-1（#211）列向 nowrap width:auto 非 stretch 交叉宽 fit-content 夹取（真实 dist wasm） ----
+const fcBytes = readFileSync(new URL('../layout-kernel/dist/layout_kernel.wasm', import.meta.url));
+const fcKernel = createWasmKernel((await WebAssembly.instantiate(fcBytes, {})).instance.exports);
+const fcNode = (tag, style, children = [], text = '') => {
+  const kids = text ? [{ tagName: '#text', tag: '#text', nodeType: 3, text, style: {}, _children: [], children: [] }] : children;
+  return { tagName: tag, tag, style, _children: kids, children: kids, text };
+};
+const fcMeasure = (style, text) => {
+  const lh = Number.parseFloat(String((style && style.lineHeight) || '14px')) || 14;
+  const str = String(text || '');
+  return { width: Array.from(str).length * 10, height: str ? lh : 0, lineHeight: lh, normalLineHeight: lh, ascent: lh * 0.8, descent: lh * 0.2, trimWidth: Array.from(str).length * 10 };
+};
+const fcRun = (colStyle, kids) => {
+  const body = fcNode('body', { margin: '0px', width: '400px', height: '600px' }, [fcNode('div', { display: 'flex', flexDirection: 'column', ...colStyle }, kids)]);
+  const resp = fcKernel.layout(buildRequest(body, { width: 400, height: 600 }, { measure: fcMeasure }));
+  applyBoxes(body, resp);
+  return body.children[0];
+};
+
+test('PM-HUD-1 列向 flex-start width:auto wrap 子项按父可用交叉宽收窄并折行；窄自然宽子项保持原宽不拉伸', () => {
+  const wrapKid = fcNode('div', { display: 'flex', flexWrap: 'wrap', columnGap: '6px', fontSize: '10px', lineHeight: '14px' }, [
+    fcNode('span', { fontSize: '10px', lineHeight: '14px' }, [], 'abcdefghij'),   // 10 字 ×10px = 100px（含前缀更高）
+    fcNode('span', { fontSize: '10px', lineHeight: '14px' }, [], 'klmno')            // 50px
+  ]);
+  const narrowKid = fcNode('div', { height: '20px', width: '40px' }, []); // 用显式宽对照 stretch 不影响
+  const autoNarrow = fcNode('div', { fontSize: '10px', lineHeight: '14px' }, [], 'abc'); // max-content 30px < avail 110
+  const col = fcRun({ width: '110px', alignItems: 'flex-start' }, [wrapKid, autoNarrow, narrowKid]);
+  const [wL, aL, nL] = col.children;
+  assert.ok(Math.abs(wL.layout.w - 110) < 1, 'wrap 子项应被夹到父内容宽 110，实际 ' + wL.layout.w);
+  const inner0 = wL.children[0].layout, inner1 = wL.children[1].layout;
+  assert.ok(inner1.y >= inner0.y + 10 || inner1.x < inner0.x + inner0.w, '内部 flex-wrap 应换行或子项不在超宽单行');
+  assert.ok(Math.abs(aL.layout.w - 30) < 2, '自然宽 30 < 可用 110 的子项保持自然宽不撑满，实际 ' + aL.layout.w);
+
+  // 未超宽 fit-start 自然宽 ~120 在可用 110 内不缩（对照）
+  const okCol = fcRun({ width: '200px', alignItems: 'flex-start' }, [
+    fcNode('div', { display: 'flex', flexWrap: 'wrap', columnGap: '6px', fontSize: '10px', lineHeight: '14px' }, [
+      fcNode('span', { fontSize: '10px', lineHeight: '14px' }, [], 'abcdefghij'),
+      fcNode('span', { fontSize: '10px', lineHeight: '14px' }, [], 'klmno')
+    ])
+  ]);
+  const okW = okCol.children[0].layout.w;
+  assert.ok(okW < 190, '可用 200 充足时子项保持自然 max-content 宽（<190）而不撑满 200，实际 ' + okW);
+});
+
+test('PM-HUD-1 min-content / min-width 下限不压破，flex-end 负偏移对齐与显式 width / stretch 不受影响', () => {
+  // 显式 min-width:60px + 小内块 20px，父可用宽仅 40px → Chrome fit-content 下限停在 60，且 flex-end 左偏移为 40-60=-20
+  const mW = fcNode('div', { minWidth: '60px' }, [fcNode('div', { width: '20px', height: '12px' })]);
+  const endCol = fcRun({ width: '40px', alignItems: 'flex-end' }, [mW]);
+  const wBox = endCol.children[0];
+  assert.ok(Math.abs(wBox.layout.w - 60) < 0.5, 'min-width 60 下限不得压破，实际 w=' + wBox.layout.w);
+  assert.ok(Math.abs(wBox.layout.x - (endCol.layout.x - 20)) < 1, 'flex-end 负偏移应对齐右缘，x=' + wBox.layout.x + ' 父左=' + endCol.layout.x);
+
+  // 长不可断词（white-space:nowrap 使 min-content = 150px）在 40px 父列中保持 min-content 150px，flex-start 贴左不缩成 40
+  const word = fcNode('div', { whiteSpace: 'nowrap', fontSize: '10px', lineHeight: '14px' }, [], 'abcdefghijklmno');
+  const wordCol = fcRun({ width: '40px', alignItems: 'flex-start' }, [word]);
+  assert.ok(Math.abs(wordCol.children[0].layout.w - 150) < 2, 'min-content 150 下限不压破，实际 w=' + wordCol.children[0].layout.w);
+  assert.ok(Math.abs(wordCol.children[0].layout.x - wordCol.layout.x) < 0.5, 'flex-start 左缘贴父内容左');
+
+  // 显式 width:200px 在 100px 父列 flex-start 下保持 200 不缩
+  const expCol = fcRun({ width: '100px', alignItems: 'flex-start' }, [fcNode('div', { width: '200px', height: '20px' })]);
+  assert.ok(Math.abs(expCol.children[0].layout.w - 200) < 0.5, '显式 width 不走进新分支，实际 w=' + expCol.children[0].layout.w);
+
+  // stretch 保持父宽 110
+  const stCol = fcRun({ width: '110px', alignItems: 'stretch' }, [fcNode('div', {}, [fcNode('div', { width: '30px', height: '10px' })])]);
+  assert.ok(Math.abs(stCol.children[0].layout.w - 110) < 0.5, 'stretch 子项仍填满父交叉宽 110');
 });
