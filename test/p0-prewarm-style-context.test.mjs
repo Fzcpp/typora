@@ -92,24 +92,22 @@ test('运行中 resize（共享 viewport 对象更新）与 dispose 安全收尾
     const root = el('body', { fontSize: '16px' }, kids);
     globalThis.__typoraPrewarmBudgetMs = 5000;
     let controller = null;
-    const vpBitsSeen = [];
-    let disposeTriggered = false;
+    let measureCalls = 0;
+    const bitsSeen = [];
     controller = createPrewarm({
       root, viewport, styleOf: (n) => n.style,
       measureFn: (css, text) => {
-        if (vpBitsSeen.length === 1 && !disposeTriggered) {
-          viewport.width = 480; viewport.height = 900;
-          disposeTriggered = true;
-        }
-        vpBitsSeen.push('call');
-        if (vpBitsSeen.length >= 3) controller.dispose('disposed');
+        measureCalls += 1;
+        if (measureCalls === 2) { viewport.width = 480; viewport.height = 900; }
+        if (measureCalls >= 6) controller.dispose('disposed');
         return { width: 10 };
       },
-      v2Adapter: { onTextMetric: (r) => vpBitsSeen.push(r.viewportBits) },
+      v2Adapter: { onTextMetric: (r) => { bitsSeen.push(r.viewportBits); } },
     });
     await controller.start();
     assert.equal(controller.state.status, 'aborted');
-    const bits = vpBitsSeen.filter((v) => typeof v === 'number');
-    assert.ok(bits.some((b) => b !== viewportBitsOf({ width: 390, height: 844 })), 'viewport 变化后后续 onTextMetric 读到新 viewportBits');
+    const baseBits = viewportBitsOf({ width: 390, height: 844 });
+    assert.ok(bitsSeen.some((b) => b !== baseBits), 'viewport 变化后后续 onTextMetric 读到新 viewportBits');
+    assert.ok(controller.state.textMeasured <= 7, 'dispose 后切片立即终止不再跑后续 measure');
   });
 });

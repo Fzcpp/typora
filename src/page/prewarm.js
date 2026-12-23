@@ -30,9 +30,10 @@ const PREWARM_DEFAULT_BUDGET_MS = 1200; // web 与 wx 统一 1200ms：幕内预�
 const nowMs = () => (typeof performance !== 'undefined' && performance && typeof performance.now === 'function' ? performance.now() : Date.now());
 const round3 = (v) => Math.round(v * 1000) / 1000;
 
-function positiveIntOr(raw, fallback) {
+function nonNegativeCap(raw, fallback, ceiling) {
+  if (raw == null || raw === '') return Math.min(ceiling, fallback);
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  return Number.isFinite(n) && n >= 0 ? Math.min(ceiling, Math.floor(n)) : Math.min(ceiling, fallback);
 }
 
 function nodeTextOf(node) {
@@ -71,8 +72,8 @@ function defaultStyleOf(node) {
  * 返回 { items, textPairCount, numericCount, glyphCount, uniqueStyleCount, sampledPairCount }。
  */
 export function collectLiveSelfWarmSamples(root, options = {}) {
-  const maxTextItems = Math.min(PREWARM_SAMPLE_LIMITS.maxTextItems, positiveIntOr(options.maxItems, PREWARM_SAMPLE_LIMITS.maxTextItems));
-  const maxNumericItems = Math.min(PREWARM_SAMPLE_LIMITS.maxNumericItems, positiveIntOr(options.maxExtraItems, PREWARM_SAMPLE_LIMITS.maxNumericItems));
+  const maxTextItems = nonNegativeCap(options.maxItems, PREWARM_SAMPLE_LIMITS.maxTextItems, PREWARM_SAMPLE_LIMITS.maxTextItems);
+  const maxNumericItems = nonNegativeCap(options.maxExtraItems, PREWARM_SAMPLE_LIMITS.maxNumericItems, PREWARM_SAMPLE_LIMITS.maxNumericItems);
   const styleOf = typeof options.styleOf === 'function' ? options.styleOf : defaultStyleOf;
   const fontPxOf = typeof options.fontPxOf === 'function' ? options.fontPxOf : null;
   const glyphStyleOf = typeof options.glyphStyleOf === 'function' ? options.glyphStyleOf : null;
