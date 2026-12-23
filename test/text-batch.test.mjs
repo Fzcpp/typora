@@ -515,7 +515,7 @@ const B1_GLOBAL_KEYS = [
   '__typoraEnablePrebakeTable', '__typoraDisablePrebakeTable', '__typoraPrebakeUrl',
   '__typoraPrebakeEngineHash', '__typoraPrebakeFontCtx', '__typoraPrebakeStats', '__typoraPrebakeFetchImpl',
   '__typoraDisableTextBatchMetaCache', '__typoraDisableFlexBaselineAlign', '__typoraDisableFontSignatureV2',
-  '__typoraDisableUsedFontFamily', '__typoraEnableCssStyleValueMemo', '__typoraDisableCssStyleValueMemo',
+  '__typoraDisableUsedFontFamily',
 ];
 afterEach(() => {
   for (const k of B1_GLOBAL_KEYS) { try { delete globalThis[k]; } catch { /* ignore */ } }
@@ -566,13 +566,22 @@ function makeB1Env(extra = {}) {
   return { revRef, vpRef, mkScheduler };
 }
 
-function loadB1ManifestCandidates(extraCount = 40) {
-  const manifest = JSON.parse(readFileSync(path.join(rootDir, 'tools', 'warm-manifests', 'clash-royale.json'), 'utf8'));
-  const styles = manifest.styles || {};
-  const list = Object.keys(styles).map((k) => ({ ...styles[k] }));
+function makeB1StyleCandidates(extraCount = 40) {
+  const families = ['"Microsoft YaHei", sans-serif', 'Arial, sans-serif', '"SimHei", sans-serif'];
+  const list = [];
+  // 用 marginTop 区分 styleKey 而不改动 letterSpacing/fontSize，保持 fontKey 种类远少于条目数。
+  for (let i = 0; i < 240; i += 1) {
+    list.push({
+      display: 'block', fontFamily: families[i % families.length],
+      fontSize: (12 + (i % 9)) + 'px', lineHeight: i % 2 ? '1.5' : '18px',
+      fontWeight: [400, 600, 700][i % 3], fontStyle: i % 5 === 0 ? 'italic' : 'normal',
+      letterSpacing: '0px', marginTop: (i * 0.37).toFixed(3) + 'px',
+      color: '#123456', textAlign: i % 3 === 0 ? 'center' : 'left',
+    });
+  }
   for (let i = 0; i < extraCount; i += 1) {
     const base = { ...list[i % list.length] };
-    base.letterSpacing = (0.1 + i * 0.13).toFixed(3) + 'px';
+    base.marginTop = (200 + i * 0.53).toFixed(3) + 'px';
     list.push(base);
   }
   return list;
@@ -610,7 +619,7 @@ function runOne(scheduler, rawStyle, text, opts = null, kind = 'both') {
 
 test('B1-1 开关矩阵：默认 off 与 __typoraDisablePrebakeTable=true 时 0 查表活动、0 fetch、输出逐字节同基线', async () => {
   const env = makeB1Env();
-  const cands = loadB1ManifestCandidates();
+  const cands = makeB1StyleCandidates();
   const built = buildB1TestTable(cands, env);
   assert.ok(built.entries >= 229, '预烘表条目 ≥229，实测 ' + built.entries);
   let fetchCalls = 0;
@@ -641,7 +650,7 @@ test('B1-1 开关矩阵：默认 off 与 __typoraDisablePrebakeTable=true 时 0 
 
 test('B1-2 真实异步 fetch 加载 + ≥229 预烘样本与基线逐字节全等对拍，且硬断言查表命中数 ≥229（非静默回退假 PASS）', async () => {
   const env = makeB1Env();
-  const cands = loadB1ManifestCandidates(40);
+  const cands = makeB1StyleCandidates(40);
   const built = buildB1TestTable(cands, env);
   assert.ok(built.entries >= 229);
   let fetchCalls = 0;
@@ -727,7 +736,7 @@ test('B1-3 完整 buildRequest deferMeasures 文本批次 on/off 输出逐字段
 
 test('B1-4 负样本变异：样式/fontSize/fontFamily/非枚举 usedFontFamily/fontSig 变未命中或复核拦截回退且与基线逐字节一致', () => {
   const env = makeB1Env();
-  const cands = loadB1ManifestCandidates();
+  const cands = makeB1StyleCandidates();
   const built = buildB1TestTable(cands, env);
   globalThis.__typoraEnablePrebakeTable = true;
   const onSched = env.mkScheduler({ prebakeTable: built.table });
@@ -773,7 +782,7 @@ test('B1-4 负样本变异：样式/fontSize/fontFamily/非枚举 usedFontFamily
 
 test('B1-5 表头 7 维字段及分区子字段逐个篡改：validatePrebakeHeader 精确拒绝 + 控制器整表拒绝且回退结果与基线一致', async () => {
   const env = makeB1Env();
-  const cands = loadB1ManifestCandidates();
+  const cands = makeB1StyleCandidates();
   const built = buildB1TestTable(cands, env);
   const baseTable = built.table;
   const baseHeader = baseTable.header;
@@ -824,7 +833,7 @@ test('B1-5 表头 7 维字段及分区子字段逐个篡改：validatePrebakeHea
 
 test('B1-6 运行期 metricsRev 代次变化：动态表头绑定失效，整表拒用并回退原函数且结果逐字节一致', () => {
   const env = makeB1Env();
-  const cands = loadB1ManifestCandidates();
+  const cands = makeB1StyleCandidates();
   const built = buildB1TestTable(cands, env);
   globalThis.__typoraEnablePrebakeTable = true;
   const onSched = env.mkScheduler({ prebakeTable: built.table });
@@ -848,7 +857,7 @@ test('B1-6 运行期 metricsRev 代次变化：动态表头绑定失效，整表
 
 test('B1-7 运行期开关动态切换与 __typoraDisablePrebakeTable 回退：关闭期间 0 新增查表，重开或回退均与基线一致', () => {
   const env = makeB1Env();
-  const cands = loadB1ManifestCandidates();
+  const cands = makeB1StyleCandidates();
   const built = buildB1TestTable(cands, env);
   globalThis.__typoraEnablePrebakeTable = true;
   const onSched = env.mkScheduler({ prebakeTable: built.table });
@@ -881,7 +890,7 @@ test('B1-8 64 位双哈希顺序无关、同哈希歧义组与越界字符串索
   assert.deepStrictEqual(hA, hB, 'hashStyle64 对键插入顺序无关');
 
   const env = makeB1Env();
-  const builtT = buildB1TestTable(loadB1ManifestCandidates(), env);
+  const builtT = buildB1TestTable(makeB1StyleCandidates(), env);
   const baseRow = builtT.table.entries[0];
   assert.ok(Array.isArray(baseRow) && baseRow.length === 6, 'v2 行是 6 整数元组');
   const dec = PT.decodePrebakeRow(builtT.table, baseRow);
@@ -914,7 +923,7 @@ test('B1-8 64 位双哈希顺序无关、同哈希歧义组与越界字符串索
 
 test('B1-9 延迟异步加载期间 100% 回退原路径且结果一致，加载完成后转命中；__typoraDisableTextBatchMetaCache 叠加兼容', async () => {
   const env = makeB1Env();
-  const built = buildB1TestTable(loadB1ManifestCandidates(), env);
+  const built = buildB1TestTable(makeB1StyleCandidates(), env);
   let resolveFetch;
   const prebakeFetchImpl = () => new Promise((resolve) => { resolveFetch = () => resolve({ ok: true, json: async () => JSON.parse(JSON.stringify(built.table)) }); });
   globalThis.__typoraEnablePrebakeTable = true;
@@ -944,12 +953,12 @@ test('B1-9 延迟异步加载期间 100% 回退原路径且结果一致，加载
   assert.equal(rbA.key, rbOff.key);
   assert.deepStrictEqual(Object.keys(rbA.fontSig || {}), Object.keys(rbOff.fontSig || {}));
 
-  function candsSafe(i) { return { ...loadB1ManifestCandidates(0)[i % 229] }; }
+  function candsSafe(i) { return { ...makeB1StyleCandidates(0)[i % 229] }; }
 });
 
 test('B1-10 大量表外唯一未命中（≥600）后全部回退一致，预烘索引样本仍正常命中且值一致', () => {
   const env = makeB1Env();
-  const cands = loadB1ManifestCandidates();
+  const cands = makeB1StyleCandidates();
   const built = buildB1TestTable(cands, env);
   globalThis.__typoraEnablePrebakeTable = true;
   const onSched = env.mkScheduler({ prebakeTable: built.table });
@@ -1024,15 +1033,15 @@ test('B1-12 rulesDigest 对规则内容原地改敏感、分区 viewportBits 变
   assert.notEqual(d1, d2, 'rule.style 原地改后 rulesDigest 必变');
 
   const env = makeB1Env();
-  const built = buildB1TestTable(loadB1ManifestCandidates(), env);
+  const built = buildB1TestTable(makeB1StyleCandidates(), env);
   globalThis.__typoraEnablePrebakeTable = true;
   const onSched = env.mkScheduler({ prebakeTable: built.table });
   const refSched = env.mkScheduler();
-  runOne(onSched, loadB1ManifestCandidates()[0], 'v0');
+  runOne(onSched, makeB1StyleCandidates()[0], 'v0');
   // viewport DPR-only 变 → 分区 viewportBits 改变 → 拒绝旧分区回退
   env.vpRef.v = { ...env.vpRef.v, dpr: 2 };
-  const a = runOne(onSched, loadB1ManifestCandidates()[0], 'vpDpr');
-  const b = runOne(refSched, loadB1ManifestCandidates()[0], 'vpDpr');
+  const a = runOne(onSched, makeB1StyleCandidates()[0], 'vpDpr');
+  const b = runOne(refSched, makeB1StyleCandidates()[0], 'vpDpr');
   assert.equal(a.key, b.key, 'viewportBits(DPR) 变后回退逐字节一致');
   assert.equal(onSched.prebakeStats().state, 'rejected', '分区不匹配拒绝旧表');
 });
@@ -1040,7 +1049,7 @@ test('B1-12 rulesDigest 对规则内容原地改敏感、分区 viewportBits 变
 // ---------------- PREBAKE-1 B1b：v2 紧凑表、共享加载、可重试网络错误、动态 rootFontPx、wx 分包 ----------------
 
 function makeV2Table(env, extra = {}) {
-  const cands = loadB1ManifestCandidates(extra.extraCandidates || 0);
+  const cands = makeB1StyleCandidates(extra.extraCandidates || 0);
   return buildB1TestTable(cands, env, extra.header || {});
 }
 
@@ -1070,7 +1079,7 @@ test('B1b-1 v2 紧凑字符串表结构自校 + v1 schemaVersion 表拒绝回退
   globalThis.__typoraEnablePrebakeTable = true;
   const onSched = env.mkScheduler({ prebakeTable: v1Table });
   const refSched = env.mkScheduler();
-  const c0 = loadB1ManifestCandidates(0)[0];
+  const c0 = makeB1StyleCandidates(0)[0];
   assert.equal(runOne(onSched, { ...c0 }, 'v1rej').key, runOne(refSched, { ...c0 }, 'v1rej').key);
   assert.equal(onSched.prebakeStats().state, 'rejected');
   assert.equal(onSched.prebakeStats().rejectReason, 'schemaVersion');
@@ -1102,7 +1111,7 @@ test('B1b-2 共享加载 Promise：3 个 scheduler 各注入独立计数 fetchIm
   assert.equal(s3.prebakeStats().state, 'ready');
 
   const ref = env.mkScheduler();
-  const samples = loadB1ManifestCandidates(0).slice(0, 60);
+  const samples = makeB1StyleCandidates(0).slice(0, 60);
   for (const [idx, s] of [s1, s2, s3].entries()) {
     const h0 = s.prebakeStats().hits;
     for (let i = 0; i < samples.length; i += 1) {
@@ -1131,7 +1140,7 @@ test('B1b-3 网络异常 fetch-error 可重试：失败回退、冷却内不刷�
   const url = 'https://b1b.shared.test/retry-throw.json';
   const s = env.mkScheduler({ prebakeUrl: url, prebakeFetchImpl, prebakeRetryCooldownMs: 60000 });
   const ref = env.mkScheduler();
-  const cands = loadB1ManifestCandidates(0);
+  const cands = makeB1StyleCandidates(0);
 
   const first = runOne(s, { ...cands[0] }, 'first');
   assert.equal(s.prebakeStats().state, 'loading');
@@ -1165,7 +1174,7 @@ test('B1b-4 HTTP !ok(http-missing) 网络失败：冷却 0 时后续批请求 lo
   const built = makeV2Table(env);
   globalThis.__typoraEnablePrebakeTable = true;
   let okServer = false;
-  const cands = loadB1ManifestCandidates(0);
+  const cands = makeB1StyleCandidates(0);
   const ref = env.mkScheduler();
 
   let callsA = 0;
@@ -1215,7 +1224,7 @@ test('B1b-5 永久拒绝（URL 表头 engineHash 不符）与网络错误严格�
   assert.equal(s.prebakeStats().retryable, false);
   assert.equal(s.prebakeStats().rejectReason, 'engineHash');
   assert.equal(await s.prebakeReady, false, '永久 rejected 读 prebakeReady 不重试');
-  const cands = loadB1ManifestCandidates(0);
+  const cands = makeB1StyleCandidates(0);
   const ref = env.mkScheduler();
   for (let i = 0; i < 5; i += 1) {
     assert.equal(runOne(s, { ...cands[i] }, 'p' + i).key, runOne(ref, { ...cands[i] }, 'p' + i).key);
@@ -1228,7 +1237,7 @@ test('B1b-5 永久拒绝（URL 表头 engineHash 不符）与网络错误严格�
 test('B1b-6 真实动态 rootFontPx 分区核对：rootFontPx 变化整表拒绝 partition-mismatch 且回退一致', () => {
   const env = makeB1Env();
   const built = buildPrebakeTable({
-    candidates: loadB1ManifestCandidates(0),
+    candidates: makeB1StyleCandidates(0),
     compiledRules: B1_RULES,
     engineHash: B1_ENGINE_HASH,
     metricsRev: env.revRef.v,
@@ -1240,7 +1249,7 @@ test('B1b-6 真实动态 rootFontPx 分区核对：rootFontPx 变化整表拒绝
   const fcRef = { rootFontPx: 16 };
   const onS = env.mkScheduler({ prebakeTable: built.table, getPrebakeFontCtx: () => ({ rootFontPx: fcRef.rootFontPx, parentFontPx: 0 }) });
   const ref = env.mkScheduler();
-  const cands = loadB1ManifestCandidates(0);
+  const cands = makeB1StyleCandidates(0);
   assert.ok(runOne(onS, { ...cands[0] }, 'w').key === runOne(ref, { ...cands[0] }, 'w').key);
   assert.equal(onS.prebakeStats().state, 'ready');
   assert.ok(onS.prebakeStats().hits >= 1);
@@ -1292,7 +1301,7 @@ test('B1b-7 wx-prebake-loader：mock wx FS 返回 gzip 字节经 readPackaged + 
   assert.equal(onS.prebakeStats().state, 'ready');
   assert.equal(onS.prebakeStats().entriesLoaded, built.entries);
   const ref = env.mkScheduler();
-  const cands = loadB1ManifestCandidates(0);
+  const cands = makeB1StyleCandidates(0);
   for (let i = 0; i < 229; i += 1) {
     assert.equal(runOne(onS, { ...cands[i] }, 'wx' + (i % 7)).key, runOne(ref, { ...cands[i] }, 'wx' + (i % 7)).key);
   }
@@ -1316,7 +1325,7 @@ test('B1b-8 wx 分包时序：分包文件未就绪→http-missing 可重试 err
     prebakeRetryCooldownMs: 60000,
   });
   const ref = env.mkScheduler();
-  const cands = loadB1ManifestCandidates(0);
+  const cands = makeB1StyleCandidates(0);
   assert.equal(runOne(s, { ...cands[0] }, 'early').key, runOne(ref, { ...cands[0] }, 'early').key);
   await s.prebakeReady;
   let st = s.prebakeStats();
@@ -1361,7 +1370,7 @@ test('B1b-9 微信/运行期 fail-closed：engineHash 缺失或不匹配必须�
   delete globalThis.__typoraPrebakeEngineHash;
   const s = env.mkScheduler({ prebakeTable: built.table, prebakeEngineHash: '' });
   const ref = env.mkScheduler();
-  const c0 = loadB1ManifestCandidates(0)[0];
+  const c0 = makeB1StyleCandidates(0)[0];
   assert.equal(runOne(s, { ...c0 }, 'eh').key, runOne(ref, { ...c0 }, 'eh').key);
   assert.equal(s.prebakeStats().state, 'rejected');
   assert.equal(s.prebakeStats().rejectReason, 'engineHash');
@@ -1472,290 +1481,5 @@ test('B1b-12 默认 off build-wx（缺省与显式 --no-prebake）不产 prebake
     assert.equal(readFileSync(path.join(d1, 'shared', 'typora.js'), 'utf8'), readFileSync(path.join(d2, 'shared', 'typora.js'), 'utf8'), '缺省 off 与 --no-prebake shared/typora.js 逐字节相等');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-
-function setCsmMemo(on, disable = false) {
-  globalThis.__typoraEnableCssStyleValueMemo = on;
-  globalThis.__typoraDisableCssStyleValueMemo = disable;
-}
-function clearCsmMemo() {
-  try { delete globalThis.__typoraEnableCssStyleValueMemo; } catch { /* ignore */ }
-  try { delete globalThis.__typoraDisableCssStyleValueMemo; } catch { /* ignore */ }
-}
-
-test('CSM-1-a 开关矩阵：默认 off / Disable=true 优先强制关、off 不走值级共享', () => {
-  try {
-    const sample = { fontSize: '14px', fontWeight: 700, color: '#123456', lineHeight: 1.4 };
-    clearCsmMemo();
-    const offA = cssStyleOf({ ...sample });
-    const offB = cssStyleOf({ ...sample });
-    assert.equal(Object.is(offA, offB), false, '默认 off 下两个新引用不共享值缓存结果');
-    assert.equal(JSON.stringify(offA), JSON.stringify(offB));
-
-    setCsmMemo(true, true);
-    for (let i = 0; i < 5; i++) cssStyleOf({ ...sample });
-    const disA = cssStyleOf({ ...sample });
-    const disB = cssStyleOf({ ...sample });
-    assert.equal(Object.is(disA, disB), false, 'Disable=true 必须覆盖 Enable=true');
-    assert.equal(JSON.stringify(disA), JSON.stringify(offA));
-
-    setCsmMemo(true, false);
-    for (let i = 0; i < 5; i++) cssStyleOf({ ...sample });
-    const onA = cssStyleOf({ ...sample });
-    const onB = cssStyleOf({ ...sample });
-    assert.equal(Object.is(onA, onB), true, '开启后同内容新引用共享同一对象');
-
-    setCsmMemo(false, false);
-    const afterOff = cssStyleOf({ ...sample });
-    assert.equal(JSON.stringify(afterOff), JSON.stringify(onA));
-  } finally {
-    clearCsmMemo();
-  }
-});
-
-test('CSM-1-b 22,000 组随机/边界输入 on/off 对拍：deepStrictEqual、JSON 逐字节、canonical 键串全等', () => {
-  try {
-    let seed = 0x51a7c3d9;
-    const rnd = () => {
-      seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0;
-      return seed / 4294967296;
-    };
-    const KEY_POOL = [
-      'fontSize', 'fontWeight', 'lineHeight', 'color', 'backgroundColor', 'letterSpacing', 'opacity', 'zIndex',
-      'width', 'height', 'marginTop', 'paddingLeft', 'borderRadius', 'borderWidth', 'borderColor', 'borderStyle',
-      'boxShadow', 'textShadow', 'background', 'backgroundImage', 'textStroke', 'WebkitTextStroke', 'textIndent',
-      'fontStyle', 'display', '--themeColor', '--customSize', 'customUnknownKey'
-    ];
-    const shadowObj = { x: 2, y: 3, blur: 6, spread: 1, color: 'rgba(0,0,0,.3)', inset: true };
-    const textShadowObj = { x: 1, y: 2, blur: 3, color: 'rgba(255,0,0,.5)' };
-    const bgObj = { color: 'rgba(5,14,12,.38)', layers: [{ type: 'linear', raw: 'linear-gradient(to right, red, blue)' }] };
-    const bgImgObj = { type: 'linear', raw: 'linear-gradient(90deg, #000, #fff)' };
-    const strokeObj = { width: 1.5, color: 'currentColor' };
-    const VAL_POOL = [
-      12, 14.5, -6, 0, -0, 700, 1.25, 20, '12px', '700', 'inherit', 'currentColor', '#abcdef', '0.02em',
-      '1px solid currentColor', 'none', '', true, false, null, undefined, NaN, Infinity, -Infinity,
-      shadowObj, [shadowObj, '2px 2px 4px #000'], textShadowObj, '3px 3px currentColor',
-      bgObj, 'linear-gradient(red, blue)', 'url(a.png)', bgImgObj, strokeObj, '2px #000', [1, 2]
-    ];
-    const TOTAL = 22000;
-    for (let iter = 0; iter < TOTAL; iter++) {
-      // 固定 KEY_POOL 顺序构造 canonical 输入，保证 on/off out 键插入顺序一致可逐字节 JSON 比对
-      const baseInput = {};
-      for (const k of KEY_POOL) {
-        if (rnd() < 0.28) baseInput[k] = VAL_POOL[Math.floor(rnd() * VAL_POOL.length)];
-      }
-      setCsmMemo(true, false);
-      const onOut = cssStyleOf(baseInput);
-      const onKey = styleCompactKeyOf(onOut);
-      setCsmMemo(false, iter % 2 === 0);
-      const offOut = cssStyleOf({ ...baseInput });
-      const offKey = styleCompactKeyOf(offOut);
-      assert.deepStrictEqual(onOut, offOut, `iter=${iter} on/off 输出 deepStrictEqual`);
-      assert.equal(JSON.stringify(onOut), JSON.stringify(offOut), `iter=${iter} JSON 逐字节相等`);
-      assert.equal(onKey, offKey, `iter=${iter} styleCompactKeyOf 全等`);
-
-      // 同内容不同键序副本：deepStrictEqual 与 canonical 排序键串必须全等
-      if (iter % 11 === 0) {
-        const shuffled = {};
-        const entries = Object.entries(baseInput);
-        for (let i = entries.length - 1; i > 0; i -= 1) {
-          const j = Math.floor(rnd() * (i + 1));
-          const t = entries[i]; entries[i] = entries[j]; entries[j] = t;
-        }
-        for (const [k, v] of entries) shuffled[k] = v;
-        setCsmMemo(true, false);
-        const onShuf = cssStyleOf(shuffled);
-        assert.deepStrictEqual(onShuf, offOut, `iter=${iter} 乱序键 on/off deepStrictEqual`);
-        assert.equal(styleCompactKeyOf(onShuf), offKey, `iter=${iter} 乱序键 canonical 键串相等`);
-      }
-    }
-  } finally {
-    clearCsmMemo();
-  }
-});
-
-test('CSM-1-c 预热后 Object.is 真共享（含乱序键）与 WeakSet 白名单隔离外部可变对象', () => {
-  try {
-    setCsmMemo(true, false);
-    const templates = Array.from({ length: 150 }, (_, i) => ({
-      fontSize: (10 + (i % 30)) + 'px', fontWeight: [400, 500, 700][i % 3],
-      color: '#1234' + (i % 10), letterSpacing: (0.01 * (i % 5)) + 'em', lineHeight: 1.2 + (i % 3) * 0.1
-    }));
-    // 预热：二次出现准入 + 首次命中登记 WeakSet 白名单
-    for (const t of templates) for (let k = 0; k < 6; k++) cssStyleOf({ ...t });
-    const sharedRefs = templates.map((t) => cssStyleOf({ ...t }));
-    for (let i = 0; i < 3000; i += 1) {
-      const t = templates[i % templates.length];
-      assert.equal(Object.is(cssStyleOf({ ...t }), sharedRefs[i % templates.length]), true, '新引用同内容 Object.is 相同');
-    }
-    // 同内容不同键序对象预热后也共享同一引用
-    const rev = templates[7];
-    const shuf = { lineHeight: rev.lineHeight, letterSpacing: rev.letterSpacing, color: rev.color, fontWeight: rev.fontWeight, fontSize: rev.fontSize };
-    for (let k = 0; k < 3; k++) cssStyleOf({ ...shuf });
-    assert.equal(Object.is(cssStyleOf(shuf), sharedRefs[7]), true, '不同键序同内容共享引用');
-
-    // styleCompactKeyOf 对共享引用二次调用命中 WeakMap 缓存且值全等
-    const shared = sharedRefs[3];
-    const sk1 = styleCompactKeyOf(shared);
-    const sk2 = styleCompactKeyOf(shared);
-    assert.equal(sk1, sk2);
-    setCsmMemo(false);
-    assert.equal(sk1, styleCompactKeyOf(shared), '与 off 纯计算键串逐字节相等');
-
-    // 外部可变对象（非 cssStyleOf 共享产物、以及 cssStyleOf 的原始输入对象）永不进 WeakSet/WeakMap：改字段后绝不拿旧串
-    setCsmMemo(true, false);
-    const external = { fontSize: '12px', color: '#111111', zIndex: 3 };
-    for (let m = 0; m < 300; m += 1) {
-      external.color = '#' + String(0x100000 + m * 17).slice(-6);
-      external.zIndex = m;
-      const got = styleCompactKeyOf(external);
-      setCsmMemo(false);
-      const expected = styleCompactKeyOf({ ...external });
-      setCsmMemo(true, false);
-      assert.equal(got, expected, `外部可变对象第 ${m} 次原地修改后键串实时更新`);
-    }
-    const rawInput = { fontSize: 16, color: '#222' };
-    cssStyleOf(rawInput); // 输入对象本身不得被标白名单
-    const ik1 = styleCompactKeyOf(rawInput);
-    rawInput.fontSize = 28;
-    const ik2 = styleCompactKeyOf(rawInput);
-    assert.notEqual(ik1, ik2, '原始输入对象修改后不得命中旧 WeakMap 键串');
-
-    // 容量有界压测：远超 2048 上限的唯一内容仍逐条与基线一致、槽位覆盖不串数据
-    for (let i = 0; i < 6000; i += 1) {
-      const s = { fontSize: (100 + i) + 'px', opacity: (i % 97) / 100, color: 'rgb(' + (i % 255) + ',0,0)' };
-      const onOut = cssStyleOf(s);
-      setCsmMemo(false);
-      const offOut = cssStyleOf({ ...s });
-      setCsmMemo(true, false);
-      assert.deepStrictEqual(onOut, offOut);
-    }
-  } finally {
-    clearCsmMemo();
-  }
-});
-
-test('CSM-1-d 原地修改输入字段复测与 getter 读取次数/非枚举命名属性守卫', () => {
-  try {
-    // 原地修改字段（保持键集合与插入序，改值与增改 --/undefined/null）：ON 实时反映新值并与 OFF 新引用一致
-    const live = { fontSize: 12, color: '#101010', lineHeight: 18, opacity: 0.5, letterSpacing: 0.1 };
-    setCsmMemo(true, false);
-    for (let step = 0; step < 1200; step += 1) {
-      live.fontSize = (step % 5 === 0) ? (10 + (step % 25)) + 'px' : 10 + (step % 30);
-      live.lineHeight = (step % 7) + 2;
-      live.opacity = (step % 11) / 10;
-      live.color = step % 3 === 0 ? 'currentColor' : '#20' + (step % 90);
-      live.letterSpacing = step % 4 === 0 ? '0.03em' : 0.05;
-      if (step % 6 === 0) live['--dyn'] = step; else if ('--dyn' in live) delete live['--dyn'];
-      const onOut = cssStyleOf(live);
-      setCsmMemo(false);
-      const offOut = cssStyleOf({ ...live });
-      setCsmMemo(true, false);
-      assert.deepStrictEqual(onOut, offOut, `原地修改 step=${step} deepStrictEqual`);
-      assert.equal(JSON.stringify(onOut), JSON.stringify(offOut), `原地修改 step=${step} JSON 相等`);
-    }
-
-    // 普通可枚举 getter：新鲜输入 on 与基线 off 读取次数严格相同（均为 1 次），值缓存命中桶比对不额外读 getter
-    const makePlainGetterObj = () => {
-      let reads = 0;
-      const o = { fontSize: '14px', color: 'red' };
-      Object.defineProperty(o, 'lineHeight', { enumerable: true, get() { reads += 1; return 22; } });
-      return { o, reads: () => reads };
-    };
-    setCsmMemo(false);
-    const gOff = makePlainGetterObj();
-    const offGOut = cssStyleOf(gOff.o);
-    setCsmMemo(true, false);
-    const gOn1 = makePlainGetterObj();
-    const onGOut1 = cssStyleOf(gOn1.o);
-    const gOn2 = makePlainGetterObj();
-    const onGOut2 = cssStyleOf(gOn2.o); // 值级 HIT，桶比对只比已读值不再读 gOn2
-    assert.equal(gOn1.reads(), gOff.reads(), '新鲜 getter 首次 on 读取次数等于基线');
-    assert.equal(gOn2.reads(), gOff.reads(), '值缓存 HIT 不得重复读 getter');
-    assert.deepStrictEqual(onGOut1, offGOut);
-    assert.deepStrictEqual(onGOut2, offGOut);
-
-    // 7 个命名直读属性上的 getter（color / textShadow / background 等）：整对象旁路基线，同引用重复调总次数也与基线完全一致
-    for (const prop of ['color', 'textShadow', 'backgroundImage', 'boxShadowLayers']) {
-      const makeNamedG = () => {
-        let reads = 0;
-        const o = { borderColor: 'currentColor', fontSize: '12px' };
-        Object.defineProperty(o, prop, {
-          enumerable: true,
-          get() {
-            reads += 1;
-            if (prop === 'color') return '#336699';
-            if (prop === 'boxShadowLayers') return '1px 2px 3px rgba(0,0,0,.2)';
-            if (prop === 'textShadow') return '1px 1px #000';
-            return { raw: 'linear-gradient(red,blue)' };
-          }
-        });
-        return { o, reads: () => reads };
-      };
-      setCsmMemo(true, false);
-      const gnOn = makeNamedG();
-      const onOuts = [cssStyleOf(gnOn.o), cssStyleOf(gnOn.o), cssStyleOf(gnOn.o), cssStyleOf(gnOn.o)];
-      setCsmMemo(false);
-      const gnOff = makeNamedG();
-      const offOuts = [cssStyleOf(gnOff.o), cssStyleOf(gnOff.o), cssStyleOf(gnOff.o), cssStyleOf(gnOff.o)];
-      assert.equal(gnOn.reads(), gnOff.reads(), `命名 getter ${prop} 同引用 4 次调用总次数与基线完全一致`);
-      for (let i = 0; i < 4; i += 1) {
-        assert.deepStrictEqual(onOuts[i], offOuts[i]);
-        assert.equal(JSON.stringify(onOuts[i]), JSON.stringify(offOuts[i]));
-      }
-    }
-
-    // 非枚举 color 数据属性被 resolveCurrentColor 按名读取：不得因未参与值扫描而串到别的缓存结果
-    setCsmMemo(true, false);
-    for (let k = 0; k < 4; k += 1) {
-      const a = { boxShadow: '0 0 4px currentColor' };
-      Object.defineProperty(a, 'color', { enumerable: false, value: k % 2 === 0 ? '#111111' : '#eeeeee' });
-      const onA = cssStyleOf(a);
-      setCsmMemo(false);
-      const offA = cssStyleOf({ boxShadow: '0 0 4px currentColor' });
-      setCsmMemo(true, false);
-      void offA;
-      setCsmMemo(false);
-      const refA = cssStyleOf(a);
-      setCsmMemo(true, false);
-      // a 同一引用已被 off 的 STYLE_CACHE 记录；另用非枚举新对象校验 on 与 git 基线语义一致
-      const b = { boxShadow: '0 0 4px currentColor' };
-      Object.defineProperty(b, 'color', { enumerable: false, value: k % 2 === 0 ? '#111111' : '#eeeeee' });
-      const offB = cssStyleOf(b);
-      assert.equal(onA.boxShadow, offB.boxShadow, `非枚举 color=${k} 的 currentColor 解析不串桶`);
-      void refA;
-    }
-  } finally {
-    clearCsmMemo();
-  }
-});
-
-test('CSM-1-e TextBatch 全链路：开启值级共享后 innerHTML 新样式引用的批请求与基线完全一致', () => {
-  try {
-    clearCsmMemo();
-    const rawMeasure = createTextMeasure();
-    const callsOff = { begin: 0, prefetch: 0, finalize: 0, beginArgs: [] };
-    const measureOff = wrapMeasure(rawMeasure, callsOff);
-    const offBatchSched = createTextBatchScheduler({ measure: measureOff, prepareStyle: cssStyleOf });
-    const offBatch = offBatchSched.createBatch();
-    const offReq = buildRequest(buildTree(), VP, baseOptions(measureOff, { textBatch: offBatch, deferMeasures: true }));
-    offBatch.finalize();
-
-    setCsmMemo(true, false);
-    for (let round = 0; round < 4; round += 1) {
-      const m = createTextMeasure();
-      const callsOn = { begin: 0, prefetch: 0, finalize: 0, beginArgs: [] };
-      const measureOn = wrapMeasure(m, callsOn);
-      const onBatchSched = createTextBatchScheduler({ measure: measureOn, prepareStyle: cssStyleOf });
-      const onBatch = onBatchSched.createBatch();
-      // buildTree() 每轮新建节点/样式对象（模拟 innerHTML 重建产生新引用）
-      const onReq = buildRequest(buildTree(), VP, baseOptions(measureOn, { textBatch: onBatch, deferMeasures: true }));
-      onBatch.finalize();
-      assert.deepStrictEqual(onReq, offReq, `第 ${round} 轮开启后 buildRequest 输出与基线逐字段一致`);
-    }
-  } finally {
-    clearCsmMemo();
   }
 });

@@ -7,7 +7,7 @@
  *
  * 在构建机无头 Chrome 跑真实游戏页（运行用 typora-runtime.js / typora-compat.js 由当前源码内存现打，防旧 bundle 缓存）：
  *   - 包装页面真实 textBatch.createBatch 录制 buildRequest 实际传给 batch.request 的 rawStyle（与 metaOf 输入严格同源）；
- *   - 结合 compat UINode layoutStyleOf 遍历 + warm-manifest 样式字典，在 Node 侧用当前源码原函数计算并全量自校写 prebake.json。
+ *   - 结合 compat UINode layoutStyleOf 遍历与页面实采样式，在 Node 侧用当前源码原函数计算并全量自校写 prebake.json。
  */
 import { createServer } from "node:http";
 import fs from "node:fs";
@@ -290,9 +290,6 @@ export async function runPrebake(options = {}) {
   }
 
   const { buildPrebakeTable } = await import("./build-table.mjs");
-  const manifestPath = options.manifestPath
-    ? path.resolve(options.manifestPath)
-    : path.join(ROOT, "tools", "warm-manifests", game + ".json");
   const vp = collected.viewport || { width, height, dpr: 1 };
   const compactVp = { width: vp.width || width, height: vp.height || height, dpr: vp.dpr || 1 };
   const candidates = [...(collected.rawStyles || [])];
@@ -306,12 +303,6 @@ export async function runPrebake(options = {}) {
     } catch { /* ignore */ }
   }
   const layoutCount = candidates.length - recordedCount;
-  let manifestCount = 0;
-  if (fs.existsSync(manifestPath)) {
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    const styles = manifest.styles || {};
-    for (const k of Object.keys(styles)) { candidates.push(styles[k]); manifestCount += 1; }
-  }
   let compiledRules = [];
   if (fs.existsSync(compiledPath)) {
     const compiled = JSON.parse(fs.readFileSync(compiledPath, "utf8"));
@@ -353,7 +344,6 @@ export async function runPrebake(options = {}) {
     header: table.header,
     recordedBatchStyles: recordedCount,
     layoutCandidates: layoutCount || layoutCompactCount,
-    manifestCandidates: manifestCount,
     droppedAmbiguous: built.stats.droppedAmbiguous,
     selfCheckFailures: built.stats.selfCheckFailures,
     prebakeRequestsDuringCollection: collected.prebakeRequestsDuringOff || 0,
