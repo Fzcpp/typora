@@ -763,9 +763,19 @@
       "added": "2026-12-16"
     },
     {
+      "number": 153,
+      "id": "backdrop-filter-combo",
+      "added": "2026-12-24"
+    },
+    {
       "number": 154,
       "id": "filter-chain-clip",
       "added": "2026-12-17"
+    },
+    {
+      "number": 155,
+      "id": "nested-layer-composite",
+      "added": "2026-12-24"
     },
     {
       "number": 156,
