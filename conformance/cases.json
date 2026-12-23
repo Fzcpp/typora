@@ -1,6 +1,6 @@
 {
   "_about": "机制判定集的编号表：一例一号，永不重排。加用例时在末尾追加并递增 next，runner 会拒绝没有编号的用例目录。",
-  "next": 211,
+  "next": 213,
   "cases": [
     {
       "number": 1,
@@ -1010,6 +1010,11 @@
     {
       "number": 210,
       "id": "scrollheight-padding-bottom",
+      "added": "2026-12-23"
+    },
+    {
+      "number": 212,
+      "id": "grid-row-auto-shrink",
       "added": "2026-12-23"
     }
   ]
