@@ -26,7 +26,6 @@ import { createBackgroundImageRegistry } from "./background-images.js";
 import { inflateGzip } from "./inflate.js";
 import { decodeUtf8 } from "./wx-globals.js";
 import { createGameScriptRunner } from "./script-runner.js";
-import { createPrewarm } from "./prewarm.js";
 
 /**
  * R1：把 layoutPlan 结果折叠为 v2 Delta 局部刷新可用的外围 scope 根。
@@ -102,29 +101,6 @@ function resolveAgainstBase(url) {
     return new URL(url, document.baseURI).href;
   } catch {
     return url;
-  }
-}
-
-/**
- * 预热清单预取（B15）：与游戏资源并行、异步不阻塞启动；返回值永不 reject。
- * - warmManifestUrl 为 null/falsy（构建期无清单）：不发请求，由预热器按 manifest-unavailable 静默跳过；
- * - HTTP 404：可选清单缺失，返回 null（manifest-unavailable）；
- * - 网络错误 / 非 404 状态 / 同步异常：返回 { manifestError } 供预热器记录为 manifest-error（不 console、不阻断启动）。
- */
-export function prefetchWarmManifest(warmManifestUrl, fetchImpl = (typeof fetch === "function" ? fetch : null)) {
-  const failure = (error) => ({ manifestError: String(error && error.message ? error.message : error || "manifest-error") });
-  if (!warmManifestUrl) return Promise.resolve(null);
-  if (typeof fetchImpl !== "function") return null;
-  try {
-    return fetchImpl(resolveAgainstBase(warmManifestUrl), { cache: "default" })
-      .then((response) => {
-        if (response && response.ok) return response.text();
-        if (response && response.status === 404) return null;
-        return failure("warm-manifest HTTP " + (response && response.status != null ? response.status : "unknown"));
-      })
-      .catch(failure);
-  } catch (error) {
-    return Promise.resolve(failure(error));
   }
 }
 
@@ -1118,7 +1094,6 @@ export async function startTypora(options = {}) {
     bootToken = null,
     hideBootLoading = false,
     stickyBootLoading = false,
-    warmManifestUrl = "./warm-manifest.json",
     maxRenderScale,
     maxRenderPixels
   } = options;
@@ -1213,7 +1188,7 @@ export async function startTypora(options = {}) {
     };
   };
   const viewport = liveSize();
-  // P0①b：逻辑 DPR 写入共享 viewport（P0① viewportBitsOf/normalizeRequestViewport 与 P0② prewarm 键共用）。
+  // P0①b：逻辑 DPR 写入共享 viewport（与 viewportBitsOf/normalizeRequestViewport 共用）。
   const dprSyncEnabled = () => globalThis.__typoraDisableBootDprSync !== true;
   const liveDpr = () => resolveLogicalDpr(providedPlatform);
   if (dprSyncEnabled()) viewport.dpr = liveDpr();
@@ -1299,14 +1274,6 @@ export async function startTypora(options = {}) {
     viewport: { width: viewport.width, height: viewport.height }
   });
   const root = booted.root;
-
-  // B15 预热 manifest 预取：与游戏资源并行、异步不阻塞启动；预热器消费同一 promise（避免首帧后
-  // manifest 排在模型/纹理请求之后把网络等待算进预热预算）。
-  // warmManifestUrl 为 null/falsy（构建期无清单）时不发请求，预热器按 manifest-unavailable 静默跳过。
-  let prewarmManifestPromise = null;
-  if (globalThis.__typoraDisablePrewarm !== true) {
-    prewarmManifestPromise = prefetchWarmManifest(warmManifestUrl);
-  }
 
   // 3) 布局换成 Rust 内核（wasm 已在上面并行下载并编译）。
   const instance = await wasmInstancePromise;
@@ -1756,13 +1723,11 @@ export async function startTypora(options = {}) {
   const svgStyleText = svgStyleTextOf(compiled.rules || []);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
-  const imageAwareRunInvalidationOn = () => globalThis.__typoraEnableImageAwareRunInvalidation === true
-    && globalThis.__typoraDisableImageAwareRunInvalidation !== true;
   let scene = createScenePainter({
     renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
     transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
     // 图片解码完成通知：强制下一帧重绘并清段缓存（含图段在解码完成前烘焙的空白会被重建）。
-    onImageReady: () => { forcePaint = true; if (!imageAwareRunInvalidationOn()) forceUi = true; }
+    onImageReady: () => { forcePaint = true; forceUi = true; }
   });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
@@ -1841,206 +1806,6 @@ export async function startTypora(options = {}) {
   backgroundImages.scan(compiled.root, (node) => (node && node.style) || {});
   backgroundImages.scan(root, undefined, { compiled });
 
-  // B18 Step2b L2b S4：v2 开启时给 prewarm 注入 L2b v2Adapter（onTextMetric + 可替换的 Step2c 模板 warm 钩子）。
-  // 主线 L2a 的 TextRegistry.preload / TextBatch 与 Step2c TemplateCache 仍为协议预留（实现按 Chief 挂起），
-  // 因此默认 adapter 只收拢 P1 的字体签名/度量记录并在 kernel 无 warmTemplateState 时保留 P3 热身。
-  const createBootV2PrewarmAdapter = () => {
-    const preloaded = new Map();
-    let metricsSeen = 0;
-    let preloadAccepted = 0;
-    let preloadRejected = 0;
-    const templateWarmController = createV2TemplateWarmController({
-      measure,
-      textBatch,
-      kernel,
-      viewport,
-      getRootFontSize: () => rootFontSizePx(),
-      platformName: platform.name,
-      // 视口键含 DPR/renderScale（applyResize 更新 renderScale；本单不动 applyResize，过期项在重放/步进时校验丢弃）。
-      getViewportKey: () => viewportBitsOf(viewport) + ":dpr:" + String(renderScale),
-      getBootStopped: () => bootStopped,
-      getPrewarmStatus: () => (prewarmController && prewarmController.state ? prewarmController.state.status : null),
-    });
-    v2TemplateWarmController = templateWarmController;
-
-    return {
-      enabled: !!(kernel && kernel.kernelV2Available === true),
-      measure,
-      registry: textRegistry,
-      textBatch,
-      preloaded,
-      warmTemplateState: templateWarmController.warmTemplateState,
-      createWarmTemplateCursor: templateWarmController.createWarmTemplateCursor,
-      fontsReady: templateWarmController.fontsReady,
-      replayPendingTemplateWarm: templateWarmController.replayPendingTemplateWarm,
-      cancelPendingTemplateWarm: templateWarmController.cancelPendingTemplateWarm,
-      cancelActiveWarmCursors: templateWarmController.cancelActiveWarmCursors,
-      disposeTemplateWarm: templateWarmController.dispose,
-      get pendingTemplateWarm() { return templateWarmController.pendingTemplateWarm; },
-      getTemplateStats() { return typeof kernel.getTemplateStats === "function" ? kernel.getTemplateStats() : null; },
-      onTextMetric(record) {
-        if (!record || typeof record !== "object") return;
-        metricsSeen += 1;
-        const key = String(record.styleRef || "") + "\u0000" + String(record.text || "");
-        preloaded.set(key, record);
-        // B18 Step2c C1：I17 preload 条目进入共享 TextRegistry（失败不阻断预热）。
-        try {
-          const entry = {
-            fontKey: record.fontSigKey,
-            styleCompactKey: record.styleCompactKey != null ? record.styleCompactKey : styleCompactKeyOf(record.cssStyle || record.metricsStyle || {}),
-            text: record.text,
-            variant: record.variant,
-            viewportBits: record.viewportBits,
-            metricsRev: record.metricsRev,
-            metrics: record.metrics,
-            ...(Array.isArray(record.advances) ? { advances: record.advances } : {}),
-          };
-          const result = textRegistry.preload([entry]);
-          preloadAccepted += Number(result && result.accepted) || 0;
-          preloadRejected += Number(result && result.rejected) || 0;
-        } catch { preloadRejected += 1; }
-        try {
-          if (typeof globalThis.__typoraTextRegistryPreload === "function") {
-            globalThis.__typoraTextRegistryPreload(record);
-          }
-        } catch { /* 外部 TextRegistry 接线失败不影响预热 */ }
-      },
-      get metricsSeen() { return metricsSeen; },
-      get size() { return preloaded.size; },
-      get preloadAccepted() { return preloadAccepted; },
-      get preloadRejected() { return preloadRejected; },
-    };
-  };
-  const v2PrewarmAdapter = globalThis.__typoraV2Adapter && typeof globalThis.__typoraV2Adapter === "object"
-    ? globalThis.__typoraV2Adapter
-    : createBootV2PrewarmAdapter();
-  if (v2PrewarmAdapter && typeof v2PrewarmAdapter.cancelPendingTemplateWarm === "function") {
-    cancelPendingTemplateWarmHook = (reason) => v2PrewarmAdapter.cancelPendingTemplateWarm(reason);
-  } else if (v2TemplateWarmController) {
-    cancelPendingTemplateWarmHook = (reason) => v2TemplateWarmController.cancelPendingTemplateWarm(reason);
-  }
-  let prewarmController = null;
-  if (globalThis.__typoraDisablePrewarm === true) {
-    globalThis.__typoraPrewarmState = {
-      status: "disabled", stage: null, completed: 0, total: 0, elapsedMs: 0, prewarmMs: 0,
-      skipped: [], errors: [], abortedByInput: false, abortedReason: "disabled",
-      cellsBefore: 0, cellsAfter: 0, atlasUsageBefore: null, atlasUsageAfter: null
-    };
-  } else {
-    prewarmController = createPrewarm({
-      manifestUrl: warmManifestUrl ? resolveAgainstBase(warmManifestUrl) : null,
-      manifestPromise: prewarmManifestPromise,
-      viewport, platformName: platform.name,
-      rootFontSize: () => rootFontSizePx(),
-      measure,
-      measureFn: (style, text, node, opts) => measure.measure(cssStyleOf(style), text, node, opts),
-      advancesFn: (style, text, node, opts) => measure.advances(cssStyleOf(style), text, node, opts),
-      // scene/renderer 会随 resize 重建；用委托对象始终指向当前实例。
-      scene: { warmGlyphs: (reqs) => scene.warmGlyphs(reqs), atlasUsage: () => scene.atlasUsage() },
-      get renderer() { return renderer; }, gl, kernel,
-      kickPrograms: () => kickRendererPrograms(gl),
-      win: window,
-      isStopped: () => bootStopped,
-      ...(v2PrewarmAdapter ? { v2Adapter: v2PrewarmAdapter } : {}),
-    });
-    // P0④：不修改 prewarm.js（布局 Phase1 WIP），在 boot 侧包装外部可调用的 abort/dispose/cancelBeforeStart，
-    // 先取消 pending 模板与活动游标再执行原方法。
-    for (const methodName of ["abort", "dispose", "cancelBeforeStart"]) {
-      const original = prewarmController[methodName];
-      if (typeof original !== "function") continue;
-      prewarmController[methodName] = (...args) => {
-        const reason = String(args && args[0] != null ? args[0] : methodName);
-        try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook(reason); } catch { /* ignore */ }
-        return original.apply(prewarmController, args);
-      };
-    }
-    if (v2PrewarmAdapter) {
-      try { globalThis.__typoraV2PrewarmAdapter = v2PrewarmAdapter; } catch { /* ignore */ }
-      if (typeof v2PrewarmAdapter.replayPendingTemplateWarm === "function") {
-        replayPendingTemplateWarmHook = (...args) => v2PrewarmAdapter.replayPendingTemplateWarm(...args);
-      }
-    }
-  }
-  let prewarmStartScheduled = false;
-  let prewarmWaitTimer = null;
-  let prewarmWaitInputBound = false;
-  let prewarmWaitCancelled = false;
-  const clearPrewarmWait = () => {
-    if (prewarmWaitTimer != null) { try { clearTimeout(prewarmWaitTimer); } catch { /* ignore */ } prewarmWaitTimer = null; }
-    if (prewarmWaitInputBound) {
-      prewarmWaitInputBound = false;
-      try { window.removeEventListener("pointerdown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("keydown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("touchstart", onPrewarmWaitInput, true); } catch { /* ignore */ }
-    }
-  };
-  const onPrewarmWaitInput = () => {
-    prewarmWaitCancelled = true;
-    clearPrewarmWait();
-    try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook("input"); } catch { /* ignore */ }
-    try { prewarmController?.cancelBeforeStart?.("input"); } catch { /* ignore */ }
-  };
-  // prewarm.js 内部 onInput 直接走私有 abort（不经 controller.abort）：在 boot 侧另挂 capture 输入监听，
-  // prewarm 运行中一旦发生输入立即取消 pending/active 模板游标（prewarm 结束后不再触发）。
-  let warmCancelInputBound = false;
-  const onWarmCancelInput = () => {
-    if (bootStopped) return;
-    const ps = prewarmController && prewarmController.state ? prewarmController.state.status : null;
-    if (ps !== "running") return;
-    try { if (typeof cancelPendingTemplateWarmHook === "function") cancelPendingTemplateWarmHook("input"); } catch { /* ignore */ }
-  };
-  if (prewarmController && typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    warmCancelInputBound = true;
-    try { window.addEventListener("pointerdown", onWarmCancelInput, true); } catch { /* ignore */ }
-    try { window.addEventListener("keydown", onWarmCancelInput, true); } catch { /* ignore */ }
-    try { window.addEventListener("touchstart", onWarmCancelInput, true); } catch { /* ignore */ }
-  }
-  const schedulePrewarmStart = () => {
-    if (!prewarmController || prewarmStartScheduled) return;
-    prewarmStartScheduled = true;
-    const begin = () => {
-      clearPrewarmWait();
-      if (!bootStopped && !prewarmWaitCancelled) { try { prewarmController.start(); } catch { /* 预热失败不挡启动 */ } }
-    };
-    // 等待期间用户先输入：不再后台抢主线程（状态记为 aborted/input）。
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      prewarmWaitInputBound = true;
-      try { window.addEventListener("pointerdown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.addEventListener("keydown", onPrewarmWaitInput, true); } catch { /* ignore */ }
-      try { window.addEventListener("touchstart", onPrewarmWaitInput, true); } catch { /* ignore */ }
-    }
-    // 首帧后先等主线程出现连续可调度窗口再启动：避开游戏自身首帧同步长任务
-    // （如 three.js 首次 WebGLProgram.getUniforms 在软件 GL 下可阻塞 ~1.8s）；
-    // 若页面没有长任务，约 384ms 静默后即开始；有长任务则在其结束后的首个 tick 启动。
-    const waitQuiet = () => {
-      const nowFn = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
-      const t0 = nowFn();
-      let last = t0;
-      let quietTicks = 0;
-      const TICK_MS = 48;
-      const QUIET_NEED = 8;
-      const MAX_WAIT_MS = 1800;
-      const tick = () => {
-        prewarmWaitTimer = null;
-        if (bootStopped || prewarmWaitCancelled) return;
-        const now = nowFn();
-        const gap = now - last;
-        last = now;
-        if (gap <= 140) quietTicks += 1; else quietTicks = 0;
-        if (quietTicks >= QUIET_NEED || now - t0 >= MAX_WAIT_MS) { begin(); return; }
-        prewarmWaitTimer = setTimeout(tick, TICK_MS);
-      };
-      prewarmWaitTimer = setTimeout(tick, TICK_MS);
-    };
-    const waitFirstPaint = () => {
-      if (bootStopped || prewarmWaitCancelled) return;
-      if (paints > 0) waitQuiet();
-      else requestAnimationFrame(waitFirstPaint);
-    };
-    if (typeof requestAnimationFrame !== "function") { prewarmWaitTimer = setTimeout(begin, 16); return; }
-    requestAnimationFrame(waitFirstPaint);
-  };
-
   const paintFrame = (now) => {
     if (bootStopped) return;
     // realm rAF 可能不带时间戳或传 0（见 wx 平台 raf 的注释）：消毒后再喂动画时钟，
@@ -2083,16 +1848,6 @@ export async function startTypora(options = {}) {
         runPendingLayout(forceLayout);
         forceLayout = false;
         layouts += 1;
-      }
-      // HFLUSH-1（默认 off）：延迟到 rAF 的点击后 hover 重评估在本帧布局后、scene.paint 前消费；
-      // 纯绘制 hover 直接进本帧 scene.paint，仅 hover 改动几何（layoutVersion 变化）时补跑一次增量 layout。
-      if (globalThis.__typoraEnableDeferHoverFlush === true
-        && globalThis.__typoraDisableDeferHoverFlush !== true
-        && input && typeof input.consumePendingHoverRefresh === 'function') {
-        if (input.consumePendingHoverRefresh()) {
-          runPendingLayout(false);
-          layouts += 1;
-        }
       }
       // 布局/容器查询期间可能又 markDirtySource；在 scene 重收前一次取走本帧源列表，
       // 避免 scene 再遍历整棵树找 _paintSource。开关回退时仍然取走（防止集合累积）。
@@ -2259,7 +2014,7 @@ export async function startTypora(options = {}) {
       else booted.dom.setViewport?.({ width: next.width, height: next.height });
     } catch { /* 自定义平台缺少 shim 接口时仅依赖下方强制重排 */ }
     if (syncDpr) {
-      // P0④ 清理联动：视口或 DPR 变化后取消过期 pending 模板 warm（P0② prewarm 复合键读共享 options.viewport）。
+      // P0④ 清理联动：视口或 DPR 变化后取消过期的 pending 模板 warm。
       try { v2TemplateWarmController?.cancelPendingTemplateWarm?.("resize"); } catch { /* ignore */ }
     }
     renderScale = computeRenderScale();
@@ -2271,7 +2026,7 @@ export async function startTypora(options = {}) {
     scene = createScenePainter({
       renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
-      onImageReady: () => { forcePaint = true; if (!imageAwareRunInvalidationOn()) forceUi = true; }
+      onImageReady: () => { forcePaint = true; forceUi = true; }
     });
     // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。
     backgroundImages.attachRenderer(renderer);
@@ -2454,7 +2209,7 @@ export async function startTypora(options = {}) {
     engine: "typora",
     mode: "gl2-page",
     canvas, gl, get renderer() { return renderer; }, root, dom: booted.dom, platform, input,
-    viewport, compiled, backgroundImages, prewarm: prewarmController, measure, textBatch,
+    viewport, compiled, backgroundImages, measure, textBatch,
     refresh() { forceLayout = true; forcePaint = true; forceUi = true; },
     resize: applyResize,
     // 同进程切换接口：stop() 拆除本代（幂等）；showBootLoading 供切换器在加载分包期间
@@ -2476,19 +2231,11 @@ export async function startTypora(options = {}) {
     if (bootStopped) return;
     bootStopped = true;
     bootTokenObj.stopped = true;
-    try { clearPrewarmWait(); } catch { /* ignore */ }
     try {
       if (v2TemplateWarmController && typeof v2TemplateWarmController.dispose === "function") v2TemplateWarmController.dispose("boot-stop");
     } catch { /* ignore */ }
     try { v2MetricsRevision?.dispose?.(); } catch { /* ignore */ }
     try { replayPendingTemplateWarmHook = null; cancelPendingTemplateWarmHook = null; } catch { /* ignore */ }
-    if (warmCancelInputBound) {
-      warmCancelInputBound = false;
-      try { window.removeEventListener("pointerdown", onWarmCancelInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("keydown", onWarmCancelInput, true); } catch { /* ignore */ }
-      try { window.removeEventListener("touchstart", onWarmCancelInput, true); } catch { /* ignore */ }
-    }
-    try { prewarmController?.dispose?.(); } catch { /* 预热停止失败不挡切换 */ }
     // P0①b：在 P0④ warm dispose 清理完成之后移除 DPR matchMedia 监听。
     try { dprWatcher.dispose(); } catch { /* ignore */ }
     try { window.removeEventListener("resize", scheduleResize); } catch { /* ignore */ }
@@ -2876,7 +2623,6 @@ export async function startTypora(options = {}) {
   } catch (error) {
     try { console.error("[typora] DOMContentLoaded 派发异常", error && error.message ? error.message : error); } catch { /* ignore */ }
   }
-  schedulePrewarmStart();
   // 入口脚本跑完后**不要同步摘**加载页：第二次进入同一款游戏（模块已缓存、bundle 执行
   // 很快）时同步摘会让加载页存活不到一帧，看起来"第二次切换没有 loading"。统一给
   // 约 0.7s 的可见窗口再摘（paintFrame 的首帧+450ms 路径可能更早摘，二者都非 sticky 才执行；

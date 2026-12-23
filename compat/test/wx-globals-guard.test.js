@@ -6,10 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { encodeTextBundleBytes } from '../../src/layout/wasm-kernel.js';
 import { createTextRegistry, styleCompactKeyOf, viewportBitsOf } from '../../src/layout/text-registry.js';
 import { gzipSync } from 'node:zlib';
-import { readFileSync as readFileSyncNode } from 'node:fs';
 import { installWxGlobals, readPackaged } from '../../src/page/wx-globals.js';
 import { startWxCollection } from '../../src/page/wx-entry.js';
-import { prefetchWarmManifest } from '../../src/page/boot.js';
 import { createWxPlatform } from '../src/platform/wx.js';
 import { boot } from '../src/boot.js';
 
@@ -239,7 +237,7 @@ test('无 TextEncoder/TextDecoder：模块顶层求值不抛错，懒回退与�
   assert.equal(result.preload.bytes, expectedPreload.bytes, 'text-registry 懒编码器字节口径与原生不一致');
 });
 
-test('方案B：包内 ./warm-manifest.json 经 resolveAgainstBase 实际形态命中同名 .gz 透明解压且零 wx.request', async () => {
+test('包内 .gz 资源经 window.fetch 命中同名 .gz 透明解压且零 wx.request', async () => {
   const saved = snapshotGlobals();
   const warnings = [];
   const originalWarn = console.warn;
@@ -247,11 +245,9 @@ test('方案B：包内 ./warm-manifest.json 经 resolveAgainstBase 实际形态�
   const readPaths = [];
   try {
     console.warn = (...args) => { warnings.push(args.join(' ')); };
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-    const pak = path.join(repoRoot, 'tools/warm-manifests/clash-royale.json');
-    const rawText = readFileSyncNode(pak, 'utf8');
-    const gzBuf = gzipSync(Buffer.from(rawText, 'utf8'), { level: 9 });
-    const fsMap = new Map([['games/clash-royale/warm-manifest.json.gz', gzBuf]]);
+    const payloadText = JSON.stringify({ tag: 'inline-pkg-sample', items: [1, 2, 3] });
+    const gzBuf = gzipSync(Buffer.from(payloadText, 'utf8'), { level: 9 });
+    const fsMap = new Map([['games/sample-game/config/pack.json.gz', gzBuf]]);
     const fsStub = {
       readFileSync(file, encoding) {
         const key = String(file);
@@ -270,41 +266,22 @@ test('方案B：包内 ./warm-manifest.json 经 resolveAgainstBase 实际形态�
       getStorageSync: () => '', setStorageSync() {}, removeStorageSync() {},
       onTouchStart() {}, onTouchMove() {}, onTouchEnd() {}, onTouchCancel() {}, onShow() {}, onHide() {},
     };
-    const out = installWxGlobals(wx, { packageRoot: 'games/clash-royale' });
-    // boot.js 里 prefetch 的实际形态分两段：installed wx-globals doc 的 baseURI 为 wx://game/，
-    // 但 startTypora 在 compat.boot 安装 DOM shim 后才调用 prefetch；compat documentObject 无 baseURI，
-    // resolveAgainstBase 对 './warm-manifest.json' 会抛 Invalid URL 并原样返回相对路径。
-    // 因此真实链路请求形态是相对路径本身；显式断言该形态同时覆盖绝对化失败回退。
-    const resolved = (() => { try { return new URL('./warm-manifest.json', out.document.baseURI).href; } catch { return './warm-manifest.json'; } })();
-    assert.equal(resolved, 'wx://game/warm-manifest.json', 'wx-globals doc 阶段的绝对化形态（供对照）');
-    await assert.rejects(out.window.fetch(resolved), /fetch 失败/, 'wx://gam mit 形态在当前 readPackaged 下应未命中并回退 wx.request（已登记为路径形态缺口的最小证据）');
-    assert.equal(requestCount, 1, '绝对形态未命中时才走 wx.request（现状证据）');
-    requestCount = 0; warnings.length = 0; readPaths.length = 0;
-    const response = await out.window.fetch('./warm-manifest.json');
+    const out = installWxGlobals(wx, { packageRoot: 'games/sample-game' });
+    const response = await out.window.fetch('./config/pack.json');
     assert.equal(response.ok, true);
     const parsed = JSON.parse(await response.text());
-    assert.equal(parsed.schema, 'b17-warm-manifest-v1');
-    assert.equal(parsed.game, 'clash-royale');
+    assert.equal(parsed.tag, 'inline-pkg-sample');
+    assert.deepEqual(parsed.items, [1, 2, 3]);
     assert.equal(requestCount, 0, '包内命中后不得调用 wx.request');
     assert.equal(warnings.filter((w) => w.includes('包内读取未命中')).length, 0, '不得出现包内未命中警告');
-    assert.ok(readPaths.some(([p]) => p.endsWith('warm-manifest.json.gz')), '应命中 gz 候选: ' + readPaths.map((x) => x[0]).join(','));
-    // 直调 readPackaged 同一形态（不带 scheme 的相对路径）也应透明解压。
-    const direct = readPackaged(wx, './warm-manifest.json', false, 'games/clash-royale');
+    assert.ok(readPaths.some(([p]) => p.endsWith('pack.json.gz')), '应命中 gz 候选: ' + readPaths.map((x) => x[0]).join(','));
+    const direct = readPackaged(wx, './config/pack.json', false, 'games/sample-game');
     assert.equal(typeof direct, 'string');
-    assert.equal(JSON.parse(direct).game, 'clash-royale');
+    assert.equal(JSON.parse(direct).tag, 'inline-pkg-sample');
   } finally {
     console.warn = originalWarn;
     restoreGlobals(saved);
   }
-});
-
-test('方案B：prefetchWarmManifest(null) 零 fetch 零 wx.request，undefined 同样静默', async () => {
-  let fetchCount = 0;
-  const fetchImpl = async () => { fetchCount += 1; throw new Error('must not fetch'); };
-  assert.equal(await prefetchWarmManifest(null, fetchImpl), null);
-  assert.equal(await prefetchWarmManifest(undefined, fetchImpl), null);
-  assert.equal(await prefetchWarmManifest('', fetchImpl), null);
-  assert.equal(fetchCount, 0);
 });
 
 

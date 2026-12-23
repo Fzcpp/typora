@@ -6,8 +6,6 @@
  * 形状转换：数字 → px、结构化图层 → 原文（raw）、其余原样。
  */
 
-import { markSharedCssStyleObject } from "../layout/text-registry.js";
-
 // 无单位的值：补 px 会造出非法 CSS（fontWeight 变 "700px"）。
 const UNITLESS = new Set([
   "fontWeight", "opacity", "zIndex", "flexGrow", "flexShrink", "order", "lineHeightMultiplier",
@@ -99,9 +97,9 @@ export function createViewportStyleCache() {
  * @param {object} style 兼容层的计算样式
  * @returns {object} 渲染器可直接读的样式
  */
-// 原 cssStyleOf 纯计算体（逻辑与原函数逐行一致；entriesArg 仅用于 on miss 复用已读属性对，避免二次枚举）。
-function computeCssStyleOf(style, entriesArg) {
-  const entries = entriesArg === undefined ? Object.entries(style || {}) : entriesArg;
+// cssStyleOf 纯计算体（按对象引用缓存未命中时调用）。
+function computeCssStyleOf(style) {
+  const entries = Object.entries(style || {});
   const out = {};
   // 背景缺省必须是 transparent：渲染器拿不到 backgroundColor 时会按黑色兜底，
   // 于是每个盒都被刷成一块黑（试过整页变黑的版本）。
@@ -231,8 +229,11 @@ function computeCssStyleOf(style, entriesArg) {
   return out;
 }
 
-// 原 cssStyleOf 按输入对象引用缓存的路径：off 时完全走此函数（逻辑与基线逐行一致）。
-function cssStyleOfBaseline(style = {}) {
+/**
+ * @param {object} style 兼容层的计算样式
+ * @returns {object} 渲染器可直接读的样式
+ */
+export function cssStyleOf(style = {}) {
   // 一次布局里同一个节点的样式会被 measure / advances / 字体度量读 3–4 次；
   // 计算样式对象本身是缓存的，按对象身份复用转换结果。
   const cached = STYLE_CACHE.get(style);
@@ -240,134 +241,6 @@ function cssStyleOfBaseline(style = {}) {
   const out = computeCssStyleOf(style);
   STYLE_CACHE.set(style, out);
   return out;
-}
-
-// CSM-1：值级共享缓存——按「当次 Object.entries 读到的键值」共享同一个结果对象引用。
-// 正确性铁律：
-//  1) 每次调用实时扫当前属性值（绝不按输入引用缓存值），原地修改输入后哈希/键值随之改变不会拿旧值；
-//  2) 哈希只用于定位固定槽位（总数硬上限 2048 条），命中前必须做桶内原始键值精确全等复核（区分 string/number/null/undefined，=== 严格等）；
-//  3) cssStyleOf 循环外按名直读的 7 个属性若为非普通 getter/setter/非自身可枚举/继承属性，在任何值读取前直接旁路基线；
-//  4) 普通可枚举键全程只被 Object.entries 读一次：桶内比对与 miss 计算全部复用该 entries，绝不二次读取 style[k]；
-//  5) 非原始值对象/数组、NaN/±Infinity 不写入值槽（复用 entries 纯计算返回），避免引用比较与 NaN 语义歧义。
-const CSS_VALUE_MEMO_NAMED_KEYS = ["boxShadowLayers", "textShadow", "backgroundImage", "background", "textStroke", "WebkitTextStroke", "color"];
-const CSS_VALUE_MEMO_MAX_ENTRIES = 2048;
-const CSS_VALUE_MEMO_ADMISSION_MASK = CSS_VALUE_MEMO_MAX_ENTRIES - 1;
-// 整数哈希 → 候选条目数组（桶链）：不同哈希永不互相驱逐，同哈希/不同哈希碰撞均由精确复核区分。
-const cssValueBuckets = new Map();
-let cssValueEntryCount = 0;
-// 二次出现准入整数标签表（不持对象引用）：全唯一 miss 流只写整数、不插入对象桶，避免纯 miss 的桶分配与 GC 尖峰。
-const cssValueSeenTags = new Int32Array(CSS_VALUE_MEMO_MAX_ENTRIES).fill(-1);
-const cssValueF64 = new Float64Array(1);
-const cssValueU32 = new Uint32Array(cssValueF64.buffer);
-
-function cssValueStringHash(value) {
-  const len = value.length;
-  if (len === 0) return 0x811c9dc5;
-  return ((len * 0x01000193) ^ (value.charCodeAt(0) << 7) ^ (value.charCodeAt(len >>> 1) << 13) ^ (value.charCodeAt(len - 1) << 19)) >>> 0;
-}
-
-function cssStyleOfValueMemo(style) {
-  if (!style || typeof style !== "object" || Array.isArray(style)) return cssStyleOfBaseline(style);
-  // 先守卫循环外按名直读的 7 个属性（尚未读任何值，回退基线时 getter 次数与基线逐字一致）。
-  for (let i = 0; i < CSS_VALUE_MEMO_NAMED_KEYS.length; i += 1) {
-    const namedKey = CSS_VALUE_MEMO_NAMED_KEYS[i];
-    if (namedKey in style) {
-      const d = Object.getOwnPropertyDescriptor(style, namedKey);
-      if (!d || !d.enumerable || d.get || d.set) return cssStyleOfBaseline(style);
-    }
-  }
-  const entries = Object.entries(style);
-  const n = entries.length;
-  let sum = 0;
-  let xo = 0;
-  for (let i = 0; i < n; i += 1) {
-    const key = entries[i][0];
-    const value = entries[i][1];
-    let valueHash;
-    if (typeof value === "string") {
-      valueHash = cssValueStringHash(value);
-    } else if (typeof value === "number") {
-      if (!Number.isFinite(value)) return computeCssStyleOf(style, entries);
-      cssValueF64[0] = value === 0 ? 0 : value;
-      valueHash = (cssValueU32[0] ^ Math.imul(cssValueU32[1], 0x9e3779b1)) >>> 0;
-    } else if (value === null) {
-      valueHash = 11;
-    } else if (value === undefined) {
-      valueHash = 23;
-    } else if (typeof value === "boolean") {
-      valueHash = value ? 0x5bd1e995 : 0x1b873593;
-    } else {
-      return computeCssStyleOf(style, entries);
-    }
-    const kh = (cssValueStringHash(key) ^ Math.imul(valueHash, 0x85ebca6b)) >>> 0;
-    sum = (sum + kh) >>> 0;
-    xo = (xo ^ (kh + 0x9e3779b9)) >>> 0;
-  }
-  let hash = (sum ^ Math.imul(xo, 0x27d4eb2d) ^ Math.imul(n, 0x165667b1)) >>> 0;
-  hash = Math.imul(hash ^ (hash >>> 16), 0x7feb352d) >>> 0;
-  hash = (hash ^ (hash >>> 15)) >>> 0;
-  const bucket = cssValueBuckets.get(hash);
-  if (bucket !== undefined) {
-    for (let b = 0; b < bucket.length; b += 1) {
-      const entry = bucket[b];
-      if (entry.count !== n) continue;
-      const stored = entry.entries;
-      let same = true;
-      // 键序一致快路径：原始键 === 且原始值 === 逐位复核（桶内精确全等，绝不靠哈希不碰撞洗白）。
-      for (let i = 0; i < n; i += 1) {
-        if (stored[i][0] !== entries[i][0] || stored[i][1] !== entries[i][1]) { same = false; break; }
-      }
-      if (!same) {
-        // 同内容不同键序：惰性建一次 Map 按 key 查原始 value 做无序精确复核。
-        let map = entry.map;
-        if (map === null) {
-          map = new Map(stored);
-          entry.map = map;
-        }
-        same = map.size === n;
-        if (same) {
-          for (let i = 0; i < n; i += 1) {
-            const k = entries[i][0];
-            const v = entries[i][1];
-            if (map.get(k) !== v || (v === undefined && !map.has(k))) { same = false; break; }
-          }
-        }
-      }
-      if (same) {
-        if (!entry.marked) { markSharedCssStyleObject(entry.out); entry.marked = true; }
-        return entry.out;
-      }
-    }
-  }
-  // 纯计算：复用已读的 entries，且不读不写按输入引用索引的 STYLE_CACHE。
-  const out = computeCssStyleOf(style, entries);
-  const tagIdx = hash & CSS_VALUE_MEMO_ADMISSION_MASK;
-  if (cssValueSeenTags[tagIdx] !== (hash | 0)) {
-    cssValueSeenTags[tagIdx] = hash | 0;
-    return out;
-  }
-  const entry = { count: n, entries, map: null, marked: false, out };
-  // 容量硬上限 2048 条：满时整表清空重建（spec 允许 clear 整表），始终有界。
-  if (cssValueEntryCount >= CSS_VALUE_MEMO_MAX_ENTRIES) {
-    cssValueBuckets.clear();
-    cssValueEntryCount = 0;
-  }
-  if (bucket !== undefined) bucket.push(entry);
-  else cssValueBuckets.set(hash, [entry]);
-  cssValueEntryCount += 1;
-  return out;
-}
-
-/**
- * @param {object} style 兼容层的计算样式
- * @returns {object} 渲染器可直接读的样式
- */
-export function cssStyleOf(style = {}) {
-  if (globalThis.__typoraEnableCssStyleValueMemo === true
-    && globalThis.__typoraDisableCssStyleValueMemo !== true) {
-    return cssStyleOfValueMemo(style);
-  }
-  return cssStyleOfBaseline(style);
 }
 
 export default cssStyleOf;

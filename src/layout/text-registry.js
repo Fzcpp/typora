@@ -72,7 +72,7 @@ function normalizeVariantKey(variant) {
   return String(variant);
 }
 
-function computeStyleCompactKeyOf(style) {
+export function styleCompactKeyOf(style) {
   const source = style && typeof style === "object" ? style : {};
   // 单趟键收集（免 .filter 闭包与中间数组）+ 预分配 pair 数组，保留 V8 C++ JSON.stringify 原生序列化器。
   // 微基准实测逐键 JSON.stringify 再 JS 拼串比一次原生 JSON.stringify(parts) 慢 ~1.75x，故不手拼字符串。
@@ -102,32 +102,6 @@ function computeStyleCompactKeyOf(style) {
   return JSON.stringify(parts);
 }
 
-// CSM-1：只挂在 cssStyleOf 值缓存确认共享的结果对象上的白名单与结果串缓存。
-// 外部传入的可变对象不在 SHARED_CSS_STYLE_OBJECTS 中，永不读写 STYLE_COMPACT_KEY_MEMO。
-const SHARED_CSS_STYLE_OBJECTS = new WeakSet();
-const STYLE_COMPACT_KEY_MEMO = new WeakMap();
-
-/** 内部：由 cssStyleOf 值级共享缓存登记已被复用的共享结果对象。 */
-export function markSharedCssStyleObject(obj) {
-  SHARED_CSS_STYLE_OBJECTS.add(obj);
-  return obj;
-}
-
-/** 规范化样式键：排序后的纯数据序列化，供 preload / TextBatch 批次键复用。 */
-export function styleCompactKeyOf(style) {
-  if (globalThis.__typoraEnableCssStyleValueMemo === true
-    && globalThis.__typoraDisableCssStyleValueMemo !== true
-    && style !== null && typeof style === "object") {
-    if (SHARED_CSS_STYLE_OBJECTS.has(style)) {
-      const cached = STYLE_COMPACT_KEY_MEMO.get(style);
-      if (cached !== undefined) return cached;
-      const computed = computeStyleCompactKeyOf(style);
-      STYLE_COMPACT_KEY_MEMO.set(style, computed);
-      return computed;
-    }
-  }
-  return computeStyleCompactKeyOf(style);
-}
 
 function normalizeRev(value) {
   const number = Number(value);

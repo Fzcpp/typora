@@ -382,26 +382,6 @@ async function buildGameBundleFromSource(g) {
 }
 
 
-// ---- 预热清单（方案 B）：仓内 tools/warm-manifests/<id>.json 存在才 gzip 入分包并让该款在
-// 微信端拿到真实清单；请求路径保持 ./warm-manifest.json（readPackaged 透明命中同名 .gz
-// 并解压），绝不把数百 KB 明文塞进分包。无清单的游戏与大厅显式传 warmManifestUrl: null，
-// 配合 wx-entry 的 null 直传，构建期无清单时绝不落入 boot 的默认 URL 网络请求。
-function warmManifestFor(id) {
-  return existsSync(path.join(root, "tools", "warm-manifests", id + ".json")) ? "./warm-manifest.json" : null;
-}
-
-function writeWarmManifestGz(id, subDir) {
-  const manifestPath = path.join(root, "tools", "warm-manifests", id + ".json");
-  const outPath = path.join(subDir, "warm-manifest.json.gz");
-  if (!existsSync(manifestPath)) {
-    try { rmSync(outPath, { force: true }); } catch { /* 清不掉也不挡构建 */ }
-    return false;
-  }
-  const raw = readFileSync(manifestPath);
-  writeFileSync(outPath, gzipSync(raw, { level: 9 }));
-  return true;
-}
-
 function gameBodyLines(sourceText, id, paths) {
   return [
     // async：部分游戏入口带顶层 await（如 metro-dash），内联进普通函数会语法错误；
@@ -423,7 +403,6 @@ function gameBodyLines(sourceText, id, paths) {
     "    compiledUrl: " + JSON.stringify((paths && paths.compiledUrl) || ("./games/" + id + "/compiled.json.gz")) + ",",
     "    scriptUrl: " + JSON.stringify((paths && paths.scriptUrl) || ("./games/" + id + "/game.iife.js")) + ",",
     "    packageRoot: " + JSON.stringify((paths && paths.packageRoot) || ("games/" + id)) + ",",
-    "    warmManifestUrl: " + JSON.stringify(paths && paths.warmManifestUrl != null ? paths.warmManifestUrl : null) + ",",
     ...((paths && paths.prebakeUrl) ? ["    prebakeUrl: " + JSON.stringify(paths.prebakeUrl) + ","] : []),
     "    runGame: __typoraRunGame,",
     "    bootToken: typoraOpts.bootToken || null,",
@@ -461,7 +440,7 @@ for (const g of games) {
     "// 由 typora/tools/build-collection.mjs 生成（游戏分包入口），不要手改。",
     "const { startWxGame } = require(\"../../shared/typora.js\");",
     ...prelude,
-    ...gameBodyLines(sourceText, g.id, { ...(config.prebake ? { prebakeUrl: "./games/" + g.id + "/prebake.bin.gz" } : {}), warmManifestUrl: warmManifestFor(g.id) }),
+    ...gameBodyLines(sourceText, g.id, { ...(config.prebake ? { prebakeUrl: "./games/" + g.id + "/prebake.bin.gz" } : {}) }),
     ""
   ].join("\n");
   let wrapperOut = wrapperText;
@@ -476,7 +455,6 @@ for (const g of games) {
   const compiledObj = JSON.parse(readFileSync(path.join(g.webDir, "compiled.json"), "utf8"));
   const encodedText = JSON.stringify(encodeCompiled(compiledObj));
   writeFileSync(path.join(subDir, "compiled.json.gz"), gzipSync(Buffer.from(encodedText, "utf8"), { level: 9 }));
-  writeWarmManifestGz(g.id, subDir);
   copyAssetsCompressed(path.join(g.webDir, "assets"), path.join(subDir, "assets"));
   // 运行时数据目录（switch-lab 的 data/report.json + 判定截图）：只拷 assets 时
   // 这些 fetch 路径在真机上全部 404。存在才拷，压缩规则与 assets 一致。
@@ -585,7 +563,7 @@ body { font-family: sans-serif; color: #23283a; }
   const lobbyWrapperText = [
     "// 由 typora/tools/build-collection.mjs 生成（大厅入口），不要手改。",
     "const { startWxGame } = require(\"../shared/typora.js\");",
-    ...gameBodyLines(lobbyBundleText, "lobby", { compiledUrl: "./lobby/compiled.json.gz", scriptUrl: "./lobby/game.iife.js", packageRoot: "lobby", warmManifestUrl: null }),
+    ...gameBodyLines(lobbyBundleText, "lobby", { compiledUrl: "./lobby/compiled.json.gz", scriptUrl: "./lobby/game.iife.js", packageRoot: "lobby" }),
     ""
   ].join("\n");
   let lobbyWrapperOut = lobbyWrapperText;
