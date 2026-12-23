@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseCssFilterChain, parseCssClipPath, createRectRenderer, clipStencilShapes } from "../src/gl/renderer.js";
+import { parseCssFilterChain, parseCssClipPath, createRectRenderer, clipStencilShapes, computeBackdropWorldBounds, computeBackdropCropSample } from "../src/gl/renderer.js";
 import { boot } from "../compat/src/boot.js";
 import { compileCSS } from "../compat/src/css/compile.js";
 import { layoutStyleOf, syncPseudoElements } from "../compat/src/ui/tree.js";
@@ -744,4 +744,98 @@ test("R2a 关态 clipStencilShapes 同对象原地圆角变异逐次解析且与
   for (const key of ["styleHits", "styleMisses", "radiiHits", "radiiMisses", "clipHits", "clipMisses"]) {
     assert.equal(off.afterProbe[key] || 0, 0, "关态不得产生缓存计数 " + key);
   }
+});
+
+// ---- backdrop-filter 边缘采样 clamp 范围与 UV 映射（纯函数，无 GL 依赖）----
+test("backdrop 世界包围盒：identity/平移/origin/旋转与 blitShadow 矩阵变换口径一致", () => {
+  assert.deepEqual(computeBackdropWorldBounds([28, 28, 240, 132], null), [28, 28, 268, 160]);
+  const tr = { matrix: [1, 0, 0, 1, 48, 32], origin: [0, 0] };
+  assert.deepEqual(computeBackdropWorldBounds([28, 28, 240, 132], tr), [76, 60, 316, 192]);
+  // 带非零 origin 的变换：与 CSS/Blit 的 p' = o + M*(p - o) 定义逐点比对
+  const m = [0, 1, -1, 0, 12, -5];
+  const origin = [35, 20];
+  const rect = [10, 15, 40, 30];
+  const b = computeBackdropWorldBounds(rect, { matrix: m, origin });
+  const refPts = [[10, 15], [50, 15], [10, 45], [50, 45]].map(([px, py]) => {
+    const qx = px - origin[0], qy = py - origin[1];
+    return [origin[0] + m[0] * qx + m[2] * qy + m[4], origin[1] + m[1] * qx + m[3] * qy + m[5]];
+  });
+  const xs = refPts.map((p) => p[0]), ys = refPts.map((p) => p[1]);
+  const exp = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  for (let i = 0; i < 4; i += 1) assert.ok(Math.abs(b[i] - exp[i]) < 1e-9, "包围盒分量 " + i + " 不一致: " + b + " vs " + exp);
+});
+
+test("backdrop UV clamp：区间精确对应边框盒半分辨率 texel 中心，外侧采样夹到边界 texel（不采框外橙色像素）", () => {
+  // 玻璃 [28,28,240,132]，视口 800x600（blurW=400, blurH=300），scale=1
+  const c = computeBackdropCropSample([28, 28, 240, 132], null, 800, 600, 1);
+  assert.deepEqual({ sx: c.sx, syTop: c.syTop, sw: c.sw, sh: c.sh }, { sx: 28, syTop: 28, sw: 240, sh: 132 });
+  assert.deepEqual({ L: c.L, R: c.R, Lb: c.Lb, Rb: c.Rb }, { L: 14, R: 133, Lb: 220, Rb: 285 });
+  const blurW = 400, blurH = 300;
+  const expUv = [(c.L + 0.5) / blurW, (c.Lb + 0.5) / blurH, (c.R + 0.5) / blurW, (c.Rb + 0.5) / blurH];
+  assert.deepEqual(c.clampUv, expUv);
+
+  // 模拟核内 clamp(uv, uLo, uHi) 在 snapTexture（LINEAR）/backdropA（texel 中心）上的连续采样位置：
+  // 区间 [L..R] 内采样点恰为 texel 中心；越界采样点精确等于边界 texel L / R 的中心（s = index）。
+  for (const offset of [-20, -1, 0, 1, 50, 119, 120, 140]) {
+    const i = c.L + offset;
+    const uv = (i + 0.5) / blurW;
+    const uClamped = Math.min(c.clampUv[2], Math.max(c.clampUv[0], uv));
+    const halfIdx = uClamped * blurW - 0.5; // 以半分辨率纹素中心为整数坐标
+    const expIdx = Math.min(c.R, Math.max(c.L, i));
+    assert.ok(Math.abs(halfIdx - expIdx) < 1e-9, "夹取后半分辨率索引应精确为 " + expIdx + "，实得 " + halfIdx);
+    // 半分辨率纹素 expIdx 在物理像素中对应的中心位于 [28, 268) 内（右端 expIdx=133 → 物理中心 267.0 < 268）
+    const physCenter = ((expIdx + 0.5) / blurW) * 800 - 0.5;
+    assert.ok(physCenter >= 28 - 0.5 && physCenter < 268, "边界 texel 覆盖的物理采样中心不得越过玻璃右缘 268: " + physCenter);
+  }
+  // 纵向 Lb=220, Rb=285 对应 GL 行 [440, 572)，即屏幕顶起行 [600-572, 600-440) = [28, 160) = [syTop, syTop+sh)
+  assert.equal(600 - (c.Rb + 1) * 2, c.syTop);
+  assert.equal(600 - c.Lb * 2, c.syTop + c.sh);
+});
+
+test("backdrop UV clamp：随元素屏幕变换平移且物理区间比例与超采样倍率 scale 无关", () => {
+  const base1 = computeBackdropCropSample([28, 28, 240, 132], null, 800, 600, 1);
+  const base2 = computeBackdropCropSample([28, 28, 240, 132], null, 800, 600, 2);
+  assert.equal(base2.sx, base1.sx * 2);
+  assert.equal(base2.sw, base1.sw * 2);
+  assert.equal(base2.syTop, base1.syTop * 2);
+  assert.equal(base2.sh, base1.sh * 2);
+  assert.deepEqual(base2.clampUv, base1.clampUv, "scale=2 时物理像素与视口同步翻倍，半分辨率 UV clamp 区间不变");
+
+  // wrap-transform 情形：布局矩形 [28,28,240,132] 加 translate(344,228) 后世界玻璃框为 [372,256,240,132]（右缘 612）
+  const tr = computeBackdropCropSample([28, 28, 240, 132], { matrix: [1, 0, 0, 1, 344, 228], origin: [0, 0] }, 800, 600, 1);
+  assert.equal(tr.sx, 372);
+  assert.equal(tr.sx + tr.sw, 612, "transform 后右边界应精确为 612，不采外侧 x=612 起的像素");
+  assert.equal(tr.syTop, 256);
+  assert.equal(tr.syTop + tr.sh, 388);
+  assert.equal(tr.L, 186);
+  assert.equal(tr.R, 305, "右端最后一个框内半分辨率 texel 为 305（覆盖物理列 610..611），不含 x=612");
+});
+
+test("backdrop UV clamp 边界：部分/完全越出屏幕及零尺寸时下标有序、UV 在 (0,1) 内且单调不减", () => {
+  const cases = [
+    [[-10, -5, 40, 30], null],
+    [[790, 595, 40, 30], null],
+    [[900, 900, 20, 20], null],
+    [[-100, -100, 20, 20], null],
+    [[10, 10, 0, 0], null],
+    [[10, 10, 0.4, 0.4], null],
+    [[0, 0, 800, 600], { matrix: [1, 0, 0, 1, -800, 0], origin: [0, 0] }],
+    [[0, 0, 800, 600], null]
+  ];
+  for (const [rect, tr] of cases) {
+    const c = computeBackdropCropSample(rect, tr, 800, 600, 1);
+    assert.ok(c.sx >= 0 && c.sw >= 1 && c.sx + c.sw <= 800, "水平边界越界: " + JSON.stringify(c));
+    assert.ok(c.syTop >= 0 && c.sh >= 1 && c.syTop + c.sh <= 600, "垂直边界越界: " + JSON.stringify(c));
+    assert.ok(c.L >= 0 && c.R >= c.L && c.R < 400, "水平半分辨率下标必须 0<=L<=R<blurW: " + JSON.stringify(c));
+    assert.ok(c.Lb >= 0 && c.Rb >= c.Lb && c.Rb < 300, "垂直半分辨率下标必须 0<=Lb<=Rb<blurH: " + JSON.stringify(c));
+    const [uLo, vLo, uHi, vHi] = c.clampUv;
+    assert.ok(Number.isFinite(uLo) && Number.isFinite(vLo) && Number.isFinite(uHi) && Number.isFinite(vHi), "UV 必须有限");
+    assert.ok(uLo > 0 && uHi < 1 && vLo > 0 && vHi < 1, "texel 中心 UV 必须严格落在 (0,1) 内");
+    assert.ok(uLo <= uHi && vLo <= vHi, "UV clamp 区间必须单调不减");
+  }
+  const part = computeBackdropCropSample([-10, 20, 40, 30], null, 800, 600, 1);
+  assert.equal(part.sx, 0);
+  assert.equal(part.sw, 30, "左越界时 sw 应为与屏幕的交集宽 30，而不是原始宽 40");
+  assert.equal(part.L, 0);
+  assert.equal(part.R, 14, "交集 [0,30) 对应半分辨率 texel [0..14]");
 });
