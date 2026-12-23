@@ -152,6 +152,36 @@ export function resolveLogicalDpr(providedPlatform = null, env = null) {
   return 1;
 }
 
+const isValidRenderScaleCap = (v) => typeof v === "number" && Number.isFinite(v) && v > 1 && v <= 4;
+const isValidRenderPixelBudget = (v) => typeof v === "number" && Number.isFinite(v) && v >= 500000;
+
+/**
+ * RSCALE-1 渲染倍率配置上限解析（纯函数）：options 字段优先于 globalThis 实验注入，非法值（NaN/Infinity/越界）忽略并回默认。
+ * maxRenderScale 合法区间 (1, 4]，默认 2；maxPixels 合法区间 [500000, +∞)，默认 2200000（2026-12-14 9823850 真机帧率优先设定）。
+ */
+export function resolveRenderScaleLimits(options = {}, env = globalThis) {
+  const opts = options && typeof options === "object" ? options : {};
+  const g = env && typeof env === "object" ? env : {};
+  let maxRenderScale = 2;
+  if (isValidRenderScaleCap(opts.maxRenderScale)) maxRenderScale = opts.maxRenderScale;
+  else if (isValidRenderScaleCap(g.__typoraRenderScaleMax)) maxRenderScale = g.__typoraRenderScaleMax;
+  let maxPixels = 2200000;
+  if (isValidRenderPixelBudget(opts.maxRenderPixels)) maxPixels = opts.maxRenderPixels;
+  else if (isValidRenderPixelBudget(g.__typoraRenderMaxPixels)) maxPixels = g.__typoraRenderMaxPixels;
+  return { maxRenderScale, maxPixels };
+}
+
+/**
+ * RSCALE-1 渲染超采样倍率（纯函数）：默认上限 2x、总像素预算 220 万（2026-12-14 commit 9823850 真机帧率优先设定）；
+ * maxRenderScale / maxPixels / dprCap 参数仅供实验与真机对比覆盖；未传配置参数时与旧闭包公式逐位等价（dprCap 仅往下 Math.min 压）。
+ */
+export function computeRenderScaleFor({ dpr, width, height, maxRenderScale = 2, maxPixels = 2200000, dprCap = 0 }) {
+  let s = Math.min(maxRenderScale, Math.max(1, dpr));
+  if (dprCap > 0) s = Math.min(s, dprCap);
+  while (s > 1 && width * s * (height * s) > maxPixels) s *= 0.9;
+  return s;
+}
+
 /**
  * P0①b applyResize 计划（纯函数）：
  * enabled=false（__typoraDisableBootDprSync=true）时逐字节回基线：只比宽高、不更新 dpr、setViewport 不含 pixelRatio；
@@ -1088,7 +1118,9 @@ export async function startTypora(options = {}) {
     bootToken = null,
     hideBootLoading = false,
     stickyBootLoading = false,
-    warmManifestUrl = "./warm-manifest.json"
+    warmManifestUrl = "./warm-manifest.json",
+    maxRenderScale,
+    maxRenderPixels
   } = options;
   if (!providedCompat && !compatBase) throw new Error("[typora] 缺少 compatBase");
   if (!wasmUrl) throw new Error("[typora] 缺少 wasmUrl");
@@ -1186,7 +1218,9 @@ export async function startTypora(options = {}) {
   const liveDpr = () => resolveLogicalDpr(providedPlatform);
   if (dprSyncEnabled()) viewport.dpr = liveDpr();
   // 物理分辨率超采样倍率：后备缓冲按真实 DPR 建，渲染器内部把像素面放大到物理尺寸
-  // （逻辑坐标与着色器不变），真机上文字/图标不再被整屏放大拉糊。上限 3x 且总像素 ≤340 万。
+  // （逻辑坐标与着色器不变），真机上文字/图标不再被整屏放大拉糊。
+  // 默认上限 2x、总像素预算 220 万（2026-12-14 commit 9823850 为保真机帧率从 3x/340 万下调的设定）；
+  // options.maxRenderScale / options.maxRenderPixels 或 globalThis.__typoraRenderScaleMax / __typoraRenderMaxPixels 仅供实验/真机对比覆盖，默认不生效。
   const computeRenderScale = () => {
     let dpr = 0;
     try {
@@ -1194,13 +1228,19 @@ export async function startTypora(options = {}) {
       dpr = Number(info && info.pixelRatio) || 0;
     } catch { /* 平台信息不可用时继续回退 */ }
     if (!(dpr > 0)) { try { dpr = Number(window.devicePixelRatio) || 1; } catch { dpr = 1; } }
-    let s = Math.min(2, Math.max(1, dpr));
+    let dprCap = 0;
     try {
-      const cap = Number(globalThis.wx && wx.getStorageSync && wx.getStorageSync('__typora_dpr_cap')) || 0;
-      if (cap > 0) s = Math.min(s, cap);
+      dprCap = Number(globalThis.wx && wx.getStorageSync && wx.getStorageSync('__typora_dpr_cap')) || 0;
     } catch { /* 无存储时按真实 DPR */ }
-    while (s > 1 && viewport.width * s * (viewport.height * s) > 2200000) s *= 0.9;
-    return s;
+    const limits = resolveRenderScaleLimits({ maxRenderScale, maxRenderPixels }, globalThis);
+    return computeRenderScaleFor({
+      dpr,
+      width: viewport.width,
+      height: viewport.height,
+      maxRenderScale: limits.maxRenderScale,
+      maxPixels: limits.maxPixels,
+      dprCap,
+    });
   };
   let renderScale = computeRenderScale();
 
