@@ -1170,7 +1170,7 @@ export function parseFragment(html) {
         if (key && value) node.style[stylePropKey(key)] = value;
       }
     }
-    if (parsed.src) node.attrs.src = parsed.src;
+    if (parsed.src) node.src = parsed.src;
     for (const [key, value] of Object.entries(parsed)) {
       if (key === 'id' || key === 'class' || key === 'style' || key === 'src') continue;
       node.setAttribute(key, value);
@@ -4371,6 +4371,117 @@ function defineEventField(event, name, value) {
   }
 }
 
+// #206：UINode('img') 的 DOM 读回与异步 load/error 加载桥。桥由 installDomShim 注入 platform.loadImage；
+// 状态存模块级 WeakMap（非 img 节点零新增实例字段/分配），getter 只读 O(1)，事件仅在图片加载 settle 时异步派发一次。
+let uiImgLoadBridge = null;
+const IMG_URL_PROMISE_CACHE = new Map();
+const IMG_READBACK_STATE = new WeakMap();
+const IMG_URL_CACHE_LIMIT = 512;
+
+export function setUiImgLoadBridge(fn) {
+  const prev = uiImgLoadBridge;
+  uiImgLoadBridge = typeof fn === 'function' ? fn : null;
+  IMG_URL_PROMISE_CACHE.clear();
+  return prev;
+}
+
+function imgStateOf(node) {
+  let st = IMG_READBACK_STATE.get(node);
+  if (!st) {
+    st = { complete: true, naturalWidth: 0, naturalHeight: 0, currentSrc: '', loadingSrc: '', loadSeq: 0 };
+    IMG_READBACK_STATE.set(node, st);
+  }
+  return st;
+}
+
+function resetImgReadback(node) {
+  const st = imgStateOf(node);
+  st.loadSeq += 1;
+  st.loadingSrc = '';
+  st.complete = true;
+  st.naturalWidth = 0;
+  st.naturalHeight = 0;
+  st.currentSrc = '';
+}
+
+function sharedImgLoadPromise(url) {
+  let p = IMG_URL_PROMISE_CACHE.get(url);
+  if (p) return p;
+  try {
+    p = Promise.resolve(uiImgLoadBridge(url)).then(
+      (r) => (r && typeof r === 'object' ? r : null),
+      () => null
+    );
+  } catch {
+    p = Promise.resolve(null);
+  }
+  if (IMG_URL_PROMISE_CACHE.size >= IMG_URL_CACHE_LIMIT) {
+    const oldest = IMG_URL_PROMISE_CACHE.keys().next();
+    if (!oldest.done) IMG_URL_PROMISE_CACHE.delete(oldest.value);
+  }
+  IMG_URL_PROMISE_CACHE.set(url, p);
+  return p;
+}
+
+function startImgLoad(node, url, force = true) {
+  if (!uiImgLoadBridge) return;
+  const st = imgStateOf(node);
+  if (!force && st.loadingSrc === url) return;
+  st.loadSeq += 1;
+  const seq = st.loadSeq;
+  st.complete = false;
+  st.naturalWidth = 0;
+  st.naturalHeight = 0;
+  st.currentSrc = '';
+  if (!url) {
+    st.loadingSrc = '';
+    st.complete = true;
+    return;
+  }
+  st.loadingSrc = url;
+  sharedImgLoadPromise(url).then((result) => {
+    // 微任务回调：必然晚于设置 src 所在的同步脚本 tick；loadSeq 防止旧响应覆盖新 src 或重复派发事件。
+    const cur = IMG_READBACK_STATE.get(node);
+    if (!cur || cur.loadSeq !== seq || !node.attrs || node.attrs.src !== url) return;
+    cur.loadingSrc = '';
+    if (result) {
+      cur.complete = true;
+      cur.naturalWidth = Number(result.naturalWidth ?? result.width) || 0;
+      cur.naturalHeight = Number(result.naturalHeight ?? result.height) || 0;
+      let cs = url;
+      try {
+        const im = result.image;
+        if (im && im.currentSrc) cs = String(im.currentSrc);
+        else if (im && im.src) cs = String(im.src);
+      } catch { /* 非 DOM 图像句柄时用原始 url */ }
+      cur.currentSrc = cs;
+      node.dispatchEvent({ type: 'load', bubbles: false });
+    } else {
+      // 与 Chrome 失败语义对齐：加载结束（complete=true）、naturalWidth/Height 为 0 并触发 error 回调，不静默挂死。
+      cur.complete = true;
+      cur.naturalWidth = 0;
+      cur.naturalHeight = 0;
+      cur.currentSrc = '';
+      node.dispatchEvent({ type: 'error', bubbles: false });
+    }
+  });
+}
+
+export function hydrateImgLoadsUnder(root) {
+  if (!root || !uiImgLoadBridge) return;
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.nodeType === 1 && node.tagName === 'IMG') {
+      const src = node.attrs && node.attrs.src ? String(node.attrs.src) : '';
+      const st = IMG_READBACK_STATE.get(node);
+      if (src && (!st || (!st.complete && st.loadingSrc !== src))) startImgLoad(node, src, false);
+    }
+    for (const child of node._children || []) stack.push(child);
+  }
+}
+
 export class UINode {
   constructor(type = 'div', options = {}) {
     this.tagName = String(type).toUpperCase();
@@ -4405,6 +4516,7 @@ export class UINode {
     // backend so clientWidth can report the padding box without duplicating
     // the length resolver here.
     this._frame = null;
+    if (this.tagName === 'IMG' && this.attrs.src) startImgLoad(this, String(this.attrs.src));
   }
 
   get nodeName() { return this.tagName; }
@@ -4418,6 +4530,27 @@ export class UINode {
     // A new source changes the intrinsic size, so the box has to be re-laid out.
     recordStyleMutation(this, 'src', 'self');
     this.markDirty('layout');
+    if (this.tagName === 'IMG') startImgLoad(this, this.attrs.src);
+  }
+  get complete() {
+    if (this.tagName !== 'IMG') return undefined;
+    const st = IMG_READBACK_STATE.get(this);
+    return st ? st.complete : !(this.attrs && this.attrs.src);
+  }
+  get naturalWidth() {
+    if (this.tagName !== 'IMG') return undefined;
+    const st = IMG_READBACK_STATE.get(this);
+    return st ? st.naturalWidth : 0;
+  }
+  get naturalHeight() {
+    if (this.tagName !== 'IMG') return undefined;
+    const st = IMG_READBACK_STATE.get(this);
+    return st ? st.naturalHeight : 0;
+  }
+  get currentSrc() {
+    if (this.tagName !== 'IMG') return undefined;
+    const st = IMG_READBACK_STATE.get(this);
+    return st ? st.currentSrc : '';
   }
   get ownerDocument() {
     // 文档对象挂在 body 上；从子节点往上走时要保留沿途第一个非空引用。
@@ -5075,6 +5208,7 @@ export class UINode {
     recordStyleMutation(this, key, STYLE_CHANGE_INVALIDATES_ANCESTORS ? 'parent' : 'subtree');
     this.markDirty('style');
     this.markDirty('layout');
+    if (key === 'src' && this.tagName === 'IMG') startImgLoad(this, this.attrs.src == null ? '' : String(this.attrs.src));
   }
   getAttribute(name) {
     if (name === 'id') return this.id;
@@ -5088,6 +5222,7 @@ export class UINode {
     else if (name === 'class') this.className = '';
     else {
       delete this.attrs[name];
+      if (String(name) === 'src' && this.tagName === 'IMG') resetImgReadback(this);
       if (name === 'tabindex' || name === 'tabIndex') { delete this.attrs.tabindex; delete this.attrs.tabIndex; }
       if (name === 'hidden') this.hidden = false;
     }

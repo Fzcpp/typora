@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay, resolvedFontPxOf, recordViewportInvalidation
+  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay, resolvedFontPxOf, recordViewportInvalidation, setUiImgLoadBridge, hydrateImgLoadsUnder
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -320,6 +320,11 @@ class ShimIntersectionObserver {
 }
 
 export function installDomShim(platform, root, options = {}) {
+  // #206：为 UINode('img') 注入平台图片解码桥，并回填启动前已解析的静态 <img> 的加载任务。
+  if (platform && typeof platform.loadImage === 'function') {
+    setUiImgLoadBridge((url) => platform.loadImage(url));
+    if (root) hydrateImgLoadsUnder(root);
+  }
   const strict = options.strict ?? platform.strict ?? true;
   const info = platform.getSystemInfoSync();
   const live = {
@@ -588,13 +593,20 @@ export function installDomShim(platform, root, options = {}) {
       this.onload = null;
       this.onerror = null;
       this._src = '';
+      this._loadedSrc = '';
+      this._loadSeq = 0;
       this._listeners = new Map();
     }
     get src() { return this._src; }
     set src(value) {
       this._src = String(value ?? '');
+      this.complete = false;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this._loadedSrc = '';
       this._load();
     }
+    get currentSrc() { return this._loadedSrc || ''; }
     addEventListener(type, handler) {
       if (!this._listeners.has(type)) this._listeners.set(type, new Set());
       this._listeners.get(type).add(handler);
@@ -605,10 +617,21 @@ export function installDomShim(platform, root, options = {}) {
       return true;
     }
     _load() {
-      if (!this._src || typeof platform.loadImage !== 'function') return;
+      const seq = ++this._loadSeq;
+      const url = this._src;
+      if (!url || typeof platform.loadImage !== 'function') return;
+      const fail = () => {
+        if (seq !== this._loadSeq || url !== this._src) return;
+        this.complete = true;
+        this.naturalWidth = 0;
+        this.naturalHeight = 0;
+        this.onerror?.({ type: 'error', target: this });
+        this.dispatchEvent({ type: 'error', target: this });
+      };
       try {
-        Promise.resolve(platform.loadImage(this._src)).then((result) => {
-          if (!result) return;
+        Promise.resolve(platform.loadImage(url)).then((result) => {
+          if (seq !== this._loadSeq || url !== this._src) return;
+          if (!result) { fail(); return; }
           this.naturalWidth = result.width ?? result.naturalWidth ?? 0;
           this.naturalHeight = result.height ?? result.naturalHeight ?? 0;
           this.width = this.naturalWidth;
@@ -616,12 +639,11 @@ export function installDomShim(platform, root, options = {}) {
           // The canvas wrapper unwraps `_source`, so a decoded `Image` can be
           // handed straight to drawImage/createPattern.
           this._source = result.image || null;
+          this._loadedSrc = url;
           this.complete = true;
           this.onload?.({ type: 'load', target: this });
           this.dispatchEvent({ type: 'load', target: this });
-        }).catch(() => {
-          this.onerror?.({ type: 'error', target: this });
-        });
+        }).catch(fail);
       } catch { /* image loading is best effort */ }
     }
   }
