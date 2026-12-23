@@ -2082,6 +2082,16 @@ export async function startTypora(options = {}) {
         forceLayout = false;
         layouts += 1;
       }
+      // HFLUSH-1（默认 off）：延迟到 rAF 的点击后 hover 重评估在本帧布局后、scene.paint 前消费；
+      // 纯绘制 hover 直接进本帧 scene.paint，仅 hover 改动几何（layoutVersion 变化）时补跑一次增量 layout。
+      if (globalThis.__typoraEnableDeferHoverFlush === true
+        && globalThis.__typoraDisableDeferHoverFlush !== true
+        && input && typeof input.consumePendingHoverRefresh === 'function') {
+        if (input.consumePendingHoverRefresh()) {
+          runPendingLayout(false);
+          layouts += 1;
+        }
+      }
       // 布局/容器查询期间可能又 markDirtySource；在 scene 重收前一次取走本帧源列表，
       // 避免 scene 再遍历整棵树找 _paintSource。开关回退时仍然取走（防止集合累积）。
       const trackedPaintSources = typeof compat.takePaintSources === 'function' ? compat.takePaintSources() : null;
