@@ -1301,7 +1301,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let cross_auto_trail = item.margin_auto_cross_trail;
                 let cross_auto = cross_auto_lead || cross_auto_trail;
                 let outer_cross = line_cross - item.cross_lead - item.cross_trail - item.chrome_cross;
-                let cross_used = if flex_align_is_stretch(&item.align, item.align_kind) && item.cross_css.is_none() && !cross_auto {
+                let mut cross_used = if flex_align_is_stretch(&item.align, item.align_kind) && item.cross_css.is_none() && !cross_auto {
                     outer_cross.max(0.0)
                 } else if !row_axis && !wrap && item.cross_css.is_none() && !cross_auto && cross_extent > 0.0 {
                     // PM-HUD-1（#211）：列向 nowrap width:auto 非 stretch 交叉宽取 fit-content 而非纯 max-content。
@@ -1327,6 +1327,31 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 } else {
                     (natural[*slot] - item.cross_lead - item.cross_trail - item.chrome_cross).max(0.0)
                 };
+                // 交叉轴 min/max 尺寸约束（CSS Flexbox §4.5/§9.4）：stretch 目标或自然/显式交叉尺寸
+                // 在传入 layout_box 前按内容盒口径钳制（border-box 先扣自身 padding+border）。
+                // 无 min/max 时三个分支完全不变；stretch 无 auto margin 被 max 截断后 cross_offset 对 stretch 仍为 0（贴 cross-start），
+                // 非 stretch 偏移按钳后 outer 重算，cross auto margin 继续按钳后尺寸吸收剩余空间。
+                if let Some(kid) = item.node {
+                    let kid_style = self.style_of(kid);
+                    let kid_font = if crate::layout::WASM_BODY6_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
+                    let border_box = kid_style.is_border_box();
+                    let to_cw = |px: f32| if border_box { (px - item.chrome_cross).max(0.0) } else { px.max(0.0) };
+                    let basis = if row_axis { ch } else { cw };
+                    let min_key = if row_axis { "minHeight" } else { "minWidth" };
+                    let max_key = if row_axis { "maxHeight" } else { "maxWidth" };
+                    let min_c = (if crate::layout::WASM_BODY6_FAST {
+                        if row_axis { kid_style.min_height_len(basis, kid_font) } else { kid_style.min_width_len(basis, kid_font) }
+                    } else {
+                        self.length_key(kid, min_key, basis, kid_font)
+                    }).map(to_cw);
+                    let max_c = (if crate::layout::WASM_BODY6_FAST {
+                        if row_axis { kid_style.max_height_len(basis, kid_font) } else { kid_style.max_width_len(basis, kid_font) }
+                    } else {
+                        self.length_key(kid, max_key, basis, kid_font)
+                    }).map(to_cw);
+                    if let Some(mx) = max_c { cross_used = cross_used.min(mx.max(0.0)); }
+                    if let Some(mn) = min_c { cross_used = cross_used.max(mn.max(0.0)); }
+                }
                 // 偏移也按边框盒算：cross_used 是内容尺寸，要补回 leads/trails 与 chrome。
                 let outer = cross_used + item.cross_lead + item.cross_trail + item.chrome_cross;
                 let cross_offset = if cross_auto {
