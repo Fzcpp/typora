@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { UINode, rootFontSizeOf, resolvedFontPxOf, setMediaEnvironment } from '../compat/src/ui/tree.js';
+import { UINode, rootFontSizeOf, resolvedFontPxOf, setMediaEnvironment, uaStyleFor, layoutStyleOf } from '../compat/src/ui/tree.js';
+import { readFileSync } from 'node:fs';
+import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 import { parseFontShorthand } from '../compat/src/ui/text.js';
 import { parseBorderShorthand } from '../compat/src/css/values.js';
 import { resolveViewportUnits, compactStyle } from '../src/layout/rust-backend.js';
@@ -124,3 +127,48 @@ test('border shorthand keeps runtime units and snaps border width like Chrome', 
   assert.equal(compact.borderLeftWidth, '3px');
   assert.equal(compact.borderTopWidth, '2px');
 });
+
+
+// ---- #215 input UA 默认几何（纯 UA CSS 层解决，不改 Rust 内核；真实 dist wasm 验证） ----
+const inputUaWasm = createWasmKernel((await WebAssembly.instantiate(readFileSync(new URL('../layout-kernel/dist/layout_kernel.wasm', import.meta.url)), {})).instance.exports);
+const inputUaMeasure = (style, text) => {
+  const fs = Number.parseFloat(String((style && style.fontSize) || '16')) || 16;
+  return { width: String(text || '').length * fs * 0.5, height: text ? 18 : 0, lineHeight: 18, normalLineHeight: 18, ascent: 14, descent: 4, trimWidth: String(text || '').length * fs * 0.5 };
+};
+const makeUaInput = (type, inlineStyle = {}, extraAttrs = {}) => {
+  const n = new UINode('input');
+  n.attrs = { type, ...extraAttrs };
+  for (const [k, v] of Object.entries(inlineStyle)) n.style[k] = v;
+  return n;
+};
+
+test('input UA #215：checkbox 默认 13×13、range 默认 129×16，作者 CSS width/height 覆盖 UA 默认（真实 wasm）', () => {
+  assert.equal(uaStyleFor('input', { type: 'checkbox' }).height, '13px');
+  assert.equal(uaStyleFor('input', { type: 'checkbox' }).padding, '0px');
+  assert.equal(uaStyleFor('input', { type: 'range' }).height, '16px');
+  assert.equal(uaStyleFor('input', { type: 'range' }).padding, '0px');
+
+  const cbBare = makeUaInput('checkbox', {}, { checked: '' });
+  const cbCss20 = makeUaInput('checkbox', { width: '20px', height: '20px' });
+  const rgW160 = makeUaInput('range', { width: '160px' }, { min: '0', max: '100', value: '80' });
+  const rgBare = makeUaInput('range', {});
+  const colBox = new UINode('div');
+  colBox.style.width = '200px';
+  const rgW100 = makeUaInput('range', { width: '100%' });
+  colBox.appendChild(rgW100);
+
+  const body = new UINode('body');
+  body.style.width = '390px'; body.style.height = '400px';
+  for (const n of [cbBare, cbCss20, rgW160, rgBare]) body.appendChild(n);
+  body.appendChild(colBox);
+
+  const req = buildRequest(body, { width: 390, height: 400 }, { styleOf: (n) => layoutStyleOf(n), measure: inputUaMeasure });
+  applyBoxes(body, inputUaWasm.layout(req));
+
+  assert.ok(Math.abs(cbBare.layout.w - 13) < 0.1 && Math.abs(cbBare.layout.h - 13) < 0.1, '裸 checkbox 应为 13x13，实际 ' + JSON.stringify(cbBare.layout));
+  assert.ok(Math.abs(rgW160.layout.w - 160) < 0.5 && Math.abs(rgW160.layout.h - 16) < 0.1, 'range width:160 应 160x16，实际 ' + JSON.stringify(rgW160.layout));
+  assert.ok(Math.abs(rgBare.layout.w - 129) < 1 && Math.abs(rgBare.layout.h - 16) < 0.1, '裸 range 默认 129x16，实际 ' + JSON.stringify(rgBare.layout));
+  assert.ok(Math.abs(cbCss20.layout.w - 20) < 0.1 && Math.abs(cbCss20.layout.h - 20) < 0.1, '作者 CSS 20x20 应覆盖 UA 13x13，实际 ' + JSON.stringify(cbCss20.layout));
+  assert.ok(Math.abs(rgW100.layout.h - 16) < 0.1 && rgW100.layout.w > 150, 'width:100% range 高仍 16 宽按列宽，实际 ' + JSON.stringify(rgW100.layout));
+});
+

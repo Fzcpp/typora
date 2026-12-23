@@ -733,3 +733,89 @@ test('#216 elementFromPoint 与 getBoundingClientRect 在 left:50%+translateX(-5
   assert.notEqual(far, bb, '底栏纯视觉盒外不应因旧布局盒兜底命中底栏');
   assert.notEqual(far, btn, '底栏旧布局盒右侧空白处不应命中按钮');
 });
+
+
+test('input 原生行为 #215：range value 默认/min/max/step 钳制与 .value 反射、checkbox 默认 value=on', () => {
+  const base = fixture();
+  base.root.children = [
+    { tag: 'input', id: 'rg', classes: [], attrs: { type: 'range', min: '0', max: '100', step: '5', value: '80' }, text: null, style: {}, children: [] },
+    { tag: 'input', id: 'rgDefault', classes: [], attrs: { type: 'range' }, text: null, style: {}, children: [] },
+    { tag: 'input', id: 'cb', classes: [], attrs: { type: 'checkbox', checked: '' }, text: null, style: {}, children: [] }
+  ];
+  const { root } = boot({ platform: fakePlatform(), compiled: base, installGlobals: false });
+  const rg = root.querySelector('#rg'), rgD = root.querySelector('#rgDefault'), cb = root.querySelector('#cb');
+  assert.equal(rg.value, '80');
+  assert.equal(rgD.value, '50', 'range 缺省 value 为 (min+max)/2 = 50');
+  assert.equal(rg.min, '0'); assert.equal(rg.max, '100'); assert.equal(rg.step, '5');
+  rg.value = '83'; assert.equal(rg.value, '85', 'step=5 下 83 量化为 85');
+  rg.value = '999'; assert.equal(rg.value, '100', '超上限夹到 max');
+  rg.value = '-5'; assert.equal(rg.value, '0', '低于下限夹到 min');
+  assert.equal(cb.checked, true);
+  assert.equal(cb.value, 'on', 'checkbox 默认 value 为 on');
+  cb.checked = false; assert.equal(cb.checked, false);
+});
+
+test('input 原生行为 #215：checkbox .click() 与 dispatchEvent 翻转 checked、listener 内已是新值、preventDefault 回滚且不发 change', () => {
+  const base = fixture();
+  base.root.children = [
+    { tag: 'input', id: 'cb', classes: [], attrs: { type: 'checkbox', checked: '' }, text: null, style: {}, children: [] },
+    { tag: 'input', id: 'cbDisabled', classes: [], attrs: { type: 'checkbox', disabled: '' }, text: null, style: {}, children: [] }
+  ];
+  const { root } = boot({ platform: fakePlatform(), compiled: base, installGlobals: false });
+  const cb = root.querySelector('#cb');
+  const log = [];
+  cb.addEventListener('click', () => log.push('click:' + cb.checked));
+  cb.addEventListener('input', () => log.push('input:' + cb.checked));
+  cb.addEventListener('change', () => log.push('change:' + cb.checked));
+
+  cb.click();
+  assert.equal(cb.checked, false, '.click() 后 checked true→false');
+  assert.deepEqual(log, ['click:false', 'input:false', 'change:false'], '顺序 click→input→change 且监听器看到新值');
+
+  log.length = 0;
+  cb.dispatchEvent({ type: 'click', bubbles: true, cancelable: true });
+  assert.equal(cb.checked, true, '真实鼠标同款 dispatchEvent({type:click}) 也翻转');
+  assert.equal(cb.checked, true);
+
+  log.length = 0;
+  const onCancel = (e) => e.preventDefault();
+  cb.addEventListener('click', onCancel);
+  cb.click();
+  cb.removeEventListener('click', onCancel);
+  assert.equal(cb.checked, true, 'preventDefault 回滚到点击前 true');
+  assert.equal(log.includes('change:false') || log.includes('change:true'), false, '取消激活不发 change');
+
+  const cbd = root.querySelector('#cbDisabled');
+  cbd.click();
+  assert.equal(cbd.checked, false, 'disabled input 点击不翻转');
+});
+
+test('input 原生行为 #215：range 键盘 Arrow 按 step 调值并发 input/change，preventDefault 拦截默认步进', () => {
+  const base = fixture();
+  base.root.children = [
+    { tag: 'input', id: 'rg', classes: [], attrs: { type: 'range', min: '0', max: '100', step: '5', value: '80' }, text: null, style: {}, children: [] }
+  ];
+  const { root } = boot({ platform: fakePlatform(), compiled: base, installGlobals: false });
+  const rg = root.querySelector('#rg');
+  const evs = [];
+  rg.addEventListener('input', () => evs.push('input:' + rg.value));
+  rg.addEventListener('change', () => evs.push('change:' + rg.value));
+
+  rg.dispatchEvent({ type: 'keydown', key: 'ArrowRight', bubbles: true, cancelable: true });
+  assert.equal(rg.value, '85', 'ArrowRight 按 step=5 步进到 85');
+  assert.deepEqual(evs, ['input:85', 'change:85']);
+
+  rg.dispatchEvent({ type: 'keydown', key: 'ArrowUp', bubbles: true, cancelable: true });
+  assert.equal(rg.value, '90', 'ArrowUp 步进到 90');
+  rg.dispatchEvent({ type: 'keydown', key: 'ArrowDown', bubbles: true, cancelable: true });
+  assert.equal(rg.value, '85', 'ArrowDown 减到 85');
+  rg.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', bubbles: true, cancelable: true });
+  assert.equal(rg.value, '80', 'ArrowLeft 减回 80');
+
+  const evsBefore = evs.length;
+  rg.addEventListener('keydown', (e) => { if (e.key === 'ArrowRight') e.preventDefault(); }, { once: true });
+  rg.dispatchEvent({ type: 'keydown', key: 'ArrowRight', bubbles: true, cancelable: true });
+  assert.equal(rg.value, '80', 'preventDefault 后不步进');
+  assert.equal(evs.length, evsBefore, '未步进不发 input/change');
+});
+

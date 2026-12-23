@@ -1021,6 +1021,10 @@ export function installDomShim(platform, root, options = {}) {
     const event = normalizeKeyEvent(raw, 'keydown');
     dispatchTo(documentListeners, event);
     if (!event.propagationStopped) dispatchTo(windowListeners, event);
+    // Native keydown default action on focused range input (deduped with dispatchEvent path).
+    if (!event.defaultPrevented && activeElement && typeof activeElement._applyNativeKeyDefault === 'function') {
+      activeElement._applyNativeKeyDefault(event);
+    }
   });
 
   // 裸监听注入 shim window 后 keyup 也必须走同一平台通道：游戏（盒子头
