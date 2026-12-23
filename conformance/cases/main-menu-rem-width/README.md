@@ -75,4 +75,6 @@ node tools\build-page.mjs --case main-menu-rem-width --viewport 390x844
 
 - 模型：absolute 包含块（`#menu fixed inset:0` + `html,body height:100%`）对齐真实页，纵位归零；格 1 以本基点原版实测宽同口径比较（根字号 16px → menu `min(25rem,col)=400`，360 手算期望作废，沿革见 CLOSEOUT 节）。
 - 双视口：1000 runtime PASS（盒 0/27）+ conformance PASS（墨重 12.6% · blob 1）；390 runtime PASS + conformance PASS（墨重 12.6% · blob 1）；built 五格双绿。`npm test` 532/532（基点并集口径，派单预期 533 差 1 为计数口径差异、非失败）。全量自验：runtime 165/165、conformance 160/165（既有残差 #50/#51/#52/#173 不动）、#182 PASS。
-- 本节取代此前“pending / 未登记 / 标红”表述；历史评估（EVAL/FIXTAURE-A/CLOSEOUT）保留于上文作沿革。证据包见 `EVAL-405-EVIDENCE.md`（曾置 pending，本次随转正归档结论，文件本身不入 cases）。
+- 本节取代此前“pending / 未登记 / 标红”表述；历史评估（EVAL/FIXTAURE-A/CLOSEOUT）保留于上文作沿革。关键双绿数值已收录本节（405bc22，Chrome 159.0.8154.108 双视口现采，inkMassMax=0.15 未放宽）：1000 runtime PASS（盒 0/27，maxΔ 0.12）+ conformance PASS（paint 0% · blob 1 · 墨重 12.6% · 盒 0/27），built 五格全绿（menu 65,336,400）；390 runtime PASS（盒 0/27，maxΔ 0.08）+ conformance PASS（paint 0% · blob 1 · 墨重 12.6% · 盒 0/27），built 五格全绿（menu 19.5,333,222.3）；根字号实测 16px（menu=min(25rem,col)=400）；npm test 532/532。
+
+1000 墨重 12.6%（worst cells「1」×1.125）已回到门内（#115 outset bevel 合入后），不再红；无豁免。p99 尾部定位（405bc22）：idle p99 6.7 vs v1 3.9、active 16.0 vs 12.7，cleanP99 差 0.2–0.3ms；active 全量签名 0/115 已守住；分段增量主要在 layout（+1.92）与 collect（+0.92），下一梯队压固定事件 wasm 内部与 opsPrep NewLoop（须性能官持锁复跑验证，本节仅存档定位，不作本夹具判据）。

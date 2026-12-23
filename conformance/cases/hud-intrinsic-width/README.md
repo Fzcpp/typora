@@ -131,3 +131,8 @@ node tools\build-page.mjs --case hud-intrinsic-width --viewport 390x844
 | 字形边缘小块 | ≤21px 残点 | 不关停，随主项复测 |
 
 以上只读定性，未改产品源码、未放宽门；修复合入后须双视口五格 + conformance 全门复测才议转正。
+
+
+## 历史证据包
+
+- 转正前双视口证据见同目录 `EVAL-54-EVIDENCE.md`（54ef689 基线：1000 runtime 盒 0/82 maxΔ 0.18 + conformance paint 0%/blob 1/墨重 11.7%；390 盒 0/82 maxΔ 0.33 + blob 0/墨重 7.4%；#180 同表）。本 README 正文沿革保留，不重复全文。
