@@ -1,0 +1,9 @@
+* { box-sizing:border-box; }
+body { margin:0; padding:16px; background:#0b0f14; color:#edf5fa; font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif; }
+.cells { display:flex; gap:4px; margin-top:16px; flex-wrap:wrap; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+.col { display:flex; flex-direction:column; align-items:center; width:300px; margin-bottom:12px; }
+.t { margin:0; font-size:31.06px; line-height:35.72px; letter-spacing:0.18em; font-weight:900; }
+.t.indent { text-indent:0.18em; }
+.t.maxw { width:max-content; }

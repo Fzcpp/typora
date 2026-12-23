@@ -1,0 +1,8 @@
+* { box-sizing:border-box; }
+body { margin:0; padding:16px; background:#0b0f14; color:#edf5fa; font:16px sans-serif; }
+.cells { display:flex; gap:4px; margin-top:16px; flex-wrap:wrap; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+.row { display:flex; gap:24px; align-items:flex-start; }
+.cellbox { width:34px; text-align:center; font-size:12px; }
+.cellbox svg { width:34px; height:34px; display:block; }
