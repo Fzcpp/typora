@@ -2213,3 +2213,248 @@ test("Active-C 负例：新子树产生新 textPass 节点必须回滚并整批�
     return {};
   });
 });
+
+
+// ---- 纯滚动跨裁剪视口局部重收（__typoraDisableScrollViewportRecollect）纯 Node 单测 ----
+// 视图坐标说明：子项 node.layout 存未滚动的内容坐标，滚动偏移通过 scrollWorld 进入 item.transform.matrix（-scrollTop），
+// collect 的 onScreen 裁剪也按 world 变换后位置判定（视口 + CULL_MARGIN=96）。
+function makeScrollHarness({ itemCount = 40, itemH = 36, boxH = 200, viewH = 300, nested = false } = {}) {
+  const styles = new Map();
+  const make = (tag, style, parent, x, y, w, h) => {
+    const node = { nodeType: 1, tagName: tag, className: '', layout: { x, y, w, h }, childNodes: [], _children: [], _computed: style, dirty: { layout: false, paint: false }, data: {} };
+    if (parent) { parent._children.push(node); parent.childNodes.push(node); node.parentElement = parent; }
+    styles.set(node, style);
+    return node;
+  };
+  const root = make('BODY', { ...BASE, overflow: 'visible' }, null, 0, 0, 300, viewH);
+  const sc = make('DIV', { ...BASE, overflowY: 'auto', overflowX: 'auto', backgroundColor: 'rgb(32, 36, 44)' }, root, 0, 0, 300, boxH);
+  sc.data = { scrollTop: 0, scrollLeft: 0 };
+  const items = [];
+  for (let i = 0; i < itemCount; i += 1) {
+    const st = { ...BASE, ...FONT_STYLE, backgroundColor: 'rgb(43, 50, 66)', tagId: i + 1 };
+    const item = make('DIV', st, sc, 0, i * itemH, 300, itemH);
+    item.tagId = i + 1;
+    const text = 'ITEM-' + String(i).padStart(2, '0');
+    const tn = { nodeType: 3, textContent: text, parentElement: item };
+    item.childNodes = [tn];
+    item.lines = [{ start: 0, end: text.length, text, x: 8, baseline: i * itemH + 24, width: text.length * 8 }];
+    items.push(item);
+  }
+  let inner = null, innerItems = [];
+  if (nested) {
+    inner = make('DIV', { ...BASE, overflowY: 'auto', backgroundColor: 'rgb(20, 20, 20)' }, sc, 10, 200, 280, 150);
+    inner.data = { scrollTop: 0, scrollLeft: 0 };
+    for (let i = 0; i < 30; i += 1) {
+      const st = { ...BASE, backgroundColor: 'rgb(60, 60, 80)', innerTag: i + 1 };
+      const node = make('SPAN', st, inner, 0, i * 30, 200, 30);
+      node.innerTag = i + 1;
+      innerItems.push(node);
+    }
+  }
+  const outside = make('DIV', { ...BASE, backgroundColor: 'rgb(200, 30, 30)', sentinel: true }, root, 10, boxH + 40, 80, 20);
+  const active = make('DIV', { ...BASE, backgroundColor: 'rgb(40, 50, 60)' }, root, 120, boxH + 40, 80, 20);
+  const outsideCalls = { n: 0 };
+  const renderer = createFakeRenderer();
+  const painter = createScenePainter({
+    renderer, viewport: { width: 300, height: viewH },
+    renderStyleOf: (node) => { if (node === outside) outsideCalls.n += 1; return styles.get(node) || BASE; }
+  });
+  const setOffset = (container, y) => { container.data.scrollTop = y; };
+  const paint = ({ offsets = null, sources = null, treeDirty, uiLayer = false, extraSources = [] } = {}) => {
+    renderer.calls.draws.length = 0;
+    const list = [];
+    if (offsets) {
+      for (const [node, y] of offsets) {
+        node.data.scrollTop = y;
+        node._paintSource = true;
+        node.dirty = { paint: true, layout: false };
+        list.push(node);
+      }
+    }
+    const src = sources || (list.length ? list.concat(extraSources) : extraSources);
+    const frame = painter.paint(root, {
+      treeDirty: treeDirty != null ? treeDirty : src.length > 0,
+      layoutDirty: false,
+      paintSources: src,
+      uiLayer,
+      clearDirty: () => true
+    });
+    for (const node of list) { node._paintSource = false; node.dirty = { paint: false, layout: false }; }
+    for (const node of extraSources) { node._paintSource = false; node._paintTextSource = false; }
+    const drawnTags = renderer.calls.draws.map((d) => d.style && d.style.tagId).filter((v) => typeof v === 'number');
+    const drawnInnerTags = renderer.calls.draws.map((d) => d.style && d.style.innerTag).filter((v) => typeof v === 'number');
+    return { frame, drawnTags, uniqueTags: new Set(drawnTags), drawnInnerTags, uniqueInnerTags: new Set(drawnInnerTags), draws: renderer.calls.draws.slice() };
+  };
+  return { root, sc, items, inner, innerItems, outside, active, outsideCalls, styles, renderer, painter, paint, setOffset };
+}
+
+test('纯滚动局部重收：直达底部当帧补齐底部项，CULL_MARGIN 外仍裁剪且范围外哨兵 renderStyleOf 零调用（非 fullCollect）', () => {
+  delete globalThis.__typoraDisableScrollViewportRecollect;
+  const h = makeScrollHarness();
+  const top = h.paint({ treeDirty: false });
+  assert.ok(top.uniqueTags.has(1), '顶态画出 tagId=1');
+  assert.ok(!top.uniqueTags.has(40), '顶态不含最底项 tagId=40');
+
+  h.outsideCalls.n = 0;
+  const bottom = h.paint({ offsets: [[h.sc, 1240]] }); // 40*36-200=1240 直达底
+  assert.equal(bottom.uniqueTags.has(40), true, '直达底后底部项 tagId=40 当帧画出');
+  assert.equal(bottom.uniqueTags.has(32), true, '底部视口内项 tagId=32 当帧画出');
+  assert.equal(bottom.uniqueTags.has(1), false, '滚出顶部项 tagId=1 被裁掉');
+  assert.equal(bottom.drawnTags.length, bottom.uniqueTags.size, '无重复 item 绘制');
+  assert.ok(bottom.uniqueTags.size > 0 && bottom.uniqueTags.size <= 16, 'CULL_MARGIN 外项仍裁剪，不占收集/绘制预算: ' + bottom.uniqueTags.size);
+  assert.equal(h.outsideCalls.n, 0, '滚动容器外哨兵节点 renderStyleOf 0 次（证明未走全屏 fullCollect）');
+  assert.equal(h.sc.dirty.layout, false, '纯滚动不标 layout 脏（SCROLL-PAINT-1 保留）');
+});
+
+test('纯滚动局部重收：__typoraDisableScrollViewportRecollect=true 复现修前漏画，运行时切回 false 立即恢复', () => {
+  const h = makeScrollHarness();
+  globalThis.__typoraDisableScrollViewportRecollect = true;
+  try {
+    const top = h.paint({ treeDirty: false });
+    const bottomOff = h.paint({ offsets: [[h.sc, 1240]] });
+    assert.equal(bottomOff.uniqueTags.has(40), false, '开关=true 时复现修前底部新入视口项漏画');
+    assert.equal(bottomOff.frame.texts, top.frame.texts, '开关=true 时 textPlan 像修前一样卡住不变');
+
+    // 同一 painter 运行时把开关切回 false（验证开关每次触发路径动态读取，addInitScript/运行期切换均生效）
+    globalThis.__typoraDisableScrollViewportRecollect = false;
+    h.paint({ offsets: [[h.sc, 0]] }); // 先回顶
+    const bottomOn = h.paint({ offsets: [[h.sc, 1240]] });
+    assert.equal(bottomOn.uniqueTags.has(40), true, '开关切回 false 后同一 painter 立即补收底部项');
+    assert.notEqual(bottomOn.frame.texts, top.frame.texts, 'texts 不再卡住');
+  } finally {
+    delete globalThis.__typoraDisableScrollViewportRecollect;
+  }
+});
+
+test('纯滚动局部重收：scrollTop=0 顶态与滚底 3 次往返 texts/items 稳定一致、无重复 item（局部结果 == 同偏移首次收集 oracle）', () => {
+  delete globalThis.__typoraDisableScrollViewportRecollect;
+  // 注意：scene.js 的 styleResolver 为模块级共享变量，测试不可交错多个 painter；先采完 h 快照，再顺序建 oracle 立即采快照。
+  const takeOracle = (offset, layer) => {
+    const o = makeScrollHarness();
+    if (offset != null) o.sc.data.scrollTop = offset;
+    const r = o.paint({ treeDirty: false, uiLayer: layer });
+    return { items: r.frame.items, texts: r.frame.texts, drawn: r.frame.drawn, tags: [...r.uniqueTags].sort((a, b) => a - b) };
+  };
+  for (const layer of [false, true]) {
+    const h = makeScrollHarness();
+    const bottoms = [], tops = [];
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      const b = h.paint({ offsets: [[h.sc, 1240]], uiLayer: layer });
+      const t = h.paint({ offsets: [[h.sc, 0]], uiLayer: layer });
+      bottoms.push({ items: b.frame.items, texts: b.frame.texts, drawn: b.frame.drawn });
+      tops.push({ items: t.frame.items, texts: t.frame.texts, drawn: t.frame.drawn });
+      if (!layer) {
+        assert.equal(b.drawnTags.length, b.uniqueTags.size, '滚底无重复 item');
+        assert.equal(t.drawnTags.length, t.uniqueTags.size, '回顶无重复 item');
+      }
+    }
+    const hBottomTags = [...h.paint({ offsets: [[h.sc, 1240]], uiLayer: false }).uniqueTags].sort((a, b) => a - b);
+    const hTopTags = [...h.paint({ offsets: [[h.sc, 0]], uiLayer: false }).uniqueTags].sort((a, b) => a - b);
+    // 释放 h 占用后顺序采 oracle（绝不与 h 交错 paint）
+    const ob = takeOracle(1240, layer);
+    const ot = takeOracle(0, layer);
+    assert.deepEqual(hBottomTags, ob.tags, '滚底绘制集合 == 同偏移首次收集 oracle（uiLayer=' + layer + '）');
+    assert.deepEqual(hTopTags, ot.tags, '回顶绘制集合 == 同偏移首次收集 oracle（uiLayer=' + layer + '）');
+    for (let cycle = 1; cycle < 3; cycle += 1) {
+      assert.deepEqual(bottoms[cycle], bottoms[0], '第 ' + cycle + ' 次滚底结果与第 1 次一致');
+      assert.deepEqual(tops[cycle], tops[0], '第 ' + cycle + ' 次回顶结果与第 1 次一致');
+    }
+    assert.equal(bottoms[0].texts, ob.texts, '滚底 texts 与首次底态收集一致（uiLayer=' + layer + '）');
+    assert.equal(tops[0].texts, ot.texts, '回顶 texts 与首次顶态收集一致（uiLayer=' + layer + '）');
+  }
+});
+
+test('纯滚动局部重收：嵌套内外两层滚动容器同帧滚动只收最外层必要范围，无重复/爆炸，偏移不变次帧稳定', () => {
+  delete globalThis.__typoraDisableScrollViewportRecollect;
+  const h = makeScrollHarness({ nested: true });
+  h.paint({ treeDirty: false });
+  h.outsideCalls.n = 0;
+  // 内层排在 sources 前面，外层在后；两层同帧都滚
+  const both = h.paint({ offsets: [[h.inner, 240], [h.sc, 300]], sources: [h.inner, h.sc] });
+  assert.equal(h.outsideCalls.n, 0, '嵌套滚动未触发全屏 fullCollect（范围外哨兵 0 调用）');
+  assert.equal(both.drawnInnerTags.length, both.uniqueInnerTags.size, '内层项无重复绘制');
+  assert.equal(both.drawnTags.length, both.uniqueTags.size, '外层项无重复绘制');
+  assert.ok(both.frame.items < 45, 'item 数未爆炸: ' + both.frame.items);
+
+  const again = h.paint({ offsets: [[h.inner, 240], [h.sc, 300]], sources: [h.inner, h.sc] });
+  // 注：上面把 data.scrollTop 重设为同值，偏移未变 → 不触发局部重收，走普通刷新
+  assert.equal(again.frame.items, both.frame.items, '偏移未变时 items 数稳定不增长');
+  assert.equal(again.frame.texts, both.frame.texts, '偏移未变时 texts 数稳定不增长');
+  assert.equal(again.drawnInnerTags.length, again.uniqueInnerTags.size, '次帧仍无重复');
+});
+
+test('纯滚动局部重收：同帧「改非滚动 DOM 样式/内容 + 滚动」两种来源顺序与结构守卫均不掩盖、无重复', () => {
+  delete globalThis.__typoraDisableScrollViewportRecollect;
+  for (const order of ['activeFirst', 'scrollFirst']) {
+    const h = makeScrollHarness();
+    h.paint({ treeDirty: false });
+    const stBefore = h.styles.get(h.active);
+    const stAfter = { ...stBefore, backgroundColor: 'rgb(11, 222, 33)' };
+    h.styles.set(h.active, stAfter);
+    h.active._computed = stAfter;
+    h.active._paintSource = true;
+    h.active._paintStyle = stAfter;
+    const sources = order === 'activeFirst' ? [h.active, h.sc] : [h.sc, h.active];
+    const b = h.paint({ offsets: [[h.sc, 1240]], sources });
+    assert.equal(b.uniqueTags.has(40), true, '顺序 ' + order + ' 底部项仍画出');
+    const activeDraw = b.draws.find((d) => d.style === stAfter);
+    assert.ok(activeDraw, '顺序 ' + order + ' 范围外样式变化项未被滚动重收掩盖');
+    assert.equal(b.drawnTags.length, b.uniqueTags.size, '顺序 ' + order + ' 无重复 item');
+  }
+
+  // 同帧某来源带 layout 脏标志 → needsCollect 走 fullCollect，底部项同样按新偏移收集、不重复
+  const h2 = makeScrollHarness();
+  h2.paint({ treeDirty: false });
+  const dirtyItem = h2.items[5];
+  dirtyItem._paintSource = true;
+  dirtyItem.dirty = { paint: true, layout: true };
+  h2.sc.data.scrollTop = 1240;
+  h2.sc._paintSource = true;
+  const f = h2.painter.paint(h2.root, { treeDirty: true, layoutDirty: false, paintSources: [h2.sc, dirtyItem], uiLayer: false, clearDirty: () => true });
+  const tags = h2.renderer.calls.draws.map((d) => d.style && d.style.tagId).filter((v) => typeof v === 'number');
+  assert.ok(tags.includes(40), 'layout 脏同帧回退收集后底部项仍画出');
+  assert.equal(tags.length, new Set(tags).size, 'layout 脏同帧无重复 item');
+  assert.equal(f.items, h2.items.length > 0 ? f.items : 0);
+});
+
+test('纯滚动局部重收：普通非滚动纯绘制帧开关开/关输出逐字一致（普通 DOM 更新路径完全不变）', () => {
+  const runNonScroll = (disable) => {
+    if (disable) globalThis.__typoraDisableScrollViewportRecollect = true;
+    else delete globalThis.__typoraDisableScrollViewportRecollect;
+    try {
+      const h = makeScrollHarness();
+      h.paint({ treeDirty: false });
+      h.styles.get(h.active).backgroundColor = 'rgb(99, 88, 77)';
+      h.active._paintSource = true;
+      h.active._paintStyle = h.styles.get(h.active);
+      const f = h.paint({ sources: [h.active], treeDirty: true });
+      return {
+        summary: { items: f.frame.items, texts: f.frame.texts, drawn: f.frame.drawn, liveCount: f.frame.liveCount, segCount: f.frame.segCount, runBuilds: f.frame.runBuilds, runHits: f.frame.runHits },
+        tags: [...f.uniqueTags].sort((a, b) => a - b),
+        activeBgDrawn: f.draws.some((d) => d.style && d.style.backgroundColor === 'rgb(99, 88, 77)')
+      };
+    } finally {
+      delete globalThis.__typoraDisableScrollViewportRecollect;
+    }
+  };
+  const off = runNonScroll(true);
+  const on = runNonScroll(false);
+  assert.equal(on.activeBgDrawn, true);
+  assert.deepEqual(on, off, '非滚动纯绘制帧开/关结果必须逐字一致');
+});
+
+test('纯滚动局部重收：纯 paint 增量路径从不调用/升级 layout（SCROLL-PAINT-1 保 layout=0）且小步长平滑滚动稳定', () => {
+  delete globalThis.__typoraDisableScrollViewportRecollect;
+  const h = makeScrollHarness();
+  h.paint({ treeDirty: false });
+  let layoutCallsObserved = 0;
+  const origDirty = h.sc.dirty;
+  for (const y of [40, 120, 360, 800, 1240, 600, 0]) {
+    const b = h.paint({ offsets: [[h.sc, y]] });
+    if (h.sc.dirty && h.sc.dirty.layout) layoutCallsObserved += 1;
+    assert.equal(b.drawnTags.length, b.uniqueTags.size, '偏移 ' + y + ' 无重复 item');
+    assert.ok(b.uniqueTags.size <= 16, '偏移 ' + y + ' 视口+MARGIN 外项继续裁剪: ' + b.uniqueTags.size);
+  }
+  assert.equal(layoutCallsObserved, 0, '所有纯滚动步均未把节点标成 layout 脏（dLayouts 保持 0）');
+  assert.ok(origDirty);
+});

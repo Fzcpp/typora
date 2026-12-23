@@ -151,6 +151,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   // range 控件的可视部件没有独立 UINode；记录仍在绘制清单里的 range item，
   // 属性/焦点/font-size 变化时让它进入重收，而不是复用旧静态段。
   const rangeWatch = new Set();
+  // 纯滚动局部重收：记录上次收集后各滚动容器的偏移，只在纯绘制帧偏移实际变化时做局部子树重收。
+  const lastScrollOffsets = new WeakMap();
+  const trackedScrollNodes = new Set();
   // 静态 UI 图层（见 paint 里的 cut 逻辑）。
 
   // 增量刷新索引：节点 → item、item → 文字计划。
@@ -981,6 +984,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           textByItem.set(textPass, ownText);
         }
       }
+      if (scrollableStyle(style)) trackedScrollNodes.add(node);
       const scrollParent = scrollWorld(world, node, style);
       for (const kid of negativeZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
       if (textPass) items.push(textPass);
@@ -1002,6 +1006,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       itemByNode = new Map();
       textByItem = new Map();
       rangeWatch.clear();
+      trackedScrollNodes.clear();
       collect(root, [], false, false, "#000", 1, IDENTITY);
       cachedItems = items;
       cachedTextPlan = textPlan;
@@ -3199,6 +3204,166 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return incLive;
     };
 
+    // ---- 纯滚动视口局部重收（回退开关 __typoraDisableScrollViewportRecollect=true 恢复旧增量） ----
+    // 背景：CULL_MARGIN 裁掉的子项首帧不进 itemByNode；纯滚动只标滚动容器 paint，旧增量 walk 只复活已有
+    // item，导致「滚前未缓存、滚后入视口」的项漏画直到 refresh()/layout。这里只对偏移实际变化的滚动容器
+    // 子树做局部替换收集（不触发 layout、不改 compat 标脏层级、非滚动帧与普通增量路径完全不变）。
+    const snapshotScrollOffsets = () => {
+      for (const node of trackedScrollNodes) {
+        if (!node) continue;
+        const off = scrollOffsetOf(node);
+        lastScrollOffsets.set(node, off.x + "," + off.y);
+      }
+    };
+
+    const findChangedScrollScopes = (sources) => {
+      if (globalThis.__typoraDisableScrollViewportRecollect === true) return [];
+      const changed = new Set();
+      const list = [];
+      const consider = (node, knownScroll) => {
+        if (!node || !isElement(node) || changed.has(node)) return;
+        if (!knownScroll && !scrollableStyle(styleOfNode(node))) return;
+        const prev = lastScrollOffsets.get(node);
+        if (prev == null) return;
+        const off = scrollOffsetOf(node);
+        if (prev === off.x + "," + off.y) return;
+        let a = node;
+        while (a && a !== root) a = a.parentElement;
+        if (a !== root) { trackedScrollNodes.delete(node); return; }
+        changed.add(node);
+        list.push(node);
+      };
+      if (Array.isArray(sources)) for (const node of sources) consider(node, false);
+      for (const node of [...trackedScrollNodes]) consider(node, true);
+      if (!list.length) return [];
+      // 嵌套滚动容器同帧滚动：只保留最外层变化容器，子容器的新偏移在父范围 collect 里经 scrollWorld 现场读取，不重复收集。
+      return list.filter((node) => {
+        let p = node.parentElement;
+        while (p) {
+          if (changed.has(p)) return false;
+          p = p.parentElement;
+        }
+        return true;
+      });
+    };
+
+    // 替换单个滚动容器子树的 item 块并同步索引；只有局部槽位无法证明时才回退 fullCollect（会重置所有临时索引）。
+    const recollectOneScrollScope = (scope) => {
+      if (!scope || scope === root || !isElement(scope)) {
+        fullCollect();
+        return { full: true, subtreeNodes: null };
+      }
+      let attached = scope;
+      while (attached && attached !== root) attached = attached.parentElement;
+      if (attached !== root) {
+        fullCollect();
+        return { full: true, subtreeNodes: null };
+      }
+      const subtreeNodes = new Set();
+      const walk = (node) => {
+        if (!isElement(node)) return;
+        subtreeNodes.add(node);
+        for (const kid of node._children || node.children || []) walk(kid);
+      };
+      walk(scope);
+
+      let firstIdx = -1, lastIdx = -1, removedCount = 0;
+      const removedItems = [];
+      for (let i = 0; i < items.length; i += 1) {
+        if (!subtreeNodes.has(items[i].node)) continue;
+        if (firstIdx < 0) firstIdx = i;
+        lastIdx = i;
+        removedCount += 1;
+        removedItems.push(items[i]);
+      }
+      if (firstIdx < 0 || lastIdx - firstIdx + 1 !== removedCount) {
+        fullCollect();
+        return { full: true, subtreeNodes: null };
+      }
+      const parent = scope.parentElement || null;
+      const parentItem = parent ? itemByNode.get(parent) : null;
+      if (!parentItem || parentItem.node !== parent || parentItem._textPassOnly) {
+        fullCollect();
+        return { full: true, subtreeNodes: null };
+      }
+      const context = collectChildContext(parent, parentItem);
+      const incoming = parent === root ? { insideInline: false, insidePositioned: false } : incomingCollectFlags(parent);
+      if (!context || !incoming) {
+        fullCollect();
+        return { full: true, subtreeNodes: null };
+      }
+      const scopeStyle = styleOfNode(scope);
+      const scopePos = isPositioned(scopeStyle);
+      const parentOwnInline = String(parentItem.style.display || "").includes("inline");
+      const insideInlineForScope = scopePos ? incoming.insideInline : (incoming.insideInline || parentOwnInline);
+      const insidePositionedForScope = scopePos ? true : incoming.insidePositioned;
+
+      // 先在独立缓冲中按新偏移收集，避免半成品污染主清单；collect 写入的临时 itemByNode/textByItem/rangeWatch
+      // 在提交步统一清理并重建，失败回退 fullCollect 则会整体清空这些表。
+      const outerItems = items, outerPlan = textPlan;
+      let addedItems = [], addedPlan = [];
+      items = [];
+      textPlan = [];
+      try {
+        collect(scope, context.clips, insideInlineForScope, insidePositionedForScope,
+          context.color, context.opacity, context.world, context.group, context.chain);
+        addedItems = items;
+        addedPlan = textPlan;
+      } finally {
+        items = outerItems;
+        textPlan = outerPlan;
+      }
+      for (const item of addedItems) {
+        if (!item || !item.node || !subtreeNodes.has(item.node)) {
+          fullCollect();
+          return { full: true, subtreeNodes: null };
+        }
+      }
+
+      const removedSet = new Set(removedItems);
+      const addedSet = new Set(addedItems);
+      for (const item of removedItems) rangeWatch.delete(item);
+      for (const node of subtreeNodes) itemByNode.delete(node);
+      for (const item of addedItems) if (!item._textPassOnly) itemByNode.set(item.node, item);
+      for (const key of [...textByItem.keys()]) {
+        if (key && subtreeNodes.has(key.node) && !addedSet.has(key)) textByItem.delete(key);
+      }
+      for (const entry of addedPlan) textByItem.set(entry.item, entry);
+      items.splice(firstIdx, removedCount, ...addedItems);
+
+      let tFirst = -1, tLast = -1, tCount = 0;
+      for (let k = 0; k < textPlan.length; k += 1) {
+        if (!removedSet.has(textPlan[k] && textPlan[k].item)) continue;
+        if (tFirst < 0) tFirst = k;
+        tLast = k;
+        tCount += 1;
+      }
+      if (tFirst < 0) {
+        if (addedPlan.length) textPlan.push(...addedPlan);
+      } else if (tLast - tFirst + 1 === tCount) {
+        textPlan.splice(tFirst, tCount, ...addedPlan);
+      } else {
+        const kept = textPlan.filter((entry) => !removedSet.has(entry && entry.item));
+        if (addedPlan.length) kept.push(...addedPlan);
+        textPlan.length = 0;
+        textPlan.push(...kept);
+      }
+      dropRunsContaining(removedSet);
+      cachedItems = items;
+      cachedTextPlan = textPlan;
+      return { full: false, subtreeNodes };
+    };
+
+    const recollectScrollScopes = (scopes) => {
+      const unionNodes = new Set();
+      for (const scope of scopes) {
+        const r = recollectOneScrollScope(scope);
+        if (r.full) return { full: true, subtreeNodes: null };
+        for (const node of r.subtreeNodes) unionNodes.add(node);
+      }
+      return { full: false, subtreeNodes: unionNodes };
+    };
+
     const paintStart = performance.now();
     let collectDone = 0;
     let rangeChanged = false;
@@ -3356,16 +3521,30 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (needsCollect) {
         fullCollect();
       } else {
-        for (const item of live) {
-          if (textOnly.has(item) && !fullRefresh.has(item)) refreshTextPlan(item, item.style || styleOfNode(item.node));
-          else refreshItem(item);
+        // 纯滚动（!layoutDirty 纯绘制增量帧）下，对偏移变化的滚动容器做局部子树重收，补齐滚前被 CULL_MARGIN
+        // 裁掉、滚后进入视口的项；非滚动帧 sources 不含偏移变化的滚动容器，scrollRecollected 为 null，路径与旧版逐字一致。
+        const scrollScopes = options.layoutKind != null && options.layoutKind !== "none"
+          ? [] : findChangedScrollScopes(sources);
+        const scrollRecollected = scrollScopes.length ? recollectScrollScopes(scrollScopes) : null;
+        if (scrollRecollected && scrollRecollected.full) {
+          liveItemsThisFrame = null;
+        } else {
+          const nextLive = new Set();
+          for (const item of live) {
+            if (scrollRecollected && scrollRecollected.subtreeNodes.has(item.node)) continue;
+            nextLive.add(item);
+            if (textOnly.has(item) && !fullRefresh.has(item)) refreshTextPlan(item, item.style || styleOfNode(item.node));
+            else refreshItem(item);
+          }
+          // 这些 item 的样式/变换/字形已在原地更新；旧静态段纹理不再代表它们。
+          if (live.size) dropRunsContaining(live);
+          liveItemsThisFrame = scrollRecollected ? nextLive : live;
         }
-        // 这些 item 的样式/变换/字形已在原地更新；旧静态段纹理不再代表它们。
-        if (live.size) dropRunsContaining(live);
-        liveItemsThisFrame = live;
       }
     }
     collectDone = performance.now();
+    // 记录本帧收集后的滚动偏移快照（放在 collectDone 之后，不计入 collectMs 诊断值）。
+    snapshotScrollOffsets();
 
     // 文字图集一次上传：所有行共享同一张纹理。
     // 只有真的光栅化了新字形才重传：2048² RGBA 是 16MB，每次重绘都传一遍，
