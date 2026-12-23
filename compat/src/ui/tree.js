@@ -2960,9 +2960,9 @@ export function ancestorScrollOf(node) {
 }
 
 /** 子树的布局内容范围（不把滚动偏移算进去）。 */
-function contentExtent(node) {
+function contentExtent(node, includeSelfBox = true) {
   let right = node.layout.x + node.layout.w;
-  let bottom = node.layout.y + node.layout.h;
+  let bottom = includeSelfBox ? node.layout.y + node.layout.h : node.layout.y;
   const walk = (current) => {
     for (const child of current._children || []) {
       if (!child || child.nodeType !== 1) continue;
@@ -4575,7 +4575,26 @@ export class UINode {
   }
   get scrollHeight() {
     flushLayout();
-    return Math.max(this.clientHeight, contentExtent(this).bottom - this.layout.y - this.clientTop);
+    // includeSelfBox=false：不把自身 border-box 底当作子内容底，避免短内容时把底 padding 加到 layout.h 上虚增范围。
+    const contentBottom = contentExtent(this, false).bottom - this.layout.y - this.clientTop;
+    // CSSOM View：可滚动容器（overflow auto/scroll/overlay 及可编程滚动的 hidden）的滚动范围
+    // 包含底部 padding；Chrome 实测 overflow:visible / clip 的 scrollHeight 不计底部 padding（562 vs 580）。
+    // 只在 scrollHeight 补自身 paddingBottom，横向 scrollWidth 与 clientTop/布局公式保持原样。
+    const style = layoutStyleOf(this);
+    const overflowY = String(style.overflowY || style.overflow || "visible").trim().toLowerCase();
+    let padBottom = 0;
+    if (isScrollContainer(style) || overflowY === "hidden") {
+      if (this._frame && Number.isFinite(Number(this._frame.paddingBottom))) {
+        padBottom = Number(this._frame.paddingBottom);
+      } else {
+        const fontPx = Number.parseFloat(String(style.fontSize || 16)) || 16;
+        // CSS 垂直 padding 的百分比相对包含块宽度解析（非自身宽度）。
+        const parentW = this.parentElement && this.parentElement.layout ? Number(this.parentElement.layout.w) : 0;
+        const refWidth = Number.isFinite(parentW) && parentW > 0 ? parentW : this.layout.w;
+        padBottom = Number(lengthPx(style.paddingBottom, refWidth, fontPx)) || 0;
+      }
+    }
+    return Math.max(this.clientHeight, contentBottom + padBottom);
   }
   scrollTo(options, y) {
     if (options && typeof options === 'object') {
