@@ -1790,6 +1790,52 @@ export function resolvedFontPxOf(node) {
   return value;
 }
 
+const COMPUTED_BOX_LENGTH_PROPS = new Set(['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight']);
+const SIMPLE_LENGTH_RE = /^(-?(?:\d+\.?\d*|\.\d+))(px|rem|em|vw|vh|vmin|vmax)?$/i;
+
+/**
+ * F7 getComputedStyle 门面专用：把盒尺寸属性的纯长度值（vh/vw/vmin/vmax/em/rem/calc 长度组合）折算为 px 字符串。
+ * 只读计算、绝不改写 _computed；%（含含 % 的 calc）、auto/none/fit-content 等关键字返回 null 由调用方按原文输出。
+ */
+export function computedBoxLengthTextOf(key, value, node) {
+  if (!COMPUTED_BOX_LENGTH_PROPS.has(key) || value == null || value === '') return null;
+  if (globalThis.__typoraDisableComputedLengthPx === true) return null;
+  if (typeof value === 'number') return (Number.isFinite(value) ? value : 0) + 'px';
+  const text = String(value).trim();
+  if (!text || !/[0-9.]/.test(text) || text.endsWith('%')) return null;
+  if (/^-?(?:\d+\.?\d*|\.\d+)px$/i.test(text)) return text;
+  const viewport = mediaViewportOf();
+  const width = viewport.width > 0 ? viewport.width : null;
+  const height = viewport.height > 0 ? viewport.height : null;
+  const min = width != null && height != null ? Math.min(width, height) : null;
+  const max = width != null && height != null ? Math.max(width, height) : null;
+  const rootPx = rootFontSizeOf(node);
+  const fontPx = resolvedFontPxOf(node);
+  const context = {
+    width, height, min, max,
+    rootFontSize: Number.isFinite(rootPx) && rootPx > 0 ? rootPx : 16,
+    fontSize: Number.isFinite(fontPx) && fontPx > 0 ? fontPx : 16
+  };
+  if (isMathExpression(text)) {
+    // evaluateMath 遇 % 或不可解析项返回 null：与 Chrome computed 保留含 % 的 calc 表达式一致。
+    const px = evaluateMath(text, context);
+    return px != null && Number.isFinite(px) ? (Math.round(px * 1000) / 1000) + 'px' : null;
+  }
+  const match = SIMPLE_LENGTH_RE.exec(text);
+  if (!match) return null;
+  const num = Number(match[1]);
+  const unit = (match[2] || 'px').toLowerCase();
+  let px = null;
+  if (unit === 'px') px = num;
+  else if (unit === 'rem') px = num * context.rootFontSize;
+  else if (unit === 'em') px = num * context.fontSize;
+  else if (unit === 'vw' && width != null) px = (num * width) / 100;
+  else if (unit === 'vh' && height != null) px = (num * height) / 100;
+  else if (unit === 'vmin' && min != null) px = (num * min) / 100;
+  else if (unit === 'vmax' && max != null) px = (num * max) / 100;
+  return px != null && Number.isFinite(px) ? (Math.round(px * 1000) / 1000) + 'px' : null;
+}
+
 /** font 简写里 em/% 相对父字号、rem 相对根字号。 */
 function shorthandFontContext(node) {
   const parent = node && node.parentElement;
@@ -2882,7 +2928,17 @@ export function ancestorScrollOf(node) {
   return { x, y };
 }
 
-/** 子树的布局内容范围（不把滚动偏移算进去）。 */
+/** 内层滚动/裁切容器对祖先只贡献自身 border-box 底：auto/scroll/overlay/hidden 内裁剪子树不外溢到祖先范围。 */
+function clipsSubtreeForOuterExtent(style) {
+  if (!style) return false;
+  const clips = (raw) => {
+    const v = String(raw || 'visible').trim().toLowerCase();
+    return v === 'auto' || v === 'scroll' || v === 'overlay' || v === 'hidden';
+  };
+  return clips(style.overflowY || style.overflow) || clips(style.overflowX || style.overflow);
+}
+
+/** 子树的布局内容范围（不把滚动偏移算进去）。起点 node 自身从不剪枝；overflow:visible 子树保持原下钻。 */
 function contentExtent(node, includeSelfBox = true) {
   let right = node.layout.x + node.layout.w;
   let bottom = includeSelfBox ? node.layout.y + node.layout.h : node.layout.y;
@@ -2893,7 +2949,7 @@ function contentExtent(node, includeSelfBox = true) {
       if (String(style.display || '').trim() === 'none') continue;
       right = Math.max(right, child.layout.x + child.layout.w);
       bottom = Math.max(bottom, child.layout.y + child.layout.h);
-      walk(child);
+      if (globalThis.__typoraDisableContentExtentPrune === true || !clipsSubtreeForOuterExtent(style)) walk(child);
     }
   };
   walk(node);

@@ -1,5 +1,5 @@
 import {
-  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay, resolvedFontPxOf, recordViewportInvalidation, setUiImgLoadBridge, hydrateImgLoadsUnder
+  UINode, setActiveElementHook, setEventBubbleTail, noteKeyboardInput, resolveComputedStyle, setMediaEnvironment, ruleMediaMatches, firstLineStyleOf, INITIAL_STYLE, defaultDisplay, resolvedFontPxOf, recordViewportInvalidation, setUiImgLoadBridge, hydrateImgLoadsUnder, computedBoxLengthTextOf
 } from '../ui/tree.js';
 import { createCanvasNode } from './canvas.js';
 import { mediaMatches } from '../css/media.js';
@@ -539,7 +539,14 @@ export function installDomShim(platform, root, options = {}) {
           const px = usedFontPx();
           return lineHeightOf(px != null ? { ...computed, fontSize: px } : computed) + 'px';
         }
-        if (key in computed) return formatComputedValue(key, computed[key]);
+        if (key in computed) {
+          // F7：只读门面折算盒尺寸长度→px（不改 _computed；伪元素保持原口径）。
+          if (!pseudoElement) {
+            const boxText = computedBoxLengthTextOf(key, computed[key], target);
+            if (boxText != null) return boxText;
+          }
+          return formatComputedValue(key, computed[key]);
+        }
         if (key === 'display') return defaultDisplay(target.tagName);
         const initial = INITIAL_STYLE[key];
         return initial == null ? '' : formatComputedValue(key, initial);
