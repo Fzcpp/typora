@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>conformance · flex-wrap-column-cross-clamp</title>
+<link rel="stylesheet" href="style.css">
+<script src="case.js" defer></script>
+</head>
+<body>
+<div id="app">
+<header class="hud" id="hud">
+  <div class="hud-left">
+    <div class="hud-score-line"><span>得分</span><strong id="hud-score">88</strong></div>
+    <div class="hud-sub" id="hud-sub">
+      <span>最高 <b id="hud-best">0</b></span>
+      <span class="hud-divider" aria-hidden="true">/</span>
+      <span id="hud-level">无尽回廊 · 第 1 波</span>
+    </div>
+  </div>
+  <div class="hud-mid" id="hud-boss-wrap" hidden><span class="hud-boss-label">棱镜核心</span><div class="boss-track"><i id="hud-boss-fill"></i></div></div>
+  <div class="hud-right">
+    <div class="danger-badge" id="danger-badge">危险 · 慢镜 <b>×1.00</b></div>
+    <div class="overheat-badge" id="overheat-badge" hidden>过热 · 双倍得分</div>
+    <div class="hud-combo" id="hud-combo" hidden>连击 ×<b id="hud-combo-n">2</b></div>
+    <div class="hud-lives" id="hud-lives"><span>♥</span><span>♥</span><span>♥</span><span>♥</span><span>♥</span></div>
+    <button class="hud-icon" id="btn-mute" type="button" aria-label="音效开关" aria-pressed="true"></button>
+    <button class="hud-icon" id="btn-pause" type="button" aria-label="暂停"></button>
+  </div>
+</header>
+</div>
+<div id="cells" class="cells"></div>
+</body>
+</html>

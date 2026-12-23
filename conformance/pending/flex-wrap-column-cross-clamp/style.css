@@ -1,0 +1,30 @@
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin:0; background:#05080f; color:#edf5fa; font-family:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif; font-size:15px; line-height:1.6; overflow:hidden; }
+[hidden] { display:none !important; }
+#app { position:fixed; inset:0; overflow:hidden; }
+.cells { position:fixed; right:12px; bottom:12px; display:flex; gap:4px; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+.hud { position:absolute; z-index:10; top:0; left:0; right:0; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 10px; pointer-events:none; background:linear-gradient(180deg, rgba(4,8,14,.85), transparent); }
+.hud-left, .hud-right, .hud-mid { display:flex; align-items:center; gap:12px; min-width:0; }
+.hud-left { flex-direction:column; align-items:flex-start; gap:1px; }
+.hud-score-line { display:flex; align-items:baseline; gap:8px; }
+.hud-score-line > span { color:#8fa3b5; font-size:10px; letter-spacing:.16em; }
+.hud-score-line strong { font-family:"Bahnschrift","DIN Alternate","Arial Black","Microsoft YaHei",sans-serif; font-size:24px; line-height:1; letter-spacing:-.03em; font-variant-numeric:tabular-nums; color:#ffcf7a; }
+.hud-sub { display:flex; flex-wrap:wrap; align-items:center; gap:6px; color:#8fa3b5; font-size:10px; letter-spacing:.05em; }
+.hud-sub b { color:#edf5fa; font-variant-numeric:tabular-nums; }
+.hud-divider { color:#5d6f81; }
+#hud-level { color:#edf5fa; font-weight:700; }
+.hud-mid { flex:1; max-width:190px; flex-direction:column; align-items:stretch; gap:3px; }
+.hud-boss-label { text-align:center; color:#ff6ad5; font-size:10px; font-weight:800; letter-spacing:.2em; }
+.boss-track { height:7px; overflow:hidden; border:1px solid rgba(255,106,213,.4); border-radius:999px; background:rgba(255,106,213,.1); }
+.boss-track i { display:block; width:100%; height:100%; }
+.hud-right { justify-content:flex-end; }
+.hud-lives { display:flex; gap:4px; min-height:18px; align-items:center; font-size:15px; color:#ffb03a; letter-spacing:1px; }
+.danger-badge { letter-spacing:.08em; padding:3px 9px; border:1px solid rgba(255,107,107,.4); border-radius:999px; background:rgba(255,107,107,.08); color:#ff6b6b; font-size:10px; font-weight:700; white-space:nowrap; }
+.overheat-badge { padding:3px 9px; border:1px solid rgba(255,176,58,.4); border-radius:999px; background:rgba(255,176,58,.08); color:#ffb03a; font-size:10px; font-weight:700; white-space:nowrap; }
+.hud-combo { padding:3px 9px; border:1px solid rgba(200,255,87,.4); border-radius:999px; background:rgba(200,255,87,.08); color:#c8ff57; font-family:Consolas,monospace; font-size:10px; font-weight:700; letter-spacing:.05em; }
+.hud-combo b { font-size:13px; }
+.hud-icon { display:grid; place-items:center; width:32px; height:32px; padding:0; border:1px solid rgba(190,220,240,.13); border-radius:9px; background:rgba(255,255,255,.035); }
+@media (max-width: 480px) { .hud-sub { font-size:9px; } .hud-lives { font-size:13px; } }
