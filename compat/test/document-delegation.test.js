@@ -468,3 +468,217 @@ test('#188 document 级查询包含 documentElement 自身与后代，元素级 
     delete globalThis.__typoraDisableDocumentRootSelfQuery;
   }
 });
+
+
+// ---------------- #206 UINode('img') DOM 读回、异步 load/error 分发与 ShimImage 竞态 ----------------
+
+function makeImgBoot(loadImage) {
+  return boot({ platform: fakePlatform({ loadImage }), compiled: fixture(), installGlobals: false });
+}
+const flushAsync = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+
+test('#206-① img 读回三属性、同 tick 先 src 后 onload 异步红线、add/removeEventListener 与事件 target', async () => {
+  const calls = [];
+  const url = 'data:image/png;base64,IMG206_SAME_TICK';
+  const { dom } = makeImgBoot((u) => { calls.push(u); return Promise.resolve({ width: 40, height: 40, image: { currentSrc: u } }); });
+  const img = dom.document.createElement('img');
+  assert.equal(img.tagName, 'IMG', '仍是 UINode，不改返回类型');
+  assert.equal(img.complete, true, '无 src 空串时 complete 为 true（Chrome 语义）');
+  assert.equal(img.currentSrc, '');
+  assert.equal(img.naturalWidth, 0);
+
+  let onloadHits = 0, listenerHits = 0, lastEvt = null;
+  img.src = url;
+  img.complete === false || assert.fail('loading 中 complete 应为 false');
+  assert.equal(img.complete, false);
+  assert.equal(img.naturalWidth, 0);
+  dom.document.body.appendChild(img);
+  // 同 tick 后几行才赋 onload 与 addEventListener（#206 case.js 顺序）
+  img.onload = (ev) => { onloadHits += 1; lastEvt = ev; };
+  const listener = (ev) => { listenerHits += 1; lastEvt = ev; };
+  img.addEventListener('load', listener);
+  assert.equal(onloadHits + listenerHits, 0, 'load 绝不在同一同步 tick 内触发');
+  await flushAsync();
+
+  assert.equal(onloadHits, 1);
+  assert.equal(listenerHits, 1);
+  assert.equal(lastEvt.type, 'load');
+  assert.equal(lastEvt.target, img, 'event.target 指向该 img');
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 40);
+  assert.equal(img.naturalHeight, 40);
+  assert.equal(img.currentSrc, url);
+  assert.equal(img.getAttribute('src'), url);
+  assert.equal(calls.length, 1);
+
+  img.removeEventListener('load', listener);
+  img.src = url + '_2';
+  await flushAsync();
+  assert.equal(onloadHits, 2, 'onload 属性回调仍触发');
+  assert.equal(listenerHits, 1, 'removeEventListener 后监听不再触发');
+});
+
+test('#206-② setAttribute(src) 与 innerHTML 解析 img 同样支持读回与 load；非 img 无影响；空 src 与失败语义', async () => {
+  const urls = [];
+  const { dom } = makeImgBoot((u) => { urls.push(u); return Promise.resolve({ width: 40, height: 40, image: { currentSrc: u } }); });
+  const doc = dom.document;
+
+  const imgA = doc.createElement('img');
+  let loadEv = 0;
+  imgA.addEventListener('load', () => { loadEv += 1; });
+  imgA.setAttribute('src', 'https://example.test/a.png');
+  assert.equal(imgA.getAttribute('src'), 'https://example.test/a.png');
+  await flushAsync();
+  assert.equal(loadEv, 1);
+  assert.equal(imgA.complete, true);
+  assert.equal(imgA.naturalWidth, 40);
+
+  const host = doc.createElement('div');
+  doc.body.appendChild(host);
+  host.innerHTML = '<img class="inner" src="https://example.test/inner.png">';
+  const innerImg = host.querySelector('img');
+  assert.ok(innerImg, 'innerHTML 解析出 img');
+  await flushAsync();
+  assert.equal(innerImg.complete, true);
+  assert.equal(innerImg.naturalWidth, 40);
+  assert.equal(innerImg.currentSrc, 'https://example.test/inner.png');
+  assert.equal(innerImg.getAttribute('src'), 'https://example.test/inner.png');
+
+  // 非 img 元素零影响、无 complete/naturalWidth IDL
+  const div = doc.createElement('div');
+  div.setAttribute('src', 'https://example.test/div.png');
+  assert.equal(div.attrs.src, 'https://example.test/div.png');
+  assert.equal(div.complete, undefined);
+  assert.equal(div.naturalWidth, undefined);
+  assert.equal(div.currentSrc, undefined);
+  assert.equal(urls.includes('https://example.test/div.png'), false, '非 img setAttribute(src) 不触发图片解码');
+
+  // 空 src
+  const emptyImg = doc.createElement('img');
+  emptyImg.src = '';
+  assert.equal(emptyImg.complete, true);
+  assert.equal(emptyImg.currentSrc, '');
+  assert.equal(emptyImg.naturalWidth, 0);
+  assert.equal(urls.includes(''), false);
+
+  // 失败路径：platform.loadImage resolve(null)（browser/wx 的真实失败返回）→ onerror + error 监听各一次、不挂死
+  const failBoot = makeImgBoot(() => Promise.resolve(null));
+  const failImg = failBoot.dom.document.createElement('img');
+  let errOn = 0, errEv = 0;
+  failImg.onerror = () => { errOn += 1; };
+  failImg.addEventListener('error', () => { errEv += 1; });
+  failImg.src = 'https://example.test/broken.png';
+  await flushAsync();
+  assert.equal(errOn, 1);
+  assert.equal(errEv, 1);
+  assert.equal(failImg.complete, true, '失败完成态 complete=true（Chrome broken image）');
+  assert.equal(failImg.naturalWidth, 0);
+  assert.equal(failImg.naturalHeight, 0);
+});
+
+test('#206-③ 竞态 loadSeq 防旧响应覆盖新 src 或误派发过时 load', async () => {
+  const pending = new Map();
+  const { dom } = makeImgBoot((u) => new Promise((resolve) => { pending.set(u, resolve); }));
+  const img = dom.document.createElement('img');
+  const events = [];
+  img.addEventListener('load', () => { events.push(['load', img.currentSrc]); });
+  img.addEventListener('error', () => { events.push(['error', img.src]); });
+
+  img.src = 'mock://slow-a';
+  img.src = 'mock://fast-b';
+  assert.equal(img.complete, false);
+  assert.equal(img.currentSrc, '');
+
+  pending.get('mock://fast-b')({ width: 50, height: 60 });
+  await flushAsync();
+  assert.equal(img.naturalWidth, 50);
+  assert.equal(img.naturalHeight, 60);
+  assert.equal(img.currentSrc, 'mock://fast-b');
+  assert.equal(events.length, 1);
+
+  // 旧慢响应最后才到：不得回填尺寸，不得再发事件
+  pending.get('mock://slow-a')({ width: 999, height: 999 });
+  await flushAsync();
+  assert.equal(img.naturalWidth, 50);
+  assert.equal(img.naturalHeight, 60);
+  assert.equal(img.currentSrc, 'mock://fast-b');
+  assert.equal(events.length, 1, '过时响应不派发多余 load/error');
+
+  // src 清空也取消在途旧请求
+  img.src = 'mock://slow-c';
+  img.removeAttribute('src');
+  assert.equal(img.complete, true);
+  pending.get('mock://slow-c')({ width: 77, height: 77 });
+  await flushAsync();
+  assert.equal(img.naturalWidth, 0);
+  assert.equal(events.length, 1);
+});
+
+test('#206-④ 同 URL 并发图片只触发一次底层 loadImage（URL→Promise 去重）', async () => {
+  let underlyingCalls = 0;
+  const u = 'https://example.test/shared-dedupe.png';
+  const { dom } = makeImgBoot((src) => {
+    underlyingCalls += 1;
+    return Promise.resolve({ width: 40, height: 40, image: { currentSrc: src } });
+  });
+  const a = dom.document.createElement('img');
+  const b = dom.document.createElement('img');
+  const c = dom.document.createElement('img');
+  let done = 0;
+  a.onload = () => { done += 1; };
+  b.onload = () => { done += 1; };
+  a.src = u;
+  b.src = u;
+  c.setAttribute('src', u);
+  await flushAsync();
+  assert.equal(underlyingCalls, 1, '三个同 URL img 只调用一次 platform.loadImage');
+  assert.equal(done, 2);
+  await flushAsync(5);
+  // c 用 addEventListener 再验证一次（加载已完成缓存后新监听靠重新赋值 src 触发异步回调）
+  let cLoaded = 0;
+  c.addEventListener('load', () => { cLoaded += 1; });
+  c.src = u;
+  await flushAsync();
+  assert.equal(underlyingCalls, 1, '再次设同 URL 仍命中 Promise 缓存且异步派发 load');
+  assert.equal(cLoaded, 1);
+  assert.equal(a.naturalWidth, 40);
+  assert.equal(b.naturalWidth, 40);
+});
+
+test('#206-⑤ ShimImage：补 currentSrc、src 重设重置 complete 与防乱序回填，保持 drawImage _source 兼容', async () => {
+  const pending = new Map();
+  const { dom } = makeImgBoot((u) => new Promise((resolve) => { pending.set(u, resolve); }));
+  const Img = dom.window.Image;
+  assert.equal(typeof Img, 'function');
+  const s = new Img();
+  assert.equal(s.currentSrc, '');
+
+  s.src = 'mock://shim-slow';
+  s.src = 'mock://shim-fast';
+  assert.equal(s.complete, false, '重设 src 立即重置 complete=false');
+  assert.equal(s.naturalWidth, 0);
+  assert.equal(s.currentSrc, '');
+
+  pending.get('mock://shim-fast')({ width: 50, height: 60, image: { tag: 'canvas-or-img' } });
+  await flushAsync();
+  assert.equal(s.complete, true);
+  assert.equal(s.naturalWidth, 50);
+  assert.equal(s.width, 50);
+  assert.equal(s.height, 60);
+  assert.equal(s.currentSrc, 'mock://shim-fast');
+  assert.ok(s._source, '_source 保持原 drawImage 解包字段');
+
+  pending.get('mock://shim-slow')({ width: 1, height: 1, image: {} });
+  await flushAsync();
+  assert.equal(s.naturalWidth, 50, 'ShimImage 旧 Promise 乱序返回被忽略');
+  assert.equal(s.currentSrc, 'mock://shim-fast');
+
+  // 加载成功后再设新 src 立即清 complete/currentSrc
+  s.src = 'mock://shim-third';
+  assert.equal(s.complete, false);
+  assert.equal(s.currentSrc, '');
+  pending.get('mock://shim-third')({ width: 20, height: 30, image: {} });
+  await flushAsync();
+  assert.equal(s.complete, true);
+  assert.equal(s.currentSrc, 'mock://shim-third');
+});
