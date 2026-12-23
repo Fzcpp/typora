@@ -71,7 +71,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 (l, r) => {
                     let offset = l.or(r).unwrap_or(0.0);
                     let available = (base[2] - margin.horizontal() - chrome - offset).max(0.0);
-                    self.intrinsic_width(index, base[2], font_size).min(available).max(0.0)
+                    // CSS 2.1 §10.3.7 / CSS Sizing §5.1：shrink-to-fit = min(max(min-content, available), max-content)。
+                    // 补上 min-content 下限：left/right inset 较大使 available 低于内容最小宽时（如 left:50% 的
+                    // 4 个 min-width:44px 按钮 flex 栏 available 183 < min-content 191），不能被压破最小内容宽。
+                    let max_content = self.intrinsic_width(index, base[2], font_size);
+                    let min_content = self.min_content_width(index, base[2], font_size);
+                    min_content.max(available).min(max_content).max(0.0)
                 }
             },
         };
