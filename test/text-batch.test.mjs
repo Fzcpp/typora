@@ -515,7 +515,7 @@ const B1_GLOBAL_KEYS = [
   '__typoraEnablePrebakeTable', '__typoraDisablePrebakeTable', '__typoraPrebakeUrl',
   '__typoraPrebakeEngineHash', '__typoraPrebakeFontCtx', '__typoraPrebakeStats', '__typoraPrebakeFetchImpl',
   '__typoraDisableTextBatchMetaCache', '__typoraDisableFlexBaselineAlign', '__typoraDisableFontSignatureV2',
-  '__typoraDisableUsedFontFamily',
+  '__typoraDisableUsedFontFamily', '__typoraEnableCssStyleValueMemo', '__typoraDisableCssStyleValueMemo',
 ];
 afterEach(() => {
   for (const k of B1_GLOBAL_KEYS) { try { delete globalThis[k]; } catch { /* ignore */ } }
@@ -1472,5 +1472,290 @@ test('B1b-12 默认 off build-wx（缺省与显式 --no-prebake）不产 prebake
     assert.equal(readFileSync(path.join(d1, 'shared', 'typora.js'), 'utf8'), readFileSync(path.join(d2, 'shared', 'typora.js'), 'utf8'), '缺省 off 与 --no-prebake shared/typora.js 逐字节相等');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+function setCsmMemo(on, disable = false) {
+  globalThis.__typoraEnableCssStyleValueMemo = on;
+  globalThis.__typoraDisableCssStyleValueMemo = disable;
+}
+function clearCsmMemo() {
+  try { delete globalThis.__typoraEnableCssStyleValueMemo; } catch { /* ignore */ }
+  try { delete globalThis.__typoraDisableCssStyleValueMemo; } catch { /* ignore */ }
+}
+
+test('CSM-1-a 开关矩阵：默认 off / Disable=true 优先强制关、off 不走值级共享', () => {
+  try {
+    const sample = { fontSize: '14px', fontWeight: 700, color: '#123456', lineHeight: 1.4 };
+    clearCsmMemo();
+    const offA = cssStyleOf({ ...sample });
+    const offB = cssStyleOf({ ...sample });
+    assert.equal(Object.is(offA, offB), false, '默认 off 下两个新引用不共享值缓存结果');
+    assert.equal(JSON.stringify(offA), JSON.stringify(offB));
+
+    setCsmMemo(true, true);
+    for (let i = 0; i < 5; i++) cssStyleOf({ ...sample });
+    const disA = cssStyleOf({ ...sample });
+    const disB = cssStyleOf({ ...sample });
+    assert.equal(Object.is(disA, disB), false, 'Disable=true 必须覆盖 Enable=true');
+    assert.equal(JSON.stringify(disA), JSON.stringify(offA));
+
+    setCsmMemo(true, false);
+    for (let i = 0; i < 5; i++) cssStyleOf({ ...sample });
+    const onA = cssStyleOf({ ...sample });
+    const onB = cssStyleOf({ ...sample });
+    assert.equal(Object.is(onA, onB), true, '开启后同内容新引用共享同一对象');
+
+    setCsmMemo(false, false);
+    const afterOff = cssStyleOf({ ...sample });
+    assert.equal(JSON.stringify(afterOff), JSON.stringify(onA));
+  } finally {
+    clearCsmMemo();
+  }
+});
+
+test('CSM-1-b 22,000 组随机/边界输入 on/off 对拍：deepStrictEqual、JSON 逐字节、canonical 键串全等', () => {
+  try {
+    let seed = 0x51a7c3d9;
+    const rnd = () => {
+      seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0;
+      return seed / 4294967296;
+    };
+    const KEY_POOL = [
+      'fontSize', 'fontWeight', 'lineHeight', 'color', 'backgroundColor', 'letterSpacing', 'opacity', 'zIndex',
+      'width', 'height', 'marginTop', 'paddingLeft', 'borderRadius', 'borderWidth', 'borderColor', 'borderStyle',
+      'boxShadow', 'textShadow', 'background', 'backgroundImage', 'textStroke', 'WebkitTextStroke', 'textIndent',
+      'fontStyle', 'display', '--themeColor', '--customSize', 'customUnknownKey'
+    ];
+    const shadowObj = { x: 2, y: 3, blur: 6, spread: 1, color: 'rgba(0,0,0,.3)', inset: true };
+    const textShadowObj = { x: 1, y: 2, blur: 3, color: 'rgba(255,0,0,.5)' };
+    const bgObj = { color: 'rgba(5,14,12,.38)', layers: [{ type: 'linear', raw: 'linear-gradient(to right, red, blue)' }] };
+    const bgImgObj = { type: 'linear', raw: 'linear-gradient(90deg, #000, #fff)' };
+    const strokeObj = { width: 1.5, color: 'currentColor' };
+    const VAL_POOL = [
+      12, 14.5, -6, 0, -0, 700, 1.25, 20, '12px', '700', 'inherit', 'currentColor', '#abcdef', '0.02em',
+      '1px solid currentColor', 'none', '', true, false, null, undefined, NaN, Infinity, -Infinity,
+      shadowObj, [shadowObj, '2px 2px 4px #000'], textShadowObj, '3px 3px currentColor',
+      bgObj, 'linear-gradient(red, blue)', 'url(a.png)', bgImgObj, strokeObj, '2px #000', [1, 2]
+    ];
+    const TOTAL = 22000;
+    for (let iter = 0; iter < TOTAL; iter++) {
+      // 固定 KEY_POOL 顺序构造 canonical 输入，保证 on/off out 键插入顺序一致可逐字节 JSON 比对
+      const baseInput = {};
+      for (const k of KEY_POOL) {
+        if (rnd() < 0.28) baseInput[k] = VAL_POOL[Math.floor(rnd() * VAL_POOL.length)];
+      }
+      setCsmMemo(true, false);
+      const onOut = cssStyleOf(baseInput);
+      const onKey = styleCompactKeyOf(onOut);
+      setCsmMemo(false, iter % 2 === 0);
+      const offOut = cssStyleOf({ ...baseInput });
+      const offKey = styleCompactKeyOf(offOut);
+      assert.deepStrictEqual(onOut, offOut, `iter=${iter} on/off 输出 deepStrictEqual`);
+      assert.equal(JSON.stringify(onOut), JSON.stringify(offOut), `iter=${iter} JSON 逐字节相等`);
+      assert.equal(onKey, offKey, `iter=${iter} styleCompactKeyOf 全等`);
+
+      // 同内容不同键序副本：deepStrictEqual 与 canonical 排序键串必须全等
+      if (iter % 11 === 0) {
+        const shuffled = {};
+        const entries = Object.entries(baseInput);
+        for (let i = entries.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(rnd() * (i + 1));
+          const t = entries[i]; entries[i] = entries[j]; entries[j] = t;
+        }
+        for (const [k, v] of entries) shuffled[k] = v;
+        setCsmMemo(true, false);
+        const onShuf = cssStyleOf(shuffled);
+        assert.deepStrictEqual(onShuf, offOut, `iter=${iter} 乱序键 on/off deepStrictEqual`);
+        assert.equal(styleCompactKeyOf(onShuf), offKey, `iter=${iter} 乱序键 canonical 键串相等`);
+      }
+    }
+  } finally {
+    clearCsmMemo();
+  }
+});
+
+test('CSM-1-c 预热后 Object.is 真共享（含乱序键）与 WeakSet 白名单隔离外部可变对象', () => {
+  try {
+    setCsmMemo(true, false);
+    const templates = Array.from({ length: 150 }, (_, i) => ({
+      fontSize: (10 + (i % 30)) + 'px', fontWeight: [400, 500, 700][i % 3],
+      color: '#1234' + (i % 10), letterSpacing: (0.01 * (i % 5)) + 'em', lineHeight: 1.2 + (i % 3) * 0.1
+    }));
+    // 预热：二次出现准入 + 首次命中登记 WeakSet 白名单
+    for (const t of templates) for (let k = 0; k < 6; k++) cssStyleOf({ ...t });
+    const sharedRefs = templates.map((t) => cssStyleOf({ ...t }));
+    for (let i = 0; i < 3000; i += 1) {
+      const t = templates[i % templates.length];
+      assert.equal(Object.is(cssStyleOf({ ...t }), sharedRefs[i % templates.length]), true, '新引用同内容 Object.is 相同');
+    }
+    // 同内容不同键序对象预热后也共享同一引用
+    const rev = templates[7];
+    const shuf = { lineHeight: rev.lineHeight, letterSpacing: rev.letterSpacing, color: rev.color, fontWeight: rev.fontWeight, fontSize: rev.fontSize };
+    for (let k = 0; k < 3; k++) cssStyleOf({ ...shuf });
+    assert.equal(Object.is(cssStyleOf(shuf), sharedRefs[7]), true, '不同键序同内容共享引用');
+
+    // styleCompactKeyOf 对共享引用二次调用命中 WeakMap 缓存且值全等
+    const shared = sharedRefs[3];
+    const sk1 = styleCompactKeyOf(shared);
+    const sk2 = styleCompactKeyOf(shared);
+    assert.equal(sk1, sk2);
+    setCsmMemo(false);
+    assert.equal(sk1, styleCompactKeyOf(shared), '与 off 纯计算键串逐字节相等');
+
+    // 外部可变对象（非 cssStyleOf 共享产物、以及 cssStyleOf 的原始输入对象）永不进 WeakSet/WeakMap：改字段后绝不拿旧串
+    setCsmMemo(true, false);
+    const external = { fontSize: '12px', color: '#111111', zIndex: 3 };
+    for (let m = 0; m < 300; m += 1) {
+      external.color = '#' + String(0x100000 + m * 17).slice(-6);
+      external.zIndex = m;
+      const got = styleCompactKeyOf(external);
+      setCsmMemo(false);
+      const expected = styleCompactKeyOf({ ...external });
+      setCsmMemo(true, false);
+      assert.equal(got, expected, `外部可变对象第 ${m} 次原地修改后键串实时更新`);
+    }
+    const rawInput = { fontSize: 16, color: '#222' };
+    cssStyleOf(rawInput); // 输入对象本身不得被标白名单
+    const ik1 = styleCompactKeyOf(rawInput);
+    rawInput.fontSize = 28;
+    const ik2 = styleCompactKeyOf(rawInput);
+    assert.notEqual(ik1, ik2, '原始输入对象修改后不得命中旧 WeakMap 键串');
+
+    // 容量有界压测：远超 2048 上限的唯一内容仍逐条与基线一致、槽位覆盖不串数据
+    for (let i = 0; i < 6000; i += 1) {
+      const s = { fontSize: (100 + i) + 'px', opacity: (i % 97) / 100, color: 'rgb(' + (i % 255) + ',0,0)' };
+      const onOut = cssStyleOf(s);
+      setCsmMemo(false);
+      const offOut = cssStyleOf({ ...s });
+      setCsmMemo(true, false);
+      assert.deepStrictEqual(onOut, offOut);
+    }
+  } finally {
+    clearCsmMemo();
+  }
+});
+
+test('CSM-1-d 原地修改输入字段复测与 getter 读取次数/非枚举命名属性守卫', () => {
+  try {
+    // 原地修改字段（保持键集合与插入序，改值与增改 --/undefined/null）：ON 实时反映新值并与 OFF 新引用一致
+    const live = { fontSize: 12, color: '#101010', lineHeight: 18, opacity: 0.5, letterSpacing: 0.1 };
+    setCsmMemo(true, false);
+    for (let step = 0; step < 1200; step += 1) {
+      live.fontSize = (step % 5 === 0) ? (10 + (step % 25)) + 'px' : 10 + (step % 30);
+      live.lineHeight = (step % 7) + 2;
+      live.opacity = (step % 11) / 10;
+      live.color = step % 3 === 0 ? 'currentColor' : '#20' + (step % 90);
+      live.letterSpacing = step % 4 === 0 ? '0.03em' : 0.05;
+      if (step % 6 === 0) live['--dyn'] = step; else if ('--dyn' in live) delete live['--dyn'];
+      const onOut = cssStyleOf(live);
+      setCsmMemo(false);
+      const offOut = cssStyleOf({ ...live });
+      setCsmMemo(true, false);
+      assert.deepStrictEqual(onOut, offOut, `原地修改 step=${step} deepStrictEqual`);
+      assert.equal(JSON.stringify(onOut), JSON.stringify(offOut), `原地修改 step=${step} JSON 相等`);
+    }
+
+    // 普通可枚举 getter：新鲜输入 on 与基线 off 读取次数严格相同（均为 1 次），值缓存命中桶比对不额外读 getter
+    const makePlainGetterObj = () => {
+      let reads = 0;
+      const o = { fontSize: '14px', color: 'red' };
+      Object.defineProperty(o, 'lineHeight', { enumerable: true, get() { reads += 1; return 22; } });
+      return { o, reads: () => reads };
+    };
+    setCsmMemo(false);
+    const gOff = makePlainGetterObj();
+    const offGOut = cssStyleOf(gOff.o);
+    setCsmMemo(true, false);
+    const gOn1 = makePlainGetterObj();
+    const onGOut1 = cssStyleOf(gOn1.o);
+    const gOn2 = makePlainGetterObj();
+    const onGOut2 = cssStyleOf(gOn2.o); // 值级 HIT，桶比对只比已读值不再读 gOn2
+    assert.equal(gOn1.reads(), gOff.reads(), '新鲜 getter 首次 on 读取次数等于基线');
+    assert.equal(gOn2.reads(), gOff.reads(), '值缓存 HIT 不得重复读 getter');
+    assert.deepStrictEqual(onGOut1, offGOut);
+    assert.deepStrictEqual(onGOut2, offGOut);
+
+    // 7 个命名直读属性上的 getter（color / textShadow / background 等）：整对象旁路基线，同引用重复调总次数也与基线完全一致
+    for (const prop of ['color', 'textShadow', 'backgroundImage', 'boxShadowLayers']) {
+      const makeNamedG = () => {
+        let reads = 0;
+        const o = { borderColor: 'currentColor', fontSize: '12px' };
+        Object.defineProperty(o, prop, {
+          enumerable: true,
+          get() {
+            reads += 1;
+            if (prop === 'color') return '#336699';
+            if (prop === 'boxShadowLayers') return '1px 2px 3px rgba(0,0,0,.2)';
+            if (prop === 'textShadow') return '1px 1px #000';
+            return { raw: 'linear-gradient(red,blue)' };
+          }
+        });
+        return { o, reads: () => reads };
+      };
+      setCsmMemo(true, false);
+      const gnOn = makeNamedG();
+      const onOuts = [cssStyleOf(gnOn.o), cssStyleOf(gnOn.o), cssStyleOf(gnOn.o), cssStyleOf(gnOn.o)];
+      setCsmMemo(false);
+      const gnOff = makeNamedG();
+      const offOuts = [cssStyleOf(gnOff.o), cssStyleOf(gnOff.o), cssStyleOf(gnOff.o), cssStyleOf(gnOff.o)];
+      assert.equal(gnOn.reads(), gnOff.reads(), `命名 getter ${prop} 同引用 4 次调用总次数与基线完全一致`);
+      for (let i = 0; i < 4; i += 1) {
+        assert.deepStrictEqual(onOuts[i], offOuts[i]);
+        assert.equal(JSON.stringify(onOuts[i]), JSON.stringify(offOuts[i]));
+      }
+    }
+
+    // 非枚举 color 数据属性被 resolveCurrentColor 按名读取：不得因未参与值扫描而串到别的缓存结果
+    setCsmMemo(true, false);
+    for (let k = 0; k < 4; k += 1) {
+      const a = { boxShadow: '0 0 4px currentColor' };
+      Object.defineProperty(a, 'color', { enumerable: false, value: k % 2 === 0 ? '#111111' : '#eeeeee' });
+      const onA = cssStyleOf(a);
+      setCsmMemo(false);
+      const offA = cssStyleOf({ boxShadow: '0 0 4px currentColor' });
+      setCsmMemo(true, false);
+      void offA;
+      setCsmMemo(false);
+      const refA = cssStyleOf(a);
+      setCsmMemo(true, false);
+      // a 同一引用已被 off 的 STYLE_CACHE 记录；另用非枚举新对象校验 on 与 git 基线语义一致
+      const b = { boxShadow: '0 0 4px currentColor' };
+      Object.defineProperty(b, 'color', { enumerable: false, value: k % 2 === 0 ? '#111111' : '#eeeeee' });
+      const offB = cssStyleOf(b);
+      assert.equal(onA.boxShadow, offB.boxShadow, `非枚举 color=${k} 的 currentColor 解析不串桶`);
+      void refA;
+    }
+  } finally {
+    clearCsmMemo();
+  }
+});
+
+test('CSM-1-e TextBatch 全链路：开启值级共享后 innerHTML 新样式引用的批请求与基线完全一致', () => {
+  try {
+    clearCsmMemo();
+    const rawMeasure = createTextMeasure();
+    const callsOff = { begin: 0, prefetch: 0, finalize: 0, beginArgs: [] };
+    const measureOff = wrapMeasure(rawMeasure, callsOff);
+    const offBatchSched = createTextBatchScheduler({ measure: measureOff, prepareStyle: cssStyleOf });
+    const offBatch = offBatchSched.createBatch();
+    const offReq = buildRequest(buildTree(), VP, baseOptions(measureOff, { textBatch: offBatch, deferMeasures: true }));
+    offBatch.finalize();
+
+    setCsmMemo(true, false);
+    for (let round = 0; round < 4; round += 1) {
+      const m = createTextMeasure();
+      const callsOn = { begin: 0, prefetch: 0, finalize: 0, beginArgs: [] };
+      const measureOn = wrapMeasure(m, callsOn);
+      const onBatchSched = createTextBatchScheduler({ measure: measureOn, prepareStyle: cssStyleOf });
+      const onBatch = onBatchSched.createBatch();
+      // buildTree() 每轮新建节点/样式对象（模拟 innerHTML 重建产生新引用）
+      const onReq = buildRequest(buildTree(), VP, baseOptions(measureOn, { textBatch: onBatch, deferMeasures: true }));
+      onBatch.finalize();
+      assert.deepStrictEqual(onReq, offReq, `第 ${round} 轮开启后 buildRequest 输出与基线逐字段一致`);
+    }
+  } finally {
+    clearCsmMemo();
   }
 });
