@@ -305,3 +305,140 @@ test('#213 行内壳含块级子盒（Flippy .mode-copy）按父内容宽 152 �
   assert.ok(Math.abs(smallOut.layout.h - 33) < 0.5, 'small 应在 152 宽下折 2 行高 33（修复前按 154 排 1 行 16.5），实际 ' + smallOut.layout.h);
   assert.ok(pureOut.layout.w < 20, '不含块级子盒的纯文本 inline 宽度不被强拉成父宽 152，实际 ' + pureOut.layout.w);
 });
+
+// ---- SCROLL-PAINT-1：scrollTop/scrollLeft 纯偏移标 paint 脏与 legacy 回退开关 ----
+import { setLayoutHost } from '../src/ui/layout-host.js';
+import { TreeMutationObserver } from '../src/ui/tree.js';
+
+function clearAllDirtyForScroll(rootNode) {
+  const stack = [rootNode];
+  while (stack.length) {
+    const n = stack.pop();
+    n.clearDirty();
+    n._paintSource = false;
+    for (const k of n._children || []) stack.push(k);
+  }
+}
+
+test('SCROLL-PAINT-1 默认 scrollTop/scrollLeft 标 dirty.paint 不标 dirty.layout，legacy=true 动态恢复 layout 标脏', () => {
+  TreeMutationObserver.reset();
+  try {
+    const root = make({ w: 400, h: 800 });
+    const view = make({ w: 200, h: 120, style: { overflow: 'auto', boxSizing: 'content-box' }, parent: root });
+    make({ x: 0, y: 0, w: 600, h: 600, parent: view });
+    clearAllDirtyForScroll(root);
+
+    // 默认（undefined）走 paint
+    view.scrollTop = 50;
+    assert.equal(view.scrollTop, 50);
+    assert.equal(view.dirty.paint, true);
+    assert.equal(view.dirty.layout, false, '默认模式 scrollTop 不得标 dirty.layout');
+    assert.equal(view.parentElement.dirty.layout, false, '祖先聚合也不得带 layout');
+    assert.equal(view.parentElement.dirty.paint, true);
+    assert.equal(view._paintSource, true, 'paint 源仍登记供 scene 增量刷新');
+    assert.equal(TreeMutationObserver.peekInvalidations(view).filter((r) => r.property === 'layout').length, 0, '不推 property:layout 的 treeMutation');
+
+    // 同一测试内切到 legacy=true 立即走旧 layout 路径（验证动态读而非顶层缓存）
+    globalThis.__typoraScrollDirtyLayoutLegacy = true;
+    clearAllDirtyForScroll(root);
+    view.scrollLeft = 40;
+    assert.equal(view.scrollLeft, 40);
+    assert.equal(view.dirty.layout, true, 'legacy=true 时 scrollLeft 标 dirty.layout');
+    assert.equal(view.dirty.paint, true);
+    assert.equal(view.parentElement.dirty.layout, true, 'legacy 祖先聚合 layout');
+    assert.ok(TreeMutationObserver.peekInvalidations(view).some((r) => r.kind === 'style' && r.property === 'layout'), 'legacy 路径保留 property:layout 记录');
+
+    // 切 false 回到新路径；删开关恢复默认新路径
+    globalThis.__typoraScrollDirtyLayoutLegacy = false;
+    clearAllDirtyForScroll(root);
+    view.scrollTop = 80;
+    assert.equal(view.dirty.layout, false);
+    assert.equal(view.dirty.paint, true);
+    assert.equal(root.dirty.layout, false, '切回 false 后祖先聚合也不带 layout');
+    delete globalThis.__typoraScrollDirtyLayoutLegacy;
+    clearAllDirtyForScroll(root);
+    view.scrollTop = 90;
+    assert.equal(view.dirty.layout, false);
+    assert.equal(view.dirty.paint, true);
+  } finally {
+    delete globalThis.__typoraScrollDirtyLayoutLegacy;
+    TreeMutationObserver.reset();
+  }
+});
+
+test('SCROLL-PAINT-1 setter 前置 flushLayout 在写入前内容高度变化时按新 scrollHeight 正确钳位 max scroll', () => {
+  const view = make({ w: 200, h: 100, style: { overflow: 'auto', overflowY: 'auto', overflowX: 'auto' } });
+  const child = make({ x: 0, y: 0, w: 200, h: 200, parent: view });
+  clearAllDirtyForScroll(view);
+  let hostRuns = 0;
+  setLayoutHost(() => {
+    hostRuns += 1;
+    child.layout.h = 500; // 待排内容从 200 长到 500
+    child.layout.w = 600;
+    clearAllDirtyForScroll(view);
+    return true;
+  });
+  try {
+    // 旧内容下 max=100，前置 flush 后内容 500 → 新 max = 500 - 100 = 400
+    view.scrollTop = 9999;
+    assert.equal(view.scrollTop, 400, '必须先 flush 再钳位到增长后的 max=400 而非旧 max=100');
+    assert.ok(hostRuns >= 1, 'setter 前置 flushLayout 确实执行了 host');
+    view.scrollTo({ left: 9999 });
+    assert.equal(view.scrollLeft, 400, 'scrollTo 经 scrollLeft setter 按新宽 600 钳到 400');
+    view.scrollBy({ top: -50 });
+    assert.equal(view.scrollTop, 350, 'scrollBy 经 scrollTop setter 更新');
+  } finally {
+    setLayoutHost(null);
+  }
+});
+
+test('SCROLL-PAINT-1 sticky 子项钉住几何、getBoundingClientRect 与 scroll 事件派发在默认与 legacy 下一致', () => {
+  const runSeq = (legacy) => {
+    const prevFlag = globalThis.__typoraScrollDirtyLayoutLegacy;
+    if (legacy) globalThis.__typoraScrollDirtyLayoutLegacy = true;
+    else delete globalThis.__typoraScrollDirtyLayoutLegacy;
+    try {
+      const root = make({ x: 0, y: 0, w: 400, h: 800 });
+      const view = make({ x: 0, y: 0, w: 200, h: 200, style: { overflow: 'auto', position: 'relative' }, parent: root });
+      make({ x: 0, y: 0, w: 180, h: 150, parent: view });
+      const item = make({ x: 0, y: 150, w: 180, h: 300, parent: view });
+      const sticky = make({ x: 0, y: 150, w: 180, h: 30, style: { position: 'sticky', top: '10px' }, parent: item });
+      const counts = { self: 0, selfCaptureOpt: 0, selfCaptureTrue: 0, parent: 0, parentCapture: 0 };
+      view.addEventListener('scroll', () => { counts.self += 1; });
+      view.addEventListener('scroll', () => { counts.selfCaptureOpt += 1; }, { capture: true });
+      view.addEventListener('scroll', () => { counts.selfCaptureTrue += 1; }, true);
+      view.parentElement.addEventListener('scroll', () => { counts.parent += 1; });
+      view.parentElement.addEventListener('scroll', () => { counts.parentCapture += 1; }, { capture: true });
+
+      const snaps = [];
+      for (const target of [0, 60, 140, 180, 400, 0]) {
+        clearAllDirtyForScroll(view); // 模拟帧末已清脏：几何读取走 canSkipLayoutFlush 跳 flush 路径
+        view.scrollTop = target;
+        const sr = sticky.getBoundingClientRect();
+        const ir = item.getBoundingClientRect();
+        snaps.push({
+          scrollTop: view.scrollTop,
+          stickyRectY: Math.round(sr.y * 100) / 100,
+          itemRectY: Math.round(ir.y * 100) / 100,
+          translation: stickyTranslationOf(sticky),
+        });
+      }
+      return { snaps, counts };
+    } finally {
+      if (prevFlag === undefined) delete globalThis.__typoraScrollDirtyLayoutLegacy;
+      else globalThis.__typoraScrollDirtyLayoutLegacy = prevFlag;
+    }
+  };
+  const def = runSeq(false);
+  const leg = runSeq(true);
+  assert.deepEqual(def.snaps, leg.snaps, 'sticky 与滚动子项几何在默认与 legacy 下逐值一致');
+  assert.deepEqual(def.counts, leg.counts, 'scroll 事件监听计数新旧模式完全一致');
+  assert.deepEqual(def.snaps.map((s) => s.scrollTop), [0, 60, 140, 180, 250, 0]);
+  assert.deepEqual(def.counts, { self: 5, selfCaptureOpt: 5, selfCaptureTrue: 5, parent: 0, parentCapture: 0 });
+  assert.equal(def.snaps[0].stickyRectY, 150, '未滚时 sticky 在原位');
+  assert.equal(def.snaps[5].stickyRectY, 150, '滚回 0 后 sticky 回到原位');
+  for (const s of def.snaps) {
+    assert.equal(s.itemRectY, 150 - s.scrollTop, '普通块 item 按 -scrollTop 平移');
+  }
+});
+
