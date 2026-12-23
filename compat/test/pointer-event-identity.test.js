@@ -166,3 +166,55 @@ test('#216 left:50%+translateX(-50%) 居中底栏内按钮在视觉中心真实�
   assert.equal(seen.spDown, 0, '左侧 .sp-box 不应抢点击');
   assert.equal(seen.rollDown, 0, '<b class=roll> 不应抢点击');
 });
+
+
+test('input 原生行为 #215：真实合成指针点击 checkbox 中心翻转 checked 且 click=1，点击 range 轨道后键盘步进同向合理', () => {
+  const handlers = {};
+  const platform = {
+    getSystemInfoSync: () => ({ pointerCoarse: false }),
+    onTouchStart: (cb) => { handlers.start = cb; },
+    onTouchMove: (cb) => { handlers.move = cb; },
+    onTouchEnd: (cb) => { handlers.end = cb; },
+    now: () => 0, raf: () => 1, caf: () => {}
+  };
+  const BLOCK = { display: 'block', visibility: 'visible', pointerEvents: 'auto', position: 'static', zIndex: 'auto' };
+  const root = new UINode('div');
+  root.layout = { x: 0, y: 0, w: 390, h: 844 };
+  root._computed = { ...BLOCK };
+  const cb = new UINode('input');
+  cb.attrs.type = 'checkbox';
+  cb.setAttribute('checked', '');
+  cb.layout = { x: 20, y: 20, w: 20, h: 20 };
+  cb._computed = { ...BLOCK };
+  root.appendChild(cb);
+  const rg = new UINode('input');
+  rg.attrs.type = 'range'; rg.attrs.min = '0'; rg.attrs.max = '100'; rg.attrs.step = '5'; rg.attrs.value = '80';
+  rg.layout = { x: 50, y: 100, w: 200, h: 16 };
+  rg._computed = { ...BLOCK };
+  root.appendChild(rg);
+
+  let cbClick = 0;
+  cb.addEventListener('click', () => { cbClick += 1; });
+  const input = createInput(platform, () => root, () => null);
+  const ev = (x, y) => ({ touches: [{ x, y }], changedTouches: [{ x, y }] });
+
+  handlers.start(ev(30, 30));
+  handlers.end(ev(30, 30));
+  assert.equal(cbClick, 1, '真实指针点击触发 click 1 次');
+  assert.equal(cb.checked, false, 'checked true→false');
+
+  handlers.start(ev(30, 30));
+  handlers.end(ev(30, 30));
+  assert.equal(cb.checked, true, '再次点击 true 翻回 true');
+
+  // 点 range 轨道靠右位置（x=235 在 50..250 内），随后按 ArrowRight
+  handlers.start(ev(235, 108));
+  handlers.end(ev(235, 108));
+  const afterClick = Number(rg.value);
+  assert.ok(Number.isFinite(afterClick) && afterClick >= 80, '点轨道右侧后 value 应合理移动或保持 80，实际 ' + rg.value);
+  const keyEvt = { type: 'keydown', key: 'ArrowRight' };
+  input; // input handle created; keyboard default invoked directly as host keydown default step
+  rg._applyNativeKeyDefault(keyEvt);
+  assert.ok(Number(rg.value) > afterClick, 'ArrowRight 后 value 大于点轨道后的值，实际 ' + rg.value + ' vs ' + afterClick);
+});
+

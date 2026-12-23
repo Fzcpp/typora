@@ -10,6 +10,7 @@
  * 回退开关：__typoraDisableRangePaint=true 时不生成 range 部件（恢复旧绘制）。
  */
 import { matches } from "../../compat/src/ui/tree.js";
+import { parseColor } from "../background.js";
 import { cssStyleOf } from "./css.js";
 
 const TRACK_PSEUDO = "::-webkit-slider-runnable-track";
@@ -317,4 +318,342 @@ export function rangeVisualFor(node, geometry, style, context = {}) {
   };
 }
 
-export default { isRangeInput, normalizeRangeValue, rangeStateOf, rangeVisualFor };
+const DEFAULT_ACCENT_RGB = "rgb(0, 117, 255)";
+const NATIVE_TRACK_REST_RGB = "rgb(239, 239, 239)";
+const AUTHOR_CONTROL_PAINT_KEYS = [
+  "background", "backgroundColor", "backgroundImage",
+  "border", "borderWidth", "borderStyle", "borderColor",
+  "borderTopWidth", "borderTopStyle", "borderTopColor", "boxShadow"
+];
+
+export function isCheckboxInput(node) {
+  if (!isElement(node)) return false;
+  const tag = String(node.tagName || node.tag || "").toLowerCase();
+  if (tag !== "input") return false;
+  const attrs = node.attrs || {};
+  let raw = attrs.type;
+  if (raw == null && typeof node.getAttribute === "function") raw = node.getAttribute("type");
+  if (raw == null && typeof node.type === "string") raw = node.type;
+  return String(raw == null ? "" : raw).trim().toLowerCase() === "checkbox";
+}
+
+function nativeInputKindOf(node, context = {}) {
+  const tag = String((node && (node.tagName || node.tag)) || (context.inputType ? "input" : "")).toLowerCase();
+  if (tag !== "input") return null;
+  let raw = context.inputType;
+  if (raw == null) raw = node && node.attrs ? node.attrs.type : null;
+  if (raw == null && node) raw = node.type;
+  if (raw == null && node && typeof node.getAttribute === "function") raw = node.getAttribute("type");
+  const type = String(raw == null ? "text" : raw).trim().toLowerCase();
+  return type === "range" || type === "checkbox" ? type : null;
+}
+
+function nativeAppearanceOf(style, context = {}) {
+  const raw = context.appearance != null
+    ? context.appearance
+    : (style && (style.appearance ?? style.webkitAppearance ?? style.WebkitAppearance));
+  return raw == null ? null : String(raw).trim().toLowerCase();
+}
+
+function normalizedAccentRgb(style, context = {}) {
+  const raw = context.accentColor != null ? context.accentColor : (style && style.accentColor);
+  const text = String(raw == null ? "" : raw).trim().toLowerCase();
+  if (!text || text === "auto" || text === "none" || text === "initial" || text === "inherit" || text === "unset" || text === "normal") {
+    return DEFAULT_ACCENT_RGB;
+  }
+  const rgb = parseColor(text);
+  return "rgb(" + Math.round(rgb[0] * 255) + ", " + Math.round(rgb[1] * 255) + ", " + Math.round(rgb[2] * 255) + ")";
+}
+
+function checkboxCheckedOf(node, context = {}) {
+  if (typeof context.checked === "boolean") return context.checked;
+  const attrs = node && node.attrs;
+  if (attrs && attrs.checked != null) return attrs.checked !== "false";
+  if (node && typeof node.checked === "boolean") return node.checked;
+  return false;
+}
+
+function nativeDisabledOf(node, context = {}) {
+  if (typeof context.disabled === "boolean") return context.disabled;
+  const attrs = node && node.attrs;
+  if (attrs && attrs.disabled != null) return true;
+  return Boolean(node && node.disabled);
+}
+
+function nativeRangeStateOf(node, context = {}) {
+  if (context.value != null || context.min != null || context.max != null || context.step != null) {
+    const fallback = normalizeRangeValue(propertyValue(node, "value", "value"), propertyValue(node, "min", "min"), propertyValue(node, "max", "max"), propertyValue(node, "step", "step"));
+    return normalizeRangeValue(
+      context.value != null ? context.value : fallback.value,
+      context.min != null ? context.min : fallback.min,
+      context.max != null ? context.max : fallback.max,
+      context.step != null ? context.step : fallback.step
+    );
+  }
+  return rangeStateOf(node || {});
+}
+
+function hasAuthorSliderPseudo(node, context = {}) {
+  const compiled = context.compiled || null;
+  const slider = sliderRulesOf(compiled);
+  if (!slider) return false;
+  for (const bucket of [slider.track, slider.thumb]) {
+    for (const entry of bucket) {
+      if (!entry || !entry.base) continue;
+      try {
+        if (matches(node, entry.base)) return true;
+      } catch { /* 选择器无法匹配时按未命中处理 */ }
+    }
+  }
+  return false;
+}
+
+function hasAuthorBaseControlRules(node, kind, style, context = {}) {
+  const compiled = context.compiled || null;
+  const rules = compiled && Array.isArray(compiled.rules) ? compiled.rules : null;
+  if (rules) {
+    for (const rule of rules) {
+      if (!rule || typeof rule.selector !== "string" || !rule.style) continue;
+      const selector = rule.selector.trim();
+      if (!selector || selector.includes("::")) continue;
+      const hit = AUTHOR_CONTROL_PAINT_KEYS.some((key) => rule.style[key] != null && String(rule.style[key]).trim() !== "");
+      if (!hit) continue;
+      try {
+        if (matches(node, selector)) return true;
+      } catch { /* 忽略不支持的选择器 */ }
+    }
+  }
+  // 计算样式层面的自定义背景/边框兜底（无 compiled 规则上下文时也守住 appearance:none 自定义盒）。
+  const bg = String((style && style.backgroundColor) || "").trim().toLowerCase();
+  const opaqueBg = bg && bg !== "transparent" && bg !== "rgba(0, 0, 0, 0)";
+  const borderW = Number.parseFloat(String((style && style.borderTopWidth) || "0")) || 0;
+  const borderStyled = borderW > 0 && String((style && style.borderTopStyle) || "none") !== "none";
+  if (kind === "checkbox") return Boolean(opaqueBg || borderStyled);
+  const bgImage = String((style && style.backgroundImage) || "").trim();
+  // Chrome 原生 range 的 UA 计算背景是白色 rgb(255,255,255)，不能把 UA 白底误判成作者自定义。
+  const uaWhite = bg === "rgb(255, 255, 255)" || bg === "rgba(255, 255, 255, 1)";
+  return Boolean((opaqueBg && !uaWhite) || borderStyled || (bgImage && bgImage !== "none"));
+}
+
+/**
+ * 原生 range / checkbox 默认外观守卫：appearance:none 或作者自定义背景/边框/轨道伪规则时不启用。
+ * context.authorCustomized 若由调用方（如采样端按真实 CSSOM element.matches）显式给出则直接采信。
+ */
+export function isNativeControlAppearance(node, style = {}, context = {}) {
+  if (globalThis.__typoraDisableNativeControlPaint === true) return false;
+  const kind = nativeInputKindOf(node, context);
+  if (!kind) return false;
+  if (kind === "range" && (context.disableRange === true || globalThis.__typoraDisableRangePaint === true)) return false;
+  if (nativeAppearanceOf(style, context) === "none") return false;
+  if (typeof context.authorCustomized === "boolean") return !context.authorCustomized;
+  if (kind === "range" && hasAuthorSliderPseudo(node, context)) return false;
+  if (hasAuthorBaseControlRules(node, kind, style, context)) return false;
+  return true;
+}
+
+function nativeStateKeyOf(kind, node, geometry, style, context) {
+  const g = (geometry || []).map((v) => Math.round(Number(v || 0) * 1000) / 1000).join(",");
+  const accent = normalizedAccentRgb(style, context);
+  const direction = String((style && style.direction) || "ltr").trim().toLowerCase();
+  const disabled = nativeDisabledOf(node, context) ? 1 : 0;
+  if (kind === "checkbox") {
+    return ["native-cb", checkboxCheckedOf(node, context) ? 1 : 0, disabled, accent, direction, g].join("|");
+  }
+  const st = nativeRangeStateOf(node, context);
+  return ["native-rg", st.value, st.min, st.max, st.step, disabled, accent, direction, g].join("|");
+}
+
+/** 原生控件状态键（供 scene 的 rangeWatch 每帧廉价比对；勾选/数值/几何/强调色变化都会改变它）。 */
+export function nativeControlStateKey(node, geometry, style = {}, context = {}) {
+  if (globalThis.__typoraDisableNativeControlPaint === true) return "none";
+  const kind = nativeInputKindOf(node, context);
+  if (!kind || !geometry) return "none";
+  const w = Number(geometry[2]) || 0;
+  const h = Number(geometry[3]) || 0;
+  if (!(w > 0) || !(h > 0)) return "none";
+  return nativeStateKeyOf(kind, node, geometry, style, context);
+}
+
+function barPartRaw(rect, bg, radiusPx) {
+  return {
+    rect,
+    style: {
+      width: rect[2] + "px",
+      height: rect[3] + "px",
+      backgroundColor: bg,
+      borderRadius: radiusPx + "px",
+      borderWidth: "0px",
+      borderStyle: "none"
+    }
+  };
+}
+
+function makeCheckStroke(x1, y1, x2, y2, thickness, baseStyle) {
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy) + thickness * 0.4;
+  const angle = Math.atan2(dy, dx);
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const raw = barPartRaw([cx - len / 2, cy - thickness / 2, len, thickness], "#ffffff", thickness / 2).style;
+  return {
+    rect: [cx - len / 2, cy - thickness / 2, len, thickness],
+    style: cssStyleFromRaw(raw, baseStyle),
+    matrix: [cos, sin, -sin, cos, 0, 0],
+    origin: [cx, cy]
+  };
+}
+
+/**
+ * 原生 range / checkbox 外观纯函数：生产 scene.js 与采样 emit 共用。
+ * 返回 { kind, key, stylePatch, parts } 或 null（非原生或作者已自定义）。
+ * parts 的 rect 为外盒所在坐标系（页面坐标），matrix 为绕 origin 的局部 2D 旋转矩阵。
+ */
+export function nativeControlVisualFor(node, geometry, style = {}, context = {}) {
+  if (!isNativeControlAppearance(node, style, context) || !geometry) return null;
+  const x = Number(geometry[0]) || 0;
+  const y = Number(geometry[1]) || 0;
+  const w = Number(geometry[2]) || 0;
+  const h = Number(geometry[3]) || 0;
+  if (!(w > 0) || !(h > 0)) return null;
+  const kind = nativeInputKindOf(node, context);
+  const key = nativeStateKeyOf(kind, node, geometry, style, context);
+  const stylePatch = {
+    backgroundColor: "rgba(0, 0, 0, 0)",
+    backgroundImage: "none",
+    borderTopWidth: "0px",
+    borderRightWidth: "0px",
+    borderBottomWidth: "0px",
+    borderLeftWidth: "0px",
+    borderTopStyle: "none",
+    borderRightStyle: "none",
+    borderBottomStyle: "none",
+    borderLeftStyle: "none"
+  };
+
+  if (kind === "range") {
+    const st = nativeRangeStateOf(node, context);
+    const disabled = nativeDisabledOf(node, context);
+    const accent = disabled ? "rgb(150, 150, 150)" : normalizedAccentRgb(style, context);
+    const inactiveTrack = disabled ? "rgb(210, 210, 210)" : NATIVE_TRACK_REST_RGB;
+    const rtl = String((style && style.direction) || "").trim().toLowerCase() === "rtl";
+
+    // 与 Chrome 原生 range 对齐：轨道约 6.5px 高居中于 16px 外盒，左蓝右浅灰硬停点，滑块 15×15 圆。
+    const trackHeight = Math.min(6.5, h);
+    const trackTop = y + (h - trackHeight) / 2;
+    const trackX = x + 1;
+    const trackW = Math.max(1, w - 2.5);
+    const thumbSize = Math.max(4, Math.min(15, h));
+    const thumbX = rtl
+      ? x + w - thumbSize - (w - thumbSize) * st.ratio
+      : x + (w - thumbSize) * st.ratio;
+    const thumbTop = y + (h - thumbSize) / 2;
+    const thumbCenterX = thumbX + thumbSize / 2;
+    const fillPx = Math.max(0, Math.min(trackW, rtl ? (trackX + trackW - thumbCenterX) : (thumbCenterX - trackX)));
+    const deg = rtl ? "270" : "90";
+    const grad = "linear-gradient(" + deg + "deg, " + accent + " 0px, " + accent + " " + fillPx.toFixed(3) + "px, "
+      + inactiveTrack + " " + fillPx.toFixed(3) + "px, " + inactiveTrack + " " + trackW.toFixed(3) + "px)";
+
+    const trackRaw = {
+      height: trackHeight + "px",
+      backgroundColor: inactiveTrack,
+      backgroundImage: grad,
+      borderRadius: (trackHeight / 2) + "px",
+      borderWidth: "0px",
+      borderStyle: "none"
+    };
+    const thumbRaw = {
+      width: thumbSize + "px",
+      height: thumbSize + "px",
+      backgroundColor: accent,
+      borderRadius: "50%",
+      borderWidth: "0px",
+      borderStyle: "none"
+    };
+    return {
+      kind: "range",
+      key,
+      stylePatch,
+      parts: [
+        { rect: [trackX, trackTop, trackW, trackHeight], style: cssStyleFromRaw(trackRaw, style) },
+        { rect: [thumbX, thumbTop, thumbSize, thumbSize], style: cssStyleFromRaw(thumbRaw, style) }
+      ]
+    };
+  }
+
+  // checkbox：整盒圆角底 + checked 时两段白色旋转笔画组成勾（读当前 checked）。
+  const checked = checkboxCheckedOf(node, context);
+  const disabled = nativeDisabledOf(node, context);
+  const radius = Math.max(1.5, Math.min(w, h) * 0.19);
+  const accent = disabled ? "rgb(150, 150, 150)" : normalizedAccentRgb(style, context);
+  const boxRaw = checked
+    ? { backgroundColor: accent, borderRadius: radius + "px", borderWidth: "0px", borderStyle: "none" }
+    : { backgroundColor: disabled ? "rgb(235, 235, 235)" : "#ffffff", borderRadius: radius + "px", borderWidth: "1px", borderStyle: "solid", borderColor: disabled ? "#999999" : "#767676" };
+  const boxPart = { rect: [x, y, w, h], style: cssStyleFromRaw(boxRaw, style) };
+  const parts = [boxPart];
+  if (checked) {
+    const sx = w / 13;
+    const sy = h / 13;
+    const thickness = Math.max(1.2, 1.75 * sx);
+    // 锚点按 Chrome 13×13 默认复选框白勾实测像素标定，随外盒尺寸等比缩放。
+    const ax = x + 3.05 * sx, ay = y + 6.25 * sy;
+    const vx = x + 5.05 * sx, vy = y + 8.45 * sy;
+    const bx = x + 9.45 * sx, by = y + 3.35 * sy;
+    parts.push(makeCheckStroke(ax, ay, vx, vy, thickness, style));
+    parts.push(makeCheckStroke(vx, vy, bx, by, thickness, style));
+  }
+  return { kind: "checkbox", key, stylePatch, parts };
+}
+
+/**
+ * 把 part 的局部变换（绕 part.origin 的 matrix）与宿主外盒变换合成成 renderer.draw 可用的 { matrix, origin }。
+ * 宿主变换同样按 origin + M*(p - origin) 解释（与 renderer.js shader applyTransform 一致）。
+ */
+export function nativePartTransform(itemTransform, part) {
+  const itemM = (itemTransform && itemTransform.matrix) || [1, 0, 0, 1, 0, 0];
+  const itemO = (itemTransform && itemTransform.origin) || [0, 0];
+  if (!part || !part.matrix) return { matrix: itemM, origin: itemO };
+  const mp = part.matrix;
+  const op = part.origin || [0, 0];
+  const ox = Number(op[0]) || 0, oy = Number(op[1]) || 0;
+  const io0 = Number(itemO[0]) || 0, io1 = Number(itemO[1]) || 0;
+  const itx = Number(itemM[4]) || 0, ity = Number(itemM[5]) || 0;
+  const ltx = Number(mp[4]) || 0, lty = Number(mp[5]) || 0;
+  const m0 = itemM[0] * mp[0] + itemM[2] * mp[1];
+  const m1 = itemM[1] * mp[0] + itemM[3] * mp[1];
+  const m2 = itemM[0] * mp[2] + itemM[2] * mp[3];
+  const m3 = itemM[1] * mp[2] + itemM[3] * mp[3];
+  // 宿主仿射映射 F(q) = itemO + M_item*(q - itemO) + t_item，局部 L(p) = op + M_p*(p - op) + t_local。
+  // 复合后在 op 处的像为 F(op + t_local)，再折成 renderer 的 origin=[0,0]、matrix=[m0,m1,m2,m3,tx,ty] 形式。
+  const lox = ox + ltx, loy = oy + lty;
+  const fox = io0 + itemM[0] * (lox - io0) + itemM[2] * (loy - io1) + itx;
+  const foy = io1 + itemM[1] * (lox - io0) + itemM[3] * (loy - io1) + ity;
+  const tx = fox - (m0 * ox + m2 * oy);
+  const ty = foy - (m1 * ox + m3 * oy);
+  return { matrix: [m0, m1, m2, m3, tx, ty], origin: [0, 0] };
+}
+
+/**
+ * 作者是否已自定义原生控件外观（供采样 emit 端把真实 element.matches 作为 matchSelector 传入）。
+ * 纯规则/内联样式判定，不读 DOM 全局；与 isNativeControlAppearance 的内部兜底规则同一口径。
+ */
+export function nativeControlAuthorCustomized(rules, matchSelector, inputType, inlineStyle) {
+  if (inlineStyle && (inlineStyle.background || inlineStyle.backgroundColor || inlineStyle.border || inlineStyle.borderWidth || inlineStyle.borderColor || inlineStyle.boxShadow)) return true;
+  for (const rule of rules || []) {
+    const selector = String(rule && rule.selector || "").trim();
+    if (!selector || !rule.style) continue;
+    const pseudoMatch = /^(.*?)::(?:-webkit-slider-runnable-track|-webkit-slider-thumb)$/i.exec(selector);
+    if (selector.includes("::") && !(inputType === "range" && pseudoMatch)) continue;
+    const guardSel = pseudoMatch ? pseudoMatch[1].trim() : selector;
+    if (!guardSel) continue;
+    let matched = false;
+    try { matched = !!matchSelector(guardSel); } catch { matched = false; }
+    if (!matched) continue;
+    if (pseudoMatch || AUTHOR_CONTROL_PAINT_KEYS.some((key) => rule.style[key] != null && String(rule.style[key]).trim() !== "")) return true;
+  }
+  return false;
+}
+
+export default { isRangeInput, normalizeRangeValue, rangeStateOf, rangeVisualFor, isCheckboxInput, isNativeControlAppearance, nativeControlVisualFor, nativeControlStateKey, nativePartTransform, nativeControlAuthorCustomized };

@@ -815,6 +815,24 @@ export function uaStyleFor(tag, attrs = null) {
     // out 60px wide once it had padding.
     style.boxSizing = 'border-box';
   }
+  // Chromium html.css native control baseline (author CSS overrides):
+  // checkbox/radio 13x13 padding:0; range default 129x16 padding:0 margin:2px.
+  if (name === 'input' && (type === 'checkbox' || type === 'radio')) {
+    style.width = '13px';
+    style.height = '13px';
+    style.minWidth = '0px';
+    style.minHeight = '0px';
+    style.padding = '0px';
+    style.boxSizing = 'border-box';
+  } else if (name === 'input' && type === 'range') {
+    style.width = '129px';
+    style.height = '16px';
+    style.minWidth = '0px';
+    style.minHeight = '0px';
+    style.margin = '2px';
+    style.padding = '0px';
+    style.boxSizing = 'border-box';
+  }
   if (name === 'button') style.textAlign = 'center';
   // Chromium html.css: `table { border-spacing: 2px }`（作者规则可覆盖）。
   if (name === 'table') style.borderSpacing = '2px';
@@ -3759,6 +3777,57 @@ export function hydrateImgLoadsUnder(root) {
   }
 }
 
+// ---- Native <input> value/range helpers (HTML input activation & sanitization subset) ----
+function normalizeRangeInputValue(rawValue, rawMin, rawMax, rawStep) {
+  let min = Number(rawMin);
+  if (!Number.isFinite(min)) min = 0;
+  let max = Number(rawMax);
+  if (!Number.isFinite(max)) max = 100;
+  if (max < min) { const t = min; min = max; max = t; }
+  const stepText = String(rawStep == null ? '' : rawStep).trim().toLowerCase();
+  const step = stepText === 'any' ? 'any' : (Number(stepText) > 0 && Number.isFinite(Number(stepText)) ? Number(stepText) : 1);
+  const fallback = min + (max - min) / 2;
+  let value = rawValue == null || String(rawValue).trim() === '' || !Number.isFinite(Number(rawValue)) ? fallback : Number(rawValue);
+  value = Math.min(max, Math.max(min, value));
+  if (step !== 'any') {
+    const steps = Math.round((value - min) / step);
+    let snapped = min + steps * step;
+    if (snapped > max + 1e-9) snapped -= step;
+    if (snapped < min - 1e-9) snapped = min;
+    value = Math.min(max, Math.max(min, snapped));
+  }
+  return { value: formatRangeNumber(value), min, max, step };
+}
+
+function formatRangeNumber(n) {
+  if (!Number.isFinite(n)) return '0';
+  return String(Number(Number(n).toPrecision(12)));
+}
+
+function inputControlDisabled(node) {
+  return !!(node && node.attrs && node.attrs.disabled != null && node.attrs.disabled !== false && node.attrs.disabled !== "false");
+}
+
+const RANGE_KEY_HANDLED = new WeakSet();
+
+function applyRangeKeyDefaultTo(input, event) {
+  if (!input || !event || event.type !== 'keydown') return;
+  if (RANGE_KEY_HANDLED.has(event)) return;
+  RANGE_KEY_HANDLED.add(event);
+  if (input.tagName !== 'INPUT' || input.type !== 'range' || inputControlDisabled(input) || input.attrs.readonly != null) return;
+  const key = String(event.key || '');
+  const dir = (key === 'ArrowRight' || key === 'ArrowUp') ? 1 : (key === 'ArrowLeft' || key === 'ArrowDown') ? -1 : 0;
+  if (!dir) return;
+  const attrs = input.attrs || {};
+  const state = normalizeRangeInputValue(attrs.value, attrs.min, attrs.max, attrs.step);
+  const stepSize = state.step === 'any' ? (state.max - state.min) / 100 || 1 : state.step;
+  const next = normalizeRangeInputValue(Number(state.value) + dir * stepSize, state.min, state.max, attrs.step).value;
+  if (next === input.value) return;
+  input.value = next;
+  input.dispatchEvent({ type: 'input', bubbles: true });
+  input.dispatchEvent({ type: 'change', bubbles: true });
+}
+
 export class UINode {
   constructor(type = 'div', options = {}) {
     this.tagName = String(type).toUpperCase();
@@ -3919,6 +3988,36 @@ export class UINode {
     notePseudoAttrChange(this);
     this.markDirty('paint');
   }
+  get defaultChecked() { return this.checked; }
+  set defaultChecked(value) { this.checked = value; }
+  get value() {
+    if (this.tagName === 'INPUT') {
+      if (this.type === 'range') {
+        const attrs = this.attrs || {};
+        return normalizeRangeInputValue(attrs.value, attrs.min, attrs.max, attrs.step).value;
+      }
+      if (this.type === 'checkbox' || this.type === 'radio') {
+        return this.attrs.value != null ? String(this.attrs.value) : 'on';
+      }
+    }
+    return this.attrs.value != null ? String(this.attrs.value) : '';
+  }
+  set value(value) {
+    if (this.tagName === 'INPUT' && this.type === 'range') {
+      const attrs = this.attrs || {};
+      this.attrs.value = normalizeRangeInputValue(value, attrs.min, attrs.max, attrs.step).value;
+    } else {
+      this.attrs.value = String(value ?? '');
+    }
+    notePseudoAttrChange(this);
+    if (this.dirty) this.markDirty('paint');
+  }
+  get min() { return this.attrs.min != null ? String(this.attrs.min) : ''; }
+  set min(value) { this.attrs.min = String(value ?? ''); this.markDirty('paint'); }
+  get max() { return this.attrs.max != null ? String(this.attrs.max) : ''; }
+  set max(value) { this.attrs.max = String(value ?? ''); this.markDirty('paint'); }
+  get step() { return this.attrs.step != null ? String(this.attrs.step) : ''; }
+  set step(value) { this.attrs.step = String(value ?? ''); this.markDirty('paint'); }
   get disabled() { return !!this.attrs.disabled; }
   set disabled(value) { this.attrs.disabled = !!value; notePseudoAttrChange(this); this.markDirty('paint'); }
   get tabIndex() {
@@ -4625,6 +4724,18 @@ export class UINode {
     if (typeof evt.preventDefault !== 'function') {
       evt.preventDefault = function () { defineEventField(evt, 'defaultPrevented', true); };
     }
+    // Native <input> click activation: toggle before listeners (so handlers see new
+    // state); if any listener calls preventDefault, roll back after dispatch.
+    const nativeInput = this.tagName === 'INPUT' && !inputControlDisabled(this) ? this : null;
+    const nativeInputType = nativeInput ? nativeInput.type : '';
+    let checkboxPrevChecked = null;
+    if (nativeInput && evt.type === 'click' && (nativeInputType === 'checkbox' || nativeInputType === 'radio')) {
+      checkboxPrevChecked = nativeInput.checked;
+      nativeInput.checked = nativeInputType === 'checkbox' ? !checkboxPrevChecked : true;
+    }
+    const rangeRectForClick = nativeInput && nativeInputType === 'range' && evt.clientX != null && Number.isFinite(Number(evt.clientX))
+      ? nativeInput.getBoundingClientRect()
+      : null;
     if (typeof evt.stopPropagation !== 'function') {
       evt.stopPropagation = function () { evt.cancelBubble = true; evt.propagationStopped = true; };
     }
@@ -4677,7 +4788,48 @@ export class UINode {
       eventBubbleTail(evt, lastNode);
     }
     defineEventField(evt, 'currentTarget', null);
+    if (nativeInput && evt.type === 'click') {
+      if (checkboxPrevChecked !== null) {
+        if (evt.defaultPrevented) {
+          nativeInput.checked = checkboxPrevChecked;
+        } else if (nativeInput.checked !== checkboxPrevChecked) {
+          nativeInput.dispatchEvent({ type: 'input', bubbles: true });
+          nativeInput.dispatchEvent({ type: 'change', bubbles: true });
+        }
+      } else if (nativeInputType === 'range' && !evt.defaultPrevented && rangeRectForClick) {
+        nativeInput._applyRangePointerDefault(evt, rangeRectForClick);
+      }
+    }
+    if (nativeInput && evt.type === 'keydown' && !evt.defaultPrevented) {
+      nativeInput._applyNativeKeyDefault(evt);
+    }
     return !evt.defaultPrevented;
+  }
+
+  click() {
+    if (this.tagName === 'INPUT' ? inputControlDisabled(this) : this.disabled) return;
+    this.dispatchEvent({ type: 'click', bubbles: true, cancelable: true, detail: 1 });
+  }
+
+  _applyNativeKeyDefault(event) {
+    applyRangeKeyDefaultTo(this, event);
+  }
+
+  _applyRangePointerDefault(event, rect) {
+    if (!this || this.tagName !== 'INPUT' || this.type !== 'range' || inputControlDisabled(this)) return;
+    if (!rect || !(rect.width > 0)) return;
+    const ratio = Math.min(1, Math.max(0, (Number(event.clientX) - rect.left) / rect.width));
+    const attrs = this.attrs || {};
+    const min = Number(attrs.min); const max = Number(attrs.max);
+    const lo = Number.isFinite(min) ? min : 0;
+    const hi = Number.isFinite(max) ? max : 100;
+    const rawValue = lo + ratio * (hi - lo);
+    const prevValue = this.value;
+    const next = normalizeRangeInputValue(rawValue, attrs.min, attrs.max, attrs.step).value;
+    if (next === prevValue) return;
+    this.value = next;
+    this.dispatchEvent({ type: 'input', bubbles: true });
+    this.dispatchEvent({ type: 'change', bubbles: true });
   }
 
   focus(options) {
