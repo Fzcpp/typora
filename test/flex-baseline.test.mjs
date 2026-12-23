@@ -296,3 +296,83 @@ test('text-indent #217：负 text-indent 结果钳制不小于 0，零缩进与�
   const explicit = runTi({ width: '600px' }, { ...base, width: '100px', textIndent: '20px' }, 'hello world');
   assert.ok(Math.abs(explicit.layout.w - 100) < 0.01, '显式 width:100 不受 text-indent 影响，实际 ' + explicit.layout.w);
 });
+
+// ---- flex 主轴 F6 row-reverse 与 F5 justify-content:center 溢出对齐（真实 dist wasm） ----
+const fmaRun = (boxStyle, kids, parentW = 600, parentH = 500) => {
+  const box = fcNode('div', { display: 'flex', ...boxStyle }, kids);
+  const body = fcNode('body', { margin: '0px', width: parentW + 'px', height: parentH + 'px' }, [box]);
+  const resp = fcKernel.layout(buildRequest(body, { width: parentW, height: parentH }, { measure: fcMeasure }));
+  applyBoxes(body, resp);
+  return { box: box.layout, rel: kids.map((k) => [+(k.layout.x - box.layout.x).toFixed(2), +(k.layout.y - box.layout.y).toFixed(2), +k.layout.w.toFixed(2), +k.layout.h.toFixed(2)]) };
+};
+const fmaBox = (w, h, extra = {}) => fcNode('div', { width: w + 'px', height: h + 'px', ...extra }, [], '');
+
+test('row-reverse #F6：LTR 下默认 flex-start 贴右排布（首 DOM 子项在最右），flex-end 与 space-between 落点同 Chrome', () => {
+  const kids = () => [fmaBox(30, 20), fmaBox(57, 20)];
+  const def = fmaRun({ flexDirection: 'row-reverse', width: '160px' }, kids());
+  assert.deepEqual(def.rel, [[130, 0, 30, 20], [73, 0, 57, 20]], 'row-reverse 默认 a 在 x=130、b 在 x=73，实际 ' + JSON.stringify(def.rel));
+  assert.ok(def.rel[0][0] > def.rel[1][0], '首 DOM 子 a 视觉 x 必须大于 b');
+
+  const fe = fmaRun({ flexDirection: 'row-reverse', justifyContent: 'flex-end', width: '160px' }, kids());
+  assert.deepEqual(fe.rel, [[57, 0, 30, 20], [0, 0, 57, 20]], 'row-reverse flex-end 贴左，a=57、b=0');
+
+  const sb = fmaRun({ flexDirection: 'row-reverse', justifyContent: 'space-between', width: '160px' }, kids());
+  assert.deepEqual(sb.rel, [[130, 0, 30, 20], [0, 0, 57, 20]], 'row-reverse space-between a 贴右 130、b 贴左 0');
+});
+
+test('row-reverse #F6：justify-content:center 居中落点、gap 间距、RTL direction 与 width:auto 收缩宽下位置正确', () => {
+  const c = fmaRun({ flexDirection: 'row-reverse', justifyContent: 'center', width: '160px' }, [fmaBox(30, 20), fmaBox(57, 20)]);
+  assert.deepEqual(c.rel, [[93.5, 0, 30, 20], [36.5, 0, 57, 20]], 'row-reverse center 应 93.5 / 36.5');
+
+  const g = fmaRun({ flexDirection: 'row-reverse', columnGap: '10px', width: '160px' }, [fmaBox(30, 20), fmaBox(57, 20)]);
+  assert.deepEqual(g.rel, [[130, 0, 30, 20], [63, 0, 57, 20]], 'gap 10 下 a=130、b=63');
+
+  const rtlRev = fmaRun({ direction: 'rtl', flexDirection: 'row-reverse', width: '160px' }, [fmaBox(30, 20), fmaBox(57, 20)]);
+  assert.deepEqual(rtlRev.rel, [[0, 0, 30, 20], [30, 0, 57, 20]], 'direction:rtl 下 row-reverse 贴左（a=0,b=30）');
+
+  const shrink = fmaRun({ position: 'absolute', left: '0px', top: '0px', flexDirection: 'row-reverse' }, [fmaBox(30, 20), fmaBox(57, 20)]);
+  assert.ok(Math.abs(shrink.box.w - 87) < 0.5, 'width:auto 收缩宽应为 30+57=87，实际 ' + shrink.box.w);
+  assert.deepEqual(shrink.rel, [[57, 0, 30, 20], [0, 0, 57, 20]], '收缩盒内 a 在右 57、b 在左 0');
+});
+
+test('flex reverse 补充：column-reverse 首 DOM 子项在底部、row 在 direction:rtl 下贴右', () => {
+  const cr = fmaRun({ flexDirection: 'column-reverse', height: '120px' }, [fmaBox(30, 20), fmaBox(57, 30)]);
+  assert.deepEqual(cr.rel, [[0, 100, 30, 20], [0, 70, 57, 30]], 'column-reverse a.y=100、b.y=70');
+
+  const rtlRow = fmaRun({ direction: 'rtl', flexDirection: 'row', width: '160px' }, [fmaBox(30, 20), fmaBox(57, 20)]);
+  assert.deepEqual(rtlRow.rel, [[130, 0, 30, 20], [73, 0, 57, 20]], 'direction:rtl row 应贴右（a=130,b=73）');
+});
+
+test('justify-content:center 溢出 #F5：默认 unsafe 对称溢出居中（首子 y=容器顶-30），row 轴同规则', () => {
+  const col = fmaRun({ flexDirection: 'column', justifyContent: 'center', height: '200px', width: '150px' }, [
+    fmaBox(50, 130, { flexShrink: 0 }), fmaBox(50, 130, { flexShrink: 0 }),
+  ]);
+  assert.deepEqual(col.rel, [[0, -30, 50, 130], [0, 100, 50, 130]], 'column 溢出 center 首子 y=-30、次子 y=100');
+
+  const row = fmaRun({ flexDirection: 'row', justifyContent: 'center', width: '100px', height: '50px' }, [
+    fmaBox(80, 20, { flexShrink: 0 }), fmaBox(80, 20, { flexShrink: 0 }),
+  ]);
+  assert.deepEqual(row.rel, [[-30, 0, 80, 20], [50, 0, 80, 20]], 'row 溢出 center 首子 x=-30、次子 x=50');
+
+  const revOver = fmaRun({ flexDirection: 'row-reverse', justifyContent: 'center', width: '100px', height: '50px' }, [
+    fmaBox(80, 20, { flexShrink: 0 }), fmaBox(80, 20, { flexShrink: 0 }),
+  ]);
+  assert.deepEqual(revOver.rel, [[50, 0, 80, 20], [-30, 0, 80, 20]], 'row-reverse 溢出 center 对称位置 a=50、b=-30');
+});
+
+test('justify-content:center 不溢出基线与 safe/unsafe center 边界不变', () => {
+  const nonOver = fmaRun({ flexDirection: 'column', justifyContent: 'center', height: '200px', width: '150px' }, [
+    fmaBox(50, 40), fmaBox(50, 40),
+  ]);
+  assert.deepEqual(nonOver.rel, [[0, 60, 50, 40], [0, 100, 50, 40]], '不溢出时 center 仍居中（首子 y=60）');
+
+  const safeOver = fmaRun({ flexDirection: 'column', justifyContent: 'safe center', height: '200px', width: '150px' }, [
+    fmaBox(50, 130, { flexShrink: 0 }), fmaBox(50, 130, { flexShrink: 0 }),
+  ]);
+  assert.deepEqual(safeOver.rel, [[0, 0, 50, 130], [0, 130, 50, 130]], 'safe center 溢出回退起点（首子 y=0）');
+
+  const unsafeOver = fmaRun({ flexDirection: 'column', justifyContent: 'unsafe center', height: '200px', width: '150px' }, [
+    fmaBox(50, 130, { flexShrink: 0 }), fmaBox(50, 130, { flexShrink: 0 }),
+  ]);
+  assert.deepEqual(unsafeOver.rel, [[0, -30, 50, 130], [0, 100, 50, 130]], 'unsafe center 溢出对称（首子 y=-30）');
+});

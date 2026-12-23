@@ -364,13 +364,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let font_size = if crate::layout::WASM_BODY2_FAST { self.font_size_for(container_style, font) } else { self.font_size_of(index, font) };
         let direction = container_style.keyword("flexDirection", "row");
         let row_axis = direction.starts_with("row");
+        // CSS Flexbox main axis direction: -reverse flips main-start/main-end; row axis also flips with direction:rtl.
+        // (column main axis is the block axis and is not flipped by direction.)
+        let direction_reverse = matches!(direction, "row-reverse" | "column-reverse");
         // 注意 "nowrap" 里也含 "wrap"，不能用 contains 判。
         let wrap_value = container_style.keyword("flexWrap", "nowrap");
         let wrap = wrap_value == "wrap" || wrap_value == "wrap-reverse";
         // Chrome 会把 flex-end 序列化成 flow-end（对齐关键字走的是 box-alignment 词表），统一归一化。
         let mut justify = container_style.keyword("justifyContent", "normal");
+        let mut safe_center = false;
         if justify == "normal" || justify == "flow-start" { justify = "flex-start"; }
         if justify == "flow-end" { justify = "flex-end"; }
+        // Box Alignment: default center is unsafe (symmetric overflow); only safe center falls back to start.
+        if justify == "safe center" { justify = "center"; safe_center = true; }
+        if justify == "unsafe center" { justify = "center"; }
         // align-items: normal 才算 stretch；flex-start 的计算值是 flow-start，
         // 它**不是** stretch（写成 stretch 会让 column 容器的子项全部填满宽度）。
         let mut align_items = container_style.keyword("alignItems", "normal");
@@ -395,6 +402,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
         };
         let rtl = if crate::layout::WASM_BODY2_FAST { container_style.is_rtl() } else { self.keyword(index, "direction", "ltr") == "rtl" };
+        let main_axis_reverse = direction_reverse ^ (row_axis && rtl);
         let text_align_kind: u8 = if crate::layout::INLINE_BOX_FLEX_FAST {
             container_style.text_align_kind()
         } else {
@@ -1233,6 +1241,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let rest = if main_definite {
                 if crate::layout::FLEX_END_OVERFLOW_COLLAPSE_FIX && matches!(justify, "flex-end" | "end" | "right") {
                     rest_raw
+                } else if justify == "center" && !safe_center {
+                    rest_raw
                 } else {
                     rest_raw.max(0.0)
                 }
@@ -1341,7 +1351,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                     }
                 };
-                let main_pos = main_cursor + item.main_lead;
+                // Reverse main axis: mirror outer interval across content-box main center; physical margins keep their sides.
+                let border_main_est = item.main + item.chrome_main;
+                let main_pos = if main_axis_reverse && main_definite && limit.is_finite() {
+                    limit - main_cursor - border_main_est - item.main_trail
+                } else {
+                    main_cursor + item.main_lead
+                };
                 let cross_pos = cursor_cross + item.cross_lead + cross_offset;
                 let (bx, by) = if row_axis { (cx + main_pos, cross_pos) } else { (cross_pos, cy + main_pos) };
                 let forced = if row_axis {
