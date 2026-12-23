@@ -11,7 +11,7 @@ globalThis.__case = 'scrollheight-padding-bottom';
   sc.scrollTop = 99999;
   const st = sc.scrollTop;
   settle([
-    ['has-padding', sh >= 500 + 36],
-    ['clamp-ok', st > 150]
+    ['has-padding', sh >= 570],
+    ['clamp-ok', st >= 275]
   ]);
 })();

@@ -10,6 +10,6 @@ globalThis.__case = 'grid-row-fr-minmax';
   settle([
     ['row1-min', r1.height >= 144],
     ['row1-fr', r1.height > 200],
-    ['panel-pos', pa.y > ca.y + 20]
+    ['panel-pos', Math.abs(pa.y - ca.y) <= 2]
   ]);
 })();

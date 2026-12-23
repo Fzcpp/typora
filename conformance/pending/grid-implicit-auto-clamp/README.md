@@ -9,7 +9,7 @@
 
 ## 复现与读数（9b273aa 构建页）
 
-- Typora：step w=537.4（超定宽 304）、p w=469.4 h=36 right=539.4；原版：step w=304、p w=236 h=54 right=306。格子 Typora bad/ok/bad、原版三格 ok。
+- Typora：step w=537.4（超定宽 304）、p w=469.4 h=36 right=539.4；原版：step w=304、p w=236 h=54 right=306。格子 Typora bad/bad/bad、原版三格 ok（p-wraps 阈值已收紧为 >=48：原版 3 行 h=54 绿、Typora 2 行 h=36 红）。
 - harness 子集（临时登记、新形态）：runtime/conformance 以本次亲跑读数为准入子集（见报告）；构建页 RED 为主判据。
 - golden：原版 Chrome 159.0.8154.113 现采隔离件（11 节点，已移证据区），未进默认 golden。
 

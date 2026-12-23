@@ -9,7 +9,7 @@
 
 ## 复现与读数（9b273aa 构建页，`__typora.dom.document`）
 
-- Typora：row1 h=0、colA h=710、panelA y=222；原版：row1 h=348、colA h=362、panelA y=396。格子 Typora bad/bad/ok、原版 ok/ok/bad（第三格为夹具次要断言差，不影响主判据）。
+- Typora：row1 h=0、colA h=710、panelA y=222；原版：row1 h=348、colA h=362、panelA y=396。格子 Typora bad/bad/bad、原版 ok/ok/ok（第三格 panel-pos 已按巡检验收修正为 |pa.y-ca.y|<=2：原版差 0 绿、Typora 差 174 红）。
 - harness 子集（临时登记）：runtime PASS（节点 14）、conformance PASS（paint 0.00%/墨重 6.7%/盒 0/14）——原生采样面与构建页轨向不同，绿仅子集记录，不得冒称机制通过。
 - golden：原版 Chrome 159.0.8154.113 现采隔离件（14 节点，已移证据区 `golden-grid-row-fr-minmax.json`），未进默认 golden。
 
