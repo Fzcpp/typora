@@ -1,0 +1,14 @@
+* { box-sizing:border-box; }
+body { margin:0; padding:12px; background:#0b0f14; color:#edf5fa; font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif; font-size:16px; }
+.cells { display:flex; gap:4px; margin-top:16px; flex-wrap:wrap; }
+.cell { width:100px; height:120px; background:#2fbf71; }
+.cell.bad { background:#e04343; }
+.mode-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; width:366px; }
+.mode-card { position:relative; text-align:left; min-height:104px; min-width:0; padding:12px; border:1px solid rgba(255,255,255,0.1); border-radius:12px; background:#141e2a; overflow:hidden; }
+.mode-glyph { display:block; font-size:24px; line-height:1; margin-bottom:12px; }
+.mode-copy b { display:block; font-size:17px; margin-bottom:5px; }
+.mode-copy small { display:block; font-size:11px; line-height:1.5; color:#a7b0bc; }
+.ladder { display:block; margin-top:16px; }
+.ladder .tier { margin-bottom:10px; }
+.tier { padding:0; }
+.tier-small { display:block; font-size:11px; line-height:1.5; color:#a7b0bc; }
