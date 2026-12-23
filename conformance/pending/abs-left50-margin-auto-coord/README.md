@@ -28,7 +28,8 @@
 修复后构建页三格全绿 + conformance 盒比 PASS（剥 transform layout 本就与 Chrome 未变换一致，不红于盒比；牙在命中面由 case 格 + 子盒像素共同守），再按预留号 #216 登记（number 升序插入 214 之后末尾，next=max(当前next,217) 单调计算）；不手改 golden 凑绿。转正步骤：复制到 cases/、cases.json 升序插入 216、官方 golden/reference 现采、runtime+conformance 含本例全 PASS。
 
 
-## conformance 级复测注记（临时登记单例实测，如实分层）
+## conformance 级复测注记（微调后，2026-12-24）
 
-- 临时登记 #216 跑官方双门单例：runtime-layout **PASS**（盒 0/10，剥 transform layout 与金标逐值同——layout 本就是规范坐标，非错位面）；conformance **FAIL** paint 2.25%/blob 8822/inkMass 100%（reason paint+blob+ink-mass）。像素定位：差带 x479-579（按钮视觉左段），adapted (47,191,113) vs ref (93,232,255)——按钮渐变/纯色填充在出图路径的既有色差（与 #216 命中机制无关），非本夹具几何错。
-- 结论分层：本夹具的牙在 case.js 三格（修前红/修后绿）与真实页命中，已双跑钉死；conformance paint 门红是独立的按钮填充色差基线，转正时须与该色差一并收口或按既有基线分账，不得冒称 paint 全过。本单不改填充样式凑绿（保持真实页蓝按钮原样）。
+- .cells 已移至左上角（left:8px;top:8px）并缩小至 40×24：修复前右下角三格 100×120（ok 绿 #2fbf71）正压底栏按钮区、红绿随状态翻转刷出 paint/blob 假差（adapted 绿 47,191,113 即格底色），与命中机制无关，已消除。
+- 修前 baae1cc 引擎双跑：hit 落 **B.roll#roll**（幽灵命中），hit-center/ghost-roll-reject 红、bar-width-fit 绿（逐值一致）。
+- 修后最新主线临时登记单例（官方 golden 现采 + runtime + conformance）：runtime PASS（盒 0/10）；conformance **PASS paint 0.00% · blob 0px · inkMass 0.3% · 盒 0/10**（阈值 paint≤0.5%/blob≤16/inkMass≤0.15），三格全绿。转正时以此口径登记，不再有格挡假差。
