@@ -1230,3 +1230,268 @@ test("R-IMG 与 B5a 互斥：runStableEnabled 开启时 rImgActive 旁路（0 �
     clearRImgFlags(previousImage);
   }
 });
+
+// ---- R-COL-1：collect/draw 严格逐字段等价快路径（回退开关 __typoraDisableCollectEquivFastpath） ----
+const clearRcol1Flags = (previousImage) => {
+  clearRImgFlags(previousImage);
+  delete globalThis.__typoraDisableCollectEquivFastpath;
+  delete globalThis.__typoraCollectEquivProbe;
+};
+
+function makeRcol1Dom({ withEdgeLayouts = false } = {}) {
+  const W = 240, H = 220;
+  const base = (extra = {}) => ({
+    display: "block", position: "static", color: "rgb(230, 230, 230)", opacity: "1",
+    overflow: "visible", backgroundColor: "rgba(0, 0, 0, 0)", fontSize: "12px", fontFamily: "sans-serif", ...extra
+  });
+  const mkEl = (tag, style, box, text = "") => {
+    const el = {
+      nodeType: 1, tagName: tag, className: "", attrs: {}, _computed: style, style: {},
+      layout: box ? { x: box[0], y: box[1], w: box[2], h: box[3] } : null,
+      childNodes: [], _children: [], dirty: { layout: false, paint: false }
+    };
+    if (text) {
+      el.textContent = text;
+      const t = { nodeType: 3, textContent: text, nodeValue: text, parentElement: el };
+      el.childNodes.push(t);
+      el.lines = [{ start: 0, end: text.length, text, x: (box ? box[0] : 0) + 2, baseline: (box ? box[1] : 0) + 14, width: text.length * 6 }];
+    }
+    return el;
+  };
+  const setKids = (parent, kids) => {
+    parent._children = kids.slice();
+    parent.childNodes = parent.childNodes.filter((n) => n.nodeType === 3).concat(kids);
+    for (const k of kids) k.parentElement = parent;
+  };
+
+  const root = mkEl("BODY", base({ overflow: "hidden", backgroundColor: "rgb(12, 14, 16)" }), [0, 0, W, H]);
+  // secA：自身带文字且含多个负 z（含 display:none 负 z）→ 必触发 textPass。
+  const secA = mkEl("DIV", base({ position: "relative", backgroundColor: "rgb(30, 40, 50)" }), [8, 8, 224, 92], "SecA");
+  const kNegA = mkEl("DIV", base({ position: "absolute", zIndex: "-3", backgroundColor: "rgb(200, 60, 40)" }), [14, 26, 30, 30]);
+  const kNegHidden = mkEl("DIV", base({ position: "absolute", zIndex: "-9", display: "none" }), [16, 28, 20, 20]);
+  const kNegB = mkEl("DIV", base({ position: "absolute", zIndex: "-1", backgroundColor: "rgb(40, 180, 90)" }), [50, 26, 26, 26]);
+  const kFlow0 = mkEl("DIV", base({ backgroundColor: "rgb(70, 90, 120)" }), [82, 26, 24, 30], "F0");
+  const kRel1 = mkEl("DIV", base({ position: "relative", backgroundColor: "rgb(90, 110, 130)" }), [110, 26, 24, 30], "F1");
+  const kPos2 = mkEl("DIV", base({ position: "absolute", zIndex: "2", backgroundColor: "rgb(90, 90, 210)" }), [140, 24, 28, 28]);
+  const kPos1 = mkEl("DIV", base({ position: "absolute", zIndex: "1", backgroundColor: "rgb(180, 120, 30)" }), [174, 24, 28, 28]); // DOM 顺序与 zIndex 相反
+  const kEmptyDisp = mkEl("DIV", base({ display: "", backgroundColor: "rgb(60, 140, 100)" }), [140, 62, 22, 24]);
+  const kSpacedHidden = mkEl("DIV", base({ display: " none ", backgroundColor: "rgb(255, 0, 0)" }), [170, 62, 22, 24]);
+  const imgNode = mkEl("IMG", base({ backgroundColor: "rgba(0,0,0,0)" }), [196, 26, 28, 28]);
+  imgNode.attrs.src = "rcol-card.png";
+  setKids(secA, [kNegA, kNegHidden, kNegB, kFlow0, kRel1, kPos2, kPos1, kEmptyDisp, kSpacedHidden, imgNode]);
+
+  const liveLower = mkEl("canvas", base(), [8, 103, 20, 8]); // 小写 tagName
+  liveLower.attrs.canvasRef = { width: 20, height: 8, __drawVersion: () => 1 };
+
+  const secB = mkEl("DIV", base({ backgroundColor: "rgb(28, 34, 44)", opacity: "0.85" }), [8, 114, 224, 40]);
+  const bKids = [];
+  for (let i = 0; i < 5; i += 1) {
+    bKids.push(mkEl("DIV", base({ backgroundColor: "rgb(90, " + (50 + i * 25) + ", 70)" }), [12 + i * 40, 120, 32, 24], "B" + i));
+  }
+  setKids(secB, bKids);
+
+  const liveUpper = mkEl("CANVAS", base(), [8, 157, 20, 8]); // 大写 tagName
+  liveUpper.attrs.canvasRef = { width: 20, height: 8, __drawVersion: () => 1 };
+
+  // fixedGroup 段（position:fixed）+ 只有 display:none 负 z 子节点也触发 textPass 的容器。
+  const secFixed = mkEl("DIV", base({ position: "fixed", zIndex: "4", backgroundColor: "rgb(50, 44, 30)" }), [130, 168, 104, 44]);
+  const fKids = [];
+  for (let i = 0; i < 4; i += 1) {
+    fKids.push(mkEl("DIV", base({ backgroundColor: "rgb(140, " + (80 + i * 20) + ", 60)" }), [134 + i * 24, 176, 20, 28], "T" + i));
+  }
+  setKids(secFixed, fKids);
+
+  const hiddenNegOnly = mkEl("DIV", base({ position: "relative", backgroundColor: "rgb(44, 36, 52)" }), [8, 168, 114, 44], "OnlyHiddenNeg");
+  const onlyHiddenNegKid = mkEl("DIV", base({ position: "absolute", zIndex: "-5", display: "none" }), [12, 172, 20, 20]);
+  const hKidFlow = mkEl("DIV", base({ backgroundColor: "rgb(120, 80, 160)" }), [34, 174, 40, 26], "HK");
+  setKids(hiddenNegOnly, [onlyHiddenNegKid, hKidFlow]);
+
+  const kidsRoot = [secA, liveLower, secB, liveUpper, hiddenNegOnly, secFixed];
+  if (withEdgeLayouts) {
+    const mkEdge = (layout) => { const e = mkEl("DIV", base({ backgroundColor: "rgb(200, 200, 40)" }), null); e.layout = layout; return e; };
+    const nNaN = mkEdge({ x: NaN, y: 10, w: 30, h: 30 });
+    const nInf = mkEdge({ x: 10, y: 10, w: Infinity, h: 30 });
+    const nStrW = mkEdge({ x: 10, y: 10, w: "30", h: 30 });
+    const nNull = mkEdge(null);
+    const nNegZero = mkEdge({ x: -0, y: 62, w: 14, h: 14 });
+    for (const e of [nNaN, nInf, nStrW, nNull, nNegZero]) { kidsRoot.push(e); e.parentElement = root; }
+  }
+  setKids(root, kidsRoot);
+  return { root, secA, secB, secFixed, hiddenNegOnly };
+}
+
+function makeRcol1TracedRaster(W = 240, H = 220) {
+  const r = createRasterRenderer(W, H);
+  const trace = { draws: [], layers: [], runLayerRegions: [] };
+  let lastClipLen = 0;
+  const origDraw = r.draw.bind(r);
+  const origDrawLayer = r.drawLayer.bind(r);
+  const origSetClip = r.setClip.bind(r);
+  const origBeginRunLayer = r.beginRunLayer.bind(r);
+  r.setClip = (clips) => { lastClipLen = clips ? clips.length : 0; return origSetClip(clips); };
+  r.draw = (rect, style, bitmap, content, transform, glyphs, extra = {}) => {
+    trace.draws.push({
+      rect: [...rect],
+      content: Array.isArray(content) ? [...content] : content,
+      style,
+      transform: transform ? { matrix: [...transform.matrix], origin: Array.isArray(transform.origin) ? [...transform.origin] : transform.origin } : null,
+      extra: {
+        skipBox: extra.skipBox === true, skipText: extra.skipText === true,
+        ancestorOpacity: extra.ancestorOpacity, backdrop: extra.backdrop,
+        groupChainLen: extra.groupChain ? extra.groupChain.length : 0
+      },
+      clipLen: lastClipLen,
+      bitmapNatural: bitmap ? [...bitmap.natural] : null,
+      glyphRects: glyphs && Array.isArray(glyphs.quads) ? glyphs.quads.map((q) => [...q.rect]) : null
+    });
+    return origDraw(rect, style, bitmap, content, transform, glyphs, extra);
+  };
+  r.drawLayer = (tex, region) => {
+    trace.layers.push({ id: tex ? tex.id : 0, region: [...region] });
+    return origDrawLayer(tex, region);
+  };
+  r.beginRunLayer = (region) => {
+    trace.runLayerRegions.push([...region]);
+    return origBeginRunLayer(region);
+  };
+  return { r, trace };
+}
+
+const runRcol1Seq = ({ disableFast, rImg = false, b5a = false, withEdgeLayouts = false } = {}) => {
+  clearB5aFlags();
+  delete globalThis.__typoraEnableImageAwareRunInvalidation;
+  delete globalThis.__typoraDisableImageAwareRunInvalidation;
+  delete globalThis.__typoraImageAwareRunProbe;
+  if (disableFast === undefined) delete globalThis.__typoraDisableCollectEquivFastpath;
+  else globalThis.__typoraDisableCollectEquivFastpath = disableFast;
+  const probe = { paintCalls: 0, preStyleReused: 0 };
+  globalThis.__typoraCollectEquivProbe = probe;
+  if (rImg) {
+    globalThis.__typoraEnableImageAwareRunInvalidation = true;
+    globalThis.__typoraImageAwareRunProbe = { scans: 0, droppedSegments: 0 };
+  }
+  if (b5a) globalThis.__typoraEnableRunCacheStable = true;
+  const images = installRImgFakeImages();
+
+  const dom = makeRcol1Dom({ withEdgeLayouts });
+  const { r, trace } = makeRcol1TracedRaster(240, 220);
+  let rsCalls = 0;
+  const painter = createScenePainter({
+    renderer: r, viewport: { width: 240, height: 220 },
+    renderStyleOf: (node) => { rsCalls += 1; return node._computed || {}; },
+    transformOrigin: () => ({ x: 0, y: 0 }),
+    transformMatrix: (style) => {
+      const raw = String(style.transform || "none");
+      if (raw === "none" || !raw) return null;
+      const m = /translate\(\s*(-?[\d.]+)px(?:[\s,]+)(-?[\d.]+)px\s*\)/.exec(raw);
+      if (m) return { a: 1, b: 0, c: 0, d: 1, e: Number(m[1]), f: Number(m[2]) };
+      const s = /scale\(\s*([\d.]+)\s*\)/.exec(raw);
+      if (s) { const k = Number(s[1]); return { a: k, b: 0, c: 0, d: k, e: 0, f: 0 }; }
+      return null;
+    },
+    onImageReady: null
+  });
+
+  const frames = [];
+  const step = (opts) => {
+    const d0 = trace.draws.length, l0 = trace.layers.length, r0 = trace.runLayerRegions.length;
+    const ret = painter.paint(dom.root, { background: "rgb(12,14,16)", ...opts });
+    frames.push({
+      ret: { drawn: ret.drawn, items: ret.items, texts: ret.texts, drawCalls: ret.drawCalls, segCount: ret.segCount, runBuilds: ret.runBuilds, runHits: ret.runHits, liveCount: ret.liveCount },
+      draws: trace.draws.slice(d0),
+      layers: trace.layers.slice(l0),
+      runLayerRegions: trace.runLayerRegions.slice(r0)
+    });
+  };
+
+  const rs0 = rsCalls;
+  step({ treeDirty: false, uiLayer: false, redrawUi: false }); // F1：无层直绘全部 items（含 textPass 项）
+  const firstCollectRsCalls = rsCalls - rs0;
+  step({ treeDirty: true, layoutDirty: true, layoutScopes: null, uiLayer: true, redrawUi: false }); // F2：fullCollect 建段
+  step({ treeDirty: false, uiLayer: true, redrawUi: false }); // F3：稳态命中
+  if (rImg) images.load("rcol-card.png", [0.95, 0.3, 0.2]);
+  step({ treeDirty: false, uiLayer: true, redrawUi: false }); // F4：图片 ready 后（R-IMG 局部失效或直绘）
+  step({ treeDirty: false, uiLayer: true, redrawUi: true }); // F5：redrawUi 分支
+  const runCache = painter.runCacheStats();
+  return {
+    frames, firstCollectRsCalls, runCache,
+    pixels: r.main.data.slice(),
+    probe: { paintCalls: probe.paintCalls, preStyleReused: probe.preStyleReused },
+    doubleDeletes: r.calls.doubleDeletes,
+    useDeleted: r.calls.useDeleted
+  };
+};
+
+test("R-COL-1 preStyle 透传与无透传产物 deepStrictEqual（含负 z/display:none/textPass），OFF 探针零触达且默认 ON 走快路径", () => {
+  const previousImage = globalThis.Image;
+  try {
+    const off = runRcol1Seq({ disableFast: true });
+    const defOn = runRcol1Seq({ disableFast: undefined }); // 未设开关：默认走快路径
+    const expOn = runRcol1Seq({ disableFast: false });     // 显式 false：走快路径
+
+    assert.deepStrictEqual(defOn.frames, off.frames, "默认 ON 与 OFF（原路径）每帧 items/draws/layers/segments 结构逐项 deepStrictEqual");
+    assert.deepStrictEqual(expOn.frames, off.frames, "显式 false 与 OFF 逐项 deepStrictEqual");
+    assert.deepStrictEqual(defOn.runCache, off.runCache, "runCache entries/heads/runBytes 完全一致");
+    const d1 = diffBuffers(defOn.pixels, off.pixels);
+    assert.equal(d1.diffPixels, 0, "默认 ON 与 OFF 最终光栅像素 diffPixels=" + d1.diffPixels);
+    assert.equal(d1.maxDelta, 0);
+
+    assert.deepStrictEqual(off.probe, { paintCalls: 0, preStyleReused: 0 }, "OFF 路径探针对象零写入（不触达快路径新逻辑）");
+    assert.ok(defOn.probe.paintCalls > 0 && defOn.probe.preStyleReused > 0, "默认 ON 确实执行快路径并发生 preStyle 复用：" + JSON.stringify(defOn.probe));
+    assert.ok(defOn.probe.preStyleReused >= defOn.frames[0].ret.items / 2, "preStyle 覆盖非根节点主要部分");
+
+    // 非空有牙断言：两个含负 z（其一只有 display:none 负 z）带文本父容器均产生了 textPass（skipBox=true 的第二遍文本项）。
+    const textPassDrawsF1 = defOn.frames[0].draws.filter((x) => x.extra.skipBox === true && x.extra.skipText === false);
+    assert.ok(textPassDrawsF1.length >= 2, "测试确实覆盖了 textPass 拆分场景（含只有 display:none 负 z 也触发的情况），实际 " + textPassDrawsF1.length);
+    assert.equal(defOn.doubleDeletes, 0);
+    assert.equal(defOn.useDeleted, 0);
+  } finally {
+    clearRcol1Flags(previousImage);
+  }
+});
+
+test("R-COL-1 boxOf 非有限/-0 边界与 buildRun region/order 前后精确一致，preStyle 使首次 collect 样式请求次数下降", () => {
+  const previousImage = globalThis.Image;
+  try {
+    const off = runRcol1Seq({ disableFast: true, withEdgeLayouts: true });
+    const on = runRcol1Seq({ disableFast: false, withEdgeLayouts: true });
+    assert.deepStrictEqual(on.frames, off.frames, "含 NaN/Infinity/字符串宽/null/-0 布局节点时所有 draw/layer region 与结构 deepStrictEqual");
+    assert.deepStrictEqual(on.runCache, off.runCache);
+    const d = diffBuffers(on.pixels, off.pixels);
+    assert.equal(d.diffPixels, 0);
+    assert.equal(d.maxDelta, 0);
+
+    // deepStrictEqual 的 Object.is 语义能区分 -0 与 +0：确认 -0 节点确实进入了绘制 trace。
+    assert.ok(on.frames[0].draws.some((x) => Object.is(x.rect[0], -0)), "-0 layout.x 节点被正常收集并原样进入绘制 rect");
+
+    assert.ok(off.firstCollectRsCalls > 20, "测试场景节点数足够，off 首次收集样式请求次数=" + off.firstCollectRsCalls);
+    assert.ok(on.firstCollectRsCalls < off.firstCollectRsCalls * 0.8,
+      "preStyle 透传显著减少首次收集重复样式请求（ON=" + on.firstCollectRsCalls + " < 80% of OFF=" + off.firstCollectRsCalls + "）");
+  } finally {
+    clearRcol1Flags(previousImage);
+  }
+});
+
+test("R-COL-1 交叉开关矩阵（R-IMG × B5a 四组合）下快路径 ON/OFF 每帧 trace/region/runBytes 与像素全等价", () => {
+  const previousImage = globalThis.Image;
+  try {
+    for (const rImg of [false, true]) {
+      for (const b5a of [false, true]) {
+        const tag = "rImg=" + rImg + ", b5a=" + b5a;
+        const off = runRcol1Seq({ disableFast: true, rImg, b5a });
+        const on = runRcol1Seq({ disableFast: false, rImg, b5a });
+        assert.deepStrictEqual(on.frames, off.frames, tag + " 下每帧 ret/draws/layers(region)/beginRunLayer(region) deepStrictEqual");
+        assert.deepStrictEqual(on.runCache, off.runCache, tag + " 下 runCache entries/heads/runBytes 一致");
+        const d = diffBuffers(on.pixels, off.pixels);
+        assert.equal(d.diffPixels, 0, tag + " 像素 diffPixels=" + d.diffPixels);
+        assert.equal(d.maxDelta, 0);
+        assert.deepStrictEqual(off.probe, { paintCalls: 0, preStyleReused: 0 }, tag + " OFF 探针零触达");
+        assert.ok(on.probe.paintCalls > 0 && on.probe.preStyleReused > 0, tag + " ON 快路径确实生效");
+        assert.equal(on.doubleDeletes, 0);
+        assert.equal(on.useDeleted, 0);
+      }
+    }
+  } finally {
+    clearRcol1Flags(previousImage);
+  }
+});

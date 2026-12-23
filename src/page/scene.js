@@ -97,6 +97,16 @@ const boxOf = (node) => {
   return values.every(Number.isFinite) ? values : null;
 };
 
+// R-COL-1 严格等价快路径辅助（仅 __typoraDisableCollectEquivFastpath !== true 时使用；OFF 分支仍走上方原函数）。
+const RCOL1_CORNERS = Object.freeze([[0, 0], [1, 0], [0, 1], [1, 1]]);
+const boxOfFast = (node) => {
+  const box = node.layout;
+  if (!box) return null;
+  const x = box.x, y = box.y, w = box.w, h = box.h;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+  return [x, y, w, h];
+};
+
 /** 递归清脏：只认 layout / paint 两个标记（style 标记是级联缓存的失效位，由 tree 自己管）。 */
 function clearDirtyTree(node) {
   if (!node) return;
@@ -510,10 +520,25 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     }
     return [x0, y0, x1, y1];
   };
+  // R-COL-1：角点顺序与算术/比较顺序与原 aabbOf 逐字一致，仅去掉每次 5 个临时数组与迭代器。
+  const aabbOfFast = (rect, m) => {
+    const x = rect[0], y = rect[1], w = rect[2], h = rect[3];
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let ci = 0; ci < 4; ci += 1) {
+      const u = RCOL1_CORNERS[ci][0], v = RCOL1_CORNERS[ci][1];
+      const px = x + u * w, py = y + v * h;
+      const qx = m[0] * px + m[2] * py + m[4];
+      const qy = m[1] * px + m[3] * py + m[5];
+      if (qx < x0) x0 = qx; if (qy < y0) y0 = qy;
+      if (qx > x1) x1 = qx; if (qy > y1) y1 = qy;
+    }
+    return [x0, y0, x1, y1];
+  };
   // 每项真实外扩（去掉 boxShadow 颜色 RGB 数值误判，含 textShadow/filter/outline）后，
   // 与祖先 clipChain 外接框及视口求交——item 受 stencil 裁剪，clip 外像素本就画不出来。
   // 再并集外扩 2px 并夹在视口内（与原 buildRun 的视口边界一致），既不裁阴影/外发光/模糊，也不让屏外项撑满全屏。
-  const computeRunRegionStable = (segmentItems) => {
+  const computeRunRegionStable = (segmentItems, equivFast = false) => {
+    const aabbFn = equivFast ? aabbOfFast : aabbOf;
     const vw = viewport.width, vh = viewport.height;
     const vis = new Array(segmentItems.length);
     let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity;
@@ -521,7 +546,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const item = segmentItems[k];
       const st = item.style || {};
       const m = item.transform && item.transform.matrix ? item.transform.matrix : IDENTITY;
-      let b = aabbOf(item.geometry, m);
+      let b = aabbFn(item.geometry, m);
       let mx = 8, my = 8;
       const bs = shadowBleedOf(st.boxShadow);
       if (bs) { mx = Math.max(mx, bs[0]); my = Math.max(my, bs[1]); }
@@ -555,7 +580,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           const lw = Number(ln.width) || 0;
           const top = ln.baseline - fs * 1.45;
           const bot = ln.baseline + fs * 0.65;
-          const lb = aabbOf([ln.x, top, Math.max(1, lw), Math.max(1, bot - top)], m);
+          const lb = aabbFn([ln.x, top, Math.max(1, lw), Math.max(1, bot - top)], m);
           const lx0 = lb[0] - mx, ly0 = lb[1] - my, lx1 = lb[2] + mx, ly1 = lb[3] + my;
           if (lx0 < x0) x0 = lx0; if (ly0 < y0) y0 = ly0;
           if (lx1 > x1) x1 = lx1; if (ly1 > y1) y1 = ly1;
@@ -565,7 +590,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       for (let c = 0; c < cc.length; c += 1) {
         const cl = cc[c];
         if (!cl || !cl.rect) continue;
-        const cb = aabbOf(cl.rect, cl.world || IDENTITY);
+        const cb = aabbFn(cl.rect, cl.world || IDENTITY);
         if (cb[0] > x0) x0 = cb[0]; if (cb[1] > y0) y0 = cb[1];
         if (cb[2] < x1) x1 = cb[2]; if (cb[3] < y1) y1 = cb[3];
       }
@@ -781,6 +806,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   function paint(root, options = {}) {
     const skipText = options.skipText === true;
     const skipBoxes = options.skipBoxes === true;
+    // R-COL-1：每次 paint 入口读一次回退开关；OFF（=== true）走逐字保留的原代码路径。
+    const collectEquivOn = globalThis.__typoraDisableCollectEquivFastpath !== true;
+    const collectEquivProbe = collectEquivOn && globalThis.__typoraCollectEquivProbe && typeof globalThis.__typoraCollectEquivProbe === "object"
+      ? globalThis.__typoraCollectEquivProbe : null;
+    if (collectEquivProbe) collectEquivProbe.paintCalls = (collectEquivProbe.paintCalls || 0) + 1;
+    const boxOfActive = collectEquivOn ? boxOfFast : boxOf;
     const runStableNow = runStableEnabled();
     const runCtxFlags = [skipBoxes ? 1 : 0, skipText ? 1 : 0, options.transparentClear ? 1 : 0,
       globalThis.__typoraDisableBackdropGroupOrder === true ? 1 : 0, globalThis.__typoraDisableDrawStyleCache === true ? 1 : 0].join("");
@@ -1178,16 +1209,19 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       glyphPlanEpoch
     ].join("\u0001");
 
-    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN) => {
+    const collect = (node, clips, insideInline = false, insidePositioned = false, inheritedColor = "#000", inheritedOpacity = 1, parentWorld = IDENTITY, fixedGroup = null, groupChain = EMPTY_CHAIN, preStyle) => {
       if (!isElement(node)) return;
-      let style = styleOfNode(node);
+      if (collectEquivProbe && preStyle !== undefined) collectEquivProbe.preStyleReused = (collectEquivProbe.preStyleReused || 0) + 1;
+      // preStyle 仅在同一次同步 collect 栈内由父层已算样式传入；OFF 或缺省为 undefined 时走原 styleOfNode。
+      let style = preStyle !== undefined ? preStyle : styleOfNode(node);
       // display:none 的整棵子树都不画：子元素的 display 也救不回来。
       // 羊了个羊玩局时菜单/教程/结算有 130 个隐藏节点，跳过它们能省掉一次
       // 新增元素触发的全量收集中约三分之一的样式与几何工作。
-      if (String(style.display || "block").trim() === "none") return;
+      const displayFast = collectEquivOn ? String(style.display || "block") : "";
+      if (collectEquivOn ? displayFast.trim() === "none" : String(style.display || "block").trim() === "none") return;
       // styleOfNode 的结果是跨帧缓存的（cssStyleOf 的 WeakMap），不能原地写继承色。
       if (!style.color) style = { ...style, color: inheritedColor };
-      const geometry = boxOf(node);
+      const geometry = boxOfActive(node);
       const childColor = style.color;
       if (!geometry) return;
       // 变换沿祖先合成：子元素的坐标系已经落在父元素的变换里。
@@ -1211,11 +1245,13 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       // 逐帧解析+绘制它们纯属浪费。留 96px 余量给阴影/模糊/字形出挑。
       // 兼容层不支持页面滚动，所以「布局坐标在视口外」等于「看不见」。
       const CULL_MARGIN = 96;
-      const onScreen = (() => {
-        const [gx, gy, gw, gh] = geometry;
+      let onScreen;
+      if (collectEquivOn) {
+        const gx = geometry[0], gy = geometry[1], gw = geometry[2], gh = geometry[3];
         const m = world;
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        for (let ci = 0; ci < 4; ci += 1) {
+          const u = RCOL1_CORNERS[ci][0], v = RCOL1_CORNERS[ci][1];
           const px = gx + u * gw;
           const py = gy + v * gh;
           const qx = m[0] * px + m[2] * py + m[4];
@@ -1223,15 +1259,31 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           minX = Math.min(minX, qx); minY = Math.min(minY, qy);
           maxX = Math.max(maxX, qx); maxY = Math.max(maxY, qy);
         }
-        return maxX >= -CULL_MARGIN && minX <= viewport.width + CULL_MARGIN
+        onScreen = maxX >= -CULL_MARGIN && minX <= viewport.width + CULL_MARGIN
           && maxY >= -CULL_MARGIN && minY <= viewport.height + CULL_MARGIN;
-      })();
-      const visible = String(style.display || "block") !== "none"
+      } else {
+        onScreen = (() => {
+          const [gx, gy, gw, gh] = geometry;
+          const m = world;
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+            const px = gx + u * gw;
+            const py = gy + v * gh;
+            const qx = m[0] * px + m[2] * py + m[4];
+            const qy = m[1] * px + m[3] * py + m[5];
+            minX = Math.min(minX, qx); minY = Math.min(minY, qy);
+            maxX = Math.max(maxX, qx); maxY = Math.max(maxY, qy);
+          }
+          return maxX >= -CULL_MARGIN && minX <= viewport.width + CULL_MARGIN
+            && maxY >= -CULL_MARGIN && minY <= viewport.height + CULL_MARGIN;
+        })();
+      }
+      const visible = (collectEquivOn ? displayFast !== "none" : String(style.display || "block") !== "none")
         && String(style.visibility || "visible") !== "hidden"
         && groupOpacity > 0
         && geometry[2] > 0 && geometry[3] > 0
         && onScreen;
-      const ownInline = String(style.display || "").includes("inline");
+      const ownInline = collectEquivOn ? displayFast.includes("inline") : String(style.display || "").includes("inline");
       // overflow 简写和 overflow-x/y 长写都算裁剪：`.list{overflow-y:auto}` 的
       // 计算样式可能只有 overflowY，没有 overflow 简写字段。
       const clipX = String(style.overflowX || style.overflow || "visible").trim().toLowerCase();
@@ -1269,7 +1321,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       // translateX(-50%) 居中，每次点牌只改一个格子；和工具栏同段时，
       // 首张牌要连带重建 30 个 item。只对有多层子树的“大块”切段：
       // 单节点浮层（hover 位移的小方块）切段反而增加绘制/失效边界。
-      const childElements = (node._children || node.children || []).filter(isElement).length;
+      const childElements = collectEquivOn ? kids.length : (node._children || node.children || []).filter(isElement).length;
       const ownComposite = position === "absolute"
         && style.transform != null && String(style.transform).trim() !== "" && String(style.transform).trim() !== "none"
         && childElements >= 2;
@@ -1384,10 +1436,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
       }
       const scrollParent = scrollWorld(world, node, style);
-      for (const kid of negativeZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
+      for (const kid of negativeZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain, collectEquivOn ? kidStyles.get(kid) : undefined);
       if (textPass) items.push(textPass);
-      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, scrollParent, group, chain);
-      for (const kid of normalZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain);
+      for (const kid of flow) collect(kid, next, insideInline || ownInline, insidePositioned, childColor, groupOpacity, scrollParent, group, chain, collectEquivOn ? kidStyles.get(kid) : undefined);
+      for (const kid of normalZ) collect(kid, next, insideInline, true, childColor, groupOpacity, scrollParent, group, chain, collectEquivOn ? kidStyles.get(kid) : undefined);
     };
 
     // 只有树真的脏了（或图集刚溢出）才重收清单；3D canvas 每帧更新但 UI 没脏时，
@@ -1474,7 +1526,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         for (const node of nodes) {
           const item = itemByNode.get(node);
           if (item) { existing.push(item); continue; }
-          const geometry = boxOf(node);
+          const geometry = boxOfActive(node);
           const style = styleOfNode(node);
           if (geometry && geometry[2] > 0 && geometry[3] > 0
             && String(style.display || "block") !== "none"
@@ -1482,7 +1534,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         }
         if (!missingVisible && existing.length) {
           for (const item of existing) {
-            item.geometry = boxOf(item.node) || item.geometry;
+            item.geometry = boxOfActive(item.node) || item.geometry;
             item.content = item.node.contentLayout
               ? [item.node.contentLayout.x, item.node.contentLayout.y, item.node.contentLayout.w, item.node.contentLayout.h]
               : item.geometry;
@@ -1531,7 +1583,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         items = [];
         textPlan = [];
         const style = styleOfNode(scope);
-        collect(scope, [], false, true, style.color || "#000", 1, IDENTITY);
+        collect(scope, [], false, true, style.color || "#000", 1, IDENTITY, undefined, undefined, collectEquivOn ? style : undefined);
         const added = items;
         const addedPlan = textPlan;
         items = outerItems;
@@ -1547,7 +1599,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
 
     /** 被裁掉的节点是否因为变换而进了视口（含 96px 余量）。 */
     const movedIntoViewport = (node) => {
-      const geometry = boxOf(node);
+      const geometry = boxOfActive(node);
       if (!geometry) return false;
       let parent = node.parentElement;
       let parentWorld = IDENTITY;
@@ -1604,7 +1656,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (String(style.display || "block").trim() === "none") return null;
       if (String(style.visibility || "visible").trim() === "hidden") return null;
       if (!(opacityOf(style) > 0)) return null;
-      const box = boxOf(node);
+      const box = boxOfActive(node);
       if (!box || !(box[2] > 0) || !(box[3] > 0)) return null;
       return { style, box };
     };
@@ -1612,7 +1664,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     const rootChildCollectContext = () => {
       let rootStyle = styleOfNode(root);
       if (!rootStyle.color) rootStyle = { ...rootStyle, color: "#000" };
-      const geometry = boxOf(root);
+      const geometry = boxOfActive(root);
       if (!geometry) return null;
       let world = worldOf(rootStyle, geometry, IDENTITY);
       const sticky = stickyTranslationOf(root);
@@ -1827,7 +1879,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (!parentItem.transform || !parentItem.transform.matrix) return null;
       const style = parentItem.style;
       if (!style || !Array.isArray(parentItem.clipChain)) return null;
-      const geometry = boxOf(parent);
+      const geometry = boxOfActive(parent);
       if (!geometry) return null;
       const world = parentItem.transform.matrix;
       const clipX = String(style.overflowX || style.overflow || "visible").trim().toLowerCase();
@@ -1929,7 +1981,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       for (const r of roots) {
         if (!isElement(r) || r.parentElement !== parent) return null;
         if (!parentKidsArray.includes(r)) return null;
-        const rBox = boxOf(r);
+        const rBox = boxOfActive(r);
         const rStyle = styleOfNode(r);
         if (!rBox || !(rBox[2] > 0) || !(rBox[3] > 0)) return null;
         if (String(rStyle.display || "block") === "none") return null;
@@ -2203,7 +2255,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         const style = styleOfNode(parent);
         const own = opacityOf(style);
         opacity *= own;
-        const geometry = boxOf(parent);
+        const geometry = boxOfActive(parent);
         if (geometry) world = worldOf(style, geometry, world);
         world = scrollWorld(world, parent, style);
         const sticky = stickyTranslationOf(parent);
@@ -2228,7 +2280,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       const own = opacityOf(style);
       const opacity = (base ? base.opacity : 1) * own;
       let world = base ? base.world : IDENTITY;
-      const geometry = boxOf(node);
+      const geometry = boxOfActive(node);
       if (geometry) world = worldOf(style, geometry, world);
       world = scrollWorld(world, node, style);
       const sticky = stickyTranslationOf(node);
@@ -2711,7 +2763,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             let covered = false;
             for (const r of newRoots) if (nodeInsideSubtree(el, r)) { covered = true; break; }
             if (!covered) {
-              const eb = boxOf(el);
+              const eb = boxOfActive(el);
               const es = styleOfNode(el);
               const nonCollectible = !eb || !(eb[2] > 0) || !(eb[3] > 0)
                 || String(es.display || "block") === "none"
@@ -2831,7 +2883,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           if (!isElement(el)) continue;
           const insideScope = el === scope || nodeInsideSubtree(el, scope);
           if (!insideScope && !itemByNode.has(el)) {
-            const b = boxOf(el);
+            const b = boxOfActive(el);
             if (b && b[2] > 0 && b[3] > 0) {
               const stNow = styleOfNode(el);
               if (String(stNow.display || "block") !== "none"
@@ -2865,7 +2917,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         if (!(node._paintSource || node._styleAffectedSource)) continue;
         const item = itemByNode.get(node);
         if (!item) {
-          const b = boxOf(node);
+          const b = boxOfActive(node);
           const st = styleOfNode(node);
           const hiddenNow = !b || !(b[2] > 0) || !(b[3] > 0)
             || String(st.display || "block") === "none"
@@ -3132,7 +3184,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
           const item = itemByNode.get(node);
           if (item) existing.push(item);
           else {
-            const geometry = boxOf(node);
+            const geometry = boxOfActive(node);
             const style = styleOfNode(node);
             if (geometry && geometry[2] > 0 && geometry[3] > 0
               && String(style.display || "block") !== "none"
@@ -3735,7 +3787,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             }
             if (!existing) {
               const before = items.length;
-              collect(node, [], false, true, style.color || "#000", 1, IDENTITY);
+              collect(node, [], false, true, style.color || "#000", 1, IDENTITY, undefined, undefined, collectEquivOn ? style : undefined);
               for (let index = before; index < items.length; index += 1) live.add(items[index]);
               continue;
             }
@@ -3830,6 +3882,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 所以不能靠脏标记判断——由这里告诉帧循环「下一帧还要画，但不用重排」。
     // 少了这条，首页的 3D 场景会被冻在第一帧（页面级像素差 0.50% → 65%）。
     const isCanvasNode = (item) => {
+      if (collectEquivOn) {
+        const rawTag = String(item.node.tagName || item.node.tag || "");
+        const isCanvasTag = rawTag === "canvas" || rawTag === "CANVAS" || rawTag.toLowerCase() === "canvas";
+        return isCanvasTag && !!(item.node.attrs && item.node.attrs.canvasRef);
+      }
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
       return tag === "canvas" && !!(item.node.attrs && item.node.attrs.canvasRef);
     };
@@ -3938,7 +3995,13 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
       renderer.setClip(item.clipChain);
       // UINode 的 tagName 是大写（"CANVAS"）：不忽略大小写，游戏自己的画面会被当成无纹理节点。
-      const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
+      let tag;
+      if (collectEquivOn) {
+        const rawTag = String(item.node.tagName || item.node.tag || "");
+        tag = (rawTag === "canvas" || rawTag === "CANVAS") ? "canvas" : rawTag.toLowerCase();
+      } else {
+        tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
+      }
       const bitmap = textPassOnly ? null : (tag === "canvas"
         ? bitmapForCanvas(item.node)
         : (tag === "img" ? bitmapForImage(item.node, item.style)
@@ -3974,13 +4037,25 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         for (const item of segmentItems) {
           const g = item.geometry;
           const m = item.transform ? item.transform.matrix : IDENTITY;
-          for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-            const px = g[0] + u * g[2];
-            const py = g[1] + v * g[3];
-            const qx = m[0] * px + m[2] * py + m[4];
-            const qy = m[1] * px + m[3] * py + m[5];
-            x0 = Math.min(x0, qx); y0 = Math.min(y0, qy);
-            x1 = Math.max(x1, qx); y1 = Math.max(y1, qy);
+          if (collectEquivOn) {
+            for (let ci = 0; ci < 4; ci += 1) {
+              const u = RCOL1_CORNERS[ci][0], v = RCOL1_CORNERS[ci][1];
+              const px = g[0] + u * g[2];
+              const py = g[1] + v * g[3];
+              const qx = m[0] * px + m[2] * py + m[4];
+              const qy = m[1] * px + m[3] * py + m[5];
+              x0 = Math.min(x0, qx); y0 = Math.min(y0, qy);
+              x1 = Math.max(x1, qx); y1 = Math.max(y1, qy);
+            }
+          } else {
+            for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+              const px = g[0] + u * g[2];
+              const py = g[1] + v * g[3];
+              const qx = m[0] * px + m[2] * py + m[4];
+              const qy = m[1] * px + m[3] * py + m[5];
+              x0 = Math.min(x0, qx); y0 = Math.min(y0, qy);
+              x1 = Math.max(x1, qx); y1 = Math.max(y1, qy);
+            }
           }
           const shadow = String(item.style.boxShadow || "");
           const numbers = shadow.match(/-?\d+(?:\.\d+)?/g);
@@ -3991,7 +4066,7 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         bw = Math.min(viewport.width, Math.ceil(x1 + margin)) - bx;
         bh = Math.min(viewport.height, Math.ceil(y1 + margin)) - by;
       } else {
-        const sr = computeRunRegionStable(segmentItems);
+        const sr = computeRunRegionStable(segmentItems, collectEquivOn);
         if (!sr) return null;
         bx = sr.bx; by = sr.by; bw = sr.bw; bh = sr.bh;
         drawList = sr.drawItems;
@@ -4076,9 +4151,12 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     // 曾经照搬 render-golden 的两阶段（先所有块背景、再所有文字），在黄金用例上没问题，
     // 但真实页面里「前一个兄弟的文字」会画到「后一个兄弟的背景」之上——羊了个羊的标题
     // 幽灵一样透到关卡卡上面。Chrome 是按树序逐个元素绘制的。
-    const order = [];
-    for (let index = 0; index < items.length; index += 1) if (!items[index].positioned) order.push(index);
-    for (let index = 0; index < items.length; index += 1) if (items[index].positioned) order.push(index);
+    let order = null;
+    if (!collectEquivOn) {
+      order = [];
+      for (let index = 0; index < items.length; index += 1) if (!items[index].positioned) order.push(index);
+      for (let index = 0; index < items.length; index += 1) if (items[index].positioned) order.push(index);
+    }
 
     // 静态 UI 图层：以绘制序列里**最后一个动态项**为界（canvas 每帧在变；
     // backdrop-filter 要采样当前画面），它之后的项与帧内容无关，只需画一次。
@@ -4087,6 +4165,11 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return Boolean(raw && /blur\(/i.test(raw));
     };
     const isCanvasItem = (item) => {
+      if (collectEquivOn) {
+        const rawTag = String(item.node.tagName || item.node.tag || "");
+        const isCanvasTag = rawTag === "canvas" || rawTag === "CANVAS" || rawTag.toLowerCase() === "canvas";
+        return isCanvasTag && !!(item.node.attrs && item.node.attrs.canvasRef);
+      }
       const tag = String(item.node.tagName || item.node.tag || "").toLowerCase();
       return tag === "canvas" && !!(item.node.attrs && item.node.attrs.canvasRef);
     };
@@ -4130,19 +4213,36 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
 
     const segments = [];
     let run = null;
-    for (let at = 0; at < order.length; at += 1) {
-      const item = items[order[at]];
-      const isLive = (live && live.has(item)) || isCanvasItem(item) || hasBackdrop(item);
-      if (isLive) {
-        if (run) { segments.push(run); run = null; }
-        segments.push({ liveItem: item });
-      } else {
-        if (run && run.group !== item.fixedGroup) { segments.push(run); run = null; }
-        if (!run) run = { items: [], group: item.fixedGroup };
-        run.items.push(item);
+    if (collectEquivOn) {
+      const appendSegmentItem = (item) => {
+        const isLive = (live && live.has(item)) || isCanvasItem(item) || hasBackdrop(item);
+        if (isLive) {
+          if (run) { segments.push(run); run = null; }
+          segments.push({ liveItem: item });
+        } else {
+          if (run && run.group !== item.fixedGroup) { segments.push(run); run = null; }
+          if (!run) run = { items: [], group: item.fixedGroup };
+          run.items.push(item);
+        }
+      };
+      for (let index = 0; index < items.length; index += 1) if (!items[index].positioned) appendSegmentItem(items[index]);
+      for (let index = 0; index < items.length; index += 1) if (items[index].positioned) appendSegmentItem(items[index]);
+      if (run) { segments.push(run); run = null; }
+    } else {
+      for (let at = 0; at < order.length; at += 1) {
+        const item = items[order[at]];
+        const isLive = (live && live.has(item)) || isCanvasItem(item) || hasBackdrop(item);
+        if (isLive) {
+          if (run) { segments.push(run); run = null; }
+          segments.push({ liveItem: item });
+        } else {
+          if (run && run.group !== item.fixedGroup) { segments.push(run); run = null; }
+          if (!run) run = { items: [], group: item.fixedGroup };
+          run.items.push(item);
+        }
       }
+      if (run) segments.push(run);
     }
-    if (run) segments.push(run);
 
     let layerUsed = false;
     let runBuilds = 0;
