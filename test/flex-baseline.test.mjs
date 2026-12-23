@@ -228,3 +228,71 @@ test("abs-shrink-to-fit #214：box-sizing:content-box 容器同样按内容 min-
   assert.ok(Math.abs(bar.layout.w - 203) < 0.5, "content-box 容器外宽应 191 内容 + 12 chrome = 203，实际 " + bar.layout.w);
   assert.ok(Math.abs(bar.contentLayout.w - 191) < 0.5);
 });
+
+// ---- #217 flex item / shrink-to-fit 固有宽含 text-indent（真实 dist wasm，Chrome 实测口径） ----
+const tiMeasure = (style, text) => {
+  const fs = Number.parseFloat(String((style && style.fontSize) || '20')) || 20;
+  const lh = Number.parseFloat(String((style && style.lineHeight) || '28')) || 28;
+  const str = String(text || '');
+  const w = Array.from(str).reduce((sum, ch) => sum + (ch === ' ' ? fs * 0.5 : fs), 0);
+  return { width: w, height: str ? lh : 0, lineHeight: lh, normalLineHeight: lh, ascent: lh * 0.8, descent: lh * 0.2, trimWidth: w };
+};
+const tiAdvances = (style, text) => {
+  const fs = Number.parseFloat(String((style && style.fontSize) || '20')) || 20;
+  return Array.from(String(text || '')).map((ch) => (ch === ' ' ? fs * 0.5 : fs));
+};
+const runTi = (parentStyle, kidStyle, text, tag = 'div') => {
+  const kid = fcNode(tag, { fontSize: '20px', lineHeight: '28px', ...kidStyle }, [], text);
+  const parent = fcNode('div', { position: 'relative', width: '390px', height: '300px', ...parentStyle }, [kid]);
+  const body = fcNode('body', { margin: '0px', width: '390px', height: '300px' }, [parent]);
+  const resp = fcKernel.layout(buildRequest(body, { width: 390, height: 300 }, { measure: tiMeasure, advances: tiAdvances }));
+  applyBoxes(body, resp);
+  return parent.children[0];
+};
+
+test('text-indent #217：列 flex align-items:center 下 fit-content 固有宽含 text-indent，首行不折行且居中', () => {
+  const colStyle = { display: 'flex', flexDirection: 'column', alignItems: 'center', width: '390px' };
+  const kidStyle = { margin: '0px', fontSize: '31.0592px', lineHeight: '35.72px', textIndent: '5.5907px', fontWeight: '900' };
+  const kid = runTi(colStyle, kidStyle, '你已死亡', 'h1');
+  assert.ok(Math.abs(kid.layout.w - 129.8275) < 0.5, 'fit-content 宽应约 129.83（含 5.59 缩进），实际 ' + kid.layout.w);
+  assert.ok(Math.abs(kid.layout.h - 35.72) < 0.5, '应单行高 35.72 而非两行 71.44，实际 h=' + kid.layout.h);
+  const expectedX = 195 - kid.layout.w / 2;
+  assert.ok(Math.abs(kid.layout.x - expectedX) < 0.6, '居中左缘应 ' + expectedX.toFixed(2) + '，实际 ' + kid.layout.x);
+
+  const plain = runTi(colStyle, { margin: '0px', fontSize: '31.0592px', lineHeight: '35.72px', fontWeight: '900' }, '你已死亡', 'h1');
+  assert.ok(Math.abs(plain.layout.w - 124.2368) < 0.5, '无 text-indent 基线宽仍 124.24，实际 ' + plain.layout.w);
+  assert.ok(Math.abs(plain.layout.h - 35.72) < 0.5, '无 text-indent 仍单行');
+});
+
+test('text-indent #217：abs shrink-to-fit 的 max-content 固有宽加一次 text-indent（px/em），百分比与 hanging 按 0 贡献', () => {
+  const base = { position: 'absolute', left: '0px', fontSize: '20px', lineHeight: '28px' };
+  const px = runTi({ width: '600px' }, { ...base, textIndent: '20px' }, 'hello world');
+  assert.ok(Math.abs(px.layout.w - 230) < 0.5, 'max-content = 210+20 = 230，实际 ' + px.layout.w);
+  assert.ok(Math.abs(px.layout.h - 28) < 0.5, '含缩进后单行不折行，实际 h=' + px.layout.h);
+
+  const em = runTi({ width: '600px' }, { ...base, textIndent: '0.5em' }, 'hello world');
+  assert.ok(Math.abs(em.layout.w - 220) < 0.5, '0.5em=10px 缩进时 max-content = 220，实际 ' + em.layout.w);
+
+  const pct = runTi({ width: '600px' }, { ...base, textIndent: '10%' }, 'hello world');
+  assert.ok(Math.abs(pct.layout.w - 210) < 0.5, '10% 百分比缩进 max-content 仍按字宽 210，实际 ' + pct.layout.w);
+
+  const hanging = runTi({ width: '600px' }, { ...base, textIndent: '20px hanging' }, 'hello world');
+  assert.ok(Math.abs(hanging.layout.w - 210) < 0.5, 'hanging 缩进 Chrome 固有宽贡献为 0，实际 ' + hanging.layout.w);
+});
+
+test('text-indent #217：min-content 固有宽加一次正 text-indent，窄 available 下 shrink-to-fit 按新 min-content 托底', () => {
+  const child = runTi({ width: '60px' }, { position: 'absolute', left: '0px', fontSize: '20px', lineHeight: '28px', textIndent: '20px' }, 'hello world');
+  assert.ok(Math.abs(child.layout.w - 120) < 0.5, '窄 available(60) 下应被含缩进 min-content 120 托底，实际 ' + child.layout.w);
+});
+
+test('text-indent #217：负 text-indent 结果钳制不小于 0，零缩进与显式 width 行为不变', () => {
+  const base = { position: 'absolute', left: '0px', fontSize: '20px', lineHeight: '28px' };
+  const neg = runTi({ width: '600px' }, { ...base, textIndent: '-20px' }, 'hello world');
+  assert.ok(Math.abs(neg.layout.w - 190) < 0.5, 'max-content 210−20=190（available 充足），实际 ' + neg.layout.w);
+
+  const negHuge = runTi({ width: '600px' }, { ...base, textIndent: '-500px' }, 'hello world');
+  assert.ok(Number.isFinite(negHuge.layout.w) && negHuge.layout.w >= 0, '超大负缩进宽度有限且不小于 0，实际 ' + negHuge.layout.w);
+
+  const explicit = runTi({ width: '600px' }, { ...base, width: '100px', textIndent: '20px' }, 'hello world');
+  assert.ok(Math.abs(explicit.layout.w - 100) < 0.01, '显式 width:100 不受 text-indent 影响，实际 ' + explicit.layout.w);
+});

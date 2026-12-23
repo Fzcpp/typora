@@ -274,10 +274,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                     }
                 }
-                return widest.max(0.0);
+                let text_indent = self.intrinsic_text_indent(index, font_size);
+                return if widest > 0.0 { (widest + text_indent).max(0.0) } else { 0.0 };
             }
             if let Some(metrics) = self.nodes.text_metrics(index) {
-                widest = widest.max(metrics.width);
+                let m = metrics.width;
+                widest = widest.max(if m > 0.0 { (m + self.intrinsic_text_indent(index, font_size)).max(0.0) } else { m });
             }
             for kid in self.kids_of(index).iter().copied() {
                 let kid_style = self.style_of(kid);
@@ -294,17 +296,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 没有 inline 文本条目的合成请求才退回 textMetrics 整段宽。
         // 有文本条目时按最长不可断片段逐段算：块容器自身文本与块子盒混排时，
         // textMetrics.width 是全段宽（还含尾随空白），会把 auto_min 抬高成整行宽。
+        let text_indent = self.intrinsic_text_indent(index, font_size);
         if !has_text_entry {
             if let Some(metrics) = self.nodes.text_metrics(index) {
-                widest = widest.max(metrics.width);
+                let m = metrics.width;
+                widest = widest.max(if m > 0.0 { (m + text_indent).max(0.0) } else { m });
             }
         }
-        // 块容器自身文本（与块子盒混排时）也按最长不可断片段参与。
+        // 块容器自身文本（与块子盒混排时）也按最长不可断片段参与（首行片段加一次 text-indent）。
         for entry in entries {
             if let InlineEntry::Text { width, trim_width, text, advances, .. } = entry {
                 let trimmed = trim_width.unwrap_or(*width);
                 if trimmed <= 0.01 { continue; }
-                widest = widest.max(text_min_content_width(*width, *trim_width, text.as_deref(), advances.as_deref(), nowrap, preserve));
+                let seg_min = text_min_content_width(*width, *trim_width, text.as_deref(), advances.as_deref(), nowrap, preserve);
+                widest = widest.max((seg_min + text_indent).max(0.0));
             }
         }
         for kid in self.kids_of(index).iter().copied() {
@@ -459,7 +464,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                     }
                 }
-                return total;
+                let text_indent = self.intrinsic_text_indent(index, font_size);
+                return if total > 0.0 { (total + text_indent).max(0.0) } else { 0.0 };
             }
             for kid in self.kids_of(index).iter().copied() {
                 let kid_style = self.style_of(kid);
@@ -473,16 +479,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     + self.intrinsic_chrome(kid, containing_width, kid_font);
             }
             if total > 0.0 {
-                return total;
+                return (total + self.intrinsic_text_indent(index, font_size)).max(0.0);
             }
         }
         let mut widest = 0.0f32;
         // 块容器自身文本/行内子盒被块级子盒切成若干匿名行内块：max-content 取各段最大宽，
         // 段边界上的首尾空白按 trimWidth 裁掉（.meta span 的 "击杀 " 宽 = 33.125 而非 38.052）。
+        let text_indent = self.intrinsic_text_indent(index, font_size);
         if let Some(mixed) = self.anonymous_inline_max_width(index, containing_width, font_size) {
-            widest = widest.max(mixed);
+            widest = widest.max(if mixed > 0.0 { (mixed + text_indent).max(0.0) } else { mixed });
         } else if let Some(metrics) = self.nodes.text_metrics(index) {
-            widest = widest.max(metrics.width);
+            let m = metrics.width;
+            widest = widest.max(if m > 0.0 { (m + text_indent).max(0.0) } else { m });
         }
         for kid in self.kids_of(index).iter().copied() {
             let kid_style = self.style_of(kid);
@@ -526,6 +534,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
         self.intrinsic_width(index, containing_width, font)
+    }
+
+    /// 固有宽（min/max-content）里首行 text-indent 对行内格式化上下文整行的外宽贡献。
+    /// 以 basis=0 解析：百分比 text-indent 在固有尺寸中按 0 计（Chrome 实测 min/max-content 均不加 % 缩进），
+    /// px/em/rem 正常折算；`hanging` 关键字在 Chrome 固有宽中也贡献 0；`each-line` 剥掉关键字后按长度解析。
+    pub(super) fn intrinsic_text_indent(&self, index: usize, font_size: f32) -> f32 {
+        let style_value = self.style_of(index);
+        let raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("textIndent") } else { self.raw(index, "textIndent") };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "none" || trimmed == "0" || trimmed == "0px" || trimmed.contains("hanging") {
+            return 0.0;
+        }
+        if trimmed.contains("each-line") {
+            let cleaned = trimmed.split_whitespace().filter(|part| *part != "each-line").collect::<Vec<_>>().join(" ");
+            return style::resolved(cleaned.as_str(), 0.0, font_size, 0.0).unwrap_or(0.0);
+        }
+        if let Some(value) = style_value.text_indent_len(0.0, font_size) {
+            return value;
+        }
+        style::resolved(trimmed, 0.0, font_size, 0.0).unwrap_or(0.0)
     }
 
     pub(super) fn intrinsic_chrome(&self, index: usize, cw: f32, font: f32) -> f32 {
