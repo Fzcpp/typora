@@ -449,6 +449,57 @@ export function normalizeRequestViewport(viewport) {
   return { width: source.width, height: source.height, dpr };
 }
 
+// Chromium UA border-box sizes for native appearance inputs. Typed OM computedStyleMap reports
+// CSS width/height as 'auto' on these controls (UA appearance box supplies 13x13 / 129x16).
+const NATIVE_INPUT_UA_BOX = { checkbox: [13, 13], radio: [13, 13], range: [129, 16] };
+
+function inputAxisDefinite(value) {
+  if (value == null) return false;
+  const text = String(value).trim().toLowerCase();
+  return text !== '' && text !== 'auto';
+}
+
+function entryTagOf(node) {
+  return String(node.tagName || node.tag || '').toLowerCase();
+}
+
+function numericPx(value) {
+  const n = Number.parseFloat(String(value == null ? '' : value));
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Pure rule (no browser dependency): native checkbox/radio/range intrinsic sizing for kernel requests.
+ * Kernel box_model treats entry.intrinsic as the CONTENT-box initial size when BOTH CSS width and
+ * height are auto (border box = intrinsic + padding/border chrome). So intrinsic is returned as
+ * UA border-box size minus horizontal/vertical chrome (equals [13,13]/[129,16] when chrome is 0),
+ * and never attached when only one axis is explicit (which would trigger replaced aspect-ratio
+ * back-calculation and distort e.g. width:160px range height to 160*16/129).
+ * When only one axis is auto, returns stylePatch filling ONLY that auto axis with the UA px size
+ * (author CSS width like 160px / 100% / 20px is never overwritten). Both-explicit or non-target input
+ * types return null intrinsic and null patch.
+ */
+export function nativeInputIntrinsicSizing(node, styleOverride = null) {
+  if (!node) return null;
+  const tag = String(node.tagName || node.tag || '').toLowerCase();
+  if (tag !== 'input') return null;
+  const type = String(node.attrs && node.attrs.type != null ? node.attrs.type : 'text').trim().toLowerCase();
+  const ua = NATIVE_INPUT_UA_BOX[type];
+  if (!ua) return null;
+  const style = styleOverride || node.style || {};
+  const wDefinite = inputAxisDefinite(style.width);
+  const hDefinite = inputAxisDefinite(style.height);
+  if (!wDefinite && !hDefinite) {
+    const chromeX = numericPx(style.paddingLeft) + numericPx(style.paddingRight) + numericPx(style.borderLeftWidth) + numericPx(style.borderRightWidth);
+    const chromeY = numericPx(style.paddingTop) + numericPx(style.paddingBottom) + numericPx(style.borderTopWidth) + numericPx(style.borderBottomWidth);
+    return { intrinsic: [Math.max(0, ua[0] - chromeX), Math.max(0, ua[1] - chromeY)], stylePatch: null };
+  }
+  const patch = {};
+  if (!wDefinite) patch.width = ua[0] + 'px';
+  if (!hDefinite) patch.height = ua[1] + 'px';
+  return { intrinsic: null, stylePatch: Object.keys(patch).length ? patch : null };
+}
+
 export function buildRequest(root, viewport, options = {}) {
   viewport = normalizeRequestViewport(viewport);
   const measure = options.measure || (() => null);
@@ -549,7 +600,10 @@ export function buildRequest(root, viewport, options = {}) {
     const nodeTag = String(node.tagName || node.tag || '').toLowerCase();
     const colSpan = spanOfValue(node.colSpan ?? node.attrs?.colspan ?? node.attrs?.colSpan);
     const rowSpan = spanOfValue(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
-    const intrinsic = node.intrinsicSize;
+    const nativeInputEarly = nodeTag === 'input' ? nativeInputIntrinsicSizing(node, rawStyle) : null;
+    const intrinsic = nativeInputEarly && nativeInputEarly.intrinsic
+      ? { width: nativeInputEarly.intrinsic[0], height: nativeInputEarly.intrinsic[1] }
+      : node.intrinsicSize;
     const hasIntrinsic = !!(intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0);
     const svgSigKey = nodeTag === 'svg'
       ? JSON.stringify([
@@ -607,7 +661,8 @@ export function buildRequest(root, viewport, options = {}) {
         ownFontPx: parentFontPx,
       };
     }
-    const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
+    let style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
+    if (nativeInputEarly && nativeInputEarly.stylePatch) style = { ...style, ...nativeInputEarly.stylePatch };
     const firstStyle = rawFirst
       ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx, rootFontPx)
       : null;
@@ -637,7 +692,9 @@ export function buildRequest(root, viewport, options = {}) {
     entry.orderIndex = orderIndex;
     if (transformContainingBlock) entry.transformContainingBlock = true;
     // replaced 元素（canvas 缓冲、img）的固有尺寸：CSS 没给尺寸时它就是内容盒尺寸。
-    if (hasIntrinsic) {
+    if (nativeInputEarly && nativeInputEarly.intrinsic) {
+      entry.intrinsic = nativeInputEarly.intrinsic;
+    } else if (hasIntrinsic) {
       entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
     }
     if (observerSig) entrySigCache.set(nodeKey, observerSig);
@@ -1003,7 +1060,9 @@ export function buildRequest(root, viewport, options = {}) {
       // 样式取值/压缩/first-line 与旧 walk 完全一致（含 localRoot 覆盖与继承字号折算）。
       const rawStyle = styleOf(node) || {};
       const transformContainingBlock = hasTransformContainingBlock(rawStyle, node);
-      const style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
+      const nativeInputBatched = entryTagOf(node) === 'input' ? nativeInputIntrinsicSizing(node, rawStyle) : null;
+      let style = compactStyle(localRoot && node === root ? localRootStyle(rawStyle) : rawStyle, viewport, parentFontPx, rootFontPx);
+      if (nativeInputBatched && nativeInputBatched.stylePatch) style = { ...style, ...nativeInputBatched.stylePatch };
       const rawFirst = firstLineStyleOf ? firstLineStyleOf(node) : (node.firstLineStyle || null);
       const firstStyle = rawFirst
         ? compactStyle(localRoot && node === root ? localRootStyle(rawFirst) : rawFirst, viewport, parentFontPx, rootFontPx)
@@ -1026,9 +1085,13 @@ export function buildRequest(root, viewport, options = {}) {
       entry.rowSpan = spanOf(node.rowSpan ?? node.attrs?.rowspan ?? node.attrs?.rowSpan);
       entry.orderIndex = orderIndex;
       if (transformContainingBlock) entry.transformContainingBlock = true;
-      const intrinsic = node.intrinsicSize;
-      if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
-        entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
+      if (nativeInputBatched && nativeInputBatched.intrinsic) {
+        entry.intrinsic = nativeInputBatched.intrinsic;
+      } else {
+        const intrinsic = node.intrinsicSize;
+        if (intrinsic && Number(intrinsic.width) > 0 && Number(intrinsic.height) > 0) {
+          entry.intrinsic = [Number(intrinsic.width), Number(intrinsic.height)];
+        }
       }
       if (hidden) {
         records.push({ kind: 'emit', entry });

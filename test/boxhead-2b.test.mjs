@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { UINode, rootFontSizeOf, resolvedFontPxOf, setMediaEnvironment, uaStyleFor, layoutStyleOf } from '../compat/src/ui/tree.js';
 import { readFileSync } from 'node:fs';
-import { buildRequest, applyBoxes } from '../src/layout/rust-backend.js';
+import { buildRequest, applyBoxes, nativeInputIntrinsicSizing } from '../src/layout/rust-backend.js';
 import { createWasmKernel } from '../src/layout/wasm-kernel.js';
 import { parseFontShorthand } from '../compat/src/ui/text.js';
 import { parseBorderShorthand } from '../compat/src/css/values.js';
@@ -172,3 +172,72 @@ test('input UA #215：checkbox 默认 13×13、range 默认 129×16，作者 CSS
   assert.ok(Math.abs(rgW100.layout.h - 16) < 0.1 && rgW100.layout.w > 150, 'width:100% range 高仍 16 宽按列宽，实际 ' + JSON.stringify(rgW100.layout));
 });
 
+
+// ---- #215 v2 rework: native input intrinsic size in buildRequest (golden style auto path) ----
+test('input intrinsic v2 #215：纯函数覆盖 13x13/129x16 默认、显式 width 不被覆盖、单轴只补 auto 轴、非目标类型不变', () => {
+  const mk = (type, st = {}, attrs = {}) => ({ tagName: 'input', tag: 'input', attrs: { type, ...attrs }, style: st });
+  const cb = nativeInputIntrinsicSizing(mk('checkbox', { width: 'auto', height: 'auto' }));
+  assert.deepEqual(cb, { intrinsic: [13, 13], stylePatch: null });
+  const rd = nativeInputIntrinsicSizing(mk('radio'));
+  assert.deepEqual(rd, { intrinsic: [13, 13], stylePatch: null });
+  const rg = nativeInputIntrinsicSizing(mk('range', { width: 'auto', height: 'auto' }));
+  assert.deepEqual(rg, { intrinsic: [129, 16], stylePatch: null });
+
+  const rg160 = nativeInputIntrinsicSizing(mk('range', { width: '160px', height: 'auto' }));
+  assert.deepEqual(rg160, { intrinsic: null, stylePatch: { height: '16px' } });
+  const rgPct = nativeInputIntrinsicSizing(mk('range', { width: '100%', height: 'auto' }));
+  assert.equal(rgPct.stylePatch.width, undefined, 'width:100% 不被改写');
+  assert.equal(rgPct.stylePatch.height, '16px');
+
+  const rgH = nativeInputIntrinsicSizing(mk('range', { height: '24px', width: 'auto' }));
+  assert.deepEqual(rgH, { intrinsic: null, stylePatch: { width: '129px' } });
+
+  assert.deepEqual(nativeInputIntrinsicSizing(mk('checkbox', { width: '20px', height: '20px' })), { intrinsic: null, stylePatch: null });
+  assert.equal(nativeInputIntrinsicSizing(mk('text', { width: 'auto', height: 'auto' })), null);
+  assert.equal(nativeInputIntrinsicSizing({ tagName: 'div', style: {} }), null);
+});
+
+test('input intrinsic v2 #215：按 runtime-layout 采样模式（golden 快照 auto 样式 + 默认 node.style 进 buildRequest）出精确 border-box 尺寸', () => {
+  const k = inputUaWasm;
+  const snap = (type, w, h, extra = {}) => {
+    const n = new UINode('input');
+    n.tag = 'input';
+    n.attrs = { type, ...extra };
+    const extraStyle = extra.styleOverride || {};
+    const cleanExtra = { ...extra };
+    delete cleanExtra.styleOverride;
+    Object.assign(n.attrs, cleanExtra);
+    n.style = {
+      display: 'inline-block', position: 'static', boxSizing: 'border-box',
+      width: w, height: h, minWidth: '0px', minHeight: '0px',
+      marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px',
+      paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px',
+      borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px',
+      fontSize: '13.3333px', lineHeight: 'normal', ...extraStyle
+    };
+    return n;
+  };
+  const cb = snap('checkbox', 'auto', 'auto');
+  const rgBare = snap('range', 'auto', 'auto');
+  const rg160 = snap('range', '160px', 'auto');
+  const cb20 = snap('checkbox', '20px', '20px');
+  const rg100 = snap('range', '100%', 'auto');
+  const row = new UINode('div');
+  row.tag = 'div';
+  row.style = { display: 'block', width: '200px', height: '200px', boxSizing: 'border-box', marginLeft: '0px', marginTop: '0px' };
+  for (const n of [cb, rgBare, rg160, cb20, rg100]) row.appendChild(n);
+  const body = new UINode('body');
+  body.tag = 'body';
+  body.style = { display: 'block', width: '390px', height: '844px', boxSizing: 'border-box', marginLeft: '0px', marginTop: '0px' };
+  body.appendChild(row);
+
+  const req = buildRequest(body, { width: 390, height: 844 }, { measure: () => null });
+  applyBoxes(body, k.layout(req));
+  assert.ok(Math.abs(cb.layout.w - 13) < 0.05 && Math.abs(cb.layout.h - 13) < 0.05, '裸 checkbox 采样输出应 13x13，实际 ' + JSON.stringify(cb.layout));
+  assert.ok(Math.abs(rgBare.layout.w - 129) < 0.05 && Math.abs(rgBare.layout.h - 16) < 0.05, '裸 range 采样输出应 129x16，实际 ' + JSON.stringify(rgBare.layout));
+  assert.ok(Math.abs(rg160.layout.w - 160) < 0.05 && Math.abs(rg160.layout.h - 16) < 0.05, 'width:160 range 必须 160x16（不触发比例 19.84），实际 ' + JSON.stringify(rg160.layout));
+  assert.ok(Math.abs(cb20.layout.w - 20) < 0.05 && Math.abs(cb20.layout.h - 20) < 0.05, '作者 20x20 不被覆盖，实际 ' + JSON.stringify(cb20.layout));
+  assert.ok(Math.abs(rg100.layout.w - 200) < 0.5 && Math.abs(rg100.layout.h - 16) < 0.05, 'width:100% 宽度按父内容宽 200 不被改 129，实际 ' + JSON.stringify(rg100.layout));
+  const inputEntries = req.nodes.filter(n => n.tag === 'input');
+  assert.ok(inputEntries.length === 5, '5 个 input entry');
+});
