@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   resolveLogicalDpr, computeResizePlan, bindResolutionWatcher,
+  computeRenderScaleFor, resolveRenderScaleLimits,
 } from '../src/page/boot.js';
 import { viewportBitsOf, f32BitsOf, createTextRegistry } from '../src/layout/text-registry.js';
 import { normalizeRequestViewport, buildRequest } from '../src/layout/rust-backend.js';
@@ -302,4 +303,108 @@ test('⑧ 初始 viewport.dpr 与 setViewport 初始化调用点清单接线核�
   const domSetViewportCalls = bootSource.match(/dom\.setViewport\?\.\(/g) || [];
   assert.equal(domSetViewportCalls.length, 2, 'applyResize 中默认分支与非空分支两处 dom.setViewport?.(');
   assert.match(bootSource, /booted\.dom\.setViewport\?\.\(plan\.setViewportPayload\)/);
+});
+
+// 旧 computeRenderScale 公式原样参考实现（417f46c 及更早版本 1197–1203 行，逐位一致基准）
+function legacyRenderScaleReference({ dpr, width, height, cap = 0 }) {
+  let s = Math.min(2, Math.max(1, dpr));
+  if (cap > 0) s = Math.min(s, cap);
+  while (s > 1 && width * s * (height * s) > 2200000) s *= 0.9;
+  return s;
+}
+
+test('⑨ RSCALE-1 默认未配置 computeRenderScaleFor 与旧公式在所有采样点逐位相等（DPR 1/2/3/3.5、超像素回缩、storage cap 下压）', () => {
+  const viewports = [
+    [390, 844], [414, 896], [375, 667], [430, 932], [768, 1024], [1280, 720], [1920, 1080], [2560, 1440], [3440, 1440],
+  ];
+  const dprs = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4];
+  const caps = [0, undefined, NaN, -1, 1, 1.2, 1.5, 2, 2.5, 3];
+  let checks = 0;
+  for (const dpr of dprs) {
+    for (const [width, height] of viewports) {
+      for (const cap of caps) {
+        const actual = computeRenderScaleFor({ dpr, width, height, ...(cap !== undefined ? { dprCap: cap } : {}) });
+        const expected = legacyRenderScaleReference({ dpr, width, height, cap: cap === undefined ? 0 : cap });
+        assert.ok(Object.is(actual, expected), '逐位不等: dpr=' + dpr + ' w=' + width + ' h=' + height + ' cap=' + cap + ' actual=' + actual + ' expected=' + expected);
+        checks += 1;
+      }
+    }
+    // 显式点检契约点名 DPR=1/2/3/3.5 标准手机尺寸
+    for (const d of [1, 2, 3, 3.5]) {
+      assert.ok(Object.is(computeRenderScaleFor({ dpr: d, width: 390, height: 844 }), legacyRenderScaleReference({ dpr: d, width: 390, height: 844 })));
+    }
+  }
+  assert.ok(checks >= 600);
+  assert.equal(computeRenderScaleFor({ dpr: 1, width: 390, height: 844 }), 1);
+  assert.equal(computeRenderScaleFor({ dpr: 2, width: 390, height: 844 }), 2);
+  assert.equal(computeRenderScaleFor({ dpr: 3, width: 390, height: 844 }), 2);
+  assert.equal(computeRenderScaleFor({ dpr: 3.5, width: 390, height: 844 }), 2);
+  // storage cap 只能往下 Math.min 压：cap=3 不会把 2x 抬高到 3x；cap=1.5 会把 2x 压到 1.5
+  assert.equal(computeRenderScaleFor({ dpr: 3.5, width: 390, height: 844, dprCap: 3 }), 2);
+  assert.equal(computeRenderScaleFor({ dpr: 3.5, width: 390, height: 844, dprCap: 1.5 }), 1.5);
+  // 超像素回缩：大屏 1920x1080 DPR=2 时 2x 像素 8.29M > 2.2M 触发 while 回缩
+  const shrunk = computeRenderScaleFor({ dpr: 2, width: 1920, height: 1080 });
+  assert.ok(shrunk < 2 && shrunk > 0, 'while (s > 1) s *= 0.9 最后一步可能略低于 1，与旧公式一致');
+  assert.ok(1920 * shrunk * (1080 * shrunk) <= 2200000);
+
+  // 源码接线自检：startTypora 解构新增两可选字段、闭包调用纯函数且 resize 路径共用 computeRenderScale
+  assert.match(bootSource, /maxRenderScale,/);
+  assert.match(bootSource, /maxRenderPixels/);
+  assert.match(bootSource, /const limits = resolveRenderScaleLimits\(\{ maxRenderScale, maxRenderPixels \}, globalThis\);/);
+  assert.match(bootSource, /renderScale = computeRenderScale\(\);/);
+});
+
+test('⑩ RSCALE-1 配置 3x/340 万、globalThis 注入、优先级与非法值回退默认 2 / 220 万，测试后全局清理', () => {
+  // 配置 maxRenderScale=3, maxPixels=3400000：DPR=3 且像素不超预算返回 3
+  const s3 = computeRenderScaleFor({ dpr: 3, width: 390, height: 844, maxRenderScale: 3, maxPixels: 3400000 });
+  assert.equal(s3, 3);
+  assert.ok(390 * s3 * (844 * s3) <= 3400000);
+  // 像素超预算正确回缩（与同一公式的参考 while 完全一致）
+  let expected3 = 3;
+  while (expected3 > 1 && 430 * expected3 * (932 * expected3) > 3400000) expected3 *= 0.9;
+  const s3Shrink = computeRenderScaleFor({ dpr: 3, width: 430, height: 932, maxRenderScale: 3, maxPixels: 3400000 });
+  assert.ok(Object.is(s3Shrink, expected3));
+  assert.ok(s3Shrink < 3 && s3Shrink > 1);
+  // 同时 storage cap 仍可把配置的 3x 往下压回 2x
+  assert.equal(computeRenderScaleFor({ dpr: 3, width: 390, height: 844, maxRenderScale: 3, maxPixels: 3400000, dprCap: 2 }), 2);
+
+  // resolveRenderScaleLimits：纯函数优先级 options > globalThis > 默认
+  const env3 = { __typoraRenderScaleMax: 2.5, __typoraRenderMaxPixels: 3000000 };
+  assert.deepEqual(resolveRenderScaleLimits({ maxRenderScale: 3, maxRenderPixels: 3400000 }, env3), { maxRenderScale: 3, maxPixels: 3400000 });
+  assert.deepEqual(resolveRenderScaleLimits({}, env3), { maxRenderScale: 2.5, maxPixels: 3000000 });
+  assert.deepEqual(resolveRenderScaleLimits({}, {}), { maxRenderScale: 2, maxPixels: 2200000 });
+  // 合法区间边界：maxRenderScale ∈ (1,4]；maxPixels ≥ 500000
+  assert.equal(resolveRenderScaleLimits({ maxRenderScale: 4 }, {}).maxRenderScale, 4);
+  assert.equal(resolveRenderScaleLimits({ maxRenderScale: 1 }, {}).maxRenderScale, 2);
+  assert.equal(resolveRenderScaleLimits({ maxRenderPixels: 500000 }, {}).maxPixels, 500000);
+  assert.equal(resolveRenderScaleLimits({ maxRenderPixels: 499999 }, {}).maxPixels, 2200000);
+
+  // 真实 globalThis 注入与非法值回退（覆盖契约点名 NaN/0/负数/99/Infinity），finally 完整恢复
+  const keys = ['__typoraRenderScaleMax', '__typoraRenderMaxPixels'];
+  const saved = keys.map((k) => ({ has: Object.prototype.hasOwnProperty.call(globalThis, k), val: globalThis[k] }));
+  try {
+    globalThis.__typoraRenderScaleMax = 2.5;
+    globalThis.__typoraRenderMaxPixels = 2800000;
+    assert.deepEqual(resolveRenderScaleLimits({}, globalThis), { maxRenderScale: 2.5, maxPixels: 2800000 });
+    assert.equal(computeRenderScaleFor({ dpr: 3, width: 390, height: 844, ...resolveRenderScaleLimits({}, globalThis) }), 2.5);
+
+    for (const bad of [NaN, Infinity, -Infinity, 0, -1, -5, 99, 4.01, 1, '3']) {
+      globalThis.__typoraRenderScaleMax = bad;
+      assert.equal(resolveRenderScaleLimits({}, globalThis).maxRenderScale, 2, '非法 maxRenderScale 应回退默认 2: ' + String(bad));
+      // options 合法时优先于非法 globalThis；options 非法时忽略非法 globalThis 回默认
+      assert.equal(resolveRenderScaleLimits({ maxRenderScale: 3 }, globalThis).maxRenderScale, 3);
+    }
+    for (const badPx of [NaN, Infinity, 0, -100, 499999]) {
+      globalThis.__typoraRenderMaxPixels = badPx;
+      assert.equal(resolveRenderScaleLimits({}, globalThis).maxPixels, 2200000, '非法 maxPixels 应回退默认 2200000: ' + String(badPx));
+    }
+    globalThis.__typoraRenderScaleMax = 2.5;
+    assert.equal(resolveRenderScaleLimits({ maxRenderScale: 99 }, globalThis).maxRenderScale, 2.5, 'options 非法但 globalThis 合法时采纳 globalThis');
+  } finally {
+    keys.forEach((k, i) => {
+      if (saved[i].has) globalThis[k] = saved[i].val; else delete globalThis[k];
+    });
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, '__typoraRenderScaleMax'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, '__typoraRenderMaxPixels'), false);
 });
