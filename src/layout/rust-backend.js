@@ -754,7 +754,8 @@ export function buildRequest(root, viewport, options = {}) {
         if (child.pseudo) {
           const pseudoPath = path + '::' + child.pseudo;
           const pseudoKey = stableKeys ? keyForNode(child, pseudoPath) : pseudoPath;
-          if (trackChildPaths) childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
+          const childOrd = elementOrder++;
+          if (trackChildPaths) childPaths.set(child, [pseudoPath, childOrd, pseudoKey]);
           inline.push({ type: 'element', path: pseudoKey });
           continue;
         }
@@ -762,7 +763,8 @@ export function buildRequest(root, viewport, options = {}) {
         counters.set(tag, index);
         const childPath = path + '/' + tag + '[' + index + ']';
         const childKey = stableKeys ? keyForNode(child, childPath) : childPath;
-        if (trackChildPaths) childPaths.set(child, [childPath, elementOrder++, childKey]);
+        const childOrd = elementOrder++;
+        if (trackChildPaths) childPaths.set(child, [childPath, childOrd, childKey]);
         inline.push({ type: 'element', path: childKey });
       }
       entry.text = texts.join('');
@@ -930,7 +932,8 @@ export function buildRequest(root, viewport, options = {}) {
       if (child.pseudo) {
         const pseudoPath = path + '::' + child.pseudo;
         const pseudoKey = stableKeys ? keyForNode(child, pseudoPath) : pseudoPath;
-        if (trackChildPaths) childPaths.set(child, [pseudoPath, elementOrder++, pseudoKey]);
+        const childOrd = elementOrder++;
+        if (trackChildPaths) childPaths.set(child, [pseudoPath, childOrd, pseudoKey]);
         inline.push({ type: 'element', path: pseudoKey });
         continue;
       }
@@ -938,7 +941,8 @@ export function buildRequest(root, viewport, options = {}) {
       counters.set(tag, index);
       const childPath = path + '/' + tag + '[' + index + ']';
       const childKey = stableKeys ? keyForNode(child, childPath) : childPath;
-      if (trackChildPaths) childPaths.set(child, [childPath, elementOrder++, childKey]);
+      const childOrd = elementOrder++;
+      if (trackChildPaths) childPaths.set(child, [childPath, childOrd, childKey]);
       inline.push({ type: 'element', path: childKey });
     }
     entry.text = texts.join('');

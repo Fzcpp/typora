@@ -84,27 +84,6 @@ function computeStyleCompactKeyOf(style) {
   }
   keys.sort();
   const n = keys.length;
-  const prepFast = globalThis.__typoraDisableLayoutPrepFastpath !== true;
-  if (prepFast) {
-    // P-ENTRY：encoded 恒为 string，直接拼序列化后的 pair 片段，避免分配 n 个二元子数组。
-    // '[' + JSON.stringify(key) + ',' + JSON.stringify(encoded) + ']' 与 JSON.stringify([key, encoded]) 逐字符相同。
-    const segs = new Array(n);
-    for (let i = 0; i < n; i += 1) {
-      const key = keys[i];
-      const value = source[key];
-      let encoded;
-      if (value === null) encoded = "null";
-      else if (typeof value === "string") encoded = "s:" + value;
-      else if (typeof value === "number") {
-        encoded = "n:" + (Number.isFinite(value) ? String(Object.is(value, -0) ? 0 : Math.fround(value)) : "null");
-      } else if (typeof value === "boolean") encoded = "b:" + (value ? "1" : "0");
-      else {
-        try { encoded = "j:" + JSON.stringify(value); } catch { encoded = "o:" + String(value); }
-      }
-      segs[i] = '[' + JSON.stringify(key) + ',' + JSON.stringify(encoded) + ']';
-    }
-    return '[' + segs.join(',') + ']';
-  }
   const parts = new Array(n);
   for (let i = 0; i < n; i += 1) {
     const key = keys[i];

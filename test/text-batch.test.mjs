@@ -1779,40 +1779,8 @@ afterEach(() => {
   delete globalThis.__typoraDisableLayoutPrepFastpath;
 });
 
-test('P-ENTRY-2 styleCompactKeyOf 快路径与 OFF 原路径在 6000+ 对抗样式对象上逐字符全等', () => {
-  let seed = 0xC0FFEE11;
-  const rnd = () => { seed = (seed + 0x6D2B79F5) >>> 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-  const keys = ['color', 'a"b', 'c\\d', 'emoji😀', '独\uD800', '\u2028\u2029', '控制\n\t\r\u0000', 'z-index', '0', ''];
-  const vals = [
-    null, undefined, true, false, 0, -0, 1.23456789, -42, NaN, Infinity, -Infinity,
-    '', 'plain', 'a"b\\c\n😀', '1:2,3', [1, 'x', null], { a: 1, b: 'q"uote' }, [], 10n,
-  ];
-  const explicit = [
-    { color: 'red', width: undefined }, { 'a"b': 'c\\d', '': 'emoji😀\uD800' },
-    { n: -0 }, { n: 0 }, { n: NaN }, { n: Infinity }, { a: undefined, b: null }, {}, null, undefined, 123, 'abc',
-  ];
-  for (const obj of explicit) {
-    assert.equal(withPrepFast(true, () => styleCompactKeyOf(obj)), withPrepFast(undefined, () => styleCompactKeyOf(obj)));
-  }
-  let checked = 0;
-  for (let i = 0; i < 6000; i += 1) {
-    const o = {};
-    const count = Math.floor(rnd() * 8);
-    for (let j = 0; j < count; j += 1) {
-      const k = keys[Math.floor(rnd() * keys.length)] + (rnd() < 0.2 ? String(i % 13) : '');
-      const v = vals[Math.floor(rnd() * vals.length)];
-      o[k] = v;
-    }
-    if (i % 97 === 0) o.cyclic = o; // JSON.stringify 抛循环引用异常 → catch String 分支
-    const offKey = withPrepFast(true, () => styleCompactKeyOf(o));
-    const onKey = withPrepFast(undefined, () => styleCompactKeyOf(o));
-    assert.equal(onKey, offKey, 'styleCompactKeyOf 逐字节不等 i=' + i);
-    checked += 1;
-  }
-  assert.ok(checked >= 5000);
-});
-
-test('P-ENTRY-1 text-batch sid 短键去重 ON/OFF 分组/顺序/entry.key/needs 合并与 finalize metrics 全等（含同 styleKey 不同 fontKey）', () => {
+test('P-ENTRY-1 text-batch sid 短键去重 ON/OFF 与原始 dedupeKey 参考模型严格等价（含同 styleKey 不同 fontKey / metaCache 开关两态）', () => {
+  const kp = (v) => String(v).length + ':' + String(v);
   const makeRun = () => {
     const makeStyle = (size, tag, hue) => {
       const s = { ...FAKE_TEXT_BASE_STYLE, fontSize: size + 'px', color: 'rgb(' + hue + ', 20, 30)' };
@@ -1820,9 +1788,9 @@ test('P-ENTRY-1 text-batch sid 短键去重 ON/OFF 分组/顺序/entry.key/needs
       return s;
     };
     const styles = [];
-    for (let i = 0; i < 12; i += 1) {
+    for (let i = 0; i < 16; i += 1) {
       styles.push(makeStyle(12 + (i % 4), 'f' + (i % 3), i % 5));
-      styles.push(makeStyle(12 + (i % 4), 'f_alt' + (i % 2), i % 5)); // 同 styleKey、不同 fontKey 边界
+      styles.push(makeStyle(12 + (i % 4), 'f_alt' + (i % 2), i % 5));
     }
     const byReq = new Map();
     const measureMock = {
@@ -1838,47 +1806,74 @@ test('P-ENTRY-1 text-batch sid 短键去重 ON/OFF 分组/顺序/entry.key/needs
     };
     const scheduler = createTextBatchScheduler({ measure: measureMock, prepareStyle: (s) => s || {} });
     const batch = scheduler.createBatch();
-    const canonical = [];
     const returned = [];
     const texts = ['AB', 'A', '', '1:2', '2:1', '😀', 'x:y'];
-    for (let i = 0; i < 500; i += 1) {
+    const seqParams = [];
+    for (let i = 0; i < 800; i += 1) {
       const st = styles[(i * 7 + (i >> 3)) % styles.length];
       const text = texts[(i * 3) % texts.length];
       const opts = i % 6 === 0 ? { sample: 'Hg' } : i % 6 === 1 ? { styleProbe: true } : i % 6 === 2 ? { lineHeight: 22 } : null;
       const kind = ['both', 'metrics', 'advances'][i % 3];
-      const entry = batch.request(st, text, null, opts, kind);
-      canonical.push(entry);
-      returned.push(entry);
+      seqParams.push([st, text, opts, kind]);
+      returned.push(batch.request(st, text, null, opts, kind));
     }
     const summary = batch.finalize();
-    const uniqueCanonical = canonical.filter((e, idx) => canonical.indexOf(e) === idx);
+    // 唯一 canonical entry 按首次出现顺序排列（Set 保持插入序），返回引用映射到密集 canonical 下标
+    const canonical = [...new Set(returned)];
+    const actualSeq = returned.map((e) => canonical.indexOf(e));
+    // 独立原始 dedupeKey 公式参考 Map：以原公式拼出的字符串键为键模拟合并
+    const refSeq = [];
+    const refIdxByKey = new Map();
+    for (const [st, text, opts, kind] of seqParams) {
+      void kind;
+      const fontKey = 'sig:' + (st.fontTag || 'none') + ':' + st.fontSize;
+      const refKey = kp(fontKey) + kp(styleCompactKeyOf(st)) + kp(text) + kp(opts && opts.sample != null ? opts.sample : '') + kp(opts && opts.styleProbe === true ? '1' : '0') + kp(opts && opts.lineHeight != null ? opts.lineHeight : '');
+      if (!refIdxByKey.has(refKey)) refIdxByKey.set(refKey, refIdxByKey.size);
+      refSeq.push(refIdxByKey.get(refKey));
+    }
+    assert.deepStrictEqual(actualSeq, refSeq, '实际去重分组序列与原始 dedupeKey 参考模型完全相等');
     return {
       summary,
-      returnedMap: returned.map((e) => canonical.indexOf(e)),
-      canonical: uniqueCanonical.map((e) => ({
+      returnedMap: actualSeq,
+      canonical: canonical.map((e) => ({
         key: e.key, requestId: e.requestId, text: e.text, needsMetrics: e.needsMetrics, needsAdvances: e.needsAdvances,
         options: e.options, result: e.result
       }))
     };
   };
-  const offRes = withPrepFast(true, makeRun);
-  const onRes = withPrepFast(undefined, makeRun);
-  assert.deepStrictEqual(onRes.summary, offRes.summary);
-  assert.deepStrictEqual(onRes.returnedMap, offRes.returnedMap, '去重合并分组与顺序完全一致');
-  assert.deepStrictEqual(onRes.canonical, offRes.canonical, 'entry 全字段（含 entry.key 与 finalize result）完全一致');
-  assert.ok(onRes.canonical.length > 0 && onRes.canonical.length < 500, '确有去重合并发生');
+  const results = [];
+  const hadMetaFlag = Object.prototype.hasOwnProperty.call(globalThis, '__typoraDisableTextBatchMetaCache');
+  const prevMetaFlag = globalThis.__typoraDisableTextBatchMetaCache;
+  try {
+    for (const disableMetaCache of [false, true]) {
+      if (disableMetaCache) globalThis.__typoraDisableTextBatchMetaCache = true;
+      else delete globalThis.__typoraDisableTextBatchMetaCache;
+      results.push(withPrepFast(true, makeRun));
+      results.push(withPrepFast(undefined, makeRun));
+    }
+  } finally {
+    if (hadMetaFlag) globalThis.__typoraDisableTextBatchMetaCache = prevMetaFlag; else delete globalThis.__typoraDisableTextBatchMetaCache;
+  }
+  for (const r of results.slice(1)) assert.deepStrictEqual(r, results[0], 'ON/OFF 与 metaCache 开关组合下结果全等');
+  assert.ok(results[0].canonical.length > 0 && results[0].canonical.length < 800);
 });
 
-test('P-ENTRY-4 shallowRequest 跳过 childPaths 后 deferBatch 与非 defer 两分支 entry 全字段一致', () => {
+test('P-ENTRY-4 shallowRequest 跳过 childPaths 后 deferBatch/非 defer 与 stableKeys 各组合 entry 全字段一致', () => {
   const measureFn = (style, text) => {
     const t = String(text == null ? '' : text);
     return { width: t.length * 6 + (parseFloat(style && style.fontSize) || 16), ascent: 10, descent: 3, strutAscent: 11, spaceWidth: 4, chWidth: 7 };
   };
   const advancesFn = (style, text) => Array.from(String(text || '')).map((c) => c.charCodeAt(0));
-  const makeTree = () => {
-    const p1 = el('span', { fontSize: '12px' }, [textNode('a"1'), el('b', { fontSize: '14px' }, [textNode('x')])]);
-    const p2 = el('span', { fontSize: '13px' }, [textNode('  ')]);
-    return el('div', { width: '200px', fontSize: '16px' }, [p1, textNode('hello'), p2]);
+  const makeTree = (stableKeys) => {
+    let idSeq = 100;
+    const mkEl = (tag, style, children = []) => {
+      const n = el(tag, style, children);
+      if (stableKeys) { n._nodeId = idSeq; n.id = 'id' + (idSeq++); }
+      return n;
+    };
+    const p1 = mkEl('span', { fontSize: '12px' }, [textNode('a"1'), mkEl('b', { fontSize: '14px' }, [textNode('x')])]);
+    const p2 = mkEl('span', { fontSize: '13px' }, [textNode('  '), textNode('z')]);
+    return mkEl('div', { width: '200px', fontSize: '16px' }, [p1, textNode('hello'), p2]);
   };
   const makeBatchMeasure = () => {
     const byReq = new Map();
@@ -1896,32 +1891,35 @@ test('P-ENTRY-4 shallowRequest 跳过 childPaths 后 deferBatch 与非 defer 两
       })
     };
   };
-  for (const defer of [false, true]) {
-    for (const shallow of [true, false]) {
-      const runOnce = () => {
-        const root = makeTree();
-        const scheduler = createTextBatchScheduler({ measure: makeBatchMeasure(), prepareStyle: (s) => s || {} });
-        const batch = defer ? scheduler.createBatch() : null;
-        const opts = {
-          styleOf: (n) => n.style || {},
-          measure: measureFn,
-          advances: advancesFn,
-          shallow,
-          ...(defer ? { deferMeasures: true, textBatch: batch } : {})
+  for (const stableKeys of [false, true]) {
+    for (const defer of [false, true]) {
+      for (const shallow of [true, false]) {
+        const runOnce = () => {
+          const root = makeTree(stableKeys);
+          const scheduler = createTextBatchScheduler({ measure: makeBatchMeasure(), prepareStyle: (s) => s || {} });
+          const batch = defer ? scheduler.createBatch() : null;
+          const opts = {
+            styleOf: (n) => n.style || {},
+            measure: measureFn,
+            advances: advancesFn,
+            shallow,
+            stableKeys,
+            ...(defer ? { deferMeasures: true, textBatch: batch } : {})
+          };
+          const res = buildRequest(root, VP, opts);
+          if (batch) batch.finalize();
+          return JSON.parse(JSON.stringify(res));
         };
-        const res = buildRequest(root, VP, opts);
-        if (batch) batch.finalize();
-        return JSON.parse(JSON.stringify(res));
-      };
-      const offOut = withPrepFast(true, runOnce);
-      const onOut = withPrepFast(undefined, runOnce);
-      assert.deepStrictEqual(onOut, offOut, 'shallow=' + shallow + ' defer=' + defer + ' buildRequest 输出全等');
-      assert.ok(onOut.nodes.length >= (shallow ? 1 : 3));
+        const offOut = withPrepFast(true, runOnce);
+        const onOut = withPrepFast(undefined, runOnce);
+        assert.deepStrictEqual(onOut, offOut, 'stableKeys=' + stableKeys + ' shallow=' + shallow + ' defer=' + defer + ' buildRequest 输出全等');
+        assert.ok(onOut.nodes.length >= (shallow ? 1 : 3));
+      }
     }
   }
 });
 
-test('P-ENTRY-3 removeDetachedLiveEntries 单遍删除与串行基线剩余 live/sigCache 键集一致（含 sigCache=null 与重叠根）', () => {
+test('P-ENTRY-3 removeDetachedLiveEntries 单遍删除与串行基线剩余 live/sigCache 键集一致（含重叠根、sigCache=null 与 500 节点压力）', () => {
   const makeNode = (parentElement = null) => ({ parentElement });
   const rootNode = makeNode(null);
   const d1 = makeNode(rootNode), d2 = makeNode(rootNode), d3 = makeNode(rootNode);
@@ -1946,5 +1944,32 @@ test('P-ENTRY-3 removeDetachedLiveEntries 单遍删除与串行基线剩余 live
     const noSig = buildMaps().live;
     removeDetachedLiveEntries(noSig, null, roots);
     assert.deepStrictEqual([...noSig.keys()].sort(), [...off.live.keys()].sort());
+  }
+  // 500 节点随机多子树压力对拍
+  let s = 0x12345678;
+  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  for (let trial = 0; trial < 20; trial += 1) {
+    const base = makeNode(null);
+    const tops = Array.from({ length: 25 }, () => makeNode(base));
+    const nodes = [base];
+    for (let i = 0; i < 500; i += 1) {
+      const p = nodes[Math.floor(rnd() * Math.min(nodes.length, 26))];
+      const n = makeNode(p);
+      nodes.push(n);
+    }
+    const roots = tops.filter(() => rnd() < 0.3);
+    const refLive = new Map(nodes.map((n, i) => ['k' + i, n]));
+    const refSig = new Map(nodes.map((n, i) => ['k' + i, 'v' + i]));
+    for (const r of roots) {
+      for (const [k, n] of [...refLive.entries()]) {
+        let c = n; while (c && c !== r) c = c.parentElement || null;
+        if (c === r) { refLive.delete(k); refSig.delete(k); }
+      }
+    }
+    const live = new Map(nodes.map((n, i) => ['k' + i, n]));
+    const sig = new Map(nodes.map((n, i) => ['k' + i, 'v' + i]));
+    withPrepFast(undefined, () => removeDetachedLiveEntries(live, sig, roots));
+    assert.deepStrictEqual([...live.keys()], [...refLive.keys()], 'trial ' + trial + ' live 键集与顺序全等');
+    assert.deepStrictEqual([...sig.keys()], [...refSig.keys()], 'trial ' + trial + ' sigCache 键集与顺序全等');
   }
 });
