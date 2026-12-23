@@ -1,8 +1,12 @@
-// conformance case: abs-left50-margin-auto-coord (#216 预留, pending)
-// 判定口径：golden layout（剥 transform 的内部盒）与 runtime node.layout 同层比对；
-// case.js 以 elementFromPoint(视觉中心) 断言命中是同一内部坐标错位的用户可见面（原版命中按钮本身）。
-// 真值（390 真实页）：bottombar 视觉 x=6、layout.x=6；按钮视觉 [196,704.81,179,51.19] 且中心点命中按钮。
-// Typora 错版：layout.x 比视觉大 +189（底栏 195 vs 6、按钮 385 vs 196），elementFromPoint 落左侧 sp-box 子元素。
+// conformance case: abs-left50-margin-auto-coord (#216 预留, pending, 补牙版)
+// 判定口径：node.layout 是规范预变换布局坐标（与 Chrome 未变换 left 一致，不要求等于视觉 x）；
+// 错的是 compat 命中测试用未变换 layout 兜底产生幽灵命中盒（PR #256 前）。
+// 几何 1:1 对齐 #256 单测 (compat/test/hit-test-visual.test.js makeCenteredBottomBarRoot)：
+// hud(390x844,none) > bottombar(layout x195 w378 → 视觉 x6, PE auto, z3, translateX-50%)
+//   > sp-box(layout 204,723.8,175x51.2, relative) > b.roll(layout 272.074,744.8,38.852x25.2)
+//   + button.summon(layout 385,723.8,179x51.2, static) 视觉盒 [196,723.8,179,51.2]、视觉中心 (285.5,749.4)。
+// 旧布局盒：roll [272..311]、btn [385..564]；视觉中心点落在 roll 旧盒范围而属 btn 视觉区——
+// 修前 hitTest 用 layout 兜底命中 roll（红），修后按视觉盒命中 btn（绿）。
 globalThis.__case = 'abs-left50-margin-auto-coord';
 (function run() {
   const cells = document.getElementById('cells');
@@ -10,14 +14,15 @@ globalThis.__case = 'abs-left50-margin-auto-coord';
   function paint(checks) { cells.innerHTML=''; for (const [name,pass] of checks) { const el=document.createElement('div'); el.className='cell '+(pass?'ok':'bad'); el.title=name; cells.appendChild(el); } }
   const bar = document.getElementById('bottombar');
   const btn = document.getElementById('summon');
-  if (!bar || !btn) { paint([['has-bar', false]]); return; }
+  const roll = document.getElementById('roll');
+  if (!bar || !btn || !roll) { paint([['has-nodes', false]]); return; }
   const br = btn.getBoundingClientRect();
   const cx = br.x + br.width / 2, cy = br.y + br.height / 2;
-  let hitOk = false;
-  try { const hit = document.elementFromPoint(cx, cy); hitOk = !!hit && (hit === btn || btn.contains(hit)); } catch (e) { hitOk = false; }
-  const barW = bar.getBoundingClientRect().width;
+  function hitIs(el, x, y) { try { const h = document.elementFromPoint(x, y); return !!h && (h === el || el.contains(h)); } catch (e) { return false; } }
+  function hitNot(el, x, y) { try { const h = document.elementFromPoint(x, y); return !(h === el || el.contains(h)); } catch (e) { return false; } }
   paint([
-    ['hit-center', hitOk],
-    ['bar-width-fit', barW > 300 && barW <= 380]
+    ['hit-center', hitIs(btn, cx, cy)],
+    ['ghost-roll-reject', hitNot(roll, cx, cy)],
+    ['bar-width-fit', bar.getBoundingClientRect().width > 300 && bar.getBoundingClientRect().width <= 380]
   ]);
 })();
