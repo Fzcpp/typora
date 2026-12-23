@@ -696,3 +696,537 @@ test("B5a 开关 on 脏缓存对抗矩阵：全量 collect 与缓存复用后修
     clearB5aFlags();
   }
 });
+
+// ---- R-IMG：图片 ready 按版本快照局部失效段纹理（__typoraEnableImageAwareRunInvalidation） ----
+const clearRImgFlags = (previousImage) => {
+  clearB5aFlags();
+  delete globalThis.__typoraEnableImageAwareRunInvalidation;
+  delete globalThis.__typoraDisableImageAwareRunInvalidation;
+  delete globalThis.__typoraImageAwareRunProbe;
+  if (previousImage === undefined) delete globalThis.Image;
+  else globalThis.Image = previousImage;
+};
+
+const installRImgFakeImages = () => {
+  const instances = [];
+  globalThis.Image = class FakeImage {
+    constructor() {
+      this.complete = false; this.naturalWidth = 0; this.naturalHeight = 0;
+      this.onload = null; this.onerror = null; this.__tint = null; this._src = "";
+      instances.push(this);
+    }
+    set src(v) { this._src = String(v); }
+    get src() { return this._src; }
+  };
+  return {
+    instances,
+    find(srcPart) {
+      const found = instances.find((im) => im.src.includes(srcPart));
+      assert.ok(found, "已为图片创建 Image 实例: " + srcPart);
+      return found;
+    },
+    load(srcPart, tint = [0.95, 0.25, 0.35]) {
+      const im = this.find(srcPart);
+      im.complete = true; im.naturalWidth = 64; im.naturalHeight = 64;
+      im.__tint = tint;
+      if (im.onload) im.onload();
+      return im;
+    }
+  };
+};
+
+function makeRImgDom({ aImgSrcs = ["icon-a1.png"], cImgSrcs = [] } = {}) {
+  const W = 200, H = 200;
+  const base = (extra = {}) => ({
+    display: "block", position: "static", color: "rgb(230, 230, 230)", opacity: "1",
+    overflow: "visible", backgroundColor: "rgba(0, 0, 0, 0)", ...extra
+  });
+  const mkEl = (tag, style, box, text = "") => {
+    const el = {
+      nodeType: 1, tagName: tag, className: "", attrs: {}, _computed: style, style: {},
+      layout: { x: box[0], y: box[1], w: box[2], h: box[3] },
+      childNodes: [], _children: [], dirty: { layout: false, paint: false }
+    };
+    if (text) {
+      el.textContent = text;
+      const t = { nodeType: 3, textContent: text, nodeValue: text, parentElement: el };
+      el.childNodes.push(t);
+      el.lines = [{ start: 0, end: text.length, text, x: box[0] + 2, baseline: box[1] + 11, width: text.length * 6 }];
+    }
+    return el;
+  };
+  const setKids = (parent, kids) => {
+    parent._children = kids.slice();
+    parent.childNodes = kids.slice();
+    for (const k of kids) k.parentElement = parent;
+  };
+  const mkImg = (src, x, y) => {
+    const el = mkEl("IMG", base({ backgroundColor: "rgba(0,0,0,0)" }), [x, y, 32, 32]);
+    el.attrs.src = src;
+    return el;
+  };
+
+  const root = mkEl("BODY", base({ overflow: "hidden", backgroundColor: "rgb(12, 14, 16)" }), [0, 0, W, H]);
+  const secA = mkEl("DIV", base({ backgroundColor: "rgb(30, 40, 50)" }), [6, 6, 188, 66]);
+  const aKids = [];
+  for (let i = 0; i < 4; i += 1) {
+    aKids.push(mkEl("DIV", base({ backgroundColor: "rgb(" + (60 + i * 20) + ", 90, 120)" }), [10 + i * 24, 12, 20, 24], "A" + i));
+  }
+  const aImgs = aImgSrcs.map((src, i) => mkImg(src, 112 + i * 38, 12));
+  setKids(secA, [...aKids, ...aImgs]);
+
+  const live1 = mkEl("CANVAS", base(), [6, 76, 20, 10]);
+  live1.attrs.canvasRef = { width: 20, height: 10, __drawVersion: () => 1 };
+
+  const secB = mkEl("DIV", base({ backgroundColor: "rgb(28, 34, 44)" }), [6, 90, 188, 40]);
+  const bKids = [];
+  for (let i = 0; i < 5; i += 1) {
+    bKids.push(mkEl("DIV", base({ backgroundColor: "rgb(90, " + (50 + i * 25) + ", 70)" }), [10 + i * 35, 96, 30, 26], "B" + i));
+  }
+  setKids(secB, bKids);
+
+  const topKids = [secA, live1, secB];
+  let secC = null, cImgs = [], cKids = [], live2 = null;
+  if (cImgSrcs.length) {
+    live2 = mkEl("CANVAS", base(), [6, 134, 20, 10]);
+    live2.attrs.canvasRef = { width: 20, height: 10, __drawVersion: () => 1 };
+    secC = mkEl("DIV", base({ backgroundColor: "rgb(44, 30, 40)" }), [6, 148, 188, 44]);
+    cKids = [];
+    for (let i = 0; i < 4; i += 1) {
+      cKids.push(mkEl("DIV", base({ backgroundColor: "rgb(120, 80, " + (60 + i * 25) + ")" }), [10 + i * 24, 154, 20, 26], "C" + i));
+    }
+    cImgs = cImgSrcs.map((src, i) => mkImg(src, 112 + i * 38, 152));
+    setKids(secC, [...cKids, ...cImgs]);
+    topKids.push(live2, secC);
+  }
+  setKids(root, topKids);
+  return { root, secA, secB, secC, aKids, bKids, cKids, aImgs, cImgs, live1, live2, imgA: aImgs[0], imgA2: aImgs[1] || null, imgC: cImgs[0] || null };
+}
+
+const RIMG_BG = "rgb(12, 14, 16)";
+const makeRImgPainter = (dom, renderer, onImageReady) => createScenePainter({
+  renderer, viewport: { width: 200, height: 200 },
+  renderStyleOf: (node) => node._computed || {},
+  transformOrigin: () => ({ x: 0, y: 0 }),
+  transformMatrix: () => null,
+  onImageReady
+});
+const countIn = (arr, value) => arr.reduce((n, v) => n + (v === value ? 1 : 0), 0);
+
+test("R-IMG 开关约定：默认 off、Enable=false 与 Disable=true 完全一致（redrawUi 全清、不写探针）", () => {
+  const previousImage = globalThis.Image;
+  const runSequence = () => {
+    const images = installRImgFakeImages();
+    const dom = makeRImgDom();
+    const renderer = createRasterRenderer(200, 200);
+    let readyCount = 0;
+    const painter = makeRImgPainter(dom, renderer, () => { readyCount += 1; });
+    const r1 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: true });
+    const r2 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: true });
+    images.load("icon-a1.png");
+    const r3 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: true });
+    const r4 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    return {
+      builds: [r1.runBuilds, r2.runBuilds, r3.runBuilds, r4.runBuilds],
+      layers: renderer.calls.layers.slice(),
+      deleted: renderer.calls.deleted.slice(),
+      captures: renderer.calls.capture,
+      readyCount,
+      probe: globalThis.__typoraImageAwareRunProbe || null
+    };
+  };
+  try {
+    const baseline = runSequence();
+    assert.deepEqual(baseline.builds, [2, 2, 2, 0], "off 时 redrawUi:true 全清重建两段，redrawUi:false 全命中");
+    assert.equal(baseline.readyCount, 1);
+    assert.equal(baseline.probe, null, "off 时不写 R-IMG 探针");
+
+    globalThis.__typoraEnableImageAwareRunInvalidation = false;
+    assert.deepEqual(runSequence(), baseline, "Enable=false 与默认 off 一致");
+
+    globalThis.__typoraEnableImageAwareRunInvalidation = true;
+    globalThis.__typoraDisableImageAwareRunInvalidation = true;
+    assert.deepEqual(runSequence(), baseline, "Disable=true 优先于 Enable=true，完全恢复基线路径");
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
+
+test("R-IMG 开关 on：redrawUi:false 下仅含图段 A 重画新图，无图底栏段 B 纹理保留，稳态零扫描收敛", () => {
+  const previousImage = globalThis.Image;
+  globalThis.__typoraEnableImageAwareRunInvalidation = true;
+  globalThis.__typoraImageAwareRunProbe = { scans: 0, droppedSegments: 0 };
+  try {
+    const images = installRImgFakeImages();
+    const dom = makeRImgDom();
+    const renderer = createRasterRenderer(200, 200);
+    let readyArgs = -1;
+    const painter = makeRImgPainter(dom, renderer, (...args) => { readyArgs = args.length; });
+
+    const r1 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r1.runBuilds, 2, "首帧建立 A、B 两个静态段");
+    const layers1 = renderer.calls.layers.slice();
+    assert.equal(layers1.length, 2);
+    const [TA0, TB0] = layers1;
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 0, "无图片通知时首帧也不扫段");
+    const blankPixel = pixelChannelSum(renderer, 124, 24);
+
+    images.load("icon-a1.png", [0.95, 0.2, 0.3]);
+    assert.equal(readyArgs, 0, "onImageReady 回调签名不变（无参数调用）");
+
+    const capBefore = renderer.calls.capture;
+    const r2 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r2.runBuilds, 1, "redrawUi:false 下仅含图段 A 重建");
+    assert.equal(r2.runHits, 1, "无图段 B 直接命中缓存");
+    assert.equal(renderer.calls.capture, capBefore + 1);
+    assert.equal(countIn(renderer.calls.deleted, TA0), 1, "段 A 旧纹理恰好删除一次");
+    assert.ok(!renderer.calls.deleted.includes(TB0), "段 B 纹理 TB0 未被删除");
+    const layers2 = renderer.calls.layers.slice(2);
+    assert.notEqual(layers2[0], TA0, "段 A 贴了新烘焙纹理");
+    assert.equal(layers2[1], TB0, "段 B 贴回的仍是原纹理 TB0");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 1, "图片版本变化触发 1 次扫描");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.droppedSegments, 1, "局部失效只 drop 1 个段");
+    const loadedPixel = pixelChannelSum(renderer, 124, 24);
+    assert.ok(Math.abs(loadedPixel[0] - 0.95 * 255) < 2, "新图 tint 已画到屏幕像素上，实际 " + loadedPixel);
+    assert.notDeepEqual(loadedPixel, blankPixel);
+
+    // 稳态收敛：连续 3 帧无新 onload → 0 扫描、0 重建、0 删除。
+    for (let k = 0; k < 3; k += 1) {
+      const rk = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+      assert.equal(rk.runBuilds, 0);
+      assert.equal(rk.runHits, 2);
+    }
+    assert.equal(renderer.calls.capture, capBefore + 1, "稳态不再新建段纹理");
+    assert.equal(countIn(renderer.calls.deleted, TA0), 1);
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 1, "无 epoch 变化帧扫描次数不再增加");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.droppedSegments, 1);
+    assert.equal(renderer.calls.doubleDeletes, 0);
+    assert.equal(renderer.calls.useDeleted, 0);
+    assert.equal(painter.runCacheStats().entries, 2);
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
+
+function pixelChannelSum(renderer, x, y) {
+  const at = (y * renderer.main.w + x) * 4;
+  return [renderer.main.data[at], renderer.main.data[at + 1], renderer.main.data[at + 2]].map((v) => +(v * 255).toFixed(3));
+}
+
+test("R-IMG 模拟 boot.js onImageReady 协议多帧状态机：on 零 redrawUi 全清且最终像素与 off 逐像素相等", () => {
+  const previousImage = globalThis.Image;
+  try {
+    const runBootSim = (enableRImg) => {
+      clearRImgFlags(previousImage);
+      if (enableRImg) globalThis.__typoraEnableImageAwareRunInvalidation = true;
+      const images = installRImgFakeImages();
+      const dom = makeRImgDom();
+      const renderer = createRasterRenderer(200, 200);
+      let forcePaint = true;
+      let forceUi = true;
+      // 与 boot.js onImageReady 完全同构的表达式：
+      const bootOnImageReady = () => {
+        forcePaint = true;
+        if (!(globalThis.__typoraEnableImageAwareRunInvalidation === true
+          && globalThis.__typoraDisableImageAwareRunInvalidation !== true)) forceUi = true;
+      };
+      const painter = makeRImgPainter(dom, renderer, bootOnImageReady);
+      const stats = { frames: 0, initialRedrawUi: 0, afterReadyRedrawUi: 0, afterReadyBuilds: 0, deletedAfterReady: [] };
+      let inAfterReady = false;
+      const tick = () => {
+        if (!forcePaint) return;
+        const r = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: forceUi });
+        stats.frames += 1;
+        if (forceUi) {
+          if (inAfterReady) stats.afterReadyRedrawUi += 1;
+          else stats.initialRedrawUi += 1;
+        }
+        if (inAfterReady) {
+          stats.afterReadyBuilds += r.runBuilds;
+          stats.deletedAfterReady.push(...renderer.calls.deleted);
+        }
+        forceUi = false;
+        forcePaint = false;
+      };
+      for (let i = 0; i < 3; i += 1) tick();
+      const layersInit = renderer.calls.layers.slice(-2);
+      renderer.calls.deleted.length = 0;
+      inAfterReady = true;
+      images.load("icon-a1.png", [0.15, 0.85, 0.55]);
+      for (let i = 0; i < 5; i += 1) tick();
+      return { ...stats, pixels: renderer.main.data.slice(), tb0: layersInit[1] };
+    };
+
+    const off = runBootSim(false);
+    const on = runBootSim(true);
+    assert.ok(off.initialRedrawUi >= 1 && off.afterReadyRedrawUi >= 1, "off 时图片 onload 触发 forceUi → redrawUi 全清");
+    assert.equal(on.afterReadyRedrawUi, 0, "R-IMG on 时 onImageReady 不置 forceUi，redrawUi 全清为 0");
+    assert.equal(off.afterReadyBuilds, 2, "off 全清重建 2 个缓存段");
+    assert.equal(on.afterReadyBuilds, 1, "R-IMG on 只重建 1 个含图段");
+    assert.ok(!on.deletedAfterReady.includes(on.tb0), "R-IMG on 未删除无图底栏段纹理");
+    const d = diffBuffers(on.pixels, off.pixels);
+    assert.equal(d.diffPixels, 0, "on 与 off 最终屏幕像素 diffPixels=" + d.diffPixels);
+    assert.equal(d.maxDelta, 0, "maxDelta 必须为 0");
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
+
+test("R-IMG 多图部分就绪隔离：onerror 不空 bump、两次部分就绪各重画一次含图段、不误伤其它图段与底栏", () => {
+  const previousImage = globalThis.Image;
+  globalThis.__typoraEnableImageAwareRunInvalidation = true;
+  globalThis.__typoraImageAwareRunProbe = { scans: 0, droppedSegments: 0 };
+  try {
+    const images = installRImgFakeImages();
+    const dom = makeRImgDom({ aImgSrcs: ["icon-a1.png", "icon-a2.png"], cImgSrcs: ["icon-c1.png"] });
+    const renderer = createRasterRenderer(200, 200);
+    let readyCount = 0;
+    const painter = makeRImgPainter(dom, renderer, () => { readyCount += 1; });
+    const r1 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r1.runBuilds, 3, "A、B、C 三个静态段首帧烘焙");
+    const [TA0, TB0, TC0] = renderer.calls.layers.slice();
+    assert.ok(TA0 && TB0 && TC0);
+
+    // 1) onerror：complete=true 但 naturalWidth=0 → 回调照旧触发，但 version/epoch 不 bump、不扫段不重建。
+    const badImg = images.find("icon-a1.png");
+    badImg.complete = true; badImg.naturalWidth = 0; badImg.naturalHeight = 0;
+    if (badImg.onerror) badImg.onerror();
+    assert.equal(readyCount, 1, "onerror 仍走原 onImageReady 通知");
+    const rErr = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(rErr.runBuilds, 0, "onerror 空状态不引起含图段重建");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 0, "onerror 不 bump imageNotifyEpoch");
+
+    // 2) 图 1 真出图：只重画段 A，B/C 原纹理保留。
+    images.load("icon-a1.png", [0.9, 0.15, 0.2]);
+    const r2 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r2.runBuilds, 1);
+    const [TA1, TB1, TC1] = renderer.calls.layers.slice(-3);
+    assert.notEqual(TA1, TA0);
+    assert.equal(TB1, TB0);
+    assert.equal(TC1, TC0);
+    assert.deepEqual(globalThis.__typoraImageAwareRunProbe, { scans: 1, droppedSegments: 1 });
+
+    // 3) 另一段的图 C1 出图：只重画段 C，段 A（已重画过图 1）与底栏 B 均不再重建。
+    images.load("icon-c1.png", [0.2, 0.9, 0.25]);
+    const r3 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r3.runBuilds, 1);
+    const [TA2, TB2, TC2] = renderer.calls.layers.slice(-3);
+    assert.equal(TA2, TA1, "引用图 1 的段不引用图 C1，不重画");
+    assert.equal(TB2, TB0, "底栏 B 依旧原纹理");
+    assert.notEqual(TC2, TC0);
+
+    // 4) 同段的第二张图 A2 后出图：段 A 再重画一次并同时带上两张图（建段后版本快照不漏后续图）。
+    images.load("icon-a2.png", [0.2, 0.45, 0.98]);
+    const r4 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r4.runBuilds, 1);
+    const [TA3, TB3, TC3] = renderer.calls.layers.slice(-3);
+    assert.notEqual(TA3, TA1);
+    assert.equal(TB3, TB0);
+    assert.equal(TC3, TC2);
+    assert.deepEqual(globalThis.__typoraImageAwareRunProbe, { scans: 3, droppedSegments: 3 });
+
+    // 与「所有图一开始全部就绪」的一次性基线对拍：像素必须完全一致。
+    const prevRImg = globalThis.__typoraEnableImageAwareRunInvalidation;
+    globalThis.__typoraEnableImageAwareRunInvalidation = false;
+    clearB5aFlags();
+    const imagesRef = installRImgFakeImages();
+    const domRef = makeRImgDom({ aImgSrcs: ["icon-a1.png", "icon-a2.png"], cImgSrcs: ["icon-c1.png"] });
+    const rendererRef = createRasterRenderer(200, 200);
+    const painterRef = makeRImgPainter(domRef, rendererRef, null);
+    // 先触发一次 textureForImage 创建 Image（首帧 collect 后即创建），用首帧未画完前设置不可行；
+    // 改为先在 reference painter 首帧后把 3 张图设为就绪，再用 redrawUi:true 画基线完整图：
+    painterRef.paint(domRef.root, { background: RIMG_BG, treeDirty: false });
+    imagesRef.load("icon-a1.png", [0.9, 0.15, 0.2]);
+    imagesRef.load("icon-a2.png", [0.2, 0.45, 0.98]);
+    imagesRef.load("icon-c1.png", [0.2, 0.9, 0.25]);
+    painterRef.paint(domRef.root, { background: RIMG_BG, treeDirty: false, redrawUi: true });
+    globalThis.__typoraEnableImageAwareRunInvalidation = prevRImg;
+    const d = diffBuffers(renderer.main.data, rendererRef.main.data);
+    assert.equal(d.diffPixels, 0, "分步局部失效收敛后与全部就绪基线像素一致 diffPixels=" + d.diffPixels);
+    assert.equal(d.maxDelta, 0);
+
+    // 稳态不再重画。
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false }).runBuilds, 0);
+    }
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 3);
+    assert.equal(renderer.calls.doubleDeletes, 0);
+    assert.equal(renderer.calls.useDeleted, 0);
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
+
+test("R-IMG 有牙自检：坏实现只 forcePaint 不失效段必留空白旧图，R-IMG on 仅 forcePaint 即精确贴出新图", () => {
+  const previousImage = globalThis.Image;
+  try {
+    // 参考基线：图片首帧前已就绪。
+    globalThis.__typoraEnableImageAwareRunInvalidation = true;
+    const refImages = installRImgFakeImages();
+    const domRef = makeRImgDom();
+    const rRef = createRasterRenderer(200, 200);
+    const pRef = makeRImgPainter(domRef, rRef, null);
+    pRef.paint(domRef.root, { background: RIMG_BG, treeDirty: false });
+    refImages.load("icon-a1.png", [0.92, 0.35, 0.12]);
+    pRef.paint(domRef.root, { background: RIMG_BG, treeDirty: false, redrawUi: true });
+    const refPixels = rRef.main.data.slice();
+
+    // 坏实现：开关 off，只给 forcePaint（redrawUi:false），不触发段失效。
+    clearB5aFlags();
+    globalThis.__typoraDisableImageAwareRunInvalidation = true;
+    const badImages = installRImgFakeImages();
+    const domBad = makeRImgDom();
+    const rBad = createRasterRenderer(200, 200);
+    const pBad = makeRImgPainter(domBad, rBad, null);
+    pBad.paint(domBad.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    const blankBad = rBad.main.data.slice();
+    badImages.load("icon-a1.png", [0.92, 0.35, 0.12]);
+    pBad.paint(domBad.root, { background: RIMG_BG, treeDirty: false, redrawUi: false }); // 只有 forcePaint
+    assert.equal(diffBuffers(rBad.main.data, blankBad).diffPixels, 0, "坏实现屏幕仍停在首帧空白图（完全没变化）");
+    assert.ok(diffBuffers(rBad.main.data, refPixels).diffPixels > 50, "坏实现与正确基线差异显著（测试断言有牙能抓假加速）");
+
+    // R-IMG on：同样图片未就绪先建段，onload 后仅 redrawUi:false（forcePaint）即画出新图。
+    globalThis.__typoraDisableImageAwareRunInvalidation = false;
+    const onImages = installRImgFakeImages();
+    const domOn = makeRImgDom();
+    const rOn = createRasterRenderer(200, 200);
+    const pOn = makeRImgPainter(domOn, rOn, null);
+    pOn.paint(domOn.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    const blankOn = rOn.main.data.slice();
+    assert.ok(diffBuffers(blankOn, refPixels).diffPixels > 50);
+    onImages.load("icon-a1.png", [0.92, 0.35, 0.12]);
+    const rOn2 = pOn.paint(domOn.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(rOn2.runBuilds, 1, "仅局部重建 1 个含图段");
+    assert.ok(diffBuffers(rOn.main.data, blankOn).diffPixels > 50, "R-IMG 确实改变了屏幕像素（不是空操作）");
+    const d = diffBuffers(rOn.main.data, refPixels);
+    assert.equal(d.diffPixels, 0, "R-IMG 最终像素与完整图基线一致 diffPixels=" + d.diffPixels);
+    assert.equal(d.maxDelta, 0);
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
+
+test("R-IMG 老 entry 无 imageRefs 中途开启兜底：首次保守重画补齐快照，随后恢复精准局部失效", () => {
+  const previousImage = globalThis.Image;
+  try {
+    const images = installRImgFakeImages();
+    const dom = makeRImgDom({ aImgSrcs: ["icon-a1.png"], cImgSrcs: ["icon-c1.png"] });
+    const renderer = createRasterRenderer(200, 200);
+    const painter = makeRImgPainter(dom, renderer, null);
+
+    // 开关 off 建段：所有缓存 entry 均无 imageRefs。
+    globalThis.__typoraEnableImageAwareRunInvalidation = false;
+    globalThis.__typoraImageAwareRunProbe = { scans: 0, droppedSegments: 0 };
+    painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    const layers1 = renderer.calls.layers.slice();
+    assert.equal(layers1.length, 3);
+
+    // 中途开启开关，图片 A1 随后 decode → 老 entry 保守重画一次并带图。
+    globalThis.__typoraEnableImageAwareRunInvalidation = true;
+    images.load("icon-a1.png", [0.88, 0.2, 0.7]);
+    const r2 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r2.runBuilds, 3, "无 imageRefs 的老 entry 首次扫描保守失效一次");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 1);
+    const layers2 = renderer.calls.layers.slice(-3);
+
+    // 随后另一张图 C1 decode：所有 entry 已补齐 imageRefs，只精准失效引用 C1 的段 C，段 A 与段 B 保持。
+    images.load("icon-c1.png", [0.25, 0.85, 0.3]);
+    const r3 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(r3.runBuilds, 1, "补齐快照后恢复只失效含新图段");
+    const layers3 = renderer.calls.layers.slice(-3);
+    assert.equal(layers3[0], layers2[0], "段 A 未引用 C1，保持上一帧纹理");
+    assert.equal(layers3[1], layers2[1], "底栏段 B 保持纹理");
+    assert.notEqual(layers3[2], layers2[2], "含 C1 的段 C 换新纹理");
+    assert.ok(!renderer.calls.deleted.includes(layers2[0]));
+    assert.ok(!renderer.calls.deleted.includes(layers2[1]));
+    assert.equal(renderer.calls.doubleDeletes, 0);
+    assert.equal(renderer.calls.useDeleted, 0);
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
+
+test("R-IMG 图片 ready 与 fullCollect / redrawUi 同帧：只重建一轮、不重复重画、下帧零自触发", () => {
+  const previousImage = globalThis.Image;
+  globalThis.__typoraEnableImageAwareRunInvalidation = true;
+  try {
+    // Case A：图片 onload 后紧接 fullCollect（非 B5a 下 fullCollect 自身已 clearRuns）。
+    globalThis.__typoraImageAwareRunProbe = { scans: 0, droppedSegments: 0 };
+    const imagesA = installRImgFakeImages();
+    const domA = makeRImgDom();
+    const rA = createRasterRenderer(200, 200);
+    const pA = makeRImgPainter(domA, rA, null);
+    pA.paint(domA.root, { background: RIMG_BG, treeDirty: false });
+    imagesA.load("icon-a1.png", [0.3, 0.8, 0.9]);
+    const rFull = pA.paint(domA.root, { background: RIMG_BG, treeDirty: true, layoutDirty: true, layoutScopes: null, redrawUi: false });
+    assert.equal(rFull.runBuilds, 2, "fullCollect 当帧只重建一轮 2 个段，不额外多重画");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.droppedSegments, 0, "扫描时 runCache 已被 fullCollect 清空，无额外 drop");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 1, "epoch 水位线已消费");
+    const rNextA = pA.paint(domA.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+    assert.equal(rNextA.runBuilds, 0, "下一帧零重建（不自触发循环）");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.scans, 1);
+
+    // Case B：图片 onload 后同帧外部显式 redrawUi:true（如 onTextureReady 兜底）。
+    globalThis.__typoraImageAwareRunProbe = { scans: 0, droppedSegments: 0 };
+    const imagesB = installRImgFakeImages();
+    const domB = makeRImgDom();
+    const rB = createRasterRenderer(200, 200);
+    const pB = makeRImgPainter(domB, rB, null);
+    pB.paint(domB.root, { background: RIMG_BG, treeDirty: false });
+    imagesB.load("icon-a1.png", [0.3, 0.8, 0.9]);
+    const rRedraw = pB.paint(domB.root, { background: RIMG_BG, treeDirty: false, redrawUi: true });
+    assert.equal(rRedraw.runBuilds, 2, "显式 redrawUi 全清后只建一轮");
+    assert.equal(globalThis.__typoraImageAwareRunProbe.droppedSegments, 0);
+    assert.equal(pB.paint(domB.root, { background: RIMG_BG, treeDirty: false, redrawUi: false }).runBuilds, 0);
+
+    // 两条路径最终像素一致且都带上了新图。
+    const d = diffBuffers(rA.main.data, rB.main.data);
+    assert.equal(d.diffPixels, 0);
+    assert.equal(d.maxDelta, 0);
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
+
+test("R-IMG 与 B5a 互斥：runStableEnabled 开启时 rImgActive 旁路（0 扫描），scene 层行为与纯 B5a 完全一致", () => {
+  const previousImage = globalThis.Image;
+  try {
+    const runSeq = (rImgOn) => {
+      clearRImgFlags(previousImage);
+      globalThis.__typoraEnableRunCacheStable = true;
+      if (rImgOn) globalThis.__typoraEnableImageAwareRunInvalidation = true;
+      globalThis.__typoraImageAwareRunProbe = { scans: 0, droppedSegments: 0 };
+      const images = installRImgFakeImages();
+      const dom = makeRImgDom();
+      const renderer = createRasterRenderer(200, 200);
+      const painter = makeRImgPainter(dom, renderer, null);
+      const r1 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+      images.load("icon-a1.png", [0.75, 0.3, 0.9]);
+      const r2 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: true });
+      const r3 = painter.paint(dom.root, { background: RIMG_BG, treeDirty: false, redrawUi: false });
+      return {
+        builds: [r1.runBuilds, r2.runBuilds, r3.runBuilds],
+        layers: renderer.calls.layers.slice(),
+        deleted: renderer.calls.deleted.slice(),
+        beginRunLayer: renderer.calls.beginRunLayer,
+        probe: { ...globalThis.__typoraImageAwareRunProbe },
+        pixels: renderer.main.data.slice()
+      };
+    };
+
+    const b5aOnly = runSeq(false);
+    const bothOn = runSeq(true);
+    assert.ok(b5aOnly.beginRunLayer > 0, "B5a 尺寸化 beginRunLayer 生效（确认走的是 B5a 分支）");
+    assert.deepEqual(b5aOnly.builds, [2, 1, 0], "B5a 自身 sig 校验已只重画含图段");
+    assert.deepEqual(bothOn.probe, { scans: 0, droppedSegments: 0 }, "B5a 开启时 R-IMG 扫描完全旁路");
+    assert.deepEqual(bothOn.builds, b5aOnly.builds);
+    assert.deepEqual(bothOn.layers, b5aOnly.layers);
+    assert.deepEqual(bothOn.deleted, b5aOnly.deleted);
+    assert.equal(bothOn.beginRunLayer, b5aOnly.beginRunLayer);
+    const d = diffBuffers(bothOn.pixels, b5aOnly.pixels);
+    assert.equal(d.diffPixels, 0);
+    assert.equal(d.maxDelta, 0);
+  } finally {
+    clearRImgFlags(previousImage);
+  }
+});
