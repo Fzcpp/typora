@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { boot } from '../src/boot.js';
@@ -546,11 +547,13 @@ test('运行时 border 简写含 var()+color-mix()：先展开 color-mix 再拆�
   assert.equal(style.borderTopWidth, 2);
 });
 
-// ---------------- CASC-1 级联静态规则域三快路径测试（默认开，__typoraDisableCascadeRuleFastpath 强制关） ----------------
+// ---------------- CASC-1 级联静态规则域三快路径测试（默认关，仅 __typoraDisableCascadeRuleFastpath === false 显式开启） ----------------
 
 function withCascFast(on, fn) {
   const prev = globalThis.__typoraDisableCascadeRuleFastpath;
-  if (on === undefined) delete globalThis.__typoraDisableCascadeRuleFastpath;
+  if (on === undefined || on === 'defaultUnset') delete globalThis.__typoraDisableCascadeRuleFastpath;
+  else if (on === 'forceTrue') globalThis.__typoraDisableCascadeRuleFastpath = true;
+  else if (on === 'explicitFalse') globalThis.__typoraDisableCascadeRuleFastpath = false;
   else globalThis.__typoraDisableCascadeRuleFastpath = on ? false : true;
   try { return fn(); } finally {
     if (prev === undefined) delete globalThis.__typoraDisableCascadeRuleFastpath;
@@ -586,7 +589,65 @@ function snapshotCascadeComputed(c) {
   };
 }
 
-test('CASC-1-A 2,000 张不同模拟 ACTIVE_RULES 规则表 × 10 节点 = 20,000 组 candidateRulesForNode 默认开与强制关逐项引用 === 且顺序全等', () => {
+test('CASC-1-0 开关三态：四处判断统一走唯一 helper（仅 === false 开），默认未设与 =true 走基线、=false 显式开且结果与基线全等，测试后恢复原全局值', () => {
+  const src = fs.readFileSync(new URL('../src/ui/tree.js', import.meta.url), 'utf8');
+  // 结构核验：全模块 __typoraDisableCascadeRuleFastpath 只出现在唯一 helper 中（注释不计，代码引用仅 1 次），4 处业务门全部调用 cascadeRuleFastpathEnabled()
+  const codeLines = src.split(/\r?\n/).filter((l) => !l.trim().startsWith('//'));
+  const flagReads = codeLines.filter((l) => l.includes('globalThis.__typoraDisableCascadeRuleFastpath'));
+  assert.equal(flagReads.length, 1, 'tree.js 代码中只允许 helper 内读取一次 __typoraDisableCascadeRuleFastpath，实际: ' + JSON.stringify(flagReads));
+  assert.match(flagReads[0], /return globalThis\.__typoraDisableCascadeRuleFastpath === false;/);
+  assert.match(src, /function cascadeRuleFastpathEnabled\(\) \{\s*return globalThis\.__typoraDisableCascadeRuleFastpath === false;\s*\}/);
+  const helperCalls = (src.match(/cascadeRuleFastpathEnabled\(\)/g) || []).length - 1; // 减去函数声明那一次
+  assert.equal(helperCalls, 4, '4 处快路径门（splitSelectorList / candidateRulesForNode / cascadeFastStatic / applyEntries staticRuleStyle）必须统一调用 cascadeRuleFastpathEnabled()');
+  assert.ok(src.includes('if (!cascadeRuleFastpathEnabled()) return computeSplitSelectorList(text);'));
+  assert.ok(src.includes('if (!cascadeRuleFastpathEnabled()) return candidateRulesForNodeBaseline(node);'));
+  assert.ok(src.includes('const cascadeFastStatic = cascadeRuleFastpathEnabled() && rules === ACTIVE_RULES;'));
+  assert.ok(src.includes('if (staticRuleStyle && cascadeRuleFastpathEnabled())'));
+
+  const hadPrev = Object.prototype.hasOwnProperty.call(globalThis, '__typoraDisableCascadeRuleFastpath');
+  const prevVal = globalThis.__typoraDisableCascadeRuleFastpath;
+  const rules = [
+    { selector: '.box, .card', order: 1, style: { color: 'rgb(10, 20, 30)', fontSize: '14px' } },
+    { selector: '.box:hover', order: 2, important: true, style: { backgroundColor: 'var(--bg, rgb(9,9,9))', border: '1px solid #112233' } },
+    { selector: 'div > span', order: 3, style: { margin: 'inherit', width: 'initial' } },
+    { selector: '#main .item:not(.skip)', order: 4, style: { color: 'unset', padding: '2px 4px' } },
+  ];
+  const vars = { '--bg': 'rgb(40, 50, 60)' };
+  const runAll = (flagState) => withCascFast(flagState, () => {
+    setActiveRules(rules);
+    const n1 = cascNode('DIV', 'main', ['box', 'card']);
+    const n2 = cascNode('SPAN', '', ['item']);
+    const cand1 = candidateRulesForNode(n1).map((r) => r.order);
+    const cand = candidateRulesForNode(n2).map((r) => r.order);
+    const m = ['.box, .card', 'span.item', '#main', '.missing'].map((sel) => matches(n2, sel));
+    assert.ok(cand1.length > 0 && cand.length > 0 && m.length === 4);
+    const cs1 = snapshotCascadeComputed(resolveComputedStyle(n1, rules, vars));
+    const cs2 = snapshotCascadeComputed(resolveComputedStyle(n2, rules, vars));
+    const custom = [{ selector: '.box', order: 9, style: { color: 'var(--bg)', outline: 'inherit' } }];
+    const cs3 = snapshotCascadeComputed(resolveComputedStyle(n1, custom, vars));
+    return { cand, m, cs1, cs2, cs3 };
+  });
+  try {
+    delete globalThis.__typoraDisableCascadeRuleFastpath;
+    assert.equal(globalThis.__typoraDisableCascadeRuleFastpath, undefined);
+    const baselineDefault = runAll(undefined);
+    assert.ok(!Object.prototype.hasOwnProperty.call(globalThis, '__typoraDisableCascadeRuleFastpath'), '默认未设调用后仍保持未设（未泄漏写回）');
+    const forcedTrue = runAll('forceTrue');
+    const explicitFalse = runAll('explicitFalse');
+    assert.deepStrictEqual(forcedTrue, baselineDefault, '强制关（=true）结果与默认未设基线完全一致');
+    assert.deepStrictEqual(explicitFalse, baselineDefault, '显式开（=false）结果与默认未设基线完全一致');
+    assert.ok(baselineDefault.m.length === 4 && baselineDefault.m.every((v) => typeof v === 'boolean'));
+    assert.ok(baselineDefault.cand.length >= 2);
+  } finally {
+    setActiveRules([]);
+    if (hadPrev) globalThis.__typoraDisableCascadeRuleFastpath = prevVal;
+    else delete globalThis.__typoraDisableCascadeRuleFastpath;
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, '__typoraDisableCascadeRuleFastpath'), hadPrev, '测试结束后恢复原全局存在性');
+  assert.equal(globalThis.__typoraDisableCascadeRuleFastpath, prevVal, '测试结束后恢复原全局值');
+});
+
+test('CASC-1-A 2,000 张不同模拟 ACTIVE_RULES 规则表 × 10 节点 = 20,000 组 candidateRulesForNode 显式开（=false）与默认未设/强制关（=true）逐项引用 === 且顺序全等', () => {
   const rnd = cascRng(0xCA5C0001);
   const pick = (arr) => arr[Math.floor(rnd() * arr.length) % arr.length];
   const tags = ['div', 'span', 'section', 'button', 'p', 'ul', 'li'];
@@ -637,9 +698,12 @@ test('CASC-1-A 2,000 张不同模拟 ACTIVE_RULES 规则表 × 10 节点 = 20,00
         const baseStyle = { fontSize: '12px' };
         const makeN = () => cascNode(tag, id, classes, baseStyle);
         const offArr = withCascFast(false, () => candidateRulesForNode(makeN()));
+        const defArr = withCascFast('defaultUnset', () => candidateRulesForNode(makeN()));
         const onArr = withCascFast(true, () => candidateRulesForNode(makeN()));
+        assert.equal(defArr.length, offArr.length, '默认未设候选数量与强制关一致 t=' + t + ' k=' + k);
         assert.equal(onArr.length, offArr.length, 't=' + t + ' k=' + k + ' 候选数量一致');
         for (let j = 0; j < onArr.length; j += 1) {
+          assert.equal(defArr[j], offArr[j], '默认未设与强制关逐项规则对象引用 === 且顺序一致');
           assert.equal(onArr[j], offArr[j], '逐项规则对象引用 === 且顺序一致 t=' + t + ' k=' + k + ' j=' + j);
         }
         groups += 1;
@@ -664,7 +728,7 @@ test('CASC-1-A 2,000 张不同模拟 ACTIVE_RULES 规则表 × 10 节点 = 20,00
   }
   assert.ok(groups >= 20000, '累计 candidate 对拍组数 ≥20000，实测 ' + groups);
   assert.ok(computedChecks >= 2000);
-  assert.equal(sameRefArrays, 20000, '默认开下同一节点 WeakMap 候选缓存仍返回同一数组引用');
+  assert.equal(sameRefArrays, 20000, '显式开启（=false）下同一节点 WeakMap 候选缓存仍返回同一数组引用');
 });
 
 test('CASC-1-B 静态规则 style 粗筛与 inline/baseStyle/自定义 rules 严格区分：内联与自定义规则原地改后不失效、var/wide/border/important 等价', () => {
@@ -762,7 +826,9 @@ test('CASC-1-C 5 万组随机 selector 文本验证 matches 缓存开关 on/off 
         globalThis.__typoraDisableCascadeRuleFastpath = false;
         try { return matches(node, sel); } finally { globalThis.__typoraDisableCascadeRuleFastpath = prev; }
       })();
-      assert.equal(onResDefault, offRes, 'matches 默认开与强制关一致 i=' + i + ' sel=' + sel);
+      const unsetRes = withCascFast('defaultUnset', () => matches(node, sel));
+      assert.equal(unsetRes, offRes, 'matches 默认未设与强制关（=true）一致 i=' + i + ' sel=' + sel);
+      assert.equal(onResDefault, offRes, 'matches 显式开（=false）与强制关一致 i=' + i + ' sel=' + sel);
       assert.equal(onResExplicitFalse, offRes);
       checked += 1;
     }

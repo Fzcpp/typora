@@ -1207,8 +1207,13 @@ function computeSplitSelectorList(text) {
   if (buffer.trim()) parts.push(buffer.trim());
   return parts.filter(Boolean);
 }
+// CASC-1 默认关：仅显式注入 globalThis.__typoraDisableCascadeRuleFastpath === false 才走快路径；未设（undefined）或 true 均走原基线路径。
+function cascadeRuleFastpathEnabled() {
+  return globalThis.__typoraDisableCascadeRuleFastpath === false;
+}
+
 function splitSelectorList(text) {
-  if (globalThis.__typoraDisableCascadeRuleFastpath === true) return computeSplitSelectorList(text);
+  if (!cascadeRuleFastpathEnabled()) return computeSplitSelectorList(text);
   const key = String(text);
   const hit = SPLIT_SELECTOR_LIST_CACHE.get(key);
   if (hit !== undefined) return hit;
@@ -1920,10 +1925,10 @@ function appendBucketPositionsToScratch(list, stamp, stampArr) {
   return true;
 }
 
-// CASC-1 候选合并快路径（默认开，__typoraDisableCascadeRuleFastpath=true 强制走上方基线）：
+// CASC-1 候选合并快路径（默认关，仅 __typoraDisableCascadeRuleFastpath === false 显式开启；未设或 =true 均走上方基线）：
 // 去重后的 position 为互不相同的整数（每个数组下标只写一次），故整数升序排序即与基线 (posA-posB) 比较器逐元素同序、零平局歧义。
 export function candidateRulesForNode(node) {
-  if (globalThis.__typoraDisableCascadeRuleFastpath === true) return candidateRulesForNodeBaseline(node);
+  if (!cascadeRuleFastpathEnabled()) return candidateRulesForNodeBaseline(node);
   const tag = String(node.tagName || "").toLowerCase();
   const id = node.id || "";
   const classSize = node._classes ? node._classes.size : 0;
@@ -3587,10 +3592,10 @@ function resolveComputedStyleBase(node, rules = [], variables = {}) {
   let computedHasWideKeyword = false;
   const vars = elementVars || EMPTY_STYLE_VARS;
   // 仅对 ACTIVE_RULES 规则条目的静态 style 对象启用粗筛缓存；inline/baseStyle/uaStyle/自定义 rules 一律传 false 走原路径
-  const cascadeFastStatic = globalThis.__typoraDisableCascadeRuleFastpath !== true && rules === ACTIVE_RULES;
+  const cascadeFastStatic = cascadeRuleFastpathEnabled() && rules === ACTIVE_RULES;
   const applyEntries = (source, trackImportant = false, skipKeys = null, staticRuleStyle = false) => {
     if (!source) return;
-    if (staticRuleStyle && globalThis.__typoraDisableCascadeRuleFastpath !== true) {
+    if (staticRuleStyle && cascadeRuleFastpathEnabled()) {
       const meta = staticRuleStyleMetaOf(source);
       // meta===0 保证该 style 所有字符串值均无 var( 且非 CSS 宽关键字，且无任何 border/边框边简写键触发：纯赋值与原循环逐字节等价
       if (meta === 0) {
