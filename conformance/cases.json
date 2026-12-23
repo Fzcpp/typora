@@ -1013,6 +1013,11 @@
       "added": "2026-12-23"
     },
     {
+      "number": 211,
+      "id": "flex-wrap-column-cross-clamp",
+      "added": "2026-12-23"
+    },
+    {
       "number": 212,
       "id": "grid-row-auto-shrink",
       "added": "2026-12-23"
