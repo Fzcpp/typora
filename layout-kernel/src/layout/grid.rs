@@ -27,6 +27,8 @@ pub(super) fn grid_content_keyword(value: &str) -> &'static str {
 pub(super) enum TrackSpec {
     Fixed(f32),
     Fr(f32),
+    /// minmax(min, fr)：保留 minmax 下限（已解析 px）与 fr 系数；不是 Auto，不参与 auto 行后趟抬升。
+    MinMaxFr(f32, f32),
     Auto,
 }
 
@@ -34,6 +36,7 @@ pub(super) fn clone_track(spec: &TrackSpec) -> TrackSpec {
     match spec {
         TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
         TrackSpec::Fr(value) => TrackSpec::Fr(*value),
+        TrackSpec::MinMaxFr(min, fr) => TrackSpec::MinMaxFr(*min, *fr),
         TrackSpec::Auto => TrackSpec::Auto,
     }
 }
@@ -88,7 +91,7 @@ pub(super) fn track_min(token: &str, available: f32) -> f32 {
         let _ = value;
         return 0.0;
     }
-    style::length(text).unwrap_or(0.0)
+    style::resolved(text, available, 16.0, 0.0).unwrap_or(0.0)
 }
 
 /// 轨道列表：支持 `Npx`、`Nfr`、`auto`、`minmax(a,b)`、`repeat(N, ...)`，
@@ -104,7 +107,7 @@ pub(super) fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> V
             continue;
         }
         if let Some(inner) = token.strip_prefix("repeat(") {
-            let inner = inner.trim_end_matches(')');
+            let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
             let head = parts.next().unwrap_or("1").trim();
             let rest = parts.next().unwrap_or("");
@@ -123,45 +126,17 @@ pub(super) fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> V
                 };
                 let repeats = (count / inner_count).max(1);
                 for _ in 0..repeats {
-                    out.extend(single.iter().map(|spec| match spec {
-                        TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
-                        TrackSpec::Fr(value) => TrackSpec::Fr(*value),
-                        TrackSpec::Auto => TrackSpec::Auto,
-                    }));
+                    out.extend(single.iter().map(|spec| clone_track(spec)));
                 }
                 continue;
             }
             let count = head.parse::<usize>().unwrap_or(1);
             for _ in 0..count.max(1) {
-                out.extend(single.iter().map(|spec| match spec {
-                    TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
-                    TrackSpec::Fr(value) => TrackSpec::Fr(*value),
-                    TrackSpec::Auto => TrackSpec::Auto,
-                }));
+                out.extend(single.iter().map(|spec| clone_track(spec)));
             }
             continue;
         }
-        // minmax(a, b) 取上限：布局上按 b 走，收缩留给 min-width。
-        let token = if let Some(inner) = token.strip_prefix("minmax(") {
-            inner.trim_end_matches(')').splitn(2, ',').nth(1).unwrap_or("0px").trim().to_string()
-        } else {
-            token.clone()
-        };
-        out.push(match token.as_str() {
-            "auto" => TrackSpec::Auto,
-            "none" => TrackSpec::Auto,
-            _ => {
-                if let Some(value) = token.strip_suffix("fr") {
-                    TrackSpec::Fr(value.trim().parse::<f32>().unwrap_or(0.0))
-                } else if let Some(value) = token.strip_suffix('%') {
-                    TrackSpec::Fixed(available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0)
-                } else if let Some(value) = token.strip_suffix("px") {
-                    TrackSpec::Fixed(value.trim().parse::<f32>().unwrap_or(0.0))
-                } else {
-                    TrackSpec::Fixed(style::length(&token).unwrap_or(0.0))
-                }
-            }
-        });
+        out.push(parse_track_token_with_font(&token, available, font));
     }
     let _ = font;
     out
@@ -230,7 +205,7 @@ pub(super) fn parse_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -
     for token in split_track_tokens_b6(trimmed) {
         if token.starts_with('[') { continue; }
         if let Some(inner) = token.strip_prefix("repeat(") {
-            let inner = inner.trim_end_matches(')');
+            let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
             let head = parts.next().unwrap_or("1").trim();
             let rest = parts.next().unwrap_or("");
@@ -257,25 +232,7 @@ pub(super) fn parse_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -
             }
             continue;
         }
-        let resolved = if let Some(inner) = token.strip_prefix("minmax(") {
-            inner.trim_end_matches(')').splitn(2, ',').nth(1).unwrap_or("0px").trim()
-        } else {
-            token
-        };
-        out.push(match resolved {
-            "auto" | "none" => TrackSpec::Auto,
-            _ => {
-                if let Some(value) = resolved.strip_suffix("fr") {
-                    TrackSpec::Fr(value.trim().parse::<f32>().unwrap_or(0.0))
-                } else if let Some(value) = resolved.strip_suffix('%') {
-                    TrackSpec::Fixed(available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0)
-                } else if let Some(value) = resolved.strip_suffix("px") {
-                    TrackSpec::Fixed(value.trim().parse::<f32>().unwrap_or(0.0))
-                } else {
-                    TrackSpec::Fixed(style::length(resolved).unwrap_or(0.0))
-                }
-            }
-        });
+        out.push(parse_track_token_with_font(token, available, font));
     }
     let _ = font;
     out
@@ -296,7 +253,7 @@ pub(super) fn parse_named_tracks_b6(text: &str, available: f32, font: f32, gap: 
             continue;
         }
         if let Some(inner) = token.strip_prefix("repeat(") {
-            let inner = inner.trim_end_matches(')');
+            let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
             let head = parts.next().unwrap_or("1").trim();
             let rest = parts.next().unwrap_or("");
@@ -325,21 +282,38 @@ pub(super) fn parse_named_tracks_b6(text: &str, available: f32, font: f32, gap: 
             }
             continue;
         }
-        tracks.push(parse_track_token(token, available));
+        tracks.push(parse_track_token_with_font(token, available, font));
         lines.push(Vec::new());
     }
     let _ = font;
     (tracks, lines)
 }
 
-/// 单条轨道尺寸：`minmax(a,b)` 取上限（收缩留给 min-width），其余按后缀分发。
-pub(super) fn parse_track_token(token: &str, available: f32) -> TrackSpec {
-    let token = if let Some(inner) = token.strip_prefix("minmax(") {
-        inner.trim_end_matches(')').splitn(2, ',').nth(1).unwrap_or("0px").trim().to_string()
-    } else {
-        token.to_string()
-    };
-    match token.as_str() {
+/// minmax 括号内按顶层逗号切分（min 内含 min()/calc() 逗号时不错切）。
+fn split_minmax_args(inner: &str) -> (&str, &str) {
+    let mut depth = 0i32;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return (inner[..index].trim(), inner[index + 1..].trim()),
+            _ => {}
+        }
+    }
+    (inner.trim(), "auto")
+}
+
+/// minmax 下限长度解析：走 style::resolved 统一处理 rem（*16，与 CachedLength::Rem 一致）/em/%/px/calc。
+fn track_min_px(text: &str, available: f32, font: f32) -> f32 {
+    let t = text.trim();
+    if t.is_empty() || matches!(t, "auto" | "none" | "min-content" | "max-content" | "fit-content") {
+        return 0.0;
+    }
+    style::resolved(t, available, font, 0.0).unwrap_or(0.0).max(0.0)
+}
+
+fn parse_bare_track_token(token: &str, available: f32) -> TrackSpec {
+    match token {
         "auto" | "none" => TrackSpec::Auto,
         _ => {
             if let Some(value) = token.strip_suffix("fr") {
@@ -349,16 +323,31 @@ pub(super) fn parse_track_token(token: &str, available: f32) -> TrackSpec {
             } else if let Some(value) = token.strip_suffix("px") {
                 TrackSpec::Fixed(value.trim().parse::<f32>().unwrap_or(0.0))
             } else {
-                TrackSpec::Fixed(style::length(&token).unwrap_or(0.0))
+                TrackSpec::Fixed(style::length(token).unwrap_or(0.0))
             }
         }
     }
+}
+
+/// 单条轨道尺寸：minmax(min, Nfr) 保留 min 下限与 fr 系数；其余 minmax 与非 minmax 按原上限/后缀规则解析。
+pub(super) fn parse_track_token_with_font(token: &str, available: f32, font: f32) -> TrackSpec {
+    if let Some(inner) = token.strip_prefix("minmax(").and_then(|rest| rest.strip_suffix(')')) {
+        let (min_part, max_part) = split_minmax_args(inner);
+        if let Some(value) = max_part.strip_suffix("fr") {
+            if let Ok(fr) = value.trim().parse::<f32>() {
+                return TrackSpec::MinMaxFr(track_min_px(min_part, available, font), fr);
+            }
+        }
+        return parse_bare_track_token(max_part, available);
+    }
+    parse_bare_track_token(token, available)
 }
 
 pub(super) fn copy_track(spec: &TrackSpec) -> TrackSpec {
     match spec {
         TrackSpec::Fixed(value) => TrackSpec::Fixed(*value),
         TrackSpec::Fr(value) => TrackSpec::Fr(*value),
+        TrackSpec::MinMaxFr(min, fr) => TrackSpec::MinMaxFr(*min, *fr),
         TrackSpec::Auto => TrackSpec::Auto,
     }
 }
@@ -378,7 +367,7 @@ pub(super) fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32
             continue;
         }
         if let Some(inner) = token.strip_prefix("repeat(") {
-            let inner = inner.trim_end_matches(')');
+            let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
             let head = parts.next().unwrap_or("1").trim();
             let rest = parts.next().unwrap_or("");
@@ -407,7 +396,7 @@ pub(super) fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32
             }
             continue;
         }
-        tracks.push(parse_track_token(&token, available));
+        tracks.push(parse_track_token_with_font(&token, available, font));
         lines.push(Vec::new());
     }
     let _ = font;
@@ -1000,11 +989,52 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let gaps_w = column_gap * (column_count as f32 - 1.0).max(0.0);
         let fixed_w: f32 = column_sizes.iter().sum();
-        let fr_sum: f32 = columns.iter().map(|spec| match spec { TrackSpec::Fr(value) => *value, _ => 0.0 }).sum();
+        let fr_sum: f32 = columns.iter().map(|spec| match spec {
+            TrackSpec::Fr(value) => *value,
+            TrackSpec::MinMaxFr(_, fr) => *fr,
+            _ => 0.0,
+        }).sum();
         if fr_sum > 0.0 {
             let leftover = (cw - fixed_w - gaps_w).max(0.0);
             for (col, spec) in columns.iter().enumerate() {
-                if let TrackSpec::Fr(value) = spec { column_sizes[col] = leftover * value / fr_sum; }
+                match spec {
+                    TrackSpec::Fr(value) => { column_sizes[col] = leftover * *value / fr_sum; }
+                    TrackSpec::MinMaxFr(min, value) => { column_sizes[col] = (leftover * *value / fr_sum).max(*min); }
+                    _ => {}
+                }
+            }
+        }
+        // N2（#209）：定宽网格容器（cw > 0）内 Auto 列总宽超出可用宽时，向各列 min-content 外框下限做负向收缩
+        // （按各列「当前宽 − 下限」超额比例分摊收缩量，收缩量不超过总可收缩余量，故永不跌破下限；Fixed 列不收缩）。
+        let used_w_before_auto_shrink: f32 = column_sizes.iter().sum::<f32>() + gaps_w;
+        if cw > 0.0 && used_w_before_auto_shrink > cw + 0.01 {
+            let auto_cols: Vec<usize> = columns.iter().enumerate().filter(|(_, spec)| matches!(spec, TrackSpec::Auto)).map(|(i, _)| i).collect();
+            if !auto_cols.is_empty() {
+                let mut auto_floors: Vec<f32> = vec![0.0; auto_cols.len()];
+                for (slot_i, col) in auto_cols.iter().enumerate() {
+                    let mut floor = 0.0f32;
+                    for cell in &cells {
+                        if cell.col != *col || cell.index == ANON { continue; }
+                        if columns.get(cell.col).map(|spec| matches!(spec, TrackSpec::Auto)) != Some(true) { continue; }
+                        let kid_style = self.style_of(cell.index);
+                        let kid_font = self.font_size_of(cell.index, font_size);
+                        let mc = self.min_content_width(cell.index, cw, kid_font);
+                        let pad = self.padding_edges(cell.index, &kid_style, cw, kid_font).horizontal();
+                        let bor = self.border_edges(cell.index, &kid_style, cw, kid_font).horizontal();
+                        let mar = self.margin_edges(cell.index, &kid_style, cw, kid_font).horizontal();
+                        floor = floor.max(mc + pad + bor + mar);
+                    }
+                    auto_floors[slot_i] = floor.min(column_sizes[*col]);
+                }
+                let shrinkable: f32 = auto_cols.iter().enumerate().map(|(i, col)| (column_sizes[*col] - auto_floors[i]).max(0.0)).sum();
+                if shrinkable > 0.01 {
+                    let overflow_w = used_w_before_auto_shrink - cw;
+                    let to_shrink = overflow_w.min(shrinkable);
+                    for (i, col) in auto_cols.iter().enumerate() {
+                        let excess = (column_sizes[*col] - auto_floors[i]).max(0.0);
+                        column_sizes[*col] -= to_shrink * (excess / shrinkable);
+                    }
+                }
             }
         }
         // auto 列先按 justify-content（normal≈stretch）吃掉剩余宽度，再量 auto 行高：
@@ -1095,7 +1125,42 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 for row in cell.row..last { row_sizes[row] += share; }
             }
         }
-                // 剩余空间分配：`align-content` / `justify-content`。
+                // N1（#208）：行方向 Fr 剩余分配必须在 align-content:stretch 与首趟 place_grid 之前完成，
+        // 否则 stretch 会把 Fr 未吃的剩余空间全灌进 Auto 行（#208 因此 row1=0、Auto 行被抬到 710）。
+        // 这里直接覆写 Fr 行的临时内容测量值；minmax Fr 行满足 max(min, fr份额)。
+        let row_fr_sum: f32 = rows.iter().map(|spec| match spec {
+            TrackSpec::Fr(value) => *value,
+            TrackSpec::MinMaxFr(_, fr) => *fr,
+            _ => 0.0,
+        }).sum();
+        if row_fr_sum > 0.0 {
+            if ch > 0.0 {
+                let gaps_for_fr = row_gap * (row_count as f32 - 1.0).max(0.0);
+                let mut non_fr_h = 0.0f32;
+                for (row, spec) in rows.iter().enumerate() {
+                    if !matches!(spec, TrackSpec::Fr(_) | TrackSpec::MinMaxFr(..)) {
+                        non_fr_h += row_sizes.get(row).copied().unwrap_or(0.0);
+                    }
+                }
+                let leftover_fr = (ch - non_fr_h - gaps_for_fr).max(0.0);
+                for (row, spec) in rows.iter().enumerate() {
+                    match spec {
+                        TrackSpec::Fr(f) => { row_sizes[row] = leftover_fr * *f / row_fr_sum; }
+                        TrackSpec::MinMaxFr(min, f) => { row_sizes[row] = (leftover_fr * *f / row_fr_sum).max(*min); }
+                        _ => {}
+                    }
+                }
+            } else {
+                // 容器高度 auto（ch<=0）时 fr 行退回内容尺寸，但仍保留 minmax min 下限。
+                for (row, spec) in rows.iter().enumerate() {
+                    if let TrackSpec::MinMaxFr(min, _) = spec {
+                        if row_sizes[row] < *min { row_sizes[row] = *min; }
+                    }
+                }
+            }
+        }
+
+        // 剩余空间分配：`align-content` / `justify-content`。
         //
         // 默认值 normal 在 grid 里等价 stretch：**auto 轨道**吃掉剩余空间。少这一步，
         // 单一 auto 轨道就永远等于内容尺寸，`place-items:center` 因此没有着力点——
@@ -1291,5 +1356,50 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 self.layout_box(cell.index, x + kid_margin.left + dx, y + kid_margin.top + dy, avail_w, ch, kid_font, base, forced, &[]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod n12_grid_tests {
+    use super::{parse_tracks, parse_tracks_b6, parse_track_token_with_font, TrackSpec};
+
+    #[test]
+    fn n12_minmax_fr_keeps_rem_min_and_factor_across_parsers() {
+        for tracks in [
+            parse_tracks("minmax(10rem,1fr) auto", 728.0, 16.0, 18.0),
+            parse_tracks_b6("minmax(10rem,1fr) auto", 728.0, 16.0, 18.0),
+        ] {
+            assert_eq!(tracks.len(), 2);
+            match tracks[0] {
+                TrackSpec::MinMaxFr(min, fr) => {
+                    assert!((min - 160.0).abs() < 1e-4, "10rem should resolve to 160px, got {min}");
+                    assert!((fr - 1.0).abs() < 1e-6);
+                }
+                _ => panic!("expected MinMaxFr for minmax(10rem,1fr)"),
+            }
+            assert!(matches!(tracks[1], TrackSpec::Auto));
+        }
+        // em / % / px 下限解析
+        match parse_track_token_with_font("minmax(2em, 2fr)", 500.0, 12.0) {
+            TrackSpec::MinMaxFr(min, fr) => {
+                assert!((min - 24.0).abs() < 1e-4);
+                assert!((fr - 2.0).abs() < 1e-6);
+            }
+            _ => panic!("expected em min MinMaxFr"),
+        }
+        match parse_track_token_with_font("minmax(10%, 1fr)", 400.0, 16.0) {
+            TrackSpec::MinMaxFr(min, _) => assert!((min - 40.0).abs() < 1e-4),
+            _ => panic!("expected % min MinMaxFr"),
+        }
+        // min 内含嵌套括号逗号的 min() 函数
+        match parse_track_token_with_font("minmax(min(10rem, 200px), 1fr)", 400.0, 16.0) {
+            TrackSpec::MinMaxFr(min, _) => assert!((min - 160.0).abs() < 1e-4),
+            _ => panic!("expected nested comma min MaxFr"),
+        }
+        // 非 fr 上限 minmax 保持原「取上限」语义；普通 token 行为不变
+        assert!(matches!(parse_track_token_with_font("minmax(100px, 200px)", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 200.0).abs() < 1e-4));
+        assert!(matches!(parse_track_token_with_font("1fr", 400.0, 16.0), TrackSpec::Fr(v) if (v - 1.0).abs() < 1e-6));
+        assert!(matches!(parse_track_token_with_font("auto", 400.0, 16.0), TrackSpec::Auto));
+        assert!(matches!(parse_track_token_with_font("24px", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 24.0).abs() < 1e-4));
     }
 }
