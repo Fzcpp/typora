@@ -442,3 +442,71 @@ test('SCROLL-PAINT-1 sticky 子项钉住几何、getBoundingClientRect 与 scrol
   }
 });
 
+// ---- F8: contentExtent 在内层滚动/裁切容器处剪枝（Chrome 3×3 矩阵 + 边界） ----
+function makeF8Pair(outerOverflow, innerOverflow, pad = 0) {
+  const outer = make({ x: 0, y: 0, w: 200, h: 200, style: { overflow: outerOverflow } });
+  if (pad) {
+    outer.style.paddingTop = pad + 'px'; outer.style.paddingBottom = pad + 'px';
+    outer.style.paddingLeft = pad + 'px'; outer.style.paddingRight = pad + 'px';
+    outer._computed = null;
+  }
+  const inner = make({ x: pad, y: pad, w: 200 - 2 * pad, h: 100, style: { overflow: innerOverflow }, parent: outer });
+  make({ x: pad, y: pad, w: 170, h: 800, parent: inner });
+  return { outer, inner };
+}
+
+test('F8 contentExtent 3×3 矩阵：内层 hidden/auto 剪枝外层只计其 border-box 底（200），visible 下钻（800），起点自身不剪', () => {
+  const expected = { hidden: 200, auto: 200, visible: 800 };
+  for (const ov of ['hidden', 'auto', 'visible']) {
+    for (const iv of ['hidden', 'auto', 'visible']) {
+      const { outer, inner } = makeF8Pair(ov, iv);
+      assert.equal(outer.scrollHeight, expected[iv], '外 ' + ov + ' / 内 ' + iv + ' outer.scrollHeight 应 ' + expected[iv]);
+      // 内层容器自身读 scrollHeight 时作为起点绝不剪枝，仍能读到自己完整 800px 内容范围。
+      assert.equal(inner.scrollHeight, 800, '内层自身 scrollHeight 仍为 800（ov=' + ov + ', iv=' + iv + '）');
+    }
+  }
+});
+
+test('F8 contentExtent 对照：普通嵌套 800、margin 折叠底、absolute 子项与 padding 组合对齐 Chrome 实测', () => {
+  // 普通嵌套（无 overflow）外 200 高：scrollHeight=800。
+  const plain = make({ x: 0, y: 0, w: 200, h: 200 });
+  const mid = make({ x: 0, y: 0, w: 200, h: 800, parent: plain });
+  make({ x: 0, y: 0, w: 200, h: 800, parent: mid });
+  assert.equal(plain.scrollHeight, 800);
+
+  // 内 visible + 子 margin-top 20 / 底 margin 30 不计溢出尾：外层 scrollHeight=820。
+  const margOuter = make({ x: 0, y: 0, w: 200, h: 200, style: { overflow: 'auto' } });
+  const margInner = make({ x: 0, y: 0, w: 200, h: 100, style: { overflow: 'visible' }, parent: margOuter });
+  make({ x: 0, y: 20, w: 200, h: 800, parent: margInner });
+  assert.equal(margOuter.scrollHeight, 820);
+
+  // absolute 子 800（父 relative、overflow visible）计入外层：800。
+  const absOuter = make({ x: 0, y: 0, w: 200, h: 200, style: { position: 'relative', overflow: 'visible' } });
+  make({ x: 0, y: 0, w: 50, h: 800, style: { position: 'absolute' }, parent: absOuter });
+  assert.equal(absOuter.scrollHeight, 800);
+
+  // 外 auto + padding15、内 auto：剪枝后 Chrome 为 200（修前 Typora 830）；外 visible + padding15 + 普通 800：815。
+  assert.equal(makeF8Pair('auto', 'auto', 15).outer.scrollHeight, 200);
+  const padv = make({ x: 0, y: 0, w: 200, h: 200, style: { overflow: 'visible', paddingTop: '15px', paddingLeft: '15px' } });
+  make({ x: 15, y: 15, w: 170, h: 800, parent: padv });
+  assert.equal(padv.scrollHeight, 815);
+});
+
+test('F8 contentExtent 支持 overflowX/overflowY 分项、scroll/overlay 值，并保留默认关的回退开关', () => {
+  for (const st of [{ overflowX: 'auto' }, { overflowY: 'hidden' }, { overflow: 'scroll' }, { overflow: 'overlay' }]) {
+    const outer = make({ x: 0, y: 0, w: 200, h: 200 });
+    const inner = make({ x: 0, y: 0, w: 200, h: 100, style: st, parent: outer });
+    make({ x: 0, y: 0, w: 180, h: 800, parent: inner });
+    assert.equal(outer.scrollHeight, 200, '分项/取值 ' + JSON.stringify(st) + ' 应剪枝为 200');
+  }
+  const { outer } = makeF8Pair('visible', 'hidden');
+  globalThis.__typoraDisableContentExtentPrune = true;
+  try {
+    assert.equal(outer.scrollHeight, 800, '回退开关开启时恢复旧下钻得 800');
+  } finally {
+    delete globalThis.__typoraDisableContentExtentPrune;
+  }
+  assert.equal(outer.scrollHeight, 200);
+});
+
+
