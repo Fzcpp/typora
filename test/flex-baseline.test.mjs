@@ -165,3 +165,66 @@ test('PM-HUD-1 min-content / min-width 下限不压破，flex-end 负偏移对�
   const stCol = fcRun({ width: '110px', alignItems: 'stretch' }, [fcNode('div', {}, [fcNode('div', { width: '30px', height: '10px' })])]);
   assert.ok(Math.abs(stCol.children[0].layout.w - 110) < 0.5, 'stretch 子项仍填满父交叉宽 110');
 });
+
+// ---- ABS-SHRINK-1（#214）绝对定位 width:auto shrink-to-fit = min(max(min-content, available), max-content) 真实 dist wasm ----
+const absEdge = (t, r, b, l) => ({
+  paddingTop: t + "px", paddingRight: r + "px", paddingBottom: b + "px", paddingLeft: l + "px",
+});
+const absBorder = (w) => ({
+  borderTopWidth: w + "px", borderRightWidth: w + "px", borderBottomWidth: w + "px", borderLeftWidth: w + "px",
+});
+const absBtn = (label, extra = {}) => fcNode("button", {
+  boxSizing: "border-box", minWidth: "44px", fontSize: "10px", lineHeight: "14px",
+  ...absEdge(6, 8, 6, 8), ...absBorder(1), ...extra,
+}, [], label);
+const runAbs = (barStyle, kids) => {
+  const bar = fcNode("nav", {
+    position: "absolute", display: "flex", boxSizing: "border-box",
+    columnGap: "5px", gap: "5px", ...absEdge(5, 5, 5, 5), ...absBorder(1),
+    ...barStyle,
+  }, kids || [absBtn("连击"), absBtn("靶心"), absBtn("闯关"), absBtn("攀爬")]);
+  const host = fcNode("div", { position: "relative", width: "390px", height: "844px", boxSizing: "border-box" }, [bar]);
+  const body = fcNode("body", { margin: "0px", width: "390px", height: "844px", boxSizing: "border-box" }, [host]);
+  const resp = fcKernel.layout(buildRequest(body, { width: 390, height: 844 }, { measure: fcMeasure }));
+  applyBoxes(body, resp);
+  return body.children[0].children[0];
+};
+
+test("abs-shrink-to-fit #214：left:50% flex 栏 4 个 min-width:44 按钮 min-content 下限托底得外宽 203（不压成 195）", () => {
+  for (const transform of ["translateX(-50%)", "none"]) {
+    const bar = runAbs({ left: "50%", transform });
+    assert.ok(Math.abs(bar.layout.w - 203) < 0.5, "left:50% " + transform + " 外宽应 203，实际 " + bar.layout.w);
+    assert.ok(Math.abs(bar.contentLayout.w - 191) < 0.5, "内容宽应 191（4×44+3×5），实际 " + bar.contentLayout.w);
+    assert.ok(Math.abs(bar.layout.x - 195) < 0.5, "left:50% 静态定位左缘 195（transform 视觉位移另算），实际 " + bar.layout.x);
+  }
+});
+
+test("abs-shrink-to-fit #214：right 单侧与 left/right 双 inset 拉伸公式不误改", () => {
+  const rightBar = runAbs({ left: "auto", right: "20px" });
+  assert.ok(Math.abs(rightBar.layout.w - 203) < 0.5, "right:20px 外宽仍应 203，实际 " + rightBar.layout.w);
+  assert.ok(Math.abs(rightBar.layout.x - (390 - 20 - rightBar.layout.w)) < 0.5, "right:20px 贴右 x 应由含外宽反推，实际 x=" + rightBar.layout.x);
+  const left20 = runAbs({ left: "20px" });
+  assert.ok(Math.abs(left20.layout.w - 203) < 0.5, "left:20px available 充足时按 max-content 203，实际 " + left20.layout.w);
+  const stretched = runAbs({ left: "10px", right: "10px" });
+  assert.ok(Math.abs(stretched.layout.w - (390 - 20)) < 0.5, "left/right 均非 auto 时仍按两侧 inset 拉伸外宽 370，实际 " + stretched.layout.w);
+});
+
+test("abs-shrink-to-fit #214：通用 min/max 公式（宽按钮 min-content 合宽 617 不压破、长文本超 available 收缩折行）", () => {
+  const wide = runAbs({ left: "50%" }, [absBtn("宽按钮一", { width: "300px" }), absBtn("宽按钮二", { width: "300px" })]);
+  assert.ok(Math.abs(wide.layout.w - 617) < 1, "两个 300px 按钮 flex min-content 下限外宽应为 300+300+5+10+2=617（原生实测一致），实际 " + wide.layout.w);
+  const longText = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥".repeat(2); // 60 字 ×10px = 600 max-content 内容宽
+  const textBar = fcNode("div", { position: "absolute", left: "100px", fontSize: "14px", lineHeight: "20px", boxSizing: "border-box", ...absEdge(4, 4, 4, 4), ...absBorder(1) }, [], longText);
+  const host = fcNode("div", { position: "relative", width: "390px", height: "800px" }, [textBar]);
+  const body = fcNode("body", { margin: "0px", width: "390px", height: "800px" }, [host]);
+  const resp = fcKernel.layout(buildRequest(body, { width: 390, height: 800 }, { measure: fcMeasure, advances: (st, t) => Array.from(String(t || '')).map(() => 10) }));
+  applyBoxes(body, resp);
+  const tb = body.children[0].children[0];
+  // available 内容宽 = 390 - left 100 - chrome 10 = 280；max-content 300 被 available 夹到 280，外宽 290
+  assert.ok(Math.abs(tb.layout.w - 290) < 1, "长文本超 available 应按 available 收至外宽 290，实际 " + tb.layout.w);
+});
+
+test("abs-shrink-to-fit #214：box-sizing:content-box 容器同样按内容 min-content 191 得外宽 203 不双扣 chrome", () => {
+  const bar = runAbs({ left: "50%", boxSizing: "content-box" });
+  assert.ok(Math.abs(bar.layout.w - 203) < 0.5, "content-box 容器外宽应 191 内容 + 12 chrome = 203，实际 " + bar.layout.w);
+  assert.ok(Math.abs(bar.contentLayout.w - 191) < 0.5);
+});
