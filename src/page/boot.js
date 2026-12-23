@@ -1756,11 +1756,13 @@ export async function startTypora(options = {}) {
   const svgStyleText = svgStyleTextOf(compiled.rules || []);
   // 绘制吃**级联**样式：运行时创建的节点（关卡卡、徽标）样式袋是空的，用袋子画不出
   // 背景与边框。缺省背景由 css.js 兜底成 transparent，不会再把整页刷黑。
+  const imageAwareRunInvalidationOn = () => globalThis.__typoraEnableImageAwareRunInvalidation === true
+    && globalThis.__typoraDisableImageAwareRunInvalidation !== true;
   let scene = createScenePainter({
     renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
     transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
     // 图片解码完成通知：强制下一帧重绘并清段缓存（含图段在解码完成前烘焙的空白会被重建）。
-    onImageReady: () => { forcePaint = true; forceUi = true; }
+    onImageReady: () => { forcePaint = true; if (!imageAwareRunInvalidationOn()) forceUi = true; }
   });
   const bodyStyle = styleOfNode(root);
   const background = parseColor(bodyStyle.backgroundColor || "#05070c");
@@ -2259,7 +2261,7 @@ export async function startTypora(options = {}) {
     scene = createScenePainter({
       renderer, viewport, styleOf: sceneStyleOf, renderStyleOf: sceneRenderStyleOf, svgStyleText, rasterScale: renderScale,
       transformMatrix: compat.transformMatrix, transformOrigin: compat.transformOrigin,
-      onImageReady: () => { forcePaint = true; forceUi = true; }
+      onImageReady: () => { forcePaint = true; if (!imageAwareRunInvalidationOn()) forceUi = true; }
     });
     // 新 renderer 的 backgroundImages 是空表：把已解码的整表回填回去（纹理仍在同一个 gl 上下文）。
     backgroundImages.attachRenderer(renderer);

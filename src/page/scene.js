@@ -144,6 +144,10 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   let textTexture = null;
   let textTextureVersion = -1;
   const imageCache = new Map();
+  // R-IMG：图片 ready 按版本快照局部失效段缓存（默认 off；B5a 开启时自动让位）。
+  let imageNotifyEpoch = 0;
+  let lastCheckedImageEpoch = 0;
+  let imageRefsCollector = null;
   const canvasTextures = new Map();
   // 静态 UI 的绘制清单跨帧复用：只有树里出现脏标记时才重新收集样式/文字/变换。
   let cachedItems = null;
@@ -173,6 +177,14 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   let runPaintStampSeq = 0;
   const runStableEnabled = () => globalThis.__typoraEnableRunCacheStable === true
     && globalThis.__typoraDisableRunCacheStable !== true;
+  const runImageAwareEnabled = () => globalThis.__typoraEnableImageAwareRunInvalidation === true
+    && globalThis.__typoraDisableImageAwareRunInvalidation !== true;
+  const rImgActive = () => runImageAwareEnabled() && !runStableEnabled();
+  const bumpImageAwareProbe = (key, amount = 1) => {
+    if (!rImgActive()) return;
+    const p = globalThis.__typoraImageAwareRunProbe;
+    if (p && typeof p === "object") p[key] = (p[key] || 0) + amount;
+  };
   const bumpStableProbe = (key, amount = 1) => {
     if (!runStableEnabled()) return;
     const p = globalThis.__typoraRunCacheStableProbe;
@@ -583,23 +595,36 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     if (!src) return null;
     const cacheKey = String(src);
     const cached = imageCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      if (imageRefsCollector) imageRefsCollector.push(cached);
+      return cached;
+    }
     const image = new Image();
     // 加载完成必须触发重绘：静态段的第一帧可能在图片解码完成前就把空白烘焙进段缓存，
     // 之后永远命中缓存不再重画（卡面图标空白的真因）。onload 里通知 boot 置 forceUi
     // （下一帧 clearRuns 重建含图段），与背景图的 onTextureReady 同一条链。
-    const notifyReady = () => { try { if (typeof onImageReady === 'function') onImageReady(); } catch { /* 通知失败下一帧自然重绘 */ } };
+    // R-IMG 维护版本号与 epoch：仅真出图（complete && naturalWidth>0）时 bump，避免 onerror 空触发；回调签名不变。
+    let entryRef = null;
+    const notifyReady = () => {
+      if (entryRef && image.complete && image.naturalWidth > 0) {
+        entryRef.version = (entryRef.version || 0) + 1;
+        imageNotifyEpoch += 1;
+      }
+      try { if (typeof onImageReady === 'function') onImageReady(); } catch { /* 通知失败下一帧自然重绘 */ }
+    };
     try { image.onload = notifyReady; image.onerror = notifyReady; } catch { /* 无 onload 时靠后续帧自然命中 */ }
     // wx 真机对分包相对路径返回 RET_NOT_EXISTS、只认 base64 Data URI；统一让平台级
     // 解析器先把包内图片读成 data URL（运行时的 <img> 与 SVG 都走这里）。
     const resolveImageSrc = globalThis.__typoraResolveImageSrc;
     const loadSrc = typeof resolveImageSrc === "function" ? resolveImageSrc(cacheKey) : cacheKey;
-    image.src = loadSrc;
     // resolved src 在 entry 上留一份：wx 的图片对象可能没有可用的 src getter（只有 setter），
     // renderer 判断“要不要按 SVG 重光栅化”不能依赖回读 image.src；否则会把解码好的
     // SVG 图片直接传给 texImage2D，首屏任何带内联 SVG 的界面都会抛错整屏消失。
-    const entry = { image, texture: null, natural: [0, 0], src: loadSrc };
+    const entry = { image, texture: null, natural: [0, 0], src: loadSrc, version: 0 };
+    entryRef = entry;
     imageCache.set(cacheKey, entry);
+    if (imageRefsCollector) imageRefsCollector.push(entry);
+    image.src = loadSrc;
     return entry;
   };
 
@@ -3994,7 +4019,15 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (sizedLayer) renderer.beginRunLayer([bx, by, bw, bh], 0);
       else renderer.beginLayer(0);
       const begin1 = buildProbeOn ? performance.now() : 0;
-      for (const item of drawList) drawItem(item);
+      const rImgOn = rImgActive();
+      const savedImageRefsCollector = imageRefsCollector;
+      const collectedImageEntries = rImgOn ? [] : null;
+      if (rImgOn) imageRefsCollector = collectedImageEntries;
+      try {
+        for (const item of drawList) drawItem(item);
+      } finally {
+        imageRefsCollector = savedImageRefsCollector;
+      }
       const drawEnd = buildProbeOn ? performance.now() : 0;
       const texture = renderer.captureLayer([bx, by, bw, bh]);
       const captureEnd = buildProbeOn ? performance.now() : 0;
@@ -4014,6 +4047,17 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       if (!texture) return null;
       runBytes += bytes;
       const entry = { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes, items: segmentItems };
+      if (rImgOn) {
+        // drawItem 循环结束后统一回写：首建前已就绪的图片画进像素的就是当前版本，不自我误触发重画。
+        const seenImages = new Set();
+        const refs = [];
+        for (const imgEntry of collectedImageEntries) {
+          if (!imgEntry || seenImages.has(imgEntry)) continue;
+          seenImages.add(imgEntry);
+          refs.push({ entry: imgEntry, version: imgEntry.version || 0 });
+        }
+        entry.imageRefs = refs;
+      }
       if (stableBuild) {
         // 在 drawItem 之后采集签名：位图纹理与 mask 纹理引用正是本次烘焙实际用到的对象。
         entry.sigs = segmentItems.map(captureItemSig);
@@ -4059,6 +4103,30 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     }
     const verifyAllRuns = runStableNow && options.redrawUi === true;
     if (options.redrawUi === true && !runStableNow) clearRuns();
+    // R-IMG：平时每帧只做 1 次整数比较；仅当图片版本变化且 R-IMG 生效（B5a 关闭）时扫段做局部失效。
+    if (imageNotifyEpoch !== lastCheckedImageEpoch && !runStableNow && rImgActive()) {
+      lastCheckedImageEpoch = imageNotifyEpoch;
+      bumpImageAwareProbe("scans", 1);
+      for (const [head, variants] of [...runCache.entries()]) {
+        const kept = [];
+        let droppedHere = 0;
+        for (const entry of variants) {
+          let stale = !entry.imageRefs;
+          if (!stale) {
+            for (let i = 0; i < entry.imageRefs.length; i += 1) {
+              const ref = entry.imageRefs[i];
+              if ((ref.entry.version || 0) !== ref.version) { stale = true; break; }
+            }
+          }
+          if (stale) { dropRun(entry); droppedHere += 1; } else kept.push(entry);
+        }
+        if (droppedHere) {
+          bumpImageAwareProbe("droppedSegments", droppedHere);
+          if (kept.length) runCache.set(head, kept);
+          else runCache.delete(head);
+        }
+      }
+    }
 
     const segments = [];
     let run = null;
