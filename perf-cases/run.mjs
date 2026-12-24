@@ -232,15 +232,21 @@ async function runOne(browser, scenario, variant, viewport, trial, helpersBase, 
       await cdp.detach().catch(() => {}); cdp = null;
     }
     const after = await readMetrics(page);
-    const engineRaw = await collectEngineMetrics(page);
+    const engineRaw = isNativeArm ? null : await collectEngineMetrics(page);
     const functional = await scenario.assertState(page, ctx, helpers).catch(e => ({ ok: false, detail: String(e && e.message || e) }));
     const deltas = after && after.rafDeltas ? after.rafDeltas : [];
     const mutA = before ? before.mutations : { added: 0, removed: 0, attrs: 0, text: 0 };
     const mutB = after ? after.mutations : mutA;
-    const engine = summarizeFrames(engineRaw.frames || []);
-    engine.metricSource = engineRaw.source;
-    engine.hasTypora = !!engineRaw.hasTypora;
-    if (engineRaw.official) engine.official = engineRaw.official;
+    const engine = isNativeArm
+      ? { unavailableOnNative: true, frameCount: 0, avg: summarizeFrames([]).avg }
+      : summarizeFrames((engineRaw && engineRaw.frames) || []);
+    if (!isNativeArm && engineRaw) {
+      engine.metricSource = engineRaw.source;
+      engine.hasTypora = !!engineRaw.hasTypora;
+      if (engineRaw.official) engine.official = engineRaw.official;
+      if (engineRaw.officialNote) engine.officialNote = engineRaw.officialNote;
+      if (engineRaw.crossCheck) engine.crossCheck = engineRaw.crossCheck;
+    }
     const travel = travelOf(traceMeta);
     const invalidReasons = [];
     if (!functional || !functional.ok) invalidReasons.push('functional-failed');
@@ -273,7 +279,7 @@ async function runOne(browser, scenario, variant, viewport, trial, helpersBase, 
         cpuProfile: profileSummary
       }
     };
-    if (args.saveFrames) result.metrics.engineFrames = (engineRaw.frames || []).slice(0, 500);
+    if (args.saveFrames) result.metrics.engineFrames = ((engineRaw && engineRaw.frames) || []).slice(0, 500);
     return result;
   } catch (e) {
     return { scenarioId: scenario.id, variant: variant ? variant.name : 'baseline', arm: arm || 'typBase', viewport, trial, expectInvalid: !!(variant && variant.expectInvalid), functionalOk: false, functionalDetail: 'error: ' + String(e && e.message || e).slice(0, 500), valid: false, invalidReasons: ['error'], pageErrors, metrics: null };
@@ -504,13 +510,37 @@ const allProfiles = samples.map(s => s.metrics && s.metrics.cpuProfile).filter(B
 const hints = buildHints(aggregates, allProfiles[0] || null);
 const timingKind = exclusiveRequested ? 'exclusive' : 'non-exclusive-reference';
 const gateConfirmed = (budgets.budgets || []).filter(b => b.confirmed === true);
-const gate = args.gate ? (gateConfirmed.length ? { status: 'checked', confirmedCount: gateConfirmed.length } : { status: 'no-confirmed-budgets', confirmedCount: 0 }) : { status: 'not-run' };
+let gateFailed = 0;
+let negativeControlsRejected = 0;
+const gateLines = [];
+if (args.gate) {
+  for (const s of invalidSamples) {
+    if (s.expectInvalid) { negativeControlsRejected++; gateLines.push('[perf-cases][gate] OK negative-control rejected ' + s.scenarioId + ' ' + s.variant + ' (' + (s.invalidReasons || []).join(',') + ')'); continue; }
+    gateLines.push('[perf-cases][gate] FAIL invalid ' + s.scenarioId + ' ' + s.variant + ' ' + (s.invalidReasons || []).join(',')); gateFailed++;
+  }
+  for (const s of samples) {
+    if (s.expectInvalid && s.valid) { gateLines.push('[perf-cases][gate] FAIL negative-control unexpectedly valid ' + s.scenarioId + ' ' + s.variant); gateFailed++; }
+  }
+  for (const b of gateConfirmed) {
+    for (const s of samples.filter(x => x.valid && (b.scenario === '*' || x.scenarioId === b.scenario))) {
+      let v = null;
+      if (b.metric === 'raf.p95') v = s.metrics && s.metrics.raf ? s.metrics.raf.p95 : null;
+      else if (b.metric === 'mutationsDelta.added') v = s.metrics && s.metrics.mutationsDelta ? s.metrics.mutationsDelta.added : null;
+      else if (b.metric === 'engine.avg.runBuilds') v = s.metrics && s.metrics.engine && s.metrics.engine.avg ? s.metrics.engine.avg.runBuilds : null;
+      if (typeof v === 'number' && Number.isFinite(v)) { const pass = b.op === '<=' ? v <= b.limit : v >= b.limit; if (!pass) { gateLines.push('[perf-cases][gate] FAIL ' + s.scenarioId + ' ' + b.metric + '=' + v); gateFailed++; } }
+    }
+  }
+}
+const gate = args.gate
+  ? { ...(gateConfirmed.length ? { status: 'checked', confirmedCount: gateConfirmed.length } : { status: 'no-confirmed-budgets', confirmedCount: 0 }), failed: gateFailed, negativeControlsRejected }
+  : { status: 'not-run', failed: 0, negativeControlsRejected: 0 };
 const summary = {
   schemaVersion: 2,
   generatedAt: new Date().toISOString(),
   timing: { wallClockTimingKind: timingKind, exclusive: exclusiveRequested, windowValid: exclusiveRequested ? (lockInfo && lockInfo.lockHeldThroughout && postChrome >= 0) : false, lock: lockInfo, postChromeCount: postChrome, openContextsAfterClose: (() => { try { return browser.contexts().length; } catch { return null; } })() },
   env: fingerprint,
   scenarios: aggregates,
+  samples,
   comparisons,
   renderChecks,
   gate,
@@ -558,24 +588,7 @@ if (args.baseline) {
   } catch (e) { console.log('[perf-cases] baseline compare skipped: ' + String(e && e.message || e)); }
 }
 if (args.gate) {
-  let failed = 0;
-  let negativeControlsRejected = 0;
-  for (const s of invalidSamples) {
-    if (s.expectInvalid) { negativeControlsRejected++; console.log('[perf-cases][gate] OK negative-control rejected ' + s.scenarioId + ' ' + s.variant + ' (' + (s.invalidReasons || []).join(',') + ')'); continue; }
-    console.log('[perf-cases][gate] FAIL invalid ' + s.scenarioId + ' ' + s.variant + ' ' + (s.invalidReasons || []).join(',')); failed++;
-  }
-  for (const s of samples) {
-    if (s.expectInvalid && s.valid) { console.log('[perf-cases][gate] FAIL negative-control unexpectedly valid ' + s.scenarioId + ' ' + s.variant); failed++; }
-  }
-  for (const b of gateConfirmed) {
-    for (const s of samples.filter(x => x.valid && (b.scenario === '*' || x.scenarioId === b.scenario))) {
-      let v = null;
-      if (b.metric === 'raf.p95') v = s.metrics && s.metrics.raf ? s.metrics.raf.p95 : null;
-      else if (b.metric === 'mutationsDelta.added') v = s.metrics && s.metrics.mutationsDelta ? s.metrics.mutationsDelta.added : null;
-      else if (b.metric === 'engine.avg.runBuilds') v = s.metrics && s.metrics.engine && s.metrics.engine.avg ? s.metrics.engine.avg.runBuilds : null;
-      if (typeof v === 'number' && Number.isFinite(v)) { const pass = b.op === '<=' ? v <= b.limit : v >= b.limit; if (!pass) { console.log('[perf-cases][gate] FAIL ' + s.scenarioId + ' ' + b.metric + '=' + v); failed++; } }
-    }
-  }
-  console.log('[perf-cases][gate] failed=' + failed + ' negativeControlsRejected=' + negativeControlsRejected + ' status=' + gate.status);
-  if (failed) process.exit(1);
+  for (const line of gateLines) console.log(line);
+  console.log('[perf-cases][gate] failed=' + gateFailed + ' negativeControlsRejected=' + negativeControlsRejected + ' status=' + gate.status);
+  if (gateFailed) process.exit(1);
 }

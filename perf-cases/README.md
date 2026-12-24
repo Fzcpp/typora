@@ -60,6 +60,14 @@ run.mjs 通过 `TYPORA_NODE_MODULES`（或 worktree node_modules）加载 playwr
 
 三臂 native/typBase/typVariant；公共指标三臂比，引擎专有指标只比 typ 两臂。差分之差看 excessMaxBoxDelta，renderRegressionSuspect 触发 high hint。先读 summary.json → hints → compare.json，再按需 --profile/--save-frames 下钻。
 
+### 引擎指标来源（metrics-adapter ↔ `__typoraMetrics`）
+
+- `startMetricsProbe` 在 `scenario.setup` 之后注入 rAF 探针（`__perfFrameProbe`）作兜底与交叉核对，并在页面挂载了 `globalThis.__typoraMetrics.start` 时调用 `start('perf-cases', { capacity: 2000 })`。
+- 采集时 `__typoraMetrics` 存在且处于 active：`collectEngineMetrics` 调 `stop({ includeFrames: true })` 停止录制，把官方槽位映射成标准帧（`diagDrawCalls→drawCalls`、`diagBackdropMs→backdropMs`、`diagBuildRunMs→buildRunMs` 等），`engine.metricSource` 标为 `'__typoraMetrics'`，`engine.avg`/`frameCount` 即官方录制帧的聚合；`engine.official` 只存摘要对象（`schemaVersion/active/label/capacity/recordedFrames/overwrittenFrames/summary/layoutKindCounts/topLayoutWho/topLayoutSources`，不重复存大 `frames` 数组）。
+- 同时输出 `engine.crossCheck`（`officialFrameMsMean` vs rAF 探针 `probeFrameMsMean`、`probeFrameCount`、`deltaPct`，任一均值缺失或为 0 时 `deltaPct` 为 `null`），用于核对官方帧摘要与 rAF 探针口径。
+- `__typoraMetrics` 存在但未 active（如 variant 重载页面或 start 失败）：不误标官方来源，回退 rAF 探针 / `lastFrame` 帧并标 `metricSource: 'lastFrame-rAF-probe'`、`officialNote: 'present-but-inactive'`（附 `official` 摘要）。页面无 `__typoraMetrics`（如合成页 `composed-scroll-layers`）同样走 `'lastFrame-rAF-probe'`。
+- `native` 臂不采集 Typora 引擎指标，`engine` 标 `unavailableOnNative: true`、`frameCount: 0`，不计算跨类 deltaPct。
+
 防假位移负例（render-break）必须证明位移落到真实 DOM 盒上：合成页用 `cssAblation(..., { rectSelector })` 注入 `<style>` 并前后对比 DOMRect；Typora 页的 `document.head` 是 shim、动态 `<style>` 不进构建期级联，改用 `inlineTransformVariant(selector, transform)` 写内联样式，再经 `getBoundingClientRect` 回读位移量（verify 返回 `maxShiftPx`/`computedTransform`）。
 
 
