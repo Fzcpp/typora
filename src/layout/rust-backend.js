@@ -390,9 +390,11 @@ export function compactStyle(source, viewport, parentFontPx, rootFontPx = 16) {
   const rootPx = Number(rootFontPx) > 0 ? Number(rootFontPx) : 16;
   // 回退开关：请求侧把 flex baseline 降级为 flex-start（旧顶对齐/最高子项语义）。
   const baselineOff = globalThis.__typoraDisableFlexBaselineAlign === true;
+  // #220 回退开关：置 true 时经 extras 样式键通知 Rust 恢复修前 grid min-height 交叉高口径。
+  const gridCrossOff = globalThis.__typoraDisableFlexWrapCrossIntrinsicFix === true;
   const cached = COMPACT_STYLE_CACHE.get(source);
   if (cached && cached.width === width && cached.height === height && cached.parentFontPx === parentFontPx
-    && cached.rootFontPx === rootPx && cached.baselineOff === baselineOff) {
+    && cached.rootFontPx === rootPx && cached.baselineOff === baselineOff && cached.gridCrossOff === gridCrossOff) {
     return cached.value;
   }
   const base = styleFor(source);
@@ -406,7 +408,8 @@ export function compactStyle(source, viewport, parentFontPx, rootFontPx = 16) {
     if (String(value.alignItems ?? '').trim().toLowerCase() === 'baseline') value.alignItems = 'flex-start';
     if (String(value.alignSelf ?? '').trim().toLowerCase() === 'baseline') value.alignSelf = 'flex-start';
   }
-  COMPACT_STYLE_CACHE.set(source, { width, height, parentFontPx, rootFontPx: rootPx, baselineOff, value });
+  if (gridCrossOff) value.__typoraDisableFlexWrapCrossIntrinsicFix = '1';
+  COMPACT_STYLE_CACHE.set(source, { width, height, parentFontPx, rootFontPx: rootPx, baselineOff, gridCrossOff, value });
   return value;
 }
 
@@ -549,6 +552,7 @@ export function buildRequest(root, viewport, options = {}) {
   const nodes = [];
   const entrySigCache = options.entrySigCache instanceof Map ? options.entrySigCache : null;
   const sigCheck = options.sigCheck !== false;
+  const gridCrossSigOff = globalThis.__typoraDisableFlexWrapCrossIntrinsicFix === true;
   const spanOfValue = (value) => {
     const n = Number.parseInt(String(value ?? ''), 10);
     return Number.isFinite(n) && n > 1 ? n : 1;
@@ -636,7 +640,8 @@ export function buildRequest(root, viewport, options = {}) {
         && cachedSig.intrinsicKey === intrinsicKey
         && cachedSig.spanKey === spanKey
         && cachedSig.transformKey === transformKey
-        && cachedSig.svgKey === svgSigKey) {
+        && cachedSig.svgKey === svgSigKey
+        && cachedSig.gridCrossOff === gridCrossSigOff) {
         cachedSig.rawStyle = rawStyle;
         cachedSig.firstStyle = firstLineRaw;
         if (nodeTag !== 'svg' && !(shallowRequest && skipShallowDescend)) descendLight(node, path, cachedSig.ownFontPx, nodeKey);
@@ -657,6 +662,7 @@ export function buildRequest(root, viewport, options = {}) {
         spanKey,
         transformKey,
         svgKey: svgSigKey,
+        gridCrossOff: gridCrossSigOff,
         hidden: false,
         ownFontPx: parentFontPx,
       };

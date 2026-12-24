@@ -442,3 +442,114 @@ test('stretch 的 min-height 高于容器内交叉高可撑高且贴 cross-start
   assert.deepEqual(col, [{ x: 0, y: 0, w: 120, h: 40 }], 'column stretch 子项 max-width 120 生效且 x=0');
 });
 
+
+
+// ---- #220 grid height:auto + min-height 交叉固有高不截断（真实 dist wasm） ----
+const fx220Bytes = readFileSync(new URL('../layout-kernel/dist/layout_kernel.wasm', import.meta.url));
+const fx220Kernel = createWasmKernel((await WebAssembly.instantiate(fx220Bytes, {})).instance.exports);
+const FX220_SWITCH = '__typoraDisableFlexWrapCrossIntrinsicFix';
+const fx220Node = (tag, style, children = []) => ({ tagName: tag, tag, style, _children: children, children, text: '' });
+function fx220Tree() {
+  const mkPower = (id, fx) => fx220Node('button', {
+    display: 'grid', flexGrow: '1', flexShrink: '1', flexBasis: '0px',
+    gridTemplateColumns: '1fr', gridTemplateRows: 'auto auto',
+    height: 'auto', minHeight: '44px', boxSizing: 'border-box',
+    paddingTop: '6px', paddingRight: '4px', paddingBottom: '6px', paddingLeft: '4px',
+    borderTopWidth: '1px', borderRightWidth: '1px', borderBottomWidth: '1px', borderLeftWidth: '1px',
+    alignItems: 'center', justifyItems: 'center', ...(fx ? { height: '63px' } : {})
+  }, [
+    fx220Node('div', { width: '28px', height: '28px', boxSizing: 'border-box' }),
+    fx220Node('div', { height: '21px', lineHeight: '21px' })
+  ]);
+  const bb = fx220Node('div', { display: 'flex', flexWrap: 'wrap', width: '378px', height: 'auto', boxSizing: 'border-box', paddingTop: '8px', paddingRight: '8px', paddingBottom: '8px', paddingLeft: '8px', rowGap: '6px', columnGap: '6px' }, [
+    fx220Node('div', { height: '51.2px', flexGrow: '1', flexShrink: '1', flexBasis: '0px' }),
+    fx220Node('div', { display: 'flex', flexGrow: '1', flexShrink: '1', flexBasis: '100%', alignItems: 'flex-start', columnGap: '5px' }, [mkPower('p1', false), mkPower('p2', false)]),
+    fx220Node('div', { display: 'flex', flexWrap: 'nowrap', flexGrow: '1', flexShrink: '1', flexBasis: '100%', alignItems: 'flex-start', columnGap: '5px' }, [mkPower('nw', false), mkPower('fx', true)]),
+    fx220Node('div', { height: '10px', flexBasis: '100%', flexGrow: '1', flexShrink: '1' })
+  ]);
+  const body = fx220Node('body', { marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px', width: '800px' }, [bb]);
+  return { body, bb, power: bb.children[1].children[0], cost: bb.children[1].children[0].children[1], nw: bb.children[2].children[0], fx: bb.children[2].children[1] };
+}
+function fx220Run(extraOpts = {}, typed = true) {
+  const t = fx220Tree();
+  const prevTyped = globalThis.__typoraDisableTypedCompiledStyle;
+  if (!typed) globalThis.__typoraDisableTypedCompiledStyle = true;
+  try {
+    const req = buildRequest(t.body, { width: 800, height: 600 }, { measure: () => null, ...extraOpts });
+    const resp = fx220Kernel.layout({ ...req, tree: 'fx220-' + (typed ? 't' : 'u') });
+    applyBoxes(t.body, resp);
+  } finally {
+    if (prevTyped === undefined) delete globalThis.__typoraDisableTypedCompiledStyle;
+    else globalThis.__typoraDisableTypedCompiledStyle = prevTyped;
+  }
+  const bottomGap = (t.cost.layout.y + t.cost.layout.h) - (t.power.layout.y + t.power.layout.h);
+  return { powerH: t.power.layout.h, costBottomRel: bottomGap, nwH: t.nw.layout.h, fxH: t.fx.layout.h, bbH: t.bb.layout.h };
+}
+
+test('#220 auto-height grid 的 min-height 下限不截断内容交叉高（63/余7px/对照63），开关打开回退修前 44', () => {
+  delete globalThis[FX220_SWITCH];
+  const normal = fx220Run();
+  assert.ok(Math.abs(normal.powerH - 63) < 0.05, 'powerH expected 63, got ' + normal.powerH);
+  assert.ok(normal.costBottomRel <= 0.5, 'cost 应在按钮内，bottomRel=' + normal.costBottomRel);
+  assert.ok(Math.abs(normal.costBottomRel + 7) < 0.05, 'cost 底距按钮底约 7px，实际 ' + normal.costBottomRel);
+  assert.ok(Math.abs(normal.nwH - 63) < 0.05 && Math.abs(normal.fxH - 63) < 0.05, 'nowrap 与固定高对照均为 63');
+  assert.ok(Math.abs(normal.bbH - 221.2) < 0.1, '容器外高应约 221.2（Chrome 221），实际 ' + normal.bbH);
+
+  globalThis[FX220_SWITCH] = true;
+  try {
+    const off = fx220Run();
+    assert.ok(Math.abs(off.powerH - 44) < 0.05, '开关置位后回退修前 powerH=44，实际 ' + off.powerH);
+    assert.ok(Math.abs(off.costBottomRel - 12) < 0.05, '开关置位后复现溢出 12px，实际 ' + off.costBottomRel);
+    assert.ok(Math.abs(off.bbH - 202.2) < 0.1, '开关置位后容器回退 202.2，实际 ' + off.bbH);
+  } finally {
+    delete globalThis[FX220_SWITCH];
+  }
+  const again = fx220Run();
+  assert.ok(Math.abs(again.powerH - 63) < 0.05, '再次关闭开关恢复 63（compactStyle 缓存正确失效）');
+});
+
+test('#220 开关在非 typed StyleRecord 与 entrySigCache 增量缓存下同样生效且恢复', () => {
+  delete globalThis[FX220_SWITCH];
+  globalThis[FX220_SWITCH] = true;
+  try {
+    const untyped = fx220Run({}, false);
+    assert.ok(Math.abs(untyped.powerH - 44) < 0.05, '非 typed StyleRecord 开关同样回退 44，实际 ' + untyped.powerH);
+  } finally {
+    delete globalThis[FX220_SWITCH];
+  }
+  // entrySigCache 专属同一棵树：在同一棵树对象上连续跑 Full→增量→增量 验证开关翻转即时生效
+  const cache = new Map();
+  const stableOpts = { entrySigCache: cache, sigCheck: true, stableKeys: true, nodeKey: (n, p) => p, measure: () => null };
+  delete globalThis[FX220_SWITCH];
+  const treeObj = fx220Tree();
+  const runShared = () => {
+    const req = buildRequest(treeObj.body, { width: 800, height: 600 }, stableOpts);
+    const resp = fx220Kernel.layout({ ...req, tree: 'fx220-shared' });
+    applyBoxes(treeObj.body, resp);
+    return treeObj.power.layout.h;
+  };
+  assert.ok(Math.abs(runShared() - 63) < 0.05);
+  globalThis[FX220_SWITCH] = true;
+  try {
+    assert.ok(Math.abs(runShared() - 44) < 0.05, 'entrySigCache 在开关翻转后不得复用旧 entry');
+  } finally {
+    delete globalThis[FX220_SWITCH];
+  }
+  assert.ok(Math.abs(runShared() - 63) < 0.05, '开关恢复后 entrySigCache 增量也回到 63');
+});
+
+test('#220 auto 高 grid 在 min-height 大于内容时仍取下限，显式定高不受内容撑开改动', () => {
+  delete globalThis[FX220_SWITCH];
+  // 复用 fx220Tree 结构，将按钮 minHeight 提到 80px（内容 49+chrome14=63 -> 下限 80）
+  const t = fx220Tree();
+  for (const row of [t.bb.children[1], t.bb.children[2]]) {
+    for (const p of row.children) {
+      p.style.minHeight = '80px';
+      if (p.style.height !== '63px') p.style.height = 'auto';
+    }
+  }
+  const req = buildRequest(t.body, { width: 800, height: 600 }, { measure: () => null });
+  applyBoxes(t.body, fx220Kernel.layout({ ...req, tree: 'fx220-mh80' }));
+  assert.ok(Math.abs(t.power.layout.h - 80) < 0.05, 'min-height 80 > 内容 63 时按钮高应为 80，实际 ' + t.power.layout.h);
+  assert.ok(Math.abs(t.fx.layout.h - 80) < 0.05, 'min-height 80 > height 63 时按 min 覆盖取 80，实际 ' + t.fx.layout.h);
+});
