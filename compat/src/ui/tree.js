@@ -3624,7 +3624,16 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   const uaStyle = uaStyleFor(node.tagName, node.attrs);
   if (Object.prototype.hasOwnProperty.call(uaStyle, 'color')) hasColorDeclaration = true;
   // UA 默认 margin/padding 字符串保持原路径（与旧级联 _computed 键值完全一致），简写长手展开只对规则与内联启用。
-  applyEntries(uaStyle, false, null, false);
+  // checkbox/radio 的 UA margin 简写若只留 margin 串，内核请求读的 marginTop 等长手会缺失（grid 行高丢上下各 3px）。
+  // 只在传给 UA 层 applyEntries 的浅拷贝上补 4 长手（不改 uaStyleFor 缓存对象；开关每次动态读可回退修前）。
+  let uaForEntries = uaStyle;
+  if (globalThis.__typoraDisableUaInputMarginLonghand !== true
+    && String(uaStyle.margin || '').trim() === '3px 3px 3px 4px'
+    && String(node.tagName || node.tag || '').toLowerCase() === 'input'
+    && /^(checkbox|radio)$/i.test(String((node.attrs && node.attrs.type) || ''))) {
+    uaForEntries = { ...uaStyle, marginTop: '3px', marginRight: '3px', marginBottom: '3px', marginLeft: '4px' };
+  }
+  applyEntries(uaForEntries, false, null, false);
   for (const rule of matched) {
     if (rule.important) continue;
     if (rule.style && Object.prototype.hasOwnProperty.call(rule.style, 'color')) hasColorDeclaration = true;

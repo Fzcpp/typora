@@ -541,6 +541,15 @@ export function installDomShim(platform, root, options = {}) {
     const api = {
       getPropertyValue(name) {
         const key = camel(name);
+        // CSS 动画 overlay 优先于级联 computed（运行中与 fill:forwards 终值同口径）。
+        // 只读 _animatedStyle：不写回 _computed、不触样式缓存身份、不触发布局；
+        // 属性 getter（Proxy）与 getPropertyValue() 都走这里，所以两种读法值一致。
+        const animOverlay = target && target._animatedStyle;
+        if (globalThis.__typoraDisableAnimatedComputedOverlay !== true
+          && animOverlay && Object.prototype.hasOwnProperty.call(animOverlay, key)
+          && animOverlay[key] !== null && animOverlay[key] !== undefined) {
+          return formatComputedValue(key, animOverlay[key]);
+        }
         if (key === 'fontSize') {
           const px = usedFontPx();
           if (px != null) return px + 'px';

@@ -1,6 +1,8 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { UINode, layoutStyleOf } from '../src/ui/tree.js';
+import { boot } from '../src/boot.js';
+import { compileCSS } from '../src/css/compile.js';
 import {
   cancelAllAnimations,
   cancelAnimationsFor,
@@ -269,6 +271,94 @@ test('transform 按函数类型分别插值，不退化成矩阵', () => {
   // 两侧函数类型不同也不崩：按恒等函数补齐。
   const odd = interpolateTransform('rotate(10deg)', 'translate(10px,10px)', 0.5);
   assert.ok(odd.includes('rotate(') && odd.includes('translate('));
+});
+
+
+
+// ---- getComputedStyle 门面叠加 CSS 动画 _animatedStyle（运行中 / fill:forwards 结束 / 回退开关 / 不写 _computed） ----
+function overlayBoot(opacityCss = '0') {
+  const viewport = { width: 390, height: 844 };
+  const css = compileCSS('.box { opacity: ' + opacityCss + '; background-color: rgb(10, 20, 30); }');
+  const noop = () => {};
+  const platform = {
+    name: 'fake', strict: false, createCanvas: () => ({ width: 1, height: 1, getContext: () => ({}) }),
+    getSystemInfoSync: () => ({ windowWidth: 390, windowHeight: 844, pixelRatio: 1 }), getLaunchQuery: () => ({}),
+    getStorageSync: () => '', setStorageSync: noop, onTouchStart: noop, onTouchMove: noop, onTouchEnd: noop, onShow: noop, onHide: noop,
+    now: () => 0, raf: () => 1, caf: noop
+  };
+  const compiled = {
+    version: 1, game: 'anim-overlay-read', viewport, html: { lang: 'zh-CN', title: '', bodyClass: '' },
+    root: { tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [{ tag: 'div', id: 'b', classes: ['box'], attrs: {}, text: null, style: {}, children: [] }] },
+    rules: css.rules, pseudoRules: css.pseudoRules, variables: {}, dynamicVariables: {}, keyframes: {}, unsupported: [], scripts: [], assets: []
+  };
+  const { root, dom } = boot({ platform, compiled, installGlobals: false, viewport });
+  return { node: root.querySelector('#b'), getCS: () => dom.getComputedStyle(root.querySelector('#b')) };
+}
+
+test('getComputedStyle 在有限 opacity 0→1 fill:forwards 动画进行中与结束后都读 overlay 终值且不污染 _computed', async () => {
+  const { tickAnimations, cancelAllAnimations } = await import('../src/ui/animation.js');
+  const { node, getCS } = overlayBoot('0');
+  try {
+    assert.equal(getCS().opacity, '0');
+    const anim = node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 100, fill: 'forwards' });
+    tickAnimations(1000);
+    tickAnimations(1050); // 进行中：overlay 应为 ~0.5
+    const mid = getCS();
+    const overlayMid = node._animatedStyle && node._animatedStyle.opacity;
+    assert.ok(overlayMid != null && Number(overlayMid) > 0 && Number(overlayMid) < 1, '动画运行中 overlay 非 0/1');
+    assert.equal(mid.opacity, String(overlayMid), 'cs.opacity 属性读 overlay');
+    assert.equal(mid.getPropertyValue('opacity'), String(overlayMid), 'getPropertyValue(opacity) 同值');
+    assert.notEqual(mid.opacity, '0', '不再恒读基础 0');
+
+    tickAnimations(1200); // 超过 duration=100：fill:forwards 保留终值 1
+    assert.equal(anim.playState, 'finished');
+    const done = getCS();
+    assert.equal(done.opacity, '1');
+    assert.equal(done.getPropertyValue('opacity'), '1');
+    assert.equal(String(node._computed.opacity), '0', '_computed.opacity 仍是基础值未被 overlay 污染');
+
+    globalThis.__typoraDisableAnimatedComputedOverlay = true;
+    assert.equal(getCS().opacity, '0', '门面回退开关置位恢复基础 computed 读回');
+    delete globalThis.__typoraDisableAnimatedComputedOverlay;
+    assert.equal(getCS().opacity, '1', '清开关恢复 overlay 读回');
+  } finally {
+    delete globalThis.__typoraDisableAnimatedComputedOverlay;
+    cancelAllAnimations();
+  }
+});
+
+test('getComputedStyle overlay 对 kebab 属性、长度像素与 transform 值格式化一致且无 overlay 节点保持原 computed', async () => {
+  const { node, getCS } = overlayBoot('0.25');
+  const { cancelAllAnimations } = await import('../src/ui/animation.js');
+  try {
+    node._animatedStyle = { opacity: 0.75, backgroundColor: 'rgb(200, 100, 50)', height: 24, transform: 'translate(3px, 4px)' };
+    const cs = getCS();
+    assert.equal(cs.opacity, '0.75');
+    assert.equal(cs.getPropertyValue('background-color'), 'rgb(200, 100, 50)');
+    assert.equal(cs.getPropertyValue('backgroundColor'), 'rgb(200, 100, 50)');
+    assert.equal(cs.height, '24px', 'overlay 数值长度走 PIXEL_PROPS 折 px 串');
+    assert.equal(cs.getPropertyValue('height'), '24px');
+    assert.equal(cs.transform, 'translate(3px, 4px)');
+    assert.equal(String(node._computed.backgroundColor), 'rgb(10, 20, 30)', '_computed 未被写回');
+
+    // 无 overlay 键的宽度等仍读原 computed；另一个节点互不影响
+    const other = new node.constructor('div');
+    assert.notEqual(cs.width, '999px');
+    assert.ok(other);
+  } finally {
+    delete node._animatedStyle;
+    cancelAllAnimations();
+  }
+});
+
+test('动画 overlay 仅在非 null 且自有键上生效：空 overlay 对象或值为 null 时回落基础 computed', () => {
+  const { node, getCS } = overlayBoot('0.3');
+  node._animatedStyle = { opacity: null };
+  assert.equal(getCS().opacity, '0.3', 'overlay 值 null 时不覆盖 computed');
+  node._animatedStyle = {};
+  assert.equal(getCS().opacity, '0.3', '空 overlay 不覆盖 computed');
+  delete node._animatedStyle;
+  assert.equal(getCS().opacity, '0.3');
 });
 
 function tick(now) {
