@@ -839,3 +839,183 @@ test("backdrop UV clamp 边界：部分/完全越出屏幕及零尺寸时下标�
   assert.equal(part.L, 0);
   assert.equal(part.R, 14, "交集 [0,30) 对应半分辨率 texel [0..14]");
 });
+
+// ---- #219 UA margin/padding 简写展开成四长手送达布局且 _computed 非 input 不污染 ----
+import { uaStyleFor, resolveComputedStyle, setActiveRules, UINode } from "../compat/src/ui/tree.js";
+import { buildRequest } from "../src/layout/rust-backend.js";
+
+function ua219Node(tag, type, inline = {}, attrs = {}) {
+  const n = new UINode(tag);
+  n.tag = tag; n.tagName = tag.toUpperCase();
+  n.attrs = { ...attrs, ...(type ? { type } : {}) };
+  n.style = { ...inline };
+  const body = new UINode('body'); body.appendChild(n);
+  return n;
+}
+
+test('#219 uaStyleFor 分类型精确 margin（checkbox/radio/range）且缓存对象不被补丁改动、_computed 保留简写', () => {
+  assert.equal(uaStyleFor('input', { type: 'checkbox' }).margin, '3px 3px 3px 4px');
+  assert.equal(uaStyleFor('input', { type: 'radio' }).margin, '3px 3px 0px 5px');
+  assert.equal(uaStyleFor('input', { type: 'range' }).margin, '2px');
+  const beforeKeys = Object.keys(uaStyleFor('input', { type: 'radio' })).join(',');
+  const radio = ua219Node('input', 'radio');
+  const rc = resolveComputedStyle(radio, [], {});
+  assert.equal(rc.margin, '3px 3px 0px 5px', 'margin 简写串保留');
+  assert.deepEqual([rc.marginTop, rc.marginRight, rc.marginBottom, rc.marginLeft], ['3px', '3px', '0px', '5px'], 'radio 四长手精确 3/3/0/5');
+  const cb = resolveComputedStyle(ua219Node('input', 'checkbox'), [], {});
+  assert.deepEqual([cb.marginTop, cb.marginRight, cb.marginBottom, cb.marginLeft], ['3px', '3px', '3px', '4px']);
+  const rg = resolveComputedStyle(ua219Node('input', 'range'), [], {});
+  assert.deepEqual([rg.marginTop, rg.marginRight, rg.marginBottom, rg.marginLeft], ['2px', '2px', '2px', '2px']);
+  assert.equal(Object.keys(uaStyleFor('input', { type: 'radio' })).join(','), beforeKeys, 'uaStyleFor 缓存对象键未被写长手');
+});
+
+test('#219 通用 UA 简写（ul margin/paddingLeft、button padding、p margin）长手送达 layoutStyleOf 与请求，非 input _computed 键不变', () => {
+  setActiveRules([]);
+  const ul = ua219Node('ul');
+  const uc = resolveComputedStyle(ul, [], {});
+  ul._computed = uc;
+  assert.equal(Object.prototype.hasOwnProperty.call(uc, 'marginTop'), false, 'ul _computed 不新增 UA marginTop 键（prep-equivalent 保护）');
+  assert.equal(uc.margin, '1em 0', 'ul margin 简写串保留');
+  const ulLayout = layoutStyleOf(ul);
+  assert.equal(ulLayout.marginTop, '1em');
+  assert.equal(ulLayout.marginBottom, '1em');
+  assert.equal(ulLayout.marginLeft, '0px');
+  assert.equal(ulLayout.marginRight, '0px');
+  assert.equal(ulLayout.paddingLeft, '40px', 'ul 原 UA paddingLeft 长手保留不被覆盖');
+
+  const btn = ua219Node('button');
+  btn._computed = resolveComputedStyle(btn, [], {});
+  assert.equal(Object.prototype.hasOwnProperty.call(btn._computed, 'paddingTop'), false, 'button _computed 不塞 UA paddingTop');
+  const bl = layoutStyleOf(btn);
+  assert.equal(bl.paddingTop, '1px');
+  assert.equal(bl.paddingBottom, '1px');
+  assert.equal(bl.paddingLeft, '6px');
+  assert.equal(bl.paddingRight, '6px');
+
+  // 请求层 styleFor/compactStyle 收到长手
+  const wrap = new UINode('div'); wrap.tag = 'div'; wrap.tagName = 'DIV'; wrap.attrs = {}; wrap.style = {};
+  const wb = new UINode('body'); wb.tag = 'body'; wb.tagName = 'BODY'; wb.style = {}; wb.appendChild(wrap); wrap.appendChild(btn);
+  const req = buildRequest(wb, { width: 800, height: 600 }, { styleOf: (n) => layoutStyleOf(n), measure: () => null });
+  const btnEntry = req.nodes.find((n) => n.tag === 'button');
+  assert.ok(btnEntry, 'button 进请求');
+  assert.equal(btnEntry.style.paddingTop, '1px');
+  assert.equal(btnEntry.style.paddingLeft, '6px');
+});
+
+test('#219 作者覆盖优先级：margin:0、margin:5px、margin-left:2px 与 padding 覆盖 UA 后剩余缺口仍取 UA', () => {
+  const ulRules = [
+    { selector: 'ul', specificity: [0, 0, 1], order: 1, style: { marginTop: '2px', marginRight: '2px', marginBottom: '2px', marginLeft: '2px' } },
+    { selector: 'ul', specificity: [0, 0, 1], order: 2, style: { marginLeft: '20px' } }
+  ];
+  const ul = ua219Node('ul');
+  ul._computed = resolveComputedStyle(ul, ulRules, {});
+  const ulL = layoutStyleOf(ul);
+  assert.equal(ulL.marginLeft, '20px', '作者 margin-left:20px 不被 UA marginLeft 覆盖');
+  assert.equal(ulL.marginTop, '2px');
+
+  // 只给部分长手时：其余缺长手仍补 UA（规则 margin-left 单边，p 只有左右 marginTop 缺失）
+  const p = ua219Node('p');
+  p._computed = resolveComputedStyle(p, [{ selector: 'p', specificity: [0, 0, 1], order: 1, style: { marginLeft: '2px' } }], {});
+  const pL = layoutStyleOf(p);
+  assert.equal(pL.marginLeft, '2px');
+  assert.equal(pL.marginTop, '1em', '作者只写 margin-left 时其余三边仍取 UA margin 值');
+  assert.equal(pL.marginBottom, '1em');
+  assert.equal(pL.marginRight, '0px');
+
+  // 作者 padding 覆盖 button UA padding
+  const btn = ua219Node('button');
+  btn._computed = resolveComputedStyle(btn, [{ selector: 'button', specificity: [0, 0, 1], order: 1, style: { paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px' } }], {});
+  assert.equal(layoutStyleOf(btn).paddingTop, '0px');
+});
+
+test('#219 回退开关：总开关 __typoraDisableUaMarginShorthandLonghands 全回修前，input 开关只回 input 且 hr auto 保留', () => {
+  globalThis.__typoraDisableUaMarginShorthandLonghands = true;
+  try {
+    const cb = ua219Node('input', 'checkbox');
+    assert.equal(resolveComputedStyle(cb, [], {}).marginTop, undefined, '总开关置位连 input 补丁一起回退');
+    const ul = ua219Node('ul'); ul._computed = resolveComputedStyle(ul, [], {});
+    assert.equal(layoutStyleOf(ul).marginTop, undefined, '总开关置位 ul 布局层 UA margin 长手不补');
+  } finally {
+    delete globalThis.__typoraDisableUaMarginShorthandLonghands;
+  }
+
+  globalThis.__typoraDisableUaInputMarginLonghand = true;
+  try {
+    const rg = ua219Node('input', 'range');
+    assert.equal(resolveComputedStyle(rg, [], {}).marginLeft, undefined);
+    const rgL = layoutStyleOf(rg);
+    assert.equal(rgL.marginLeft == null || rgL.marginLeft === '', true, 'input 开关置位后布局层也不补 input UA margin 长手');
+    // 非 input 通用 UA 展开不受 input 开关影响
+    const p = ua219Node('p'); p._computed = resolveComputedStyle(p, [], {});
+    assert.equal(layoutStyleOf(p).marginTop, '1em');
+  } finally {
+    delete globalThis.__typoraDisableUaInputMarginLonghand;
+  }
+
+  // hr UA margin '.5em auto' 的 auto 原样保留字符串
+  const hr = ua219Node('hr'); hr._computed = resolveComputedStyle(hr, [], {});
+  const hrL = layoutStyleOf(hr);
+  assert.equal(hrL.marginLeft, 'auto');
+  assert.equal(hrL.marginRight, 'auto');
+  assert.equal(hrL.marginTop, '.5em');
+});
+
+test('#219 六行 grid 最小复现真实 wasm 行高与左间距五格几何全达 Chrome 牙值（回退总开关后丢失）', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { createWasmKernel } = await import("../src/layout/wasm-kernel.js");
+  const { applyBoxes } = await import("../src/layout/rust-backend.js");
+  const css = compileCSS('body { margin: 0; font: 15px/1.5 sans-serif; } .wrap { width: 360px; } .row { display: grid; grid-template-columns: 120px 1fr 48px; align-items: center; gap: 12px; } .row input[type="range"] { width: 100%; } .row input[type="checkbox"], .row input[type="radio"] { width: 20px; height: 20px; } .row.m0 input { margin: 0; } .row.mtop input { margin-top: 0; }');
+  setActiveRules(css.rules);
+  try {
+    const wasmBytes = readFileSync(new URL("../layout-kernel/dist/layout_kernel.wasm", import.meta.url));
+    const kernel = createWasmKernel((await WebAssembly.instantiate(wasmBytes, {})).instance.exports);
+    const mk = () => {
+      const body = new UINode('body'); body.tag = 'body'; body.tagName = 'BODY'; body.attrs = {};
+      const wrap = new UINode('div'); wrap.attrs = {}; wrap.className = 'wrap'; wrap.tagName = 'DIV';
+      body.appendChild(wrap);
+      const specs = [
+        ['rowRg', '', 'range'], ['rowCb', '', 'checkbox'], ['rowRadio', '', 'radio'],
+        ['rowCb0', 'm0', 'checkbox'], ['rowRg0', 'm0', 'range'], ['rowCbTop', 'mtop', 'checkbox']
+      ];
+      const byId = {};
+      for (const [id, cls, type] of specs) {
+        const row = new UINode('label'); row.id = id; row.attrs = { id, class: 'row ' + cls }; row.className = 'row ' + cls; row.tagName = 'LABEL';
+        const span1 = new UINode('span'); span1.tagName = 'SPAN'; span1.textContent = '标签';
+        const inp = new UINode('input'); inp.id = id + '-in'; inp.attrs = { type, class: '' }; inp.className = ''; inp.tagName = 'INPUT';
+        const span2 = new UINode('span'); span2.tagName = 'SPAN'; span2.textContent = 'v';
+        row.appendChild(span1); row.appendChild(inp); row.appendChild(span2); wrap.appendChild(row);
+        byId[id] = { row, inp };
+      }
+      return { body, byId };
+    };
+    const runOnce = () => {
+      const { body, byId } = mk();
+      const req = buildRequest(body, { width: 800, height: 600 }, { styleOf: (n) => layoutStyleOf(n), measure: () => null });
+      applyBoxes(body, kernel.layout(req));
+      return byId;
+    };
+    const r = runOnce();
+    const rowH = r.rowCb.row.layout.h;
+    const cbGap = r.rowCb.inp.layout.x - r.rowCb0.inp.layout.x;
+    const radioGap = r.rowRadio.inp.layout.x - r.rowCb0.inp.layout.x;
+    const rgGap = r.rowRg.inp.layout.x - r.rowRg0.inp.layout.x;
+    assert.ok(rowH >= 25.5, 'cb-row-height >= 25.5，实际 ' + rowH);
+    assert.ok(cbGap >= 2.5, 'cb-left-gap >= 2.5，实际 ' + cbGap);
+    assert.ok(radioGap >= 4.5, 'radio-left-gap >= 4.5，实际 ' + radioGap);
+    assert.ok(rgGap >= 1.5, 'range-left-gap >= 1.5，实际 ' + rgGap);
+    globalThis.__typoraDisableUaMarginShorthandLonghands = true;
+    try {
+      // 同时关掉 input 补丁模拟完全修前
+      globalThis.__typoraDisableUaInputMarginLonghand = true;
+      const rb = runOnce();
+      assert.ok(rb.rowCb.row.layout.h < 25, '修前开关组合下行高 < 25（红态复现），实际 ' + rb.rowCb.row.layout.h);
+    } finally {
+      delete globalThis.__typoraDisableUaMarginShorthandLonghands;
+      delete globalThis.__typoraDisableUaInputMarginLonghand;
+    }
+  } finally {
+    setActiveRules([]);
+  }
+});
+
+
