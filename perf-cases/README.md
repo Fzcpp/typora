@@ -38,7 +38,7 @@ run.mjs 通过 `TYPORA_NODE_MODULES`（或 worktree node_modules）加载 playwr
 | id | 游戏 | 轨迹 | 看什么 |
 
 | cr-deck-scroll-js / -wheel / -touch | clash-royale 390+1280 | 进卡组页后 JS 改 scrollTop / 滚轮 / CDP 触摸上下往返 | 三路径分工：hover/触摸路径是否多干活；集合 >=20 张卡断言 |
-| cr-help-scroll | clash-royale | 打开帮助/设置面板后长页滚动往返 | .screen-panel 滚动结构量 |
+| cr-help-scroll | clash-royale | 点「玩法」进入 #screen-help 后长页滚动往返 | #screen-help 真实可滚动（scrollHeight>clientHeight+40）且 trace travel≥minTravelPx(400)、6 张 help-card 断言 |
 | rd-battle-hud | random-dice 390 | 开始对战→简单→出战，战斗中召唤连点 x12 | 动态 canvas + DOM HUD 每帧量 |
 | boxhead-overlay | boxhead 390 | 开浮层后 6 点悬停轨迹 ~6s | 毛玻璃/阴影/SVG 混合层重绘 |
 | composed-scroll-layers | 合成页 | canvas 持续背景 + sticky 头 + 40 张 grid 卡，滚轮往返；`?backdrop=1/0` 自对照 | backdrop 开/关结构差（日常回归门候选） |
@@ -55,3 +55,15 @@ run.mjs 通过 `TYPORA_NODE_MODULES`（或 worktree node_modules）加载 playwr
 ## 预算纪律
 
 `budgets.json` 初始建议值除合成页确定项外全 `confirmed:false`。`--gate` 无 confirmed 项时只警告不红。收紧 confirmed 预算可随优化 PR 走；放宽须经 Chief 批准。正式独占窗口基线由性能分析官持 chrome.lock 标定，本套件不抢正式结论。
+
+## v2 架构（AI 原生流水线）
+
+三臂 native/typBase/typVariant；公共指标三臂比，引擎专有指标只比 typ 两臂。差分之差看 excessMaxBoxDelta，renderRegressionSuspect 触发 high hint。先读 summary.json → hints → compare.json，再按需 --profile/--save-frames 下钻。
+
+防假位移负例（render-break）必须证明位移落到真实 DOM 盒上：合成页用 `cssAblation(..., { rectSelector })` 注入 `<style>` 并前后对比 DOMRect；Typora 页的 `document.head` 是 shim、动态 `<style>` 不进构建期级联，改用 `inlineTransformVariant(selector, transform)` 写内联样式，再经 `getBoundingClientRect` 回读位移量（verify 返回 `maxShiftPx`/`computedTransform`）。
+
+
+## 并行撰写约定
+
+新增场景放独立目录 scenarios/<caseId>/index.mjs 或独立 .mjs 文件，默认导出标准场景对象，由 run.mjs 自动发现（按 id 排序，id 重复硬报错）。子代理只写文件不跑 Chrome、不改 run.mjs/budgets.json/他人场景，父 Bot 统一回放。
+
