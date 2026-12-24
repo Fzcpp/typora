@@ -1,0 +1,14 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px sans-serif; background: #10131c; color: #fff; }
+.bb { width: 378px; display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; background: #1c2433; }
+.summon { flex: 1 1 0; height: 51.2px; background: #39445c; color: #fff; line-height: 51.2px; text-align: center; }
+.powers { display: flex; flex: 1 1 100%; gap: 5px; align-items: flex-start; }
+.powers2 { display: flex; flex: 1 1 100%; gap: 5px; flex-wrap: nowrap; align-items: flex-start; }
+.power { display: grid; flex: 1 1 0; grid-template-columns: 1fr; grid-template-rows: auto auto; justify-items: center; align-items: center; min-height: 44px; padding: 6px 4px; border: 1px solid #555; background: #2b3242; color: #fff; }
+.powerFx { height: 63px; }
+.glyph { width: 28px; height: 28px; background: #ffcc29; }
+.cost { font-size: 14px; line-height: 21px; color: #fff; }
+#after { flex: 1 1 100%; height: 10px; background: #eee; }
+.cells { display: flex; gap: 0; position: fixed; left: 8px; top: 8px; z-index: 100; }
+.cell { width: 20px; height: 20px; background: #2fbf71; }
+.cell.bad { background: #e04343; }
