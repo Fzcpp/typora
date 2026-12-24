@@ -13,7 +13,7 @@ export default {
     { name: 'baseline' },
     { name: 'no-backdrop', ..._abl.cssAblation('#list { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }') },
     { name: 'no-hover', ..._abl.cssAblation('.card:hover { transform: none !important; box-shadow: none !important; } .card { transition: none !important; }') },
-    { name: 'render-break', ..._abl.cssAblation('.card { transform: translateY(10px) !important; transition: none !important; }', { rectSelector: '.card', minShiftPx: 8, settleMs: 120 }) }
+    { name: 'render-break', expectRenderRegression: true, ..._abl.cssAblation('.card { transform: translateY(10px) !important; transition: none !important; }', { rectSelector: '.card', minShiftPx: 8, settleMs: 120 }) }
   ],
   async setup(page, ctx, helpers) {
     helpers.isT = false;

@@ -67,7 +67,7 @@ async function makeScrollRun(kind) {
     { name: 'no-layer', ...flagAblation('__typoraNoLayer') },
     { name: 'pause-game-raf', ...pauseGameRafVariant() },
     { name: 'fake-noop', ...fakeVariant() },
-    { name: 'fake-render-break', ...inlineTransformVariant('#card-collection > *', 'translateY(10px)', { minShiftPx: 8 }) }
+    { name: 'fake-render-break', expectRenderRegression: true, ...inlineTransformVariant('#card-collection > *', 'translateY(10px)', { minShiftPx: 8 }) }
   ];
   return {
     id: 'cr-deck-scroll-' + kind,
