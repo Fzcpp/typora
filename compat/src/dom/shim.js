@@ -528,6 +528,16 @@ export function installDomShim(platform, root, options = {}) {
         return Number.isFinite(px) && px > 0 ? px : null;
       } catch { return null; }
     };
+    // 未声明 min/max 的 Chrome computed 初值：max 恒 none；min 在 flex/grid item 上为 auto，其余元素为 0px。
+    // 只在门面读取层补值，绝不写回共享 _computed。
+    const minMaxInitialOf = (key) => {
+      if (key === 'maxHeight' || key === 'maxWidth') return 'none';
+      if (key !== 'minHeight' && key !== 'minWidth') return null;
+      const p = target && target.parentElement;
+      let pd = '';
+      try { if (p) pd = String((p._computed || resolveComputedStyle(p, rules, variables) || {}).display || ''); } catch { pd = ''; }
+      return (pd.includes('flex') || pd.includes('grid')) ? 'auto' : '0px';
+    };
     const api = {
       getPropertyValue(name) {
         const key = camel(name);
@@ -544,11 +554,19 @@ export function installDomShim(platform, root, options = {}) {
           if (!pseudoElement) {
             const boxText = computedBoxLengthTextOf(key, computed[key], target);
             if (boxText != null) return boxText;
+            if (!pseudoElement && (computed[key] == null || computed[key] === '')) {
+              const emptyFallback = minMaxInitialOf(key);
+              if (emptyFallback != null) return emptyFallback;
+            }
           }
           return formatComputedValue(key, computed[key]);
         }
         if (key === 'display') return defaultDisplay(target.tagName);
         if (key === 'accentColor') return 'auto';
+        if (!pseudoElement) {
+          const initMinMax = minMaxInitialOf(key);
+          if (initMinMax != null) return initMinMax;
+        }
         const initial = INITIAL_STYLE[key];
         return initial == null ? '' : formatComputedValue(key, initial);
       },

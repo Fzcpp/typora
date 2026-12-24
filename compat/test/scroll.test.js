@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { UINode, stickyTranslationOf } from '../src/ui/tree.js';
+import { UINode, stickyTranslationOf, setMediaEnvironment, mediaViewportOf } from '../src/ui/tree.js';
 import { hitTest } from '../src/ui/events.js';
 
 function make({ tag = 'div', x = 0, y = 0, w = 100, h = 100, style = {}, parent } = {}) {
@@ -508,5 +508,65 @@ test('F8 contentExtent 支持 overflowX/overflowY 分项、scroll/overlay 值，
   }
   assert.equal(outer.scrollHeight, 200);
 });
+
+// ---- 根元素 documentElement.clientWidth/clientHeight 视口口径与回退开关 ----
+test('根 html clientWidth/clientHeight 返回非零实时视口尺寸并随视口变化更新，普通元素不变', () => {
+  const prevW = mediaViewportOf().width, prevH = mediaViewportOf().height;
+  try {
+    setMediaEnvironment({ width: 800, height: 600 }, {});
+    const html = make({ tag: 'html', x: 0, y: 0, w: 0, h: 0 });
+    const div = make({ tag: 'div', x: 0, y: 0, w: 200, h: 50, parent: html });
+    assert.equal(html.clientWidth, 800);
+    assert.equal(html.clientHeight, 600);
+    assert.equal(div.clientWidth, 200, '普通 div clientWidth 原逻辑不变');
+    setMediaEnvironment({ width: 1024, height: 768 }, {});
+    assert.equal(html.clientWidth, 1024, '视口 resize 后根 clientWidth 动态更新');
+    assert.equal(html.clientHeight, 768, '视口 resize 后根 clientHeight 动态更新');
+  } finally {
+    setMediaEnvironment({ width: prevW || 800, height: prevH || 600 }, {});
+  }
+});
+
+test('根 client 视口修正回退开关 __typoraDisableRootClientViewportFix 动态恢复旧读回', () => {
+  const prevW = mediaViewportOf().width, prevH = mediaViewportOf().height;
+  try {
+    setMediaEnvironment({ width: 900, height: 700 }, {});
+    const html = make({ tag: 'html', x: 0, y: 0, w: 0, h: 0 });
+    assert.equal(html.clientWidth, 900);
+    globalThis.__typoraDisableRootClientViewportFix = true;
+    assert.equal(html.clientWidth, 0, '开关置位恢复旧 layout.w 派生值 0');
+    assert.equal(html.clientHeight, 0);
+    delete globalThis.__typoraDisableRootClientViewportFix;
+    assert.equal(html.clientWidth, 900, '清开关即恢复视口修正');
+  } finally {
+    delete globalThis.__typoraDisableRootClientViewportFix;
+    setMediaEnvironment({ width: prevW || 800, height: prevH || 600 }, {});
+  }
+});
+
+test('boot + dom.setViewport 门面下 document.documentElement.clientWidth/Height 实时非零并随 resize 更新', async () => {
+  const { boot } = await import('../src/boot.js');
+  const { compileCSS } = await import('../src/css/compile.js');
+  const viewport = { width: 640, height: 480 };
+  const css = compileCSS('body { margin: 0; }');
+  const platform = {
+    name: 'fake', strict: false, createCanvas: () => ({ width: 1, height: 1, getContext: () => ({}) }),
+    getSystemInfoSync: () => ({ windowWidth: 640, windowHeight: 480, pixelRatio: 1 }),
+    getLaunchQuery: () => ({}), getStorageSync: () => '', setStorageSync: () => {}, onTouchStart: () => {}, onTouchMove: () => {}, onTouchEnd: () => {}, onShow: () => {}, onHide: () => {}, now: () => 0, raf: () => 1, caf: () => {}
+  };
+  const compiled = {
+    version: 1, game: 'root-client-test', viewport, html: { lang: 'zh-CN', title: '', bodyClass: '' },
+    root: { tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [{ tag: 'div', id: 'd', classes: [], attrs: {}, text: null, style: {}, children: [] }] },
+    rules: css.rules, pseudoRules: css.pseudoRules, variables: {}, dynamicVariables: {}, keyframes: {}, unsupported: [], scripts: [], assets: []
+  };
+  const { dom } = boot({ platform, compiled, installGlobals: false, viewport });
+  const de = dom.document.documentElement;
+  assert.equal(de.clientWidth, 640);
+  assert.equal(de.clientHeight, 480);
+  dom.setViewport({ width: 800, height: 600 });
+  assert.equal(de.clientWidth, 800, 'dom.setViewport 后根 clientWidth 实时变为 800');
+  assert.equal(de.clientHeight, 600, 'dom.setViewport 后根 clientHeight 实时变为 600');
+});
+
 
 
