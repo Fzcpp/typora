@@ -193,7 +193,7 @@ for (const id of cases) {
       // 随 runtime 表交给 render-golden 的判定出图，避免判定图与生产 scene 两套外观口径。
       // 仅含 range / checkbox input 的页面才加载 CSS 编译器与 range 模块，避免拖慢普通 runtime-layout 全量。
       let rangeSupport = null;
-      if (document.querySelector('input[type="range"], input[type="checkbox"]')) {
+      if (document.querySelector('input[type="range"], input[type="checkbox"], input[type="radio"]')) {
         try {
           const [{ compileCSS }, { UINode }, rangeModule, cssModule] = await Promise.all([
             import(base + "/compat/src/css/compile.js"),
@@ -263,7 +263,7 @@ for (const id of cases) {
         if (!rm || !el || el.tagName !== "INPUT") return null;
         try {
           const inputType = String(el.type || "").toLowerCase(), cs = getComputedStyle(el);
-          if (inputType !== "range" && inputType !== "checkbox") return null;
+          if (inputType !== "range" && inputType !== "checkbox" && inputType !== "radio") return null;
           const authorCustomized = rm.nativeControlAuthorCustomized(rangeSupport.authoredCss.rules, (s) => el.matches(s), inputType, el.style);
           return rm.nativeControlVisualFor({ tagName: "input", type: inputType, attrs: { type: inputType } }, [box.x, box.y, box.w, box.h], node.style || {}, {
             inputType, appearance: cs.appearance || cs.webkitAppearance, accentColor: cs.accentColor, checked: !!el.checked, disabled: !!el.disabled,

@@ -802,11 +802,11 @@ export function uaStyleFor(tag, attrs = null) {
   // A button's label is centred inside a 1px 6px padded box, and the tag sheet
   // bolds b/strong/th and the headings. Both were missing: `×3` inside a <b>
   // drew at 400 and measured 0.9px narrower than the reference.
-  // Chromium's html.css gives checkboxes and radios `margin: 3px 3px 3px 4px`.
-  // Without it a `<label>` row lost 4px of leading space and 4px of height, so
-  // every checkbox row sat 4px high and 4px left of the reference.
-  if (name === 'input' && (type === 'checkbox' || type === 'radio')) {
+  // Chromium html.css UA 边距按 Chrome 实测分类型：checkbox 3px 3px 3px 4px、radio 3px 3px 0px 5px（range 在下方 2px）。
+  if (name === 'input' && type === 'checkbox') {
     style.margin = '3px 3px 3px 4px';
+  } else if (name === 'input' && type === 'radio') {
+    style.margin = '3px 3px 0px 5px';
   }
   if (UA_CONTROL_PADDING[name]) {
     style.padding = UA_CONTROL_PADDING[name];
@@ -2852,8 +2852,80 @@ function inheritedAnimatedColorOf(node, style) {
   return null;
 }
 
+// ---- #219 UA margin/padding 简写 → 四长手（UA entry 浅拷贝 / 布局层缓存包装，不改 uaStyleFor 与 uaStyle 对象） ----
+const UA_BOX_LONGHAND_CACHE = new WeakMap();
+const UA_LAYOUT_STYLE_CACHE = new WeakMap();
+const UA_LONGHAND_NAMES = {
+  margin: ['marginTop', 'marginRight', 'marginBottom', 'marginLeft'],
+  padding: ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']
+};
+
+function shorthandFourLonghands(text, isPadding, keys) {
+  if (typeof text !== 'string') return null;
+  const raw = text.trim();
+  if (!raw) return null;
+  const tokens = boxTokens(raw);
+  if (tokens.length < 1 || tokens.length > 4) return null;
+  if (isPadding && tokens.some((part) => part.toLowerCase() === 'auto')) return null;
+  const box = parseBox(raw, coerceLength, {});
+  if (!box) return null;
+  const out = {};
+  ['top', 'right', 'bottom', 'left'].forEach((side, index) => {
+    const v = box[side];
+    out[keys[index]] = typeof v === 'number' && Number.isFinite(v) ? (v + 'px') : String(v);
+  });
+  return out;
+}
+
+function uaExpandedBoxOf(uaStyle) {
+  if (!uaStyle || typeof uaStyle !== 'object') return null;
+  const cached = UA_BOX_LONGHAND_CACHE.get(uaStyle);
+  if (cached) return cached;
+  const margin = shorthandFourLonghands(uaStyle.margin, false, UA_LONGHAND_NAMES.margin);
+  const padding = shorthandFourLonghands(uaStyle.padding, true, UA_LONGHAND_NAMES.padding);
+  const merge = (incMargin) => {
+    const out = { ...(incMargin && margin ? margin : {}), ...(padding || {}) };
+    return Object.keys(out).length ? out : null;
+  };
+  const entry = { margin, padding, layoutAll: merge(true), layoutNoInputMargin: merge(false) };
+  UA_BOX_LONGHAND_CACHE.set(uaStyle, entry);
+  return entry;
+}
+
+function uaLayoutLonghandsFor(node) {
+  if (globalThis.__typoraDisableUaMarginShorthandLonghands === true) return null;
+  const tag = node && (node.tagName || node.tag);
+  if (!tag) return null;
+  const exp = uaExpandedBoxOf(uaStyleFor(tag, (node && node.attrs) || null));
+  if (!exp) return null;
+  const tagLower = String(tag).toLowerCase();
+  const inputMarginOff = tagLower === 'input' && globalThis.__typoraDisableUaInputMarginLonghand === true;
+  return inputMarginOff ? exp.layoutNoInputMargin : exp.layoutAll;
+}
+
 export function layoutStyleOf(node) {
-  const style = baseLayoutStyleOf(node);
+  const baseStyle = baseLayoutStyleOf(node);
+  const uaFill = uaLayoutLonghandsFor(node);
+  let style = baseStyle;
+  if (uaFill) {
+    const cached = UA_LAYOUT_STYLE_CACHE.get(baseStyle);
+    if (cached && cached.uaFill === uaFill) {
+      style = cached.out;
+    } else {
+      let additions = null;
+      for (const key of Object.keys(uaFill)) {
+        // 只补缺长手：作者/内联/规则已展开的 marginLeft/paddingTop 等长手绝不被 UA 覆盖。
+        if (baseStyle[key] == null || baseStyle[key] === '') {
+          if (!additions) additions = {};
+          additions[key] = uaFill[key];
+        }
+      }
+      style = additions
+        ? Object.defineProperties(Object.create(Object.getPrototypeOf(baseStyle)), { ...Object.getOwnPropertyDescriptors(baseStyle), ...Object.getOwnPropertyDescriptors(additions) })
+        : baseStyle;
+      UA_LAYOUT_STYLE_CACHE.set(baseStyle, { uaFill, out: style });
+    }
+  }
   // Web Animations overlay: the animation module writes paint-only values to
   // node._animatedStyle. Apply them AFTER the cascade, on a fresh object, so
   // the cached _computed stays clean and fill/cancel can undo them cleanly.
@@ -3626,13 +3698,14 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   // UA 默认 margin/padding 字符串保持原路径（与旧级联 _computed 键值完全一致），简写长手展开只对规则与内联启用。
   // checkbox/radio 的 UA margin 简写若只留 margin 串，内核请求读的 marginTop 等长手会缺失（grid 行高丢上下各 3px）。
   // 只在传给 UA 层 applyEntries 的浅拷贝上补 4 长手（不改 uaStyleFor 缓存对象；开关每次动态读可回退修前）。
-  let uaForEntries = uaStyle;
-  if (globalThis.__typoraDisableUaInputMarginLonghand !== true
-    && String(uaStyle.margin || '').trim() === '3px 3px 3px 4px'
-    && String(node.tagName || node.tag || '').toLowerCase() === 'input'
-    && /^(checkbox|radio)$/i.test(String((node.attrs && node.attrs.type) || ''))) {
-    uaForEntries = { ...uaStyle, marginTop: '3px', marginRight: '3px', marginBottom: '3px', marginLeft: '4px' };
-  }
+  // input 的 UA margin（checkbox/radio/range）在浅拷贝上补 4 长手，保留 margin 简写串并供 getComputedStyle 读长手；
+  // 非 input 的 UA margin/padding 长手只在 layoutStyleOf 布局层补缺送达内核，保持非 input _computed 枚举键不变。
+  // 开关关系：__typoraDisableUaMarginShorthandLonghands 为总开关（同时关闭 input 补丁与通用 UA 布局长手）；
+  // __typoraDisableUaInputMarginLonghand 只关 input 的 UA margin 长手补丁。
+  const disableAllUaBox = globalThis.__typoraDisableUaMarginShorthandLonghands === true;
+  const disableInputUaMargin = disableAllUaBox || globalThis.__typoraDisableUaInputMarginLonghand === true;
+  const uaBoxForEntries = (!disableInputUaMargin && String(node.tagName || node.tag || '').toLowerCase() === 'input') ? uaExpandedBoxOf(uaStyle) : null;
+  const uaForEntries = (uaBoxForEntries && uaBoxForEntries.margin) ? { ...uaStyle, ...uaBoxForEntries.margin } : uaStyle;
   applyEntries(uaForEntries, false, null, false);
   for (const rule of matched) {
     if (rule.important) continue;
