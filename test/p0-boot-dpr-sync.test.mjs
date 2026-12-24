@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   resolveLogicalDpr, computeResizePlan, bindResolutionWatcher,
   computeRenderScaleFor, resolveRenderScaleLimits,
+  createFrameMetricsController,
 } from '../src/page/boot.js';
 import { viewportBitsOf, f32BitsOf, createTextRegistry } from '../src/layout/text-registry.js';
 import { normalizeRequestViewport, buildRequest } from '../src/layout/rust-backend.js';
@@ -407,4 +408,160 @@ test('⑩ RSCALE-1 配置 3x/340 万、globalThis 注入、优先级与非法值
   }
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, '__typoraRenderScaleMax'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, '__typoraRenderMaxPixels'), false);
+});
+
+// ---- Phase 1a：官方帧遥测控制器 __typoraMetrics 纯逻辑单测 ----
+const fmSlotInput = (over = {}) => ({
+  frameMs: 10, tickMs: 1, layoutMs: 2, paintMs: 5, gpuMs: 3,
+  syncLayoutMs: 0, syncScopes: 0, collectMs: 4, drawMs: 3, runBuilds: 1, liveCount: 12,
+  layoutKind: 'none', layoutWho: '', layoutSources: '',
+  diagCanvasMs: 0.5, diagBackdropMs: 0.2, diagBackdropN: 0, diagLayerMs: 0.1, diagPresentMs: 0.3,
+  diagDrawItemMs: 0.4, diagGlyphsMs: 0.1, diagRendererDrawMs: 0.2, diagBuildRunMs: 0.3, diagDrawCalls: 7,
+  ...over,
+});
+
+test('__typoraMetrics 默认未 start 零 ring buffer 分配、snapshot/stop 安全空摘要且无 NaN', () => {
+  const ctl = createFrameMetricsController();
+  assert.equal(ctl.api.isActive(), false);
+  assert.equal(ctl.state.slots, null, '默认未 start 不分配 ring buffer');
+  for (let i = 0; i < 50; i += 1) ctl.recordFrame(fmSlotInput({ frameMs: 99 }), i);
+  const s = ctl.api.snapshot();
+  assert.equal(s.schemaVersion, 1);
+  assert.equal(s.active, false);
+  assert.equal(s.recordedFrames, 0);
+  assert.equal(s.overwrittenFrames, 0);
+  assert.equal(s.capacity, 600);
+  assert.equal(s.frames, undefined, '默认不展开 frames');
+  assert.deepEqual(s.topLayoutWho, []);
+  assert.deepEqual(s.topLayoutSources, []);
+  assert.deepEqual(s.layoutKindCounts, {});
+  assert.deepEqual(s.summary.frameMs, { mean: 0, p50: 0, p95: 0, max: 0, sum: 0 });
+  const stopped = ctl.api.stop();
+  assert.equal(stopped.recordedFrames, 0);
+  assert.equal(stopped.active, false);
+  assert.ok(!/NaN|Infinity/.test(JSON.stringify(s)), 'JSON 中无 NaN/Infinity');
+  ctl.api.reset();
+  assert.equal(ctl.api.snapshot().recordedFrames, 0);
+});
+
+test('__typoraMetrics start 分配预大小槽与预创建对象、capacity 限制 30–10000、stop 后不再记录', () => {
+  const ctl = createFrameMetricsController();
+  ctl.api.start('clamp', { capacity: 5 });
+  assert.equal(ctl.api.snapshot().capacity, 30, '小于 30 夹到 30');
+  ctl.api.start('default');
+  assert.equal(ctl.api.snapshot().capacity, 600, '默认容量 600');
+  ctl.api.start('hi', { capacity: 99999 });
+  assert.equal(ctl.api.snapshot().capacity, 10000, '大于 10000 夹到 10000');
+  ctl.api.start('t', { capacity: 40.6 });
+  const s0 = ctl.api.snapshot();
+  assert.equal(s0.capacity, 40);
+  assert.equal(s0.label, 't');
+  assert.equal(s0.active, true);
+  assert.equal(ctl.api.isActive(), true);
+  assert.equal(ctl.state.slots.length, 40);
+  assert.equal(typeof ctl.state.slots[0], 'object', '预创建对象槽');
+  const slotRef = ctl.state.slots[0];
+  for (let i = 0; i < 5; i += 1) ctl.recordFrame(fmSlotInput({ frameMs: i + 1 }), i * 16);
+  assert.equal(ctl.state.slots[0], slotRef, '录制期复用预创建槽对象不 new 新对象');
+  const ret = ctl.api.stop({ includeFrames: true });
+  assert.equal(ctl.api.isActive(), false);
+  assert.equal(ret.active, false);
+  assert.equal(ret.recordedFrames, 5, 'stop 返回快照含已录 5 帧');
+  assert.equal(ret.frames.length, 5);
+  ctl.recordFrame(fmSlotInput({ frameMs: 999 }), 999);
+  assert.equal(ctl.api.snapshot().recordedFrames, 5, 'stop 后 recordFrame 不再记录');
+});
+
+test('__typoraMetrics summary mean/p50/p95/max/sum 精确且 undefined/NaN 归一为有限数', () => {
+  const ctl = createFrameMetricsController();
+  ctl.api.start('stats', { capacity: 100 });
+  for (let v = 1; v <= 10; v += 1) {
+    ctl.recordFrame(fmSlotInput({
+      frameMs: v, collectMs: v * 2, drawMs: v * 3, runBuilds: v % 2, diagDrawCalls: v + 10,
+      layoutKind: v <= 4 ? 'scoped' : v <= 7 ? 'full' : 'none', layoutWho: v <= 4 ? 'btn' : ''
+    }), 1000 + v * 16);
+  }
+  ctl.recordFrame(fmSlotInput({ frameMs: undefined, collectMs: NaN, drawMs: null }), NaN);
+  const s = ctl.api.snapshot();
+  assert.equal(s.recordedFrames, 11);
+  assert.equal(s.summary.frameMs.sum, 55);
+  assert.equal(s.summary.frameMs.mean, 5);
+  assert.equal(s.summary.frameMs.max, 10);
+  assert.ok(Number.isFinite(s.summary.frameMs.p50) && Number.isFinite(s.summary.frameMs.p95));
+  assert.equal(s.summary.collectMs.sum, 110);
+  assert.ok(!/NaN|Infinity/.test(JSON.stringify(s)));
+  assert.deepEqual(s.layoutKindCounts, { scoped: 4, full: 3, none: 4 });
+  assert.deepEqual(s.topLayoutWho, [{ key: 'btn', count: 4 }]);
+
+  ctl.api.start('pure', { capacity: 50 });
+  for (let v = 1; v <= 10; v += 1) ctl.recordFrame(fmSlotInput({ frameMs: v }), v * 10);
+  const p = ctl.api.snapshot();
+  assert.deepEqual(p.summary.frameMs, { mean: 5.5, p50: 5, p95: 10, max: 10, sum: 55 });
+});
+
+test('__typoraMetrics 环满覆盖最旧且 includeFrames 按时间顺序展开、副本修改不回写槽', () => {
+  const ctl = createFrameMetricsController();
+  ctl.api.start('ring', { capacity: 30 });
+  const initialSlot = ctl.state.slots[0];
+  for (let i = 1; i <= 45; i += 1) {
+    ctl.recordFrame(fmSlotInput({ frameMs: i, drawMs: i * 0.5, layoutKind: i % 2 ? 'scoped' : 'full' }), i * 100);
+  }
+  assert.equal(ctl.state.slots[0], initialSlot, '环满后仍复用预分配槽');
+  const defSnap = ctl.api.snapshot();
+  assert.equal(defSnap.recordedFrames, 30);
+  assert.equal(defSnap.overwrittenFrames, 15);
+  assert.equal(defSnap.frames, undefined);
+
+  const full = ctl.api.snapshot({ includeFrames: true });
+  assert.equal(full.frames.length, 30);
+  assert.equal(full.frames[0].frameMs, 16, '最旧帧应为第 16 次写入');
+  assert.equal(full.frames[29].frameMs, 45, '最新帧应为第 45 次写入');
+  for (let i = 0; i < 30; i += 1) {
+    assert.equal(full.frames[i].t, (i + 16) * 100, '按时间升序排列');
+    assert.ok('layoutKind' in full.frames[i] && 'drawMs' in full.frames[i] && 'runBuilds' in full.frames[i]);
+  }
+  full.frames[0].frameMs = -12345;
+  assert.equal(ctl.api.snapshot({ includeFrames: true }).frames[0].frameMs, 16, '返回的帧为拷贝，外部修改不污染环');
+});
+
+test('__typoraMetrics topLayoutWho / topLayoutSources Top-10 排序与计数准确，空字符串不计入', () => {
+  const ctl = createFrameMetricsController();
+  ctl.api.start('top', { capacity: 1000 });
+  const specs = [];
+  for (let rank = 1; rank <= 14; rank += 1) specs.push({ key: 'who_' + String(rank).padStart(2, '0'), n: 45 - rank });
+  for (const item of specs) {
+    for (let k = 0; k < item.n; k += 1) {
+      ctl.recordFrame(fmSlotInput({ layoutWho: item.key, layoutSources: 'src-' + (item.n % 5) }), k);
+    }
+  }
+  for (let k = 0; k < 80; k += 1) ctl.recordFrame(fmSlotInput({ layoutWho: '', layoutSources: '' }), 10000 + k);
+  const s = ctl.api.snapshot();
+  assert.equal(s.recordedFrames, specs.reduce((a, b) => a + b.n, 0) + 80);
+  assert.equal(s.topLayoutWho.length, 10);
+  assert.deepEqual(s.topLayoutWho[0], { key: 'who_01', count: 44 });
+  assert.deepEqual(s.topLayoutWho[9], { key: 'who_10', count: 35 });
+  assert.ok(!s.topLayoutWho.some((x) => x.key === ''), '空 layoutWho 不进入 Top');
+  for (let i = 1; i < 10; i += 1) assert.ok(s.topLayoutWho[i - 1].count >= s.topLayoutWho[i].count);
+  assert.equal(s.topLayoutSources.length, 5, '5 个 sources 桶全部返回且不超过 10');
+  assert.equal(s.topLayoutSources[0].count, Math.max(...s.topLayoutSources.map((x) => x.count)));
+});
+
+test('__typoraMetrics reset 保留容量与槽位但清空计数和覆盖数', () => {
+  const ctl = createFrameMetricsController();
+  ctl.api.start('rst', { capacity: 30 });
+  for (let i = 0; i < 40; i += 1) ctl.recordFrame(fmSlotInput({ frameMs: i }), i);
+  assert.equal(ctl.api.snapshot().overwrittenFrames, 10);
+  const slotBefore = ctl.state.slots[5];
+  ctl.api.reset();
+  const after = ctl.api.snapshot();
+  assert.equal(after.recordedFrames, 0);
+  assert.equal(after.overwrittenFrames, 0);
+  assert.equal(after.capacity, 30, 'reset 保持容量配置');
+  assert.equal(after.label, 'rst');
+  assert.equal(ctl.api.isActive(), true, 'reset 不改变 active 状态');
+  assert.equal(ctl.state.slots[5], slotBefore, 'reset 不重新分配槽对象');
+  for (let i = 0; i < 5; i += 1) ctl.recordFrame(fmSlotInput({ frameMs: 100 + i }), 5000 + i);
+  const snap2 = ctl.api.snapshot({ includeFrames: true });
+  assert.equal(snap2.recordedFrames, 5);
+  assert.equal(snap2.frames[0].frameMs, 100, 'reset 后从槽 0 重新按序记录');
 });

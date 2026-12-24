@@ -1083,6 +1083,162 @@ export function createV2MetricsRevisionController(options = {}) {
   };
 }
 
+
+const FRAME_METRICS_NUMERIC_FIELDS = Object.freeze([
+  'frameMs', 'tickMs', 'layoutMs', 'paintMs', 'gpuMs',
+  'syncLayoutMs', 'syncScopes', 'collectMs', 'drawMs', 'runBuilds', 'liveCount',
+  'diagCanvasMs', 'diagBackdropMs', 'diagBackdropN', 'diagLayerMs', 'diagPresentMs',
+  'diagDrawItemMs', 'diagGlyphsMs', 'diagRendererDrawMs', 'diagBuildRunMs', 'diagDrawCalls'
+]);
+
+// 固定键序对象字面量：所有预创建槽共享同一 V8 hidden class，录制期只改值不新增/删除键。
+const createFrameMetricSlot = () => ({
+  t: 0,
+  frameMs: 0, tickMs: 0, layoutMs: 0, paintMs: 0, gpuMs: 0,
+  syncLayoutMs: 0, syncScopes: 0, collectMs: 0, drawMs: 0, runBuilds: 0, liveCount: 0,
+  layoutKind: 'none', layoutWho: '', layoutSources: '',
+  diagCanvasMs: 0, diagBackdropMs: 0, diagBackdropN: 0, diagLayerMs: 0, diagPresentMs: 0,
+  diagDrawItemMs: 0, diagGlyphsMs: 0, diagRendererDrawMs: 0, diagBuildRunMs: 0, diagDrawCalls: 0,
+});
+
+const metricFiniteNum = (v) => {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+const metricRound4 = (v) => (Number.isFinite(v) ? Math.round(v * 10000) / 10000 : 0);
+
+/**
+ * 官方帧遥测控制器（schemaVersion:1，默认关闭，无副作用纯工厂，供 boot 挂载与 Node 单测共用）。
+ * - 默认未 start：state.slots 为 null（不分配 ring buffer），每帧热路径仅一次布尔判断。
+ * - start 分配预大小数组与预创建对象槽，录制时只就地覆写预创建槽字段（零每帧 new 对象）。
+ * - 环形语义：slots 循环覆写最旧槽；snapshot 按时间顺序展开逻辑窗口（最旧→最新）。
+ * - stop 仅停止记录并保留已录数据（随后 snapshot/stop 返回值仍可读到已录帧）；从未 start 或 reset 后为 0 空摘要。
+ * - reset 清空计数与写指针（O(1)，保留当前 capacity、预分配槽位与 label，active 状态不变）。
+ * - layoutWho / layoutSources 为空字符串时不计入 Top-10（未归因帧仍计入 recordedFrames 与 layoutKindCounts）。
+ */
+export function createFrameMetricsController() {
+  const state = { active: false, capacity: 600, label: '', slots: null, writePos: 0, totalWritten: 0 };
+
+  function recordFrame(lastFrame, t) {
+    if (!state.active || !state.slots) return;
+    const f = lastFrame || {};
+    const slot = state.slots[state.writePos];
+    slot.t = Number.isFinite(t) ? t : state.totalWritten;
+    for (let i = 0; i < FRAME_METRICS_NUMERIC_FIELDS.length; i += 1) {
+      const key = FRAME_METRICS_NUMERIC_FIELDS[i];
+      slot[key] = metricFiniteNum(f[key]);
+    }
+    slot.layoutKind = typeof f.layoutKind === 'string' && f.layoutKind ? f.layoutKind : 'none';
+    slot.layoutWho = f.layoutWho == null ? '' : String(f.layoutWho);
+    slot.layoutSources = f.layoutSources == null ? '' : String(f.layoutSources);
+    state.writePos = state.writePos + 1 === state.capacity ? 0 : state.writePos + 1;
+    state.totalWritten += 1;
+  }
+
+  function start(label = '', opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const rawCap = o.capacity == null ? 600 : Number(o.capacity);
+    state.capacity = Number.isFinite(rawCap) ? Math.min(10000, Math.max(30, Math.floor(rawCap))) : 600;
+    state.label = label == null ? '' : String(label);
+    state.slots = new Array(state.capacity);
+    for (let i = 0; i < state.capacity; i += 1) state.slots[i] = createFrameMetricSlot();
+    state.writePos = 0;
+    state.totalWritten = 0;
+    state.active = true;
+    return api;
+  }
+
+  function reset() {
+    // 保留 capacity、已分配槽位与 label、active 状态；逻辑有效帧由 totalWritten 截断立即归零。
+    state.writePos = 0;
+    state.totalWritten = 0;
+  }
+
+  function snapshot(opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const capacity = state.capacity;
+    const n = state.slots ? Math.min(state.totalWritten, capacity) : 0;
+    const startIdx = n > 0 ? (state.totalWritten >= capacity ? state.writePos : 0) : 0;
+    const slotAt = (i) => state.slots[(startIdx + i) % capacity];
+
+    const summary = {};
+    const values = new Array(n);
+    for (const key of FRAME_METRICS_NUMERIC_FIELDS) {
+      let sum = 0;
+      let maxVal = 0;
+      for (let i = 0; i < n; i += 1) {
+        const v = metricFiniteNum(slotAt(i)[key]);
+        values[i] = v;
+        sum += v;
+        if (v > maxVal) maxVal = v;
+      }
+      if (n > 0) {
+        values.sort((a, b) => a - b);
+        const pIdx = (q) => Math.min(n - 1, Math.max(0, Math.ceil(q * n) - 1));
+        summary[key] = {
+          mean: metricRound4(sum / n),
+          p50: metricRound4(values[pIdx(0.5)]),
+          p95: metricRound4(values[pIdx(0.95)]),
+          max: metricRound4(maxVal),
+          sum: metricRound4(sum),
+        };
+      } else {
+        summary[key] = { mean: 0, p50: 0, p95: 0, max: 0, sum: 0 };
+      }
+    }
+
+    const kindCounts = new Map();
+    const whoCounts = new Map();
+    const srcCounts = new Map();
+    for (let i = 0; i < n; i += 1) {
+      const s = slotAt(i);
+      const kind = s.layoutKind || 'none';
+      kindCounts.set(kind, (kindCounts.get(kind) || 0) + 1);
+      if (s.layoutWho) whoCounts.set(s.layoutWho, (whoCounts.get(s.layoutWho) || 0) + 1);
+      if (s.layoutSources) srcCounts.set(s.layoutSources, (srcCounts.get(s.layoutSources) || 0) + 1);
+    }
+    const layoutKindCounts = {};
+    for (const [k, v] of kindCounts) layoutKindCounts[k] = v;
+    const top10 = (map) => [...map.entries()]
+      .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, 10)
+      .map(([key, count]) => ({ key, count }));
+
+    const out = {
+      schemaVersion: 1,
+      active: state.active === true,
+      label: state.label,
+      capacity,
+      recordedFrames: n,
+      overwrittenFrames: state.totalWritten > capacity ? state.totalWritten - capacity : 0,
+      summary,
+      layoutKindCounts,
+      topLayoutWho: top10(whoCounts),
+      topLayoutSources: top10(srcCounts),
+    };
+    if (o.includeFrames === true) {
+      const frames = new Array(n);
+      for (let i = 0; i < n; i += 1) frames[i] = { ...slotAt(i) };
+      out.frames = frames;
+    }
+    return out;
+  }
+
+  function stop(opts = {}) {
+    state.active = false;
+    return snapshot(opts);
+  }
+
+  const api = {
+    start,
+    stop,
+    snapshot,
+    reset,
+    isActive: () => state.active === true,
+  };
+  return { api, state, recordFrame };
+}
+
 export async function startTypora(options = {}) {
   const {
     compatBase, compatBundle = null, wasmUrl, compiledUrl = "./compiled.json", scriptUrl = "./game.iife.js", runGame = null,
@@ -1739,6 +1895,9 @@ export async function startTypora(options = {}) {
   let layouts = 0;
   let paints = 0;
   let lastFrame = null;
+  // 官方帧遥测 __typoraMetrics（schemaVersion:1，默认关；未 start 时无 ring buffer，每帧仅一次布尔判断）。
+  const frameMetrics = createFrameMetricsController();
+  try { globalThis.__typoraMetrics = frameMetrics.api; } catch { /* 只读 global 环境忽略 */ }
   // 性能采样（默认关；wx 存储 __typora_perf 置 1 后每 120 帧打一行 [typora-perf]）：
   // 分开测游戏帧回调耗时（update+render）与 typora 合成帧耗时，定位低帧率归属。
   let perfEnabled = false;
@@ -1891,6 +2050,7 @@ export async function startTypora(options = {}) {
       lastFrame.layoutKind = lastSyncLayout ? lastSyncLayout.kind : 'none';
       lastFrame.layoutWho = lastSyncLayout ? lastSyncLayout.who : '';
       lastFrame.layoutSources = lastSyncLayout ? lastLayoutSources : '';
+      if (frameMetrics.state.active) frameMetrics.recordFrame(lastFrame, frameStart);
       if (perfEnabled) {
         perfAcc.frames += 1;
         perfAcc.frameMs += lastFrame.frameMs;
