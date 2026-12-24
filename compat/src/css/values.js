@@ -346,6 +346,27 @@ const NAMED_COLORS = {
   gray: { r: 0.5, g: 0.5, b: 0.5, a: 1 }, grey: { r: 0.5, g: 0.5, b: 0.5, a: 1 }
 };
 
+const ACCENT_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
+
+/**
+ * CSS accent-color 计算值规范化：'auto' 原样返回；颜色统一序列化为 Chrome 的 rgb(r, g, b) / rgba(...) 串；
+ * CSS 宽关键字留给级联宽关键字阶段处理；非法/未解析值按规范回退 initial 'auto'。
+ */
+export function normalizeAccentColor(value, currentColor = '') {
+  const text = String(value == null ? '' : value).trim().toLowerCase();
+  if (!text || text === 'auto') return 'auto';
+  if (ACCENT_WIDE_KEYWORDS.has(text)) return text;
+  let candidate = text === 'currentcolor' ? String(currentColor || '').trim().toLowerCase() : text;
+  if (candidate.includes('color-mix(')) candidate = String(resolveColorMix(candidate) || '').trim().toLowerCase();
+  const token = parseColorToken(candidate);
+  if (!token) return 'auto';
+  const channel = (c) => Math.round(Math.max(0, Math.min(1, Number(c) || 0)) * 255);
+  const r = channel(token.r), g = channel(token.g), b = channel(token.b);
+  const alpha = token.a == null ? 1 : Math.max(0, Math.min(1, token.a));
+  if (alpha >= 1) return 'rgb(' + r + ', ' + g + ', ' + b + ')';
+  return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + (Math.round(alpha * 1000) / 1000) + ')';
+}
+
 /** Mix two colors the way `color-mix(in srgb, ...)` does (premultiplied). */
 function mixColorArguments(inner) {
   const parts = splitTopLevel(String(inner), ',');

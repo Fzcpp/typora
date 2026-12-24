@@ -12,7 +12,7 @@
 
 import { specificityOf, compareCascade } from '../css/selector.js';
 import { mediaMatches } from '../css/media.js';
-import { resolveCurrentColor, parseBorderShorthand, parseBox, coerceLength, coerceNumber, splitTopLevel, resolveColorMix, parseBackground, parseShadowLayers, parseShadow, evaluateMath, isMathExpression } from '../css/values.js';
+import { resolveCurrentColor, parseBorderShorthand, parseBox, boxTokens, normalizeAccentColor, coerceLength, coerceNumber, splitTopLevel, resolveColorMix, parseBackground, parseShadowLayers, parseShadow, evaluateMath, isMathExpression } from '../css/values.js';
 import { DEFAULT_FONT_FAMILY, parseFontShorthand } from './text.js';
 import { transformMatrix, transformOrigin } from '../css/transform.js';
 import { flushLayout } from './layout-host.js';
@@ -2104,6 +2104,10 @@ function applyRuntimeShorthand(computed, key, text, context = null) {
     return keys;
   }
   if (key === 'padding' || key === 'margin') {
+    const tokens = boxTokens(whole);
+    // CSS 简写只收 1–4 个值；padding 中 auto 非法整条不采（margin 中 auto 合法保留）。
+    if (tokens.length < 1 || tokens.length > 4) return null;
+    if (key === 'padding' && tokens.some((part) => part.toLowerCase() === 'auto')) return null;
     const box = parseBox(whole, coerceLength, {});
     if (!box) return null;
     computed[key] = { top: box.top, right: box.right, bottom: box.bottom, left: box.left };
@@ -3472,6 +3476,8 @@ function resolveCssWideKeywords(computed, parentComputed) {
     } else if (key === 'display') {
       // CSS initial display is inline; INITIAL_STYLE has no display entry.
       computed.display = 'inline';
+    } else if (key === 'accentColor') {
+      computed.accentColor = 'auto';
     } else if (INITIAL_STYLE[key] != null) {
       computed[key] = INITIAL_STYLE[key];
     } else {
@@ -3578,20 +3584,25 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   let computedHasVar = false;
   let computedHasWideKeyword = false;
   const vars = elementVars || EMPTY_STYLE_VARS;
-  const applyEntries = (source, trackImportant = false, skipKeys = null) => {
+  const applyEntries = (source, trackImportant = false, skipKeys = null, expandBoxShorthand = true) => {
     if (!source) return;
     for (const key of Object.keys(source)) {
       if (skipKeys !== null && skipKeys.has(key)) continue;
       const value = source[key];
-      if (typeof value === 'string') {
-        if (!computedHasVar && value.includes('var(')) computedHasVar = true;
-        if (!computedHasWideKeyword && isCssWideKeywordValue(value)) computedHasWideKeyword = true;
-        if (key === 'border' || RUNTIME_BORDER_SIDES[key]
-          || (value.includes('var(') && RUNTIME_SHORTHAND_KEYS.has(key))) {
+      const isString = typeof value === 'string';
+      // HTML 内联解析会把 margin:10px 单值折成数字 10 存进 _values：数字单值简写同样要展开长手。
+      const boxShorthand = (key === 'margin' || key === 'padding' || key === 'inset') && expandBoxShorthand
+        && (isString || (typeof value === 'number' && Number.isFinite(value)));
+      if (isString || boxShorthand) {
+        if (isString && !computedHasVar && value.includes('var(')) computedHasVar = true;
+        if (isString && !computedHasWideKeyword && isCssWideKeywordValue(value)) computedHasWideKeyword = true;
+        if (boxShorthand || key === 'border' || RUNTIME_BORDER_SIDES[key]
+          || (isString && value.includes('var(') && RUNTIME_SHORTHAND_KEYS.has(key))) {
           // var() 替换后才完整的 color-mix() 必须在解析简写之前展开：parseBorderShorthand
           // 的颜色提取只看第一个 #hex，会把 color-mix(in srgb, #8cb4d4 72%, #0b111a)
           // 读成 #8cb4d4（.card.slot-card 的亮蓝边框）。
-          const keys = applyRuntimeShorthand(computed, key, resolveColorMix(substituteVars(value, vars)), key === 'font' ? shorthandFontContext(node) : null);
+          const inputText = isString ? value : String(value);
+          const keys = applyRuntimeShorthand(computed, key, resolveColorMix(substituteVars(inputText, vars)), key === 'font' ? shorthandFontContext(node) : null);
           if (keys) {
             if (trackImportant) for (const name of keys) addImportant(name);
             continue;
@@ -3612,7 +3623,8 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
   let hasColorDeclaration = false;
   const uaStyle = uaStyleFor(node.tagName, node.attrs);
   if (Object.prototype.hasOwnProperty.call(uaStyle, 'color')) hasColorDeclaration = true;
-  applyEntries(uaStyle);
+  // UA 默认 margin/padding 字符串保持原路径（与旧级联 _computed 键值完全一致），简写长手展开只对规则与内联启用。
+  applyEntries(uaStyle, false, null, false);
   for (const rule of matched) {
     if (rule.important) continue;
     if (rule.style && Object.prototype.hasOwnProperty.call(rule.style, 'color')) hasColorDeclaration = true;
@@ -3672,6 +3684,8 @@ export function resolveComputedStyle(node, rules = [], variables = {}) {
     if (computedHasVar) applyElementVariables(computed, elementVars);
     Object.defineProperty(computed, '_vars', { value: elementVars, enumerable: false, configurable: true });
   }
+  // accent-color 非继承、initial auto：规则/内联/元素级 var() 替换后统一规范成 Chrome 计算色串（非法回退 auto）。
+  if (computed.accentColor != null) computed.accentColor = normalizeAccentColor(computed.accentColor, computed.color);
   // Reuse the previous computed object when a cascade re-resolution yields
   // identical values: downstream caches (compact style WeakMap, observer entry
   // signatures, first-line cache) are keyed by this object's identity.

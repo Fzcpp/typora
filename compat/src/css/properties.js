@@ -61,6 +61,8 @@ export const IMPLEMENTED = new Set([
   'WebkitTextStrokeWidth', 'WebkitTextStrokeColor', 'whiteSpace', 'direction',
   // vertical-align decides where an atomic inline box sits in its line box.
   'verticalAlign',
+  // 原生 input 强调色：range.js 原生轨道/勾选底读取 computed accentColor（auto 或颜色）。
+  'accentColor',
   // media
   'objectFit', 'objectPosition',
   // interaction
@@ -80,7 +82,7 @@ export const IMPLEMENTED = new Set([
 export const IGNORED = new Set([
   'userSelect', 'WebkitUserSelect', 'touchAction', 'WebkitTapHighlightColor',
   'WebkitFontSmoothing', 'MozOsxFontSmoothing', 'appearance', 'WebkitAppearance',
-  'colorScheme', 'accentColor', 'caretColor', 'willChange', 'backfaceVisibility',
+  'colorScheme', 'caretColor', 'willChange', 'backfaceVisibility',
   'contain', 'containIntrinsicSize', 'contentVisibility', 'fontVariant',
   'fontStretch', 'textRendering', 'imageRendering', 'overscrollBehavior',
   'overscrollBehaviorX', 'overscrollBehaviorY', 'scrollbarWidth', 'scrollbarColor',
