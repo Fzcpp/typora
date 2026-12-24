@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { metricsProbeSource, collectEngineMetrics, startMetricsProbe, summarizeFrames } from './lib/metrics-adapter.mjs';
 import { summarizeCpuProfile } from './lib/cpuprofile-summary.mjs';
 import { buildHints } from './lib/hints.mjs';
+import { evaluateGate, computeWindowValid } from './lib/gate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -55,28 +56,85 @@ function wasmSha256() {
   const p = path.join(root, 'layout-kernel', 'dist', 'layout_kernel.wasm');
   try { return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'); } catch { return 'unknown'; }
 }
+function readCurrentLockPid() {
+  try {
+    const raw = fs.readFileSync(CHROME_LOCK, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.pid === 'number' ? parsed.pid : null;
+  } catch { return null; }
+}
+function verifyExclusiveLockOwnership(held) {
+  if (!held) return false;
+  const ok = readCurrentLockPid() === process.pid;
+  if (!ok) {
+    held.lockHeldThroughout = false;
+    held.lockMissingCount = (held.lockMissingCount || 0) + 1;
+  }
+  return ok;
+}
 async function acquireExclusiveLock() {
   const deadline = Date.now() + 20 * 60 * 1000;
-  let preSlots = -1, preChrome = -1;
-  while (Date.now() < deadline) {
+  let preSlots = -1, preChrome = -1, lockExists = false;
+  while (true) {
     preSlots = activeSlotCount();
     preChrome = chromeCount();
-    if (preSlots === 0 && preChrome === 0) break;
-    console.log('[perf-cases] exclusive wait: slots=' + preSlots + ' chrome=' + preChrome);
+    lockExists = fs.existsSync(CHROME_LOCK);
+    if (preSlots === 0 && preChrome === 0 && !lockExists) {
+      const checkSlots = activeSlotCount();
+      const checkChrome = chromeCount();
+      if (checkSlots === 0 && checkChrome === 0 && !fs.existsSync(CHROME_LOCK)) {
+        preSlots = checkSlots; preChrome = checkChrome;
+        const payload = JSON.stringify({ owner: 'perf-cases', pid: process.pid, createdAt: new Date().toISOString(), createdAtMs: Date.now(), preSlotsBeforeLock: preSlots, preChromeCount: preChrome }) + '\n';
+        let fd = null;
+        try {
+          fd = fs.openSync(CHROME_LOCK, 'wx');
+          fs.writeFileSync(fd, payload, 'utf8');
+          fs.closeSync(fd); fd = null;
+        } catch (e) {
+          if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+          if (e && e.code === 'EEXIST') { await sleep(5000); continue; }
+          throw e;
+        }
+        return { preSlotsBeforeLock: preSlots, preChromeCount: preChrome, pid: process.pid, createdAtMs: Date.now(), lockHeldThroughout: true, lockMissingCount: 0, lockReleased: false };
+      }
+    }
+    if (Date.now() >= deadline) throw new Error('exclusive lock preconditions not met after 20min slots=' + preSlots + ' chrome=' + preChrome + ' lockExists=' + lockExists);
+    console.log('[perf-cases] exclusive wait: slots=' + preSlots + ' chrome=' + preChrome + ' lockExists=' + lockExists);
     await sleep(15000);
   }
-  preSlots = activeSlotCount(); preChrome = chromeCount();
-  if (preSlots !== 0 || preChrome !== 0) throw new Error('exclusive lock preconditions not met after 20min slots=' + preSlots + ' chrome=' + preChrome);
-  fs.writeFileSync(CHROME_LOCK, 'perf-cases exclusive pid=' + process.pid + ' at ' + new Date().toISOString() + '\n');
-  return { preChromeCount: preChrome, lockHeldThroughout: true };
 }
 function releaseExclusiveLock(held) {
-  if (!held) return;
+  if (!held) return false;
+  const pid = readCurrentLockPid();
+  if (pid !== process.pid) {
+    held.lockHeldThroughout = false;
+    held.lockMissingCount = (held.lockMissingCount || 0) + 1;
+    held.lockReleased = false;
+    console.log('[perf-cases] lock release skipped: lock missing or foreign pid=' + pid + ' expected=' + process.pid);
+    return false;
+  }
   try {
-    const ts = Date.now();
-    const dst = CHROME_LOCK + '.released-' + ts;
+    const dst = CHROME_LOCK + '.released-' + Date.now();
     fs.renameSync(CHROME_LOCK, dst);
-  } catch (e) { console.log('[perf-cases] lock release note: ' + String(e && e.message || e)); }
+    held.lockReleased = true;
+    held.releasedTo = dst;
+    return true;
+  } catch (e) {
+    held.lockReleased = false;
+    held.lockHeldThroughout = false;
+    held.releaseError = String(e && e.message || e);
+    console.log('[perf-cases] lock release failed: ' + held.releaseError);
+    return false;
+  }
+}
+function closeServer(server) {
+  return new Promise((resolve) => {
+    if (!server) return resolve();
+    try {
+      if (typeof server.closeAllConnections === 'function') { try { server.closeAllConnections(); } catch {} }
+      server.close(() => resolve());
+    } catch { resolve(); }
+  });
 }
 const buildCache = new Map();
 function ensureBuilt(gameId, viewport) {
@@ -261,6 +319,7 @@ async function runOne(browser, scenario, variant, viewport, trial, helpersBase, 
     const result = {
       scenarioId: scenario.id, variant: variant ? variant.name : 'baseline', arm: arm || 'typBase', viewport, trial,
       expectInvalid: !!(variant && variant.expectInvalid),
+      expectRenderRegression: !!(variant && variant.expectRenderRegression),
       render: { start: renderStart, end: renderEnd },
       functionalOk: !!(functional && functional.ok), functionalDetail: functional && functional.detail ? String(functional.detail) : '',
       valid, invalidReasons,
@@ -282,7 +341,7 @@ async function runOne(browser, scenario, variant, viewport, trial, helpersBase, 
     if (args.saveFrames) result.metrics.engineFrames = ((engineRaw && engineRaw.frames) || []).slice(0, 500);
     return result;
   } catch (e) {
-    return { scenarioId: scenario.id, variant: variant ? variant.name : 'baseline', arm: arm || 'typBase', viewport, trial, expectInvalid: !!(variant && variant.expectInvalid), functionalOk: false, functionalDetail: 'error: ' + String(e && e.message || e).slice(0, 500), valid: false, invalidReasons: ['error'], pageErrors, metrics: null };
+    return { scenarioId: scenario.id, variant: variant ? variant.name : 'baseline', arm: arm || 'typBase', viewport, trial, expectInvalid: !!(variant && variant.expectInvalid), expectRenderRegression: !!(variant && variant.expectRenderRegression), functionalOk: false, functionalDetail: 'error: ' + String(e && e.message || e).slice(0, 500), valid: false, invalidReasons: ['error'], pageErrors, metrics: null };
   } finally {
     if (cdp) await cdp.detach().catch(() => {});
     await ctx.close().catch(() => {});
@@ -331,7 +390,7 @@ function aggregateResults(samples) {
       validSampleCount: g.samples.length, invalidSampleCount: g.invalidSamples.length,
       invalidReasons: g.invalidSamples.flatMap(s => s.invalidReasons || []),
       fpsMedian: medianOf(fpsVals), intervalP95Median: medianOf(p95Vals),
-      engine: g.variant === 'native' || (g.samples[0] && g.samples[0].arm === 'native') ? { unavailableOnNative: true, frameCount: 0 } : (g.samples.length ? (g.samples[0].metrics.engine || {}) : {}),
+      engine: g.variant === 'native' || (g.samples[0] && g.samples[0].arm === 'native') ? { unavailableOnNative: true, frameCount: 0 } : (g.samples.length ? ((g.samples[0].metrics && g.samples[0].metrics.engine) || {}) : {}),
       engineAvg: { runBuilds: medianOf(rbVals), collectMs: medianOf(cmVals), drawMs: medianOf(dmVals) },
       mutationsMedian: medianOf(mutVals), travelPxMedian: medianOf(travelVals)
     });
@@ -444,151 +503,233 @@ for (const file of discoverScenarioFiles()) {
 scenarios.sort((x, y) => String(x.id).localeCompare(String(y.id)));
 const selected = args.only ? scenarios.filter(s => args.only.includes(s.id)) : scenarios;
 if (!selected.length) { console.error('[perf-cases] 没有匹配场景', JSON.stringify(scenarios.map(s => s.id))); process.exit(2); }
-fs.mkdirSync(args.out, { recursive: true });
-const budgets = JSON.parse(fs.readFileSync(path.join(here, 'budgets.json'), 'utf8'));
-let lockInfo = null;
-let lockHeld = false;
-const exclusiveRequested = args.exclusive || args.exclusiveTiming;
-if (exclusiveRequested) { lockInfo = await acquireExclusiveLock(); lockHeld = true; }
-const browser = await chromium.launch({ headless: true, executablePath: CHROME, args: ['--autoplay-policy=no-user-gesture-required'] });
-const samples = [];
-const invalidSamples = [];
-let servers = [];
-try {
-  for (const scenario of selected) {
-    const firstVp = (args.viewport ? [args.viewport] : scenario.viewports)[0];
-    const typoraDir = scenario.game === 'composed-scroll-layers' ? null : ensureBuilt(scenario.game, firstVp);
-    const routes = [];
-    if (scenario.game === 'composed-scroll-layers') routes.push(['/pages', path.join(here, 'pages')]);
-    else {
-      const wtName = path.basename(root);
-      routes.push(['/' + wtName + '/build', typoraDir]);
-      routes.push(['/' + wtName + '/site', path.join(GAMES_ROOT, scenario.game, 'site')]);
-      routes.push(['/' + wtName, root]);
+async function main() {
+  fs.mkdirSync(args.out, { recursive: true });
+  const budgets = JSON.parse(fs.readFileSync(path.join(here, 'budgets.json'), 'utf8'));
+  const exclusiveRequested = args.exclusive || args.exclusiveTiming;
+  const timingKind = exclusiveRequested ? 'exclusive' : 'non-exclusive-reference';
+  let lockInfo = null;
+  let fatalError = null;
+  let browser = null;
+  let browserClosed = false;
+  const servers = [];
+  const samples = [];
+  const invalidSamples = [];
+  let postChromeCount = null;
+  let openContextsAfterClose = null;
+  let fingerprint = null;
+
+  try {
+    if (exclusiveRequested) {
+      lockInfo = await acquireExclusiveLock();
+      console.log('[perf-cases] exclusive lock acquired pid=' + process.pid + ' preSlots=' + lockInfo.preSlotsBeforeLock + ' preChrome=' + lockInfo.preChromeCount);
     }
-    const { server, base } = await makeServer(routes);
-    servers.push(server);
-    const helpersBase = { base, nativeBase: base, root, gamesRoot: GAMES_ROOT, typoraDir, wtName: path.basename(root) };
-    const variantList = scenario.variants && scenario.variants.length ? scenario.variants : [{ name: 'baseline' }];
-    const viewports = args.viewport ? [args.viewport] : scenario.viewports;
-    for (const viewport of viewports) {
-      const order = [];
-      const totalRuns = args.pairs > 0 ? args.pairs * variantList.length : args.trials * variantList.length;
-      for (let round = 0; round < (args.pairs > 0 ? args.pairs : args.trials); round++) {
-        const seq = round % 2 === 0 ? variantList : [...variantList].reverse();
-        for (const v of seq) order.push({ variant: v, trial: round + 1 });
-      }
-      void totalRuns;
-      for (const item of order) {
-        const armsToRun = [];
-        const vname = item.variant.name;
-        const isFirstItem = item === order[0];
-        if (scenario.nativeArm && isFirstItem) armsToRun.push({ arm: 'native', variant: { name: 'native' }, base: helpersBase.nativeBase });
-        if (item.variant.name === 'baseline' || vname === 'baseline') armsToRun.push({ arm: 'typBase', variant: { name: 'baseline' }, base: helpersBase.base });
-        else armsToRun.push({ arm: 'typVariant', variant: item.variant, base: helpersBase.base });
-        for (const a of armsToRun) {
-          const hb = { ...helpersBase, base: a.base };
-          const r = await runOne(browser, scenario, a.variant, viewport, item.trial, hb, a.arm);
-          samples.push(r);
-          if (!r.valid) invalidSamples.push(r);
-          console.log('[perf-cases] ' + r.scenarioId + ' variant=' + r.variant + ' arm=' + r.arm + ' ' + viewport.width + 'x' + viewport.height + ' trial=' + item.trial + ' valid=' + r.valid + ' ok=' + r.functionalOk + ' p95=' + (r.metrics ? r.metrics.raf.p95 : 'null'));
+    browser = await chromium.launch({ headless: true, executablePath: CHROME, args: ['--autoplay-policy=no-user-gesture-required'] });
+    try {
+      for (const scenario of selected) {
+        if (lockInfo) verifyExclusiveLockOwnership(lockInfo);
+        const firstVp = (args.viewport ? [args.viewport] : scenario.viewports)[0];
+        const typoraDir = scenario.game === 'composed-scroll-layers' ? null : ensureBuilt(scenario.game, firstVp);
+        const routes = [];
+        if (scenario.game === 'composed-scroll-layers') routes.push(['/pages', path.join(here, 'pages')]);
+        else {
+          const wtName = path.basename(root);
+          routes.push(['/' + wtName + '/build', typoraDir]);
+          routes.push(['/' + wtName + '/site', path.join(GAMES_ROOT, scenario.game, 'site')]);
+          routes.push(['/' + wtName, root]);
+        }
+        const { server, base } = await makeServer(routes);
+        servers.push(server);
+        try {
+          const helpersBase = { base, nativeBase: base, root, gamesRoot: GAMES_ROOT, typoraDir, wtName: path.basename(root) };
+          const variantList = scenario.variants && scenario.variants.length ? scenario.variants : [{ name: 'baseline' }];
+          const viewports = args.viewport ? [args.viewport] : scenario.viewports;
+          for (const viewport of viewports) {
+            const order = [];
+            for (let round = 0; round < (args.pairs > 0 ? args.pairs : args.trials); round++) {
+              const seq = round % 2 === 0 ? variantList : [...variantList].reverse();
+              for (const v of seq) order.push({ variant: v, trial: round + 1 });
+            }
+            for (const item of order) {
+              const armsToRun = [];
+              const vname = item.variant.name;
+              const isFirstItem = item === order[0];
+              if (scenario.nativeArm && isFirstItem) armsToRun.push({ arm: 'native', variant: { name: 'native' }, base: helpersBase.nativeBase });
+              if (item.variant.name === 'baseline' || vname === 'baseline') armsToRun.push({ arm: 'typBase', variant: { name: 'baseline' }, base: helpersBase.base });
+              else armsToRun.push({ arm: 'typVariant', variant: item.variant, base: helpersBase.base });
+              for (const a of armsToRun) {
+                if (lockInfo) verifyExclusiveLockOwnership(lockInfo);
+                const hb = { ...helpersBase, base: a.base };
+                const r = await runOne(browser, scenario, a.variant, viewport, item.trial, hb, a.arm);
+                samples.push(r);
+                if (!r.valid) invalidSamples.push(r);
+                console.log('[perf-cases] ' + r.scenarioId + ' variant=' + r.variant + ' arm=' + r.arm + ' ' + viewport.width + 'x' + viewport.height + ' trial=' + item.trial + ' valid=' + r.valid + ' ok=' + r.functionalOk + ' p95=' + (r.metrics ? r.metrics.raf.p95 : 'null'));
+              }
+            }
+          }
+        } finally {
+          const idx = servers.indexOf(server);
+          if (idx >= 0) servers.splice(idx, 1);
+          await closeServer(server);
         }
       }
+      try { fingerprint = await envFingerprint(browser, (args.viewport || selected[0].viewports[0])); }
+      catch (e) { fingerprint = { gitSha: gitSha(), wasmSha256: wasmSha256(), error: String(e && e.message || e) }; }
+    } catch (e) {
+      fatalError = String(e && e.stack || e && e.message || e);
+      console.error('[perf-cases] run error: ' + fatalError);
     }
-    server.close();
-    servers = servers.filter(s => s !== server);
-  }
-} finally {
-  for (const s of servers) { try { s.close(); } catch(e) {} }
-}
-const fingerprint = await envFingerprint(browser, (args.viewport || selected[0].viewports[0]));
-const postChrome = chromeCount();
-const aggregates = aggregateResults(samples);
-const comparisons = pairComparisons(samples);
-const renderChecks = computeRenderChecks(samples);
-const allProfiles = samples.map(s => s.metrics && s.metrics.cpuProfile).filter(Boolean);
-const hints = buildHints(aggregates, allProfiles[0] || null);
-const timingKind = exclusiveRequested ? 'exclusive' : 'non-exclusive-reference';
-const gateConfirmed = (budgets.budgets || []).filter(b => b.confirmed === true);
-let gateFailed = 0;
-let negativeControlsRejected = 0;
-const gateLines = [];
-if (args.gate) {
-  for (const s of invalidSamples) {
-    if (s.expectInvalid) { negativeControlsRejected++; gateLines.push('[perf-cases][gate] OK negative-control rejected ' + s.scenarioId + ' ' + s.variant + ' (' + (s.invalidReasons || []).join(',') + ')'); continue; }
-    gateLines.push('[perf-cases][gate] FAIL invalid ' + s.scenarioId + ' ' + s.variant + ' ' + (s.invalidReasons || []).join(',')); gateFailed++;
-  }
-  for (const s of samples) {
-    if (s.expectInvalid && s.valid) { gateLines.push('[perf-cases][gate] FAIL negative-control unexpectedly valid ' + s.scenarioId + ' ' + s.variant); gateFailed++; }
-  }
-  for (const b of gateConfirmed) {
-    for (const s of samples.filter(x => x.valid && (b.scenario === '*' || x.scenarioId === b.scenario))) {
-      let v = null;
-      if (b.metric === 'raf.p95') v = s.metrics && s.metrics.raf ? s.metrics.raf.p95 : null;
-      else if (b.metric === 'mutationsDelta.added') v = s.metrics && s.metrics.mutationsDelta ? s.metrics.mutationsDelta.added : null;
-      else if (b.metric === 'engine.avg.runBuilds') v = s.metrics && s.metrics.engine && s.metrics.engine.avg ? s.metrics.engine.avg.runBuilds : null;
-      if (typeof v === 'number' && Number.isFinite(v)) { const pass = b.op === '<=' ? v <= b.limit : v >= b.limit; if (!pass) { gateLines.push('[perf-cases][gate] FAIL ' + s.scenarioId + ' ' + b.metric + '=' + v); gateFailed++; } }
-    }
-  }
-}
-const gate = args.gate
-  ? { ...(gateConfirmed.length ? { status: 'checked', confirmedCount: gateConfirmed.length } : { status: 'no-confirmed-budgets', confirmedCount: 0 }), failed: gateFailed, negativeControlsRejected }
-  : { status: 'not-run', failed: 0, negativeControlsRejected: 0 };
-const summary = {
-  schemaVersion: 2,
-  generatedAt: new Date().toISOString(),
-  timing: { wallClockTimingKind: timingKind, exclusive: exclusiveRequested, windowValid: exclusiveRequested ? (lockInfo && lockInfo.lockHeldThroughout && postChrome >= 0) : false, lock: lockInfo, postChromeCount: postChrome, openContextsAfterClose: (() => { try { return browser.contexts().length; } catch { return null; } })() },
-  env: fingerprint,
-  scenarios: aggregates,
-  samples,
-  comparisons,
-  renderChecks,
-  gate,
-  hints,
-  invalidSamples: invalidSamples.map(s => ({ scenarioId: s.scenarioId, variant: s.variant, reasons: s.invalidReasons })),
-  profile: allProfiles[0] || null
-};
-fs.writeFileSync(path.join(args.out, 'summary.json'), JSON.stringify(summary, null, 2));
-fs.writeFileSync(path.join(args.out, 'report.json'), JSON.stringify({ schemaVersion: 2, generatedAt: summary.generatedAt, samples }, null, 2));
-const lines = [];
-lines.push('# perf-cases v2 summary (' + timingKind + ')');
-lines.push('');
-lines.push('| scenario | variant | valid | FPS med | interval p95 med | runBuilds | collectMs | mut |');
-lines.push('|---|---|---|---|---|---|---|---|');
-for (const a of aggregates) lines.push('| ' + a.scenarioId + ' | ' + a.variant + ' | ' + a.validSampleCount + '/' + (a.validSampleCount + a.invalidSampleCount) + ' | ' + (a.fpsMedian ?? '-') + ' | ' + (a.intervalP95Median ?? '-') + ' | ' + (a.engineAvg.runBuilds ?? '-') + ' | ' + (a.engineAvg.collectMs ?? '-') + ' | ' + (a.mutationsMedian ?? '-') + ' |');
-lines.push('');
-lines.push('## hints');
-for (const h of hints) lines.push('- [' + h.severity + '] ' + h.ruleId + ' (' + h.scenarioId + '): ' + h.suggestedNextStep);
-if (!hints.length) lines.push('- (none)');
-lines.push('');
-lines.push('gate: ' + gate.status + ' · invalid: ' + invalidSamples.length);
-fs.writeFileSync(path.join(args.out, 'report.md'), lines.join('\n') + '\n');
-console.log('[perf-cases] wrote summary.json samples=' + samples.length);
-await browser.close().catch(() => {});
-if (lockHeld) releaseExclusiveLock(true);
-if (args.baseline) {
-  try {
-    const base = JSON.parse(fs.readFileSync(path.resolve(args.baseline), 'utf8'));
-    const baseMap = new Map((base.scenarios || []).map(s => [s.scenarioId + '|' + s.variant + '|' + s.viewport.width + 'x' + s.viewport.height, s]));
-    const rows = [];
-    for (const a of aggregates) {
-      const b = baseMap.get(a.scenarioId + '|' + a.variant + '|' + a.viewport.width + 'x' + a.viewport.height);
-      if (!b) continue;
-      const metrics = [['fpsMedian', 'higher-is-better'], ['intervalP95Median', 'lower-is-better'], ['engineAvg.runBuilds', 'lower-is-better'], ['engineAvg.collectMs', 'lower-is-better']];
-      for (const [pathKey, dir] of metrics) {
-        const get = (o, k) => k.split('.').reduce((x, p) => x && x[p], o);
-        const bv = get(b, pathKey), cv = get(a, pathKey);
-        const deltaPct = (typeof bv === 'number' && typeof cv === 'number' && bv !== 0) ? +(((cv - bv) / bv) * 100).toFixed(2) : null;
-        const directionOk = deltaPct === null ? null : (dir === 'higher-is-better' ? deltaPct >= 0 : deltaPct <= 0);
-        rows.push({ scenarioId: a.scenarioId, variant: a.variant, metric: pathKey, base: bv ?? null, current: cv ?? null, deltaPct, direction: dir, directionOk });
+  } catch (e) {
+    fatalError = String(e && e.stack || e && e.message || e);
+    console.error('[perf-cases] fatal error: ' + fatalError);
+  } finally {
+    for (const s of [...servers]) await closeServer(s);
+    servers.length = 0;
+    try {
+      if (browser) {
+        const closeResult = await Promise.race([
+          browser.close().then(() => 'closed').catch(() => 'close-error'),
+          sleep(15000).then(() => 'timeout')
+        ]);
+        if (closeResult !== 'closed') {
+          try { const p = typeof browser.process === 'function' ? browser.process() : null; if (p) p.kill(); } catch {}
+          await sleep(1000);
+        }
+        browserClosed = true;
       }
+    } catch (e) {
+      console.log('[perf-cases] browser close note: ' + String(e && e.message || e));
     }
-    fs.writeFileSync(path.join(args.out, 'compare.json'), JSON.stringify({ generatedAt: new Date().toISOString(), baseline: path.resolve(args.baseline), rows }, null, 2));
-    console.log('[perf-cases] wrote compare.json rows=' + rows.length);
-  } catch (e) { console.log('[perf-cases] baseline compare skipped: ' + String(e && e.message || e)); }
+    try {
+      const postDeadline = Date.now() + 15000;
+      postChromeCount = chromeCount();
+      while (postChromeCount !== 0 && Date.now() < postDeadline) {
+        await sleep(500);
+        postChromeCount = chromeCount();
+      }
+    } catch { postChromeCount = -1; }
+    try {
+      openContextsAfterClose = browser ? browser.contexts().length : 0;
+    } catch {
+      openContextsAfterClose = browserClosed ? 0 : null;
+    }
+    if (lockInfo) {
+      verifyExclusiveLockOwnership(lockInfo);
+      releaseExclusiveLock(lockInfo);
+    }
+  }
+
+  let aggregates = [], comparisons = [], renderChecks = [], hints = [], allProfiles = [];
+  let computeError = null;
+  try {
+    aggregates = aggregateResults(samples);
+    comparisons = pairComparisons(samples);
+    renderChecks = computeRenderChecks(samples);
+    allProfiles = samples.map(s => s.metrics && s.metrics.cpuProfile).filter(Boolean);
+    hints = buildHints(aggregates, allProfiles[0] || null);
+  } catch (e) {
+    computeError = String(e && e.stack || e && e.message || e);
+    console.error('[perf-cases] summary aggregation error: ' + computeError);
+  }
+  const effectiveFatal = fatalError || computeError || null;
+  const windowValid = computeWindowValid({
+    exclusiveRequested,
+    fatalError: effectiveFatal,
+    preSlotsBeforeLock: lockInfo ? lockInfo.preSlotsBeforeLock : null,
+    preChromeCount: lockInfo ? lockInfo.preChromeCount : null,
+    lockHeldThroughout: lockInfo ? lockInfo.lockHeldThroughout === true : false,
+    lockReleased: lockInfo ? lockInfo.lockReleased === true : false,
+    postChromeCount,
+    openContextsAfterClose
+  });
+  const timing = {
+    wallClockTimingKind: timingKind,
+    exclusive: exclusiveRequested,
+    windowValid,
+    fatalError: effectiveFatal,
+    lock: lockInfo,
+    preSlotsBeforeLock: lockInfo ? lockInfo.preSlotsBeforeLock : null,
+    preChromeCount: lockInfo ? lockInfo.preChromeCount : null,
+    postChromeCount,
+    openContextsAfterClose,
+    lockHeldThroughout: lockInfo ? lockInfo.lockHeldThroughout === true : false,
+    lockReleased: lockInfo ? lockInfo.lockReleased === true : false
+  };
+  const gate = evaluateGate({ enabled: args.gate, budgets, samples, renderChecks });
+
+  const summary = {
+    schemaVersion: 2,
+    generatedAt: new Date().toISOString(),
+    timing,
+    env: fingerprint || { gitSha: gitSha(), wasmSha256: wasmSha256() },
+    scenarios: aggregates,
+    samples,
+    comparisons,
+    renderChecks,
+    gate,
+    hints,
+    invalidSamples: invalidSamples.map(s => ({ scenarioId: s.scenarioId, variant: s.variant, reasons: s.invalidReasons })),
+    profile: allProfiles[0] || null,
+    fatalError: effectiveFatal
+  };
+
+  let writeError = null;
+  try {
+    fs.writeFileSync(path.join(args.out, 'summary.json'), JSON.stringify(summary, null, 2));
+    fs.writeFileSync(path.join(args.out, 'report.json'), JSON.stringify({ schemaVersion: 2, generatedAt: summary.generatedAt, timing, samples, gate }, null, 2));
+    const lines = [];
+    lines.push('# perf-cases v2 summary (' + timingKind + ')');
+    lines.push('');
+    lines.push('| scenario | variant | valid | FPS med | interval p95 med | runBuilds | collectMs | mut |');
+    lines.push('|---|---|---|---|---|---|---|---|');
+    for (const a of aggregates) lines.push('| ' + a.scenarioId + ' | ' + a.variant + ' | ' + a.validSampleCount + '/' + (a.validSampleCount + a.invalidSampleCount) + ' | ' + (a.fpsMedian ?? '-') + ' | ' + (a.intervalP95Median ?? '-') + ' | ' + (a.engineAvg.runBuilds ?? '-') + ' | ' + (a.engineAvg.collectMs ?? '-') + ' | ' + (a.mutationsMedian ?? '-') + ' |');
+    lines.push('');
+    lines.push('## timing window');
+    lines.push('- exclusive: ' + timing.exclusive + ' · windowValid: ' + timing.windowValid + ' · preSlotsBeforeLock: ' + timing.preSlotsBeforeLock + ' · preChromeCount: ' + timing.preChromeCount + ' · postChromeCount: ' + timing.postChromeCount + ' · openContextsAfterClose: ' + timing.openContextsAfterClose + ' · lockHeldThroughout: ' + timing.lockHeldThroughout + ' · lockReleased: ' + timing.lockReleased);
+    if (effectiveFatal) { lines.push(''); lines.push('## fatalError'); lines.push('```'); lines.push(String(effectiveFatal)); lines.push('```'); }
+    lines.push('');
+    lines.push('## hints');
+    for (const h of hints) lines.push('- [' + h.severity + '] ' + h.ruleId + ' (' + h.scenarioId + '): ' + h.suggestedNextStep);
+    if (!hints.length) lines.push('- (none)');
+    lines.push('');
+    lines.push('gate: ' + gate.status + ' · failed: ' + gate.failed + ' · negativeControlsRejected: ' + gate.negativeControlsRejected + ' · invalid: ' + invalidSamples.length);
+    if (args.gate) {
+      lines.push('');
+      lines.push('## gate checks');
+      for (const bc of gate.budgetChecks) lines.push('- budget ' + bc.scenario + ' ' + bc.metric + ' ' + bc.op + ' ' + bc.limit + ': ' + (bc.ok ? 'PASS' : 'FAIL') + ' (evaluated=' + bc.evaluated + ', failed=' + bc.failed + (bc.reason ? ', reason=' + bc.reason : '') + ')');
+      lines.push('- negativeControlsRejected: ' + gate.negativeControlsRejected + ', unexpectedInvalid: ' + gate.unexpectedInvalid.length + ', negativeControlUnexpectedlyValid: ' + gate.negativeControlUnexpectedlyValid.length + ', renderToothFailures: ' + gate.renderToothFailures.length + ', unexpectedRenderSuspect: ' + gate.unexpectedRenderSuspect.length);
+    }
+    fs.writeFileSync(path.join(args.out, 'report.md'), lines.join('\n') + '\n');
+    if (args.baseline) {
+      try {
+        const base = JSON.parse(fs.readFileSync(path.resolve(args.baseline), 'utf8'));
+        const baseMap = new Map((base.scenarios || []).map(s => [s.scenarioId + '|' + s.variant + '|' + s.viewport.width + 'x' + s.viewport.height, s]));
+        const rows = [];
+        for (const a of aggregates) {
+          const b = baseMap.get(a.scenarioId + '|' + a.variant + '|' + a.viewport.width + 'x' + a.viewport.height);
+          if (!b) continue;
+          const metrics = [['fpsMedian', 'higher-is-better'], ['intervalP95Median', 'lower-is-better'], ['engineAvg.runBuilds', 'lower-is-better'], ['engineAvg.collectMs', 'lower-is-better']];
+          for (const [pathKey, dir] of metrics) {
+            const get = (o, k) => k.split('.').reduce((x, p) => x && x[p], o);
+            const bv = get(b, pathKey), cv = get(a, pathKey);
+            const deltaPct = (typeof bv === 'number' && typeof cv === 'number' && bv !== 0) ? +(((cv - bv) / bv) * 100).toFixed(2) : null;
+            const directionOk = deltaPct === null ? null : (dir === 'higher-is-better' ? deltaPct >= 0 : deltaPct <= 0);
+            rows.push({ scenarioId: a.scenarioId, variant: a.variant, metric: pathKey, base: bv ?? null, current: cv ?? null, deltaPct, direction: dir, directionOk });
+          }
+        }
+        fs.writeFileSync(path.join(args.out, 'compare.json'), JSON.stringify({ generatedAt: new Date().toISOString(), baseline: path.resolve(args.baseline), rows }, null, 2));
+        console.log('[perf-cases] wrote compare.json rows=' + rows.length);
+      } catch (e) { console.log('[perf-cases] baseline compare skipped: ' + String(e && e.message || e)); }
+    }
+  } catch (e) {
+    writeError = String(e && e.stack || e && e.message || e);
+    console.error('[perf-cases] failed writing output files: ' + writeError);
+  }
+  console.log('[perf-cases] wrote summary.json samples=' + samples.length + ' windowValid=' + windowValid + ' postChromeCount=' + postChromeCount + ' lockReleased=' + (lockInfo ? lockInfo.lockReleased : false));
+  if (args.gate) {
+    for (const line of gate.messages) console.log(line);
+    console.log('[perf-cases][gate] failed=' + gate.failed + ' negativeControlsRejected=' + gate.negativeControlsRejected + ' status=' + gate.status);
+  }
+  process.exitCode = (effectiveFatal || writeError || (args.gate && gate.failed > 0)) ? 1 : 0;
 }
-if (args.gate) {
-  for (const line of gateLines) console.log(line);
-  console.log('[perf-cases][gate] failed=' + gateFailed + ' negativeControlsRejected=' + negativeControlsRejected + ' status=' + gate.status);
-  if (gateFailed) process.exit(1);
-}
+await main();
