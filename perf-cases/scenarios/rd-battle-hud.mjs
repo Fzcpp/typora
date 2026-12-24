@@ -5,8 +5,8 @@ export default {
   game: 'random-dice',
   viewports: [{ width: 390, height: 844 }],
   async setup(page, ctx, helpers) {
-    helpers.isT = true;
-    await page.goto(helpers.base + '/typora/game.html', { waitUntil: 'load', timeout: 60000 });
+    helpers.isT = helpers.arm !== 'native';
+    await page.goto(helpers.base + '/' + (helpers.wtName || 'typora-wt-perfv2') + (helpers.isT ? '/build/index.html' : '/site/game.html'), { waitUntil: 'load', timeout: 60000 });
     await page.waitForTimeout(1200);
     const clickText = async (needle) => {
       const info = await page.evaluate(({ needle }) => {

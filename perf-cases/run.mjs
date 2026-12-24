@@ -1,22 +1,30 @@
-// 复杂场景 Web 交互性能回归测试集入口。非正式计时（除非 --exclusive-timing 且持 chrome.lock）。
-// 用法: node perf-cases/run.mjs --out <绝对输出目录> [--only id1,id2] [--trials 1] [--gate] [--functional-only] [--viewport 390x844] [--exclusive-timing]
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { execFileSync, execSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { metricsProbeSource, collectEngineMetrics, startMetricsProbe, summarizeFrames } from './lib/metrics-adapter.mjs';
+import { summarizeCpuProfile } from './lib/cpuprofile-summary.mjs';
+import { buildHints } from './lib/hints.mjs';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
-const args = { out: '', only: null, trials: 1, gate: false, functionalOnly: false, viewport: null, exclusiveTiming: false };
+const args = { out: '', only: null, trials: 1, pairs: 0, gate: false, functionalOnly: false, viewport: null, exclusiveTiming: false, exclusive: false, useLock: false, profile: false, baseline: '', saveFrames: false };
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i];
   if (a === '--out') args.out = process.argv[++i] || '';
   else if (a === '--only') args.only = String(process.argv[++i] || '').split(',').filter(Boolean);
   else if (a === '--trials') args.trials = Math.max(1, Math.min(6, parseInt(process.argv[++i] || '1', 10) || 1));
+  else if (a === '--pairs') args.pairs = Math.max(0, parseInt(process.argv[++i] || '0', 10) || 0);
   else if (a === '--gate') args.gate = true;
   else if (a === '--functional-only') args.functionalOnly = true;
   else if (a === '--exclusive-timing') args.exclusiveTiming = true;
+  else if (a === '--exclusive' || a === '--use-lock') { args.exclusive = true; args.useLock = true; }
+  else if (a === '--profile') args.profile = true;
+  else if (a === '--save-frames') args.saveFrames = true;
+  else if (a === '--baseline') args.baseline = process.argv[++i] || '';
   else if (a === '--viewport') { const [w, h] = String(process.argv[++i] || '').split('x').map(Number); if (w > 0 && h > 0) args.viewport = { width: w, height: h }; }
   else if (a.startsWith('--')) throw new Error('unknown arg ' + a);
 }
@@ -24,9 +32,52 @@ if (!args.out || !path.isAbsolute(args.out)) { console.error('[perf-cases] --out
 const CHROME = process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const GAMES_ROOT = process.env.TYPORA_GAMES_ROOT ? path.resolve(process.env.TYPORA_GAMES_ROOT) : path.resolve(root, '..', 'games');
 const NM_DIR = process.env.TYPORA_NODE_MODULES ? path.resolve(process.env.TYPORA_NODE_MODULES) : path.join(root, 'node_modules');
+const TEAM_DIR = process.env.TYPORA_TEAM_DIR ? path.resolve(process.env.TYPORA_TEAM_DIR) : path.resolve(root, '..', '.team');
+const SLOTS_DIR = path.join(TEAM_DIR, 'slots');
+const CHROME_LOCK = path.join(TEAM_DIR, 'chrome.lock');
 const req = createRequire(path.join(NM_DIR, 'noop.js'));
 const { chromium } = req('playwright');
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.mjs':'text/javascript; charset=utf-8', '.json':'application/json', '.css':'text/css; charset=utf-8', '.wasm':'application/wasm', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.svg':'image/svg+xml', '.glb':'model/gltf-binary', '.bin':'application/octet-stream', '.mp3':'audio/mpeg', '.woff':'font/woff', '.woff2':'font/woff2', '.ttf':'font/ttf', '.ico':'image/x-icon' };
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+function activeSlotCount() {
+  try { return fs.readdirSync(SLOTS_DIR).filter(n => !n.includes('released') && n !== 'README.md' && !n.startsWith('V5-CLEANUP')).length; } catch { return 0; }
+}
+function chromeCount() {
+  try {
+    const out = execSync('powershell -NoProfile -Command "(Get-Process chrome -ErrorAction SilentlyContinue | Measure-Object).Count"', { encoding: 'utf8', timeout: 15000 });
+    return parseInt(String(out).trim(), 10) || 0;
+  } catch { return -1; }
+}
+function gitSha() {
+  try { return execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim(); } catch { return 'unknown'; }
+}
+function wasmSha256() {
+  const p = path.join(root, 'layout-kernel', 'dist', 'layout_kernel.wasm');
+  try { return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'); } catch { return 'unknown'; }
+}
+async function acquireExclusiveLock() {
+  const deadline = Date.now() + 20 * 60 * 1000;
+  let preSlots = -1, preChrome = -1;
+  while (Date.now() < deadline) {
+    preSlots = activeSlotCount();
+    preChrome = chromeCount();
+    if (preSlots === 0 && preChrome === 0) break;
+    console.log('[perf-cases] exclusive wait: slots=' + preSlots + ' chrome=' + preChrome);
+    await sleep(15000);
+  }
+  preSlots = activeSlotCount(); preChrome = chromeCount();
+  if (preSlots !== 0 || preChrome !== 0) throw new Error('exclusive lock preconditions not met after 20min slots=' + preSlots + ' chrome=' + preChrome);
+  fs.writeFileSync(CHROME_LOCK, 'perf-cases exclusive pid=' + process.pid + ' at ' + new Date().toISOString() + '\n');
+  return { preChromeCount: preChrome, lockHeldThroughout: true };
+}
+function releaseExclusiveLock(held) {
+  if (!held) return;
+  try {
+    const ts = Date.now();
+    const dst = CHROME_LOCK + '.released-' + ts;
+    fs.renameSync(CHROME_LOCK, dst);
+  } catch (e) { console.log('[perf-cases] lock release note: ' + String(e && e.message || e)); }
+}
 const buildCache = new Map();
 function ensureBuilt(gameId, viewport) {
   const key = gameId + '@' + viewport.width + 'x' + viewport.height;
@@ -34,16 +85,9 @@ function ensureBuilt(gameId, viewport) {
   const srcDir = path.join(GAMES_ROOT, gameId, 'site');
   const outDir = path.join(args.out, 'build', key.replace(/[@]/g, '_'));
   fs.mkdirSync(outDir, { recursive: true });
-  execFileSync(process.execPath, ['tools/build-game.mjs', gameId, '--src', srcDir, '--out', outDir, '--viewport', viewport.width + 'x' + viewport.height, '--no-prebake'], { cwd: root, stdio: 'pipe', env: { ...process.env, TYPORA_GAMES_ROOT: GAMES_ROOT } });
+  execFileSync(process.execPath, ['tools/build-game.mjs', gameId, '--src', srcDir, '--out', outDir, '--viewport', viewport.width + 'x' + viewport.height, '--no-prebake', '--compat-prefix', '../compat/src', '--wasm', '../layout-kernel/dist/layout_kernel.wasm'], { cwd: root, stdio: 'pipe', env: { ...process.env, TYPORA_GAMES_ROOT: GAMES_ROOT } });
   buildCache.set(key, outDir);
   return outDir;
-}
-function gameEntry(gameId) {
-  for (const name of ['game.html', 'index.html']) {
-    const p = path.join(GAMES_ROOT, gameId, 'site', name);
-    if (fs.existsSync(p)) return { file: p, name };
-  }
-  return { file: path.join(GAMES_ROOT, gameId, 'site', 'index.html'), name: 'index.html' };
 }
 function makeServer(routes) {
   const server = http.createServer((rq, res) => {
@@ -60,7 +104,6 @@ function makeServer(routes) {
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, base: 'http://127.0.0.1:' + server.address().port })));
 }
-let helpersBaseRef = { base: '', root: '', gamesRoot: '', typoraDir: null };
 function initScript() {
   return `(() => {
     window.__typoraPerf = true;
@@ -89,25 +132,9 @@ function initScript() {
 }
 function stats(values) {
   const s = [...values].filter(Number.isFinite).sort((a, b) => a - b);
-  if (!s.length) return { n: 0, p50: null, p95: null, max: null, over25: 0, over40: 0 };
+  if (!s.length) return { n: 0, p50: null, p95: null, p99: null, max: null, mean: null, over25: 0, over40: 0 };
   const at = (q) => +s[Math.min(s.length - 1, Math.floor(s.length * q))].toFixed(2);
-  return { n: s.length, p50: at(0.5), p95: at(0.95), max: +s[s.length - 1].toFixed(2), over25: s.filter(v => v > 25).length, over40: s.filter(v => v > 40).length };
-}
-async function readMetrics(page) {
-  return page.evaluate(() => {
-    const deltas = Array.isArray(window.__perfRafDeltas) ? window.__perfRafDeltas : [];
-    const obs = window.__perfMutations || { added: 0, removed: 0, attrs: 0, text: 0 };
-    const t = window.__typora;
-    const lf = t && t.lastFrame ? t.lastFrame : null;
-    const hasTypora = !!t;
-    return {
-      rafDeltas: deltas,
-      mutations: obs,
-      domNodes: document.querySelectorAll('*').length,
-      hasTypora,
-      lastFrame: lf ? { texts: lf.texts ?? null, items: lf.items ?? null, drawn: lf.drawn ?? null, segCount: lf.segCount ?? null, runBuilds: lf.runBuilds ?? null, layoutKind: lf.layoutKind ?? null, layoutMs: lf.layoutMs ?? null, collectMs: lf.collectMs ?? null, drawMs: lf.drawMs ?? null, backdropN: lf.diagBackdropN ?? null, backdropMs: lf.diagBackdropMs ?? null } : null
-    };
-  }).catch(() => null);
+  return { n: s.length, p50: at(0.5), p95: at(0.95), p99: at(0.99), max: +s[s.length - 1].toFixed(2), mean: +(s.reduce((a, b) => a + b, 0) / s.length).toFixed(2), over25: s.filter(v => v > 25).length, over40: s.filter(v => v > 40).length };
 }
 function parsePerfLine(line) {
   const out = {};
@@ -116,86 +143,350 @@ function parsePerfLine(line) {
   while ((m = re.exec(line)) !== null) out[m[1]] = m[2];
   return out;
 }
-async function runScenario(browser, scenario, viewport, trial) {
+async function readMetrics(page) {
+  return page.evaluate(() => {
+    const deltas = Array.isArray(window.__perfRafDeltas) ? window.__perfRafDeltas : [];
+    const obs = window.__perfMutations || { added: 0, removed: 0, attrs: 0, text: 0 };
+    const t = window.__typora;
+    return { rafDeltas: deltas, mutations: obs, domNodes: document.querySelectorAll('*').length, hasTypora: !!t };
+  }).catch(() => null);
+}
+function medianOf(vals) {
+  const s = vals.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!s.length) return null;
+  return +s[Math.floor(s.length / 2)].toFixed(4);
+}
+function travelOf(trace) {
+  if (!trace) return null;
+  const pts = [trace.start, trace.mid, trace.end].filter(x => x && typeof x.scrollTop === 'number');
+  if (pts.length < 2) return { travelPx: null, deltaPx: null };
+  let travel = 0;
+  for (let i = 1; i < pts.length; i++) travel += Math.abs(pts[i].scrollTop - pts[i - 1].scrollTop);
+  return { travelPx: Math.round(travel), deltaPx: Math.abs(pts[pts.length - 1].scrollTop - pts[0].scrollTop) };
+}
+async function captureRender(page, scenario, helpers, arm) {
+  try {
+    const boxInfo = await page.evaluate(({ sels, isT }) => {
+      const t = window.__typora;
+      const d = isT && t && t.dom ? t.dom.document : document;
+      const out = [];
+      for (const sel of sels) {
+        const els = Array.from(d.querySelectorAll(sel)).slice(0, 60);
+        for (const el of els) { const r = el.getBoundingClientRect(); out.push({ sel, x: +r.x.toFixed(2), y: +r.y.toFixed(2), w: +r.width.toFixed(2), h: +r.height.toFixed(2) }); }
+      }
+      return { rects: out, textNodes: d.querySelectorAll('*').length };
+    }, { sels: scenario.renderRectSelectors || ['body'], isT: helpers.isT !== false }).catch(() => ({ rects: [], textNodes: 0 }));
+    const needsShot = !args.functionalOnly || args.saveFrames;
+    let shotPath = null;
+    if (needsShot) {
+      const dir = path.join(args.out, 'shots');
+      fs.mkdirSync(dir, { recursive: true });
+      shotPath = path.join(dir, scenario.id + '-' + arm + '-' + helpers.viewport.width + 'x' + helpers.viewport.height + '-trial' + helpers.trial + '.png');
+      await page.screenshot({ path: shotPath }).catch(() => {});
+    }
+    return { rects: boxInfo.rects, textNodes: boxInfo.textNodes, shotPath };
+  } catch { return { rects: [], textNodes: 0, shotPath: null }; }
+}
+async function runOne(browser, scenario, variant, viewport, trial, helpersBase, arm) {
   const perfLines = [];
-  const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1, hasTouch: scenario.id.includes('touch') || scenario.id.endsWith('touch') });
+  const hasTouch = scenario.id.includes('touch');
+  const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1, hasTouch });
   await ctx.addInitScript(initScript());
   const page = await ctx.newPage();
   page.on('console', (msg) => { const text = msg.text(); if (text.includes('[typora-perf]') || text.includes('[typora-perf-spike]')) perfLines.push(text); });
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(String(e && e.message || e).slice(0, 200)));
-  const helpers = { viewport, trial, perfLines, base: helpersBaseRef.base, root: helpersBaseRef.root, gamesRoot: helpersBaseRef.gamesRoot, typoraDir: helpersBaseRef.typoraDir };
-  let functional = { ok: false, detail: 'not-run' };
-  let traceMeta = null;
+  const helpers = { viewport, trial, perfLines, ...helpersBase, arm: arm || 'typBase' };
+  let variantVerify = { engaged: true, readback: {}, kind: 'baseline' };
+  let profileSummary = null;
+  let cdp = null;
   try {
+    const isNativeArm = (arm || 'typBase') === 'native';
+    if (isNativeArm) helpers.isT = false;
     await scenario.setup(page, ctx, helpers);
+    if (!isNativeArm) await startMetricsProbe(page);
+    if (!isNativeArm && variant && variant.apply) await variant.apply(page, ctx);
+    if (!isNativeArm && variant && variant.verify) variantVerify = await variant.verify(page, ctx).catch(() => ({ engaged: false, readback: {} }));
     const before = await readMetrics(page);
+    if (args.profile) {
+      cdp = await ctx.newCDPSession(page);
+      await cdp.send('Profiler.enable');
+      await cdp.send('Profiler.setSamplingInterval', { interval: 100 });
+      await cdp.send('Profiler.start');
+    }
+    const renderStart = await captureRender(page, scenario, helpers, (arm || 'typBase') + '-start');
     const t0 = Date.now();
-    traceMeta = await scenario.runTrace(page, ctx, helpers);
+    const traceMeta = await scenario.runTrace(page, ctx, helpers);
     const wallMs = Date.now() - t0;
+    const renderEnd = await captureRender(page, scenario, helpers, (arm || 'typBase') + '-end');
+    if (cdp) {
+      try {
+        const stopped = await cdp.send('Profiler.stop');
+        const profDir = path.join(args.out, 'profiles');
+        fs.mkdirSync(profDir, { recursive: true });
+        const pf = path.join(profDir, scenario.id + '-' + (variant ? variant.name : 'baseline') + '-' + viewport.width + 'x' + viewport.height + '-trial' + trial + '.cpuprofile');
+        fs.writeFileSync(pf, JSON.stringify(stopped.profile));
+        profileSummary = summarizeCpuProfile(stopped.profile);
+        profileSummary.file = pf;
+      } catch (e) { profileSummary = { error: String(e && e.message || e) }; }
+      await cdp.detach().catch(() => {}); cdp = null;
+    }
     const after = await readMetrics(page);
-    functional = await scenario.assertState(page, ctx, helpers).catch(e => ({ ok: false, detail: String(e && e.message || e) }));
+    const engineRaw = await collectEngineMetrics(page);
+    const functional = await scenario.assertState(page, ctx, helpers).catch(e => ({ ok: false, detail: String(e && e.message || e) }));
     const deltas = after && after.rafDeltas ? after.rafDeltas : [];
     const mutA = before ? before.mutations : { added: 0, removed: 0, attrs: 0, text: 0 };
     const mutB = after ? after.mutations : mutA;
-    return {
-      id: scenario.id, title: scenario.title, game: scenario.game, viewport,
-      trial, wallMs, functionalOk: !!(functional && functional.ok), functionalDetail: functional && functional.detail ? String(functional.detail) : '',
-      pageErrors,
+    const engine = summarizeFrames(engineRaw.frames || []);
+    engine.metricSource = engineRaw.source;
+    engine.hasTypora = !!engineRaw.hasTypora;
+    if (engineRaw.official) engine.official = engineRaw.official;
+    const travel = travelOf(traceMeta);
+    const invalidReasons = [];
+    if (!functional || !functional.ok) invalidReasons.push('functional-failed');
+    if (pageErrors.length) invalidReasons.push('pageErrors:' + pageErrors.length);
+    if (variant && variantVerify && variantVerify.engaged === false) invalidReasons.push('variant-not-engaged');
+    const minTravel = Number(scenario.minTravelPx) || 0;
+    if (travel && travel.travelPx !== null && minTravel > 0 && travel.travelPx < minTravel) invalidReasons.push('travel-below-min:' + travel.travelPx + '<' + minTravel);
+    const structDelta = (mutB.added - mutA.added) + (mutB.removed - mutA.removed);
+    const expectStruct = variant && variant.expectStructDelta;
+    if (expectStruct && !(structDelta > 0)) invalidReasons.push('engagement-struct-delta-missing');
+    const valid = invalidReasons.length === 0;
+    const result = {
+      scenarioId: scenario.id, variant: variant ? variant.name : 'baseline', arm: arm || 'typBase', viewport, trial,
+      expectInvalid: !!(variant && variant.expectInvalid),
+      render: { start: renderStart, end: renderEnd },
+      functionalOk: !!(functional && functional.ok), functionalDetail: functional && functional.detail ? String(functional.detail) : '',
+      valid, invalidReasons,
+      engagement: { engaged: variantVerify ? !!variantVerify.engaged : true, kind: variant && variant.expectStructDelta ? 'struct-delta' : 'readback', readback: variantVerify ? variantVerify.readback : {} },
+      workload: { travelPx: travel ? travel.travelPx : null, deltaPx: travel ? travel.deltaPx : null, minTravelPx: minTravel || null },
+      wallMs,
       metrics: {
         raf: stats(deltas),
         mutationsDelta: { added: mutB.added - mutA.added, removed: mutB.removed - mutA.removed, attrs: mutB.attrs - mutA.attrs, text: mutB.text - mutA.text },
         domNodes: after ? after.domNodes : null,
         hasTypora: after ? !!after.hasTypora : false,
-        lastFrame: after ? after.lastFrame : null,
+        engine,
         trace: traceMeta || null,
         perfSpikeLines: perfLines.filter(x => x.includes('spike')).length,
-        perfLinesSample: perfLines.slice(0, 3).map(parsePerfLine)
+        perfLinesSample: perfLines.slice(0, 3).map(parsePerfLine),
+        cpuProfile: profileSummary
       }
     };
+    if (args.saveFrames) result.metrics.engineFrames = (engineRaw.frames || []).slice(0, 500);
+    return result;
   } catch (e) {
-    return { id: scenario.id, title: scenario.title, game: scenario.game, viewport, trial, wallMs: 0, functionalOk: false, functionalDetail: 'error: ' + String(e && e.message || e).slice(0, 500), pageErrors, metrics: null };
+    return { scenarioId: scenario.id, variant: variant ? variant.name : 'baseline', arm: arm || 'typBase', viewport, trial, expectInvalid: !!(variant && variant.expectInvalid), functionalOk: false, functionalDetail: 'error: ' + String(e && e.message || e).slice(0, 500), valid: false, invalidReasons: ['error'], pageErrors, metrics: null };
   } finally {
+    if (cdp) await cdp.detach().catch(() => {});
     await ctx.close().catch(() => {});
   }
 }
-const scenarioFiles = fs.readdirSync(path.join(here, 'scenarios')).filter(f => f.endsWith('.mjs')).sort();
-const scenarios = [];
-for (const f of scenarioFiles) {
-  const mod = await import(pathToFileURL(path.join(here, 'scenarios', f)).href);
-  scenarios.push(...(Array.isArray(mod.default) ? mod.default : [mod.default]));
+async function envFingerprint(browser, viewport) {
+  let gpu = null;
+  try {
+    const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+    const page = await ctx.newPage();
+    gpu = await page.evaluate(() => {
+      try {
+        const c = document.createElement('canvas');
+        const gl = c.getContext('webgl2') || c.getContext('webgl');
+        if (!gl) return null;
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        if (!ext) return { vendor: gl.getParameter(gl.VENDOR), renderer: gl.getParameter(gl.RENDERER), dpr: window.devicePixelRatio };
+        return { vendor: gl.getParameter(ext.UNMASKED_VENDOR_WEBGL), renderer: gl.getParameter(ext.UNMASKED_RENDERER_WEBGL), dpr: window.devicePixelRatio };
+      } catch (e) { return { error: String(e && e.message || e) }; }
+    }).catch(() => null);
+    await ctx.close().catch(() => {});
+  } catch {}
+  let chromeVersion = 'unknown';
+  try { chromeVersion = browser.version(); } catch {}
+  return { gitSha: gitSha(), wasmSha256: wasmSha256(), chromeVersion, gpu, viewport };
 }
+function aggregateResults(samples) {
+  const byKey = new Map();
+  for (const s of samples) {
+    const key = s.scenarioId + '|' + s.variant + '|' + s.viewport.width + 'x' + s.viewport.height;
+    if (!byKey.has(key)) byKey.set(key, { scenarioId: s.scenarioId, variant: s.variant, viewport: s.viewport, samples: [], invalidSamples: [] });
+    const g = byKey.get(key);
+    if (s.valid) g.samples.push(s); else g.invalidSamples.push(s);
+  }
+  const out = [];
+  for (const g of byKey.values()) {
+    const fpsVals = g.samples.map(s => s.metrics && s.metrics.raf && s.metrics.raf.mean ? +(1000 / s.metrics.raf.mean) : null).filter(Number.isFinite);
+    const p95Vals = g.samples.map(s => s.metrics && s.metrics.raf ? s.metrics.raf.p95 : null);
+    const travelVals = g.samples.map(s => s.workload ? s.workload.travelPx : null);
+    const rbVals = g.samples.map(s => s.metrics && s.metrics.engine && s.metrics.engine.avg ? s.metrics.engine.avg.runBuilds : null);
+    const cmVals = g.samples.map(s => s.metrics && s.metrics.engine && s.metrics.engine.avg ? s.metrics.engine.avg.collectMs : null);
+    const dmVals = g.samples.map(s => s.metrics && s.metrics.engine && s.metrics.engine.avg ? s.metrics.engine.avg.drawMs : null);
+    const mutVals = g.samples.map(s => s.metrics && s.metrics.mutationsDelta ? (s.metrics.mutationsDelta.added + s.metrics.mutationsDelta.removed) : null);
+    out.push({
+      scenarioId: g.scenarioId, variant: g.variant, viewport: g.viewport,
+      validSampleCount: g.samples.length, invalidSampleCount: g.invalidSamples.length,
+      invalidReasons: g.invalidSamples.flatMap(s => s.invalidReasons || []),
+      fpsMedian: medianOf(fpsVals), intervalP95Median: medianOf(p95Vals),
+      engine: g.variant === 'native' || (g.samples[0] && g.samples[0].arm === 'native') ? { unavailableOnNative: true, frameCount: 0 } : (g.samples.length ? (g.samples[0].metrics.engine || {}) : {}),
+      engineAvg: { runBuilds: medianOf(rbVals), collectMs: medianOf(cmVals), drawMs: medianOf(dmVals) },
+      mutationsMedian: medianOf(mutVals), travelPxMedian: medianOf(travelVals)
+    });
+  }
+  return out;
+}
+function maxBoxDelta(aRects, bRects) {
+  if (!aRects || !bRects || !aRects.length || !bRects.length) return null;
+  let m = 0;
+  const n = Math.min(aRects.length, bRects.length);
+  for (let i = 0; i < n; i++) { const a = aRects[i], b = bRects[i]; m = Math.max(m, Math.abs(a.x - b.x), Math.abs(a.y - b.y), Math.abs(a.w - b.w), Math.abs(a.h - b.h)); }
+  return +m.toFixed(2);
+}
+function rectDiffCount(aRects, bRects) {
+  if (!aRects || !bRects) return 0;
+  const n = Math.min(aRects.length, bRects.length);
+  let c = 0;
+  for (let i = 0; i < n; i++) { const a = aRects[i], b = bRects[i]; if (Math.abs(a.x - b.x) > 0.5 || Math.abs(a.y - b.y) > 0.5 || Math.abs(a.h - b.h) > 0.5) c++; }
+  return c;
+}
+function validSamplesOf(samples, arm, variantName) { return samples.filter(s => s.arm === arm && (variantName === undefined || s.variant === variantName) && s.valid); }
+function computeRenderChecks(samples) {
+  const checks = [];
+  const byScene = new Map();
+  for (const s of samples) {
+    const key = s.scenarioId + '|' + s.viewport.width + 'x' + s.viewport.height;
+    if (!byScene.has(key)) byScene.set(key, []);
+    byScene.get(key).push(s);
+  }
+  for (const [key, list] of byScene) {
+    const pick = (arm, variant) => list.filter(s => s.valid && s.arm === arm && (variant === undefined || s.variant === variant))[0] || null;
+    const nat = pick('native');
+    const base = pick('typBase', 'baseline');
+    const vars = [...new Set(list.filter(s => s.arm === 'typVariant').map(s => s.variant))];
+    for (const vn of vars) {
+      const vr = pick('typVariant', vn);
+      if (!vr || !base) continue;
+      const vb = maxBoxDelta(vr.render && vr.render.end ? vr.render.end.rects : [], base.render && base.render.end ? base.render.end.rects : []);
+      const vbCount = rectDiffCount(vr.render && vr.render.end ? vr.render.end.rects : [], base.render && base.render.end ? base.render.end.rects : []);
+      let entry = { pair: key, variantVsBase: { variant: vn, maxBoxDelta: vb, rectDiffCount: vbCount }, renderRegressionSuspect: false };
+      if (nat) {
+        const dBase = maxBoxDelta(base.render && base.render.end ? base.render.end.rects : [], nat.render && nat.render.end ? nat.render.end.rects : []);
+        const dVar = maxBoxDelta(vr.render && vr.render.end ? vr.render.end.rects : [], nat.render && nat.render.end ? nat.render.end.rects : []);
+        const excess = (dBase !== null && dVar !== null) ? +(dVar - dBase).toFixed(2) : null;
+        const baseCount = rectDiffCount(base.render && base.render.end ? base.render.end.rects : [], nat.render && nat.render.end ? nat.render.end.rects : []);
+        const varCount = rectDiffCount(vr.render && vr.render.end ? vr.render.end.rects : [], nat.render && nat.render.end ? nat.render.end.rects : []);
+        const excessCount = varCount - baseCount;
+        entry.vsNative = { dBaseMaxBoxDelta: dBase, dVarMaxBoxDelta: dVar, excessMaxBoxDelta: excess, baseRectDiffCount: baseCount, varRectDiffCount: varCount, excessRectDiffCount: excessCount, baselineKnownDiff: dBase };
+        if ((excess !== null && excess > 1.5) || excessCount > 2 || (vb !== null && vb > 1.5)) entry.renderRegressionSuspect = true;
+      } else if (vb !== null && vb > 1.5) entry.renderRegressionSuspect = true;
+      checks.push(entry);
+    }
+  }
+  return checks;
+}
+function pairComparisons(samples) {
+  const comps = [];
+  const groups = new Map();
+  for (const s of samples) {
+    if (!s.valid) continue;
+    const key = s.scenarioId + '|' + s.viewport.width + 'x' + s.viewport.height;
+    if (!groups.has(key)) groups.set(key, new Map());
+    const m = groups.get(key);
+    if (!m.has(s.variant)) m.set(s.variant, []);
+    m.get(s.variant).push(s);
+  }
+  for (const [key, variants] of groups) {
+    const names = [...variants.keys()];
+    for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) {
+      const a = variants.get(names[i]), b = variants.get(names[j]);
+      const fps = (arr) => arr.map(s => s.metrics && s.metrics.raf && s.metrics.raf.mean ? 1000 / s.metrics.raf.mean : null).filter(Number.isFinite);
+      const fa = fps(a), fb = fps(b);
+      const wins = Math.min(fa.length, fb.length);
+      let aWins = 0;
+      for (let k = 0; k < wins; k++) if (fa[k] > fb[k]) aWins++;
+      const med = (arr) => { const s2 = [...arr].sort((x, y) => x - y); return s2.length ? s2[Math.floor(s2.length / 2)] : null; };
+      const ma = med(fa), mb = med(fb);
+      comps.push({
+        pair: key, a: names[i], b: names[j],
+        fpsRatioMedian_bOverA: ma && mb ? +(mb / ma).toFixed(4) : null,
+        fpsRatioDirection: 'higher-is-better (b/a > 1 means b faster)',
+        intervalRatioMedian: null,
+        pairsCompared: wins, aWins: wins ? +(aWins / wins).toFixed(2) : null
+      });
+    }
+  }
+  return comps;
+}
+function discoverScenarioFiles() {
+  const dir = path.join(here, 'scenarios');
+  const out = [];
+  for (const name of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (name.isFile() && name.name.endsWith('.mjs')) out.push(path.join(dir, name.name));
+    else if (name.isDirectory()) { const idx = path.join(dir, name.name, 'index.mjs'); if (fs.existsSync(idx)) out.push(idx); }
+  }
+  return out.sort();
+}
+const scenarios = [];
+const seenIds = new Map();
+for (const file of discoverScenarioFiles()) {
+  const mod = await import(pathToFileURL(file).href);
+  const list = Array.isArray(mod.default) ? mod.default : [mod.default];
+  for (const sc of list) {
+    if (!sc || !sc.id) throw new Error('场景缺少 id: ' + file);
+    if (seenIds.has(sc.id)) throw new Error('场景 id 重复: ' + sc.id + ' 已在 ' + seenIds.get(sc.id) + '，又在 ' + file);
+    seenIds.set(sc.id, file);
+    scenarios.push(sc);
+  }
+}
+scenarios.sort((x, y) => String(x.id).localeCompare(String(y.id)));
 const selected = args.only ? scenarios.filter(s => args.only.includes(s.id)) : scenarios;
 if (!selected.length) { console.error('[perf-cases] 没有匹配场景', JSON.stringify(scenarios.map(s => s.id))); process.exit(2); }
 fs.mkdirSync(args.out, { recursive: true });
 const budgets = JSON.parse(fs.readFileSync(path.join(here, 'budgets.json'), 'utf8'));
+let lockInfo = null;
+let lockHeld = false;
+const exclusiveRequested = args.exclusive || args.exclusiveTiming;
+if (exclusiveRequested) { lockInfo = await acquireExclusiveLock(); lockHeld = true; }
 const browser = await chromium.launch({ headless: true, executablePath: CHROME, args: ['--autoplay-policy=no-user-gesture-required'] });
-const results = [];
+const samples = [];
+const invalidSamples = [];
 let servers = [];
 try {
   for (const scenario of selected) {
-    const typoraDir = scenario.game === 'composed-scroll-layers' ? null : ensureBuilt(scenario.game, scenario.viewports[0]);
+    const firstVp = (args.viewport ? [args.viewport] : scenario.viewports)[0];
+    const typoraDir = scenario.game === 'composed-scroll-layers' ? null : ensureBuilt(scenario.game, firstVp);
     const routes = [];
     if (scenario.game === 'composed-scroll-layers') routes.push(['/pages', path.join(here, 'pages')]);
     else {
-      routes.push(['/typora', typoraDir]);
-      routes.push(['/games', path.join(GAMES_ROOT, scenario.game, 'site')]);
-      routes.push(['/src', path.join(root, 'src')]);
-      routes.push(['/compat/src', path.join(root, 'compat', 'src')]);
-      routes.push(['/layout-kernel', path.join(root, 'layout-kernel')]);
+      const wtName = path.basename(root);
+      routes.push(['/' + wtName + '/build', typoraDir]);
+      routes.push(['/' + wtName + '/site', path.join(GAMES_ROOT, scenario.game, 'site')]);
+      routes.push(['/' + wtName, root]);
     }
     const { server, base } = await makeServer(routes);
     servers.push(server);
-    const helpersBase = { base, root, gamesRoot: GAMES_ROOT, typoraDir };
-    helpersBaseRef = helpersBase;
-    for (const viewport of (args.viewport ? [args.viewport] : scenario.viewports)) {
-      for (let trial = 1; trial <= args.trials; trial++) {
-        const scRunTrace = (p, c, h) => scenario.runTrace(p, c, h);
-        const sc = { ...scenario, setup: (p, c, h) => scenario.setup(p, c, h), runTrace: scRunTrace, assertState: (p, c, h) => scenario.assertState(p, c, h) };
-        const r = await runScenario(browser, sc, viewport, trial);
-        r.viewport = viewport;
-        results.push(r);
-        console.log('[perf-cases] ' + r.id + ' ' + viewport.width + 'x' + viewport.height + ' trial=' + trial + ' functionalOk=' + r.functionalOk + ' rafP95=' + (r.metrics ? r.metrics.raf.p95 : 'null'));
+    const helpersBase = { base, nativeBase: base, root, gamesRoot: GAMES_ROOT, typoraDir, wtName: path.basename(root) };
+    const variantList = scenario.variants && scenario.variants.length ? scenario.variants : [{ name: 'baseline' }];
+    const viewports = args.viewport ? [args.viewport] : scenario.viewports;
+    for (const viewport of viewports) {
+      const order = [];
+      const totalRuns = args.pairs > 0 ? args.pairs * variantList.length : args.trials * variantList.length;
+      for (let round = 0; round < (args.pairs > 0 ? args.pairs : args.trials); round++) {
+        const seq = round % 2 === 0 ? variantList : [...variantList].reverse();
+        for (const v of seq) order.push({ variant: v, trial: round + 1 });
+      }
+      void totalRuns;
+      for (const item of order) {
+        const armsToRun = [];
+        const vname = item.variant.name;
+        const isFirstItem = item === order[0];
+        if (scenario.nativeArm && isFirstItem) armsToRun.push({ arm: 'native', variant: { name: 'native' }, base: helpersBase.nativeBase });
+        if (item.variant.name === 'baseline' || vname === 'baseline') armsToRun.push({ arm: 'typBase', variant: { name: 'baseline' }, base: helpersBase.base });
+        else armsToRun.push({ arm: 'typVariant', variant: item.variant, base: helpersBase.base });
+        for (const a of armsToRun) {
+          const hb = { ...helpersBase, base: a.base };
+          const r = await runOne(browser, scenario, a.variant, viewport, item.trial, hb, a.arm);
+          samples.push(r);
+          if (!r.valid) invalidSamples.push(r);
+          console.log('[perf-cases] ' + r.scenarioId + ' variant=' + r.variant + ' arm=' + r.arm + ' ' + viewport.width + 'x' + viewport.height + ' trial=' + item.trial + ' valid=' + r.valid + ' ok=' + r.functionalOk + ' p95=' + (r.metrics ? r.metrics.raf.p95 : 'null'));
+        }
       }
     }
     server.close();
@@ -203,31 +494,88 @@ try {
   }
 } finally {
   for (const s of servers) { try { s.close(); } catch(e) {} }
-  await browser.close().catch(() => {});
 }
-const report = {
+const fingerprint = await envFingerprint(browser, (args.viewport || selected[0].viewports[0]));
+const postChrome = chromeCount();
+const aggregates = aggregateResults(samples);
+const comparisons = pairComparisons(samples);
+const renderChecks = computeRenderChecks(samples);
+const allProfiles = samples.map(s => s.metrics && s.metrics.cpuProfile).filter(Boolean);
+const hints = buildHints(aggregates, allProfiles[0] || null);
+const timingKind = exclusiveRequested ? 'exclusive' : 'non-exclusive-reference';
+const gateConfirmed = (budgets.budgets || []).filter(b => b.confirmed === true);
+const gate = args.gate ? (gateConfirmed.length ? { status: 'checked', confirmedCount: gateConfirmed.length } : { status: 'no-confirmed-budgets', confirmedCount: 0 }) : { status: 'not-run' };
+const summary = {
+  schemaVersion: 2,
   generatedAt: new Date().toISOString(),
-  wallClockTimingKind: args.exclusiveTiming ? 'exclusive' : 'non-exclusive-reference',
-  functionalOnly: !!args.functionalOnly,
-  trials: args.trials,
-  gate: args.gate,
-  results
+  timing: { wallClockTimingKind: timingKind, exclusive: exclusiveRequested, windowValid: exclusiveRequested ? (lockInfo && lockInfo.lockHeldThroughout && postChrome >= 0) : false, lock: lockInfo, postChromeCount: postChrome, openContextsAfterClose: (() => { try { return browser.contexts().length; } catch { return null; } })() },
+  env: fingerprint,
+  scenarios: aggregates,
+  comparisons,
+  renderChecks,
+  gate,
+  hints,
+  invalidSamples: invalidSamples.map(s => ({ scenarioId: s.scenarioId, variant: s.variant, reasons: s.invalidReasons })),
+  profile: allProfiles[0] || null
 };
-fs.writeFileSync(path.join(args.out, 'report.json'), JSON.stringify(report, null, 2));
-console.log('[perf-cases] wrote ' + path.join(args.out, 'report.json') + ' results=' + results.length);
+fs.writeFileSync(path.join(args.out, 'summary.json'), JSON.stringify(summary, null, 2));
+fs.writeFileSync(path.join(args.out, 'report.json'), JSON.stringify({ schemaVersion: 2, generatedAt: summary.generatedAt, samples }, null, 2));
+const lines = [];
+lines.push('# perf-cases v2 summary (' + timingKind + ')');
+lines.push('');
+lines.push('| scenario | variant | valid | FPS med | interval p95 med | runBuilds | collectMs | mut |');
+lines.push('|---|---|---|---|---|---|---|---|');
+for (const a of aggregates) lines.push('| ' + a.scenarioId + ' | ' + a.variant + ' | ' + a.validSampleCount + '/' + (a.validSampleCount + a.invalidSampleCount) + ' | ' + (a.fpsMedian ?? '-') + ' | ' + (a.intervalP95Median ?? '-') + ' | ' + (a.engineAvg.runBuilds ?? '-') + ' | ' + (a.engineAvg.collectMs ?? '-') + ' | ' + (a.mutationsMedian ?? '-') + ' |');
+lines.push('');
+lines.push('## hints');
+for (const h of hints) lines.push('- [' + h.severity + '] ' + h.ruleId + ' (' + h.scenarioId + '): ' + h.suggestedNextStep);
+if (!hints.length) lines.push('- (none)');
+lines.push('');
+lines.push('gate: ' + gate.status + ' · invalid: ' + invalidSamples.length);
+fs.writeFileSync(path.join(args.out, 'report.md'), lines.join('\n') + '\n');
+console.log('[perf-cases] wrote summary.json samples=' + samples.length);
+await browser.close().catch(() => {});
+if (lockHeld) releaseExclusiveLock(true);
+if (args.baseline) {
+  try {
+    const base = JSON.parse(fs.readFileSync(path.resolve(args.baseline), 'utf8'));
+    const baseMap = new Map((base.scenarios || []).map(s => [s.scenarioId + '|' + s.variant + '|' + s.viewport.width + 'x' + s.viewport.height, s]));
+    const rows = [];
+    for (const a of aggregates) {
+      const b = baseMap.get(a.scenarioId + '|' + a.variant + '|' + a.viewport.width + 'x' + a.viewport.height);
+      if (!b) continue;
+      const metrics = [['fpsMedian', 'higher-is-better'], ['intervalP95Median', 'lower-is-better'], ['engineAvg.runBuilds', 'lower-is-better'], ['engineAvg.collectMs', 'lower-is-better']];
+      for (const [pathKey, dir] of metrics) {
+        const get = (o, k) => k.split('.').reduce((x, p) => x && x[p], o);
+        const bv = get(b, pathKey), cv = get(a, pathKey);
+        const deltaPct = (typeof bv === 'number' && typeof cv === 'number' && bv !== 0) ? +(((cv - bv) / bv) * 100).toFixed(2) : null;
+        const directionOk = deltaPct === null ? null : (dir === 'higher-is-better' ? deltaPct >= 0 : deltaPct <= 0);
+        rows.push({ scenarioId: a.scenarioId, variant: a.variant, metric: pathKey, base: bv ?? null, current: cv ?? null, deltaPct, direction: dir, directionOk });
+      }
+    }
+    fs.writeFileSync(path.join(args.out, 'compare.json'), JSON.stringify({ generatedAt: new Date().toISOString(), baseline: path.resolve(args.baseline), rows }, null, 2));
+    console.log('[perf-cases] wrote compare.json rows=' + rows.length);
+  } catch (e) { console.log('[perf-cases] baseline compare skipped: ' + String(e && e.message || e)); }
+}
 if (args.gate) {
-  const confirmed = (budgets.budgets || []).filter(b => b.confirmed === true);
-  if (!confirmed.length) console.log('[perf-cases] WARNING: 无 confirmed:true 预算项，仅打印不拦截');
   let failed = 0;
-  for (const r of results) {
-    if (!r.functionalOk) { console.log('[perf-cases][gate] FAIL functional ' + r.id + ' ' + r.functionalDetail); failed++; }
-    for (const b of confirmed) {
-      const v = r.metrics && r.metrics[b.metric];
-      if (typeof v !== 'number' || !Number.isFinite(v)) continue;
-      const pass = b.op === '<=' ? v <= b.limit : v >= b.limit;
-      if (!pass) { console.log('[perf-cases][gate] FAIL ' + r.id + ' ' + b.metric + '=' + v + ' limit ' + b.op + ' ' + b.limit); failed++; }
+  let negativeControlsRejected = 0;
+  for (const s of invalidSamples) {
+    if (s.expectInvalid) { negativeControlsRejected++; console.log('[perf-cases][gate] OK negative-control rejected ' + s.scenarioId + ' ' + s.variant + ' (' + (s.invalidReasons || []).join(',') + ')'); continue; }
+    console.log('[perf-cases][gate] FAIL invalid ' + s.scenarioId + ' ' + s.variant + ' ' + (s.invalidReasons || []).join(',')); failed++;
+  }
+  for (const s of samples) {
+    if (s.expectInvalid && s.valid) { console.log('[perf-cases][gate] FAIL negative-control unexpectedly valid ' + s.scenarioId + ' ' + s.variant); failed++; }
+  }
+  for (const b of gateConfirmed) {
+    for (const s of samples.filter(x => x.valid && (b.scenario === '*' || x.scenarioId === b.scenario))) {
+      let v = null;
+      if (b.metric === 'raf.p95') v = s.metrics && s.metrics.raf ? s.metrics.raf.p95 : null;
+      else if (b.metric === 'mutationsDelta.added') v = s.metrics && s.metrics.mutationsDelta ? s.metrics.mutationsDelta.added : null;
+      else if (b.metric === 'engine.avg.runBuilds') v = s.metrics && s.metrics.engine && s.metrics.engine.avg ? s.metrics.engine.avg.runBuilds : null;
+      if (typeof v === 'number' && Number.isFinite(v)) { const pass = b.op === '<=' ? v <= b.limit : v >= b.limit; if (!pass) { console.log('[perf-cases][gate] FAIL ' + s.scenarioId + ' ' + b.metric + '=' + v); failed++; } }
     }
   }
-  console.log('[perf-cases][gate] failed=' + failed);
+  console.log('[perf-cases][gate] failed=' + failed + ' negativeControlsRejected=' + negativeControlsRejected + ' status=' + gate.status);
   if (failed) process.exit(1);
 }
