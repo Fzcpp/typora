@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "note": "初始建议值；除合成页 backdrop=0 纯 JS scrollTop 外全部 confirmed:false。--gate 只查 confirmed:true。",
+  "budgets": [
+    {
+      "scenario": "composed-scroll-layers",
+      "metric": "mutationsDelta.added",
+      "op": "<=",
+      "limit": 0,
+      "confirmed": true,
+      "note": "backdrop=0 子轨迹用 JS scrollTop 往复时合成页自身不写 DOM，外部突变应为 0。注：run.mjs 当前滚轮轨迹含 canvas rAF 不写 DOM，added 期望 0；若后续改为纯 JS 轨迹需重标。"
+    },
+    {
+      "scenario": "*",
+      "metric": "raf.p95",
+      "op": "<=",
+      "limit": 25,
+      "confirmed": false,
+      "note": "墙钟参考，非独占窗口邻居负载敏感，正式基线待性能分析官独占标定后确认。"
+    },
+    {
+      "scenario": "*",
+      "metric": "lastFrame.runBuilds",
+      "op": "<=",
+      "limit": 10,
+      "confirmed": false,
+      "note": "结构计数候选：单帧 runBuilds 上限待多场景标定。"
+    },
+    {
+      "scenario": "*",
+      "metric": "mutationsDelta.removed",
+      "op": "<=",
+      "limit": 80,
+      "confirmed": false,
+      "note": "交互轨迹结构增量候选，待标定。"
+    }
+  ]
+}
