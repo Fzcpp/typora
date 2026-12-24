@@ -49,6 +49,35 @@ const scrollOffsetOf = (node) => ({
   y: Number(node && node.data ? node.data.scrollTop || 0 : 0) || 0
 });
 
+// 纯滚动「原地复用 item + 段纹理按滚动偏移平移」实验开关：默认关，逐次动态读取，不在模块顶层缓存。
+const scrollLayerOffsetCacheEnabled = () => globalThis.__typoraEnableScrollLayerOffsetCache === true;
+
+// 偏移段贴回使用整数轴对齐矩形相交作为可见区：带圆角 / clip-path / clipPathOnly / 旋转或斜切的 clip 一律回退原路径。
+const plainAxisRectClip = (style, clipPathOnly) => {
+  if (clipPathOnly) return false;
+  if (!style) return true;
+  const cp = style.clipPath;
+  if (cp != null && String(cp).trim() !== "" && String(cp).trim() !== "none") return false;
+  const keys = ["borderRadius", "borderTopLeftRadius", "borderTopRightRadius", "borderBottomLeftRadius", "borderBottomRightRadius"];
+  for (const key of keys) {
+    const raw = style[key];
+    if (raw == null || raw === "") continue;
+    const nums = String(raw).match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi);
+    if (nums && nums.some((n) => Number(n) !== 0)) return false;
+  }
+  return true;
+};
+
+const offsetClipScreenBox = (clip) => {
+  if (!clip || !clip.rect || !plainAxisRectClip(clip.style, clip.clipPathOnly)) return null;
+  const m = clip.world || [1, 0, 0, 1, 0, 0];
+  if (!m || m[1] !== 0 || m[2] !== 0 || !(m[0] > 0) || !(m[3] > 0)) return null;
+  const x0 = clip.rect[0] * m[0] + m[4], y0 = clip.rect[1] * m[3] + m[5];
+  const x1 = (clip.rect[0] + clip.rect[2]) * m[0] + m[4], y1 = (clip.rect[1] + clip.rect[3]) * m[3] + m[5];
+  if (![x0, y0, x1, y1].every(Number.isFinite)) return null;
+  return [x0, y0, x1, y1];
+};
+
 /** 内容坐标 → 滚动容器视口坐标：把整棵子树反向平移。 */
 const scrollWorld = (world, node, style) => {
   if (!scrollableStyle(style)) return world;
@@ -166,6 +195,29 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
   const runCache = new Map();
   let runAtlasVersion = -1;
   let runBytes = 0;
+  // 偏移平移段缓存独立存放：其纹理是不含容器自身 overflow clip 的完整烘焙，
+  // 绝不能被普通 runCache 的 drawLayer(entry.texture, entry.region) 未裁剪贴回命中。
+  const offsetRunCache = new Map();
+  let offsetRunBytes = 0;
+  let offsetCacheUsedSinceClean = false;
+  let offsetRecollectToken = 0;
+  const dropOffsetRun = (entry) => {
+    if (!entry) return;
+    if (renderer.deleteTexture && entry.texture) renderer.deleteTexture(entry.texture);
+    if (renderer.deleteTexture && entry.pasteTexture) renderer.deleteTexture(entry.pasteTexture);
+    offsetRunBytes = Math.max(0, offsetRunBytes - (entry.bytes || 0));
+  };
+  const clearOffsetRuns = () => {
+    for (const variants of offsetRunCache.values()) {
+      for (const entry of variants) dropOffsetRun(entry);
+    }
+    offsetRunCache.clear();
+    offsetRunBytes = 0;
+  };
+  const bumpOffsetProbe = (key, amount = 1) => {
+    const p = globalThis.__typoraScrollOffsetCacheProbe;
+    if (p && typeof p === "object") p[key] = (p[key] || 0) + amount;
+  };
   // 段纹理按包围盒裁剪，一个跨十几行的网格段也可能到几 MB。预算给足，
   // 但真正决定上限的是「总包围盒面积」——见 buildRun 里的面积闸。
   const RUN_BUDGET = 256 * 1024 * 1024;
@@ -177,6 +229,8 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
     }
     runCache.clear();
     runBytes = 0;
+    clearOffsetRuns();
+    offsetCacheUsedSinceClean = false;
   };
   const dropRun = (entry) => {
     if (!entry) return;
@@ -3364,9 +3418,331 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       return { full: false, subtreeNodes: unionNodes };
     };
 
+    // 纯滚动偏移缓存路径：先在独立缓冲按新偏移 collect，再校验纯偏移不变量（样式/几何/文字/组链不变、
+    // 存活 item 顺序单调、内外 clip 位移自洽），全部通过后原地写回老 item 并只把新入视口节点的 item 收进主清单。
+    // 任一 scope 校验失败：恢复索引快照并整批走原 recollectScrollScopes（含原 dropRunsContaining/fullCollect 回退）。
+    const recollectScrollScopesOffsetAware = (scopes) => {
+      const fallbackMainline = () => {
+        bumpOffsetProbe("scrollRecollectFallbacks");
+        return recollectScrollScopes(scopes);
+      };
+      if (!scrollLayerOffsetCacheEnabled() || globalThis.__typoraDisableScrollViewportRecollect === true) return fallbackMainline();
+      if (!Array.isArray(scopes) || !scopes.length) return fallbackMainline();
+
+      const preItemByNode = new Map(itemByNode);
+      const preTextByItem = new Map(textByItem);
+      const preRangeWatch = new Set(rangeWatch);
+      const restoreIndexes = () => {
+        itemByNode.clear();
+        for (const [k, v] of preItemByNode) itemByNode.set(k, v);
+        textByItem.clear();
+        for (const [k, v] of preTextByItem) textByItem.set(k, v);
+        rangeWatch.clear();
+        for (const it of preRangeWatch) rangeWatch.add(it);
+      };
+      const sameNum = (a, b, eps = 1e-4) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= eps;
+      const samePlannedLines = (a, b) => {
+        if (!a || !b || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i += 1) {
+          const la = a[i], lb = b[i];
+          if (!la || !lb || la.text !== lb.text || la.start !== lb.start || la.end !== lb.end
+            || la.x !== lb.x || la.baseline !== lb.baseline || la.width !== lb.width) return false;
+        }
+        return true;
+      };
+      const sameGroupChain = (a, b) => {
+        const ca = a || [], cb = b || [];
+        if (ca.length !== cb.length) return false;
+        for (let i = 0; i < ca.length; i += 1) {
+          const ea = ca[i], eb = cb[i];
+          if (!ea || !eb || ea.kind !== eb.kind || ea.key !== eb.key || ea.value !== eb.value) return false;
+          if (ea.kind === "mask") return false;
+        }
+        return true;
+      };
+
+      const plans = [];
+      const unionNodes = new Set();
+
+      for (const scope of scopes) {
+        if (!scope || scope === root || !isElement(scope)) { restoreIndexes(); return fallbackMainline(); }
+        let attached = scope;
+        while (attached && attached !== root) attached = attached.parentElement;
+        if (attached !== root) { restoreIndexes(); return fallbackMainline(); }
+
+        const prevOffRaw = lastScrollOffsets.get(scope);
+        if (prevOffRaw == null) { restoreIndexes(); return fallbackMainline(); }
+        const prevParts = String(prevOffRaw).split(",");
+        const prevX = Number(prevParts[0]) || 0, prevY = Number(prevParts[1]) || 0;
+        const curOff = scrollOffsetOf(scope);
+        const scopeDx = prevX - curOff.x, scopeDy = prevY - curOff.y;
+        if (!Number.isFinite(scopeDx) || !Number.isFinite(scopeDy)) { restoreIndexes(); return fallbackMainline(); }
+
+        const subtreeNodes = new Set();
+        const walk = (node) => {
+          if (!isElement(node)) return;
+          subtreeNodes.add(node);
+          for (const kid of node._children || node.children || []) walk(kid);
+        };
+        walk(scope);
+
+        let firstIdx = -1, lastIdx = -1, removedCount = 0;
+        const removedItems = [];
+        for (let i = 0; i < items.length; i += 1) {
+          if (!subtreeNodes.has(items[i].node)) continue;
+          if (firstIdx < 0) firstIdx = i;
+          lastIdx = i;
+          removedCount += 1;
+          removedItems.push(items[i]);
+        }
+        if (firstIdx < 0 || lastIdx - firstIdx + 1 !== removedCount) { restoreIndexes(); return fallbackMainline(); }
+
+        const parent = scope.parentElement || null;
+        const parentItem = parent ? preItemByNode.get(parent) : null;
+        if (!parentItem || parentItem.node !== parent || parentItem._textPassOnly) { restoreIndexes(); return fallbackMainline(); }
+        const context = collectChildContext(parent, parentItem);
+        const incoming = parent === root ? { insideInline: false, insidePositioned: false } : incomingCollectFlags(parent);
+        if (!context || !incoming) { restoreIndexes(); return fallbackMainline(); }
+        const scopeStyle = styleOfNode(scope);
+        const scopePos = isPositioned(scopeStyle);
+        const parentOwnInline = String(parentItem.style.display || "").includes("inline");
+        const insideInlineForScope = scopePos ? incoming.insideInline : (incoming.insideInline || parentOwnInline);
+        const insidePositionedForScope = scopePos ? true : incoming.insidePositioned;
+        const outerClipCount = context.clips.length;
+
+        const sClipX = String(scopeStyle.overflowX || scopeStyle.overflow || "visible").trim().toLowerCase();
+        const sClipY = String(scopeStyle.overflowY || scopeStyle.overflow || "visible").trim().toLowerCase();
+        const scopeClipsOverflow = /^(hidden|clip|auto|scroll|overlay)$/.test(sClipX) || /^(hidden|clip|auto|scroll|overlay)$/.test(sClipY);
+
+        const outerItems = items, outerPlan = textPlan;
+        let freshItems = [], freshPlan = [], tempTextByItem = new Map();
+        items = [];
+        textPlan = [];
+        try {
+          collect(scope, context.clips, insideInlineForScope, insidePositionedForScope,
+            context.color, context.opacity, context.world, context.group, context.chain);
+          freshItems = items;
+          freshPlan = textPlan;
+          tempTextByItem = new Map(textByItem);
+        } finally {
+          items = outerItems;
+          textPlan = outerPlan;
+          restoreIndexes();
+        }
+
+        let bad = !freshItems.length;
+        for (const fItem of freshItems) {
+          if (!fItem || !fItem.node || !subtreeNodes.has(fItem.node)) { bad = true; break; }
+        }
+        if (bad) { restoreIndexes(); return fallbackMainline(); }
+
+        const oldMainByNode = new Map(), oldPassByNode = new Map();
+        for (let i = 0; i < removedItems.length; i += 1) {
+          const it = removedItems[i];
+          const map = it._textPassOnly ? oldPassByNode : oldMainByNode;
+          if (map.has(it.node)) { bad = true; break; }
+          map.set(it.node, { item: it, index: i });
+        }
+        if (bad) { restoreIndexes(); return fallbackMainline(); }
+
+        const chosenItems = new Array(freshItems.length);
+        const itemMap = new Map();
+        const updates = [];
+        const newItems = [];
+        const seenMain = new Set(), seenPass = new Set();
+        let lastRemovedPos = -1;
+        let pureOk = true;
+
+        for (let idx = 0; idx < freshItems.length && pureOk; idx += 1) {
+          const fItem = freshItems[idx];
+          const isPass = fItem._textPassOnly === true;
+          const seenSet = isPass ? seenPass : seenMain;
+          if (seenSet.has(fItem.node)) { pureOk = false; break; }
+          seenSet.add(fItem.node);
+          const oldEntry = (isPass ? oldPassByNode : oldMainByNode).get(fItem.node);
+          if (!oldEntry) {
+            if (!isPass && preItemByNode.get(fItem.node)) { pureOk = false; break; }
+            itemMap.set(fItem, fItem);
+            chosenItems[idx] = fItem;
+            newItems.push(fItem);
+            continue;
+          }
+          if (oldEntry.index <= lastRemovedPos) { pureOk = false; break; }
+          lastRemovedPos = oldEntry.index;
+          const oldItem = oldEntry.item;
+
+          if (oldItem.node !== fItem.node || (oldItem._textPassOnly === true) !== isPass) { pureOk = false; break; }
+          if (!sameBoxValue(oldItem.geometry, fItem.geometry) || !sameBoxValue(oldItem.content, fItem.content)) { pureOk = false; break; }
+          if (renderStyleDiffers(oldItem.style, fItem.style)) { pureOk = false; break; }
+          if (oldItem.ancestorOpacity !== fItem.ancestorOpacity || oldItem.positioned !== fItem.positioned
+            || oldItem.inlineLevel !== fItem.inlineLevel || oldItem.fixedGroup !== fItem.fixedGroup) { pureOk = false; break; }
+          if (!sameGroupChain(oldItem.groupChain, fItem.groupChain)) { pureOk = false; break; }
+          if (oldItem._nativeKey !== fItem._nativeKey || oldItem._rangeKey !== fItem._rangeKey) { pureOk = false; break; }
+          if ((oldItem._domParent || null) !== (fItem._domParent || null)) { pureOk = false; break; }
+
+          const oldM = oldItem.transform && oldItem.transform.matrix;
+          const newM = fItem.transform && fItem.transform.matrix;
+          if (!oldM || !newM || !sameNum(oldM[0], newM[0], 1e-5) || !sameNum(oldM[1], newM[1], 1e-5)
+            || !sameNum(oldM[2], newM[2], 1e-5) || !sameNum(oldM[3], newM[3], 1e-5)) { pureOk = false; break; }
+          const stepDx = newM[4] - oldM[4], stepDy = newM[5] - oldM[5];
+          if (!Number.isFinite(stepDx) || !Number.isFinite(stepDy)) { pureOk = false; break; }
+
+          const oldClips = oldItem.clipChain, newClips = fItem.clipChain;
+          if (!Array.isArray(oldClips) || !Array.isArray(newClips) || oldClips.length !== newClips.length || newClips.length < outerClipCount) { pureOk = false; break; }
+          for (let k = 0; k < newClips.length && pureOk; k += 1) {
+            const oc = oldClips[k], nc = newClips[k];
+            if (!oc || !nc || !sameBoxValue(oc.rect, nc.rect)) { pureOk = false; break; }
+            if (nc.clipPathOnly !== oc.clipPathOnly) { pureOk = false; break; }
+            const ow = oc.world, nw = nc.world;
+            if (ow || nw) {
+              if (!ow || !nw) { pureOk = false; break; }
+              if (!sameNum(ow[0], nw[0], 1e-5) || !sameNum(ow[1], nw[1], 1e-5) || !sameNum(ow[2], nw[2], 1e-5) || !sameNum(ow[3], nw[3], 1e-5)) { pureOk = false; break; }
+            }
+            if (k <= outerClipCount) {
+              // 外层祖先 clip 与 scope 自身 ownClip 的屏幕位置不随自身 scrollTop 改变
+              if (ow && nw && (!sameNum(ow[4], nw[4], 1e-4) || !sameNum(ow[5], nw[5], 1e-4))) pureOk = false;
+            } else if (ow && nw) {
+              // scope 内后代 clip 随内容一起平移 (stepDx, stepDy)
+              if (!sameNum(nw[4] - ow[4], stepDx, 1e-4) || !sameNum(nw[5] - ow[5], stepDy, 1e-4)) pureOk = false;
+            }
+          }
+          if (!pureOk) break;
+
+          const oldText = preTextByItem.get(oldItem) || null;
+          const newText = tempTextByItem.get(fItem) || null;
+          if (Boolean(oldText) !== Boolean(newText)) { pureOk = false; break; }
+          if (oldText && newText) {
+            if (oldText.key !== newText.key || oldText.rasterScale !== newText.rasterScale || !samePlannedLines(oldText.lines, newText.lines)) { pureOk = false; break; }
+          }
+
+          itemMap.set(fItem, oldItem);
+          chosenItems[idx] = oldItem;
+          updates.push({ oldItem, fItem, stepDx, stepDy });
+        }
+
+        if (!pureOk) { restoreIndexes(); return fallbackMainline(); }
+
+        plans.push({
+          scope, subtreeNodes, firstIdx, removedCount, removedItems, freshItems, chosenItems, freshPlan, itemMap,
+          updates, newItems, outerClipCount, scopeClipsOverflow, scopeDx, scopeDy
+        });
+        for (const n of subtreeNodes) unionNodes.add(n);
+      }
+
+      const token = ++offsetRecollectToken;
+      const scopeInfos = new Map();
+      const orderedPlans = [...plans].sort((a, b) => b.firstIdx - a.firstIdx);
+      for (const p of orderedPlans) {
+        for (const u of p.updates) {
+          const { oldItem, fItem, stepDx, stepDy } = u;
+          oldItem.style = fItem.style;
+          oldItem.geometry = fItem.geometry;
+          oldItem.content = fItem.content;
+          oldItem.clipChain = fItem.clipChain;
+          oldItem.transform = fItem.transform;
+          oldItem.ancestorOpacity = fItem.ancestorOpacity;
+          oldItem.groupChain = fItem.groupChain;
+          oldItem.inlineLevel = fItem.inlineLevel;
+          oldItem.positioned = fItem.positioned;
+          oldItem.fixedGroup = fItem.fixedGroup;
+          oldItem._domParent = fItem._domParent;
+          oldItem._domIndex = fItem._domIndex;
+          oldItem._guardComputed = fItem._guardComputed;
+          oldItem._guardAnimated = fItem._guardAnimated;
+          oldItem.nativeControl = fItem.nativeControl;
+          oldItem._nativeKey = fItem._nativeKey;
+          oldItem._nativeDrawStyle = fItem._nativeDrawStyle;
+          oldItem.range = fItem.range;
+          oldItem._rangeKey = fItem._rangeKey;
+          oldItem._glyphs = undefined;
+          oldItem._offsetStepDx = stepDx;
+          oldItem._offsetStepDy = stepDy;
+          oldItem._offsetPureToken = token;
+          oldItem._offsetScopeNode = p.scope;
+        }
+        for (const nItem of p.newItems) {
+          nItem._offsetStepDx = p.scopeDx;
+          nItem._offsetStepDy = p.scopeDy;
+          nItem._offsetPureToken = token;
+          nItem._offsetScopeNode = p.scope;
+        }
+        for (let i = 0; i < p.freshItems.length; i += 1) {
+          const chosen = p.chosenItems[i];
+          if (chosen._textPassOnly) continue;
+          chosen._textPass = p.freshItems[i]._textPass ? (p.itemMap.get(p.freshItems[i]._textPass) || undefined) : undefined;
+        }
+
+        const chosenPlan = [];
+        for (const fe of p.freshPlan) {
+          const chosenItem = p.itemMap.get(fe.item) || fe.item;
+          fe.item = chosenItem;
+          chosenPlan.push(fe);
+        }
+
+        for (const node of p.subtreeNodes) itemByNode.delete(node);
+        for (const item of p.chosenItems) {
+          if (!item._textPassOnly) itemByNode.set(item.node, item);
+        }
+        for (const key of [...textByItem.keys()]) {
+          if (key && p.subtreeNodes.has(key.node)) textByItem.delete(key);
+        }
+        for (const entry of chosenPlan) textByItem.set(entry.item, entry);
+        for (const it of [...rangeWatch]) {
+          if (it && p.subtreeNodes.has(it.node)) rangeWatch.delete(it);
+        }
+        for (const item of p.chosenItems) {
+          if (item.nativeControl || item.range) rangeWatch.add(item);
+        }
+
+        items.splice(p.firstIdx, p.removedCount, ...p.chosenItems);
+
+        const removedSet = new Set(p.removedItems);
+        let tFirst = -1, tLast = -1, tCount = 0;
+        for (let k = 0; k < textPlan.length; k += 1) {
+          if (!removedSet.has(textPlan[k] && textPlan[k].item)) continue;
+          if (tFirst < 0) tFirst = k;
+          tLast = k;
+          tCount += 1;
+        }
+        if (tFirst < 0) {
+          if (chosenPlan.length) textPlan.push(...chosenPlan);
+        } else if (tLast - tFirst + 1 === tCount) {
+          textPlan.splice(tFirst, tCount, ...chosenPlan);
+        } else {
+          const kept = textPlan.filter((entry) => !removedSet.has(entry && entry.item));
+          if (chosenPlan.length) kept.push(...chosenPlan);
+          textPlan.length = 0;
+          textPlan.push(...kept);
+        }
+
+        scopeInfos.set(p.scope, {
+          scope: p.scope, dx: p.scopeDx, dy: p.scopeDy, subtreeNodes: p.subtreeNodes,
+          outerClipCount: p.outerClipCount, scopeClipsOverflow: p.scopeClipsOverflow
+        });
+      }
+
+      cachedItems = items;
+      cachedTextPlan = textPlan;
+      offsetCacheUsedSinceClean = true;
+
+      const probe = globalThis.__typoraScrollOffsetCacheProbe;
+      if (probe && typeof probe === "object") {
+        let reused = 0, fresh = 0;
+        for (const p of plans) { reused += p.updates.length; fresh += p.newItems.length; }
+        probe.recollectBatches = (probe.recollectBatches || 0) + 1;
+        probe.reusedItemRefs = (probe.reusedItemRefs || 0) + reused;
+        probe.newItemsAdopted = (probe.newItemsAdopted || 0) + fresh;
+      }
+
+      return { full: false, subtreeNodes: unionNodes, offsetMode: true, scopeInfos, token };
+    };
+
     const paintStart = performance.now();
     let collectDone = 0;
     let rangeChanged = false;
+    let offsetFrameActive = false, offsetScopeInfos = null, offsetFrameToken = -1;
+    // 从开启切回关闭的首帧：清掉在开启期间未按位移删过的普通段变体，恢复主线 runCache 不变量。
+    if (globalThis.__typoraEnableScrollLayerOffsetCache !== true && offsetCacheUsedSinceClean) clearRuns();
     if (cachedItems && rangeWatch.size) {
       const context = rangeContext();
       for (const item of rangeWatch) {
@@ -3525,7 +3901,9 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         // 裁掉、滚后进入视口的项；非滚动帧 sources 不含偏移变化的滚动容器，scrollRecollected 为 null，路径与旧版逐字一致。
         const scrollScopes = options.layoutKind != null && options.layoutKind !== "none"
           ? [] : findChangedScrollScopes(sources);
-        const scrollRecollected = scrollScopes.length ? recollectScrollScopes(scrollScopes) : null;
+        const scrollRecollected = scrollScopes.length
+          ? (scrollLayerOffsetCacheEnabled() ? recollectScrollScopesOffsetAware(scrollScopes) : recollectScrollScopes(scrollScopes))
+          : null;
         if (scrollRecollected && scrollRecollected.full) {
           liveItemsThisFrame = null;
         } else {
@@ -3537,8 +3915,19 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
             else refreshItem(item);
           }
           // 这些 item 的样式/变换/字形已在原地更新；旧静态段纹理不再代表它们。
-          if (live.size) dropRunsContaining(live);
+          // 偏移缓存原地复用且已校验纯偏移不变的 scope 内 item 不在 nextLive 里，不删其段纹理；
+          // 默认/非偏移路径仍传完整 live，行为与主线逐字一致。
+          if (scrollRecollected && scrollRecollected.offsetMode === true && globalThis.__typoraEnableScrollLayerOffsetCache === true) {
+            if (nextLive.size) dropRunsContaining(nextLive);
+          } else if (live.size) {
+            dropRunsContaining(live);
+          }
           liveItemsThisFrame = scrollRecollected ? nextLive : live;
+        }
+        if (scrollRecollected && scrollRecollected.offsetMode === true && globalThis.__typoraEnableScrollLayerOffsetCache === true) {
+          offsetFrameActive = true;
+          offsetScopeInfos = scrollRecollected.scopeInfos || null;
+          offsetFrameToken = scrollRecollected.token;
         }
       }
     }
@@ -3782,7 +4171,230 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
       }
       if (!texture) return null;
       runBytes += bytes;
-      return { count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes, items: segmentItems };
+      return {
+        count: segmentItems.length, texture, region: [bx, by, bw, bh], bytes, items: segmentItems,
+        staticTx: segmentItems.map((it) => (it.transform ? it.transform.matrix[4] : 0)),
+        staticTy: segmentItems.map((it) => (it.transform ? it.transform.matrix[5] : 0))
+      };
+    };
+
+    const runEntryMatchesPositions = (entry, segmentItems) => {
+      const tx = entry.staticTx, ty = entry.staticTy;
+      if (!tx || !ty || tx.length !== segmentItems.length) return false;
+      for (let i = 0; i < segmentItems.length; i += 1) {
+        const m = segmentItems[i].transform ? segmentItems[i].transform.matrix : IDENTITY;
+        if (tx[i] !== m[4] || ty[i] !== m[5]) return false;
+      }
+      return true;
+    };
+
+    // 纯垂直偏移段缓存（开关 __typoraEnableScrollLayerOffsetCache 开启时生效，默认关）：
+    // 烘焙区域 R_bake 水平取容器可见裁剪框 x 跨度（天然 <= 视口宽），垂直取段内 item 变换后包围盒 ± 16px（run 已按 rh<=视口高切块）。
+    // 用 beginRunLayer 支持负 by（覆盖滚前/滚后位于视口外 CULL_MARGIN 内的项），烘焙时仅省略容器自身的 ownClip（保留外层祖先与内部裁剪），
+    // 因此 entry.texture 包含段内每个 item 的全部垂直像素；纯垂直平移 (dx=0) 后可见目标像素 p 的烘焙源 q=(p_x, p_y-dy) 必在 R_bake 内，
+    // 无需任何缺口补画（未命中像素为透明，不改变主目标）。Stage 1 只做 drawLayer 平移 + captureLayer(visibleRect) 截取，再在主目标按原尺寸 1:1 贴回。
+    const OFFSET_BAKE_SLOT = 4;
+    const OFFSET_STAGE_SLOT = 3;
+
+    const offsetItemVerticalSpan = (segmentItems) => {
+      let y0 = Infinity, y1 = -Infinity;
+      for (const item of segmentItems) {
+        const g = item.geometry, m = item.transform ? item.transform.matrix : IDENTITY;
+        for (const [u, v] of [[0, 0], [0, 1], [1, 0], [1, 1]]) {
+          const px = g[0] + u * g[2], py = g[1] + v * g[3];
+          const qy = m[1] * px + m[3] * py + m[5];
+          if (qy < y0) y0 = qy;
+          if (qy > y1) y1 = qy;
+        }
+      }
+      const ry = Math.floor(y0 - 16);
+      const rh = Math.ceil(y1 + 16) - ry;
+      return { ry, rh };
+    };
+
+    const buildOffsetRun = (segmentItems, scope, visibleRect) => {
+      const { ry, rh } = offsetItemVerticalSpan(segmentItems);
+      const region = [visibleRect[0], ry, visibleRect[2], rh];
+      const [bx, by, bw, bh] = region;
+      if (!(bw > 0 && bh > 0) || bh > Math.floor(viewport.height)) return null;
+      const bytes = bw * bh * 4;
+      if (offsetRunBytes + bytes > RUN_BUDGET) clearOffsetRuns();
+      const scopeBox = boxOf(scope);
+      const scopeStyle = styleOfNode(scope);
+      renderer.beginRunLayer(region, OFFSET_BAKE_SLOT);
+      const saved = segmentItems.map((it) => [it, it.clipChain, it._glyphs]);
+      try {
+        for (const it of segmentItems) {
+          if (Array.isArray(it.clipChain)) {
+            it.clipChain = it.clipChain.filter((c) => !(c && c.style === scopeStyle && sameBoxValue(c.rect, scopeBox)));
+          }
+          it._glyphs = undefined;
+        }
+        for (const item of segmentItems) drawItem(item);
+      } finally {
+        for (const [it, cc, gg] of saved) {
+          it.clipChain = cc;
+          it._glyphs = gg;
+        }
+      }
+      const texture = renderer.captureLayer(region);
+      renderer.endLayer();
+      if (!texture) return null;
+      offsetRunBytes += bytes;
+      const curScroll = scrollOffsetOf(scope);
+      return {
+        count: segmentItems.length,
+        texture,
+        region,
+        bytes,
+        items: segmentItems.slice(),
+        pasteTexture: null,
+        offsetMeta: {
+          scope,
+          bakedScrollLeft: curScroll.x,
+          bakedScrollTop: curScroll.y,
+          itemTx: segmentItems.map((it) => (it.transform ? it.transform.matrix[4] : 0)),
+          itemTy: segmentItems.map((it) => (it.transform ? it.transform.matrix[5] : 0)),
+          itemStyles: segmentItems.map((it) => it.style),
+          itemGeoms: segmentItems.map((it) => (it.geometry ? it.geometry.slice() : null))
+        }
+      };
+    };
+
+    // 计算当前容器自身裁剪框 ∩ 外层祖先纯矩形 clip ∩ 视口边界的整数可见矩形（贴回只落在此矩形内，绝不外溢）。
+    const computeOffsetVisibleRect = (scope, sItem, info) => {
+      if (!sItem || sItem.node !== scope || sItem._textPassOnly || !sItem.transform || !Array.isArray(sItem.clipChain)) return null;
+      if (!info.scopeClipsOverflow) return null;
+      const scopeClipBox = offsetClipScreenBox({ rect: sItem.geometry, style: sItem.style, world: sItem.transform.matrix });
+      if (!scopeClipBox) return null;
+      let x0 = 0, y0 = 0, x1 = viewport.width, y1 = viewport.height;
+      const cut = (l, t, r, b) => {
+        x0 = Math.max(x0, l); y0 = Math.max(y0, t);
+        x1 = Math.min(x1, r); y1 = Math.min(y1, b);
+      };
+      cut(scopeClipBox[0], scopeClipBox[1], scopeClipBox[2], scopeClipBox[3]);
+      for (const c of sItem.clipChain) {
+        const cb = offsetClipScreenBox(c);
+        if (!cb) return null;
+        cut(cb[0], cb[1], cb[2], cb[3]);
+      }
+      const rx = Math.max(0, Math.round(x0)), ry = Math.max(0, Math.round(y0));
+      const rx1 = Math.min(Math.floor(viewport.width), Math.round(x1));
+      const ry1 = Math.min(Math.floor(viewport.height), Math.round(y1));
+      const rw = rx1 - rx, rh = ry1 - ry;
+      if (!(rw > 0 && rh > 0) || rw > viewport.width || rh > viewport.height) return null;
+      return [rx, ry, rw, rh];
+    };
+
+    const validateOffsetEntry = (entry, segmentItems, dx, dy, scope, info, sItem, live) => {
+      const meta = entry.offsetMeta;
+      if (!meta || meta.scope !== scope || !entry.items || entry.items.length !== segmentItems.length) return false;
+      if (!meta.itemTx || meta.itemTx.length !== segmentItems.length) return false;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx !== 0) return false;
+      const outerCount = info.outerClipCount;
+      const sClipArr = sItem.clipChain;
+      for (let i = 0; i < segmentItems.length; i += 1) {
+        const it = segmentItems[i];
+        if (!it || !it.node || it.node === scope || !info.subtreeNodes.has(it.node)) return false;
+        if ((live && live.has(it)) || isCanvasItem(it) || hasBackdrop(it)) return false;
+        const m = it.transform && it.transform.matrix;
+        if (!m || Math.abs((m[4] - meta.itemTx[i]) - dx) > 1e-4 || Math.abs((m[5] - meta.itemTy[i]) - dy) > 1e-4) return false;
+        if (!sameBoxValue(it.geometry, meta.itemGeoms[i])) return false;
+        if (it.style !== meta.itemStyles[i] && renderStyleDiffers(meta.itemStyles[i], it.style)) return false;
+        const cc = it.clipChain;
+        if (!Array.isArray(cc) || cc.length <= outerCount || !cc[outerCount]) return false;
+        for (let k = 0; k < outerCount; k += 1) {
+          const a = cc[k], b = sClipArr[k];
+          if (!a || !b || !sameBoxValue(a.rect, b.rect)) return false;
+        }
+        if (!sameBoxValue(cc[outerCount].rect, sItem.geometry)) return false;
+      }
+      return true;
+    };
+
+    const drawOffsetSegment = (segment, visibleRect) => {
+      const scope = segment.offsetScope;
+      const info = offsetScopeInfos && offsetScopeInfos.get(scope);
+      if (!info) return false;
+      const sItem = itemByNode.get(scope);
+      const outerCount = info.outerClipCount;
+      if (!sItem || sItem._textPassOnly || !Array.isArray(sItem.clipChain) || sItem.clipChain.length !== outerCount) return false;
+
+      const head = segment.items[0];
+      const cachedVariants = offsetRunCache.get(head);
+      let variants = cachedVariants || [];
+      let entry = cachedVariants
+        ? cachedVariants.find((v) => v.offsetMeta && v.offsetMeta.scope === scope
+          && v.items && v.items.length === segment.items.length
+          && v.items.every((it, index) => it === segment.items[index]))
+        : null;
+      let built = false;
+      if (entry) {
+        const curOff = scrollOffsetOf(scope);
+        const tdx = entry.offsetMeta.bakedScrollLeft - curOff.x;
+        const tdy = entry.offsetMeta.bakedScrollTop - curOff.y;
+        const ps = svgRasterScale || 1;
+        const shiftOk = tdx === 0 && Number.isInteger(tdy * ps);
+        if (!shiftOk || !validateOffsetEntry(entry, segment.items, tdx, tdy, scope, info, sItem, live)) {
+          variants = variants.filter((v) => v !== entry);
+          dropOffsetRun(entry);
+          if (variants.length) offsetRunCache.set(head, variants);
+          else offsetRunCache.delete(head);
+          entry = null;
+          bumpOffsetProbe("offsetEntryInvalidated");
+        }
+      }
+      if (!entry) {
+        entry = buildOffsetRun(segment.items, scope, visibleRect);
+        if (!entry) return false;
+        variants = offsetRunCache.get(head) || variants;
+        variants.push(entry);
+        while (variants.length > 8) dropOffsetRun(variants.shift());
+        offsetRunCache.set(head, variants);
+        built = true;
+      }
+      const curScroll = scrollOffsetOf(scope);
+      const dx = entry.offsetMeta.bakedScrollLeft - curScroll.x;
+      const dy = entry.offsetMeta.bakedScrollTop - curScroll.y;
+      const ps = svgRasterScale || 1;
+      if (dx !== 0 || !Number.isInteger(dy * ps)) return false;
+      if (!validateOffsetEntry(entry, segment.items, dx, dy, scope, info, sItem, live)) {
+        bumpOffsetProbe("offsetEntryRejected");
+        return false;
+      }
+      const shiftedRegion = [entry.region[0] + dx, entry.region[1] + dy, entry.region[2], entry.region[3]];
+      const layerT0 = performance.now();
+      // 预取平移后可见区贴图（Stage 1 层内零 drawItem，纯预乘纹理平移截取）。
+      renderer.beginRunLayer(visibleRect, OFFSET_STAGE_SLOT);
+      renderer.drawLayer(entry.texture, shiftedRegion);
+      const pastedTex = renderer.captureLayer(visibleRect, entry.pasteTexture || undefined);
+      renderer.endLayer();
+      if (!pastedTex) return false;
+      entry.pasteTexture = pastedTex;
+      // 底衬：对烘焙源落在视口外（NDC 裁剪外未能进烘焙）的可见前缘条带项，在主目标用正常 clipChain 先画底衬；
+      // 随后平移纹理在上层贴回（不透明纹理像素覆盖底衬，纹理透明处露出底衬，互补且不外溢容器 clip）。
+      const needUnderlay = (dy !== 0 || dx !== 0);
+      if (needUnderlay) {
+        renderer.setClip(null);
+        for (const it of segment.items) {
+          // 烘焙源 q = (几何中心当前屏幕位置 - d) 是否落在视口 [0,W]x[0,H] 外
+          const m = it.transform.matrix, g = it.geometry;
+          const cxs = m[0] * (g[0] + g[2] * 0.5) + m[2] * (g[1] + g[3] * 0.5) + m[4];
+          const cys = m[1] * (g[0] + g[2] * 0.5) + m[3] * (g[1] + g[3] * 0.5) + m[5];
+          const qx = cxs - dx, qy = cys - dy;
+          if (qx < 0 || qx > viewport.width || qy < 0 || qy > viewport.height) drawItem(it);
+        }
+      }
+      renderer.setClip(null);
+      renderer.drawLayer(pastedTex, visibleRect);
+      renderer.setClip(null);
+      diag.layerMs += performance.now() - layerT0;
+      if (built) runBuilds += 1;
+      else runHits += 1;
+      layerUsed = true;
+      drawn += segment.items.length;
+      bumpOffsetProbe(built ? "offsetBuilds" : "offsetHits");
+      return true;
     };
 
     // 绘制顺序：**按树序逐个元素画完**（背景 → 边框 → 文字），定位盒留到最后。
@@ -3819,19 +4431,61 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
 
     const segments = [];
     let run = null;
-    for (let at = 0; at < order.length; at += 1) {
-      const item = items[order[at]];
-      const isLive = (live && live.has(item)) || isCanvasItem(item) || hasBackdrop(item);
-      if (isLive) {
-        if (run) { segments.push(run); run = null; }
-        segments.push({ liveItem: item });
-      } else {
-        if (run && run.group !== item.fixedGroup) { segments.push(run); run = null; }
-        if (!run) run = { items: [], group: item.fixedGroup };
+    if (!offsetFrameActive) {
+      for (let at = 0; at < order.length; at += 1) {
+        const item = items[order[at]];
+        const isLive = (live && live.has(item)) || isCanvasItem(item) || hasBackdrop(item);
+        if (isLive) {
+          if (run) { segments.push(run); run = null; }
+          segments.push({ liveItem: item });
+        } else {
+          if (run && run.group !== item.fixedGroup) { segments.push(run); run = null; }
+          if (!run) run = { items: [], group: item.fixedGroup };
+          run.items.push(item);
+        }
+      }
+      if (run) segments.push(run);
+    } else {
+      // 偏移帧按 (fixedGroup, 是否静止, 本步位移, 所属滚动容器) 聚合连续项：
+      // 静止项仍进普通 runCache；统一随同一容器纯偏移的项进 offsetRunCache 偏移平移；其余非静止项直接 drawItem。
+      for (let at = 0; at < order.length; at += 1) {
+        const item = items[order[at]];
+        const isLive = (live && live.has(item)) || isCanvasItem(item) || hasBackdrop(item);
+        if (isLive) {
+          if (run) { segments.push(run); run = null; }
+          segments.push({ liveItem: item });
+          continue;
+        }
+        const tokOk = item._offsetPureToken === offsetFrameToken;
+        const rawDx = tokOk && Number.isFinite(item._offsetStepDx) ? item._offsetStepDx : 0;
+        const rawDy = tokOk && Number.isFinite(item._offsetStepDy) ? item._offsetStepDy : 0;
+        const info = tokOk && item._offsetScopeNode && offsetScopeInfos ? offsetScopeInfos.get(item._offsetScopeNode) : null;
+        const isMoving = rawDx !== 0 || rawDy !== 0;
+        const sdx = isMoving ? rawDx : 0, sdy = isMoving ? rawDy : 0;
+        const offsetScope = isMoving && info && sdx === info.dx && sdy === info.dy
+          && item.node !== info.scope && info.subtreeNodes.has(item.node) ? info.scope : null;
+        const nonStationary = isMoving;
+        const groupScope = isMoving ? (offsetScope || item) : null;
+
+        if (run && (run.group !== item.fixedGroup || run.nonStationary !== nonStationary
+          || run.stepDx !== sdx || run.stepDy !== sdy || run.groupScope !== groupScope)) {
+          segments.push(run);
+          run = null;
+        }
+        // 偏移 run 垂直切块保证烘焙包围盒高度不超过 beginRunLayer 目标高度上限（<= 视口高），每块完整覆盖块内全部 item。
+        if (run && offsetScope) {
+          const nextItems = [...run.items, item];
+          const v = offsetItemVerticalSpan(nextItems);
+          if (v.rh > Math.floor(viewport.height)) {
+            segments.push(run);
+            run = null;
+          }
+        }
+        if (!run) run = { items: [], group: item.fixedGroup, nonStationary, stepDx: sdx, stepDy: sdy, groupScope, offsetScope };
         run.items.push(item);
       }
+      if (run) segments.push(run);
     }
-    if (run) segments.push(run);
 
     let layerUsed = false;
     let runBuilds = 0;
@@ -3843,12 +4497,28 @@ export function createScenePainter({ renderer, viewport, styleOf, renderStyleOf,
         for (const item of segment.items) drawItem(item);
         continue;
       }
+      if (offsetFrameActive && (segment.offsetScope || segment.nonStationary)) {
+        let pasted = false;
+        if (segment.offsetScope && typeof renderer.beginRunLayer === "function" && typeof renderer.captureLayer === "function") {
+          const info = offsetScopeInfos && offsetScopeInfos.get(segment.offsetScope);
+          const sItem = info ? itemByNode.get(segment.offsetScope) : null;
+          const visibleRect = info && sItem ? computeOffsetVisibleRect(segment.offsetScope, sItem, info) : null;
+          if (visibleRect) pasted = drawOffsetSegment(segment, visibleRect);
+        }
+        if (!pasted) {
+          for (const item of segment.items) drawItem(item);
+          drawn += segment.items.length;
+        }
+        continue;
+      }
       const head = segment.items[0];
       const cachedVariants = runCache.get(head);
       let entry = cachedVariants
         ? cachedVariants.find((v) => v.items && v.items.length === segment.items.length
           && v.items.every((it, index) => it === segment.items[index]))
         : null;
+      if (globalThis.__typoraEnableScrollLayerOffsetCache === true && offsetCacheUsedSinceClean && entry
+        && !runEntryMatchesPositions(entry, segment.items)) entry = null;
       if (!entry) {
         const brT0 = performance.now();
         entry = buildRun(segment.items);

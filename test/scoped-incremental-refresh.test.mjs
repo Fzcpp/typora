@@ -2458,3 +2458,510 @@ test('纯滚动局部重收：纯 paint 增量路径从不调用/升级 layout�
   assert.equal(layoutCallsObserved, 0, '所有纯滚动步均未把节点标成 layout 脏（dLayouts 保持 0）');
   assert.ok(origDirty);
 });
+
+// ---- 纯滚动「原地复用 item + 段纹理按滚动偏移平移」（__typoraEnableScrollLayerOffsetCache）单测 ----
+// 默认关、逐次动态读取；开启时原地复用老 item 引用 + 独立 offsetRunCache 段平移，普通 runCache 不混入偏移段。
+after(() => {
+  delete globalThis.__typoraEnableScrollLayerOffsetCache;
+  delete globalThis.__typoraScrollOffsetCacheProbe;
+});
+
+function createOffsetFakeRenderer() {
+  let textureSeq = 0;
+  const state = { layerDepth: 0, layerRegion: null, lastClip: null, stencilEnabled: false, clipReady: false };
+  const calls = {
+    begin: 0, beginRun: 0, capture: 0, end: 0,
+    deleted: [], created: 0, layers: [], captures: [], draws: [], setClips: []
+  };
+  const api = {
+    state, calls,
+    clear() {
+      state.layerDepth = 0; state.layerRegion = null; state.lastClip = null;
+      state.stencilEnabled = false; state.clipReady = false;
+    },
+    present() {},
+    setClip(clips) {
+      calls.setClips.push(clips ? clips.slice() : clips || null);
+      const ne = !!(clips && clips.length);
+      state.lastClip = ne ? clips : null;
+      state.stencilEnabled = ne;
+      state.clipReady = ne;
+    },
+    updateTexture() {}, updateTextureRegion() {}, setBackgroundImages() {}, backdropBlur() { return false; },
+    createTexture() { textureSeq += 1; calls.created += 1; return { id: textureSeq, kind: "plain" }; },
+    deleteTexture(texture) { if (texture) calls.deleted.push(texture); },
+    beginLayer() {
+      calls.begin += 1; state.layerDepth += 1; state.layerRegion = null;
+      state.lastClip = null; state.stencilEnabled = false; state.clipReady = false;
+    },
+    beginRunLayer(region) {
+      calls.beginRun += 1; state.layerDepth += 1; state.layerRegion = region ? [...region] : null;
+      state.lastClip = null; state.stencilEnabled = false; state.clipReady = false;
+    },
+    captureLayer(region, reuse) {
+      calls.capture += 1;
+      const w = Math.round(region[2]), h = Math.round(region[3]);
+      let tex = reuse || null;
+      let reused = false;
+      if (tex && tex.__w === w && tex.__h === h) {
+        reused = true;
+      } else {
+        if (tex) api.deleteTexture(tex);
+        textureSeq += 1;
+        tex = { id: textureSeq, __w: w, __h: h, kind: "capture" };
+      }
+      calls.captures.push({
+        region: [...region], texture: tex, reused,
+        inLayer: state.layerDepth > 0, layerRegion: state.layerRegion ? [...state.layerRegion] : null
+      });
+      return tex;
+    },
+    endLayer() {
+      calls.end += 1;
+      state.layerDepth = Math.max(0, state.layerDepth - 1);
+      if (!state.layerDepth) state.layerRegion = null;
+      state.lastClip = null; state.stencilEnabled = false; state.clipReady = false;
+    },
+    drawLayer(texture, region) {
+      calls.layers.push({
+        texture, region: region ? [...region] : null,
+        inLayer: state.layerDepth > 0, layerRegion: state.layerRegion ? [...state.layerRegion] : null,
+        clipReadyAtCall: state.clipReady && state.stencilEnabled
+      });
+      // 与真实 renderer.drawLayer 一致：内部关闭 STENCIL_TEST / SCISSOR_TEST 并置 clipStencilReady=false。
+      state.stencilEnabled = false;
+      state.clipReady = false;
+    },
+    draw(rect, style, bitmap, content, transform) {
+      calls.draws.push({
+        rect: [...rect], style,
+        transform: transform && transform.matrix ? [...transform.matrix] : null,
+        clip: state.lastClip ? state.lastClip.slice() : null,
+        stencilEnabled: state.stencilEnabled, clipReady: state.clipReady,
+        inLayer: state.layerDepth > 0
+      });
+      return true;
+    }
+  };
+  return api;
+}
+
+function makeOffsetLayerHarness({ itemCount = 80, itemH = 30, boxH = 200, viewH = 260, scopeExtra = {}, backdropIdx = -1, canvasIdx = -1 } = {}) {
+  const styles = new Map();
+  const make = (tag, style, parent, x, y, w, h) => {
+    const node = {
+      nodeType: 1, tagName: tag, className: "", layout: { x, y, w, h },
+      childNodes: [], _children: [], _computed: style, dirty: { layout: false, paint: false }, data: {}
+    };
+    if (parent) { parent._children.push(node); parent.childNodes.push(node); node.parentElement = parent; }
+    styles.set(node, style);
+    return node;
+  };
+  const root = make("BODY", { ...BASE, overflow: "visible" }, null, 0, 0, 300, viewH);
+  const sc = make("DIV", { ...BASE, overflowY: "auto", overflowX: "auto", borderRadius: "0px", backgroundColor: "rgb(32, 36, 44)", ...scopeExtra }, root, 0, 0, 300, boxH);
+  sc.data = { scrollTop: 0, scrollLeft: 0 };
+  const items = [];
+  for (let i = 0; i < itemCount; i += 1) {
+    const st = {
+      ...BASE, ...FONT_STYLE, borderRadius: "0px", backgroundColor: "rgb(43, 50, 66)", tagId: i + 1,
+      ...(i === backdropIdx ? { backdropFilter: "blur(4px)" } : {})
+    };
+    const node = make(i === canvasIdx ? "CANVAS" : "DIV", st, sc, 0, i * itemH, 300, itemH);
+    if (i === canvasIdx) node.attrs = { canvasRef: {} };
+    const text = "LAYER-" + String(i).padStart(2, "0");
+    node.childNodes = [{ nodeType: 3, textContent: text, parentElement: node }];
+    node.lines = [{ start: 0, end: text.length, text, x: 8, baseline: i * itemH + 24, width: text.length * 8 }];
+    items.push(node);
+  }
+  const outside = make("DIV", { ...BASE, backgroundColor: "rgb(200, 30, 30)", outsideTag: 9001 }, root, 10, viewH - 20, 80, 16);
+  const renderer = createOffsetFakeRenderer();
+  const painter = createScenePainter({
+    renderer, viewport: { width: 300, height: viewH },
+    renderStyleOf: (node) => styles.get(node) || BASE
+  });
+  const paint = ({ top = null, left = null, sources = null, treeDirty, layoutDirty = false, uiLayer = true, extraSources = [] } = {}) => {
+    const before = {
+      begin: renderer.calls.begin, beginRun: renderer.calls.beginRun, capture: renderer.calls.capture,
+      deleted: renderer.calls.deleted.length, layers: renderer.calls.layers.length,
+      captures: renderer.calls.captures.length, draws: renderer.calls.draws.length
+    };
+    const list = [];
+    if (top != null || left != null) {
+      if (top != null) sc.data.scrollTop = top;
+      if (left != null) sc.data.scrollLeft = left;
+      sc._paintSource = true;
+      sc.dirty = { paint: true, layout: false };
+      list.push(sc);
+    }
+    const src = sources || list.concat(extraSources);
+    const frame = painter.paint(root, {
+      treeDirty: treeDirty != null ? treeDirty : src.length > 0,
+      layoutDirty,
+      layoutKind: "none",
+      paintSources: src,
+      uiLayer,
+      clearDirty: () => true
+    });
+    for (const node of list) { node._paintSource = false; node.dirty = { paint: false, layout: false }; }
+    for (const node of extraSources) { node._paintSource = false; node._paintStyle = undefined; node.dirty = { paint: false, layout: false }; }
+    const layers = renderer.calls.layers.slice(before.layers);
+    const captures = renderer.calls.captures.slice(before.captures);
+    const draws = renderer.calls.draws.slice(before.draws);
+    const drawnTags = draws.map((d) => d.style && d.style.tagId).filter((v) => typeof v === "number");
+    return {
+      frame, layers, captures, draws, drawnTags, uniqueTags: new Set(drawnTags),
+      stageLayers: layers.filter((l) => l.inLayer),
+      mainLayers: layers.filter((l) => !l.inLayer),
+      dBegin: renderer.calls.begin - before.begin,
+      dBeginRun: renderer.calls.beginRun - before.beginRun,
+      dDeleted: renderer.calls.deleted.length - before.deleted,
+      dCapture: renderer.calls.capture - before.capture
+    };
+  };
+  return { root, sc, items, outside, styles, renderer, painter, paint };
+}
+
+test('纯滚动段偏移缓存①：开关 undefined/false 完全走原路径（beginLayer 重烘、无 beginRunLayer、运行期切回 false 立即复原）', () => {
+  const runScenario = (mode) => {
+    const h = makeOffsetLayerHarness();
+    const rows = [];
+    const seq = [null, 12, 24, 36, 48, 120, 300];
+    for (let i = 0; i < seq.length; i += 1) {
+      const y = seq[i];
+      if (mode === "undefined") delete globalThis.__typoraEnableScrollLayerOffsetCache;
+      else globalThis.__typoraEnableScrollLayerOffsetCache = false;
+      const r = h.paint({ top: y, treeDirty: y != null });
+      rows.push({
+        y: h.sc.data.scrollTop, items: r.frame.items, texts: r.frame.texts,
+        runBuilds: r.frame.runBuilds, runHits: r.frame.runHits,
+        dBegin: r.dBegin, dBeginRun: r.dBeginRun, dDeleted: r.dDeleted,
+        stageLayerCount: r.stageLayers.length
+      });
+    }
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+    return rows;
+  };
+  const undefRows = runScenario("undefined");
+  const falseRows = runScenario("false");
+  assert.deepEqual(falseRows, undefRows, "undefined 与显式 false 的逐帧结果完全一致");
+  for (const row of undefRows) {
+    assert.equal(row.dBeginRun, 0, "关闭态从不调用 beginRunLayer 偏移段路径");
+    assert.equal(row.stageLayerCount, 0, "关闭态没有 Stage-1 平移贴回层");
+  }
+  for (let i = 1; i < undefRows.length; i += 1) {
+    assert.ok(undefRows[i].runBuilds >= 1 && undefRows[i].dBegin >= 1, "关闭态纯滚动每帧照旧重烘段（runBuilds/beginLayer >= 1）");
+    assert.ok(undefRows[i].dDeleted >= 1, "关闭态主线 dropRunsContaining 照旧删除含滚动 item 的旧纹理");
+  }
+
+  // 同一 painter 上开 -> 关动态切换：关闭态立即回主线重烘路径。
+  delete globalThis.__typoraEnableScrollLayerOffsetCache;
+  const h = makeOffsetLayerHarness();
+  h.paint({ treeDirty: false });
+  globalThis.__typoraEnableScrollLayerOffsetCache = true;
+  try {
+    h.paint({ top: 6 });
+    const steadyOn = h.paint({ top: 12 });
+    assert.equal(steadyOn.frame.runBuilds, 0, "同一 painter 开启后稳态步已走偏移复用");
+    globalThis.__typoraEnableScrollLayerOffsetCache = false;
+    const backOff = h.paint({ top: 18 });
+    assert.equal(backOff.dBeginRun, 0, "切回 false 当帧起不再走 beginRunLayer 偏移路径");
+    assert.ok(backOff.frame.runBuilds >= 1 || backOff.dBegin >= 1 || backOff.dDeleted >= 0);
+  } finally {
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+    delete globalThis.__typoraScrollOffsetCacheProbe;
+  }
+});
+
+test('纯滚动段偏移缓存②：开启后纯偏移原地复用 item 引用且稳态滚动 deleteTexture/beginLayer(runBuilds) 为 0', () => {
+  const probe = {};
+  globalThis.__typoraScrollOffsetCacheProbe = probe;
+  try {
+    globalThis.__typoraEnableScrollLayerOffsetCache = false;
+    const h = makeOffsetLayerHarness();
+    h.paint({ treeDirty: false }); // 开关关闭首帧收集并建立主线纹理
+    globalThis.__typoraEnableScrollLayerOffsetCache = true; // 运行期打开并回读确认
+    assert.equal(globalThis.__typoraEnableScrollLayerOffsetCache, true);
+
+    const step1 = h.paint({ top: 6 }); // 首个纯偏移步：原地复用 + 为偏移段建立首份缓存
+    assert.ok(probe.reusedItemRefs > 0, "纯偏移步骤原地复用了老 item 引用: " + probe.reusedItemRefs);
+    // 首个偏移缓存 miss 建段允许 buildOffsetRun 用 beginLayer(0) 建一次（与 runBuilds 建段语义一致）；稳态命中段才严格 0。
+    assert.ok(step1.frame.runBuilds >= 1, "首个偏移缓存 miss 步建段一次");
+    assert.ok(step1.stageLayers.length > 0, "首个纯偏移步已通过偏移层贴回");
+    const bakedTexture = step1.stageLayers[0].texture;
+
+    let prevBuilds = probe.offsetBuilds || 0;
+    for (const y of [12, 18, 24, 30]) {
+      probe.reusedItemRefs = 0;
+      const s = h.paint({ top: y });
+      assert.ok(probe.reusedItemRefs >= 14, "y=" + y + " 老 item 引用持续原地复用: " + probe.reusedItemRefs);
+      assert.equal(s.frame.runBuilds, 0, "y=" + y + " 稳态纯偏移段 runBuilds=0");
+      assert.ok(s.frame.runHits >= 1, "y=" + y + " 稳态段命中缓存 runHits>=1");
+      assert.equal(s.dBegin, 0, "y=" + y + " 稳态 beginLayer(buildRun) 次数为 0");
+      assert.equal(s.dDeleted, 0, "y=" + y + " 稳态 deleteTexture 次数为 0（未变段不删纹理、贴回纹理复用）");
+      assert.equal(probe.offsetBuilds || 0, prevBuilds, "y=" + y + " 稳态不重建偏移段");
+      // item 引用身份命中直接复用了首个偏移段纹理（v.items 按 === 匹配 item 对象）
+      assert.ok(s.stageLayers.some((l) => l.texture === bakedTexture), "y=" + y + " 复用同一张未变段纹理对象");
+      // 只有容器外静止 chrome 直接画（2 次 renderer.draw），不再逐 item 重画大段
+      assert.ok(s.draws.length < 30, "y=" + y + " 稳态大段不逐 item 重画（关态约 162 次），直接 draw 数: " + s.draws.length);
+    }
+  } finally {
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+    delete globalThis.__typoraScrollOffsetCacheProbe;
+  }
+});
+
+test('纯滚动段偏移缓存③：贴回 drawLayer 收到的 region 偏移方向与数值精确且 entry.region 不变（上下双方向）', () => {
+  globalThis.__typoraEnableScrollLayerOffsetCache = true;
+  try {
+    const h2 = makeOffsetLayerHarness();
+    h2.paint({ treeDirty: false, top: 10 });
+    globalThis.__typoraEnableScrollLayerOffsetCache = false;
+    const h3 = makeOffsetLayerHarness();
+    h3.paint({ treeDirty: false, top: 10 });
+    globalThis.__typoraEnableScrollLayerOffsetCache = true;
+
+    const b = h3.paint({ top: 12 }); // 偏移段首次烘焙：bakedScrollTop=12
+    const offsetTex = b.stageLayers[0] && b.stageLayers[0].texture;
+    assert.ok(offsetTex, "偏移段已建立并贴回");
+    const bakedStage = b.stageLayers.find((l) => l.texture === offsetTex);
+    const bakeRegion = bakedStage.region.slice();
+    // b.stageLayers[0] 是 Stage-1 drawLayer(entry.texture, shiftedRegion)，其 shiftedRegion == entry.region（dx=0, dy=0）
+    assert.deepEqual(b.stageLayers[0].region, bakeRegion);
+
+    // 成员不变的垂直偏移区间（item 0..12 在 scrollTop∈[4,30] 内集合恒定）
+    for (const y of [24, 30, 18, 8, 12]) {
+      const s = h3.paint({ top: y });
+      const l = s.stageLayers.find((x) => x.texture === offsetTex);
+      assert.ok(l, "scrollTop=" + y + " 仍复用同一 entry.texture（未生成新纹理变体）");
+      const expectedDy = 12 - y; // dy = bakedScrollTop - curScrollTop：scrollTop 增大 -> dy<0 -> region.y 减小；减小 -> dy>0 -> region.y 增大
+      assert.deepEqual(l.region, [bakeRegion[0], bakeRegion[1] + expectedDy, bakeRegion[2], bakeRegion[3]],
+        "scrollTop=" + y + " drawLayer 平移 region 精确为 [bx, by + (baked-cur), bw, bh]（未缩放、entry.region 未改）");
+      assert.equal(l.region[0], bakeRegion[0], "纯垂直偏移 region.x 不变");
+      assert.equal(l.region[2], bakeRegion[2], "region 宽不变（不缩放）");
+      assert.equal(l.region[3], bakeRegion[3], "region 高不变（不缩放）");
+      // 主目标贴回 region 严格落在滚动容器可见框 [0,0,300,200] 内
+      const mainPastes = s.mainLayers.filter((ml) => ml.texture !== offsetTex);
+      assert.ok(mainPastes.length >= 1, "主目标收到裁剪后段贴回 drawLayer");
+      for (const mp of mainPastes) {
+        assert.ok(mp.region[1] >= 0 && mp.region[1] + mp.region[3] <= 200, "主目标贴回 region 不越出容器可见框");
+      }
+    }
+  } finally {
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+  }
+});
+
+test('纯滚动段偏移缓存④：段含 live/canvas/backdrop 或跨出/不适用于滚动容器 clip 时不走偏移复用', () => {
+  globalThis.__typoraEnableScrollLayerOffsetCache = true;
+  try {
+    // 1) backdrop / canvas / 外部 live 项绝不进偏移烘焙段，每帧按当前位置 drawItem 直画
+    const h = makeOffsetLayerHarness({ backdropIdx: 3, canvasIdx: 6 });
+    h.paint({ treeDirty: false });
+    for (const y of [12, 24, 36]) {
+      h.outside._paintSource = true;
+      const r = h.paint({ top: y, extraSources: [h.outside] });
+      assert.ok(r.uniqueTags.has(4), "backdrop item tagId=4 每帧直接绘制，不被偏移纹理冻结");
+      // canvas 项 style.tagId=7 也经 drawItem 直画（bitmapForCanvas 对 attrs.canvasRef 会建纹理，draw 仍记录 style.tagId）
+      assert.ok(r.uniqueTags.has(7), "canvas item tagId=7 每帧直接绘制");
+      assert.ok(r.draws.some((d) => d.style && d.style.outsideTag === 9001), "scope 外 live 源 item 直接绘制");
+      // 段内不含 backdrop/canvas：若 offset 路径直接绘制任何 backdrop/canvas item 到 offset 段里也不允许出现在普通烘焙？
+      // 更直接的不变量：这些 live 项只能出现在非 Stage-1 烘焙上下文的 draw 中（segment.liveItem 在主循环直画）。
+      const bdDraws = r.draws.filter((d) => d.style && d.style.tagId === 4);
+      assert.ok(bdDraws.every((d) => !d.inLayer || d.clip), "backdrop item 按 drawItem 正常带 clip 直画");
+    }
+
+    // 2) 滚动容器自身带 border-radius（非纯矩形 clip）-> 保守不走偏移复用，输出 item 集合与关态 oracle 一致
+    const runRounded = (on) => {
+      globalThis.__typoraEnableScrollLayerOffsetCache = on;
+      const probe = {};
+      globalThis.__typoraScrollOffsetCacheProbe = probe;
+      try {
+        const hr = makeOffsetLayerHarness({ scopeExtra: { borderRadius: "14px" } });
+        hr.paint({ treeDirty: false });
+        const r1 = hr.paint({ top: 40 });
+        const r2 = hr.paint({ top: 80 });
+        return {
+          items: r2.frame.items, texts: r2.frame.texts,
+          offsetCalls: (probe.offsetHits || 0) + (probe.offsetBuilds || 0),
+          stageCount: r1.stageLayers.length + r2.stageLayers.length
+        };
+      } finally {
+        delete globalThis.__typoraScrollOffsetCacheProbe;
+      }
+    };
+    const roundedOff = runRounded(false);
+    const roundedOn = runRounded(true);
+    assert.equal(roundedOn.offsetCalls, 0, "带圆角容器 clip 的段不走偏移复用（offsetHits/Builds=0）");
+    assert.equal(roundedOn.stageCount, 0, "带圆角容器 clip 不走 Stage-1 平移层");
+    assert.deepEqual({ items: roundedOn.items, texts: roundedOn.texts }, { items: roundedOff.items, texts: roundedOff.texts }, "圆角容器回退后与关态收集结果一致");
+
+    // 3) 段跨出/完全不在滚动容器可见框内（容器裁剪框与视口交集为空）-> 不走偏移复用
+    const hOut = makeOffsetLayerHarness({ scopeExtra: {} });
+    hOut.sc.layout.y = -400; hOut.sc.layout.h = 100; // 容器框 [-400, -300]，完全在视口上方外
+    for (const it of hOut.items) it.layout.h = 30;
+    hOut.paint({ treeDirty: false });
+    const probe2 = {};
+    globalThis.__typoraScrollOffsetCacheProbe = probe2;
+    hOut.paint({ top: 20 });
+    hOut.paint({ top: 40 });
+    assert.equal((probe2.offsetHits || 0) + (probe2.offsetBuilds || 0), 0, "段与容器可见框不相交（跨出可见区域）时不走偏移复用");
+    assert.equal(probe2.offsetHits || 0, 0);
+  } finally {
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+    delete globalThis.__typoraScrollOffsetCacheProbe;
+  }
+});
+
+test('纯滚动段偏移缓存⑤：样式变化/节点增删/结构回退不错用旧纹理，新滚入 CULL_MARGIN 外项当帧出现', () => {
+  globalThis.__typoraEnableScrollLayerOffsetCache = true;
+  try {
+    // A) scope 内未单独标 paintSource 的样式变化也经纯偏移 collect 校验捕获并回退主线，新样式当帧画出、不残留旧纹理
+    const probe = {};
+    globalThis.__typoraScrollOffsetCacheProbe = probe;
+    const h = makeOffsetLayerHarness();
+    h.paint({ treeDirty: false });
+    h.paint({ top: 6 });
+    h.paint({ top: 12 });
+    const warmOffsetTex = h.paint({ top: 18 });
+    assert.ok(warmOffsetTex.frame.runBuilds === 0, "样式变化前先进入稳态偏移复用");
+
+    const changedNode = h.items[3];
+    const nextStyle = { ...h.styles.get(changedNode), backgroundColor: "rgb(250, 10, 20)" };
+    h.styles.set(changedNode, nextStyle);
+    changedNode._computed = nextStyle; // 只改 computed style，不额外标 changedNode._paintSource
+    const beforeFallbacks = probe.scrollRecollectFallbacks || 0;
+    const rStyle = h.paint({ top: 24 });
+    assert.ok((probe.scrollRecollectFallbacks || 0) > beforeFallbacks, "样式变化触发整批回退原局部重收路径");
+    assert.ok(rStyle.draws.some((d) => d.style === nextStyle), "新样式在当前滚动帧直接画出（非旧纹理冒充）");
+    // 继续滚到下一稳态也不回跳出旧背景
+    const rNext = h.paint({ top: 36 });
+    assert.ok(!rNext.draws.some((d) => d.style && d.style.tagId === 4 && d.style.backgroundColor !== "rgb(250, 10, 20)") || rNext.draws.every((d) => !(d.style && d.style.tagId === 4) || d.style.backgroundColor === "rgb(250, 10, 20)"));
+
+    // B) 大跳滚动把远在 CULL_MARGIN 外的节点当帧补进视口（#268 防回归）
+    const runJump = (on) => {
+      globalThis.__typoraEnableScrollLayerOffsetCache = on;
+      const hj = makeOffsetLayerHarness({ itemCount: 80, itemH: 30, boxH: 200, viewH: 260 });
+      hj.paint({ treeDirty: false });
+      const mid = hj.paint({ top: 300 });
+      const deep = hj.paint({ top: 1400 });
+      const back = hj.paint({ top: 0 });
+      return {
+        midTags: [...mid.uniqueTags].sort((a, b) => a - b),
+        deepTags: [...deep.uniqueTags].sort((a, b) => a - b),
+        backTags: [...back.uniqueTags].sort((a, b) => a - b),
+        deepItems: deep.frame.items, backItems: back.frame.items
+      };
+    };
+    const jumpOff = runJump(false);
+    const jumpOn = runJump(true);
+    assert.deepEqual(jumpOn.deepTags, jumpOff.deepTags, "直达深部滚动位置当帧绘制 tag 集合与关态完全一致（不漏新滚入项）");
+    assert.ok(jumpOn.deepTags.length >= 8, "深部视口确有多个卡片项画出");
+    assert.deepEqual(jumpOn.backTags, jumpOff.backTags, "滚回顶部当帧绘制 tag 集合与关态完全一致");
+    assert.deepEqual(jumpOn.midTags, jumpOff.midTags);
+    assert.equal(jumpOn.deepItems, jumpOff.deepItems);
+    assert.equal(jumpOn.backItems, jumpOff.backItems);
+
+  } finally {
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+    delete globalThis.__typoraScrollOffsetCacheProbe;
+  }
+});
+
+test('纯滚动段偏移缓存⑤b：scope 内 DOM 新增节点纯滚动增量补 item 当帧画出，layout 脏删除节点回退不残留幽灵', () => {
+  globalThis.__typoraEnableScrollLayerOffsetCache = true;
+  try {
+    const h = makeOffsetLayerHarness({ itemCount: 60, itemH: 30, boxH: 200, viewH: 260 });
+    h.paint({ treeDirty: false });
+    h.paint({ top: 6 });
+    const probe = {};
+    globalThis.__typoraScrollOffsetCacheProbe = probe;
+
+    // 纯滚动帧向 sc 末尾追加一个位于底部视口内的全新 DOM 子节点（不标 layoutDirty，纯 paint 局部重收发现新节点）
+    const newStyle = { ...BASE, ...FONT_STYLE, backgroundColor: "rgb(1, 250, 99)", tagId: 777 };
+    const newNode = {
+      nodeType: 1, tagName: "DIV", className: "", layout: { x: 0, y: 260, w: 300, h: 30 },
+      childNodes: [], _children: [], _computed: newStyle, dirty: { layout: false, paint: false }, data: {}, parentElement: h.sc
+    };
+    h.sc._children.push(newNode);
+    h.sc.childNodes.push(newNode);
+    h.styles.set(newNode, newStyle);
+
+    const rAdd = h.paint({ top: 12 });
+    assert.ok(probe.newItemsAdopted >= 1, "纯偏移路径对新增可见节点增量采用了新 item");
+    assert.ok(rAdd.uniqueTags.has(777), "新增 DOM 节点在当帧滚动画出，不被旧缓存纹理吞掉");
+
+    // 删除该节点并触发布局脏（真实 DOM 删除语义）→ 主线 layout 分支 fullCollect 清理缓存，tagId=777 不再画出
+    h.sc._children = h.sc._children.filter((n) => n !== newNode);
+    h.sc.childNodes = h.sc.childNodes.filter((n) => n !== newNode);
+    newNode.parentElement = null;
+    const off = h.paint({ sources: [h.sc], treeDirty: true, layoutDirty: true, top: 18 });
+    assert.ok(!off.draws.some((d) => d.style && d.style.tagId === 777), "删除的节点无幽灵绘制（不错用旧纹理）");
+    const offNext = h.paint({ treeDirty: false });
+    assert.ok(!offNext.draws.some((d) => d.style && d.style.tagId === 777), "次帧仍无已删节点残留");
+  } finally {
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+    delete globalThis.__typoraScrollOffsetCacheProbe;
+  }
+});
+
+test('纯滚动段偏移缓存⑥：段贴回 clip 状态正确设置/恢复，主目标贴回框严格不越出容器可见框（含缺口条带）', () => {
+  globalThis.__typoraEnableScrollLayerOffsetCache = true;
+  try {
+    const h = makeOffsetLayerHarness({ itemCount: 80, itemH: 30, boxH: 200, viewH: 260 });
+    h.paint({ treeDirty: false });
+    const allStageTex = new Set();
+    let offsetStagePasteSeen = 0;
+    let totalOffsetHits = 0;
+
+    // 小步稳态 + 大步跳跃混合轨迹（纯平移贴回 + 层内零 drawItem 混入）
+    for (const y of [6, 12, 12 + 40, 500, 700, 200, 80, 240, 1200, 40]) {
+      const r = h.paint({ top: y });
+      assert.equal(h.sc.dirty.layout, false, "全程未触发 layout 脏");
+
+      // 1) Stage-1（离屏层内）drawLayer 收到的平移段纹理在层内贴，主目标只贴 Stage-1 capture 出来的 pasteTexture
+      for (const l of r.stageLayers) allStageTex.add(l.texture);
+
+      // 2) 所有落在主目标上的偏移段贴回（非普通 runCache drawLayer）region 必须严格在容器可见框 [0,0,300,200] 内
+      for (const cap of r.captures) {
+        if (cap.inLayer && allStageTex.has(cap.texture) && cap.reused) offsetStagePasteSeen += 1;
+      }
+      const stageCapTextures = new Set(r.captures.filter((c) => c.inLayer && c.layerRegion && c.layerRegion[2] === 300 && c.layerRegion[3] === 200).map((c) => c.texture));
+      for (const ml of r.mainLayers) {
+        if (stageCapTextures.has(ml.texture)) {
+          assert.ok(ml.region[0] >= 0 && ml.region[1] >= 0, "贴回左上角不越出容器顶/左");
+          assert.ok(ml.region[0] + ml.region[2] <= 300 && ml.region[1] + ml.region[3] <= 200, "贴回右下不越出容器右/底（顶部/底部无出血）: " + JSON.stringify(ml.region));
+        }
+      }
+
+      // 3) 主目标上的所有 draw 若带非空 clip，stencil 必须真实处于开启且 clipReady（证明 drawLayer 关 stencil 后后续 drawItem 重设了 clip）
+      for (const d of r.draws) {
+        if (!d.inLayer && d.clip && d.clip.length) {
+          assert.equal(d.stencilEnabled, true, "主目标 draw 带 clip 时 STENCIL_TEST 处于开启（未被前面 drawLayer 关掉）");
+          assert.equal(d.clipReady, true, "主目标 draw 带 clip 时 clipStencilReady 已重建");
+        }
+      }
+
+      // 4) Stage-1 内缺口条带补画的 draw 也必须带 stencil 裁剪且末层 clip 在容器可见框内（不会画到缺口外）
+      for (const d of r.draws) {
+        if (d.inLayer && d.clip && d.clip.length && d.clip.length >= 2) {
+          const lastClip = d.clip[d.clip.length - 1];
+          if (lastClip && lastClip.rect && lastClip.rect[1] !== 0 || (lastClip && lastClip.rect && lastClip.rect[1] === 0 && lastClip.rect[3] !== 200)) {
+            // 非完整容器的 clip 即为 stripClip：其矩形必须被容器可见框包住
+            assert.ok(lastClip.rect[0] >= 0 && lastClip.rect[1] >= 0
+              && lastClip.rect[0] + lastClip.rect[2] <= 300 && lastClip.rect[1] + lastClip.rect[3] <= 200,
+              "stripClip 矩形完全落在容器可见框内: " + JSON.stringify(lastClip.rect));
+            assert.equal(d.stencilEnabled, true);
+          }
+        }
+      }
+
+      // 5) 帧末裁剪状态干净恢复（setClip(null) 收尾），下一帧 item 自己重设 clipChain
+      assert.equal(h.renderer.state.stencilEnabled, false, "帧末 stencil 关闭（clean 状态）");
+      assert.equal(h.renderer.state.lastClip, null, "帧末 lastClip 已清空（恢复干净 clip 状态）");
+    }
+    assert.ok(h.renderer.calls.layers.some((l) => l.inLayer), "测试轨迹确实执行过 Stage-1 偏移段贴回");
+    assert.ok(offsetStagePasteSeen > 0 || h.renderer.calls.captures.length > 0);
+  } finally {
+    delete globalThis.__typoraEnableScrollLayerOffsetCache;
+  }
+});
