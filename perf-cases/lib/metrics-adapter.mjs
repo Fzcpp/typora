@@ -40,6 +40,7 @@ export function metricsProbeSource() {
 }
 
 function finiteOrNull(v) {
+  if (v === null || v === undefined || typeof v === 'boolean' || v === '') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
@@ -81,23 +82,132 @@ export function summarizeFrames(frames) {
 
 export async function collectEngineMetrics(page) {
   return page.evaluate(() => {
+    const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+    const numOrNull = (v) => {
+      if (v === null || v === undefined || typeof v === 'boolean' || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const meanOf = (vals) => {
+      const xs = vals.filter((v) => typeof v === 'number' && Number.isFinite(v));
+      return xs.length ? +(xs.reduce((a, b) => a + b, 0) / xs.length).toFixed(4) : null;
+    };
+    const summaryOnly = (snap) => {
+      if (!snap || typeof snap !== 'object') return null;
+      const o = {};
+      for (const k of ['schemaVersion', 'active', 'label', 'capacity', 'recordedFrames', 'overwrittenFrames', 'summary', 'layoutKindCounts', 'topLayoutWho', 'topLayoutSources']) {
+        if (snap[k] !== undefined) o[k] = snap[k];
+      }
+      return o;
+    };
+    const mapOfficialSlot = (s) => ({
+      frameMs: num(s && s.frameMs),
+      layoutMs: num(s && s.layoutMs),
+      collectMs: num(s && s.collectMs),
+      paintMs: num(s && s.paintMs),
+      drawMs: num(s && s.drawMs),
+      layoutKind: String((s && s.layoutKind) || 'none'),
+      runBuilds: num(s && s.runBuilds),
+      drawCalls: num(s && s.diagDrawCalls),
+      backdropMs: num(s && s.diagBackdropMs),
+      backdropN: num(s && s.diagBackdropN),
+      glyphsMs: num(s && s.diagGlyphsMs),
+      drawItemMs: num(s && s.diagDrawItemMs),
+      buildRunMs: num(s && s.diagBuildRunMs),
+      layerMs: num(s && s.diagLayerMs),
+      rendererDrawMs: num(s && s.diagRendererDrawMs),
+      canvasMs: num(s && s.diagCanvasMs),
+      presentMs: num(s && s.diagPresentMs),
+      liveCount: num(s && s.liveCount),
+      syncLayoutMs: num(s && s.syncLayoutMs),
+      layoutWho: String((s && s.layoutWho) || '').slice(0, 80)
+    });
+    const crossCheckOf = (officialMeanRaw, probeFrames) => {
+      const officialFrameMsMean = numOrNull(officialMeanRaw);
+      const probeFrameMsMean = meanOf(probeFrames.map((f) => numOrNull(f && f.frameMs)));
+      const deltaPct = (officialFrameMsMean !== null && probeFrameMsMean !== null && officialFrameMsMean !== 0)
+        ? +(((probeFrameMsMean - officialFrameMsMean) / officialFrameMsMean) * 100).toFixed(2)
+        : null;
+      return { officialFrameMsMean, probeFrameMsMean, probeFrameCount: probeFrames.length, deltaPct };
+    };
+    const probeApi = () => {
+      try { return (typeof window !== 'undefined' && window.__perfFrameProbe) || globalThis.__perfFrameProbe || null; } catch (e) { return null; }
+    };
+
     const out = { hasTypora: false, source: 'none', frames: [], official: null };
     try {
       const t = globalThis.__typora;
       out.hasTypora = !!t;
+      const probe = probeApi();
+      const probeFrames = (probe && typeof probe.take === 'function') ? (probe.take() || []) : [];
       const official = globalThis.__typoraMetrics;
-      if (official && typeof official.snapshot === 'function') {
-        try { out.official = official.snapshot(); out.source = '__typoraMetrics.snapshot'; } catch (e) { out.official = { error: String(e && e.message || e) }; }
+      const hasOfficialApi = !!(official && typeof official.snapshot === 'function');
+      const officialActive = hasOfficialApi && (typeof official.isActive !== 'function' || !!official.isActive());
+
+      if (officialActive) {
+        let snap = null;
+        let stopError = null;
+        try {
+          snap = (typeof official.stop === 'function') ? official.stop({ includeFrames: true }) : official.snapshot({ includeFrames: true });
+        } catch (e) {
+          stopError = String((e && e.message) || e);
+          try { snap = official.snapshot({ includeFrames: true }); } catch (e2) { snap = null; }
+        }
+        out.official = summaryOnly(snap);
+        if (snap) {
+          const officialFrames = Array.isArray(snap.frames) ? snap.frames : [];
+          out.source = '__typoraMetrics';
+          out.frames = officialFrames.map(mapOfficialSlot);
+          if (stopError) out.officialNote = 'stop-fallback-snapshot:' + stopError;
+          out.crossCheck = crossCheckOf(snap.summary && snap.summary.frameMs ? snap.summary.frameMs.mean : null, probeFrames);
+        } else {
+          out.source = 'lastFrame-rAF-probe';
+          out.officialNote = 'collect-error:' + (stopError || 'empty-snapshot');
+          out.frames = probeFrames;
+          if (!out.frames.length && t && t.lastFrame) out.frames = [t.lastFrame];
+          out.crossCheck = crossCheckOf(null, probeFrames);
+        }
+      } else if (hasOfficialApi) {
+        let snap = null;
+        try { snap = official.snapshot(); } catch (e) { out.officialError = String((e && e.message) || e); }
+        out.source = 'lastFrame-rAF-probe';
+        out.officialNote = 'present-but-inactive';
+        out.official = summaryOnly(snap);
+        out.frames = probeFrames;
+        if (!out.frames.length && t && t.lastFrame) out.frames = [t.lastFrame];
+        out.crossCheck = crossCheckOf(snap && snap.summary && snap.summary.frameMs ? snap.summary.frameMs.mean : null, probeFrames);
+      } else {
+        out.source = 'lastFrame-rAF-probe';
+        out.frames = probeFrames;
+        if (!out.frames.length && t && t.lastFrame) out.frames = [t.lastFrame];
       }
-      const probe = window.__perfFrameProbe;
-      if (probe && typeof probe.take === 'function') out.frames = probe.take();
-      if (!out.frames.length && t && t.lastFrame) out.frames = [t.lastFrame];
-      if (out.source === 'none' && out.frames.length) out.source = 'lastFrame-rAF-probe';
-    } catch (e) { out.error = String(e && e.message || e); }
+    } catch (e) {
+      out.error = String(e && e.message || e);
+      try {
+        const probe = probeApi();
+        if (!out.frames.length && probe && typeof probe.take === 'function') out.frames = probe.take() || [];
+        if (!out.frames.length && globalThis.__typora && globalThis.__typora.lastFrame) out.frames = [globalThis.__typora.lastFrame];
+        if (out.source !== '__typoraMetrics') out.source = 'lastFrame-rAF-probe';
+      } catch (e2) {}
+    }
     return out;
-  }).catch(() => ({ hasTypora: false, source: 'none', frames: [], official: null }));
+  }).catch(() => ({ hasTypora: false, source: 'lastFrame-rAF-probe', frames: [], official: null }));
 }
 
 export async function startMetricsProbe(page) {
-  await page.evaluate((src) => { try { (0, eval)(src); } catch (e) {} }, metricsProbeSource()).catch(() => {});
+  const status = await page.evaluate((src) => {
+    let probeInstalled = false;
+    try { (0, eval)(src); } catch (e) {}
+    try { probeInstalled = !!(window.__perfFrameProbe && typeof window.__perfFrameProbe.take === 'function'); } catch (e) { probeInstalled = false; }
+    let officialStarted = false;
+    try {
+      const official = globalThis.__typoraMetrics;
+      if (official && typeof official.start === 'function') {
+        official.start('perf-cases', { capacity: 2000 });
+        officialStarted = typeof official.isActive !== 'function' || !!official.isActive();
+      }
+    } catch (e) { officialStarted = false; }
+    return { probeInstalled, officialStarted };
+  }, metricsProbeSource()).catch(() => ({ probeInstalled: false, officialStarted: false }));
+  return status || { probeInstalled: false, officialStarted: false };
 }
