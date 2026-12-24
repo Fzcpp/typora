@@ -1019,3 +1019,123 @@ test('#219 六行 grid 最小复现真实 wasm 行高与左间距五格几何全
 });
 
 
+
+import { nativeControlVisualFor, isNativeControlAppearance, nativeControlStateKey, nativeControlAuthorCustomized } from "../src/page/range.js";
+
+test('#219 radio 原生外观：unchecked 灰环白芯、checked accent 外环+白环+内蓝点，几何与 Chrome 20x20 实测一致', () => {
+  const node = { tagName: 'input', type: 'radio', attrs: { type: 'radio' } };
+  const geom = [137, 51.5, 20, 20];
+  const un = nativeControlVisualFor(node, geom, {}, { inputType: 'radio', checked: false, accentColor: 'auto' });
+  assert.ok(un && un.kind === 'radio');
+  assert.equal(un.stylePatch.backgroundColor, 'rgba(0, 0, 0, 0)');
+  assert.equal(un.parts.length, 2);
+  assert.deepEqual(un.parts.map((p) => p.rect), [[137, 51.5, 20, 20], [138, 52.5, 18, 18]]);
+  assert.equal(un.parts[0].style.backgroundColor, 'rgb(118, 118, 118)', 'unchecked 外环是 Chrome 中性灰 rgb(118,118,118)，不是 accent 蓝');
+  assert.equal(un.parts[1].style.backgroundColor, '#ffffff');
+  assert.equal(un.parts[0].style.borderRadius, '50%');
+
+  const ck = nativeControlVisualFor(node, geom, {}, { inputType: 'radio', checked: true, accentColor: 'auto' });
+  assert.ok(ck && ck.kind === 'radio');
+  assert.equal(ck.parts.length, 3);
+  assert.deepEqual(ck.parts.map((p) => p.rect), [[137, 51.5, 20, 20], [138, 52.5, 18, 18], [141, 55.5, 12, 12]]);
+  assert.equal(ck.parts[0].style.backgroundColor, 'rgb(0, 117, 255)');
+  assert.equal(ck.parts[1].style.backgroundColor, '#ffffff');
+  assert.equal(ck.parts[2].style.backgroundColor, 'rgb(0, 117, 255)', '内圆点直径 12px 用 accent 色');
+
+  // 13x13 默认原生尺寸同样外环 1px、内点等比
+  const ck13 = nativeControlVisualFor(node, [0, 0, 13, 13], {}, { inputType: 'radio', checked: true });
+  assert.deepEqual(ck13.parts.map((p) => p.rect), [[0, 0, 13, 13], [1, 1, 11, 11], [2.6, 2.6, 7.8, 7.8]]);
+});
+
+test('#219 radio nativeStateKey 使用独立 native-rd 前缀并随 checked/disabled/accent/direction/geometry 变化且不与 checkbox 串键', () => {
+  const rNode = { tagName: 'input', type: 'radio', attrs: { type: 'radio' } };
+  const cNode = { tagName: 'input', type: 'checkbox', attrs: { type: 'checkbox' } };
+  const g = [10, 20, 20, 20];
+  const k0 = nativeControlStateKey(rNode, g, {}, { checked: false });
+  assert.ok(k0.startsWith('native-rd|'));
+  const kCb = nativeControlStateKey(cNode, g, {}, { checked: false });
+  assert.ok(kCb.startsWith('native-cb|') && k0 !== kCb);
+  const keys = new Set([
+    k0,
+    nativeControlStateKey(rNode, g, {}, { checked: true }),
+    nativeControlStateKey(rNode, g, {}, { checked: false, disabled: true }),
+    nativeControlStateKey(rNode, g, {}, { checked: false, accentColor: 'rgb(10, 180, 90)' }),
+    nativeControlStateKey(rNode, g, { direction: 'rtl' }, { checked: false }),
+    nativeControlStateKey(rNode, [11, 20, 20, 20], {}, { checked: false })
+  ]);
+  assert.equal(keys.size, 6, 'checked/disabled/accent/direction/geometry 任一变化都应改变 key');
+  assert.notEqual(nativeControlStateKey(rNode, g, {}, { checked: true }), nativeControlStateKey(rNode, g, {}, { checked: false }));
+});
+
+test('#219 radio accent 复用 normalizedAccentRgb（checked 外环与内点随 accent 变色，unchecked 外环保持中性灰）', () => {
+  const node = { tagName: 'input', type: 'radio', attrs: { type: 'radio' } };
+  const g = [0, 0, 20, 20];
+  const ck = nativeControlVisualFor(node, g, {}, { checked: true, accentColor: 'rgb(10, 180, 90)' });
+  assert.equal(ck.parts[0].style.backgroundColor, 'rgb(10, 180, 90)');
+  assert.equal(ck.parts[1].style.backgroundColor, '#ffffff');
+  assert.equal(ck.parts[2].style.backgroundColor, 'rgb(10, 180, 90)');
+  const ckHex = nativeControlVisualFor(node, g, { accentColor: '#0ab45a' }, { checked: true });
+  assert.equal(ckHex.parts[0].style.backgroundColor, 'rgb(10, 180, 90)');
+  const un = nativeControlVisualFor(node, g, {}, { checked: false, accentColor: 'rgb(10, 180, 90)' });
+  assert.equal(un.parts[0].style.backgroundColor, 'rgb(118, 118, 118)', '即使自定义 accent，未选中外环仍是 Chrome 灰环');
+});
+
+test('#219 radio 作者守卫：appearance:none、自定义背景/边框/圆角（含 input[type=radio] 选择器）不套原生，且 range/checkbox 守卫不变', () => {
+  const mk = (attrs = { type: 'radio' }) => {
+    const n = new UINode('input', { attrs: { ...attrs } });
+    n.tag = 'input'; n.tagName = 'INPUT';
+    return n;
+  };
+  const clean = mk();
+  assert.equal(isNativeControlAppearance(clean, {}, {}), true);
+  assert.equal(isNativeControlAppearance(clean, { appearance: 'none' }, {}), false);
+  assert.equal(isNativeControlAppearance(clean, {}, { appearance: 'none' }), false);
+  assert.equal(isNativeControlAppearance(clean, { backgroundColor: 'rgb(200, 10, 10)' }, {}), false);
+  assert.equal(isNativeControlAppearance(clean, { borderTopWidth: '2px', borderTopStyle: 'solid' }, {}), false);
+  assert.equal(isNativeControlAppearance(clean, { borderRadius: '4px' }, {}), false);
+
+  const cssRadius = compileCSS('input[type="radio"] { border-radius: 3px; }');
+  assert.equal(isNativeControlAppearance(mk(), {}, { compiled: cssRadius }), false, '选择器 input[type="radio"] 命中 borderRadius 规则时守卫生效');
+  const cssRadiusBare = compileCSS('input[type=radio] { border-radius: 3px; }');
+  assert.equal(isNativeControlAppearance(mk(), {}, { compiled: cssRadiusBare }), false, '不带引号的 input[type=radio] 选择器同样覆盖');
+  const cssBg = compileCSS('input[type="radio"] { background-color: #c02020; }');
+  assert.equal(isNativeControlAppearance(mk(), {}, { compiled: cssBg }), false);
+  const cssOther = compileCSS('input[type="checkbox"] { border-radius: 3px; background-color: #c02020; }');
+  assert.equal(isNativeControlAppearance(mk(), {}, { compiled: cssOther }), true, 'checkbox 选择器不误伤 radio');
+
+  // 采样端 nativeControlAuthorCustomized 同口径
+  const rRules = compileCSS('input[type="radio"] { border-radius: 4px; }').rules;
+  const matchRadio = (s) => /radio/.test(s) && /input/.test(s);
+  assert.equal(nativeControlAuthorCustomized(rRules, matchRadio, 'radio', {}), true);
+  assert.equal(nativeControlAuthorCustomized(rRules, matchRadio, 'checkbox', {}), false, '仅圆角的规则不改变 checkbox 既有采样判定');
+  assert.equal(nativeControlAuthorCustomized([], matchRadio, 'radio', { borderRadius: '4px' }), true);
+  assert.equal(nativeControlAuthorCustomized([], matchRadio, 'radio', { borderRadius: '0px' }), false);
+  assert.equal(nativeControlAuthorCustomized(compileCSS('input[type="radio"] { width: 20px; }').rules, matchRadio, 'radio', {}), false, '纯尺寸作者规则不视为外观自定义');
+
+  // range / checkbox 既有绘制分支数值不变
+  const cb = nativeControlVisualFor({ tagName: 'input', type: 'checkbox', attrs: { type: 'checkbox' } }, [0, 0, 20, 20], {}, { checked: true });
+  assert.equal(cb.kind, 'checkbox');
+  const rg = nativeControlVisualFor({ tagName: 'input', type: 'range', attrs: { type: 'range' } }, [0, 0, 168, 16], {}, { value: 30, min: 0, max: 100 });
+  assert.equal(rg.kind, 'range');
+});
+
+test('#219 radio 原生外观回退开关 __typoraDisableNativeControlPaint 与生产/采样同一函数口径一致', () => {
+  const geom = [137, 51.5, 20, 20];
+  const prodNode = { tagName: 'input', type: 'radio', attrs: { type: 'radio', checked: '' } };
+  const prodStyle = { accentColor: 'auto' };
+  const prod = nativeControlVisualFor(prodNode, geom, prodStyle, {});
+  const sample = nativeControlVisualFor({ tagName: 'input', type: 'radio', attrs: { type: 'radio' } }, geom, {}, {
+    inputType: 'radio', appearance: 'auto', accentColor: 'auto', checked: true, disabled: false, authorCustomized: false
+  });
+  assert.deepEqual(sample.parts, prod.parts, '采样 emit 与生产 scene 调同一纯函数产出相同 parts');
+  assert.equal(sample.key, prod.key);
+
+  globalThis.__typoraDisableNativeControlPaint = true;
+  try {
+    assert.equal(isNativeControlAppearance(prodNode, prodStyle, {}), false);
+    assert.equal(nativeControlVisualFor(prodNode, geom, prodStyle, {}), null);
+    assert.equal(nativeControlStateKey(prodNode, geom, prodStyle, {}), 'none');
+  } finally {
+    delete globalThis.__typoraDisableNativeControlPaint;
+  }
+});

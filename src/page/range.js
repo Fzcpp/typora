@@ -354,7 +354,7 @@ function nativeInputKindOf(node, context = {}) {
   if (raw == null && node) raw = node.type;
   if (raw == null && node && typeof node.getAttribute === "function") raw = node.getAttribute("type");
   const type = String(raw == null ? "text" : raw).trim().toLowerCase();
-  return type === "range" || type === "checkbox" ? type : null;
+  return type === "range" || type === "checkbox" || type === "radio" ? type : null;
 }
 
 function nativeAppearanceOf(style, context = {}) {
@@ -603,6 +603,12 @@ function hasAuthorSliderPseudo(node, context = {}) {
   return false;
 }
 
+function hasCustomControlRadius(value) {
+  if (value == null) return false;
+  const text = String(value).trim().toLowerCase();
+  return Boolean(text) && text !== "0" && text !== "0px";
+}
+
 function hasAuthorBaseControlRules(node, kind, style, context = {}) {
   const compiled = context.compiled || null;
   const rules = compiled && Array.isArray(compiled.rules) ? compiled.rules : null;
@@ -611,7 +617,8 @@ function hasAuthorBaseControlRules(node, kind, style, context = {}) {
       if (!rule || typeof rule.selector !== "string" || !rule.style) continue;
       const selector = rule.selector.trim();
       if (!selector || selector.includes("::")) continue;
-      const hit = AUTHOR_CONTROL_PAINT_KEYS.some((key) => rule.style[key] != null && String(rule.style[key]).trim() !== "");
+      const hit = AUTHOR_CONTROL_PAINT_KEYS.some((key) => rule.style[key] != null && String(rule.style[key]).trim() !== "")
+        || (kind === "radio" && (hasCustomControlRadius(rule.style.borderRadius) || hasCustomControlRadius(rule.style.borderTopLeftRadius)));
       if (!hit) continue;
       try {
         if (matches(node, selector)) return true;
@@ -624,6 +631,10 @@ function hasAuthorBaseControlRules(node, kind, style, context = {}) {
   const borderW = Number.parseFloat(String((style && style.borderTopWidth) || "0")) || 0;
   const borderStyled = borderW > 0 && String((style && style.borderTopStyle) || "none") !== "none";
   if (kind === "checkbox") return Boolean(opaqueBg || borderStyled);
+  if (kind === "radio") {
+    const customRadius = hasCustomControlRadius(style && style.borderRadius) || hasCustomControlRadius(style && style.borderTopLeftRadius);
+    return Boolean(opaqueBg || borderStyled || customRadius);
+  }
   const bgImage = String((style && style.backgroundImage) || "").trim();
   // Chrome 原生 range 的 UA 计算背景是白色 rgb(255,255,255)，不能把 UA 白底误判成作者自定义。
   const uaWhite = bg === "rgb(255, 255, 255)" || bg === "rgba(255, 255, 255, 1)";
@@ -653,6 +664,9 @@ function nativeStateKeyOf(kind, node, geometry, style, context) {
   const disabled = nativeDisabledOf(node, context) ? 1 : 0;
   if (kind === "checkbox") {
     return ["native-cb", checkboxCheckedOf(node, context) ? 1 : 0, disabled, accent, direction, g].join("|");
+  }
+  if (kind === "radio") {
+    return ["native-rd", checkboxCheckedOf(node, context) ? 1 : 0, disabled, accent, direction, g].join("|");
   }
   const st = nativeRangeStateOf(node, context);
   const skin = nativeRangeSkinOf(node, style, context);
@@ -780,6 +794,23 @@ export function nativeControlVisualFor(node, geometry, style = {}, context = {})
     };
   }
 
+  if (kind === "radio") {
+    const checked = checkboxCheckedOf(node, context);
+    const disabled = nativeDisabledOf(node, context);
+    const accent = disabled ? "rgb(150, 150, 150)" : normalizedAccentRgb(style, context);
+    // Chrome 20×20 实测：未选中是 1px 中性灰外环 rgb(118,118,118) + 纯白内芯（非 accent 蓝环）；
+    // 选中是 1px accent 外环 + 白环 + 直径 0.6*min(w,h) 的内圆点（20×20 时内点 12px，inset 4px）。
+    const ringWidth = Math.min(1, Math.min(w, h) / 2);
+    const disc = (inset, bg) => ({
+      rect: [x + inset, y + inset, w - 2 * inset, h - 2 * inset],
+      style: cssStyleFromRaw({ backgroundColor: bg, borderRadius: "50%", borderWidth: "0px", borderStyle: "none" }, style)
+    });
+    const parts = checked
+      ? [disc(0, accent), disc(ringWidth, "#ffffff"), disc(Math.min(w, h) * 0.2, accent)]
+      : [disc(0, disabled ? "rgb(150, 150, 150)" : "rgb(118, 118, 118)"), disc(ringWidth, "#ffffff")];
+    return { kind: "radio", key, stylePatch, parts };
+  }
+
   // checkbox：整盒圆角底 + checked 时两段白色旋转笔画组成勾（读当前 checked）。
   const checked = checkboxCheckedOf(node, context);
   const disabled = nativeDisabledOf(node, context);
@@ -838,6 +869,7 @@ export function nativePartTransform(itemTransform, part) {
  */
 export function nativeControlAuthorCustomized(rules, matchSelector, inputType, inlineStyle) {
   if (inlineStyle && (inlineStyle.background || inlineStyle.backgroundColor || inlineStyle.border || inlineStyle.borderWidth || inlineStyle.borderColor || inlineStyle.boxShadow)) return true;
+  if (inputType === "radio" && inlineStyle && (hasCustomControlRadius(inlineStyle.borderRadius) || hasCustomControlRadius(inlineStyle.borderTopLeftRadius))) return true;
   for (const rule of rules || []) {
     const selector = String(rule && rule.selector || "").trim();
     if (!selector || !rule.style) continue;
@@ -848,7 +880,7 @@ export function nativeControlAuthorCustomized(rules, matchSelector, inputType, i
     let matched = false;
     try { matched = !!matchSelector(guardSel); } catch { matched = false; }
     if (!matched) continue;
-    if (pseudoMatch || AUTHOR_CONTROL_PAINT_KEYS.some((key) => rule.style[key] != null && String(rule.style[key]).trim() !== "")) return true;
+    if (pseudoMatch || AUTHOR_CONTROL_PAINT_KEYS.some((key) => rule.style[key] != null && String(rule.style[key]).trim() !== "") || (inputType === "radio" && (hasCustomControlRadius(rule.style.borderRadius) || hasCustomControlRadius(rule.style.borderTopLeftRadius)))) return true;
   }
   return false;
 }
