@@ -30,7 +30,7 @@ import { normalizeSelector, splitPseudoElement, specificityOf, compareCascade } 
 import {
   splitTopLevel, coerceLength, coerceNumber, parseBox, parseBorderShorthand,
   parseShadow, parseShadowLayers, parseBackground, parseContent, isMathExpression, evaluateMath,
-  resolveColorMix, resolveCurrentColor
+  resolveColorMix, resolveCurrentColor, normalizeAccentColor
 } from './values.js';
 
 export { SUPPORTED, matches };
@@ -727,6 +727,7 @@ function coerceValue(key, value, ctx, warn) {
   const text = (/color-mix\(/i.test(source) ? resolveColorMix(source) : source).trim();
   const RUNTIME_UNIT_RE = /(?:\d|\.)(?:vw|vh|vmin|vmax|rem|em|%)/i;
   if (!text) return text;
+  if (key === 'accentColor') return normalizeAccentColor(text);
   const keyword = text.toLowerCase();
   if (isMathExpression(text)) {
     // 依赖运行时的表达式（vw/vh/rem/em/%）不能在这里求值：ctx 是构建视口，

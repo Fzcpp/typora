@@ -548,6 +548,7 @@ export function installDomShim(platform, root, options = {}) {
           return formatComputedValue(key, computed[key]);
         }
         if (key === 'display') return defaultDisplay(target.tagName);
+        if (key === 'accentColor') return 'auto';
         const initial = INITIAL_STYLE[key];
         return initial == null ? '' : formatComputedValue(key, initial);
       },

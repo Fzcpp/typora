@@ -546,3 +546,105 @@ test('运行时 border 简写含 var()+color-mix()：先展开 color-mix 再拆�
   }
   assert.equal(style.borderTopWidth, 2);
 });
+
+// ---- margin / padding / inset 简写运行级联展开（含 auto、顺序、important、非法 padding auto） ----
+function expandNode(tag, cssRules, vars = {}, setupInline = null, className = '') {
+  const n = new UINode(tag);
+  n.tag = tag; n.tagName = tag.toUpperCase();
+  if (className) { n.className = className; n.attrs.class = className; }
+  if (setupInline) setupInline(n.style, n);
+  const body = new UINode('body'); body.appendChild(n);
+  const computed = resolveComputedStyle(n, cssRules, vars);
+  return { node: n, computed, layout: layoutStyleOf(n) };
+}
+const numOf = (v) => Number.parseFloat(String(v));
+
+test('margin 简写 1–4 值映射并保留 auto，写入布局读取的 marginTop/Right/Bottom/Left 长手', () => {
+  const cases = [
+    ['auto', ['auto', 'auto', 'auto', 'auto']],
+    ['12px auto', [12, 'auto', 12, 'auto']],
+    ['1px auto 3px', [1, 'auto', 3, 'auto']],
+    ['1px 2px 3px 4px', [1, 2, 3, 4]],
+    ['calc(10px + 5px) auto', [15, 'auto', 15, 'auto']]
+  ];
+  for (const [text, expected] of cases) {
+    const { computed } = expandNode('div', [], {}, (s) => { s.margin = text; });
+    const got = [computed.marginTop, computed.marginRight, computed.marginBottom, computed.marginLeft].map((v) => v === 'auto' ? 'auto' : numOf(v));
+    assert.deepEqual(got, expected, 'margin: ' + text);
+  }
+});
+
+test('margin 简写与长手在同一内联声明内按源码顺序覆盖（含 setProperty）', () => {
+  const a = expandNode('div', [], {}, (s) => { s.margin = '10px'; s.marginLeft = '20px'; }).computed;
+  assert.equal(numOf(a.marginLeft), 20, 'margin:10px; margin-left:20px 左为 20');
+  assert.equal(numOf(a.marginTop), 10);
+  const b = expandNode('div', [], {}, (s) => { s.marginLeft = '20px'; s.margin = '10px'; }).computed;
+  assert.equal(numOf(b.marginLeft), 10, 'margin-left:20px; margin:10px 左为 10');
+  const c = expandNode('div', [], {}, (s) => { s.setProperty('margin', '0 auto'); }).computed;
+  assert.equal(numOf(c.marginTop), 0);
+  assert.equal(c.marginLeft, 'auto');
+  assert.equal(c.marginRight, 'auto');
+  // HTML 内联构建器会把 margin:10px 单值存成数字 10：数值简写也须展开且参与键顺序覆盖。
+  const d1 = expandNode('div', [], {}, (s) => { s.margin = 10; s.marginLeft = 'auto'; }).computed;
+  assert.equal(numOf(d1.marginTop), 10);
+  assert.equal(d1.marginLeft, 'auto');
+  const d2 = expandNode('div', [], {}, (s) => { s.marginLeft = 'auto'; s.margin = 10; }).computed;
+  assert.equal(numOf(d2.marginLeft), 10);
+});
+
+test('规则与内联的 margin 简写/长手跨 specificity 与 important 级联覆盖正确', () => {
+  const css = compileCSS('.m { margin: 10px; } .m.x { margin: 30px; } .m { margin-left: 40px; }');
+  const rules = css.rules;
+  const cls = 'm x';
+  // 高 specificity 规则压过低 specificity；内联非 important 压过普通规则；important 规则最后压过内联展开的长手。
+  // 同类 specificity 下比源顺序：单独 .m 时后面 .m { margin-left:40px } 覆盖前面 margin:10px 的左边为 40。
+  const sameSpec = expandNode('div', rules, {}, null, 'm').computed;
+  assert.equal(numOf(sameSpec.marginTop), 10);
+  assert.equal(numOf(sameSpec.marginLeft), 40);
+  // 不同 specificity：.m.x（0,2,0）margin:30px 压过 .m（0,1,0）margin-left:40px。
+  const ruleOnly = expandNode('div', rules, {}, null, cls).computed;
+  assert.equal(numOf(ruleOnly.marginTop), 30);
+  assert.equal(numOf(ruleOnly.marginLeft), 30, '高 specificity 简写展开的长手覆盖低 specificity 长手');
+  const withInline = expandNode('div', rules, {}, (s) => { s.margin = '5px 6px'; }, cls).computed;
+  assert.equal(numOf(withInline.marginLeft), 6, '内联 margin 简写展开后压过规则的 margin-left');
+  assert.equal(numOf(withInline.marginTop), 5);
+  const impRule = { selector: 'div', specificity: [0, 0, 1], order: 99, important: true, style: { margin: '7px' } };
+  const withImportant = expandNode('div', [...rules, impRule], {}, (s) => { s.marginLeft = '50px'; s.margin = '5px'; }, cls).computed;
+  assert.equal(numOf(withImportant.marginLeft), 7, '!important 规则 margin:7px 展开后压过内联 marginLeft');
+  assert.equal(numOf(withImportant.marginTop), 7);
+});
+
+test('padding 简写 1–4 值展开、auto 非法整条不采且保留前序规则值，inset 简写可展开', () => {
+  const css = compileCSS('.p { padding: 4px 6px; }');
+  const good = expandNode('div', css.rules, {}, (s) => { s.padding = '5px 6px 7px 8px'; }).computed;
+  assert.deepEqual([good.paddingTop, good.paddingRight, good.paddingBottom, good.paddingLeft].map(numOf), [5, 6, 7, 8]);
+  const bad = expandNode('div', css.rules, {}, (s) => { s.padding = '10px auto'; }, 'p').computed;
+  assert.equal(numOf(bad.paddingTop), 4, 'padding:auto 非法时不得覆盖前序规则 padding');
+  assert.equal(numOf(bad.paddingRight), 6);
+  const bad2 = expandNode('div', [], {}, (s) => { s.padding = 'auto'; }).computed;
+  assert.notEqual(bad2.paddingTop, 'auto');
+  const tooMany = expandNode('div', css.rules, {}, (s) => { s.padding = '1px 2px 3px 4px 5px'; }, 'p').computed;
+  assert.equal(numOf(tooMany.paddingTop), 4, '>4 个值的 padding 简写不采');
+  const ins = expandNode('div', [], {}, (s) => { s.inset = 'auto 5px'; }).computed;
+  assert.equal(ins.top, 'auto');
+  assert.equal(numOf(ins.right), 5);
+});
+
+test('含 auto 的 var() margin 简写与兜底值在变量替换后正确展开长手', () => {
+  const vars = { '--m': '10px auto', '--pad': '2px 4px' };
+  const rules = [{ selector: 'div', specificity: [0, 0, 1], order: 1, vars, style: { margin: 'var(--m)', padding: 'var(--pad, 2px 4px)' } }];
+  const c = expandNode('div', rules, vars).computed;
+  assert.equal(numOf(c.marginTop), 10);
+  assert.equal(c.marginLeft, 'auto');
+  assert.equal(numOf(c.marginBottom), 10);
+  assert.equal(c.marginRight, 'auto');
+  assert.deepEqual([c.paddingTop, c.paddingRight, c.paddingBottom, c.paddingLeft].map(numOf), [2, 4, 2, 4]);
+  const fallbackVar = expandNode('div', [], {}, (s) => { s.margin = 'var(--missing, 0 auto)'; }).computed;
+  assert.equal(numOf(fallbackVar.marginTop), 0);
+  assert.equal(fallbackVar.marginLeft, 'auto');
+  // 元素内联定义变量后 var() 替换路径：
+  const c4 = expandNode('div', [], {}, (s) => { s.setProperty('--m', '3px auto'); s.margin = 'var(--m)'; }).computed;
+  assert.equal(numOf(c4.marginTop), 3);
+  assert.equal(c4.marginLeft, 'auto');
+});
+
