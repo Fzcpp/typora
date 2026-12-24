@@ -445,7 +445,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else if is_table_container {
             (self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
         } else if is_grid_container {
-            (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
+            // #220：height:auto 时 content_h 可能是 min-height 预置下限而非确定高，不能把预置值当定高传给 grid。
+            // 回退开关经 extras 样式键 __typoraDisableFlexWrapCrossIntrinsicFix="1" 传入时恢复修前按 ch>0 判定的口径。
+            let grid_ch_definite = if style_value.raw("__typoraDisableFlexWrapCrossIntrinsicFix") == "1" { true } else { height_css.is_some() || forced_h.is_some() };
+            (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, grid_ch_definite), 0.0)
         } else if if crate::layout::WASM_BODY6_FAST {
             style_value.has_multicol_style() && self.multicol_params(index, content_w, font_size).is_some()
         } else {

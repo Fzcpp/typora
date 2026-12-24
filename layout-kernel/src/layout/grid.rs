@@ -646,6 +646,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         ch: f32,
         font: f32,
         base: Option<[f32; 4]>,
+        ch_definite: bool,
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
@@ -1134,7 +1135,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             _ => 0.0,
         }).sum();
         if row_fr_sum > 0.0 {
-            if ch > 0.0 {
+            if ch_definite && ch > 0.0 {
                 let gaps_for_fr = row_gap * (row_count as f32 - 1.0).max(0.0);
                 let mut non_fr_h = 0.0f32;
                 for (row, spec) in rows.iter().enumerate() {
@@ -1161,11 +1162,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
 
         // #212：行向 Auto 负向收缩（对齐 Chrome 实测 CSS Grid §12.4 水填充规则）。
-        // 仅在定高内容盒 ch > 0 且总轨道 + gap 超出 ch 时触发：从各 Auto 行 base 下限（显式 min-height
+        // 仅在定高内容盒 ch_definite && ch > 0 且总轨道 + gap 超出 ch 时触发：从各 Auto 行 base 下限（显式 min-height
         // 或 auto-min 内容最小高）向各自 growth limit（当前 max-content 行高）做等增量水填充；
         // 下限之和已超预算时保持在下限（与 Chrome M1/M2 一致），Fixed 与 Fr/MinMaxFr 下限不侵吞。
         let mut row_auto_water_shrunk: Vec<usize> = Vec::new();
-        if ch > 0.0 {
+        if ch_definite && ch > 0.0 {
             let gaps_for_auto = row_gap * (row_count as f32 - 1.0).max(0.0);
             let used_h_before_auto = row_sizes.iter().take(row_count).sum::<f32>() + gaps_for_auto;
             if used_h_before_auto > ch + 0.01 {
@@ -1322,7 +1323,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         self.grid_parents.truncate(grid_depth);
 let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
-        if ch > 0.0 { ch } else { total_rows.max(0.0) }
+        // 非定高（height:auto，ch 仅来自 min-height 下限或 0）取 max(min-height 下限, 轨道总高)，不按 min-height 截断内容（#220）。
+        if ch_definite && ch > 0.0 { ch } else { ch.max(total_rows).max(0.0) }
     }
 
 
