@@ -547,6 +547,78 @@ test('运行时 border 简写含 var()+color-mix()：先展开 color-mix 再拆�
   assert.equal(style.borderTopWidth, 2);
 });
 
+// ---- UA checkbox/radio margin 简写长手展开（grid 行高 26 与回退开关） ----
+test('UA checkbox margin 在级联 entry 展开为 marginTop 等长手且保留 margin 简写，作者规则可覆盖，非 input UA 不变', () => {
+  const cb = new UINode('input');
+  cb.tag = 'input'; cb.tagName = 'INPUT'; cb.attrs = { type: 'checkbox' };
+  const cc = resolveComputedStyle(cb, [], {});
+  assert.equal(cc.margin, '3px 3px 3px 4px', 'margin 简写原值保留');
+  assert.deepEqual([cc.marginTop, cc.marginRight, cc.marginBottom, cc.marginLeft], ['3px', '3px', '3px', '4px'], '四长手就位');
+  assert.equal(layoutStyleOf(cb).marginTop, '3px');
+
+  const au = new UINode('input'); au.tag = 'input'; au.tagName = 'INPUT'; au.attrs = { type: 'checkbox' };
+  const author = resolveComputedStyle(au, [{ selector: 'input', specificity: [0, 0, 1], order: 1, style: { margin: '0px', marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px' } }], {});
+  assert.equal(Number.parseFloat(String(author.marginTop)), 0, '作者 margin 规则覆盖 UA 长手');
+
+  const ul = new UINode('ul'); ul.tag = 'ul'; ul.tagName = 'UL';
+  assert.equal(resolveComputedStyle(ul, [], {}).marginTop, undefined, '非 input UA 路径 _computed 键不变');
+
+  globalThis.__typoraDisableUaInputMarginLonghand = true;
+  try {
+    assert.equal(resolveComputedStyle(cb, [], {}).marginTop, undefined, '回退开关开启后恢复 UA 长手缺失旧行为');
+  } finally {
+    delete globalThis.__typoraDisableUaInputMarginLonghand;
+  }
+  assert.equal(resolveComputedStyle(cb, [], {}).marginTop, '3px', '清开关动态恢复');
+});
+
+test('最小 grid label 内 20×20 checkbox：buildRequest 长手送达且真实 wasm 行高为 26（回退开关恢复无 margin 行高）', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { buildRequest, applyBoxes } = await import('../../src/layout/rust-backend.js');
+  const { createWasmKernel } = await import('../../src/layout/wasm-kernel.js');
+  const wasmBytes = readFileSync(new URL('../../layout-kernel/dist/layout_kernel.wasm', import.meta.url));
+  const kernel = createWasmKernel((await WebAssembly.instantiate(wasmBytes, {})).instance.exports);
+  setActiveRules([]);
+
+  const makeRow = () => {
+    const body = new UINode('body'); body.tag = 'body'; body.tagName = 'BODY'; body.style = { margin: '0px', width: '390px', height: '400px' };
+    const label = new UINode('label'); label.tag = 'label'; label.tagName = 'LABEL';
+    label.style = { display: 'grid', gridTemplateColumns: '120px 1fr 48px', alignItems: 'center', columnGap: '12px', gap: '12px', fontSize: '15px', width: '366px' };
+    const span = new UINode('span'); span.tag = 'span'; span.tagName = 'SPAN'; span.textContent = '屏幕震动'; span.style = { fontSize: '15px' };
+    const cb = new UINode('input'); cb.tag = 'input'; cb.tagName = 'INPUT'; cb.attrs = { type: 'checkbox' };
+    cb.style = { width: '20px', height: '20px' };
+    label.appendChild(span); label.appendChild(cb); body.appendChild(label);
+    return { body, label, cb };
+  };
+
+  {
+    const { body, label, cb } = makeRow();
+    const req = buildRequest(body, { width: 390, height: 400 }, { styleOf: (n) => layoutStyleOf(n), measure: () => null });
+    applyBoxes(body, kernel.layout(req));
+    const entry = req.nodes.find((n) => n.tag === 'input');
+    assert.equal(entry.style.marginTop, '3px');
+    assert.equal(entry.style.marginBottom, '3px');
+    assert.ok(Math.abs(label.layout.h - 26) < 0.05, 'UA 上下 3px margin 进入 grid 行高后行高应 26，实际 ' + label.layout.h);
+  }
+  globalThis.__typoraDisableUaInputMarginLonghand = true;
+  try {
+    const { body, label } = makeRow();
+    const req = buildRequest(body, { width: 390, height: 400 }, { styleOf: (n) => layoutStyleOf(n), measure: () => null });
+    applyBoxes(body, kernel.layout(req));
+    assert.ok(label.layout.h < 26 - 2, '回退开关开启后行高回落到无 UA 上下 margin 的较小值，实际 ' + label.layout.h);
+  } finally {
+    delete globalThis.__typoraDisableUaInputMarginLonghand;
+  }
+});
+
+test('UA radio 同样补 UA margin 长手而 text 类型 input 不误补', () => {
+  const r = new UINode('input'); r.tagName = 'INPUT'; r.tag = 'input'; r.attrs = { type: 'radio' };
+  assert.equal(resolveComputedStyle(r, [], {}).marginTop, '3px');
+  const t = new UINode('input'); t.tagName = 'INPUT'; t.tag = 'input'; t.attrs = { type: 'text' };
+  assert.equal(resolveComputedStyle(t, [], {}).marginTop, undefined, 'text input 不受 checkbox/radio UA 展开影响');
+});
+
+
 // ---- margin / padding / inset 简写运行级联展开（含 auto、顺序、important、非法 padding auto） ----
 function expandNode(tag, cssRules, vars = {}, setupInline = null, className = '') {
   const n = new UINode(tag);
