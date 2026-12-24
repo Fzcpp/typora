@@ -4119,12 +4119,19 @@ export class UINode {
   get clientWidth() {
     flushLayout();
     const b = clientBorderInsets(this);
-    return Math.round(Math.max(0, this.layout.w - (b.left + b.right)));
+    const legacy = Math.round(Math.max(0, this.layout.w - (b.left + b.right)));
+    // 根元素 clientWidth 按 CSSOM View 返回视口可用宽（普通元素保持原逻辑；开关恢复旧值）。
+    if (globalThis.__typoraDisableRootClientViewportFix === true || String(this.tagName || this.tag || '').toLowerCase() !== 'html') return legacy;
+    const vw = Number(mediaViewportOf().width) || 0;
+    return vw > 0 ? Math.round(vw) : legacy;
   }
   get clientHeight() {
     flushLayout();
     const b = clientBorderInsets(this);
-    return Math.round(Math.max(0, this.layout.h - (b.top + b.bottom)));
+    const legacy = Math.round(Math.max(0, this.layout.h - (b.top + b.bottom)));
+    if (globalThis.__typoraDisableRootClientViewportFix === true || String(this.tagName || this.tag || '').toLowerCase() !== 'html') return legacy;
+    const vh = Number(mediaViewportOf().height) || 0;
+    return vh > 0 ? Math.round(vh) : legacy;
   }
   get clientLeft() { flushLayout(); return clientBorderInsets(this).left; }
   get clientTop() { flushLayout(); return clientBorderInsets(this).top; }

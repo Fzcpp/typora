@@ -193,3 +193,75 @@ test('getComputedStyle F7 含 % 的数学函数保留原式，纯长度 max() �
   assert.ok(String(m.maxHeight).includes('50%'));
 });
 
+// ---- 未声明 min/max 尺寸 computed 初值（Chrome 口径）与声明值/稀疏缓存保护 ----
+function minMaxFixture(viewport) {
+  const css = compileCSS(`
+    .ab { position: absolute; }
+    .fx { display: flex; }
+    .gr { display: grid; }
+    .d1 { max-height: 94vh; min-width: 50%; max-width: 30vw; min-height: 12px; }
+    .d2 { max-height: none; min-width: auto; }
+  `);
+  const leaf = (tag, id, cls = []) => ({ tag, id, classes: cls, attrs: {}, text: null, style: {}, children: [] });
+  return {
+    version: 1, game: 'minmax-init', viewport,
+    html: { lang: 'zh-CN', title: 'mm', bodyClass: '' },
+    root: { tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [
+      leaf('div', 'blk'), leaf('div', 'ab', ['ab']), leaf('span', 'inl'),
+      { ...leaf('div', 'fxp', ['fx']), children: [leaf('div', 'fi')] },
+      { ...leaf('div', 'gcp', ['gr']), children: [leaf('div', 'gi')] },
+      leaf('div', 'd1', ['d1']), leaf('div', 'd2', ['d2'])
+    ] },
+    rules: css.rules, pseudoRules: css.pseudoRules,
+    variables: {}, dynamicVariables: {}, keyframes: {}, unsupported: [], scripts: [], assets: []
+  };
+}
+
+test('未声明 min/max 在 getComputedStyle 门面读 Chrome 初值：block/abs/inline min 0px、flex/grid item min auto、max 恒 none', () => {
+  const viewport = { width: 390, height: 844 };
+  const { root, dom } = boot({ platform: fakePlatform(), compiled: minMaxFixture(viewport), installGlobals: false, viewport });
+  for (const id of ['blk', 'ab', 'inl']) {
+    const cs = dom.getComputedStyle(root.querySelector('#' + id));
+    assert.deepEqual([cs.minHeight, cs.minWidth, cs.maxHeight, cs.maxWidth], ['0px', '0px', 'none', 'none'], id + ' 初值');
+  }
+  for (const id of ['fi', 'gi']) {
+    const cs = dom.getComputedStyle(root.querySelector('#' + id));
+    assert.deepEqual([cs.minHeight, cs.minWidth, cs.maxHeight, cs.maxWidth], ['auto', 'auto', 'none', 'none'], id + ' flex/grid item min 为 auto');
+    assert.equal(cs.getPropertyValue('min-height'), 'auto');
+    assert.equal(cs.getPropertyValue('max-height'), 'none');
+  }
+});
+
+test('声明了的 min/max 与混合初值互不影响（94vh 折 px、% 保留、none/auto 原样），_computed 稀疏不被污染', () => {
+  const viewport = { width: 390, height: 844 };
+  const { root, dom } = boot({ platform: fakePlatform(), compiled: minMaxFixture(viewport), installGlobals: false, viewport });
+  const d1 = root.querySelector('#d1'), c1 = dom.getComputedStyle(d1);
+  assert.equal(c1.maxHeight, '793.36px');
+  assert.equal(c1.minWidth, '50%');
+  assert.equal(c1.maxWidth, '117px'); // 30vw = 117px（沿用 #264 折 px 规则）
+  assert.equal(c1.minHeight, '12px');
+  const d2 = root.querySelector('#d2'), c2 = dom.getComputedStyle(d2);
+  assert.equal(c2.maxHeight, 'none');
+  assert.equal(c2.minWidth, 'auto');
+  assert.equal(c2.minHeight, '0px'); // 未声明那一项仍取初值
+  assert.equal(c2.maxWidth, 'none');
+  // _computed 共享缓存不被补值污染
+  const blk = root.querySelector('#blk');
+  dom.getComputedStyle(blk).minHeight;
+  assert.equal(Object.prototype.hasOwnProperty.call(blk._computed, 'minHeight'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(blk._computed, 'maxHeight'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(d2._computed, 'minHeight'), false);
+});
+
+test('flex item 显式声明 min-height/min-width 时长手值优先于 item 默认 auto 初值', () => {
+  const viewport = { width: 390, height: 844 };
+  const base = minMaxFixture(viewport);
+  const css = compileCSS('.fxi-m { display:flex; } .fxi-m > div { min-height: 20px; min-width: 30px; max-height: 60px; }');
+  base.rules = css.rules;
+  base.root = { tag: 'body', id: '', classes: [], attrs: {}, text: null, style: {}, children: [{ tag: 'div', id: 'p', classes: ['fxi-m'], attrs: {}, text: null, style: {}, children: [{ tag: 'div', id: 'c', classes: [], attrs: {}, text: null, style: {}, children: [] }] }] };
+  const { root, dom } = boot({ platform: fakePlatform(), compiled: base, installGlobals: false, viewport });
+  const c = dom.getComputedStyle(root.querySelector('#c'));
+  assert.deepEqual([c.minHeight, c.minWidth, c.maxHeight, c.maxWidth], ['20px', '30px', '60px', 'none']);
+});
+
+
